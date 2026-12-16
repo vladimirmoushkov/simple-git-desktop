@@ -126,17 +126,22 @@ fn common_same(left: &Path, right: &Path) -> bool {
 }
 
 #[gpui::test]
-fn what_the_engine_cannot_read_yet_is_an_error_naming_it_never_a_clean_checkout(cx: &mut TestAppContext) {
+fn a_refused_status_still_opens_the_checkout_and_says_why(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("git_missing_unsupported");
     let checkout = sandbox.repository("unsupported", &[("a.txt", "one\n")]);
-    // A Git LFS attribute: Git runs the clean filter when it compares the file, which the built-in status cannot do.
-    sandbox.write(&checkout, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
-    common::run(&checkout, &["add", ".gitattributes"]);
+    // A split index: Git's own code reads it, so the built-in status refuses the whole read (D1 of the G2 review: the
+    // checkout opens anyway, History and the branches work, and Changes says why it has no list).
+    common::run(&checkout, &["config", "core.splitindex", "true"]);
     let (harness, git) = start(cx, Some(&checkout));
-    let error = error_text(&harness, cx).expect("an error is shown");
-    assert!(error.contains("Simple Git Desktop can't read the status yet: "), "{error}");
-    assert!(!error.contains("Git was not found") && !error.to_lowercase().contains("install git"), "{error}");
-    assert!(!harness.controller.read_with(cx, |c, _| c.has_session()), "no session is a clean checkout");
+    let session = harness.controller.read_with(cx, |c, _| c.session().cloned()).expect("the checkout opens");
+    assert_eq!(error_text(&harness, cx), None, "no error: the reason is shown in Changes");
+    let reason = session.status.refused.clone().expect("the refusal is kept for Changes");
+    assert!(reason.contains("Simple Git Desktop can't read the status yet: "), "{reason}");
+    assert!(!reason.contains("Git was not found") && !reason.to_lowercase().contains("install git"), "{reason}");
+    assert_eq!(session.status.branch.as_deref(), Some("main"));
+    assert!(session.status.head.is_some(), "History starts from HEAD");
+    assert!(session.status.changes.is_empty());
+    assert!(harness.unstaged_paths(cx).is_empty());
     // The decline is a reason, not a process: nothing asked for a Git program.
     assert_nothing_asked_for_git(&git);
 }
@@ -149,9 +154,11 @@ fn a_read_forced_onto_the_command_route_is_unsupported_not_a_process(cx: &mut Te
     let git = native(&folder);
     git.set_read_options(ReadOptions { status: ReadRoute::Command, ..Default::default() });
     let harness = Harness::start(cx, git.clone(), Some(&checkout), None, Rc::new(folder), |_: &mut AppSettings| {});
-    assert!(common::pump(cx, |cx| harness.operations.read_with(cx, |o, _| o.has_error())));
-    let error = error_text(&harness, cx).unwrap();
-    assert!(error.contains("Simple Git Desktop can't read the status yet: "), "{error}");
+    // The refused status still opens the checkout; the reason is kept for Changes (D1) and no program was asked for.
+    assert!(common::pump(cx, |cx| harness.controller.read_with(cx, |c, _| c.has_session())));
+    let session = harness.controller.read_with(cx, |c, _| c.session().cloned()).unwrap();
+    let reason = session.status.refused.clone().expect("the refusal is kept for Changes");
+    assert!(reason.contains("Simple Git Desktop can't read the status yet: "), "{reason}");
     assert_nothing_asked_for_git(&git);
 }
 
@@ -241,4 +248,107 @@ fn visiting_changes_history_worktrees_stashes_and_submodules_asks_for_no_git_pro
     common::drain(cx, 5000);
     assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a read asked for a Git program");
     assert_eq!(error_text(&harness, cx), None);
+}
+
+/// Git run for its exit code (a conflicting cherry-pick stops with a failure and leaves its state).
+fn run_failing(checkout: &Path, args: &[&str]) {
+    let mut command = std::process::Command::new(common::git_executable());
+    command.current_dir(checkout).args(args).env("LC_ALL", "C").env("GIT_EDITOR", "true");
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let _ = command.status();
+}
+
+/// A checkout on `feature` with a cherry-pick of two commits of `main` stopped on a conflict.
+fn stopped_cherry_pick(sandbox: &Sandbox, encoding: Option<&str>) -> PathBuf {
+    let checkout = sandbox.repository("pick", &[("f.txt", "a\nb\nc\n"), ("README.md", "# demo\n")]);
+    common::run(&checkout, &["branch", "feature"]);
+    sandbox.write(&checkout, "g.txt", "g\n");
+    sandbox.commit(&checkout, "Add g.txt");
+    sandbox.write(&checkout, "f.txt", "a changed on main\nb\nc\n");
+    match encoding {
+        None => {
+            sandbox.commit(&checkout, "Change f.txt on main");
+        }
+        Some(encoding) => {
+            let message = sandbox.write(&checkout, "..message.txt", "日本語の件名\n");
+            common::run(&checkout, &["add", "f.txt"]);
+            common::run(
+                &checkout,
+                &[
+                    "-c",
+                    &format!("i18n.commitEncoding={encoding}"),
+                    "commit",
+                    "--quiet",
+                    "-F",
+                    message.to_str().unwrap(),
+                ],
+            );
+        }
+    }
+    common::run(&checkout, &["switch", "--quiet", "feature"]);
+    sandbox.write(&checkout, "f.txt", "a changed on feature\nb\nc\n");
+    sandbox.commit(&checkout, "Change f.txt on feature");
+    let ids = common::run(&checkout, &["rev-list", "--reverse", "feature..main"]);
+    let mut args = vec!["cherry-pick", "-x"];
+    args.extend(ids.lines());
+    run_failing(&checkout, &args);
+    checkout
+}
+
+#[gpui::test]
+fn a_cherry_pick_in_progress_and_the_history_of_another_branch_ask_for_no_git_program(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("git_missing_pick");
+    let checkout = stopped_cherry_pick(&sandbox, None);
+    let (harness, git) = start(cx, Some(&checkout));
+    assert!(harness.controller.read_with(cx, |c, _| c.has_session()), "{:?}", error_text(&harness, cx));
+    let banner = harness.shell.read_with(cx, |shell, _| shell.cherry_pick().clone());
+    assert!(
+        common::pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible())),
+        "the banner of the stopped cherry-pick did not show ({:?})",
+        error_text(&harness, cx)
+    );
+    assert!(banner.read_with(cx, |banner, _| banner.state().is_some_and(|state| state.current.is_some())));
+    // History of another branch: its rows are marked with what this checkout lacks (the missing-commits read).
+    harness.enter_history(cx);
+    assert!(common::pump(cx, |cx| {
+        harness.history.read_with(cx, |history, _| history.branches().iter().any(|branch| branch.name == "main"))
+    }));
+    let target = harness
+        .history
+        .read_with(cx, |history, _| history.branches().iter().find(|branch| branch.name == "main").cloned())
+        .unwrap();
+    harness.history.update(cx, |history, cx| history.select_branch(&target, cx));
+    assert!(
+        common::pump(cx, |cx| harness.history.read_with(cx, |history, _| {
+            !history.is_loading_commits()
+                && !history.commits().is_empty()
+                && history.commits().iter().all(|row| row.is_missing() || row.is_present())
+        })),
+        "the marks were not read ({:?})",
+        error_text(&harness, cx)
+    );
+    common::drain(cx, 2000);
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a read asked for a Git program");
+    assert_eq!(error_text(&harness, cx), None);
+}
+
+/// A failed read of the cherry-pick in progress is shown, not swallowed (the commit being picked is in a character set
+/// the built-in engine does not convert).
+#[gpui::test]
+fn a_cherry_pick_that_cannot_be_read_says_so(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("git_missing_pick_encoding");
+    let checkout = stopped_cherry_pick(&sandbox, Some("Shift_JIS"));
+    let folder = Sandbox::new("git_missing_pick_encoding_start");
+    let git = native(&folder);
+    let harness = Harness::start(cx, git.clone(), Some(&checkout), None, Rc::new(folder), |_: &mut AppSettings| {});
+    assert!(common::pump(cx, |cx| harness.operations.read_with(cx, |o, _| o.has_error())), "no error was shown");
+    let text = error_text(&harness, cx).unwrap_or_default();
+    assert!(text.contains("cherry-pick"), "{text}");
+    assert!(text.contains("character set"), "{text}");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }

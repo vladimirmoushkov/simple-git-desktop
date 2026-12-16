@@ -1066,7 +1066,8 @@ static int write_on_variable(
 
 	/* If we have a regex to match the value, see if it matches */
 	if (has_matched && write_data->preg != NULL)
-		has_matched = (git_regexp_match(write_data->preg, var_value) == 0);
+		/* Simple Git Desktop: a setting without a value has none (NULL); match an empty string, do not crash. */
+		has_matched = (git_regexp_match(write_data->preg, var_value ? var_value : "") == 0);
 
 	/* If this isn't the name/value we're looking for, simply dump the
 	 * existing data back out and continue on.

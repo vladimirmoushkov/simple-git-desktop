@@ -167,7 +167,19 @@ pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<Repo
         }
         index += 1;
     }
-    Ok(RepositoryStatus { head, branch, upstream, ahead, behind, changes, operation, submodule_content: true })
+    Ok(RepositoryStatus {
+        head,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        changes,
+        operation,
+        submodule_content: true,
+        unread: Vec::new(),
+        refused: None,
+        notes: Vec::new(),
+    })
 }
 
 /// An object ID from a status record, or `None` for Git's all-zeros "none". C#: `ObjectOrNull`.

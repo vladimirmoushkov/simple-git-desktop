@@ -116,7 +116,9 @@ impl Git {
         let native_allowed = location.worktree_path.is_some() && self.use_native_status(location, options);
         if native_allowed {
             let status = match native::read_status(self, location) {
-                Ok(status) => Some(status),
+                Ok(status) if status.unread.is_empty() => Some(status),
+                // The command Git answers whole: a file the in-process read left out is Git's to read.
+                Ok(_) => None,
                 Err(decline) => {
                     if std::env::var_os("SGD_CORE_TRACE").is_some() {
                         eprintln!("  [status] the in-process read declined: {decline}");
@@ -143,6 +145,18 @@ impl Git {
         Ok(status)
     }
 
+    /// `status`, but a status the built-in engine refuses (`Unsupported`) still opens the checkout: HEAD, the branch,
+    /// the upstream and the operation are read without the working folder, and `refused` carries the reason for
+    /// Changes to show. Any other failure is returned as it is.
+    pub fn status_or_refusal(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        match self.status(location) {
+            Err(error) if self.is_native() && unsupported(&error).is_some() => {
+                native::read_status_basics(self, location, format!("{error:#}")).map_err(|_| error)
+            }
+            other => other,
+        }
+    }
+
     /// The status of the built-in engine: in-process, or `Unsupported` with the reason it declined. There is no
     /// command route to fall back to, and no answer is guessed.
     fn status_native(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
@@ -162,7 +176,15 @@ impl Git {
         let _ = worktree;
         // A race with another writer is retried a few times, then reported as `Busy` (try again): a transient
         // state is never "not supported", and the next refresh reads the repository again.
-        match read_with_retries(|| native::read_status(self, location), std::time::Duration::from_millis(40)) {
+        // One scan per checkout at a time with one waiting: a newer request stops an older scan at its next checkpoint.
+        let key = location.git_directory.to_string_lossy().to_string();
+        let scanned = self.engine().scans.run(&key, |stop| {
+            read_with_retries(
+                || native::read_status_stoppable(self, location, stop),
+                std::time::Duration::from_millis(40),
+            )
+        });
+        match scanned {
             Ok(status) => {
                 self.used("status", true);
                 Ok(status)

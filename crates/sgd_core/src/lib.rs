@@ -26,8 +26,12 @@ pub mod locations;
 mod model;
 mod mutation;
 mod native;
+mod native_ignore;
+mod native_lfs;
 mod native_open;
 mod native_patch;
+mod native_picks;
+mod native_renames;
 pub mod native_write;
 mod network;
 mod network_auth;
@@ -46,6 +50,7 @@ mod progress;
 mod reads;
 mod repository;
 mod revisions;
+mod scan_gate;
 mod settings;
 mod source_text;
 mod speed_up;
@@ -81,10 +86,14 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
-pub use network_auth::{CredentialStore, StoredCredential, SystemCredentialStore};
+pub use native_ignore::IgnoreAnswer;
+pub use network_auth::{
+    CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, StoredCredential, SystemCredentialStore,
+};
 pub use network_error::{
-    HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, SignInReason, UnknownHostKey, UntrustedCertificate,
-    host_key_changed, needs_passphrase, needs_sign_in, network_refused, unknown_host_key, untrusted_certificate,
+    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,
+    TimedOut, UnknownHostKey, UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase,
+    needs_sign_in, network_refused, redirect_refused, timed_out, unknown_host_key, untrusted_certificate,
 };
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;

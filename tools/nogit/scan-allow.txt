@@ -24,8 +24,6 @@
 ^sgd_core/src/locations\.rs$|^attributes_global:\ Some\(xdg\.join\("git"\)\.join\("attributes"\)\),$
 ^sgd_core/src/locations\.rs$|^config_global:\ vec!\[xdg\.join\("git"\)\.join\("config"\),\ home\.join\("\.gitconfig"\)],$
 ^sgd_core/src/native\.rs$|^&&\ path\.parent\(\)\.and_then\(\|parent\|\ parent\.file_name\(\)\)\.is_some_and\(\|folder\|\ folder\ ==\ "git"\)$
-^sgd_core/src/native\.rs$|^files\.push\(config_home\.join\("git"\)\.join\("attributes"\)\);$
-^sgd_core/src/native\.rs$|^files\.push\(user\.join\("\.config"\)\.join\("git"\)\.join\("attributes"\)\);$
 ^sgd_core/src/process\.rs$|^command\.args\(\["--no-pager",\ "-c",\ "color\.ui=false",\ "-c",\ "core\.quotepath=false"]\);$
 ^sgd_core/src/process\.rs$|^command\.arg\("--literal-pathspecs"\);$
 ^sgd_core/src/process\.rs$|^let\ is_git_exe\ =\ path\.file_name\(\)\?\.to_string_lossy\(\)\.eq_ignore_ascii_case\("git\.exe"\);$
@@ -45,3 +43,7 @@
 ^sgd_core/src/speed_up\.rs$|^const\ MARKER:\ &str\ =\ "git\ version\ ";$
 ^sgd_core/src/submodules\.rs$|^pub\ const\ SUBMODULE_STATUS_ARGUMENTS:\ \[&str;\ 4]\ =\ \["status",\ "--porcelain=v2",\ "-z",\ "--no-renames"];$
 ^sgd_workspace/src/workflow/cherry_pick_dialog\.rs$|^let\ mut\ parts:\ Vec<String>\ =\ vec!\["git"\.into\(\),\ "cherry-pick"\.into\(\)];$
+^sgd_core/src/network_policy\.rs$|^"http"\ \|\ "https"\ \|\ "git"\ \|\ "ssh"\ \|\ "file"\ =>\ "always",$
+^sgd_core/src/native_write/guards\.rs$|^RepositoryState::Merge\ =>\ \("merging",\ "git\ merge\ --quit"\),$
+^sgd_core/src/native_write/guards\.rs$|^\("cherry-picking",\ "git\ cherry-pick\ --quit"\)$
+^sgd_core/src/native_write/guards\.rs$|^\("rebasing",\ "git\ rebase\ --quit"\)$

@@ -1107,7 +1107,9 @@ static int multivar_iter_next(
 		if (!iter->have_regex)
 			return 0;
 
-		if (git_regexp_match(&iter->regex, (*entry)->entry.value) == 0)
+		/* Simple Git Desktop: a setting without a value (`rebase` alone on a line) is NULL; the regular expression is
+		 * matched against an empty string instead of crashing. */
+		if (git_regexp_match(&iter->regex, (*entry)->entry.value ? (*entry)->entry.value : "") == 0)
 			return 0;
 	}
 

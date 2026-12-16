@@ -56,7 +56,7 @@ impl Git {
         }
         self.used("stash", false);
         self.no_command_route("read the stash list", || {
-            "the repository uses a feature that is not followed yet (the reftable format, replaced or grafted commits, a shallow clone or an unusual reflog)"
+            "the repository uses a feature that is not followed yet (the reftable format, replaced or grafted commits, or an unusual reflog)"
                 .to_string()
         })?;
         let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", STASH_FORMAT])?;
@@ -67,7 +67,7 @@ impl Git {
     /// What `git stash list -z --format=%H%x00%gs%x00%ct%x00%P` prints, read in-process: the stash reflog
     /// (`logs/refs/stash`, newest entry last in the file, first in the list) and each entry's commit (committer time
     /// and parents, through libgit2). None where Git could answer differently: the reftable backend, replace
-    /// references, grafts, a shallow repository, environment variables that change what Git reads, an entry without a
+    /// references, grafts, environment variables that change what Git reads, an entry without a
     /// commit (C#: `TryReadStashList`).
     pub(crate) fn try_read_stash_list(&self, location: &RepositoryLocation) -> Option<String> {
         let common = &location.common_directory;
@@ -78,7 +78,6 @@ impl Git {
         let replace = common.join("refs").join("replace");
         if self.standard_attribute_files().is_none()
             || common.join("reftable").is_dir()
-            || common.join("shallow").is_file()
             || common.join("info").join("grafts").is_file()
             || replace.is_dir() && std::fs::read_dir(&replace).is_ok_and(|mut entries| entries.next().is_some())
             || packed_has(|line| line.contains(" refs/replace/"))

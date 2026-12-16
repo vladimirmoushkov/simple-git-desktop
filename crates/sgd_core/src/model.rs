@@ -96,6 +96,25 @@ pub struct RepositoryStatus {
     /// `Git::has_changes_inside`: a submodule is then listed only when its recorded commit moved. True by default
     /// (C#: `SubmoduleContent = true`), and for the in-process read, which declines checkouts it cannot answer.
     pub submodule_content: bool,
+    /// Paths the read could not answer exactly and left out of `changes` (an intent-to-add entry, a file a filter
+    /// converts, a name that is not text): the built-in status refuses a file, never the whole checkout, because a wrong
+    /// row would be acted on ("Stage all") and a missing Changes list would leave nothing to act on. Empty on the command
+    /// route, which Git answers whole.
+    pub unread: Vec<UnreadPath>,
+    /// Why the whole status could not be read (the checkout opens, History and the branches work, and Changes shows
+    /// this); `changes` is then empty. None when the status was read.
+    pub refused: Option<String>,
+    /// Things the read did differently from Git on purpose and says so (`status.renames=copies` pairs renames only, a
+    /// submodule's `ignore=` rule is not applied): shown beside the Changes list, never as a failure.
+    pub notes: Vec<String>,
+}
+
+/// A path the status could not read exactly, with the reason (see `RepositoryStatus::unread`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadPath {
+    /// The path relative to the checkout, with `/` (a name that is not text shows its bytes as best it can).
+    pub path: String,
+    pub reason: String,
 }
 
 impl Default for RepositoryStatus {
@@ -109,6 +128,9 @@ impl Default for RepositoryStatus {
             changes: Vec::new(),
             operation: None,
             submodule_content: true,
+            unread: Vec::new(),
+            refused: None,
+            notes: Vec::new(),
         }
     }
 }

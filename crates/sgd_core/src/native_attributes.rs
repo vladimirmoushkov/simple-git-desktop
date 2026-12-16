@@ -180,27 +180,32 @@ impl Sources {
 
 /// The user's attributes file: `core.attributesFile` when it is set (the XDG file is then not read), else the XDG file.
 pub(crate) fn global_file(config: &git2::Config, xdg: Option<PathBuf>) -> Result<Option<PathBuf>, Decline> {
-    let Ok(entry) = config.get_entry("core.attributesfile") else { return Ok(xdg) };
+    named_file(config, "core.attributesFile", xdg)
+}
+
+/// A file a path-valued key names (`core.attributesFile`, `core.excludesFile`), or `xdg` when the key is not set.
+pub(crate) fn named_file(config: &git2::Config, key: &str, xdg: Option<PathBuf>) -> Result<Option<PathBuf>, Decline> {
+    let Ok(entry) = config.get_entry(key) else { return Ok(xdg) };
     if !entry.has_value() {
-        return Err(Decline::new("core.attributesFile has no value"));
+        return Err(Decline::new(format!("{key} has no value")));
     }
     let value = std::str::from_utf8(entry.value_bytes())
-        .map_err(|_| Decline::new("core.attributesFile is not text"))?
+        .map_err(|_| Decline::new(format!("{key} is not text")))?
         .to_string();
     if value.is_empty() {
         return Ok(None);
     }
     let path = if let Some(rest) = value.strip_prefix("~/") {
         home_directory()
-            .ok_or_else(|| Decline::new("core.attributesFile starts with ~, and the home folder is not known"))?
+            .ok_or_else(|| Decline::new(format!("{key} starts with ~, and the home folder is not known")))?
             .join(rest)
     } else if value.starts_with('~') || value.starts_with("%(prefix)/") {
-        return Err(Decline::new("core.attributesFile has a form of path that is not read"));
+        return Err(Decline::new(format!("{key} has a form of path that is not read")));
     } else {
         PathBuf::from(&value)
     };
     if !path.is_absolute() {
-        return Err(Decline::new("core.attributesFile is a relative path, which Git resolves from its own folder"));
+        return Err(Decline::new(format!("{key} is a relative path, which Git resolves from its own folder")));
     }
     Ok(Some(path))
 }
@@ -247,13 +252,26 @@ fn simple_length(text: &[u8]) -> usize {
 }
 
 #[derive(Debug, Clone)]
-struct Pattern {
+pub(crate) struct Pattern {
     /// Without a leading `!` and a trailing `/`.
-    text: Vec<u8>,
-    no_dir: bool,
-    must_be_dir: bool,
-    no_wildcard_len: usize,
-    ends_with: bool,
+    pub(crate) text: Vec<u8>,
+    pub(crate) no_dir: bool,
+    pub(crate) must_be_dir: bool,
+    pub(crate) no_wildcard_len: usize,
+    pub(crate) ends_with: bool,
+}
+
+impl Pattern {
+    /// The pattern of one line of a pattern file, without a leading `!` (dir.c `parse_path_pattern`); `native_ignore`
+    /// reads `.gitignore` files with the same matcher.
+    pub(crate) fn from_line(full: &[u8]) -> Pattern {
+        let must_be_dir = full.last() == Some(&b'/');
+        let text = if must_be_dir { &full[..full.len() - 1] } else { full };
+        let no_dir = !text.contains(&b'/');
+        let no_wildcard_len = simple_length(full).min(text.len());
+        let ends_with = full.first() == Some(&b'*') && simple_length(&full[1..]) == full.len() - 1;
+        Pattern { text: text.to_vec(), no_dir, must_be_dir, no_wildcard_len, ends_with }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -407,7 +425,7 @@ fn equal(a: &[u8], b: &[u8], fold: bool) -> bool {
     if fold { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
-fn match_basename(basename: &[u8], pattern: &Pattern, fold: bool) -> bool {
+pub(crate) fn match_basename(basename: &[u8], pattern: &Pattern, fold: bool) -> bool {
     let text = pattern.text.as_slice();
     if pattern.no_wildcard_len == text.len() {
         return text.len() == basename.len() && equal(text, basename, fold);
@@ -419,7 +437,7 @@ fn match_basename(basename: &[u8], pattern: &Pattern, fold: bool) -> bool {
     wildmatch(text, basename, false, fold)
 }
 
-fn match_pathname(path: &[u8], base: &[u8], pattern: &Pattern, fold: bool) -> bool {
+pub(crate) fn match_pathname(path: &[u8], base: &[u8], pattern: &Pattern, fold: bool) -> bool {
     let (mut text, mut prefix) = (pattern.text.as_slice(), pattern.no_wildcard_len);
     if text.first() == Some(&b'/') {
         text = &text[1..];

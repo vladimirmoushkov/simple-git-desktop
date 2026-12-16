@@ -81,9 +81,9 @@ impl SignInEngine for CoreEngine {
         if let Some(certificate) = sgd_core::untrusted_certificate(error) {
             return Some(SignInRequest::Certificate(CertificatePrompt {
                 host: certificate.host.clone(),
-                port: None,
+                port: Some(certificate.port),
                 fingerprint: certificate.fingerprint.clone(),
-                token: EngineToken::new(certificate.der.clone()),
+                token: EngineToken::new(certificate.clone()),
             }));
         }
         None
@@ -117,11 +117,11 @@ impl SignInEngine for CoreEngine {
                 Ok(None)
             }
             (SignInRequest::Certificate(prompt), SignInAnswer::TrustCertificate) => {
-                let der = prompt
+                let certificate = prompt
                     .token
-                    .get::<Vec<u8>>()
+                    .get::<sgd_core::UntrustedCertificate>()
                     .ok_or_else(|| anyhow::anyhow!("The server's certificate is no longer known."))?;
-                self.git.trust_certificate(der);
+                self.git.trust_certificate(&certificate.host, certificate.port, &certificate.der);
                 Ok(None)
             }
             _ => anyhow::bail!("That answer does not fit the question."),

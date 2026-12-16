@@ -237,7 +237,7 @@ fn conflicts_are_resolved_by_staging_and_unstage_has_gits_answer() {
     done(rig.stage("a conflicted file deleted", &["f.txt"]));
 }
 
-fn nested_repository(dir: &Path, name: &str, commits: bool) {
+pub fn nested_repository(dir: &Path, name: &str, commits: bool) {
     std::fs::create_dir_all(dir.join(name)).unwrap();
     let inner = dir.join(name);
     git_ok(&inner, &["init", "-q", "--initial-branch=main"]);

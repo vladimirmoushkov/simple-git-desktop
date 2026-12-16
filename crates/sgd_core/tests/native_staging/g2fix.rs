@@ -94,3 +94,62 @@ fn a_path_below_a_junction_is_staged_as_git_stages_it() {
     }
     done(rig.stage("a path below a junction", &["d/x"]));
 }
+
+fn commit_folder(rig: &Rig, time: i64) {
+    rig.both(|d| {
+        write(d, "src/app/x.txt", "x\n");
+        write(d, "src/app/deep/y.txt", "y\n");
+        // neighbours that sort before and after the folder's own name
+        write(d, "src/app-b.txt", "b\n");
+        write(d, "src/app.js", "js\n");
+    });
+    rig.commit_all("folder", time);
+}
+
+fn remove_folder(d: &Path) {
+    std::fs::remove_dir_all(d.join("src/app")).unwrap();
+}
+
+/// H3: a folder that becomes a file takes its old entries with it, when only the new name is ticked.
+#[test]
+fn a_folder_that_becomes_a_file_drops_its_entries() {
+    let rig = Rig::based("g2_dir_to_file");
+    commit_folder(&rig, T0 + 800);
+    rig.both(|d| {
+        remove_folder(d);
+        write(d, "src/app", "now a file\n");
+    });
+    done(rig.stage("only the new file", &["src/app"]));
+}
+
+/// H3: the same for a link in the folder's place.
+#[test]
+fn a_folder_that_becomes_a_link_drops_its_entries() {
+    let rig = Rig::based("g2_dir_to_link");
+    commit_folder(&rig, T0 + 800);
+    let made = std::cell::Cell::new(true);
+    rig.both(|d| {
+        remove_folder(d);
+        if !folder_link("../app-b.txt", &d.join("src/app")) {
+            made.set(false);
+        }
+    });
+    if !made.get() {
+        evidence("staging", "g2 H3: this machine cannot make a symbolic link; the link case was not run");
+        return;
+    }
+    done(rig.stage("only the new link", &["src/app"]));
+}
+
+/// H3: a repository where the folder was: Git does not make a pointer of a folder whose files the index tracks (it
+/// stages the inner files as plain files); the engine says so and changes nothing.
+#[test]
+fn a_folder_that_becomes_a_repository_is_refused_by_name() {
+    let rig = Rig::based("g2_dir_to_repo");
+    commit_folder(&rig, T0 + 800);
+    rig.both(|d| {
+        remove_folder(d);
+        crate::scenarios::nested_repository(d, "src/app", true);
+    });
+    rig.refused("a repository over tracked files", true, &["src/app"], "a repository and the index also has files");
+}

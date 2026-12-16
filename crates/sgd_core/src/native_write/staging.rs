@@ -284,6 +284,8 @@ fn refuse_converted(operation: &str, path: &str, attribute: &str, value: &str) -
 #[derive(Default)]
 struct StagePlan {
     adds: Vec<String>,
+    /// Entries below a folder that has become a file, a link or a pointer: Git drops them when it adds the new name.
+    replaced: Vec<String>,
     deletes: Vec<String>,
     embedded: Vec<String>,
     ignored: Vec<String>,
@@ -453,6 +455,7 @@ fn plan_stage(
                 plan.ignored.extend(hint);
                 if !own_ignored {
                     plan.adds.push(path.clone());
+                    plan.replaced.extend(paths_under(&txn.index, path));
                 }
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
@@ -870,6 +873,10 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     phase("attributes read");
     refuse_irreversible(&txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
     phase("safecrlf checked");
+    // What stood below a folder that is now a file, a link or a pointer goes before the new entry comes in.
+    for name in &plan.replaced {
+        txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;
+    }
     {
         // A few files keep every flush; a bulk stage writes its objects as Git's default does and flushes the index.
         let _relaxed = (plan.adds.len() > BULK).then(super::ObjectsWithoutFlush::begin);

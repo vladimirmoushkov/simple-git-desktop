@@ -8,15 +8,14 @@
 //! guess): `user.useConfigOnly` makes no difference here.
 //!
 //! libgit2 takes a reflog entry's identity from `user.name`/`user.email` (or "unknown"), which is not what Git does
-//! when `committer.*` or the environment name someone else. `ReflogIdentity` hands the resolved committer to libgit2
-//! for the length of one write.
+//! when `committer.*` or the environment name someone else. [`update_ref`] hands the resolved committer to libgit2
+//! with the update itself: no file is written for it.
 
 use crate::Git;
 use crate::model::Identity;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::{Config, Repository, Signature, Time};
-use std::path::PathBuf;
 
 /// What Git removes at both ends of a name or email (`strbuf_addstr_without_crud`).
 fn crud(c: char) -> bool {
@@ -181,64 +180,36 @@ pub(crate) fn signature(git: &Git, role: Role, ident: &Ident) -> Result<Signatur
     signature.map_err(|e| git_error(format!("fatal: {}", e.message()), 128))
 }
 
-/// Hands the resolved committer to libgit2 for one write, and takes it back. libgit2 reads `user.name` and
-/// `user.email` from its configuration for a reflog entry; this adds them at the application level of this handle
-/// only (a small file, written with every value quoted and escaped, in a folder of our own under the temporary
-/// folder). The file is removed when the guard drops, and files a crash left are swept (older than a day) on the way.
-pub(crate) struct ReflogIdentity {
-    file: PathBuf,
-}
-
-impl Drop for ReflogIdentity {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
+/// One ref update with the reflog identity given directly (libgit2 would take `user.name` and `user.email`, or
+/// "unknown", which is not what Git does when `committer.*` or the environment name someone else). The ref is locked
+/// first and its value checked under the lock: `expected` is the value it must have (`None`: it must not exist), so a
+/// competing writer that won is never overwritten. Errors keep libgit2's codes (`Locked`, `Modified`, `Exists`).
+pub(crate) fn update_ref(
+    repo: &Repository,
+    name: &str,
+    new: git2::Oid,
+    expected: Option<git2::Oid>,
+    who: &Ident,
+    message: &str,
+) -> std::result::Result<(), git2::Error> {
+    let signature = Signature::now(&who.name, &who.email)?;
+    let mut transaction = repo.transaction()?;
+    transaction.lock_ref(name)?;
+    let current = match repo.find_reference(name) {
+        Ok(reference) => reference.target(),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if current != expected {
+        let (code, what) = if expected.is_none() {
+            (git2::ErrorCode::Exists, "already exists")
+        } else {
+            (git2::ErrorCode::Modified, "is at a different value than expected")
+        };
+        return Err(git2::Error::new(code, git2::ErrorClass::Reference, format!("reference '{name}' {what}")));
     }
-}
-
-fn quoted(value: &str) -> String {
-    let mut out = String::from("\"");
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => {}
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-impl ReflogIdentity {
-    pub(crate) fn apply(repo: &Repository, ident: &Ident) -> Result<ReflogIdentity> {
-        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let folder = std::env::temp_dir().join("SimpleGitDesktop-identity");
-        std::fs::create_dir_all(&folder).map_err(|e| git_error(format!("fatal: {e}"), 128))?;
-        sweep(&folder);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let file = folder.join(format!("ident-{}-{n}.cfg", std::process::id()));
-        std::fs::write(
-            &file,
-            format!("[user]\n\tname = {}\n\temail = {}\n", quoted(&ident.name), quoted(&ident.email)),
-        )
-        .map_err(|e| git_error(format!("fatal: {e}"), 128))?;
-        let guard = ReflogIdentity { file: file.clone() };
-        let mut config = repo.config().map_err(|e| super::fatal(&e))?;
-        config.add_file(&file, git2::ConfigLevel::App, true).map_err(|e| super::fatal(&e))?;
-        Ok(guard)
-    }
-}
-
-fn sweep(folder: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(folder) else { return };
-    for entry in entries.flatten() {
-        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if old.is_some_and(|age| age.as_secs() > 24 * 3600) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    transaction.set_target(name, new, Some(&signature), message)?;
+    transaction.commit()
 }
 
 #[cfg(test)]
@@ -267,10 +238,5 @@ mod tests {
         );
         assert_eq!(parse_date("2023-11-14 22:13:20Z"), Some(Moment { seconds: 1_700_000_000, offset_minutes: 0 }));
         assert_eq!(parse_date("yesterday"), None);
-    }
-
-    #[test]
-    fn quoted_values_survive_the_configuration_parser() {
-        assert_eq!(quoted("A \"B\" \\ C"), "\"A \\\"B\\\" \\\\ C\"");
     }
 }

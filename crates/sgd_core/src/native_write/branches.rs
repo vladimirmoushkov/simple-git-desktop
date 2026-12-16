@@ -41,9 +41,10 @@ use super::config_text;
 use super::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
 use super::head::{HeadLock, LogEntry, now_line};
 use super::hooks::{HookSet, Strength};
-use super::identity::{self, Ident, ReflogIdentity};
+use super::identity::{self, Ident};
 use super::index_txn::{IndexTxn, Settings};
 use super::refs::{self, HeadState};
+use super::worktree_guard;
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
@@ -125,12 +126,13 @@ fn make_ref(
     hooks: &mut HookSet,
     target: &str,
     tip: Oid,
+    who: &Ident,
     message: &str,
     cancel: &Cancel,
 ) -> Result<()> {
     let line = transaction_line(None, Some(tip), target);
     prepared(hooks, &line, cancel)?;
-    if let Err(error) = repo.reference(target, tip, false, message) {
+    if let Err(error) = identity::update_ref(repo, target, tip, None, who, message) {
         ended(hooks, "aborted", &line);
         return Err(ref_error("create a branch", repo, target, error));
     }
@@ -228,6 +230,34 @@ fn set_upstream(location: &RepositoryLocation, name: &str, remote: &str, merge: 
 
 // ------------------------------------------------------------------------------------------------------ create
 
+/// Takes back a branch this call made a moment ago (nothing else points at it): the ref and its reflog, and the
+/// branch's settings, which go back to the exact text they had (a branch of this name may have left some).
+fn take_back_branch(
+    repo: &Repository,
+    location: &RepositoryLocation,
+    name: &str,
+    tip: Oid,
+    before_config: &Option<String>,
+    operation: &str,
+) {
+    let target = branch_ref(name);
+    if repo.find_reference(&target).ok().and_then(|r| r.target()) == Some(tip) {
+        let _ = refs::delete_ref(repo, &target, tip, operation);
+        remove_log(repo, &target);
+    }
+    let _ = config_text::edit_config(&location.common_directory, operation, |text| {
+        let Some(before) = before_config else { return config_text::remove_branch_sections(text, name) };
+        // only this branch's sections differ from before: put the old file back as it was
+        let ours_only = config_text::remove_branch_sections(text, name).unwrap_or_else(|| text.to_string())
+            == config_text::remove_branch_sections(before, name).unwrap_or_else(|| before.clone());
+        if ours_only {
+            (text != before).then(|| before.clone())
+        } else {
+            config_text::remove_branch_sections(text, name)
+        }
+    });
+}
+
 /// `git switch --create <name>`: a branch at HEAD, then HEAD on it. The files do not change.
 pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cancel: &Cancel) -> Result<()> {
     const OP: &str = "create a branch";
@@ -247,27 +277,23 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         return create_on_unborn_head(&repo, &mut hooks, &head, name, cancel);
     };
     let tracking = tracking_from_head(&repo, &head)?;
-    let _identity = ReflogIdentity::apply(&repo, &who)?;
     let target = branch_ref(name);
     let lock = HeadLock::take(&repo, OP)?;
     lock.verify(&head)?;
 
-    make_ref(&repo, &mut hooks, &target, tip, "branch: Created from HEAD", cancel)?;
-    let undo = |repo: &Repository| {
-        // The branch was created a moment ago by this call and nothing points at it yet: take it back.
-        if repo.find_reference(&target).ok().and_then(|r| r.target()) == Some(tip) {
-            let _ = refs::delete_ref(repo, &target, tip, OP);
-            remove_log(repo, &target);
+    // the settings as they are now: what the undo puts back, byte for byte (a branch of this name may have left some)
+    let before_config = std::fs::read_to_string(location.common_directory.join("config")).ok();
+    super::failpoint("create:ref").map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
+    make_ref(&repo, &mut hooks, &target, tip, &who, "branch: Created from HEAD", cancel)?;
+    let undo = |repo: &Repository| take_back_branch(repo, location, name, tip, &before_config, OP);
+    if let Some((remote, merge)) = &tracking {
+        let set = super::failpoint("create:upstream")
+            .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))
+            .and_then(|()| set_upstream(location, name, remote, merge));
+        if let Err(error) = set {
+            undo(&repo);
+            return Err(error);
         }
-        let _ = config_text::edit_config(&location.common_directory, OP, |text| {
-            config_text::remove_branch_sections(text, name)
-        });
-    };
-    if let Some((remote, merge)) = &tracking
-        && let Err(error) = set_upstream(location, name, remote, merge)
-    {
-        undo(&repo);
-        return Err(error);
     }
 
     let line = symbolic_line(name);
@@ -276,7 +302,10 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         undo(&repo);
         return Err(error);
     }
-    if let Err(error) = lock.write_symref(name, Some(LogEntry { old: tip, new: tip, who: &who, message: &message })) {
+    let moved = super::failpoint("create:head")
+        .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))
+        .and_then(|()| lock.write_symref(name, Some(LogEntry { old: tip, new: tip, who: &who, message: &message })));
+    if let Err(error) = moved {
         ended(&mut hooks, "aborted", &line);
         undo(&repo);
         return Err(error);
@@ -362,15 +391,26 @@ pub fn delete_branch(
     }
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
+    // the settings are read and `config.lock` taken before the branch goes: a config that cannot be edited stops the
+    // delete with nothing changed, and nobody can change it between the two steps
+    let config = config_text::ConfigEdit::begin(&location.common_directory, OP)?;
+    let without = config_text::remove_branch_sections(config.text(), name);
+    super::failpoint("delete:ref").map_err(|e| git_error(format!("fatal: cannot remove the ref: {e}"), 128))?;
     drop_ref(&repo, &mut hooks, &branch_ref(name), tip, OP, cancel)?;
     // the branch is gone; its settings go with it. A failure here leaves settings of a branch that no longer exists.
-    config_text::edit_config(&location.common_directory, OP, |text| config_text::remove_branch_sections(text, name))
-        .map_err(|e| {
-            super::partial_error(
-                OP,
-                format!("The branch '{name}' was deleted (it was {tip}), but its settings could not be removed: {e}"),
-            )
-        })?;
+    if let Some(text) = without {
+        super::failpoint("delete:config")
+            .map_err(|e| git_error(format!("fatal: cannot write config.lock: {e}"), 128))
+            .and_then(|()| config.commit(&text))
+            .map_err(|e| {
+                super::partial_error(
+                    OP,
+                    format!(
+                        "The branch '{name}' was deleted (it was {tip}), but its settings could not be removed: {e}"
+                    ),
+                )
+            })?;
+    }
     Ok(BranchDeleted { name: name.to_string(), tip: tip.to_string() })
 }
 
@@ -384,23 +424,11 @@ fn admin_folder(repo: &Repository, place: &str) -> PathBuf {
     }
 }
 
-/// Re-points one worktree's HEAD from the old branch to the new one, under `HEAD.lock`, and logs it.
-#[allow(clippy::too_many_arguments)]
-fn repoint_head(
-    repo: &Repository,
-    place: &str,
-    old: &str,
-    new: &str,
-    tip: Oid,
-    who: &Ident,
-    message: &str,
-) -> Result<()> {
-    let admin = admin_folder(repo, place);
-    let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
-    let lock = HeadLock::take_in(&admin, "rename the branch", log_all)?;
-    lock.verify_symref(&branch_ref(old))?;
+/// Re-points one worktree's HEAD (its `HEAD.lock` already held) to the new name, and logs it.
+fn repoint_head(lock: HeadLock, is_own: bool, new: &str, tip: Oid, who: &Ident, message: &str) -> Result<()> {
+    super::failpoint("rename:head").map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))?;
     // The worktree Git runs in also logs the removal of the old name on its HEAD, before the new one.
-    if admin.components().eq(repo.path().components()) {
+    if is_own {
         lock.append_log(&LogEntry { old: tip, new: Oid::ZERO_SHA1, who, message });
     }
     // Git re-points each HEAD with a symbolic-ref update whose old value is unknown: zeros in every worktree's log
@@ -414,6 +442,52 @@ fn fold(name: &str) -> String {
 /// One name is a folder of the other (`x` and `x/y`): both cannot be loose files at once.
 fn names_conflict(a: &str, b: &str) -> bool {
     a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
+/// A reflog written to a file of its own before any ref changes, and moved into place when its ref exists. Dropped
+/// normally it removes itself; after a failure that left it as the only copy of a reflog, `keep` leaves it, and a
+/// process that dies leaves it too.
+struct StagedLog {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for StagedLog {
+    fn drop(&mut self) {
+        if !self.keep && !std::thread::panicking() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl StagedLog {
+    fn write(common: &Path, text: &[u8]) -> Result<StagedLog> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let folder = common.join("logs");
+        let path = folder.join(format!(
+            "sgd-reflog-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let io =
+            |e: std::io::Error| git_error(format!("fatal: cannot write the reflog: {e}; nothing was changed"), 128);
+        super::failpoint("rename:stage-log").map_err(io)?;
+        std::fs::create_dir_all(&folder).map_err(io)?;
+        std::fs::write(&path, text).map_err(io)?;
+        Ok(StagedLog { path, keep: false })
+    }
+
+    /// Moves it to `final_path`, replacing what is there.
+    fn install(&mut self, final_path: &Path) -> std::io::Result<()> {
+        super::failpoint("rename:install-log")?;
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        super::index_txn::rename_with_retry(&self.path, final_path, std::time::Duration::from_millis(300))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.keep = true; // it is the reflog now, and no longer ours to remove
+        Ok(())
+    }
 }
 
 /// `git branch --move <old> <new>`. See the module documentation for the order and the failure rules.
@@ -454,78 +528,153 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let message = format!("Branch: renamed {} to {}", branch_ref(old), branch_ref(new));
-    let _identity = ReflogIdentity::apply(&repo, &who)?;
     let (old_ref_name, new_ref) = (branch_ref(old), branch_ref(new));
-    let old_log_path = repo.commondir().join("logs").join(&old_ref_name);
-    let old_log: Vec<u8> = std::fs::read(&old_log_path).unwrap_or_default();
     let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
-    let _ = log_all;
 
-    // 1. the new name, create-only
-    if names_conflict(old, new) {
-        rename_through_a_temporary_name(&repo, &mut hooks, old, new, tip, &old_log, &message, cancel)?;
-    } else {
-        make_ref(&repo, &mut hooks, &new_ref, tip, &message, cancel)?;
+    // 0. Everything that can be refused is refused before a ref changes: the HEAD of every worktree that has the old
+    // name (each lock held until its HEAD is moved), `config.lock`, the new settings, the old reflog (one that cannot
+    // be read stops the rename; one that does not exist is empty) and the new reflog in a file of its own.
+    let mut head_locks: Vec<(HeadLock, bool)> = Vec::new();
+    for used in uses.iter().filter(|u| u.reason == "checked out") {
+        let admin = admin_folder(&repo, &used.place);
+        let lock = HeadLock::take_in(&admin, OP, log_all)?;
+        lock.verify_symref(&old_ref_name)?;
+        head_locks.push((lock, admin.components().eq(repo.path().components())));
     }
-    // its reflog is the old one, byte for byte, plus Git's rename entry
-    let new_log = repo.commondir().join("logs").join(&new_ref);
-    let rename_entry = now_line(tip, tip, &who, &message);
-    let mut text = old_log.clone();
-    text.extend_from_slice(rename_entry.as_bytes());
-    let written =
-        new_log.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&new_log, &text));
-    let both = |what: &str| {
-        git_error(
-            format!("error: the branch was copied to '{new}' but {what}; '{old}' is still there. Nothing was lost."),
-            128,
-        )
+    super::failpoint("rename:config-lock")
+        .map_err(|e| git_error(format!("fatal: unable to create config.lock: {e}"), 128))?;
+    let config = config_text::ConfigEdit::begin(&location.common_directory, OP)?;
+    let new_config = config_text::rename_branch_sections(config.text(), old, new);
+    let old_log_path = repo.commondir().join("logs").join(&old_ref_name);
+    let old_log: Vec<u8> = match std::fs::read(&old_log_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(git_error(
+                format!(
+                    "fatal: cannot read the reflog of '{old}' ({e}); the branch was not renamed and nothing was changed"
+                ),
+                128,
+            ));
+        }
     };
-    let undo_new = |repo: &Repository| {
+    // its reflog is the old one, byte for byte, plus Git's rename entry
+    let mut text = old_log.clone();
+    text.extend_from_slice(now_line(tip, tip, &who, &message).as_bytes());
+    let mut staged = StagedLog::write(repo.commondir(), &text)?;
+    cancel.check()?;
+
+    let new_log = repo.commondir().join("logs").join(&new_ref);
+    let conflict = names_conflict(old, new);
+    // what the caller is told when a step after the first ref change fails: what is really there
+    let mut old_gone = false;
+    let report = |old_gone: bool, what: &str| {
+        if old_gone {
+            git_error(
+                format!("error: the branch is now '{new}' ('{old}' is gone) but {what}. No commit was lost."),
+                128,
+            )
+        } else {
+            git_error(
+                format!(
+                    "error: the branch was copied to '{new}' but {what}; '{old}' is still there. Nothing was lost."
+                ),
+                128,
+            )
+        }
+    };
+    // undoing the copy is allowed only while the old name is still where it was
+    let undo_new = |repo: &Repository| -> bool {
+        if repo.find_reference(&old_ref_name).ok().and_then(|r| r.target()) != Some(tip) {
+            return false;
+        }
         let removed = refs::delete_ref(repo, &new_ref, tip, OP).is_ok();
         if removed {
             remove_log(repo, &new_ref);
         }
         removed
     };
-    if let Err(error) = written {
-        // nothing points at the new name yet: take it back
+
+    // 1. the new name
+    if conflict {
+        match rename_through_a_temporary_name(
+            &repo,
+            &mut hooks,
+            old,
+            new,
+            tip,
+            &who,
+            &old_log,
+            &message,
+            &mut staged,
+            cancel,
+        ) {
+            Ok(()) => old_gone = true,
+            Err(error) => return Err(error),
+        }
+    } else {
+        super::failpoint("rename:new-ref")
+            .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}; nothing was changed"), 128))?;
+        make_ref(&repo, &mut hooks, &new_ref, tip, &who, &message, cancel)?;
+    }
+    // Once the old name is gone the rename is driven to its end whatever a step reports: HEAD must name the branch that
+    // exists, so the reflog, the settings and each HEAD are all tried, and what failed is said at the end.
+    let mut problems: Vec<String> = Vec::new();
+    if let Err(error) = staged.install(&new_log) {
         let detail = format!("its reflog could not be written ({error})");
-        return Err(if undo_new(&repo) {
-            git_error(format!("fatal: cannot rename the branch: {detail}. Nothing was changed."), 128)
-        } else {
-            both(&detail)
-        });
+        if !old_gone {
+            return Err(if undo_new(&repo) {
+                git_error(format!("fatal: cannot rename the branch: {detail}. Nothing was changed."), 128)
+            } else {
+                report(false, &detail)
+            });
+        }
+        staged.keep = true;
+        problems.push(format!("{detail}; the reflog was kept in {}", staged.path.display()));
     }
 
     // 2. the branch's configuration
-    match config_text::edit_config(&location.common_directory, OP, |text| {
-        config_text::rename_branch_sections(text, old, new)
-    }) {
-        Ok(_) => {}
-        Err(error) => {
-            return Err(if undo_new(&repo) { error } else { both("its settings could not be copied") });
+    if let Some(edited) = new_config {
+        let committed = super::failpoint("rename:config")
+            .map_err(|e| git_error(format!("fatal: cannot write config.lock: {e}"), 128))
+            .and_then(|()| config.commit(&edited));
+        if let Err(error) = committed {
+            if !old_gone {
+                return Err(if undo_new(&repo) { error } else { report(false, "its settings could not be copied") });
+            }
+            problems.push(format!("its settings could not be copied ({error})"));
         }
+    } else {
+        drop(config);
     }
 
     // 3. every worktree that has the old name checked out
-    for used in uses.iter().filter(|u| u.reason == "checked out") {
-        if repoint_head(&repo, &used.place, old, new, tip, &who, &message).is_err() {
-            return Err(both(&format!("the working folder of {} could not be moved to it", used.place)));
+    for (lock, is_own) in head_locks {
+        if let Err(error) = repoint_head(lock, is_own, new, tip, &who, &message) {
+            if !old_gone {
+                return Err(report(false, &format!("the HEAD of a working folder could not be moved to it ({error})")));
+            }
+            problems.push(format!("the HEAD of a working folder could not be moved to it ({error})"));
         }
+    }
+    if !problems.is_empty() {
+        return Err(report(true, &problems.join("; ")));
     }
 
     // 4. the old name, only if it is still where it was (already gone when a temporary name was used)
-    if !names_conflict(old, new)
-        && let Err(error) = drop_ref(&repo, &mut hooks, &old_ref_name, tip, OP, cancel)
+    if !conflict
+        && let Err(error) = super::failpoint("rename:old-ref")
+            .map_err(|e| git_error(format!("fatal: cannot remove a ref: {e}"), 128))
+            .and_then(|()| drop_ref(&repo, &mut hooks, &old_ref_name, tip, OP, cancel))
     {
-        let _ = error;
-        return Err(both("the old name could not be removed"));
+        return Err(report(false, &format!("the old name could not be removed ({error})")));
     }
     Ok(())
 }
 
 /// `x` to `x/y` (or back): the loose ref of one is a file where the other needs a folder. The branch is kept as a
-/// temporary name while the old name goes and the new one is made, then the temporary name goes.
+/// temporary name while the old name goes and the new one is made, then the temporary name goes. Once the old name is
+/// gone the new one is never deleted again, whatever fails.
 #[allow(clippy::too_many_arguments)]
 fn rename_through_a_temporary_name(
     repo: &Repository,
@@ -533,8 +682,10 @@ fn rename_through_a_temporary_name(
     old: &str,
     new: &str,
     tip: Oid,
+    who: &Ident,
     old_log: &[u8],
     message: &str,
+    staged: &mut StagedLog,
     cancel: &Cancel,
 ) -> Result<()> {
     const OP: &str = "rename a branch";
@@ -542,30 +693,58 @@ fn rename_through_a_temporary_name(
         .map(|n| format!("refs/heads/sgd-renaming-{}-{n}", std::process::id()))
         .find(|name| repo.find_reference(name).is_err())
         .expect("an unused name");
-    repo.reference(&temporary, tip, false, message).map_err(|e| ref_error(OP, repo, &temporary, e))?;
+    super::failpoint("rename:temporary-ref").map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
+    identity::update_ref(repo, &temporary, tip, None, who, message).map_err(|e| ref_error(OP, repo, &temporary, e))?;
     let (old_ref, new_ref) = (branch_ref(old), branch_ref(new));
     let drop_temporary = |repo: &Repository| {
         if refs::delete_ref(repo, &temporary, tip, OP).is_ok() {
             remove_log(repo, &temporary);
         }
     };
-    if let Err(error) = drop_ref(repo, hooks, &old_ref, tip, OP, cancel) {
-        drop_temporary(repo);
-        return Err(error);
-    }
-    if let Err(error) = make_ref(repo, hooks, &new_ref, tip, message, cancel) {
-        // put the old name back
-        if repo.reference(&old_ref, tip, false, message).is_ok() {
-            let log = repo.commondir().join("logs").join(&old_ref);
-            let _ = log.parent().map(std::fs::create_dir_all);
-            let _ = std::fs::write(log, old_log);
+    let old_there = |repo: &Repository| repo.find_reference(&old_ref).ok().and_then(|r| r.target()) == Some(tip);
+    let step = super::failpoint("rename:old-ref")
+        .map_err(|e| git_error(format!("fatal: cannot remove a ref: {e}"), 128))
+        .and_then(|()| drop_ref(repo, hooks, &old_ref, tip, OP, cancel));
+    if let Err(error) = step {
+        if old_there(repo) {
             drop_temporary(repo);
             return Err(error);
         }
+        staged.keep = true;
         return Err(super::partial_error(
             OP,
             format!(
-                "The branch is now only under the name {temporary} (it was '{old}'); the new name could not be made: {error}"
+                "The branch is now only under the name {temporary} (it was '{old}'); it could not be completed: {error}. \
+                 Its reflog is kept in {}",
+                staged.path.display()
+            ),
+        ));
+    }
+    let made = super::failpoint("rename:new-ref")
+        .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))
+        .and_then(|()| make_ref(repo, hooks, &new_ref, tip, who, message, cancel));
+    if let Err(error) = made {
+        // put the old name back, with its reflog, byte for byte
+        let back = identity::update_ref(repo, &old_ref, tip, None, who, message)
+            .map_err(|e| e.message().to_string())
+            .and_then(|()| {
+                let log = repo.commondir().join("logs").join(&old_ref);
+                log.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&log, old_log))
+                    .map_err(|e| e.to_string())
+            });
+        if back.is_ok() {
+            drop_temporary(repo);
+            return Err(error);
+        }
+        staged.keep = true;
+        return Err(super::partial_error(
+            OP,
+            format!(
+                "The branch is now only under the name {temporary} (it was '{old}'); the new name could not be made \
+                 ({error}) and the old one could not be put back. Its reflog is kept in {}",
+                staged.path.display()
             ),
         ));
     }
@@ -748,11 +927,14 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let changes: Vec<Change> = checkout_guards::changes(&repo, old_tree.as_ref(), &new_tree)?;
     guards::refuse_attribute_files_naming_filters(&repo, &changes)?;
     guards::refuse_filtered_switch(git, &repo, &repo.index().map_err(|e| super::fatal(&e))?, OP, &changes)?;
+    guards::refuse_changed_conversion_rules(git, &repo, &repo.index().map_err(|e| super::fatal(&e))?, OP, &changes)?;
     drop((new_tree, old_tree, new_commit, old_commit));
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
     checkout_guards::refuse_submodule_removal(&workdir, &changes)?;
     let settings = Settings::read(&repo);
     checkout_guards::refuse_case_collisions(&workdir, settings.ignorecase, &changes)?;
+    // the proof, a first time before anything is announced or locked: a refusal here costs nothing
+    worktree_guard::prove(git, location, &repo, &repo.index().map_err(|e| super::fatal(&e))?, &changes, OP)?;
     cancel.check()?;
 
     // HEAD is locked first and checked: from here on nobody can move it, and a failure to move it later is not a surprise.
@@ -781,17 +963,66 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     if let Err(error) = checkout_guards::refuse_unmerged(&txn.index)
         .and_then(|()| checkout_guards::refuse_staged_changes(&txn.index, &changes))
         .and_then(|()| guards::refuse_filtered_switch(git, &txn.repo, &txn.index, OP, &changes))
+        .and_then(|()| guards::refuse_changed_conversion_rules(git, &txn.repo, &txn.index, OP, &changes))
     {
         return Err(stop(&mut hooks, error));
     }
+    // and again under the index lock, directly before the checkout: this is the proof that counts
+    let proof = match worktree_guard::prove(git, location, &txn.repo, &txn.index, &changes, OP) {
+        Ok(proof) => proof,
+        Err(error) => return Err(stop(&mut hooks, error)),
+    };
     let object = match txn.repo.find_commit(target_id) {
         Ok(object) => object,
         Err(error) => return Err(stop(&mut hooks, super::fatal(&error))),
     };
+    // The branch of a remote-only name is made before any file changes, so that a refusal or a failure of the checkout
+    // takes it back and a second switch has nothing left to do but the files.
+    let before_config = std::fs::read_to_string(location.common_directory.join("config")).ok();
+    let mut made_branch = false;
+    if let Target::Remote { id, tracking_ref, remote, merge } = &target {
+        let made = (|| -> Result<()> {
+            super::failpoint("switch:branch-ref")
+                .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
+            identity::update_ref(
+                &repo,
+                &branch_ref(name),
+                *id,
+                None,
+                &who,
+                &format!("branch: Created from {tracking_ref}"),
+            )
+            .map_err(|e| ref_error(OP, &repo, &branch_ref(name), e))?;
+            made_branch = true;
+            super::failpoint("switch:upstream")
+                .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))?;
+            set_upstream(location, name, remote, merge)
+        })();
+        if let Err(error) = made {
+            if made_branch {
+                take_back_branch(&repo, location, name, *id, &before_config, OP);
+            }
+            return Err(stop(&mut hooks, error));
+        }
+    }
+    let take_back = || {
+        if made_branch {
+            take_back_branch(&repo, location, name, target_id, &before_config, OP);
+        }
+    };
     let conflicts = std::cell::RefCell::new(Vec::<String>::new());
-    let checked_out = {
+    // only the paths the move writes or removes, and not those whose index entry already is the target's (Git leaves
+    // their working files alone); an empty list must not become "everything"
+    let to_write: Vec<&Change> = changes.iter().filter(|c| !proof.skip.contains(&c.path)).collect();
+    let checked_out = if to_write.is_empty() {
+        Ok(())
+    } else {
         let mut options = git2::build::CheckoutBuilder::new();
         options.safe();
+        options.disable_pathspec_match(true);
+        for change in &to_write {
+            options.path(&change.path);
+        }
         options.notify_on(git2::CheckoutNotificationType::CONFLICT);
         options.notify(|_, path, _, _, _| {
             if let Some(path) = path {
@@ -808,13 +1039,14 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
             OP,
             format!(
                 "Some files already belong to '{name}', but the branch you are on ('{old_label}') and the saved \
-                 index were not changed. Cause: {cause}. Fix that and switch again (the files that were written are \
-                 recognised), or switch back."
+                 index were not changed. Cause: {cause}. Fix that and switch again: the files that were written are \
+                 recognised."
             ),
         )
     };
     if let Err(error) = checked_out {
         let found = std::mem::take(&mut *conflicts.borrow_mut());
+        take_back();
         let refusal = if error.code() == ErrorCode::Conflict {
             // libgit2 checks everything before it writes anything: nothing changed
             checkout_conflict(found, &error)
@@ -823,9 +1055,18 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         };
         return Err(stop(&mut hooks, refusal));
     }
+    let wrong = worktree_guard::verify_written(&txn.repo, &txn.index, &changes, &proof.skip);
+    if !wrong.is_empty() {
+        take_back();
+        return Err(stop(
+            &mut hooks,
+            halfway(format!("what was written is not what the target says: {}", wrong.join("; "))),
+        ));
+    }
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {
+            take_back();
             return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
         }
     };
@@ -843,26 +1084,15 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
             ),
         )
     };
-    if let Target::Remote { id, tracking_ref, remote, merge } = &target {
-        let _identity = match ReflogIdentity::apply(&repo, &who) {
-            Ok(identity) => identity,
-            Err(error) => return Err(stop(&mut hooks, moved_to(error.to_string()))),
-        };
-        let created = repo.reference(&branch_ref(name), *id, false, &format!("branch: Created from {tracking_ref}"));
-        if let Err(error) = created {
-            return Err(stop(&mut hooks, moved_to(error.message().to_string())));
-        }
-        if let Err(error) = set_upstream(location, name, remote, merge) {
-            return Err(stop(
-                &mut hooks,
-                moved_to(format!("the branch was made but its upstream could not be set ({error})")),
-            ));
-        }
+    if matches!(target, Target::Remote { .. }) {
         ended(&mut hooks, "committed", &lines[0]);
     }
     let message = format!("checkout: moving from {old_label} to {name}");
     let entry = LogEntry { old: head.commit().unwrap_or(Oid::ZERO_SHA1), new: target_id, who: &who, message: &message };
-    if let Err(error) = lock.write_symref(name, Some(entry)) {
+    let moved = super::failpoint("switch:head")
+        .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))
+        .and_then(|()| lock.write_symref(name, Some(entry)));
+    if let Err(error) = moved {
         return Err(stop(&mut hooks, moved_to(error.to_string())));
     }
     ended(&mut hooks, "committed", lines.last().expect("the HEAD line"));

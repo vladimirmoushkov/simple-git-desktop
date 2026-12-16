@@ -25,7 +25,7 @@
 use super::guards::{self, comment_char};
 use super::head::HeadLock;
 use super::hooks::{HookRun, HookSet, Strength};
-use super::identity::{self, Ident, ReflogIdentity, Role};
+use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
 use crate::model::{Identity, RepositoryLocation};
@@ -274,7 +274,6 @@ pub fn commit(
         HeadState::Branch { name, target } => (format!("refs/heads/{name}"), *target),
         HeadState::Detached(id) => ("HEAD".to_string(), Some(*id)),
     };
-    let _identity = ReflogIdentity::apply(&repo, &committer_id)?;
     // Git lists HEAD first (its old value unknown, shown as zeros) when HEAD is on the branch being updated.
     let line = match &head {
         HeadState::Branch { .. } => {
@@ -302,13 +301,10 @@ pub fn commit(
     let updated = match (&head, old) {
         (HeadState::Branch { .. }, _) => HeadLock::take(&repo, "commit").and_then(|lock| {
             lock.verify(&head)?;
-            Ok(match old {
-                Some(old) => repo.reference_matching(&ref_name, new_id, true, old, &reflog).map(drop),
-                None => repo.reference(&ref_name, new_id, false, &reflog).map(drop),
-            })
+            Ok(identity::update_ref(&repo, &ref_name, new_id, old, &committer_id, &reflog))
         }),
         (HeadState::Detached(_), Some(old)) => {
-            Ok(repo.reference_matching(&ref_name, new_id, true, old, &reflog).map(drop))
+            Ok(identity::update_ref(&repo, &ref_name, new_id, Some(old), &committer_id, &reflog))
         }
         (HeadState::Detached(_), None) => Err(moved("HEAD")),
     };

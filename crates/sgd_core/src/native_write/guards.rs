@@ -408,6 +408,116 @@ fn refuse_named(operation: &str, found: &[String]) -> Result<()> {
     ))
 }
 
+/// The attributes that change how a file's bytes come out on the disk.
+const CONVERSION_RULES: [&str; 6] = ["text", "eol", "crlf", "ident", "filter", "working-tree-encoding"];
+
+/// The four that libgit2 itself applies (it runs no filter driver and no encoding).
+const LIBGIT2_APPLIES: [&str; 4] = ["text", "eol", "crlf", "ident"];
+
+fn same_setting(setting: &Setting, value: &git2::AttrValue<'_>) -> bool {
+    match (setting, value) {
+        (Setting::Set, git2::AttrValue::True) | (Setting::Unset, git2::AttrValue::False) => true,
+        (Setting::Unspecified, git2::AttrValue::Unspecified) => true,
+        (Setting::Value(a), git2::AttrValue::String(b)) => a == b,
+        (Setting::Value(a), git2::AttrValue::Bytes(b)) => a.as_bytes() == *b,
+        _ => false,
+    }
+}
+
+/// A switch that would write, replace or remove files with conversion rules that libgit2 and Git read differently.
+///
+/// libgit2 converts the files it writes (and compares the files it replaces) by `text`, `eol`, `crlf` and `ident`, read
+/// with the flags its checkout uses: the working `.gitattributes` first, then the index, from the files as they are
+/// now. Git reads the target's rules, index first. Where they differ the bytes on the disk come out wrong, so:
+/// - a file the move writes is refused when its rules change between the branches, or when libgit2's answer is not the
+///   matcher's answer for the target (quoted patterns, `!` lines, an unstaged working rule, a rule that arrives with
+///   the target);
+/// - a file the move replaces or removes is refused when libgit2's answer is not the matcher's answer for the rules of
+///   the branch being left, because a wrong conversion makes a changed file look unchanged.
+///
+/// Refused until the switch writes files with the shared converter.
+pub(crate) fn refuse_changed_conversion_rules(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    operation: &str,
+    changes: &[Change],
+) -> Result<()> {
+    let regular = |entry: Option<(Oid, u32)>| entry.is_some_and(|(_, mode)| mode & 0o170000 == 0o100000);
+    let target = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    // libgit2 writes by what the index says now, before the move updates it
+    let current = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    // Git reads the files it compares (status, a clean check) file first
+    let leaving = FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?;
+    let after = IndexView::after_switch(repo, index, changes);
+    let now = IndexView::new(repo, index);
+    let libgit2_says = |path: &str, name: &str| -> Result<git2::AttrValue<'_>> {
+        let raw = repo
+            .get_attr_bytes(Path::new(path), name, git2::AttrCheckFlags::FILE_THEN_INDEX)
+            .map_err(|e| super::fatal(&e))?;
+        Ok(git2::AttrValue::from_bytes(raw))
+    };
+    let mut changed: Vec<&str> = Vec::new();
+    let mut misread: Vec<String> = Vec::new();
+    for change in changes {
+        if regular(change.new) {
+            let wanted = target.attributes.resolve(&change.path, &after).map_err(|d| undecided(operation, &d))?;
+            let have = current.attributes.resolve(&change.path, &now).map_err(|d| undecided(operation, &d))?;
+            if CONVERSION_RULES.iter().any(|name| wanted.get(name) != have.get(name)) {
+                changed.push(change.path.as_str());
+            }
+            for name in LIBGIT2_APPLIES {
+                if !same_setting(&wanted.get(name), &libgit2_says(&change.path, name)?) {
+                    misread.push(format!("{} ({name})", change.path));
+                    break;
+                }
+            }
+        }
+        if regular(change.old) {
+            let kept = leaving.attributes.resolve(&change.path, &now).map_err(|d| undecided(operation, &d))?;
+            for name in LIBGIT2_APPLIES {
+                if !same_setting(&kept.get(name), &libgit2_says(&change.path, name)?) {
+                    misread.push(format!("{} ({name})", change.path));
+                    break;
+                }
+            }
+        }
+    }
+    let list = |paths: Vec<&str>| {
+        format!(
+            "{}{}",
+            paths.iter().take(3).copied().collect::<Vec<_>>().join(", "),
+            if paths.len() > 3 { ", ..." } else { "" }
+        )
+    };
+    if !changed.is_empty() {
+        return Err(unsupported_error(
+            operation.to_string(),
+            format!(
+                "the branch you are switching to has other line-ending or conversion rules (text, eol, ident, filter) \
+                 for {} {}: {}; files would be written by the old rules; nothing was changed",
+                changed.len(),
+                if changed.len() == 1 { "file" } else { "files" },
+                list(changed)
+            ),
+        ));
+    }
+    if !misread.is_empty() {
+        let shown: Vec<&str> = misread.iter().map(String::as_str).collect();
+        return Err(unsupported_error(
+            operation.to_string(),
+            format!(
+                "libgit2 and Git read the line-ending rules (text, eol, crlf, ident) of {} {} differently: {}; the \
+                 bytes on the disk would come out wrong; nothing was changed",
+                misread.len(),
+                if misread.len() == 1 { "file" } else { "files" },
+                list(shown)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Staging: refuses when one of `paths` has a `filter` or a `working-tree-encoding`, read the way `git add` reads
 /// attributes (the working file first, then the index, here the one under the lock).
 pub(crate) fn refuse_filtered_staging(

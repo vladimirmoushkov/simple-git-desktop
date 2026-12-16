@@ -252,6 +252,35 @@ fn unstaging_keeps_the_assume_unchanged_and_skip_worktree_flags() {
     }
 }
 
+/// M3, the other half: an entry that already equals HEAD keeps its flags and its stat data (Git's `update_some` leaves it
+/// alone), and a skip-worktree entry like that, named alone, "did not match".
+#[test]
+fn unstaging_an_entry_equal_to_head_leaves_it_alone() {
+    let rig = Rig::based("g2_skip_equal");
+    rig.both(|d| {
+        write(d, "d/x.txt", "x\n");
+        write(d, "d/y.txt", "y\n");
+        write(d, "z.txt", "z\n");
+        write(d, "w.txt", "w\n");
+    });
+    rig.commit_all("d", T0 + 1000);
+    rig.both(|d| {
+        git_ok(d, &["update-index", "--skip-worktree", "d/x.txt"]);
+        git_ok(d, &["update-index", "--assume-unchanged", "d/y.txt"]);
+        write(d, "w.txt", "w2\n");
+        git_ok(d, &["add", "w.txt"]);
+    });
+    let alone = rig.unstage("a skip-worktree entry equal to HEAD, alone", &["d/x.txt"]);
+    assert!(matches!(&alone, Outcome::Git { code: 1, message } if message.contains("did not match")), "{alone:?}");
+    assert_eq!(rig.unstage("an assume-unchanged entry equal to HEAD", &["d/y.txt"]), Outcome::Done);
+    assert_eq!(rig.unstage("a plain entry equal to HEAD", &["z.txt"]), Outcome::Done);
+    let mixed = rig.unstage("a skip-worktree entry equal to HEAD and a staged change", &["d/x.txt", "w.txt"]);
+    assert!(matches!(&mixed, Outcome::Git { code: 1, .. }), "{mixed:?}");
+    assert_eq!(rig.unstage("the folder holding both flags", &["d"]), Outcome::Done);
+    let flags = git_ok(&rig.pair.native, &["ls-files", "-v"]);
+    assert!(flags.contains("S d/x.txt") && flags.contains("h d/y.txt"), "{flags}");
+}
+
 /// L1: a path inside a submodule or another repository.
 #[test]
 fn paths_inside_a_submodule_or_another_repository() {

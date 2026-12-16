@@ -1028,6 +1028,12 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
 // ------------------------------------------------------------------------------------------------ unstage
 
 /// The blobs and pointers of HEAD's tree at `path` (a file, or everything below a folder): `(path, mode, id)`.
+/// Whether the index holds exactly one entry for `name`, at stage 0, with HEAD's mode and id.
+fn equals_head(index: &Index, name: &str, mode: u32, id: git2::Oid) -> bool {
+    let named = entries_named(index, name);
+    named.len() == 1 && entry_stage(&named[0]) == 0 && named[0].mode == mode && named[0].id == id
+}
+
 fn tree_entries_at(repo: &Repository, tree: &git2::Tree<'_>, path: &str) -> Result<Vec<(String, u32, git2::Oid)>> {
     let found = match tree.get_path(Path::new(path)) {
         Ok(found) => found,
@@ -1095,7 +1101,13 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
                 let from_head = tree_entries_at(&txn.repo, tree, path)?;
                 // Git does not match a skip-worktree entry that HEAD lacks (it has no file to compare): "did not match".
                 let names: Vec<String> = names.into_iter().filter(|name| !is_skip_worktree(&txn.index, name)).collect();
-                planned.push((path.clone(), names, from_head.is_empty()));
+                // Git's `update_some` leaves an entry that already equals HEAD's alone (flags and stat data stay), and a
+                // pathspec only such skip-worktree entries match did not match anything.
+                let only_sparse_equals = !from_head.is_empty()
+                    && from_head.iter().all(|(name, mode, id)| {
+                        is_skip_worktree(&txn.index, name) && equals_head(&txn.index, name, *mode, *id)
+                    });
+                planned.push((path.clone(), names, from_head.is_empty() || only_sparse_equals));
                 restore.extend(from_head);
             }
         }
@@ -1137,11 +1149,16 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
             txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;
         }
     }
+    let mut restored_entries: Vec<IndexEntry> = Vec::with_capacity(restore.len());
     for (name, mode, id) in &restore {
         remove.remove(name);
-        let entry = zero_entry(name, *mode, *id);
-        txn.index.add(&entry).map_err(|e| super::fatal(&e))?;
+        if equals_head(&txn.index, name, *mode, *id) {
+            continue;
+        }
+        restored_entries.push(zero_entry(name, *mode, *id));
     }
+    // HEAD's tree names these ids: they exist, and the index need not look each one up
+    txn.add_trusted(&restored_entries).map_err(|e| super::fatal(&e))?;
     phase("entries restored");
     for name in &remove {
         txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;

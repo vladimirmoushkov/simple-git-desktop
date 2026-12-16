@@ -400,6 +400,31 @@ impl IndexTxn {
         Ok(())
     }
 
+    /// Enters `entries` (ids that are known to be in the object store, such as the entries of HEAD's tree) in the index
+    /// as they are. `Index::add` of an index that belongs to a repository looks each id up in the object store
+    /// (libgit2's `git_object__is_valid`), which reads a loose object's header and costs about a millisecond a file; an
+    /// index with no repository does not look. So many entries go through a second handle on the private copy: the
+    /// edits so far are written to it, the entries are added there, and this handle reads it again. Without
+    /// `core.ignorecase` only (an index with no repository compares names exactly), and not for a handful of entries.
+    pub fn add_trusted(&mut self, entries: &[IndexEntry]) -> Result<(), Error> {
+        if entries.len() < 64 || self.settings.ignorecase {
+            for entry in entries {
+                self.index.add(entry)?;
+            }
+            return Ok(());
+        }
+        self.index.write()?;
+        let mut plain = Index::open(&self.guard.work)?;
+        for entry in entries {
+            plain.add(entry)?;
+        }
+        plain.write()?;
+        drop(plain);
+        self.index.read(true)?;
+        self.fold = None;
+        Ok(())
+    }
+
     /// Only `Index::add_path`: what an index with no settings does by itself (the negative control of the tests).
     pub fn stage_raw(&mut self, relative: &str) -> Result<(), Error> {
         self.index.add_path(Path::new(relative))

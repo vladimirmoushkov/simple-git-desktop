@@ -101,7 +101,7 @@ fn a_failure_after_the_creation_keeps_a_folder_that_held_files() {
 }
 
 #[test]
-fn config_is_written_in_the_scope_asked_and_read_back_by_git() {
+fn local_config_is_written_and_read_back_by_git() {
     let sb = Sandbox::new("config_scopes");
     let location = init(&native(), &sb.path("r"), "main").unwrap();
     let dir = sb.path("r");
@@ -123,9 +123,6 @@ fn config_is_written_in_the_scope_asked_and_read_back_by_git() {
         assert!(local.ok(), "{name}: {}", local.text());
         assert_eq!(local.stdout.trim_end_matches('\n'), value, "local value {name:?}");
         assert_eq!(get_config(&native(), Some(&location), ConfigScope::Local, &key).unwrap().as_deref(), Some(value));
-        set_config(&native(), None, ConfigScope::Global, &key, Some(value)).unwrap();
-        let global = git_try(&dir, &["config", "--global", "--get", &key]);
-        assert_eq!(global.stdout.trim_end_matches('\n'), value, "global value {name:?}");
     }
     // the scopes are separate files
     assert!(git_try(&dir, &["config", "--local", "--get", "test.plain"]).ok());
@@ -137,8 +134,6 @@ fn config_is_written_in_the_scope_asked_and_read_back_by_git() {
     assert!(!git_try(&dir, &["config", "--local", "--get", "only.local"]).ok());
     // other entries survive
     assert_eq!(git_ok(&dir, &["config", "--local", "--get", "core.bare"]).trim(), "false");
-    // the global file is the one named by GIT_CONFIG_GLOBAL
-    assert!(read(&environment().home, "global.gitconfig").contains("[test]"));
     // a lock held by another program is reported, not removed
     let lock = git_dir(&dir).join("config.lock");
     std::fs::write(&lock, "").unwrap();

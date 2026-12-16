@@ -266,6 +266,18 @@ impl IndexTxn {
         self.fold.as_mut().unwrap()
     }
 
+    /// Stage `paths` of the working tree the way `git add` does, after refusing (by name, with nothing staged) any
+    /// path that has a `filter` or a `working-tree-encoding`: a clean filter such as Git LFS's must run, and it does
+    /// not here. This is the entry point for a caller that stages files from the working folder; [`IndexTxn::stage`]
+    /// itself does not look at attributes.
+    pub fn stage_paths(&mut self, git: &crate::Git, operation: &str, paths: &[&str]) -> anyhow::Result<()> {
+        super::guards::refuse_filtered_staging(git, &self.repo, &self.index, operation, paths)?;
+        for path in paths {
+            self.stage(path).map_err(|error| super::fatal(&error))?;
+        }
+        Ok(())
+    }
+
     /// Stage a path of the working tree the way `git add` does.
     pub fn stage(&mut self, relative: &str) -> Result<(), Error> {
         let existing = self.existing(relative);

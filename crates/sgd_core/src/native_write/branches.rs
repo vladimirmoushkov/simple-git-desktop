@@ -746,8 +746,8 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let old_commit = head.commit().and_then(|id| repo.find_commit(id).ok());
     let old_tree = old_commit.as_ref().and_then(|c| c.tree().ok());
     let changes: Vec<Change> = checkout_guards::changes(&repo, old_tree.as_ref(), &new_tree)?;
-    let paths = guards::switch_paths(&repo, &changes)?;
-    guards::refuse_filtered(&repo, OP, &paths)?;
+    guards::refuse_attribute_files_naming_filters(&repo, &changes)?;
+    guards::refuse_filtered_switch(git, &repo, &repo.index().map_err(|e| super::fatal(&e))?, OP, &changes)?;
     drop((new_tree, old_tree, new_commit, old_commit));
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
     checkout_guards::refuse_submodule_removal(&workdir, &changes)?;
@@ -780,6 +780,7 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     };
     if let Err(error) = checkout_guards::refuse_unmerged(&txn.index)
         .and_then(|()| checkout_guards::refuse_staged_changes(&txn.index, &changes))
+        .and_then(|()| guards::refuse_filtered_switch(git, &txn.repo, &txn.index, OP, &changes))
     {
         return Err(stop(&mut hooks, error));
     }

@@ -10,6 +10,7 @@
 
 use crate::Git;
 use crate::network_error::refused;
+use crate::process::git_error;
 use anyhow::Result;
 use git2::Config;
 use std::path::{Path, PathBuf};
@@ -152,8 +153,16 @@ fn protocol_name(url: &str) -> String {
 
 /// `protocol.allow`, `protocol.<name>.allow` and `GIT_PROTOCOL_FROM_USER` for an address: the engine only has to know
 /// when Git would refuse it (`never`, or `user` with the variable at 0). The defaults: http, https, git, ssh and file
-/// are always allowed, `ext` never, anything else only when the person asked for it.
+/// are always allowed (`file` as `user`: the person's own request, not a submodule's), `ext` never, anything else only
+/// when the person asked for it.
 pub(crate) fn check_protocol_allowed(git: &Git, config: &Config, url: &str) -> Result<()> {
+    check_protocol_allowed_as(git, config, url, None)
+}
+
+/// `check_protocol_allowed` for a request that is not the person's own: a submodule's clone runs with
+/// `GIT_PROTOCOL_FROM_USER=0` (`from_user: Some(false)`), so `protocol.file.allow=user` (Git's default for `file`)
+/// refuses a local address there. `None` reads the variable as Git does.
+pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, from_user: Option<bool>) -> Result<()> {
     // a remote helper is refused as a whole by `check_remote`, with the better explanation
     if is_remote_helper(url) {
         return Ok(());
@@ -169,14 +178,15 @@ pub(crate) fn check_protocol_allowed(git: &Git, config: &Config, url: &str) -> R
         Some((setting, value)) => (setting, value.to_ascii_lowercase()),
         None => {
             let default = match name.as_str() {
-                "http" | "https" | "git" | "ssh" | "file" => "always",
+                "http" | "https" | "git" | "ssh" => "always",
                 "ext" => "never",
                 _ => "user",
             };
             (specific.clone(), default.to_string())
         }
     };
-    let from_user = git.variable("GIT_PROTOCOL_FROM_USER").is_none_or(|value| value != "0");
+    let from_user =
+        from_user.unwrap_or_else(|| git.variable("GIT_PROTOCOL_FROM_USER").is_none_or(|value| value != "0"));
     let allowed = match value.as_str() {
         "always" => true,
         "never" => false,
@@ -265,6 +275,15 @@ pub(crate) fn is_http(url: &str) -> bool {
 
 /// Checks the settings that apply to a connection to `url` and returns what can be honoured.
 pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<RemoteSettings> {
+    if crate::transport::address_has_no_host(url) {
+        return Err(git_error(
+            format!(
+                "fatal: The address {} has no host name. Enter an address such as https://example.com/owner/repo.git.",
+                crate::network_conn::anonymize_url(url)
+            ),
+            128,
+        ));
+    }
     if is_remote_helper(url) {
         return Err(refused(
             "remote helper",

@@ -13,7 +13,7 @@ The Rust edition needs no Git installation and no .NET runtime, and uses the sam
 
 ## Windows
 
-**Requires** Windows 10 or 11 (x64). No Git installation is needed.
+**Requires** Windows 10 or 11 (x64). No Git installation is needed, except for repository hooks: on Windows they are shell scripts that run with the `sh` of Git for Windows, so a repository that has hooks needs it.
 
 ### Installer (`.msi`)
 

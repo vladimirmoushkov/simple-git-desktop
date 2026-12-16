@@ -9,3 +9,5 @@ packaging/linux/simple-git-desktop text eol=lf
 *.bmp binary
 # The vendored libgit2-sys keeps the bytes of the published crate, so that its patch stays an exact diff.
 third_party/libgit2-sys/** -text
+# The vendored git2 keeps the bytes of the published crate, so that its patch stays an exact diff.
+third_party/git2/** -text

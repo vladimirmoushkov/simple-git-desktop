@@ -294,6 +294,22 @@ GIT_EXTERN(int) git_credential_ssh_key_from_agent(
 	const char *username);
 
 /**
+ * Simple Git Desktop: like `git_credential_ssh_key_from_agent`, but only the
+ * agent's key whose public half is `publickey` (base64, the second field of a
+ * .pub file) is offered. If the agent holds no such key the authentication
+ * fails with the message "no key of the ssh agent matches the public key".
+ *
+ * @param out The newly created credential object.
+ * @param username username to use to authenticate
+ * @param publickey the base64 text of the public key to match
+ * @return 0 for success or an error code for failure
+ */
+GIT_EXTERN(int) git_credential_ssh_key_from_agent_matching(
+	git_credential **out,
+	const char *username,
+	const char *publickey);
+
+/**
  * Callback for credential signing.
  *
  * @param session the libssh2 session

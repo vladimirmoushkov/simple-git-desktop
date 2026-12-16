@@ -1,0 +1,14 @@
+# The packages the SSH fixture servers of the network tests need (crates/sgd_core/tests/native_transport/ssh_server.py and
+# ssh_agent.py import paramiko), pinned to the versions the tests were run with. Only the "Network tests with the fixture
+# servers" job of .github/workflows/rust.yml installs them, and only on Windows, where the three test files run.
+#
+# TODO (open): add `--hash=sha256:...` for every wheel of each package and install with --require-hashes. The hashes
+# come from PyPI (`pip hash` of each downloaded wheel, or `pip-compile --generate-hashes`); the lane that wrote this file
+# may not download anything, so they are not here yet.
+paramiko==5.0.0
+bcrypt==5.0.0
+cryptography==46.0.5
+invoke==3.0.3
+PyNaCl==1.6.2
+cffi==2.0.0
+pycparser==3.0

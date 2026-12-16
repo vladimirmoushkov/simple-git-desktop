@@ -17,11 +17,16 @@ Part 1: components that are not crates, and source code
 * libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the
   libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,
   under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the
-  published libgit2-sys release with small changes to six files of libgit2 (sysdir.c: no look-up of a
+  published libgit2-sys release with small changes to nine files of libgit2 (sysdir.c: no look-up of a
   Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and
   timeouts;
-  config.c and config_file.c: no crash on a setting without a value); the changed source is
+  config.c and config_file.c: no crash on a setting without a value; transports/credential.c, ssh_libssh2.c and
+  include/git2/credential.h: the SSH agent's key that a public key file names); the changed source is
   that folder, and its README has the diffs.
+* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.21.0 with changes to five source
+  files (remote.rs, remote_callbacks.rs, repo.rs: text from a server that is not UTF-8 no longer ends the
+  program; util.rs: nor does a file name that is not UTF-8 in a checkout callback; cred.rs: the SSH agent's key that a public key file names). The changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files
+  are unchanged.
 * Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,
   BoringSSL code in ring): covered by the licence files of those crates, in part 3.
 
@@ -186,7 +191,7 @@ getrandom 0.3.4: MIT OR Apache-2.0  =>  MIT
 getrandom 0.4.1: MIT OR Apache-2.0  =>  MIT
 gif 0.14.2: MIT OR Apache-2.0  =>  MIT
 gimli 0.32.3: MIT OR Apache-2.0  =>  MIT  [Linux, macOS only]
-git2 0.21.0: MIT OR Apache-2.0  =>  MIT
+git2 0.21.0: MIT OR Apache-2.0  =>  MIT  [source: third_party/git2 in the repository: the crates.io release with the changes its README.md (libgit2-sys) or PATCHED.md (git2) lists]
 glow 0.18.0: MIT OR Apache-2.0 OR Zlib  =>  MIT  [Linux only]
 gpu-allocator 0.28.0: MIT OR Apache-2.0  =>  MIT  [Linux only]
 gpui 0.2.2: Apache-2.0  [source: https://github.com/zed-industries/gpui @ 72729192ef]
@@ -250,7 +255,7 @@ kurbo 0.13.1: Apache-2.0 OR MIT  =>  MIT
 lazy_static 1.5.0: MIT OR Apache-2.0  =>  MIT  [Linux, macOS only]
 lebe 0.5.3: BSD-3-Clause
 libc 0.2.186: MIT OR Apache-2.0  =>  MIT
-libgit2-sys 0.18.8+1.9.7: MIT OR Apache-2.0  =>  MIT  (includes libgit2: GPL-2.0 with the linking exception, and the licences of the libraries it bundles)  [source: third_party/libgit2-sys in the repository: the crates.io release with the changes its README lists]
+libgit2-sys 0.18.8+1.9.7: MIT OR Apache-2.0  =>  MIT  (includes libgit2: GPL-2.0 with the linking exception, and the licences of the libraries it bundles)  [source: third_party/libgit2-sys in the repository: the crates.io release with the changes its README.md (libgit2-sys) or PATCHED.md (git2) lists]
 libloading 0.8.9: ISC  [Linux only]
 libm 0.2.16: MIT
 libssh2-sys 0.3.4: MIT OR Apache-2.0  =>  MIT  (includes libssh2 (BSD-3-Clause))

@@ -33,7 +33,7 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<()> {
-        self.fetch_flavoured(location, Flavour::Plain, cancel, authentication)
+        self.fetch_flavoured(location, Flavour::Plain, cancel, authentication).map(|_| ())
     }
 
     /// Fetch with progress (C#: `FetchAsync(repository, progress, token, authentication)`).
@@ -44,6 +44,18 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<()> {
+        self.fetch_flavoured(location, Flavour::Tracked(progress), cancel, authentication).map(|_| ())
+    }
+
+    /// Fetch with progress that also says what it left out: the lines of a notice to show beside the result (references
+    /// whose names are not text cannot be written and are not fetched). Empty where a Git program fetched.
+    pub fn fetch_noticing(
+        &self,
+        location: &RepositoryLocation,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
         self.fetch_flavoured(location, Flavour::Tracked(progress), cancel, authentication)
     }
 
@@ -53,7 +65,7 @@ impl Git {
         flavour: Flavour,
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let progress = match flavour {
             Flavour::Tracked(progress) => progress,
             Flavour::Plain => None,
@@ -77,7 +89,8 @@ impl Git {
             if profile.is_some() {
                 args.extend(["--", remote.as_deref().unwrap_or_default()]);
             }
-            self.run_remote_command(location, directory, &args, flavour, TrackedOperation::Fetch, cancel, profile)
+            self.run_remote_command(location, directory, &args, flavour, TrackedOperation::Fetch, cancel, profile)?;
+            Ok(Vec::new())
         })
     }
 
@@ -572,8 +585,10 @@ fn is_host_name(name: &str) -> bool {
 }
 
 pub(crate) fn check_empty_destination(path: &Path, stage: Option<&Path>) -> Result<()> {
+    let marker = stage.map(crate::network_stage::marker_of);
     for entry in fs::read_dir(path)? {
-        if Some(entry?.path().as_path()) != stage {
+        let entry = entry?.path();
+        if Some(entry.as_path()) != stage && Some(&entry) != marker.as_ref() {
             return Err(git_error("The destination is no longer empty. Choose an empty folder.", -1));
         }
     }
@@ -595,7 +610,7 @@ pub(crate) fn remove_clone(path: &Path) {
 }
 
 /// Git's object files are read-only on Windows: clear the attribute below `path` (links are not followed).
-fn clear_read_only(path: &Path) {
+pub(crate) fn clear_read_only(path: &Path) {
     let Ok(entries) = std::fs::read_dir(path) else { return };
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };

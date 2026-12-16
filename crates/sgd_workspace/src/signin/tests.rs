@@ -598,6 +598,7 @@ async fn a_sign_in_is_saved_after_the_server_accepted_it_and_not_before(cx: &mut
     // the engine had the answer first, the save came last, once, under the address the server asked about
     assert_eq!(h.engine.events(), ["apply credentials", "save"]);
     assert_eq!(h.engine.saved(), [("https://git.example.com/team/repo.git".to_string(), "ada".to_string())]);
+    assert_eq!(*h.engine.save_calls.lock().unwrap(), [true], "the operation had succeeded");
     assert!(h.flow.take_warnings().is_empty());
 }
 
@@ -629,6 +630,8 @@ async fn a_sign_in_the_server_accepted_is_saved_although_the_operation_then_fail
     let error =
         sign_in_then(cx, &h, true, || Err(anyhow::anyhow!("remote: pre-receive hook declined"))).await.unwrap_err();
     assert!(error.to_string().contains("declined"));
+    // the engine decides: the flow tells it the operation had failed, and it saves only a sign-in a request got a success for
+    assert_eq!(*h.engine.save_calls.lock().unwrap(), [false]);
     assert_eq!(h.engine.events(), ["apply credentials", "save"]);
     assert_eq!(h.engine.saved(), [("https://git.example.com/team/repo.git".to_string(), "ada".to_string())]);
     assert!(h.flow.take_warnings().is_empty());

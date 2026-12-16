@@ -95,7 +95,7 @@ impl SignInFlow {
         loop {
             let error = match attempt(cx).await {
                 Ok(value) => {
-                    self.keep_accepted(to_save.take(), cx).await;
+                    self.keep_accepted(to_save.take(), true, cx).await;
                     return Ok(value);
                 }
                 Err(error) => error,
@@ -104,9 +104,10 @@ impl SignInFlow {
                 return Err(error);
             }
             let Some(request) = self.engine.classify(&error) else {
-                // The operation failed for another reason (a refused push, a lost connection). If the server had
-                // accepted the sign-in before that, the person's tick is honoured; the engine says if it had not.
-                self.keep_accepted(to_save.take(), cx).await;
+                // The operation failed for another reason (a refused push, a 500, a lost connection). The person's tick
+                // is honoured only if the server answered a request that carried the sign-in with a success before
+                // that (a refused push is such a case); the engine says if it had not.
+                self.keep_accepted(to_save.take(), false, cx).await;
                 return Err(error);
             };
             if prompts >= MAX_PROMPTS {
@@ -159,10 +160,13 @@ impl SignInFlow {
     }
 
     /// Saves a sign-in the server accepted, if the person asked for that. A save that did not work is a notice.
-    async fn keep_accepted(&self, pending: Option<(String, String)>, cx: &mut AsyncApp) {
+    async fn keep_accepted(&self, pending: Option<(String, String)>, operation_succeeded: bool, cx: &mut AsyncApp) {
         let Some((url, username)) = pending else { return };
         let engine = self.engine.clone();
-        let saved = cx.background_executor().spawn(async move { engine.save_accepted(&url, &username) }).await;
+        let saved = cx
+            .background_executor()
+            .spawn(async move { engine.save_accepted(&url, &username, operation_succeeded) })
+            .await;
         match saved {
             Ok(None) => {}
             Ok(Some(notice)) => self.warnings.borrow_mut().push(notice),

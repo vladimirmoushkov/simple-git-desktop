@@ -541,7 +541,10 @@ impl<'a> Engine<'a> {
     ) -> Result<()> {
         link.new_connection();
         let mut callbacks = link.callbacks();
-        callbacks.transfer_progress(|stats| self.on_transfer(&stats));
+        callbacks.transfer_progress(|stats| {
+            link.confirm_sent();
+            self.on_transfer(&stats)
+        });
         callbacks.sideband_progress(|data| self.on_sideband(data));
         let mut options = FetchOptions::new();
         options.remote_callbacks(callbacks);
@@ -1126,7 +1129,10 @@ impl Git {
         };
         link.new_connection();
         let mut callbacks = link.callbacks();
-        callbacks.transfer_progress(|stats| transfer(&stats));
+        callbacks.transfer_progress(|stats| {
+            link.confirm_sent();
+            transfer(&stats)
+        });
         let mut fetch = FetchOptions::new();
         fetch.remote_callbacks(callbacks);
         fetch.proxy_options(link.proxy());

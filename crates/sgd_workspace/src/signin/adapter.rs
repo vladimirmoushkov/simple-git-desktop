@@ -161,8 +161,8 @@ impl SignInEngine for CoreEngine {
         }
     }
 
-    fn save_accepted(&self, url: &str, username: &str) -> anyhow::Result<Option<String>> {
-        Ok(match self.git.save_session_sign_in(url, username)? {
+    fn save_accepted(&self, url: &str, username: &str, operation_succeeded: bool) -> anyhow::Result<Option<String>> {
+        Ok(match self.git.save_session_sign_in(url, username, operation_succeeded)? {
             SaveOutcome::Saved => None,
             SaveOutcome::KeptForSession => {
                 Some("No password store is available here. Your sign-in is kept until the app closes.".to_string())

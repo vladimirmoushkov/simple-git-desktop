@@ -450,6 +450,14 @@ impl<'a> Link<'a> {
     /// A push has sent (or is sending) its pack: what it has to say from here on is "may have reached the remote".
     pub(crate) fn mark_pack_sent(&self) {
         self.state.pack_sent.set(true);
+        // the pack goes out only after the server accepted the request that asked for the push
+        self.confirm_sent();
+    }
+
+    /// The server answered with a success after it was given a sign-in (data came back, or the push goes on).
+    pub(crate) fn confirm_sent(&self) {
+        let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
+        self.network().confirm_sent(&url);
     }
 
     pub(crate) fn is_pack_sent(&self) -> bool {
@@ -1231,7 +1239,7 @@ mod tests {
         }
         let sent: Vec<String> = link.state.tried_http.borrow().iter().map(|c| c.username.clone()).collect();
         assert_eq!(sent, ["ann", "bob"]);
-        assert_eq!(git.save_session_sign_in(url, "ann").unwrap(), crate::SaveOutcome::NotAccepted);
+        assert_eq!(git.save_session_sign_in(url, "ann", true).unwrap(), crate::SaveOutcome::NotAccepted);
         assert!(
             store.entries.lock().unwrap().iter().all(|(_, c)| c.username != "ann"),
             "the refused password was saved"
@@ -1252,7 +1260,7 @@ mod tests {
         let cancel = Cancel::new();
         let link = Link::new(&git, &config, url, None, &cancel).unwrap();
         assert!(link.http_credentials(url, None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
-        assert_eq!(git.save_session_sign_in(url, "ann").unwrap(), crate::SaveOutcome::Saved);
+        assert_eq!(git.save_session_sign_in(url, "ann", true).unwrap(), crate::SaveOutcome::Saved);
         assert_eq!(store.entries.lock().unwrap().len(), 1);
         // the server refused it on the next request and gave up: nothing is saved for a later attempt
         let git = Git::native(Vec::new());
@@ -1263,7 +1271,7 @@ mod tests {
         let refused =
             link.map_error(git2::Error::new(git2::ErrorCode::Auth, git2::ErrorClass::Http, "authentication required"));
         assert!(crate::needs_sign_in(&refused).is_some());
-        assert_eq!(git.save_session_sign_in(url, "ann").unwrap(), crate::SaveOutcome::NotAccepted);
+        assert_eq!(git.save_session_sign_in(url, "ann", true).unwrap(), crate::SaveOutcome::NotAccepted);
     }
 
     fn typed_sign_in(link: &Link<'_>) -> NeedsSignIn {

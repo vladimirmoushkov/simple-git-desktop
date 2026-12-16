@@ -535,6 +535,40 @@ fn reflog_line(old: Oid, new: Oid, who: &Ident, message: Option<&str>) -> String
     }
 }
 
+/// Windows takes a trailing dot or space off a name (`std::path::absolute` does too), so that a folder it is asked to
+/// make is not the one asked for. Git fails there ("Invalid argument", after it made the branch); this refuses before
+/// anything is made, and must see the path as it was typed.
+pub(crate) fn refuse_unmakeable_name(typed: &Path) -> Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let text = typed.to_string_lossy().into_owned();
+    let names: Vec<String> = typed
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let bad = |name: &str| name.ends_with('.') || name.ends_with(' ');
+    if let Some(last) = names.last().filter(|name| name.ends_with('.')) {
+        return Err(git_error(
+            format!("fatal: could not create directory of '.git/worktrees/{last}': Invalid argument"),
+            128,
+        ));
+    }
+    if names.iter().any(|name| bad(name)) {
+        return Err(git_error(
+            format!(
+                "fatal: could not create leading directories of '{}/.git': Invalid argument",
+                text.trim_end_matches(['/', '\\'])
+            ),
+            128,
+        ));
+    }
+    Ok(())
+}
+
 /// `git worktree add` (a new branch from `start`, or the existing local branch `branch`) in `path`.
 pub(crate) fn add(
     git: &Git,
@@ -594,24 +628,6 @@ pub(crate) fn add(
     if base_name(&path_text) == "@" {
         // Git makes the worktree and then fails with "could not find created worktree '@'", leaving it half done
         return Err(unsupported_error(ADD, "Git cannot add a worktree whose folder is called @"));
-    }
-    // Windows takes a trailing dot or space off a name, so that a folder it is asked to make is not the one asked for:
-    // Git fails there ("Invalid argument", after it made the branch); nothing is made here
-    if cfg!(windows) {
-        let ends_badly = |name: &str| name.ends_with('.') || name.ends_with(' ');
-        let base = base_name(&path_text);
-        if base.ends_with('.') {
-            return Err(git_error(
-                format!("fatal: could not create directory of '.git/worktrees/{base}': Invalid argument"),
-                128,
-            ));
-        }
-        if ends_badly(&base) || missing_parents(path).iter().any(|folder| ends_badly(&folder.to_string_lossy())) {
-            return Err(git_error(
-                format!("fatal: could not create leading directories of '{path_text}/.git': Invalid argument"),
-                128,
-            ));
-        }
     }
     let mut ancestor = path.parent();
     while let Some(folder) = ancestor.filter(|folder| !folder.as_os_str().is_empty()) {

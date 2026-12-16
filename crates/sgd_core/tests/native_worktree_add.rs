@@ -602,7 +602,7 @@ fn f4_a_worktree_with_a_modules_folder_or_an_unreadable_index_is_not_moved() {
     run(&s, &[relocate("wts/sub", "wts/sub-moved"), relocate("wts/plain", "wts/plain-moved")], "modules", false);
 
     // an index of a kind this engine cannot read (not an index at all): refused, nothing moved
-    let admin = s.native.join(".git").join("worktrees").join("plain-moved");
+    let admin = s.native.join(".git").join("worktrees").join("plain");
     std::fs::write(admin.join("index"), b"not an index").unwrap();
     let outcome = native_side(&s, &relocate("wts/plain-moved", "wts/again"));
     assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");

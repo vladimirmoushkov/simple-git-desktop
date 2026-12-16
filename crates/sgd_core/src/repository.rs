@@ -279,6 +279,7 @@ impl Git {
     ) -> Result<()> {
         ensure_branch_name(branch)?;
         if self.is_native() {
+            crate::native_worktrees::refuse_unmakeable_name(path)?;
             let folder = full_path(path);
             return self.in_write_lock_with_progress(location, cancel, progress, None, || {
                 crate::native_worktrees::add(self, location, &folder, branch, start_point, cancel)

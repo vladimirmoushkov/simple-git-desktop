@@ -124,10 +124,8 @@ fn patch_of(repo: &Repository, commit: &git2::Commit<'_>) -> Result<Patch, Decli
         .diff_tree_to_tree(parent.as_ref(), Some(&tree), Some(&mut options))
         .or_decline("a commit's changes cannot be read")?;
     for delta in diff.deltas() {
-        if delta.flags().contains(git2::DiffFlags::BINARY) || delta.new_file().mode() == git2::FileMode::Commit {
-            return Err(Decline::new(
-                "a commit changes a binary file or a submodule, whose patch ID only Git computes",
-            ));
+        if delta.new_file().mode() == git2::FileMode::Commit {
+            return Err(Decline::new("a commit changes a submodule, whose patch ID only Git computes"));
         }
         // Git hashes the mode lines of a patch: only plain files, whose mode is the one line both sides agree on.
         let plain = |mode: git2::FileMode| mode == git2::FileMode::Blob;
@@ -146,6 +144,12 @@ fn patch_of(repo: &Repository, commit: &git2::Commit<'_>) -> Result<Patch, Decli
         return Err(Decline::new("a commit changes nothing, whose patch ID only Git computes"));
     }
     let id = diff.patchid(None).or_decline("a commit's patch ID cannot be computed")?;
+    // libgit2 knows a delta is binary only once it has loaded the delta's patch, which `patchid` just did: the flag is
+    // read now (before, it was still clear, and two different changes of one binary file got one patch ID, which Git
+    // tells apart).
+    if diff.deltas().any(|delta| delta.flags().contains(git2::DiffFlags::BINARY)) {
+        return Err(Decline::new("a commit changes a binary file, whose patch ID only Git computes"));
+    }
     Ok(Patch::Id(id))
 }
 

@@ -343,3 +343,34 @@ fn the_attribute_check_of_line_staging_equals_gits() {
     assert_eq!(blocked, 3, "the quoted pattern, the textconv driver and the subfolder rule block");
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
+
+/// G2 recheck N2: two branches change one binary file differently. libgit2 gives both commits one patch ID (their
+/// text is "Binary files differ"), and the binary flag it reads is not set until the patch is loaded, so the commit
+/// was reported as already contained. Git tells the two apart and lists it. The built-in answer is Git's, or a
+/// refusal that names the binary file; it is never a wrong list.
+#[test]
+fn n2_two_changes_of_one_binary_file_are_not_the_same_change() {
+    let sandbox = Sandbox::new("picks_binary");
+    let path = sandbox.init("repo");
+    sandbox.write_bytes(&path, "logo.png", b"\x89PNG\r\n\x1a\n\0base\0\0");
+    sandbox.write(&path, "readme.txt", "r\n");
+    sandbox.commit(&path, "base");
+    run(&path, &["checkout", "--quiet", "-b", "other"]);
+    sandbox.write_bytes(&path, "logo.png", b"\x89PNG\r\n\x1a\n\0other\0\0");
+    sandbox.commit(&path, "other logo");
+    run(&path, &["checkout", "--quiet", "main"]);
+    sandbox.write_bytes(&path, "logo.png", b"\x89PNG\r\n\x1a\n\0main-\0\0");
+    sandbox.commit(&path, "main logo");
+    let main = run(&path, &["rev-parse", "main"]).trim().to_string();
+    let other = run(&path, &["rev-parse", "other"]).trim().to_string();
+    let oracle = common::git();
+    let want = missing_of(&oracle, &path, Some(&main), &other);
+    assert_eq!(want.len(), 1, "Git lists the other branch's logo commit: {want:?}");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    match built_in.list_missing_commits(&location, Some(&main), &other, &Cancel::new()) {
+        Ok(found) => assert_eq!(found.missing.into_iter().collect::<BTreeSet<_>>(), want, "a wrong list"),
+        Err(error) => assert!(format!("{error:#}").contains("binary"), "{error:#}"),
+    }
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}

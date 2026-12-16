@@ -638,6 +638,35 @@ fn repository_settings_open_once_apply_the_speed_up_and_remotes_need_a_checkout(
     assert!(rig.can_execute(cx, settings_commands::CONFIGURE_REMOTE));
 }
 
+/// With the built-in engine (no command route) Repository settings reads the remote, its URL and its website without a
+/// Git program, and refuses nothing.
+#[gpui::test]
+fn repository_settings_read_a_remote_and_open_its_website_without_a_git_program(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("repository-settings-native");
+    let repo = repository(&sandbox, "remoted");
+    run(&repo, &["remote", "add", "origin", "https://user@git.example.com/team/remoted.git"]);
+    let git = Git::native(Vec::new());
+    let rig = Rig::with_git(cx, git.clone(), |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+    let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.remotes().iter().any(|r| r.name == "origin"))));
+    let index = dialog.read_with(cx, |dialog, _| dialog.remotes().iter().position(|r| r.name == "origin").unwrap());
+    dialog.update(cx, |dialog, cx| dialog.select_remote(index, cx));
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| !dialog.is_working())));
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.url() == "https://git.example.com/team/remoted.git")));
+    dialog.update(cx, |dialog, cx| dialog.open_website(cx));
+    assert!(
+        pump(cx, |_| rig.launcher.calls().iter().any(|call| call.starts_with("uri "))),
+        "{:?}",
+        rig.launcher.calls()
+    );
+    assert!(rig.launcher.calls().contains(&"uri https://git.example.com/team/remoted".to_string()));
+    rig.cancel(cx, &dialog);
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}
+
 #[gpui::test]
 fn saving_repository_settings_rereads_the_remotes_and_refreshes_the_idle_checkout(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("repository-saved");
@@ -734,6 +763,42 @@ fn the_settings_commands_are_registered_with_their_labels(cx: &mut TestAppContex
     assert_eq!(label(settings_commands::CONFIGURE_REMOTE, cx), Some(("Add remote…".into(), true)));
     assert_eq!(label(settings_commands::COPY_DIAGNOSTICS, cx), Some(("Copy diagnostics".into(), true)));
     assert_eq!(label(repository_commands::REPOSITORY_SETTINGS, cx), Some(("Repository settings".into(), true)));
+}
+
+#[gpui::test]
+fn a_trust_removal_is_applied_on_save_and_dropped_on_cancel(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |settings| {
+        settings.approve_windows_sign_in("tfs.example.com");
+        settings.trust_server("git.example.com", 8443, "AB:CD");
+        settings.trust_server("other.example.com", 443, "EF:01");
+    });
+    rig.start(cx, None);
+    // Cancel keeps both removals unapplied.
+    assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
+    let settings = rig.dialog::<SettingsDialog>(cx);
+    let rows = settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx));
+    assert_eq!(
+        rows.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(),
+        ["tfs.example.com", "git.example.com:8443", "other.example.com"]
+    );
+    settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[0], cx));
+    settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[1], cx));
+    assert_eq!(settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx).len()), 1);
+    rig.cancel(cx, &settings);
+    let kept = rig.current_settings(cx);
+    assert_eq!(kept.windows_sign_in_hosts, ["tfs.example.com"]);
+    assert_eq!(kept.trusted_servers.len(), 2);
+    // Save applies them, and the one not removed stays.
+    assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
+    let settings = rig.dialog::<SettingsDialog>(cx);
+    let rows = settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx));
+    settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[0], cx));
+    settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[1], cx));
+    rig.accept(cx, &settings);
+    let saved = rig.current_settings(cx);
+    assert!(saved.windows_sign_in_hosts.is_empty());
+    assert_eq!(saved.trusted_servers.len(), 1);
+    assert_eq!(saved.trusted_servers[0].host, "other.example.com");
 }
 
 #[gpui::test]
@@ -923,7 +988,6 @@ fn the_clone_dialog_has_authentication_fields_and_refuses_a_mode_that_does_not_f
             "Repository URL",
             "Destination folder",
             "Authentication",
-            "SSH client",
             "Private key file",
             "Speed up Git for this repository"
         ]
@@ -935,7 +999,7 @@ fn the_clone_dialog_has_authentication_fields_and_refuses_a_mode_that_does_not_f
             .map(|(id, _)| id)
             .unwrap()
     });
-    // HTTPS · Git Credential Manager for a local path: refused before Git runs.
+    // HTTPS with an account name for a local path: refused before anything runs.
     dialog.update(cx, |dialog, cx| {
         sgd_workspace::dialogs::form::edit(dialog, cx, |form| form.select(mode, Some("1")));
     });
@@ -947,7 +1011,7 @@ fn the_clone_dialog_has_authentication_fields_and_refuses_a_mode_that_does_not_f
     set_text(cx, &dialog, destination, &text_of(&parent.join("never")));
     rig.accept(cx, &dialog);
     let error = dialog.read_with(cx, |d, _| d.dialog().error.clone());
-    assert_eq!(error.as_deref(), Some("Choose an HTTPS URL for Git Credential Manager."));
+    assert_eq!(error.as_deref(), Some("Choose an HTTPS URL to sign in with an account name."));
     assert!(!parent.join("never").exists());
     rig.cancel(cx, &dialog);
 }

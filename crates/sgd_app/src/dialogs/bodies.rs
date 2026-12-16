@@ -10,6 +10,10 @@ use sgd_workspace::header::{
 use sgd_workspace::settings::{
     GitHubAccountsDialog, IdentitiesDialog, IdentityFormDialog, RepositorySettingsDialog, SettingsDialog,
 };
+use sgd_workspace::signin::{
+    CertificateDialog, CredentialsDialog, HostKeyChangedDialog, PassphraseDialog, UnknownHostDialog,
+    WindowsAccountDialog,
+};
 use sgd_workspace::workflow::{
     AddSubmoduleDialog, CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog, UndoCommitDialog,
 };
@@ -22,6 +26,7 @@ use super::host::{DialogBody, DialogHost};
 use super::identities_view::IdentitiesView;
 use super::repository_settings_view::RepositorySettingsView;
 use super::settings_view::SettingsView;
+use super::signin_views::{self, CredentialsView, PassphraseView};
 use super::squash_view::SquashView;
 use super::standard_views::{FnBody, confirmation, message_body, undo_commit};
 use crate::palette::Palette;
@@ -103,6 +108,38 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
     if let Some(model) = dialog.downcast::<GitHubAccountsDialog>() {
         let view = cx.new(|cx| GitHubAccountsView::new(model, cx));
         return Some(DialogBody::new(view, |view: &GitHubAccountsView, _| view.first_focus()));
+    }
+    macro_rules! static_bodies {
+        ($($ty:ty => |$dialog:ident, $window:ident, $cx:ident| $draw:expr),* $(,)?) => {$(
+            if let Some(model) = dialog.downcast::<$ty>() {
+                let reader = model.clone();
+                let view = cx.new(|cx| {
+                    FnBody::new(
+                        &model,
+                        move |$window, $cx| {
+                            let $dialog = reader.read($cx);
+                            $draw
+                        },
+                        cx,
+                    )
+                });
+                return Some(DialogBody::plain(view));
+            }
+        )*};
+    }
+    static_bodies!(
+        UnknownHostDialog => |dialog, window, cx| signin_views::unknown_host(dialog, window, cx),
+        HostKeyChangedDialog => |dialog, window, cx| signin_views::host_key_changed(dialog, window, cx),
+        WindowsAccountDialog => |dialog, _window, cx| signin_views::windows_account(dialog, cx),
+        CertificateDialog => |dialog, window, cx| signin_views::certificate(dialog, window, cx),
+    );
+    if let Some(model) = dialog.downcast::<PassphraseDialog>() {
+        let view = cx.new(|cx| PassphraseView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &PassphraseView, cx| view.first_focus(cx)));
+    }
+    if let Some(model) = dialog.downcast::<CredentialsDialog>() {
+        let view = cx.new(|cx| CredentialsView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &CredentialsView, cx| view.first_focus(cx)));
     }
     None
 }

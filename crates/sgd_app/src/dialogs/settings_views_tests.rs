@@ -33,6 +33,11 @@ impl Drop for Fixture {
 
 /// `profiles`: how many identity profiles the saved settings start with.
 fn fixture(cx: &mut TestAppContext, profiles: usize) -> Fixture {
+    fixture_with(cx, profiles, "")
+}
+
+/// `extra`: more JSON members for the saved settings, each starting with a comma.
+fn fixture_with(cx: &mut TestAppContext, profiles: usize, extra: &str) -> Fixture {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let folder = std::env::temp_dir().join(format!(
         "simplegit-dialog-views-{}-{}",
@@ -45,7 +50,7 @@ fn fixture(cx: &mut TestAppContext, profiles: usize) -> Fixture {
         .collect();
     std::fs::write(
         folder.join("settings.json"),
-        format!(r#"{{"AuthorProfiles":[{}],"CheckForUpdates":false}}"#, profiles.join(",")),
+        format!(r#"{{"AuthorProfiles":[{}],"CheckForUpdates":false{extra}}}"#, profiles.join(",")),
     )
     .unwrap();
     let mut settings = SettingsStore::new(SettingsLocation::new(folder.join("settings.json")));
@@ -314,13 +319,13 @@ fn an_empty_github_accounts_dialog_says_so_once(cx: &mut TestAppContext) {
 
     struct Empty;
     impl GitHubAccounts for Empty {
-        fn version(&self, _: &Cancel) -> anyhow::Result<String> {
-            Ok("test".into())
+        fn can_save(&self) -> bool {
+            true
         }
         fn list(&self, _: &Cancel) -> anyhow::Result<Vec<String>> {
             Ok(Vec::new())
         }
-        fn sign_in(&self, _: &Cancel) -> anyhow::Result<()> {
+        fn sign_in(&self, _: &str, _: &sgd_workspace::secret::Secret) -> anyhow::Result<()> {
             unreachable!()
         }
         fn forget(&self, _: &str) -> anyhow::Result<()> {
@@ -374,4 +379,35 @@ fn minimum_window_keeps_about_actions_reachable_and_reports_copying(cx: &mut Tes
     f.cx.simulate_keystrokes("escape");
     f.cx.run_until_parked();
     assert!(is_closed(&mut f, &dialog));
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_trust_section_lists_approvals_and_trusted_certificates_and_a_removal_waits_for_save(cx: &mut TestAppContext) {
+    use gpui::Role;
+
+    use crate::controls::a11y::testing::A11yTree;
+
+    let trust = r#","WindowsSignInHosts":["tfs.internal.example.com"],"TrustedServers":[{"Host":"git.internal.example.com","Port":8443,"Fingerprint":"AB:CD:EF:01"}]"#;
+    let mut f = fixture_with(cx, 0, trust);
+    assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
+    f.cx.run_until_parked();
+    let dialog = current::<SettingsDialog>(&mut f).expect("the settings dialog is shown");
+    let rows = dialog.read_with(f.cx, |dialog, cx| dialog.trust_rows(cx));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].title, "tfs.internal.example.com");
+    assert_eq!(rows[1].title, "git.internal.example.com:8443");
+    let tree = A11yTree::of(f.cx);
+    tree.expect(Role::Heading, "Sign-in and trust");
+    assert!(tree.unnamed_controls().is_empty(), "unnamed controls in\n{}", tree.outline());
+    assert!(
+        tree.nodes().iter().any(|node| node.name().contains("git.internal.example.com:8443")),
+        "{}",
+        tree.outline()
+    );
+    // A removal is only marked: the row leaves the list, the saved settings keep it until Save.
+    let first = rows[0].clone();
+    dialog.update(f.cx, |dialog, cx| dialog.remove_trust(&first, cx));
+    assert_eq!(dialog.read_with(f.cx, |dialog, cx| dialog.trust_rows(cx).len()), 1);
+    let saved = f.shell.read_with(f.cx, |shell, cx| shell.settings().read(cx).current().windows_sign_in_hosts.clone());
+    assert_eq!(saved, vec!["tfs.internal.example.com".to_string()], "nothing is removed before Save");
 }

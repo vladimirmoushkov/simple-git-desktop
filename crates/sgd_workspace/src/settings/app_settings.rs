@@ -66,6 +66,24 @@ impl Serialize for GitIdentity {
     }
 }
 
+/// A server certificate the person chose to trust. Only the identity of the certificate is kept (never a secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TrustedServer {
+    #[serde(default, deserialize_with = "json::nullable_string")]
+    pub host: String,
+    #[serde(default = "TrustedServer::https_port")]
+    pub port: u16,
+    #[serde(default, deserialize_with = "json::nullable_string")]
+    pub fingerprint: String,
+}
+
+impl TrustedServer {
+    fn https_port() -> u16 {
+        443
+    }
+}
+
 /// How the app signs in to a remote (C#: `GitAuthenticationKind`). Stored as the number: 0 to 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GitAuthenticationKind {
@@ -341,6 +359,11 @@ pub struct AppSettings {
     pub author_profiles: Vec<GitIdentity>,
     pub author_by_repository: RepositoryMap<GitIdentity>,
     pub remote_authentications: Vec<SavedRemoteAuthentication>,
+    /// Servers the person approved for signing in with the Windows account (lower case), kept so the question is
+    /// asked once per server. Listed in Settings with a way to remove each.
+    pub windows_sign_in_hosts: Vec<String>,
+    /// Server certificates the person chose to trust: host, port and the certificate's fingerprint.
+    pub trusted_servers: Vec<TrustedServer>,
     pub recent: Vec<RecentRepository>,
     /// Repositories (common directories) whose commit identity is "App default": they follow
     /// `default_author_name`/`default_author_email` as it changes instead of pinning a copy (inconsistency 16). R32
@@ -377,6 +400,8 @@ impl Default for AppSettings {
             author_profiles: Vec::new(),
             author_by_repository: RepositoryMap::new(),
             remote_authentications: Vec::new(),
+            windows_sign_in_hosts: Vec::new(),
+            trusted_servers: Vec::new(),
             recent: Vec::new(),
             follow_default_identity: Vec::new(),
             theme: ThemePreference::System,
@@ -440,6 +465,10 @@ impl AppSettings {
                 }
             }
             "RemoteAuthentications" => self.remote_authentications = list(&value)?,
+            "WindowsSignInHosts" => {
+                self.windows_sign_in_hosts = list::<Option<String>>(&value)?.into_iter().flatten().collect();
+            }
+            "TrustedServers" => self.trusted_servers = list(&value)?,
             "Recent" => self.recent = list(&value)?,
             "FollowDefaultIdentity" => {
                 self.follow_default_identity = list::<Option<String>>(&value)?.into_iter().flatten().collect();
@@ -467,6 +496,35 @@ impl AppSettings {
             },
         }
         Ok(())
+    }
+
+    /// Remembers that the person approved signing in to `host` with the Windows account.
+    pub fn approve_windows_sign_in(&mut self, host: &str) {
+        let host = host.trim().to_ascii_lowercase();
+        if !host.is_empty() && !self.windows_sign_in_hosts.contains(&host) {
+            self.windows_sign_in_hosts.push(host);
+        }
+    }
+
+    /// Forgets the approval for `host`; true when there was one.
+    pub fn forget_windows_sign_in(&mut self, host: &str) -> bool {
+        let before = self.windows_sign_in_hosts.len();
+        self.windows_sign_in_hosts.retain(|known| !known.eq_ignore_ascii_case(host.trim()));
+        self.windows_sign_in_hosts.len() != before
+    }
+
+    /// Remembers the certificate the person trusted for `host`:`port` (one per server: a new one replaces the old).
+    pub fn trust_server(&mut self, host: &str, port: u16, fingerprint: &str) {
+        let host = host.trim().to_ascii_lowercase();
+        self.trusted_servers.retain(|known| !(known.host == host && known.port == port));
+        self.trusted_servers.push(TrustedServer { host, port, fingerprint: fingerprint.to_string() });
+    }
+
+    /// Forgets the trust for `host`:`port`; true when there was one.
+    pub fn forget_trusted_server(&mut self, host: &str, port: u16) -> bool {
+        let before = self.trusted_servers.len();
+        self.trusted_servers.retain(|known| !(known.host.eq_ignore_ascii_case(host.trim()) && known.port == port));
+        self.trusted_servers.len() != before
     }
 
     /// Applies R32's read rules: repository keys are normalised and paths without a name are dropped.
@@ -516,6 +574,8 @@ impl Serialize for AppSettings {
         map.serialize_entry("AuthorProfiles", &self.author_profiles)?;
         map.serialize_entry("AuthorByRepository", &authors)?;
         map.serialize_entry("RemoteAuthentications", &self.remote_authentications)?;
+        map.serialize_entry("WindowsSignInHosts", &self.windows_sign_in_hosts)?;
+        map.serialize_entry("TrustedServers", &self.trusted_servers)?;
         map.serialize_entry("Recent", &self.recent)?;
         map.serialize_entry("FollowDefaultIdentity", &self.follow_default_identity)?;
         map.serialize_entry("Theme", self.theme.name())?;
@@ -607,7 +667,7 @@ mod tests {
         let expected = concat!(
             r#"{"GitPath":"git","EditorPath":null,"DefaultAuthorName":null,"DefaultAuthorEmail":null,"#,
             r#""AuthorProfiles":[{"Name":"Robin Example","Email":"robin@example.invalid","IsComplete":true}],"#,
-            r#""AuthorByRepository":{},"RemoteAuthentications":[],"#,
+            r#""AuthorByRepository":{},"RemoteAuthentications":[],"WindowsSignInHosts":[],"TrustedServers":[],"#,
             r#""Recent":[{"CommonDirectory":"c/.git","MainPath":"c","CheckoutPath":"c","Alias":"orchard","Caption":"orchard"}],"#,
             r#""FollowDefaultIdentity":[],"Theme":"System","#,
             r#""Window":{"X":10,"Y":20.5,"Width":1270,"Height":810,"Maximized":true},"SidebarWidth":400,"#,
@@ -696,5 +756,33 @@ mod tests {
         assert_eq!(RecentRepository::new("c", "/home/a/orchard/", "k", Some("")).caption(), "orchard");
         assert_eq!(RecentRepository::new("c", "/", "k", None).caption(), "/");
         assert_eq!(RecentRepository::new("c", "", "k", None).caption(), "");
+    }
+
+    #[test]
+    fn windows_sign_in_approvals_and_trusted_servers_round_trip_and_can_be_removed() {
+        let mut settings = AppSettings::default();
+        settings.approve_windows_sign_in(" TFS.Example.com ");
+        settings.approve_windows_sign_in("tfs.example.com");
+        settings.trust_server("Git.Example.com", 8443, "SHA256:one");
+        settings.trust_server("git.example.com", 8443, "SHA256:two");
+        settings.trust_server("git.example.com", 443, "SHA256:other");
+        assert_eq!(settings.windows_sign_in_hosts, ["tfs.example.com"]);
+        assert_eq!(settings.trusted_servers.len(), 2, "one certificate per host and port");
+        let text = settings.serialize();
+        let read = AppSettings::parse(&text).unwrap();
+        assert_eq!(read.windows_sign_in_hosts, ["tfs.example.com"]);
+        assert_eq!(read.trusted_servers, settings.trusted_servers);
+        assert!(!text.to_lowercase().contains("password"), "nothing secret in the file");
+        let mut read = read;
+        assert!(read.forget_windows_sign_in("TFS.example.com"));
+        assert!(!read.forget_windows_sign_in("tfs.example.com"));
+        assert!(read.forget_trusted_server("git.example.com", 8443));
+        assert_eq!(read.trusted_servers.len(), 1);
+    }
+
+    #[test]
+    fn a_file_without_the_new_lists_reads_as_empty() {
+        let settings = AppSettings::parse(r#"{"GitPath":null}"#).unwrap();
+        assert!(settings.windows_sign_in_hosts.is_empty() && settings.trusted_servers.is_empty());
     }
 }

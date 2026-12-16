@@ -301,7 +301,12 @@ impl ChangesWorkflow {
             self.staged = Arc::new(staged);
             cx.notify();
         }
-        if self.count() == 0 {
+        let refused = self.session.as_ref().and_then(|session| session.status.refused.clone());
+        if let Some(reason) = refused.filter(|_| self.count() == 0) {
+            // The status was refused: the checkout is open (History and the branches work), and this says why the
+            // list is not there instead of saying the checkout has no changes.
+            self.list_state.update(cx, |state, cx| state.show_error(reason, None, None, cx));
+        } else if self.count() == 0 {
             self.list_state.update(cx, |state, cx| state.show_empty("No changes in this checkout", None, None, cx));
         } else {
             self.list_state.update(cx, |state, cx| state.show_content(cx));

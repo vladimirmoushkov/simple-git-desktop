@@ -8,7 +8,7 @@ use gpui::{
 use sgd_workspace::commands::settings_commands;
 use sgd_workspace::dialogs::DialogActions as _;
 use sgd_workspace::platform::ThemePreference;
-use sgd_workspace::settings::SettingsDialog;
+use sgd_workspace::settings::{SettingsDialog, TrustKind};
 
 use super::command_button;
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
@@ -16,7 +16,7 @@ use crate::controls::{
     Button, CheckBox, ComboText, ComboTextEvent, DropItem, Dropdown, DropdownEvent, Segment, field_label,
     group_heading, hint_line, icon_button, live_hint_line, segments, target_label,
 };
-use crate::kit::ic;
+use crate::kit::{ic, icon};
 use crate::palette::Palette;
 
 pub struct SettingsView {
@@ -228,6 +228,67 @@ impl Render for SettingsView {
                 &palette,
             ));
 
+        let trust_rows = self.dialog.read(cx).trust_rows(cx);
+        let trust_hint = self.dialog.read(cx).trust_hint();
+        let trust_box = div().flex().flex_col().gap(px(8.)).child(group_heading("Sign-in and trust", &palette)).child(
+            if trust_rows.is_empty() {
+                hint_line(trust_hint, false, false, &palette).into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(trust_rows.iter().enumerate().map(|(index, row)| {
+                        let dialog = self.dialog.clone();
+                        let remove = row.clone();
+                        let key = format!("{}:{}", row.host, row.port);
+                        div()
+                            .id(("trust-row", index))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(
+                                if row.kind == TrustKind::WindowsAccount { ic::USER } else { ic::LOCK },
+                                14.,
+                                palette.text_muted,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .child(a11y::text(format!("trust-{key}"), row.title.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_muted)
+                                            .child(a11y::text(format!("trust-detail-{key}"), row.detail.clone())),
+                                    ),
+                            )
+                            .child(icon_button(
+                                ("trust-remove", index),
+                                ic::TRASH,
+                                row.remove_tooltip(),
+                                true,
+                                true,
+                                None,
+                                move |_, cx| dialog.update(cx, |dialog, cx| dialog.remove_trust(&remove, cx)),
+                                window,
+                                cx,
+                            ))
+                    }))
+                    .into_any_element()
+            },
+        );
+
         let theme_segment = |index: usize,
                              id: &'static str,
                              label: &'static str,
@@ -338,6 +399,7 @@ impl Render for SettingsView {
             .child(editor_box)
             .child(identity_box)
             .child(theme_box)
+            .child(trust_box)
             .child(about_box)
     }
 }

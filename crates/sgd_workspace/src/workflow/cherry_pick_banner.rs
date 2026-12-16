@@ -58,9 +58,12 @@ impl CherryPickStep {
 }
 
 /// Raised whenever what the banner shows may have changed (C#: `Changed`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CherryPickEvent {
     Changed,
+    /// The state files of a stopped cherry-pick could not be read; the text says why (the shell shows it in the status
+    /// row: a swallowed error left the banner out with no word, G2 finding D13).
+    ReadFailed(String),
 }
 
 /// C#: `CherryPickBanner`.
@@ -365,8 +368,14 @@ impl CherryPickBanner {
                 if generation != this.generation {
                     return;
                 }
-                // The banner keeps what it shows on a failure; the next refresh reads again.
-                let Ok(state) = read else { return };
+                // The banner keeps what it shows on a failure and says why; the next refresh reads again.
+                let state = match read {
+                    Ok(state) => state,
+                    Err(error) => {
+                        cx.emit(CherryPickEvent::ReadFailed(format!("{error:#}")));
+                        return;
+                    }
+                };
                 let current = this.workspace.read(cx).session().is_some_and(|open| Rc::ptr_eq(open, &session));
                 if current {
                     this.apply(Some(session), state, cx);

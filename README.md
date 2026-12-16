@@ -90,7 +90,7 @@ before the maintenance builds.
 - Workers read Git data, prepare patches and apply changes. Selecting another file retires previous reads.
 - History and comparisons reuse bounded caches. Syntax colors can appear after the first lines are visible.
 - Returning to an unchanged checkout can skip Git processes. F5 asks for a fresh read. Submodule details load separately.
-- **Speed up Git** enables Git's file monitor where supported and its untracked-file cache. You can reverse it in [Repository settings](docs/INSTALL.md#faster-on-large-repositories). Other Git clients see the same repository settings.
+- Status, History, branches and the other lists are read in-process (libgit2 and the app's own code); the app starts no Git program for them. There is no **Speed up Git** switch any more: the app does not use Git's file monitor or untracked-file cache, and what you set up for other Git tools is left alone ([details](docs/INSTALL.md#faster-on-large-repositories)).
 
 </details>
 

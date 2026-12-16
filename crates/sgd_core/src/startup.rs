@@ -59,7 +59,7 @@ fn read(path: PathBuf, git: Git) -> Result<StartupResult> {
     let location = git.open(&path)?;
     let open_ms = ms(t);
     let t = Instant::now();
-    let status = git.status(&location)?;
+    let status = git.status_or_refusal(&location)?;
     let status_ms = ms(t);
     Ok(StartupResult { git, location, status, find_ms, open_ms, status_ms })
 }

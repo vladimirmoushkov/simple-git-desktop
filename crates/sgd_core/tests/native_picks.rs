@@ -1,0 +1,345 @@
+//! G2 fix round, part 2: the reads that only had a command route (commit messages, the cherry-pick in progress, the
+//! commits a branch lacks, a remote's URL, the upstream and push URL of a rewrite, the attribute check of line
+//! staging) must equal what the command Git answers, with no program started by the built-in engine.
+
+mod common;
+
+use common::{Sandbox, run};
+use sgd_core::{Cancel, Git};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+fn native() -> Git {
+    common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
+    Git::native(Vec::new())
+}
+
+/// Git, allowed to fail (a conflicting cherry-pick stops with a non-zero exit).
+fn run_failing(directory: &Path, args: &[&str]) {
+    let mut command = std::process::Command::new(common::git_executable());
+    command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_EDITOR", "true");
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let _ = command.status();
+}
+
+fn head(path: &Path) -> String {
+    run(path, &["rev-parse", "HEAD"]).trim().to_string()
+}
+
+#[test]
+fn commit_messages_equal_gits() {
+    let sandbox = Sandbox::new("picks_messages");
+    let path = sandbox.init("repo");
+    let mut ids = Vec::new();
+    for (number, message) in [
+        "one line",
+        "subject\n\nbody line\n\n\n",
+        "windows\r\nline breaks\r\n",
+        "unicode: déjà vu — “quotes”\n\nmore",
+        "  leading spaces\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sandbox.write(&path, &format!("f{number}.txt"), "x\n");
+        run(&path, &["add", "-A"]);
+        let file = sandbox.path(&[&format!("msg{number}.txt")]);
+        std::fs::write(&file, message).unwrap();
+        run(&path, &["commit", "--quiet", "--cleanup=verbatim", "-F", file.to_str().unwrap()]);
+        ids.push(head(&path));
+    }
+    ids.reverse();
+    let oracle = common::git();
+    let location = oracle.open(&path).expect("open");
+    let want = oracle.read_messages(&location, &ids, &Cancel::new()).expect("git's messages");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let got = built_in.read_messages(&location, &ids, &Cancel::new()).expect("the built-in messages");
+    assert_eq!(want, got);
+    // An ID that is not a commit is an error in both.
+    let missing = vec!["0123456789012345678901234567890123456789".to_string()];
+    assert!(oracle.read_messages(&oracle.open(&path).unwrap(), &missing, &Cancel::new()).is_err());
+    assert!(built_in.read_messages(&location, &missing, &Cancel::new()).is_err());
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}
+
+fn conflicting_sequence(sandbox: &Sandbox, name: &str, commits: usize) -> PathBuf {
+    let path = sandbox.init(name);
+    sandbox.write(&path, "shared.txt", "base\n");
+    sandbox.write(&path, "other.txt", "base\n");
+    sandbox.commit(&path, "base");
+    run(&path, &["checkout", "--quiet", "-b", "feature"]);
+    for number in 0..commits {
+        sandbox.write(&path, "shared.txt", &format!("feature {number}\n"));
+        sandbox.write(&path, &format!("n{number}.txt"), "n\n");
+        sandbox.commit(&path, &format!("feature change {number}\n\nA body for {number}."));
+    }
+    run(&path, &["checkout", "--quiet", "main"]);
+    sandbox.write(&path, "shared.txt", "main changed\n");
+    sandbox.commit(&path, "main change");
+    path
+}
+
+#[test]
+fn a_cherry_pick_in_progress_is_read_as_git_reads_it() {
+    let sandbox = Sandbox::new("picks_state");
+    for (name, commits) in [("single", 1), ("sequence", 3)] {
+        let path = conflicting_sequence(&sandbox, name, commits);
+        let ids: Vec<String> =
+            run(&path, &["rev-list", "--reverse", "main..feature"]).lines().map(String::from).collect();
+        let mut args = vec!["cherry-pick", "-x"];
+        args.extend(ids.iter().map(String::as_str));
+        run_failing(&path, &args);
+        let oracle = common::git();
+        let want = oracle.read_cherry_pick_state(&oracle.open(&path).unwrap()).expect("git").expect("in progress");
+        let built_in = native();
+        let got = built_in
+            .read_cherry_pick_state(&built_in.open(&path).unwrap())
+            .expect("the built-in read")
+            .expect("in progress");
+        assert_eq!(want, got, "{name}");
+        assert!(got.current.is_some(), "{name}: {got:?}");
+        assert!(built_in.cli_attempts().is_empty(), "{name}: {:?}", built_in.cli_attempts());
+    }
+    // A sequence that applied its first commits (applied is not empty) and then stopped.
+    let sandbox2 = Sandbox::new("picks_state_applied");
+    let path = sandbox2.init("repo");
+    sandbox2.write(&path, "shared.txt", "base\n");
+    sandbox2.commit(&path, "base");
+    run(&path, &["checkout", "--quiet", "-b", "feature"]);
+    sandbox2.write(&path, "a.txt", "a\n");
+    sandbox2.commit(&path, "adds a");
+    sandbox2.write(&path, "b.txt", "b\n");
+    sandbox2.commit(&path, "adds b");
+    sandbox2.write(&path, "shared.txt", "feature\n");
+    sandbox2.commit(&path, "changes shared");
+    sandbox2.write(&path, "c.txt", "c\n");
+    sandbox2.commit(&path, "adds c");
+    run(&path, &["checkout", "--quiet", "main"]);
+    sandbox2.write(&path, "shared.txt", "main\n");
+    sandbox2.commit(&path, "main shared");
+    let ids: Vec<String> = run(&path, &["rev-list", "--reverse", "main..feature"]).lines().map(String::from).collect();
+    let mut args = vec!["cherry-pick"];
+    args.extend(ids.iter().map(String::as_str));
+    run_failing(&path, &args);
+    let oracle = common::git();
+    let want = oracle.read_cherry_pick_state(&oracle.open(&path).unwrap()).unwrap().expect("in progress");
+    let built_in = native();
+    let got = built_in.read_cherry_pick_state(&built_in.open(&path).unwrap()).unwrap().expect("in progress");
+    assert_eq!(want, got);
+    assert_eq!(got.applied.len(), 2, "{got:?}");
+    assert_eq!(got.remaining.len(), 1, "{got:?}");
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}
+
+/// A small generator that prints its seed, so a failure can be repeated (`SGD_PICKS_SEED=<n>`).
+struct Random(u64);
+
+impl Random {
+    fn from_environment() -> (Random, u64) {
+        let seed = std::env::var("SGD_PICKS_SEED").ok().and_then(|text| text.parse().ok()).unwrap_or_else(|| {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)
+        });
+        (Random(seed ^ 0x9E37_79B9_7F4A_7C15), seed)
+    }
+    fn next(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+}
+
+fn missing_of(git: &Git, path: &Path, head: Option<&str>, tip: &str) -> BTreeSet<String> {
+    let location = git.open(path).expect("open");
+    let found = git
+        .list_missing_commits(&location, head, tip, &Cancel::new())
+        .unwrap_or_else(|error| panic!("missing commits: {error:#}"));
+    assert!(found.complete);
+    found.missing.into_iter().collect()
+}
+
+/// Commits on two branches, some of them the same change made twice (a cherry-pick, a rebuilt commit), some on the same
+/// files with other text, a merge and a commit with several files: the commits one lacks that the other has.
+#[test]
+fn the_commits_a_branch_lacks_equal_gits_cherry_marks() {
+    let (mut random, seed) = Random::from_environment();
+    println!("SGD_PICKS_SEED={seed}");
+    let cases = 18;
+    let mut excluded = 0usize;
+    for case in 0..cases {
+        let sandbox = Sandbox::new(&format!("picks_missing_{case}"));
+        let path = sandbox.init("repo");
+        for number in 0..6 {
+            sandbox.write(&path, &format!("base{number}.txt"), &format!("base {number}\nsecond\nthird\n"));
+        }
+        sandbox.commit(&path, "base");
+        run(&path, &["checkout", "--quiet", "-b", "other"]);
+        run(&path, &["checkout", "--quiet", "main"]);
+        let mut counter = 0;
+        for _ in 0..(6 + random.next(8)) {
+            counter += 1;
+            let branch = if random.next(2) == 0 { "main" } else { "other" };
+            run(&path, &["checkout", "--quiet", branch]);
+            match random.next(6) {
+                // A new file, then the same change made on the other branch (a cherry-pick, or the file again).
+                0 | 1 => {
+                    let name = format!("n{counter}.txt");
+                    sandbox.write(&path, &name, &format!("new {counter}\nline\n"));
+                    let id = sandbox.commit(&path, &format!("add {name}"));
+                    if random.next(2) == 0 {
+                        let target = if branch == "main" { "other" } else { "main" };
+                        run(&path, &["checkout", "--quiet", target]);
+                        if random.next(2) == 0 {
+                            run(&path, &["cherry-pick", &id]);
+                        } else {
+                            // The same path with other text: the same files, another change.
+                            sandbox.write(&path, &name, &format!("different {counter}\nline\n"));
+                            sandbox.commit(&path, &format!("add {name} differently"));
+                        }
+                    }
+                }
+                // A change to an existing file, picked onto the other branch when it applies.
+                2 | 3 => {
+                    let name = format!("base{}.txt", random.next(6));
+                    let mut text = std::fs::read_to_string(path.join(&name)).unwrap();
+                    text.push_str(&format!("added {counter}\n"));
+                    sandbox.write(&path, &name, &text);
+                    let id = sandbox.commit(&path, &format!("edit {name}"));
+                    if random.next(2) == 0 {
+                        let target = if branch == "main" { "other" } else { "main" };
+                        run(&path, &["checkout", "--quiet", target]);
+                        run_failing(&path, &["cherry-pick", &id]);
+                        if !run(&path, &["status", "--porcelain"]).trim().is_empty() {
+                            run(&path, &["cherry-pick", "--abort"]);
+                        }
+                    }
+                }
+                // A commit with several files.
+                4 => {
+                    sandbox.write(&path, &format!("m{counter}a.txt"), "a\n");
+                    sandbox.write(&path, &format!("m{counter}b.txt"), "b\n");
+                    sandbox.commit(&path, "two files");
+                }
+                // A merge of the other branch.
+                _ => {
+                    let other = if branch == "main" { "other" } else { "main" };
+                    run_failing(&path, &["merge", "--no-edit", other]);
+                    if !run(&path, &["status", "--porcelain"]).trim().is_empty() {
+                        run(&path, &["merge", "--abort"]);
+                    }
+                }
+            }
+        }
+        let main = run(&path, &["rev-parse", "main"]).trim().to_string();
+        let other = run(&path, &["rev-parse", "other"]).trim().to_string();
+        let oracle = common::git();
+        let built_in = native();
+        for (from, to) in [(&main, &other), (&other, &main)] {
+            let want = missing_of(&oracle, &path, Some(from), to);
+            let got = missing_of(&built_in, &path, Some(from), to);
+            assert_eq!(want, got, "case {case}, seed {seed}: {from}...{to}");
+            let plain = run(&path, &["rev-list", "--count", &format!("{from}..{to}")]).trim().parse::<usize>().unwrap();
+            excluded += plain - want.len();
+        }
+        let want = missing_of(&oracle, &path, None, &main);
+        let got = missing_of(&built_in, &path, None, &main);
+        assert_eq!(want, got, "case {case}, seed {seed}: no head");
+        assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+    }
+    assert!(excluded > 0, "seed {seed}: no case had a commit Git marks as already there, so nothing was proved");
+}
+
+#[test]
+fn a_remote_and_the_remote_rewrite_equal_gits() {
+    let sandbox = Sandbox::new("picks_remotes");
+    let origin = sandbox.init("origin-work");
+    sandbox.write(&origin, "a.txt", "a\n");
+    sandbox.commit(&origin, "one");
+    let bare = sandbox.path(&["origin.git"]);
+    run(&sandbox.root, &["clone", "--quiet", "--bare", origin.to_str().unwrap(), bare.to_str().unwrap()]);
+    let path = sandbox.path(&["clone"]);
+    run(&sandbox.root, &["clone", "--quiet", bare.to_str().unwrap(), path.to_str().unwrap()]);
+    sandbox.write(&path, "b.txt", "b\n");
+    sandbox.commit(&path, "two");
+    sandbox.write(&path, "c.txt", "c\n");
+    let local = sandbox.commit(&path, "three");
+    run(&path, &["config", "remote.second.url", "https://user@git.example.com/team/work.git"]);
+    run(&path, &["config", "--add", "remote.second.url", "https://other.example.com/x.git"]);
+    run(&path, &["config", "remote.third.url", "git@git.example.com:team/work.git"]);
+    let oracle = common::git();
+    let built_in = native();
+    for name in ["origin", "second", "third", "absent"] {
+        let want = oracle.get_remote(&oracle.open(&path).unwrap(), name);
+        let got = built_in.get_remote(&built_in.open(&path).unwrap(), name);
+        match (want, got) {
+            (Ok(want), Ok(got)) => assert_eq!(want, got, "{name}"),
+            (Err(_), Err(_)) => {}
+            (want, got) => panic!("{name}: Git {want:?}, built in {got:?}"),
+        }
+    }
+    let rewrite = |git: &Git, branch: &str, commit: &str| {
+        git.prepare_remote_rewrite(&git.open(&path).unwrap(), branch, commit, &Cancel::new())
+            .map_err(|error| format!("{error:#}"))
+    };
+    let want = rewrite(&oracle, "main", &local);
+    let got = rewrite(&built_in, "main", &local);
+    assert!(want.is_ok(), "{want:?}");
+    assert_eq!(want, got);
+    // A push URL of its own, two of them, and a branch without an upstream.
+    run(&path, &["config", "remote.origin.pushurl", "https://push.example.com/a.git"]);
+    assert_eq!(rewrite(&oracle, "main", &local), rewrite(&built_in, "main", &local));
+    run(&path, &["config", "--add", "remote.origin.pushurl", "https://push.example.com/b.git"]);
+    let want = rewrite(&oracle, "main", &local);
+    assert!(want.is_err(), "{want:?}");
+    assert_eq!(want, rewrite(&built_in, "main", &local));
+    run(&path, &["config", "--unset-all", "remote.origin.pushurl"]);
+    run(&path, &["branch", "lonely"]);
+    let want = rewrite(&oracle, "lonely", &local);
+    assert!(want.is_err(), "{want:?}");
+    assert_eq!(want, rewrite(&built_in, "lonely", &local));
+    // Too far apart: six commits ahead.
+    for number in 0..6 {
+        sandbox.write(&path, &format!("far{number}.txt"), "x\n");
+        sandbox.commit(&path, &format!("far {number}"));
+    }
+    let far = head(&path);
+    let want = rewrite(&oracle, "main", &far);
+    assert!(want.is_err(), "{want:?}");
+    assert_eq!(want, rewrite(&built_in, "main", &far));
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}
+
+#[test]
+fn the_attribute_check_of_line_staging_equals_gits() {
+    let sandbox = Sandbox::new("picks_line_blocker");
+    let path = sandbox.init("repo");
+    run(&path, &["config", "diff.zip.textconv", "cat"]);
+    run(&path, &["config", "diff.plain.xfuncname", "^x"]);
+    sandbox.write(
+        &path,
+        ".gitattributes",
+        "\"my file.dat\" filter=lfs\n*.zipped diff=zip\n*.plain diff=plain\n*.noted filter=lfs # note\n!neg.dat filter=lfs\n\
+         *.unset -filter\nsub/** filter=special\n",
+    );
+    for name in ["my file.dat", "a.zipped", "a.plain", "a.noted", "neg.dat", "b.unset", "sub/deep.txt", "plain.txt"] {
+        sandbox.write(&path, name, "text\n");
+    }
+    sandbox.commit(&path, "files");
+    let oracle = common::git();
+    let built_in = native();
+    let mut blocked = 0;
+    for name in ["my file.dat", "a.zipped", "a.plain", "a.noted", "neg.dat", "b.unset", "sub/deep.txt", "plain.txt"] {
+        let want = oracle.line_staging_blocker(&oracle.open(&path).unwrap(), name).expect("git's check");
+        let got = built_in.line_staging_blocker(&built_in.open(&path).unwrap(), name).expect("the built-in check");
+        assert_eq!(want, got, "{name}");
+        blocked += usize::from(want.is_some());
+    }
+    assert_eq!(blocked, 3, "the quoted pattern, the textconv driver and the subfolder rule block");
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}

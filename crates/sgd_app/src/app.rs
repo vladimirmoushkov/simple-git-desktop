@@ -245,6 +245,8 @@ pub fn run() {
     // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
     let mut settings = SettingsStore::new(location);
     settings.load();
+    // The servers the person approved for the Windows account in an earlier run (the engine keeps them in memory only).
+    sgd_workspace::signin::adapter::restore_windows_accounts(&git, &settings.current().windows_sign_in_hosts);
     // Closing the last window quits on every system (GPUI keeps a macOS app running by default; Avalonia's
     // `ShutdownMode.OnLastWindowClose` did not).
     let app = application();

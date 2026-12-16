@@ -39,7 +39,7 @@ mod update_check;
 
 pub use app_settings::{
     AppSettings, GitAuthentication, GitAuthenticationKind, GitIdentity, RecentRepository, RepositoryMap,
-    SavedRemoteAuthentication, SettingsParseError, WindowPlacement,
+    SavedRemoteAuthentication, SettingsParseError, TrustedServer, WindowPlacement,
 };
 pub use commit_identities::{
     CommitIdentities, ConfiguredGitAuthor, DetectedIdentity, RepositoryIdentityChoice, ResolvedIdentity,
@@ -54,17 +54,16 @@ pub use update_check::{AvailableUpdate, ReleaseInfo, UpdateCheck, UpdateCheckOut
 pub use authentication_fields::{AuthenticationFields, AuthenticationFieldsChanged};
 pub use authentication_form_field::{AuthenticationFormField, SettingsAuthenticationChoice};
 pub use diagnostics_report::{DiagnosticsFacts, DiagnosticsReport, ProcessFacts, RepositoryDiagnostics};
-pub use github_accounts_dialog::{GitCredentialManagerAccounts, GitHubAccounts, GitHubAccountsDialog};
+pub use github_accounts_dialog::{GitHubAccounts, GitHubAccountsDialog};
 pub use identities_dialog::{IdentitiesDialog, IdentityFormDialog};
 pub use identity_editor::{IdentityEditor, IdentityEntry};
 pub use remote_authentication::{
     AuthenticationMode, AuthenticationRules, RemoteAuthenticationStore, RemoteUrls, RepositoryPreferences,
-    TransportRoute, TransportSetup,
 };
 pub use repository_settings_dialog::{
     RemoteChoice, RepositorySettingsDialog, SPEED_UP_LABEL, WorkContext, speed_up_hint,
 };
-pub use settings_dialog::{IdentityChoice, SettingsDialog};
+pub use settings_dialog::{IdentityChoice, SettingsDialog, TrustKind, TrustRow};
 pub use settings_feature::{
     DIAGNOSTICS_COPIED_NOTICE, DIAGNOSTICS_READ_LIMIT, SETTINGS_WITH_TOOLS_DESCRIPTION, SettingsFeature, SettingsParts,
 };

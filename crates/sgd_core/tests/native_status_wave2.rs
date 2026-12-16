@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Git, RepositoryStatus, unsupported};
+use sgd_core::{Git, RepositoryStatus};
 use std::path::{Path, PathBuf};
 
 fn native() -> Git {
@@ -50,16 +50,6 @@ fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     assert_eq!(describe(&want), describe(&got), "{what}");
     assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got
-}
-
-/// The built-in status declines with a reason that contains `part`.
-fn assert_declined(checkout: &Path, part: &str, what: &str) {
-    let built_in = native();
-    let location = built_in.open(checkout).expect("open");
-    let error = built_in.status(&location).expect_err(what);
-    let found = unsupported(&error).unwrap_or_else(|| panic!("{what}: not Unsupported: {error:#}"));
-    assert!(found.requirement.contains(part), "{what}: {found:?}");
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
 }
 
 fn repo(sandbox: &Sandbox, files: &[(&str, &str)]) -> PathBuf {
@@ -108,7 +98,8 @@ fn rename_settings_are_followed() {
     let path = repo(&sandbox, &[("a.txt", TEXT)]);
     run(&path, &["config", "status.renames", "copies"]);
     run(&path, &["mv", "a.txt", "b.txt"]);
-    assert_declined(&path, "copies", "status.renames=copies");
+    let got = assert_same(&path, "status.renames=copies with only a rename");
+    assert!(got.notes.iter().any(|note| note.contains("copies")), "{:?}", got.notes);
 }
 
 fn conflict_repo(sandbox: &Sandbox) -> PathBuf {
@@ -287,13 +278,21 @@ fn submodule_ignore_rules_are_followed_or_declined() {
     let sandbox = Sandbox::new("w2_submodule_ignore");
     let (path, _origin) = submodule_fixture(&sandbox);
     sandbox.write(&path.join("sub"), "lib.txt", "modified inside\n");
+    // A rule is not applied: the row is listed in full and the status says so (`native_status_refusals.rs`).
+    let noted = |what: &str| {
+        let built_in = native();
+        let location = built_in.open(&path).expect("open");
+        let status = built_in.status(&location).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        assert!(status.notes.iter().any(|note| note.starts_with("sub:")), "{what}: {:?}", status.notes);
+        assert!(status.changes.iter().any(|c| c.path == "sub" && c.is_submodule), "{what}: {status:?}");
+    };
     run(&path, &["config", "submodule.sub.ignore", "dirty"]);
-    assert_declined(&path, "ignore", "submodule.sub.ignore=dirty");
+    noted("submodule.sub.ignore=dirty");
     run(&path, &["config", "submodule.sub.ignore", "all"]);
-    assert_declined(&path, "ignore", "submodule.sub.ignore=all");
+    noted("submodule.sub.ignore=all");
     run(&path, &["config", "--unset", "submodule.sub.ignore"]);
     run(&path, &["config", "diff.ignoreSubmodules", "all"]);
-    assert_same(&path, "diff.ignoreSubmodules=all");
+    assert_same(&path, "diff.ignoreSubmodules=all: both leave the row out");
 }
 
 #[test]
@@ -314,18 +313,25 @@ fn big_and_version_4_indexes_match_git() {
 }
 
 #[test]
-fn flagged_index_entries_are_declined_with_their_reason() {
+fn flagged_index_entries_are_read_as_git_reads_them() {
     let sandbox = Sandbox::new("w2_flags");
     let path = repo(&sandbox, &[("a.txt", "one\n"), ("b.txt", "two\n"), ("c.txt", "three\n")]);
     run(&path, &["update-index", "--skip-worktree", "a.txt"]);
-    assert_declined(&path, "skip-worktree", "skip-worktree");
+    sandbox.write(&path, "a.txt", "edited\n");
+    assert_same(&path, "skip-worktree");
     run(&path, &["update-index", "--no-skip-worktree", "a.txt"]);
     run(&path, &["update-index", "--assume-unchanged", "b.txt"]);
-    assert_declined(&path, "assume-unchanged", "assume-unchanged");
+    sandbox.write(&path, "b.txt", "edited\n");
+    assert_same(&path, "assume-unchanged");
     run(&path, &["update-index", "--no-assume-unchanged", "b.txt"]);
+    // An intent-to-add entry is named as unread; the other rows are Git's (`native_status_g2`).
     sandbox.write(&path, "new.txt", "n\n");
     run(&path, &["add", "--intent-to-add", "new.txt"]);
-    assert_declined(&path, "intent-to-add", "intent-to-add");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("the status without the intent-to-add file");
+    assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["new.txt"], "{status:?}");
+    assert!(status.unread[0].reason.contains("intent-to-add"), "{status:?}");
 }
 
 #[test]
@@ -343,9 +349,13 @@ fn excludes_and_attributes_files_from_the_configuration_are_followed() {
     sandbox.write(&path, "z.txt", "kept\n");
     sandbox.write(&path, "a.txt", "one\r\ntwo changed\r\n");
     assert_same(&path, "core.excludesFile and core.attributesFile");
-    // A filter in the attributes file is Git's to apply.
+    // A filter in the attributes file is Git's to apply: the file it converts is named as unread.
+    run(&path, &["config", "filter.shout.clean", "tr a-z A-Z"]);
     std::fs::write(&attributes, "*.txt filter=shout\n").unwrap();
-    assert_declined(&path, "filter", "a filter attribute in core.attributesFile");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("the status without the converted file");
+    assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["a.txt"], "{status:?}");
 }
 
 #[test]
@@ -366,8 +376,16 @@ fn binary_and_other_harmless_attributes_no_longer_decline() {
     sandbox.write(&path, "a.png", "png changed\n");
     sandbox.write(&path, "c.txt", "text\r\nchanged\r\n");
     assert_same(&path, "binary, -diff and linguist attributes");
-    sandbox.write(&path, ".gitattributes", "*.txt filter=lfs diff=lfs merge=lfs -text\n");
-    assert_declined(&path, "filter", "a filter attribute");
+    // A filter only Git applies: the file it converts is named as unread, the status stays (see `native_status_g2`).
+    run(&path, &["config", "filter.shout.clean", "tr a-z A-Z"]);
+    run(&path, &["config", "filter.shout.smudge", "cat"]);
+    sandbox.write(&path, ".gitattributes", "*.txt filter=shout\n");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("the status without the converted file");
+    assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["c.txt"], "{status:?}");
+    assert!(status.unread[0].reason.contains("filter"), "{status:?}");
+    assert!(status.changes.iter().all(|change| change.path != "c.txt"), "{status:?}");
 }
 
 #[test]
@@ -443,7 +461,7 @@ fn a_held_index_lock_does_not_stop_the_read() {
 }
 
 #[test]
-fn renames_that_could_pair_either_way_are_declined_and_unique_ones_match_git() {
+fn renames_that_could_pair_either_way_are_paired_as_git_pairs_them_and_unique_ones_match_git() {
     let sandbox = Sandbox::new("w2_rename_ties");
     // Two deleted files with the same content and one added file with it: Git picks by name, libgit2 may not.
     let path = sandbox.init("tie");
@@ -453,7 +471,7 @@ fn renames_that_could_pair_either_way_are_declined_and_unique_ones_match_git() {
     run(&path, &["rm", "--quiet", "a.txt", "b.txt"]);
     sandbox.write(&path, "c.txt", "same content\nsecond line\nthird line\n");
     run(&path, &["add", "c.txt"]);
-    assert_declined(&path, "same content", "a tie");
+    assert_same(&path, "a tie: Git pairs by file name, then by order");
     // Distinct contents pair without doubt, whatever the order of the names.
     let path = sandbox.init("untied");
     sandbox.write(&path, "a.txt", "alpha alpha alpha\nalpha two\nalpha three\n");

@@ -1,5 +1,5 @@
 //! What the built-in network engine knows about the person's sign-ins: saved HTTPS sign-ins in Git Credential
-//! Manager's format (read only), sign-ins given for this session, the servers approved for the Windows account, SSH
+//! Manager's format (read, and written or removed only when the person asks), sign-ins given for this session, the servers approved for the Windows account, SSH
 //! key passphrases and the certificates the person decided to trust. All of it is per `Git` instance and set through
 //! the functions below, never read from a place the person did not name. No credential helper and no Git Credential
 //! Manager program is ever started.
@@ -32,7 +32,19 @@ pub trait CredentialStore: Send + Sync + std::fmt::Debug {
 
     /// Every sign-in whose service starts with `prefix` (for the accounts list).
     fn list(&self, prefix: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String>;
+
+    /// Saves a sign-in under `service` (the person asked for it). A store that cannot write says why.
+    fn save(&self, _service: &str, _credential: &StoredCredential) -> std::result::Result<(), String> {
+        Err(READ_ONLY.to_string())
+    }
+
+    /// Removes the sign-in saved under `service` for `username` (the person asked for it). Nothing saved is not an error.
+    fn erase(&self, _service: &str, _username: &str) -> std::result::Result<(), String> {
+        Err(READ_ONLY.to_string())
+    }
 }
+
+const READ_ONLY: &str = "this sign-in store cannot be written on this system";
 
 /// Git Credential Manager's stores as far as they are read here. Windows: the generic credentials named
 /// `git:https://host` in Windows Credential Manager. macOS and Linux: not read yet.
@@ -47,6 +59,14 @@ impl CredentialStore for SystemCredentialStore {
     fn list(&self, prefix: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String> {
         system::list(prefix)
     }
+
+    fn save(&self, service: &str, credential: &StoredCredential) -> std::result::Result<(), String> {
+        system::save(service, credential)
+    }
+
+    fn erase(&self, service: &str, username: &str) -> std::result::Result<(), String> {
+        system::erase(service, username)
+    }
 }
 
 #[cfg(windows)]
@@ -54,7 +74,8 @@ mod system {
     use super::StoredCredential;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Security::Credentials::{
-        CRED_TYPE_GENERIC, CREDENTIALW, CredEnumerateW, CredFree, CredReadW,
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW,
+        CredWriteW,
     };
 
     const NOT_FOUND: u32 = 1168; // ERROR_NOT_FOUND
@@ -128,6 +149,52 @@ mod system {
         Ok(Some(credential))
     }
 
+    /// Writes the sign-in as Git Credential Manager does: a generic credential named `git:<service>` whose user name is
+    /// the account and whose blob is the secret in UTF-8, kept for this computer.
+    pub(super) fn save(service: &str, credential: &StoredCredential) -> Result<(), String> {
+        let mut target = wide(&format!("git:{service}"));
+        let mut user = wide(&credential.username);
+        let mut blob = credential.secret.as_bytes().to_vec();
+        // SAFETY: an all-zero CREDENTIALW is valid (null pointers, zero sizes); the fields set below point at buffers
+        // that outlive the call.
+        let mut entry: CREDENTIALW = unsafe { std::mem::zeroed() };
+        entry.Type = CRED_TYPE_GENERIC;
+        entry.TargetName = target.as_mut_ptr();
+        entry.UserName = user.as_mut_ptr();
+        entry.CredentialBlobSize = blob.len() as u32;
+        entry.CredentialBlob = blob.as_mut_ptr();
+        entry.Persist = CRED_PERSIST_LOCAL_MACHINE;
+        // SAFETY: `entry` is fully initialised and its buffers are alive.
+        let ok = unsafe { CredWriteW(&entry, 0) };
+        // the secret does not stay in memory longer than needed
+        blob.fill(0);
+        if ok == 0 {
+            // SAFETY: plain call.
+            let code = unsafe { GetLastError() };
+            return Err(format!("Windows Credential Manager could not be written (error {code})"));
+        }
+        Ok(())
+    }
+
+    /// Removes the credential `git:<service>` when it belongs to `username` (nothing saved is not an error).
+    pub(super) fn erase(service: &str, username: &str) -> Result<(), String> {
+        match find(service)? {
+            Some(found) if found.username == username => {}
+            _ => return Ok(()),
+        }
+        let target = wide(&format!("git:{service}"));
+        // SAFETY: `target` is terminated.
+        let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            // SAFETY: plain call.
+            let code = unsafe { GetLastError() };
+            if code != NOT_FOUND {
+                return Err(format!("Windows Credential Manager could not be changed (error {code})"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
         let filter = wide(&format!("git:{prefix}*"));
         let mut count = 0u32;
@@ -161,13 +228,21 @@ mod system {
 mod system {
     use super::StoredCredential;
 
-    const WHY: &str = "saved sign-ins of Git Credential Manager cannot be read on this system yet";
+    const WHY: &str = "saved sign-ins of Git Credential Manager cannot be read or written on this system yet";
 
     pub(super) fn find(_service: &str) -> Result<Option<StoredCredential>, String> {
         Err(WHY.to_string())
     }
 
     pub(super) fn list(_prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+        Err(WHY.to_string())
+    }
+
+    pub(super) fn save(_service: &str, _credential: &StoredCredential) -> Result<(), String> {
+        Err(WHY.to_string())
+    }
+
+    pub(super) fn erase(_service: &str, _username: &str) -> Result<(), String> {
         Err(WHY.to_string())
     }
 }
@@ -178,8 +253,14 @@ pub(crate) struct NetworkSettings {
     approved_hosts: Mutex<BTreeSet<String>>,
     store: Mutex<Option<Arc<dyn CredentialStore>>>,
     session: Mutex<Vec<(String, StoredCredential)>>,
+    /// Sign-ins a server rejected in this session (service, sign-in): they are not sent again, and stay where they are
+    /// saved until the person decides to remove or replace them.
+    rejected: Mutex<Vec<(String, StoredCredential)>>,
     passphrases: Mutex<HashMap<PathBuf, String>>,
-    trusted_certificates: Mutex<Vec<Vec<u8>>>,
+    /// The server certificates the person decided to trust, each for one host and port only.
+    trusted_certificates: Mutex<Vec<(String, u16, Vec<u8>)>>,
+    /// (connect, read) in milliseconds; None is the default of [`DEFAULT_CONNECT_TIMEOUT`] and [`DEFAULT_READ_TIMEOUT`].
+    timeouts: Mutex<Option<(u32, u32)>>,
 }
 
 impl std::fmt::Debug for NetworkSettings {
@@ -211,8 +292,13 @@ impl NetworkSettings {
         self.passphrases.lock().unwrap().get(key).cloned()
     }
 
-    pub(crate) fn is_certificate_trusted(&self, der: &[u8]) -> bool {
-        self.trusted_certificates.lock().unwrap().iter().any(|trusted| trusted == der)
+    pub(crate) fn is_certificate_trusted(&self, host: &str, port: u16, der: &[u8]) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.trusted_certificates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(h, p, trusted)| *h == host && *p == port && trusted == der)
     }
 
     fn store(&self) -> Arc<dyn CredentialStore> {
@@ -225,8 +311,19 @@ impl NetworkSettings {
         let Some((service, url_user)) = service_of(url) else { return Ok(Vec::new()) };
         let wanted = username.map(str::to_string).or(url_user);
         let mut found: Vec<StoredCredential> = Vec::new();
+        let rejected: Vec<StoredCredential> = self
+            .rejected
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(known, _)| *known == service)
+            .map(|(_, c)| c.clone())
+            .collect();
         let mut add = |credential: StoredCredential| {
-            if wanted.as_ref().is_none_or(|wanted| *wanted == credential.username) && !found.contains(&credential) {
+            if wanted.as_ref().is_none_or(|wanted| *wanted == credential.username)
+                && !found.contains(&credential)
+                && !rejected.contains(&credential)
+            {
                 found.push(credential);
             }
         };
@@ -251,12 +348,36 @@ impl NetworkSettings {
                 Err(reason) => error = Some(reason),
             }
         }
+        // no account named: the ones saved with their user name (`https://user@host`) are candidates too
+        if wanted.is_none()
+            && let Some((scheme, rest)) = service.split_once("://")
+            && let Ok(all) = store.list(&format!("{scheme}://"))
+        {
+            for (saved, credential) in all {
+                if saved
+                    .split_once("://")
+                    .and_then(|(_, tail)| tail.split_once('@'))
+                    .is_some_and(|(_, host)| host == rest)
+                {
+                    add(credential);
+                }
+            }
+        }
         if found.is_empty()
             && let Some(reason) = error
         {
             return Err(reason);
         }
         Ok(found)
+    }
+
+    /// A server answered `credential` (sent for `url`) with a refusal: it is not offered again in this session.
+    pub(crate) fn mark_rejected(&self, url: &str, credential: &StoredCredential) {
+        let Some((service, _)) = service_of(url) else { return };
+        let mut rejected = self.rejected.lock().unwrap();
+        if !rejected.iter().any(|(known, c)| *known == service && c == credential) {
+            rejected.push((service, credential.clone()));
+        }
     }
 
     pub(crate) fn accounts(&self, prefix: &str) -> Result<Vec<String>, String> {
@@ -273,7 +394,34 @@ impl NetworkSettings {
     }
 }
 
+/// How long a connection may take to be made, and how long a silent server is waited for (per wait, not in total).
+pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl Git {
+    /// Sets how long the network operations of this `Git` wait to connect and for a server that says nothing (every
+    /// wait on its own). libgit2 holds these two numbers once per process: the latest operation's setting is the one
+    /// in force while it runs.
+    pub fn set_network_timeouts(&self, connect: std::time::Duration, read: std::time::Duration) {
+        let millis = |duration: std::time::Duration| duration.as_millis().clamp(1, i32::MAX as u128) as u32;
+        *self.network().timeouts.lock().unwrap() = Some((millis(connect), millis(read)));
+    }
+
+    /// Puts this `Git`'s timeouts in force for the operation that is starting.
+    pub(crate) fn apply_network_timeouts(&self) {
+        let (connect, read) = self
+            .network()
+            .timeouts
+            .lock()
+            .unwrap()
+            .unwrap_or((DEFAULT_CONNECT_TIMEOUT.as_millis() as u32, DEFAULT_READ_TIMEOUT.as_millis() as u32));
+        // SAFETY: libgit2 stores two integers; a concurrent connection reads one or the other value, both valid.
+        unsafe {
+            let _ = git2::opts::set_server_connect_timeout_in_milliseconds(connect as i32);
+            let _ = git2::opts::set_server_timeout_in_milliseconds(read as i32);
+        }
+    }
+
     pub(crate) fn network(&self) -> &NetworkSettings {
         &self.inner.network
     }
@@ -323,12 +471,76 @@ impl Git {
         };
     }
 
-    /// Trusts a server certificate (its DER bytes) that the system does not trust, after the person decided so.
-    pub fn trust_certificate(&self, der: &[u8]) {
+    /// Trusts a server certificate (its DER bytes) that the system does not trust, after the person decided so. The
+    /// trust holds for that host and port only (take them from the [`crate::UntrustedCertificate`]), for this `Git`
+    /// only.
+    pub fn trust_certificate(&self, host: &str, port: u16, der: &[u8]) {
+        let host = host.to_ascii_lowercase();
         let mut all = self.network().trusted_certificates.lock().unwrap();
-        if !all.iter().any(|known| known == der) {
-            all.push(der.to_vec());
+        if !all.iter().any(|(h, p, known)| *h == host && *p == port && known == der) {
+            all.push((host, port, der.to_vec()));
         }
+    }
+
+    /// The sign-ins a server rejected in this session, as (service, account): they are not sent again, and are still
+    /// saved wherever they were found. Offer the person to replace them (`save_sign_in`) or remove them
+    /// (`forget_saved_sign_in`); `forget_rejection` lets this `Git` try one again.
+    pub fn rejected_sign_ins(&self) -> Vec<(String, String)> {
+        self.network()
+            .rejected
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(service, c)| (service.clone(), c.username.clone()))
+            .collect()
+    }
+
+    /// Lets this `Git` offer a rejected sign-in of `username` at `url` again (nothing is saved or removed).
+    pub fn forget_rejection(&self, url: &str, username: &str) {
+        if let Some((service, _)) = service_of(url) {
+            self.network().rejected.lock().unwrap().retain(|(known, c)| !(*known == service && c.username == username));
+        }
+    }
+
+    /// Saves a sign-in for the servers at `url` in the sign-in store (Windows Credential Manager, in Git Credential
+    /// Manager's format), because the person asked. Replaces what was saved for that account; the rejection of an
+    /// earlier password for it is forgotten. Other systems have no writable store yet and say so.
+    pub fn save_sign_in(&self, url: &str, username: &str, secret: &str) -> Result<()> {
+        let Some((service, _)) = service_of(url) else {
+            return Err(crate::cancel::invalid_argument("Only http and https addresses have saved sign-ins."));
+        };
+        if username.trim().is_empty() {
+            return Err(crate::cancel::invalid_argument("A saved sign-in needs a user name."));
+        }
+        let named = match service.split_once("://") {
+            Some((scheme, rest)) => format!("{scheme}://{username}@{rest}"),
+            None => service.clone(),
+        };
+        self.network()
+            .store()
+            .save(&named, &StoredCredential { username: username.to_string(), secret: secret.to_string() })
+            .map_err(|reason| crate::process::git_error(format!("The sign-in could not be saved: {reason}."), -1))?;
+        self.forget_rejection(url, username);
+        Ok(())
+    }
+
+    /// Removes the sign-in saved for `username` at `url` from the sign-in store, because the person asked.
+    pub fn forget_saved_sign_in(&self, url: &str, username: &str) -> Result<()> {
+        let Some((service, _)) = service_of(url) else {
+            return Err(crate::cancel::invalid_argument("Only http and https addresses have saved sign-ins."));
+        };
+        let named = match service.split_once("://") {
+            Some((scheme, rest)) => format!("{scheme}://{username}@{rest}"),
+            None => service.clone(),
+        };
+        let store = self.network().store();
+        for target in [named, service] {
+            store.erase(&target, username).map_err(|reason| {
+                crate::process::git_error(format!("The sign-in could not be removed: {reason}."), -1)
+            })?;
+        }
+        self.forget_rejection(url, username);
+        Ok(())
     }
 
     /// The names of the accounts saved for GitHub in the sign-in store (Git Credential Manager's `github list`).
@@ -336,5 +548,113 @@ impl Git {
         self.network()
             .accounts("https://github.com")
             .map_err(|reason| crate::process::git_error(format!("Saved sign-ins could not be read: {reason}."), -1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store in memory: no test touches a real one.
+    #[derive(Debug, Default)]
+    struct Memory {
+        entries: Mutex<Vec<(String, StoredCredential)>>,
+    }
+
+    impl CredentialStore for Memory {
+        fn find(&self, service: &str) -> std::result::Result<Option<StoredCredential>, String> {
+            Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
+        }
+
+        fn list(&self, prefix: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String> {
+            Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+        }
+
+        fn save(&self, service: &str, credential: &StoredCredential) -> std::result::Result<(), String> {
+            let mut entries = self.entries.lock().unwrap();
+            entries.retain(|(known, _)| known != service);
+            entries.push((service.to_string(), credential.clone()));
+            Ok(())
+        }
+
+        fn erase(&self, service: &str, username: &str) -> std::result::Result<(), String> {
+            self.entries.lock().unwrap().retain(|(known, c)| !(known == service && c.username == username));
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReadOnly;
+
+    impl CredentialStore for ReadOnly {
+        fn find(&self, _: &str) -> std::result::Result<Option<StoredCredential>, String> {
+            Ok(None)
+        }
+
+        fn list(&self, _: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn engine(store: Arc<dyn CredentialStore>) -> Git {
+        let git = Git::native(Vec::new());
+        git.set_credential_store(store);
+        git
+    }
+
+    #[test]
+    fn a_saved_sign_in_is_written_only_when_asked_and_found_again() {
+        let store = Arc::new(Memory::default());
+        let git = engine(store.clone());
+        assert!(git.network().candidates("https://example.com/r.git", None).unwrap().is_empty());
+        assert!(store.entries.lock().unwrap().is_empty(), "looking for sign-ins writes nothing");
+        git.save_sign_in("https://example.com/r.git", "ann", "pw").unwrap();
+        assert_eq!(store.entries.lock().unwrap()[0].0, "https://ann@example.com");
+        let found = git.network().candidates("https://example.com/r.git", None).unwrap();
+        assert_eq!(found, vec![StoredCredential { username: "ann".into(), secret: "pw".into() }]);
+        assert!(git.save_sign_in("ssh://example.com/r.git", "ann", "pw").is_err());
+        assert!(git.save_sign_in("https://example.com/r.git", " ", "pw").is_err());
+    }
+
+    #[test]
+    fn a_rejected_sign_in_is_not_offered_again_and_stays_saved_until_the_person_decides() {
+        let store = Arc::new(Memory::default());
+        let git = engine(store.clone());
+        git.save_sign_in("https://example.com/r.git", "ann", "old").unwrap();
+        let old = StoredCredential { username: "ann".into(), secret: "old".into() };
+        git.network().mark_rejected("https://example.com/r.git", &old);
+        assert!(git.network().candidates("https://example.com/r.git", None).unwrap().is_empty(), "not sent again");
+        assert_eq!(store.entries.lock().unwrap().len(), 1, "and not removed by itself");
+        assert_eq!(git.rejected_sign_ins(), vec![("https://example.com".to_string(), "ann".to_string())]);
+        // another server, and another account at the same server, are not affected
+        git.save_sign_in("https://example.org/r.git", "ann", "old").unwrap();
+        assert_eq!(git.network().candidates("https://example.org/r.git", None).unwrap().len(), 1);
+        // a new password for the account is a new sign-in (saving it also forgets the rejection)
+        git.save_sign_in("https://example.com/r.git", "ann", "new").unwrap();
+        assert_eq!(git.network().candidates("https://example.com/r.git", None).unwrap()[0].secret, "new");
+        assert!(git.rejected_sign_ins().is_empty());
+        // the person can let the engine try the rejected one again
+        git.network().mark_rejected("https://example.com/r.git", &old);
+        git.forget_rejection("https://example.com/r.git", "ann");
+        assert!(git.rejected_sign_ins().is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_saved_sign_in_removes_that_account_only() {
+        let store = Arc::new(Memory::default());
+        let git = engine(store.clone());
+        git.save_sign_in("https://example.com/", "ann", "a").unwrap();
+        git.save_sign_in("https://example.com/", "bob", "b").unwrap();
+        git.forget_saved_sign_in("https://example.com/r.git", "ann").unwrap();
+        let left: Vec<String> = store.entries.lock().unwrap().iter().map(|(service, _)| service.clone()).collect();
+        assert_eq!(left, ["https://bob@example.com"]);
+    }
+
+    #[test]
+    fn a_store_that_cannot_write_says_so_and_loses_nothing() {
+        let git = engine(Arc::new(ReadOnly));
+        let error = git.save_sign_in("https://example.com/r.git", "ann", "pw").unwrap_err();
+        assert!(format!("{error:#}").contains("cannot be written"), "{error:#}");
+        assert!(git.forget_saved_sign_in("https://example.com/r.git", "ann").is_err());
     }
 }

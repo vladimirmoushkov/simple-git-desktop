@@ -16,6 +16,11 @@ use sgd_workspace::header::{
 };
 use sgd_workspace::platform::OsInfo;
 use sgd_workspace::shell::ShellViewModel;
+use sgd_workspace::signin::{
+    CertificateDialog, CertificatePrompt, CredentialsDialog, CredentialsPrompt, CredentialsReason, EngineToken,
+    HostKeyChangedDialog, HostKeyChangedPrompt, PassphraseDialog, PassphrasePrompt, UnknownHostDialog,
+    UnknownHostPrompt, WindowsAccountDialog, WindowsAccountPrompt,
+};
 use sgd_workspace::workflow::{
     CherryPickDialog, CherryPickPlan, CommitEditorDialog, SquashDialog, SquashPlan, StashDialog, UndoCommitDialog,
 };
@@ -43,6 +48,17 @@ pub const NAMES: &[&str] = &[
     "cherry-pick",
     "cherry-pick-merge",
     "cherry-pick-long",
+    "signin-credentials",
+    "signin-credentials-rejected",
+    "signin-credentials-long",
+    "signin-passphrase",
+    "signin-unknown-host",
+    "signin-host-key-changed",
+    "signin-windows-account",
+    "signin-certificate",
+    "github-accounts-two",
+    "github-accounts-empty",
+    "github-accounts-error",
 ];
 
 fn commit(id: &str, subject: &str, author: &str, parents: &[&str]) -> Commit {
@@ -193,6 +209,71 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
             commits[1].parents.push("9999999999999999999999999999999999999999".into());
             over!(CherryPickDialog::new(plan(commits, "release/1.4"), 2, true))
         }
+        "signin-credentials" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "https://git.example.com/team/orchard-planner.git".into(),
+                host: "git.example.com".into(),
+                username: None,
+                reason: CredentialsReason::NothingStored,
+            },
+            true,
+            OsInfo::current(),
+        )),
+        "signin-credentials-rejected" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "https://github.com/example/orchard-planner.git".into(),
+                host: "github.com".into(),
+                username: Some("alex-example".into()),
+                reason: CredentialsReason::Rejected,
+            },
+            true,
+            OsInfo::current(),
+        )),
+        "signin-credentials-long" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "https://git.internal.engineering.orchard-planner.example.com/team/orchard-planner.git".into(),
+                host: "git.internal.engineering.orchard-planner.example.com".into(),
+                username: Some("alexandra.example-with-a-long-account-name".into()),
+                reason: CredentialsReason::Rejected,
+            },
+            false,
+            OsInfo::current(),
+        )),
+        "signin-passphrase" => over!(PassphraseDialog::new(PassphrasePrompt {
+            key_path: PathBuf::from("C:/Users/example/.ssh/id_ed25519_orchard_planner_deploy_key"),
+            rejected: false,
+        })),
+        "signin-unknown-host" => over!(UnknownHostDialog::new(UnknownHostPrompt {
+            host: "git.example.com".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:uNiVeRsAlLySuRpRiSiNgLyLoNgFiNgErPrInTbAsE64TeXtHeRe".into(),
+            known_key_types: vec!["ssh-rsa".into()],
+            known_hosts_file: PathBuf::from("C:/Users/example/.ssh/known_hosts"),
+            token: EngineToken::none(),
+        })),
+        "signin-host-key-changed" => over!(HostKeyChangedDialog::new(HostKeyChangedPrompt {
+            host: "git.example.com".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:uNiVeRsAlLySuRpRiSiNgLyLoNgFiNgErPrInTbAsE64TeXtHeRe".into(),
+            known_fingerprints: vec!["SHA256:oLdKeYfInGeRpRiNtThAtWaSsAvEdBeFoReAnDiSnOwGoNe00".into()],
+            revoked: false,
+            known_hosts_file: Some(PathBuf::from("C:/Users/example/.ssh/known_hosts")),
+        })),
+        "signin-windows-account" => {
+            over!(WindowsAccountDialog::new(WindowsAccountPrompt { host: "tfs.internal.example.com".into() }))
+        }
+        "signin-certificate" => over!(CertificateDialog::new(CertificatePrompt {
+            host: "git.internal.example.com".into(),
+            port: Some(8443),
+            fingerprint:
+                "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89".into(),
+            token: EngineToken::none(),
+        })),
+        "github-accounts-two" => show_accounts(shell, SampleAccounts::Listed(&["alex-example", "alex-work"]), cx),
+        "github-accounts-empty" => show_accounts(shell, SampleAccounts::Listed(&[]), cx),
+        "github-accounts-error" => show_accounts(shell, SampleAccounts::Broken, cx),
         "long-branch" => over!(NewBranchDialog::new(long_branch, Some("2b6e0c95d1f4a37b8c9e"), HashSet::new())),
         _ => return false,
     }
@@ -206,5 +287,42 @@ fn plan(commits: Vec<Commit>, target: &str) -> CherryPickPlan {
         source: "main".into(),
         target: target.into(),
         expected_head: "d4e5f60718293a4b5c6d7e8f9012345678901234".into(),
+    }
+}
+
+/// What the GitHub accounts samples read: a fixed list, or a store that cannot be read. Never a real store.
+enum SampleAccounts {
+    Listed(&'static [&'static str]),
+    Broken,
+}
+
+struct SampleStore(SampleAccounts);
+
+impl sgd_workspace::settings::GitHubAccounts for SampleStore {
+    fn list(&self, _: &sgd_core::Cancel) -> anyhow::Result<Vec<String>> {
+        match &self.0 {
+            SampleAccounts::Listed(names) => Ok(names.iter().map(ToString::to_string).collect()),
+            SampleAccounts::Broken => anyhow::bail!("The credential store could not be read. Try again later."),
+        }
+    }
+
+    fn forget(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn can_save(&self) -> bool {
+        false
+    }
+
+    fn sign_in(&self, _: &str, _: &sgd_workspace::secret::Secret) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn show_accounts(shell: &Entity<ShellViewModel>, store: SampleAccounts, cx: &mut App) {
+    if let Some(feature) = shell.read(cx).settings_feature().cloned() {
+        let store: std::sync::Arc<dyn sgd_workspace::settings::GitHubAccounts> =
+            std::sync::Arc::new(SampleStore(store));
+        let _shown = feature.show_github_accounts(Some(store), cx);
     }
 }

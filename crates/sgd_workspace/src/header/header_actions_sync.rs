@@ -2,6 +2,7 @@
 //! `SyncTransport` (what a transport runs with).
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use gpui::{AppContext as _, Context};
@@ -30,8 +31,10 @@ impl SyncTransport {
     }
 }
 
-type Work =
-    Box<dyn FnOnce(&Git, &RepositoryLocation, &SyncTransport, &dyn Fn(Progress), &Cancel) -> anyhow::Result<()> + Send>;
+/// What a transport does once. It can run again after the person answered a sign-in question, so it is `Fn`.
+type Work = Arc<
+    dyn Fn(&Git, &RepositoryLocation, &SyncTransport, &dyn Fn(Progress), &Cancel) -> anyhow::Result<()> + Send + Sync,
+>;
 
 impl HeaderActions {
     /// The saved authentication of the repository for a transport to `remote` (`None`: Git's choice). C#:
@@ -109,17 +112,25 @@ impl HeaderActions {
         let plan = self.plan_transport(session, remote.as_deref(), cx);
         let (git, location) = parts(session);
         let clock = self.clock(cx);
-        self.run_write(
+        let transport = match plan {
+            Ok(transport) => Arc::new(transport),
+            // A saved mode this version cannot run: the operation fails at once, as before.
+            Err(error) => {
+                return self.run_write(text, Some(notice), OperationOptions::WRITE, move |_| Err(error), None, cx);
+            }
+        };
+        let engine_git = git.clone();
+        self.run_write_with_sign_in(
             text,
             Some(notice),
             OperationOptions::WRITE,
-            move |handle| {
-                let transport = plan?;
+            &engine_git,
+            Arc::new(move |handle| {
                 let may_prompt = transport.may_prompt;
                 Self::with_progress(&*clock, handle, &subject, true, may_prompt, |progress, cancel| {
                     work(&git, &location, &transport, progress, cancel)
                 })
-            },
+            }),
             None,
             cx,
         )
@@ -133,7 +144,7 @@ impl HeaderActions {
             None,
             "Fetching…".into(),
             "Fetching".into(),
-            Box::new(|git, location, transport, progress, cancel| {
+            Arc::new(|git, location, transport, progress, cancel| {
                 git.fetch_with_progress(location, Some(progress), cancel, Some(&transport.profiles))
             }),
             "Fetch completed".into(),
@@ -154,7 +165,7 @@ impl HeaderActions {
             remote,
             "Pulling…".into(),
             format!("Pulling {upstream}"),
-            Box::new(|git, location, transport, progress, cancel| {
+            Arc::new(|git, location, transport, progress, cancel| {
                 git.pull_with_progress(location, Some(progress), cancel, Some(&transport.profiles))
             }),
             "Pull completed".into(),
@@ -177,7 +188,7 @@ impl HeaderActions {
                 remote,
                 format!("Pushing {branch}…"),
                 format!("Pushing {branch}"),
-                Box::new(move |git, location, transport, progress, cancel| {
+                Arc::new(move |git, location, transport, progress, cancel| {
                     git.push_with_progress(location, &pushed, None, Some(progress), cancel, Some(&transport.profiles))
                 }),
                 "Push completed".into(),
@@ -242,7 +253,7 @@ impl HeaderActions {
                     Some(remote.clone()),
                     format!("Publishing {branch} to {remote}…"),
                     format!("Publishing {branch}"),
-                    Box::new(move |git, location, transport, progress, cancel| {
+                    Arc::new(move |git, location, transport, progress, cancel| {
                         git.push_with_progress(
                             location,
                             &pushed,
@@ -326,7 +337,7 @@ impl HeaderActions {
                     Some(rewrite.remote.clone()),
                     format!("{subject}…"),
                     subject,
-                    Box::new(move |git, location, transport, progress, cancel| {
+                    Arc::new(move |git, location, transport, progress, cancel| {
                         match git.rewrite_remote(location, &rewrite, Some(progress), cancel, transport.single.as_ref()) {
                             Err(error) if SyncTransport::is_stale_lease(&error) => Err(anyhow!(
                                 "{remote}/{shown_branch} moved after your last fetch, so Git refused to replace it. Fetch, review the new commits and try again.\n\n{error}"

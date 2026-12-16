@@ -173,7 +173,11 @@ impl ShellViewModel {
             cx.new(|cx| CherryPickActions::new(workspace, operations, banner, commands, dialogs, cx))
         };
         let subscriptions = vec![
-            cx.subscribe(&cherry_pick, |this, banner, _: &CherryPickEvent, cx| {
+            cx.subscribe(&cherry_pick, |this, banner, event: &CherryPickEvent, cx| {
+                if let CherryPickEvent::ReadFailed(reason) = event {
+                    let error = OperationError::from_text(reason, Some("Read the cherry-pick in progress"));
+                    this.operations.update(cx, |tracker, cx| tracker.report_error(error, cx));
+                }
                 let owns = banner.read(cx).owns_commit();
                 this.composer.update(cx, |composer, cx| composer.set_cherry_pick_owns_commit(owns, cx));
             }),

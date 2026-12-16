@@ -1,10 +1,11 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with two changes to libgit2. It replaces
-the crates.io copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published
-crate (686 files, 9.8 MB), plus this README; the `.crate` file's SHA-256
-(`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`) is the checksum `Cargo.lock` had before the patch.
-`.gitattributes` marks the folder `-text`, so Git keeps the bytes as they are and the patch below stays an exact diff.
+This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in five files
+(`sysdir.c`, `transports/winhttp.c`, `util/net.c`, `config.c`, `config_file.c`; the list below says which change does what). It replaces the crates.io
+copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (686 files,
+9.8 MB), plus this README; the `.crate` file's SHA-256 (`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`)
+is the checksum `Cargo.lock` had before the patch. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
+are and the diffs below are exact.
 
 ## Why (1: the Git probe)
 
@@ -23,7 +24,7 @@ Nothing else is changed. On macOS and Linux the function is not compiled (`#ifde
 
 ## The patches
 
-### 1. sysdir.c
+### 1. libgit2/src/libgit2/sysdir.c (the Git probe, above)
 
 ```diff
 --- a/libgit2/src/libgit2/sysdir.c
@@ -46,45 +47,310 @@ Nothing else is changed. On macOS and Linux the function is not compiled (`#ifde
  
 ```
 
-### 2. transports/winhttp.c
+### 2. transports/winhttp.c and util/net.c (the Windows transport and redirects)
 
-Why: Windows uses WinHTTP for `http://` and `https://` (`GIT_WINHTTP`). Upstream applies a `Location` header only when it
-starts with `https://`. A relative redirect (`Location: /team/repo.git/info/refs`, the common kind) or one to `http://`
-replayed the same request until "too many redirects", while the OpenSSL and SecureTransport transports (`http.c`) apply
-every kind through `git_net_url_apply_redirect`. The patch makes WinHTTP do what `http.c` does; a location with a host
-reconnects, a path on the same host keeps the connection. Proof: `http_follows_a_relative_redirect_of_the_first_request`
-in `crates/sgd_core/tests/native_transport.rs` (a fixture server that answers with a relative `Location`).
+Windows uses WinHTTP for `http://` and `https://` (`GIT_WINHTTP`); `http.c` (OpenSSL, SecureTransport) and `winhttp.c` both
+call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Each point has a test in
+`crates/sgd_core/tests/native_transport.rs` or `native_g2.rs` (gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`).
+
+- **The Windows account is never used unasked** (`acquire_url_cred`, `apply_userpass_credentials`, `acquire_fallback_cred`).
+  Upstream turned an address with an empty user name and password (`https://%00:%00@host/`, or a redirect to one) into the
+  signed-in Windows account (WinHTTP reads empty credentials for NTLM and Negotiate as "use the account"), and as a last
+  resort used the account for any server in the Intranet or Trusted zone. All three are gone: empty credentials are refused
+  for NTLM and Negotiate, and the account is sent only when the credentials callback returns `GIT_CREDENTIAL_DEFAULT`, which
+  the app does for hosts the person approved. User information in a redirect target is dropped
+  (`git_net_url_apply_redirect`). Not changed: with the autologon policy at "high" WinHTTP still sends the first NTLM
+  message (no password proof; it carries the computer and domain names) when a server asks for Negotiate, and nothing after it.
+- **Redirects stay on the server** (`git_net_url_apply_redirect`, used by both transports). A redirect is followed only on
+  the first request (`info/refs`), and only to the same scheme, host and port, to a path on the same server, or from `http` to
+  `https` on the same host with the default ports 80 and 443. Anything else fails with `cannot redirect from '<old>' to
+  '<new>'`, which the app turns into a typed error naming the new address. `winhttp.c` also applied only `https://` locations
+  (a relative or `http://` redirect replayed the request until "too many redirects"); it now goes through
+  `git_net_url_apply_redirect` like `http.c`, passes the current address (not the first one) to the credentials callback, and
+  frees `server.cred` (and forgets the mechanisms and the "address credentials presented" flag) whenever the scheme, host or
+  port of the connection changes.
+- **One certificate per request** (`send_request`, `certificate_check`). After WinHTTP reported a certificate error, the
+  request was resent on a new connection with every certificate check off, and the callback then saw any certificate as
+  "valid". The first accepted certificate is now remembered for the request, and a connection that presents another one fails
+  with `GIT_ECERTIFICATE`. (The check of a retried request runs after the request went out, because WinHTTP reports the
+  certificate of an accepted-with-errors connection only then; the application's own rule, one certificate per operation,
+  closes the later connections.)
+- **Timeouts** (`winhttp_connect`, `winhttp_stream_connect`). WinHTTP waited without limit. It now uses the values of
+  `GIT_OPT_SET_SERVER_CONNECT_TIMEOUT` and `GIT_OPT_SET_SERVER_TIMEOUT` (the socket stream's, which `ssh` already honours) and
+  keeps its old defaults when they are 0.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/winhttp.c
 +++ b/libgit2/src/libgit2/transports/winhttp.c
-@@ -1220,19 +1220,29 @@ replay:
+@@ -35,6 +35,14 @@
+ #define UUID_LENGTH_CCH	32
+ #define TIMEOUT_INFINITE -1
+ #define DEFAULT_CONNECT_TIMEOUT 60000
++
++/*
++ * Simple Git Desktop: the timeouts GIT_OPT_SET_SERVER_CONNECT_TIMEOUT and GIT_OPT_SET_SERVER_TIMEOUT set (the socket
++ * stream's, which libssh2 already honours). Upstream's WinHTTP transport ignored them and waited without limit for a
++ * silent server. 0 keeps the old values.
++ */
++extern int git_socket_stream__connect_timeout;
++extern int git_socket_stream__timeout;
+ #ifndef WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
+ #define WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH 0
+ #endif
+@@ -157,6 +165,17 @@
+ 		goto done;
+ 	}
+ 
++	/*
++	 * Simple Git Desktop: with NTLM or Negotiate an empty user name would make WinHTTP use the signed-in Windows
++	 * account (see acquire_url_cred). Basic and Digest accept an empty user name (a token as the password).
++	 */
++	if ((native_scheme == WINHTTP_AUTH_SCHEME_NEGOTIATE || native_scheme == WINHTTP_AUTH_SCHEME_NTLM) &&
++	    (c->username == NULL || c->username[0] == '\0')) {
++		git_error_set(GIT_ERROR_HTTP, "an empty user name is not a sign-in for NTLM or Negotiate");
++		error = GIT_EAUTH;
++		goto done;
++	}
++
+ 	if ((error = user_len = git_utf8_to_16_alloc(&user, c->username)) < 0)
+ 		goto done;
+ 
+@@ -218,15 +237,27 @@
+ 	const char *username,
+ 	const char *password)
+ {
+-	if (allowed_types & GIT_CREDENTIAL_USERPASS_PLAINTEXT)
++	/*
++	 * Simple Git Desktop: empty user name and password are not credentials. WinHTTP reads them as "use the signed-in
++	 * Windows account" for NTLM and Negotiate, which is how `https://%00:%00@host/` reached the account.
++	 */
++	if ((allowed_types & GIT_CREDENTIAL_USERPASS_PLAINTEXT) && !(*username == '\0' && *password == '\0'))
+ 		return git_credential_userpass_plaintext_new(cred, username, password);
+ 
+-	if ((allowed_types & GIT_CREDENTIAL_DEFAULT) && *username == '\0' && *password == '\0')
+-		return git_credential_default_new(cred);
+-
++	/*
++	 * Simple Git Desktop: an address with an empty user name and password (`https://%00:%00@host/`, or a
++	 * redirect to one) must never turn into the signed-in Windows account. Upstream returned the default
++	 * credential here, so the account was sent to whichever server asked for NTLM or Negotiate. The account
++	 * is used only when the credentials callback hands out GIT_CREDENTIAL_DEFAULT for a host the person approved.
++	 */
+ 	return 1;
+ }
+ 
++#if 0
++/*
++ * Simple Git Desktop: unreachable. Upstream's last resort used the Windows account for any server whose address
++ * lies in the My Computer, Intranet or Trusted zone, without asking. acquire_credentials no longer calls it.
++ */
+ static int acquire_fallback_cred(
+ 	git_credential **cred,
+ 	const char *url,
+@@ -282,8 +313,15 @@
+ 
+ 	return error;
+ }
+-
+-static int certificate_check(winhttp_stream *s, int valid)
++#endif
++
++/*
++ * Simple Git Desktop: `accepted` holds the server certificate that the check of this request accepted first (DER). After
++ * WinHTTP reported a certificate error and the check accepted the certificate anyway, send_request switches the
++ * request's certificate checks off and sends it again, on a new connection. That connection would be accepted
++ * whoever answers; so a certificate other than the accepted one fails the request.
++ */
++static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
+ {
+ 	int error;
+ 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+@@ -307,15 +345,28 @@
+ 		return -1;
+ 	}
+ 
++	if (accepted && accepted->size > 0 &&
++	    (accepted->size != cert_ctx->cbCertEncoded ||
++	     memcmp(accepted->ptr, cert_ctx->pbCertEncoded, accepted->size) != 0)) {
++		CertFreeCertificateContext(cert_ctx);
++		git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
++		return GIT_ECERTIFICATE;
++	}
++
+ 	git_error_clear();
+ 	cert.parent.cert_type = GIT_CERT_X509;
+ 	cert.data = cert_ctx->pbCertEncoded;
+ 	cert.len = cert_ctx->cbCertEncoded;
+ 	error = t->owner->connect_opts.callbacks.certificate_check((git_cert *) &cert, valid, t->server.url.host, t->owner->connect_opts.callbacks.payload);
+-	CertFreeCertificateContext(cert_ctx);
+ 
+ 	if (error == GIT_PASSTHROUGH)
+ 		error = valid ? 0 : GIT_ECERTIFICATE;
++
++	if (error == 0 && accepted && accepted->size == 0 &&
++	    git_str_set(accepted, (const char *)cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) < 0)
++		error = -1;
++
++	CertFreeCertificateContext(cert_ctx);
+ 
+ 	if (error < 0 && git_error_last()->klass == GIT_ERROR_NONE)
+ 		git_error_set(GIT_ERROR_HTTP, "user cancelled certificate check");
+@@ -378,8 +429,9 @@
+ 	BOOL peerdist = FALSE;
+ 	int error = -1;
+ 	unsigned long disable_redirects = WINHTTP_DISABLE_REDIRECTS;
+-	int default_timeout = TIMEOUT_INFINITE;
+-	int default_connect_timeout = DEFAULT_CONNECT_TIMEOUT;
++	int default_timeout = git_socket_stream__timeout > 0 ? git_socket_stream__timeout : TIMEOUT_INFINITE;
++	int default_connect_timeout =
++		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
+ 	DWORD autologon_policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+ 
+ 	const char *service_url = s->service_url;
+@@ -782,8 +834,9 @@
+ 	git_str ipv6 = GIT_STR_INIT, ua = GIT_STR_INIT;
+ 	const char *host;
+ 	int error = -1;
+-	int default_timeout = TIMEOUT_INFINITE;
+-	int default_connect_timeout = DEFAULT_CONNECT_TIMEOUT;
++	int default_timeout = git_socket_stream__timeout > 0 ? git_socket_stream__timeout : TIMEOUT_INFINITE;
++	int default_connect_timeout =
++		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
+ 	bool has_ua = true;
+ 	DWORD protocols =
+ 		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
+@@ -925,7 +978,7 @@
+ 	return success ? 0 : -1;
+ }
+ 
+-static int send_request(winhttp_stream *s, size_t len, bool chunked)
++static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
+ {
+ 	int request_failed = 1, error, attempts = 0;
+ 	DWORD ignore_flags, send_request_error;
+@@ -960,7 +1013,7 @@
+ 		if (!cert_valid ||
+ 			(!request_failed && s->status_sending_request_reached)) {
+ 			git_error_clear();
+-			if ((error = certificate_check(s, cert_valid)) < 0) {
++			if ((error = certificate_check(s, cert_valid, accepted)) < 0) {
+ 				if (git_error_last()->klass == GIT_ERROR_NONE)
+ 					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
+ 
+@@ -995,6 +1048,41 @@
+ 	return error;
+ }
+ 
++static int send_request(winhttp_stream *s, size_t len, bool chunked)
++{
++	git_str accepted = GIT_STR_INIT;
++	int error = send_request_with(s, len, chunked, &accepted);
++
++	git_str_dispose(&accepted);
++	return error;
++}
++
++/*
++ * Simple Git Desktop: what the credentials callback is told about the server: the address the connection has now
++ * (a redirect may have changed the scheme), without user information.
++ */
++static int current_address(git_str *out, const git_net_url *url)
++{
++	int ipv6 = (strchr(url->host, ':') != NULL);
++
++	git_str_printf(out, "%s://%s%s%s", url->scheme, ipv6 ? "[" : "", url->host, ipv6 ? "]" : "");
++
++	if (url->port && !git_net_url_is_default_port((git_net_url *)url))
++		git_str_printf(out, ":%s", url->port);
++
++	git_str_puts(out, url->path ? url->path : "/");
++	return git_str_oom(out) ? -1 : 0;
++}
++
++/* Everything learned about a server's authentication belongs to that server and scheme only. */
++static void reset_server_auth(winhttp_server *server)
++{
++	git_credential_free(server->cred);
++	server->cred = NULL;
++	server->auth_mechanisms = 0;
++	server->url_cred_presented = 0;
++}
++
+ static int acquire_credentials(
+ 	HINTERNET request,
+ 	winhttp_server *server,
+@@ -1032,13 +1120,10 @@
+ 				return error;
+ 		}
+ 
+-		/* Finally, invoke the fallback default credential lookup. */
+-		if (error > 0) {
+-			error = acquire_fallback_cred(&server->cred, url_str, allowed_types);
+-
+-			if (error < 0)
+-				return error;
+-		}
++		/*
++		 * Simple Git Desktop: no fallback to the Windows account here (see acquire_url_cred). Nothing found
++		 * behaves like a pass-through, and the caller reports the failed sign-in.
++		 */
+ 	}
+ 
+ 	/*
+@@ -1220,19 +1305,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
 -			if (!git__prefixcmp_icase(location8, prefix_https)) {
+-				bool follow = (t->owner->connect_opts.follow_redirects != GIT_REMOTE_REDIRECT_NONE);
+-
+-				/* Upgrade to secure connection; disconnect and start over */
+-				if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0) {
 +			/*
 +			 * Simple Git Desktop: apply every kind of Location through git_net_url_apply_redirect, as http.c
-+			 * does (a path, https:// and http:// to the same or another host). Upstream applied only https://
-+			 * locations, so a relative or http:// redirect replayed the same request until "too many redirects".
-+			 * A location with a host reconnects; a path on the same host keeps the connection.
++			 * does. Upstream applied only https:// locations (a relative or http:// redirect replayed the same
++			 * request until "too many redirects") and any host, with the first host's credentials. Now a redirect
++			 * is followed only on the first request and only within the same server (see git_net_url_apply_redirect);
++			 * when the scheme or port changes the connection is made again and nothing learned about the
++			 * authentication of the old one is kept.
 +			 */
 +			{
- 				bool follow = (t->owner->connect_opts.follow_redirects != GIT_REMOTE_REDIRECT_NONE);
-+				bool same_host = (location8[0] == '/');
- 
--				/* Upgrade to secure connection; disconnect and start over */
- 				if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0) {
++				bool follow =
++					(t->owner->connect_opts.follow_redirects == GIT_REMOTE_REDIRECT_ALL ||
++					 (t->owner->connect_opts.follow_redirects == GIT_REMOTE_REDIRECT_INITIAL &&
++					  s->verb == get_verb));
++				char *old_scheme = git__strdup(t->server.url.scheme);
++				char *old_host = git__strdup(t->server.url.host);
++				char *old_port = git__strdup(t->server.url.port);
++				bool moved = false;
++				int redirect_error = 0;
++
++				if (!old_scheme || !old_host || !old_port)
++					redirect_error = -1;
++				else if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0)
++					redirect_error = -1;
++				else
++					moved = (strcmp(old_scheme, t->server.url.scheme) != 0 ||
++						git__strcasecmp(old_host, t->server.url.host) != 0 ||
++						strcmp(old_port, t->server.url.port) != 0);
++
++				git__free(old_scheme);
++				git__free(old_host);
++				git__free(old_port);
++
++				if (redirect_error < 0) {
  					git__free(location8);
  					return -1;
  				}
  
 -				winhttp_close_connection(t);
-+				if (!same_host) {
-+					winhttp_close_connection(t);
- 
+-
 -				if (winhttp_connect(t) < 0)
 -					return -1;
++				if (moved) {
++					reset_server_auth(&t->server);
++					winhttp_close_connection(t);
++
 +					if (winhttp_connect(t) < 0) {
 +						git__free(location8);
 +						return -1;
@@ -93,6 +359,218 @@ in `crates/sgd_core/tests/native_transport.rs` (a fixture server that answers wi
  			}
  
  			git__free(location8);
+@@ -1241,11 +1359,17 @@
+ 
+ 		/* Handle authentication failures */
+ 		if (status_code == HTTP_STATUS_DENIED) {
+-			int error = acquire_credentials(s->request,
+-				&t->server,
+-				t->owner->url,
+-				t->owner->connect_opts.callbacks.credentials,
+-				t->owner->connect_opts.callbacks.payload);
++			git_str address = GIT_STR_INIT;
++			int error = current_address(&address, &t->server.url);
++
++			if (!error)
++				error = acquire_credentials(s->request,
++					&t->server,
++					address.ptr,
++					t->owner->connect_opts.callbacks.credentials,
++					t->owner->connect_opts.callbacks.payload);
++
++			git_str_dispose(&address);
+ 
+ 			if (error < 0) {
+ 				return error;
+```
+
+```diff
+--- a/libgit2/src/util/net.c
++++ b/libgit2/src/util/net.c
+@@ -930,10 +930,72 @@
+ 	}
+ }
+ 
++/*
++ * Simple Git Desktop: how a redirect is written in an error message. Never any user information; a location that is
++ * not an address (a path) stays as it is.
++ */
++static void redirect_display(git_str *out, const char *location)
++{
++	const char *authority = strstr(location, "://");
++	const char *end, *at = NULL, *scan;
++
++	if (!authority) {
++		git_str_puts(out, location);
++		return;
++	}
++
++	authority += 3;
++	end = authority + strcspn(authority, "/?#");
++
++	for (scan = authority; scan < end; scan++) {
++		if (*scan == '@')
++			at = scan;
++	}
++
++	if (at) {
++		git_str_put(out, location, authority - location);
++		git_str_puts(out, at + 1);
++	} else {
++		git_str_puts(out, location);
++	}
++}
++
++static void origin_display(git_str *out, const git_net_url *url)
++{
++	git_str_printf(out, "%s://%s%s%s", url->scheme, strchr(url->host, ':') ? "[" : "", url->host,
++		strchr(url->host, ':') ? "]" : "");
++
++	if (url->port && !git_net_url_is_default_port((git_net_url *)url))
++		git_str_printf(out, ":%s", url->port);
++}
++
++static int redirect_refused(const git_net_url *url, const char *location)
++{
++	git_str from = GIT_STR_INIT, to = GIT_STR_INIT;
++
++	origin_display(&from, url);
++	redirect_display(&to, location);
++
++	if (!git_str_oom(&from) && !git_str_oom(&to))
++		git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'", from.ptr, to.ptr);
++
++	git_str_dispose(&from);
++	git_str_dispose(&to);
++	return -1;
++}
++
++/*
++ * Simple Git Desktop: a redirect stays on the server the person chose. It is followed only when the request may be
++ * redirected at all (the first one, `info/refs`), and then only to a path of the same server, to the same scheme, host
++ * and port, or from http to https on the same host with the default ports 80 and 443. Anything else is refused with
++ * "cannot redirect from '<origin>' to '<address>'", and user information in the target is dropped. Upstream followed
++ * any host on the first request, so a server could send the saved password or the Windows account of the first host to
++ * another one.
++ */
+ int git_net_url_apply_redirect(
+ 	git_net_url *url,
+ 	const char *redirect_location,
+-	bool allow_offsite,
++	bool allow_redirect,
+ 	const char *service_suffix)
+ {
+ 	git_net_url tmp = GIT_NET_URL_INIT;
+@@ -941,6 +1003,11 @@
+ 
+ 	GIT_ASSERT(url);
+ 	GIT_ASSERT(redirect_location);
++
++	if (!allow_redirect) {
++		error = redirect_refused(url, redirect_location);
++		goto done;
++	}
+ 
+ 	if (redirect_location[0] == '/') {
+ 		git__free(url->path);
+@@ -950,34 +1017,39 @@
+ 			goto done;
+ 		}
+ 	} else {
+-		git_net_url *original = url;
++		bool permitted = true;
+ 
+ 		if ((error = git_net_url_parse(&tmp, redirect_location)) < 0)
+ 			goto done;
+ 
+-		/* Validate that this is a legal redirection */
+-
+-		if (original->scheme &&
+-		    strcmp(original->scheme, tmp.scheme) != 0 &&
+-		    strcmp(tmp.scheme, "https") != 0) {
+-			git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'",
+-				original->scheme, tmp.scheme);
+-
+-			error = -1;
++		if (url->scheme && url->host && url->port) {
++			bool same_host = (git__strcasecmp(url->host, tmp.host) == 0);
++			bool same_scheme = (strcmp(url->scheme, tmp.scheme) == 0);
++			bool same_port = (strcmp(url->port, tmp.port) == 0);
++			bool upgrade = (strcmp(url->scheme, "http") == 0 && strcmp(tmp.scheme, "https") == 0 &&
++				strcmp(url->port, "80") == 0 && strcmp(tmp.port, "443") == 0);
++
++			permitted = same_host && ((same_scheme && same_port) || upgrade);
++		}
++
++		if (!permitted) {
++			error = redirect_refused(url, redirect_location);
+ 			goto done;
+ 		}
+ 
+-		if (original->host &&
+-		    !allow_offsite &&
+-		    git__strcasecmp(original->host, tmp.host) != 0) {
+-			git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'",
+-				original->host, tmp.host);
+-
+-			error = -1;
+-			goto done;
+-		}
++		/* No user information from the server. The first address's own stays (same server). */
++		git__free(tmp.username);
++		tmp.username = NULL;
++		git__free(tmp.password);
++		tmp.password = NULL;
+ 
+ 		git_net_url_swap(url, &tmp);
++
++		/* `tmp` holds the previous address now */
++		url->username = tmp.username;
++		tmp.username = NULL;
++		url->password = tmp.password;
++		tmp.password = NULL;
+ 	}
+ 
+ 	/* Remove the service suffix if it was given to us */
+```
+
+### 3. config.c and config_file.c (a setting without a value)
+
+A setting that has no value (`rebase` alone on a line of `[branch "x"]`) reads as NULL, and libgit2 matched a regular
+expression against it or compiled it: an access violation that ends the process. `multivar_iter_next` (the iterator behind
+`git_config_get_multivar_foreach`) and `write_on_variable` (`git_config_set_multivar` and `_delete_multivar`, which libgit2
+itself calls when it writes a remote's refspec) now match an empty string. (`diff.<driver>.funcname` and `xfuncname` without
+a value were checked and do not crash: `diff_driver_add_patterns` ends its loop on NULL, so diff_driver.c is unchanged.)
+
+```diff
+--- a/libgit2/src/libgit2/config.c
++++ b/libgit2/src/libgit2/config.c
+@@ -1107,7 +1107,9 @@
+ 		if (!iter->have_regex)
+ 			return 0;
+ 
+-		if (git_regexp_match(&iter->regex, (*entry)->entry.value) == 0)
++		/* Simple Git Desktop: a setting without a value (`rebase` alone on a line) is NULL; the regular expression is
++		 * matched against an empty string instead of crashing. */
++		if (git_regexp_match(&iter->regex, (*entry)->entry.value ? (*entry)->entry.value : "") == 0)
+ 			return 0;
+ 	}
+ 
+```
+
+```diff
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -1066,7 +1066,8 @@
+ 
+ 	/* If we have a regex to match the value, see if it matches */
+ 	if (has_matched && write_data->preg != NULL)
+-		has_matched = (git_regexp_match(write_data->preg, var_value) == 0);
++		/* Simple Git Desktop: a setting without a value has none (NULL); match an empty string, do not crash. */
++		has_matched = (git_regexp_match(write_data->preg, var_value ? var_value : "") == 0);
+ 
+ 	/* If this isn't the name/value we're looking for, simply dump the
+ 	 * existing data back out and continue on.
 ```
 
 ## Licence
@@ -107,14 +585,15 @@ files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision,
 1. Find the new version (`cargo update -p libgit2-sys --precise <version>` with the `[patch]` line commented out
    resolves it; `git2` decides which versions are allowed). Unpack its `.crate` (from `~/.cargo/registry/cache`, or
    `cargo vendor` in a scratch folder) over this folder, delete files that no longer exist upstream, and keep this README.
-2. Re-apply the patches (two diffs above): `git apply --directory=third_party/libgit2-sys --whitespace=nowarn` the diff above, or edit
+2. Re-apply the patches (the diffs above): `git apply --directory=third_party/libgit2-sys --whitespace=nowarn` the diff above, or edit
    `libgit2/src/libgit2/sysdir.c` by hand: put the early `return 0;` (with its comment) after the declarations of
    `git_win32__find_system_dirs`. If libgit2 moved the function, the goal is the same: on Windows no lookup of
    `git.exe`, `git.cmd` or the registry key.
 3. Update the versions and the SHA-256 above, `cargo metadata` to refresh `Cargo.lock`, and run
    `python tools/gpui/licences.py generate` (the bundle must match) and `python tools/gpui/licences.py check`.
 4. `cargo test -p sgd_core --test libgit2_system_dirs` must pass (it fails when the lookup is back), and so must
-   `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 cargo test -p sgd_core --test native_transport` (the redirect). Check again that
+   `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 cargo test -p sgd_core --test native_transport --test native_g2` (redirects, the Windows
+   account, certificates, timeouts). Check again that
    libgit2 has no other look-up or start the app can reach: `git_process_start` is called only from
    `transports/ssh_exec.c`, which is compiled only with `GIT_SSH_EXEC` (this build defines `GIT_SSH` and
    `GIT_SSH_LIBSSH2`, never `GIT_SSH_EXEC`); `RegOpenKeyExW` is used only in `sysdir.c`; `git_fs_path_find_executable` only by the process code.

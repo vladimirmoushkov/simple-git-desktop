@@ -81,7 +81,6 @@ impl Git {
         let config = repo.config().ok()?;
         if !same_path(repo.path(), &location.common_directory)
             || config_has(&config, "core.worktree")
-            || config_has(&config, "extensions.relativeworktrees")
             || crate::native::unreadable_include(&config).is_some()
             || has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
@@ -104,10 +103,10 @@ impl Git {
             let reference = reference.ok()?;
             let name = reference.name().ok()?;
             let Some(short) = name.strip_prefix("refs/heads/") else { continue };
-            if reference.kind() != Some(ReferenceType::Direct)
-                || reference.target().is_none()
-                || !Reference::is_valid_name(name)
-            {
+            if reference.kind() != Some(ReferenceType::Direct) || reference.target().is_none() {
+                continue; // a symbolic branch: that entry only is left out
+            }
+            if !Reference::is_valid_name(name) {
                 return None;
             }
             branches.push((
@@ -156,7 +155,6 @@ impl Git {
         let config = repo.config().ok()?;
         if !same_path(repo.path(), &location.common_directory)
             || config_has(&config, "core.worktree")
-            || config_has(&config, "extensions.relativeworktrees")
             || crate::native::unreadable_include(&config).is_some()
             || has_link_in_path(&location.common_directory)
         {
@@ -184,10 +182,7 @@ impl Git {
                 return None;
             }
             if reference.kind() != Some(ReferenceType::Direct) {
-                if is_remote {
-                    continue; // origin/HEAD and other symbolic references
-                }
-                return None;
+                continue; // origin/HEAD and other symbolic references; a symbolic branch is left out the same way
             }
             let tip = reference.target()?;
             found.push((
@@ -286,7 +281,8 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
             let recorded = std::fs::read_to_string(&gitdir).ok()?;
             let recorded = recorded.trim_end();
             if recorded.is_empty() || !Path::new(recorded).is_absolute() {
-                return None;
+                // A relative path (extensions.relativeWorktrees) is not followed: that worktree only is left out.
+                continue;
             }
             let path = recorded.strip_suffix("/.git").unwrap_or(recorded);
             let state = head(repo, &entry.join("HEAD"))?;

@@ -80,19 +80,25 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  #ifndef WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
  #define WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH 0
  #endif
-@@ -115,7 +123,10 @@
+@@ -115,7 +123,16 @@
  	unsigned sent_request : 1,
  		received_response : 1,
  		chunked : 1,
 -		status_sending_request_reached: 1;
 +		status_sending_request_reached: 1,
 +		another_certificate: 1;
-+	/* Simple Git Desktop: the certificate accepted for this request so far (DER), or NULL (see winhttp_status) */
++	/*
++	 * Simple Git Desktop: the certificate accepted for this stream so far (DER), kept for the life of the stream: WinHTTP
++	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, from inside WinHttpReceiveResponse, and
++	 * the certificate of each connection is compared with it in winhttp_status.
++	 */
++	git_str accepted_certificate;
++	/* points at accepted_certificate while a request is being sent or answered (see winhttp_status) */
 +	git_str *accepted;
  } winhttp_stream;
  
  typedef struct {
-@@ -157,6 +168,17 @@
+@@ -157,6 +174,17 @@
  		goto done;
  	}
  
@@ -110,7 +116,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	if ((error = user_len = git_utf8_to_16_alloc(&user, c->username)) < 0)
  		goto done;
  
-@@ -218,15 +240,27 @@
+@@ -218,15 +246,27 @@
  	const char *username,
  	const char *password)
  {
@@ -142,7 +148,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  static int acquire_fallback_cred(
  	git_credential **cred,
  	const char *url,
-@@ -282,8 +316,15 @@
+@@ -282,8 +322,15 @@
  
  	return error;
  }
@@ -160,7 +166,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int error;
  	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
-@@ -307,15 +348,28 @@
+@@ -307,15 +354,28 @@
  		return -1;
  	}
  
@@ -190,7 +196,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (error < 0 && git_error_last()->klass == GIT_ERROR_NONE)
  		git_error_set(GIT_ERROR_HTTP, "user cancelled certificate check");
-@@ -378,8 +432,9 @@
+@@ -378,8 +438,9 @@
  	BOOL peerdist = FALSE;
  	int error = -1;
  	unsigned long disable_redirects = WINHTTP_DISABLE_REDIRECTS;
@@ -202,7 +208,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	DWORD autologon_policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
  
  	const char *service_url = s->service_url;
-@@ -499,6 +554,16 @@
+@@ -499,6 +560,16 @@
  	/* Disable WinHTTP redirects so we can handle them manually. Why, you ask?
  	 * http://social.msdn.microsoft.com/Forums/windowsdesktop/en-US/b2ff8879-ab9f-4218-8f09-16d25dff87ae
  	 */
@@ -219,7 +225,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	if (!WinHttpSetOption(s->request,
  		WINHTTP_OPTION_DISABLE_FEATURE,
  		&disable_redirects,
-@@ -597,46 +662,134 @@
+@@ -597,46 +668,134 @@
  	return error;
  }
  
@@ -369,7 +375,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  }
  
  static int write_chunk(HINTERNET request, const char *buffer, size_t len)
-@@ -654,8 +807,7 @@
+@@ -654,8 +813,7 @@
  		git_str_cstr(&buf),	(DWORD)git_str_len(&buf),
  		&bytes_written)) {
  		git_str_dispose(&buf);
@@ -379,7 +385,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	git_str_dispose(&buf);
-@@ -664,16 +816,14 @@
+@@ -664,16 +822,14 @@
  	if (!WinHttpWriteData(request,
  		buffer, (DWORD)len,
  		&bytes_written)) {
@@ -398,7 +404,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	return 0;
-@@ -739,10 +889,41 @@
+@@ -739,10 +895,41 @@
  
  			break;
  
@@ -442,7 +448,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  }
  
-@@ -782,8 +963,9 @@
+@@ -782,8 +969,9 @@
  	git_str ipv6 = GIT_STR_INIT, ua = GIT_STR_INIT;
  	const char *host;
  	int error = -1;
@@ -454,7 +460,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	bool has_ua = true;
  	DWORD protocols =
  		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
-@@ -793,6 +975,12 @@
+@@ -793,6 +981,12 @@
  
  	t->session = NULL;
  	t->connection = NULL;
@@ -467,7 +473,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	/* Prepare port */
  	if (git__strntol32(&port, t->server.url.port,
-@@ -925,7 +1113,7 @@
+@@ -925,7 +1119,7 @@
  	return success ? 0 : -1;
  }
  
@@ -476,7 +482,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int request_failed = 1, error, attempts = 0;
  	DWORD ignore_flags, send_request_error;
-@@ -947,8 +1135,12 @@
+@@ -947,8 +1141,12 @@
  					client_cert_requested = 1;
  					break;
  				default:
@@ -491,7 +497,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  		}
  
-@@ -960,7 +1152,7 @@
+@@ -960,7 +1158,7 @@
  		if (!cert_valid ||
  			(!request_failed && s->status_sending_request_reached)) {
  			git_error_clear();
@@ -500,7 +506,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				if (git_error_last()->klass == GIT_ERROR_NONE)
  					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
  
-@@ -995,8 +1187,56 @@
+@@ -995,8 +1193,52 @@
  	return error;
  }
  
@@ -509,20 +515,16 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +	int error;
 +
 +	s->another_certificate = 0;
++	/* not reset afterwards: the callback checks the later legs of the exchange (WinHttpReceiveResponse) too */
 +	s->accepted = accepted;
 +	error = send_request_loop(s, len, chunked, accepted);
-+	s->accepted = NULL;
 +
 +	return error;
 +}
 +
 +static int send_request(winhttp_stream *s, size_t len, bool chunked)
 +{
-+	git_str accepted = GIT_STR_INIT;
-+	int error = send_request_with(s, len, chunked, &accepted);
-+
-+	git_str_dispose(&accepted);
-+	return error;
++	return send_request_with(s, len, chunked, &s->accepted_certificate);
 +}
 +
 +/*
@@ -557,7 +559,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	winhttp_server *server,
  	const char *url_str,
  	git_credential_acquire_cb cred_cb,
-@@ -1005,7 +1245,7 @@
+@@ -1005,7 +1247,7 @@
  	int allowed_types;
  	int error = 1;
  
@@ -566,7 +568,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		return -1;
  
  	if (allowed_types) {
-@@ -1032,13 +1272,10 @@
+@@ -1032,13 +1274,10 @@
  				return error;
  		}
  
@@ -584,7 +586,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1098,8 +1335,7 @@
+@@ -1098,8 +1337,7 @@
  			if (!WinHttpWriteData(s->request,
  				"0\r\n\r\n", 5,
  				&bytes_written)) {
@@ -594,7 +596,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  		}
  		else if (s->post_body) {
-@@ -1131,8 +1367,7 @@
+@@ -1131,8 +1369,7 @@
  				if (!WinHttpWriteData(s->request, buffer,
  					bytes_read, &bytes_written)) {
  					git__free(buffer);
@@ -604,7 +606,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				}
  
  				len -= bytes_read;
-@@ -1147,8 +1382,7 @@
+@@ -1147,8 +1384,7 @@
  		}
  
  		if (!WinHttpReceiveResponse(s->request, 0)) {
@@ -614,7 +616,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		}
  
  		/* Verify that we got a 200 back */
-@@ -1220,19 +1454,52 @@
+@@ -1220,19 +1456,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
@@ -676,7 +678,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
-@@ -1241,11 +1508,18 @@
+@@ -1241,11 +1510,18 @@
  
  		/* Handle authentication failures */
  		if (status_code == HTTP_STATUS_DENIED) {
@@ -700,7 +702,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  			if (error < 0) {
  				return error;
-@@ -1256,6 +1530,7 @@
+@@ -1256,6 +1532,7 @@
  			}
  		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
  			int error = acquire_credentials(s->request,
@@ -708,7 +710,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				&t->proxy,
  				t->owner->connect_opts.proxy_opts.url,
  				t->owner->connect_opts.proxy_opts.credentials,
-@@ -1310,8 +1585,7 @@
+@@ -1310,8 +1587,7 @@
  		(DWORD)buf_size,
  		&dw_bytes_read))
  	{
@@ -718,7 +720,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	*bytes_read = dw_bytes_read;
-@@ -1346,8 +1620,7 @@
+@@ -1346,8 +1622,7 @@
  			(LPCVOID)buffer,
  			(DWORD)len,
  			&bytes_written)) {
@@ -728,6 +730,26 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	GIT_ASSERT((DWORD)len == bytes_written);
+@@ -1532,6 +1807,8 @@
+ 	winhttp_stream *s = (winhttp_stream *)stream;
+ 
+ 	winhttp_stream_close(s);
++	s->accepted = NULL;
++	git_str_dispose(&s->accepted_certificate);
+ 	git__free(s);
+ }
+ 
+@@ -1549,6 +1826,10 @@
+ 	s->parent.read = winhttp_stream_read;
+ 	s->parent.write = winhttp_stream_write_single;
+ 	s->parent.free = winhttp_stream_free;
++	{
++		git_str none = GIT_STR_INIT;
++		s->accepted_certificate = none;
++	}
+ 
+ 	*stream = s;
+ 
 ```
 
 ```diff

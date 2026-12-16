@@ -27,7 +27,7 @@ use super::dialogs::{
     UnknownHostDialog, WindowsAccountDialog,
 };
 use super::engine::SignInEngine;
-use super::request::{SignInAnswer, SignInRequest};
+use super::request::{CredentialsPrompt, SignInAnswer, SignInRequest};
 use crate::dialogs::{Completion, DialogModel, DialogService};
 use crate::platform::OsFamily;
 use crate::settings::SettingsStore;
@@ -130,6 +130,15 @@ impl SignInFlow {
                         cancel.cancel();
                         return Err(anyhow::Error::new(CheckoutChanged));
                     }
+                    // a name and password chosen in the question about the Windows account answer the credentials question
+                    let request = match (&request, &answer) {
+                        (SignInRequest::WindowsAccount(account), SignInAnswer::Credentials { .. })
+                            if account.password.is_some() =>
+                        {
+                            SignInRequest::Credentials(account.password.clone().expect("checked"))
+                        }
+                        _ => request.clone(),
+                    };
                     if let (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, save, .. }) =
                         (&request, &answer)
                     {
@@ -202,9 +211,18 @@ impl SignInFlow {
         })
     }
 
+    async fn ask_credentials(&self, prompt: &CredentialsPrompt, cx: &mut AsyncApp) -> Asked {
+        let can_save = self.engine.can_save_credentials();
+        let (dialogs, os) = (self.dialogs.clone(), self.os);
+        let dialog = cx.new(|_| CredentialsDialog::new(prompt.clone(), can_save, os));
+        if !show(&dialogs, &dialog, cx).await {
+            return Asked::Dismissed;
+        }
+        let (username, secret, save) = dialog.update(cx, |dialog, _| dialog.take_answer());
+        Asked::Answer(SignInAnswer::Credentials { username, secret, save })
+    }
+
     async fn ask(&self, request: &SignInRequest, cx: &mut AsyncApp) -> Asked {
-        let engine = self.engine.clone();
-        let os = self.os;
         let dialogs = self.dialogs.clone();
         match request {
             SignInRequest::UnknownHostKey(prompt) => {
@@ -233,19 +251,17 @@ impl SignInFlow {
                 }
                 Asked::Answer(SignInAnswer::Passphrase(dialog.update(cx, |dialog, _| dialog.take_secret())))
             }
-            SignInRequest::Credentials(prompt) => {
-                let can_save = engine.can_save_credentials();
-                let dialog = cx.new(|_| CredentialsDialog::new(prompt.clone(), can_save, os));
-                if !show(&dialogs, &dialog, cx).await {
-                    return Asked::Dismissed;
-                }
-                let (username, secret, save) = dialog.update(cx, |dialog, _| dialog.take_answer());
-                Asked::Answer(SignInAnswer::Credentials { username, secret, save })
-            }
+            SignInRequest::Credentials(prompt) => self.ask_credentials(prompt, cx).await,
             SignInRequest::WindowsAccount(prompt) => {
                 let dialog = cx.new(|_| WindowsAccountDialog::new(prompt.clone()));
                 if !show(&dialogs, &dialog, cx).await {
                     return Asked::Dismissed;
+                }
+                // a name and password instead of the account (NTLM takes both): the credentials question follows
+                if dialog.read_with(cx, |dialog, _| dialog.wants_password())
+                    && let Some(password) = &prompt.password
+                {
+                    return self.ask_credentials(password, cx).await;
                 }
                 Asked::Answer(SignInAnswer::ApproveWindowsAccount)
             }

@@ -428,6 +428,7 @@ impl<'a> Link<'a> {
             reason,
             saved_refused: reason == SignInReason::Rejected && self.refused_one_is_saved(url),
             username_locked: self.state.address_user.borrow().is_some(),
+            password_allowed: allowed.contains(CredentialType::USER_PASS_PLAINTEXT),
         };
         // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
         // session (it stays saved until the person decides what to do with it)
@@ -463,6 +464,11 @@ impl<'a> Link<'a> {
         if allowed.contains(CredentialType::DEFAULT) {
             if self.network().is_approved(url) {
                 return Cred::default();
+            }
+            // NTLM takes a name and password as well: after one was refused, the question is for a new one (the Windows
+            // account was not what the person chose); before that, the question about the account offers both.
+            if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) && refused_before {
+                return Err(refusal(SignInReason::Rejected));
             }
             return Err(refusal(SignInReason::WindowsAccountNotApproved));
         }
@@ -803,6 +809,7 @@ impl<'a> Link<'a> {
                 return NeedsSignIn {
                     saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&url),
                     username_locked: self.state.address_user.borrow().is_some(),
+                    password_allowed: false,
                     url,
                     host: self.host.clone(),
                     username: self
@@ -983,6 +990,33 @@ mod tests {
         let git = Git::native(Vec::new());
         git.set_credential_store(std::sync::Arc::new(Empty));
         git
+    }
+
+    /// R6 of the second recheck. A server that offers NTLM takes a name and password as well as the Windows account. Before
+    /// anything was tried, the question about the account says so; after a password was refused, the account that was not
+    /// chosen is not what is asked again.
+    #[test]
+    fn a_server_that_takes_a_password_and_the_windows_account_offers_both() {
+        let url = "https://example.test/r.git";
+        let git = engine();
+        let both = CredentialType::USER_PASS_PLAINTEXT | CredentialType::DEFAULT;
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, both).is_err());
+        let needed = typed_sign_in(&link);
+        assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved);
+        assert!(needed.password_allowed, "the question can offer a name and password");
+        // Negotiate alone takes no password
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, CredentialType::DEFAULT).is_err());
+        assert!(!typed_sign_in(&link).password_allowed);
+        // a typed password is sent first, and once refused the question is for another one
+        git.set_session_credential(url, "ann", "typed");
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, both).is_ok());
+        assert!(link.http_credentials(url, None, both).is_err());
+        assert_eq!(typed_sign_in(&link).reason, SignInReason::Rejected);
     }
 
     /// A sign-in store in memory that can be written (no test touches a real one).

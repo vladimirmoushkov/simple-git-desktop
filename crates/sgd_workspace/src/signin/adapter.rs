@@ -40,6 +40,17 @@ pub fn restore_trusted_certificates(git: &Git, servers: &[crate::settings::Trust
     );
 }
 
+fn credentials_prompt(need: &sgd_core::NeedsSignIn, reason: CredentialsReason) -> CredentialsPrompt {
+    CredentialsPrompt {
+        url: need.url.clone(),
+        host: need.host.clone(),
+        username: need.username.clone(),
+        reason,
+        saved_refused: need.saved_refused,
+        username_locked: need.username_locked,
+    }
+}
+
 impl SignInEngine for CoreEngine {
     fn classify(&self, error: &anyhow::Error) -> Option<SignInRequest> {
         if let Some(need) = sgd_core::needs_sign_in(error) {
@@ -47,19 +58,16 @@ impl SignInEngine for CoreEngine {
                 SignInReason::WindowsAccountNotApproved => SignInRequest::WindowsAccount(WindowsAccountPrompt {
                     host: need.host.clone(),
                     origin: sgd_core::origin_of(&need.url).unwrap_or_else(|| format!("https://{}", need.host)),
+                    password: need.password_allowed.then(|| credentials_prompt(need, CredentialsReason::NothingStored)),
                 }),
-                reason => SignInRequest::Credentials(CredentialsPrompt {
-                    url: need.url.clone(),
-                    host: need.host.clone(),
-                    username: need.username.clone(),
-                    reason: if reason == SignInReason::Rejected {
+                reason => SignInRequest::Credentials(credentials_prompt(
+                    need,
+                    if reason == SignInReason::Rejected {
                         CredentialsReason::Rejected
                     } else {
                         CredentialsReason::NothingStored
                     },
-                    saved_refused: need.saved_refused,
-                    username_locked: need.username_locked,
-                }),
+                )),
             });
         }
         if let Some(need) = sgd_core::needs_passphrase(error) {

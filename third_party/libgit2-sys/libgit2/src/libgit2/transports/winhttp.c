@@ -125,7 +125,13 @@ typedef struct {
 		chunked : 1,
 		status_sending_request_reached: 1,
 		another_certificate: 1;
-	/* Simple Git Desktop: the certificate accepted for this request so far (DER), or NULL (see winhttp_status) */
+	/*
+	 * Simple Git Desktop: the certificate accepted for this stream so far (DER), kept for the life of the stream: WinHTTP
+	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, from inside WinHttpReceiveResponse, and
+	 * the certificate of each connection is compared with it in winhttp_status.
+	 */
+	git_str accepted_certificate;
+	/* points at accepted_certificate while a request is being sent or answered (see winhttp_status) */
 	git_str *accepted;
 } winhttp_stream;
 
@@ -1192,20 +1198,16 @@ static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_st
 	int error;
 
 	s->another_certificate = 0;
+	/* not reset afterwards: the callback checks the later legs of the exchange (WinHttpReceiveResponse) too */
 	s->accepted = accepted;
 	error = send_request_loop(s, len, chunked, accepted);
-	s->accepted = NULL;
 
 	return error;
 }
 
 static int send_request(winhttp_stream *s, size_t len, bool chunked)
 {
-	git_str accepted = GIT_STR_INIT;
-	int error = send_request_with(s, len, chunked, &accepted);
-
-	git_str_dispose(&accepted);
-	return error;
+	return send_request_with(s, len, chunked, &s->accepted_certificate);
 }
 
 /*
@@ -1805,6 +1807,8 @@ static void winhttp_stream_free(git_smart_subtransport_stream *stream)
 	winhttp_stream *s = (winhttp_stream *)stream;
 
 	winhttp_stream_close(s);
+	s->accepted = NULL;
+	git_str_dispose(&s->accepted_certificate);
 	git__free(s);
 }
 
@@ -1822,6 +1826,10 @@ static int winhttp_stream_alloc(winhttp_subtransport *t, winhttp_stream **stream
 	s->parent.read = winhttp_stream_read;
 	s->parent.write = winhttp_stream_write_single;
 	s->parent.free = winhttp_stream_free;
+	{
+		git_str none = GIT_STR_INIT;
+		s->accepted_certificate = none;
+	}
 
 	*stream = s;
 

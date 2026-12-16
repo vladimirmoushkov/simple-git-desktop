@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- A clone or fetch of a server with branches named `a<b`, `x|y` or `aux` (valid in Git, not as Windows file names), or with both `Main` and `main`, works as in Git: those references are kept in `packed-refs`. One that cannot be kept (its name differs only in capitals from a loose reference that is there already) is named in the notice, never dropped silently.
+- A clone of a server with a branch whose name is not text now has `refs/remotes/origin/HEAD` and every tag, as Git's clone does, and downloads the pack once (it was downloaded twice, and a tag on a commit no branch reaches was missing).
 - Removing a clone's leftover temporary folder never changes anything outside it: a file in it that is also linked from elsewhere keeps its read-only attribute, and only a folder or marker whose whole name is a temporary-folder name is removed. The notice about a folder that only looks like one no longer says an earlier clone left it.
 - A push that the server answers with an error (a 500, say) after you signed in shows that answer, not "failed to write final chunk: The parameter is incorrect".
 - A server that redirects a clone, fetch, push or connection check to an address that does not end with the one asked for (`.../info/refs?service=...`) is refused at once with Git's sentence ("unable to update url base from redirection"), instead of sending the next requests to wrong addresses.

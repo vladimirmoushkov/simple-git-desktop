@@ -281,18 +281,74 @@ pub(crate) fn reflog_message(remote: &str, local: &str, change: Change) -> Strin
     format!("fetch {remote}: {what}")
 }
 
-/// Sets and deletes references in one transaction: all of them, or none. Returns the changes made.
-pub(crate) fn apply(
-    repo: &Repository,
-    remote: &str,
-    updates: &[Update],
-    deletes: &[String],
-) -> Result<Vec<(String, Change)>> {
+/// What `apply` did.
+pub(crate) struct Applied {
+    pub changes: Vec<(String, Change)>,
+    /// References that could not be kept on this system: a loose file of the same name in another capitalisation is in
+    /// the way (`Main` beside `main`). They are named to the person, never dropped silently.
+    pub unkept: Vec<String>,
+}
+
+/// Sets and deletes references: all of them, or none (but see `unkept`). References whose names are no file names here, or
+/// that differ only in capitals from another one where the files do not, are written to `packed-refs` as Git's clone
+/// writes them (see `network_packed`); the others go through one libgit2 transaction.
+pub(crate) fn apply(repo: &Repository, remote: &str, updates: &[Update], deletes: &[String]) -> Result<Applied> {
+    use crate::network_packed as packed;
+    let common = repo.commondir().to_path_buf();
+    let folds = packed::ignores_case(repo);
+    // The names there are, by their folded form: what a new name could be confused with.
+    let mut known: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
+    if folds {
+        let mut note = |name: &str| {
+            known.entry(name.to_lowercase()).or_default().insert(name.to_string());
+        };
+        for update in updates {
+            note(&update.local);
+        }
+        if let Ok(references) = repo.references() {
+            for reference in references.flatten() {
+                if let Ok(name) = reference.name() {
+                    note(name);
+                }
+            }
+        }
+        let text = std::fs::read(common.join("packed-refs")).unwrap_or_default();
+        for line in String::from_utf8_lossy(&text).lines() {
+            if let Some((_, name)) = line.split_once(' ')
+                && !line.starts_with(['#', '^'])
+            {
+                note(name);
+            }
+        }
+    }
+    let confusable = |name: &str| folds && known.get(&name.to_lowercase()).is_some_and(|names| names.len() > 1);
+    let mut unkept: Vec<String> = Vec::new();
+    let mut by_libgit2: Vec<&Update> = Vec::new();
+    let mut by_file: Vec<&Update> = Vec::new();
+    for update in updates {
+        if packed::is_not_a_file_name(&update.local) {
+            // no file can have this name (and `aux` would reach a device): no look at the file system
+            by_file.push(update);
+        } else if !confusable(&update.local) {
+            by_libgit2.push(update);
+        } else {
+            match packed::loose_file(&common, &update.local) {
+                // its own loose file: libgit2 writes it (and the other capitalisation goes to `packed-refs`)
+                Some(true) => by_libgit2.push(update),
+                // the file of another capitalisation answers for this name: it cannot be kept here
+                Some(false) => unkept.push(update.local.clone()),
+                None => by_file.push(update),
+            }
+        }
+    }
+    let (delete_by_file, delete_by_libgit2): (Vec<&String>, Vec<&String>) = deletes.iter().partition(|name| {
+        packed::is_not_a_file_name(name) || (confusable(name) && packed::loose_file(&common, name) != Some(true))
+    });
     let mut transaction = repo.transaction().map_err(lock_error)?;
-    for name in deletes {
+    for name in &delete_by_libgit2 {
         transaction.lock_ref(name).map_err(lock_error)?;
     }
-    for update in updates {
+    for update in &by_libgit2 {
         transaction.lock_ref(&update.local).map_err(lock_error)?;
     }
     let signature = repo
@@ -304,7 +360,14 @@ pub(crate) fn apply(
     let mut refused = Vec::new();
     let mut writes = Vec::new();
     for update in updates {
-        let old = repo.refname_to_id(&update.local).ok();
+        if unkept.contains(&update.local) {
+            continue;
+        }
+        let old = if by_file.contains(&update) {
+            packed::read_packed(&common, &update.local)
+        } else {
+            repo.refname_to_id(&update.local).ok()
+        };
         match classify(repo, update, old) {
             Ok(Change::Unchanged) => changes.push((update.local.clone(), Change::Unchanged)),
             Ok(change) => {
@@ -326,18 +389,25 @@ pub(crate) fn apply(
         text.push_str("error: some local refs could not be updated; try running\n 'git remote prune' to remove any old, conflicting branches");
         return Err(crate::process::git_error(text, 1));
     }
-    for name in deletes {
+    for name in &delete_by_libgit2 {
         transaction.remove(name).map_err(lock_error)?;
     }
+    let mut file_sets: Vec<(String, Oid)> = Vec::new();
     for (update, change) in &writes {
+        if by_file.contains(update) {
+            file_sets.push((update.local.clone(), update.oid));
+            continue;
+        }
         let message = reflog_message(remote, &update.local, *change);
         transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
     }
     transaction.commit().map_err(lock_error)?;
+    let file_removes: Vec<String> = delete_by_file.iter().map(|name| (*name).clone()).collect();
+    packed::update(repo, &file_sets, &file_removes)?;
     for name in deletes {
         changes.push((name.clone(), Change::Forced));
     }
-    Ok(changes)
+    Ok(Applied { changes, unkept })
 }
 
 fn lock_error(error: git2::Error) -> anyhow::Error {

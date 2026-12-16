@@ -53,6 +53,9 @@ struct Engine<'a> {
     notices: std::cell::RefCell<Vec<String>>,
     /// What the last fetch saw of the remote: its HEAD and its branches (for a clone made by this engine).
     seen: std::cell::RefCell<Option<Seen>>,
+    /// A clone's own fetch takes every tag in the first transfer, as `git clone` does (no later request for tags the pack
+    /// did not carry), whatever `remote.<name>.tagopt` says.
+    all_tags: std::cell::Cell<bool>,
 }
 
 /// The remote's HEAD and branches, as the last `fetch` read them; names that are not text are in `left_out`.
@@ -204,7 +207,16 @@ impl<'a> Engine<'a> {
             .and_then(|mut config| config.snapshot())
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         crate::network_policy::check_values_present(&config)?;
-        Ok(Engine { git, repo, config, cancel, progress, notices: Default::default(), seen: Default::default() })
+        Ok(Engine {
+            git,
+            repo,
+            config,
+            cancel,
+            progress,
+            notices: Default::default(),
+            seen: Default::default(),
+            all_tags: Default::default(),
+        })
     }
 
     fn report(&self, progress: Progress) {
@@ -254,6 +266,90 @@ impl<'a> Engine<'a> {
             }
         }
         !self.cancel.is_cancelled()
+    }
+
+    // ---- pull ---------------------------------------------------------------------------------------------------
+
+    /// The merge heads the fetch recorded in FETCH_HEAD (the lines Git does not mark `not-for-merge`).
+    fn merge_heads(&self) -> Vec<Oid> {
+        let text = std::fs::read_to_string(self.repo.path().join("FETCH_HEAD")).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                let (id, flag) = (fields.next()?, fields.next()?);
+                (flag.is_empty()).then(|| Oid::from_str(id).ok()).flatten()
+            })
+            .collect()
+    }
+
+    /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
+    fn decide_pull(&self) -> Result<()> {
+        let branch = current_branch(&self.repo);
+        let heads = self.merge_heads();
+        if heads.is_empty() {
+            let Some(branch) = branch else {
+                return Err(git_error(
+                    "You are not currently on a branch.\nPlease specify which branch you want to merge with.\nSee git-pull(1) \
+                     for details.\n\n    git pull <remote> <branch>\n",
+                    1,
+                ));
+            };
+            if let Some(merge) = merge_values(&self.config, &branch)?.into_iter().next() {
+                return Err(git_error(
+                    format!(
+                        "Your configuration specifies to merge with the ref '{merge}'\nfrom the remote, but no such ref was \
+                         fetched."
+                    ),
+                    1,
+                ));
+            }
+            let remote = self
+                .config
+                .get_string(&format!("branch.{branch}.remote"))
+                .ok()
+                .filter(|remote| !remote.is_empty())
+                .or_else(|| default_remote(&self.repo, &self.config))
+                .unwrap_or_else(|| "<remote>".to_string());
+            return Err(git_error(
+                format!(
+                    "There is no tracking information for the current branch.\nPlease specify which branch you want to merge \
+                     with.\nSee git-pull(1) for details.\n\n    git pull <remote> <branch>\n\nIf you wish to set tracking \
+                     information for this branch you can do so with:\n\n    git branch --set-upstream-to={remote}/<branch> \
+                     {branch}\n"
+                ),
+                1,
+            ));
+        }
+        if heads.len() > 1 {
+            return Err(git_error("fatal: Cannot fast-forward to multiple branches.", 128));
+        }
+        let target = heads[0];
+        let head = self.repo.head().ok().and_then(|head| head.target());
+        let Some(head) = head else {
+            return Err(unsupported_error(
+                "pull".to_string(),
+                "a branch with no commit yet cannot be pulled by this engine".to_string(),
+            ));
+        };
+        let descends = |tip: Oid, base: Oid| tip == base || self.repo.graph_descendant_of(tip, base).unwrap_or(false);
+        if descends(head, target) {
+            return Ok(()); // Already up to date.
+        }
+        if descends(target, head) {
+            return Err(unsupported_error(
+                "pull".to_string(),
+                "moving the working folder to the fetched commit is not built into Simple Git Desktop yet".to_string(),
+            ));
+        }
+        let advice = self.config.get_bool("advice.diverging").unwrap_or(true)
+            && self.config.get_bool("advice.default").unwrap_or(true);
+        let hint = if advice {
+            "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: \
+             or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config advice.diverging false\"\n"
+        } else {
+            ""
+        };
+        Err(git_error(format!("{hint}fatal: Not possible to fast-forward, aborting."), 128))
     }
 
     // ---- fetch --------------------------------------------------------------------------------------------------
@@ -310,6 +406,7 @@ impl<'a> Engine<'a> {
         let written = url.clone();
         let url = self.relative_to_worktree(url);
         let tags = match self.config.get_string(&format!("remote.{name}.tagopt")).ok().as_deref() {
+            _ if self.all_tags.get() => TagMode::All,
             Some("--tags") => TagMode::All,
             Some("--no-tags") => TagMode::No,
             _ => TagMode::Auto,
@@ -448,7 +545,20 @@ impl<'a> Engine<'a> {
         } else {
             Vec::new()
         };
-        apply(&self.repo, &name, &plan.updates, &deletes)?;
+        let applied = apply(&self.repo, &name, &plan.updates, &deletes)?;
+        if !applied.unkept.is_empty() {
+            let text = format!(
+                "{} not kept, because a reference whose name differs only in capitals already has the file: {}.",
+                if applied.unkept.len() == 1 {
+                    "1 reference was".to_string()
+                } else {
+                    format!("{} references were", applied.unkept.len())
+                },
+                applied.unkept.join(", ")
+            );
+            self.report(Progress { detail: Some(format!("warning: {text}")), ..Progress::phase("Fetching", true) });
+            self.notices.borrow_mut().push(text);
+        }
         if self.config.get_bool("fetch.writeFetchHEAD").unwrap_or(true) {
             // an anonymous remote is written as it was typed (`.`, a path), a named one by its address
             let shown = if typed_address {
@@ -466,6 +576,11 @@ impl<'a> Engine<'a> {
     /// authentication of the form (`profile`) applies as it does to a fetch; the sign-in flow, the timeouts and Cancel
     /// are the engine's own.
     fn check(&self, name: &str, profile: Option<&GitAuthentication>) -> Result<()> {
+        self.check_heads(name, profile).map(|_| ())
+    }
+
+    /// `check`, with the references the remote advertised.
+    fn check_heads(&self, name: &str, profile: Option<&GitAuthentication>) -> Result<Vec<RemoteRef>> {
         let saved = self.repo.find_remote(name).is_ok();
         let url = if saved {
             remote_addresses(&self.config, name, false).into_iter().next().ok_or_else(|| is_missing_remote(name))?
@@ -498,9 +613,9 @@ impl<'a> Engine<'a> {
             &["refs/simple-git-desktop/no-such-reference".to_string()],
             AutotagOption::None,
         )?;
-        remote_heads(&anonymous)?;
+        let heads = remote_heads(&anonymous)?;
         let _ = anonymous.disconnect();
-        Ok(())
+        Ok(heads)
     }
 
     /// A relative local path names a place from the worktree's top folder, as Git reads it, whatever folder the app runs in.
@@ -891,6 +1006,27 @@ impl Git {
         Ok(engine.notices.take())
     }
 
+    /// Native `git pull --ff-only --no-rebase` up to the decision: fetches the branch's remote as `native_fetch` does and
+    /// then says what Git says: up to date (`Ok`), no merge candidate, several, diverged. A fast-forward that has to change
+    /// the working folder is not built in yet and is refused by name, with nothing changed beyond the fetch. Returns the
+    /// lines the fetch has to say (see `fetch_noticing`).
+    pub(crate) fn native_pull(
+        &self,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        progress: Option<&dyn Fn(Progress)>,
+        profiles: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
+        require_worktree(location)?;
+        cancel.check()?;
+        let engine = Engine::new(self, location, cancel, progress)?;
+        engine.fetch(None, profiles)?;
+        let notes = engine.notices.take();
+        cancel.check()?;
+        engine.decide_pull()?;
+        Ok(notes)
+    }
+
     /// Native "Test connection" of a remote (see `Engine::check`).
     pub(crate) fn native_check_remote(
         &self,
@@ -1039,21 +1175,11 @@ impl Git {
             .map_err(|error| git_error(format!("Could not prepare a clone in {}. {error}", root.display()), -1))?;
         let stage = guard.folder().to_path_buf();
         let outcome = (|| -> Result<()> {
-            match self.clone_to_stage(
-                remote,
-                parent,
-                &stage,
-                &CloneOptions { progress, cancel, profile, from_user: None },
-            ) {
-                Ok(_) => {}
-                // A server with a reference whose name is not text: libgit2's clone cannot write it. The same transfer is
-                // made again with the engine's own fetch, which leaves such references out and says so (Git's own clone
-                // keeps them under the system's code page; this app cannot name them).
-                Err(error) if is_invalid_path(&error) && !cancel.is_cancelled() => {
-                    clone_notes = self.clone_by_fetch(remote, parent, &stage, progress, cancel, profile)?;
-                }
-                Err(error) => return Err(error),
-            }
+            // A clone is an empty repository and the engine's own fetch, as Git's clone is: one connection and one download
+            // whatever the server's reference names are (libgit2's clone cannot write a name that is not text, not a file
+            // name here, or that differs only in capitals from another, and fetching again after its failure would download
+            // the pack twice).
+            clone_notes = self.clone_by_fetch(remote, parent, &stage, progress, cancel, profile)?;
             let report = |progress_value: Progress| {
                 if let Some(report) = progress {
                     report(progress_value);
@@ -1135,16 +1261,11 @@ fn clone_address(remote: &str, base: &Path) -> String {
     }
 }
 
-/// Whether libgit2 refused to write a reference or file because its name is not text (the message of its clone).
-fn is_invalid_path(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("invalid path for filesystem")
-}
-
 impl Git {
-    /// A clone made of an empty repository and the engine's own fetch, for a server libgit2's clone cannot take (a
-    /// reference whose name is not text). The references that cannot be written are left out and named in the returned
-    /// notice lines; the default branch is set up as a clone does (a local branch that follows `origin`), or, when it is
-    /// one of those left out, no branch is checked out.
+    /// A clone made of an empty repository and the engine's own fetch, as Git makes it: every tag, `refs/remotes/origin/HEAD`,
+    /// and the references libgit2's clone cannot write (see `network_refs::apply`). Those that cannot be written at all (a
+    /// name that is not text) are left out and named in the returned notice lines. The default branch is set up as a clone
+    /// does (a local branch that follows `origin`), or, when it is one of those left out, no branch is checked out.
     fn clone_by_fetch(
         &self,
         remote: &str,
@@ -1154,8 +1275,6 @@ impl Git {
         cancel: &Cancel,
         profile: Option<&GitAuthentication>,
     ) -> Result<Vec<String>> {
-        // what the first try left in the folder
-        crate::network::remove_clone(&stage.join(".git"));
         let address = clone_address(remote, base);
         {
             let repo =
@@ -1164,6 +1283,7 @@ impl Git {
         }
         let location = self.open(stage)?;
         let engine = Engine::new(self, &location, cancel, progress)?;
+        engine.all_tags.set(true);
         engine.fetch_named("origin".to_string(), profile)?;
         let mut notes = engine.notices.take();
         let seen = engine.seen.take();
@@ -1183,6 +1303,9 @@ impl Git {
                     same.first().map(|entry| (*entry).clone())
                 }
             };
+            // a default branch that cannot be a file here (`aux`): left out like the others, and said
+            let chosen = chosen
+                .filter(|(branch, _)| !crate::network_packed::is_not_a_file_name(&format!("refs/heads/{branch}")));
             match chosen {
                 Some((branch, oid)) => {
                     let name = format!("refs/heads/{branch}");
@@ -1197,12 +1320,23 @@ impl Git {
                             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
                     }
                     repo.set_head(&name).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    // `refs/remotes/origin/HEAD` points at the remote's default branch, as `git clone` sets it
+                    let tracking = format!("refs/remotes/origin/{branch}");
+                    if repo.find_reference(&tracking).is_ok()
+                        || crate::network_packed::read_packed(repo.commondir(), &tracking).is_some()
+                    {
+                        repo.reference_symbolic("refs/remotes/origin/HEAD", &tracking, true, &reason)
+                            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    }
                 }
                 None if target.is_some() => notes.push(format!(
                     "The default branch of the server ({}) was one of those left out, so no branch is checked out.",
                     head.symref_target.as_deref().unwrap_or_default().trim_start_matches("refs/heads/")
                 )),
-                None => {}
+                // a server whose HEAD is no branch's tip: a clone is detached at that commit
+                None => repo
+                    .set_head_detached(head.oid)
+                    .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?,
             }
         }
         // a clone leaves no FETCH_HEAD

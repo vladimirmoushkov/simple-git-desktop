@@ -8,9 +8,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext};
-use sgd_core::DiffKind;
+use sgd_core::{DiffKind, DiffRequest};
 use sgd_model::{Document, FILLER, Layout};
 use sgd_workspace::commands::{CommandRegistry, changes_commands};
+use sgd_workspace::comparison::ComparisonService;
 use sgd_workspace::workflow::{ChangeSection, ComparisonWorkflow, LineAction, LineStaging};
 
 use common::{Harness, Sandbox, Slot, pump, run, status};
@@ -402,5 +403,212 @@ fn a_stale_request_is_refused_by_the_built_in_engine_and_changes_nothing(cx: &mu
     let error = app.operations.read_with(cx, |o, _| o.error().map(|e| format!("{} {}", e.summary, e.details)));
     let error = error.expect("the refusal is shown");
     assert!(error.contains("changed since it was shown"), "{error}");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}
+
+// ------------------------------------------------------- T2.6: staging and the comparison, built-in engine, no Git CLI
+
+/// The five-line file with the replacement `TWO` and the added `four-b` staged by the engine, `four` -> `four-a` left.
+fn stage_two_changes(app: &Harness, cx: &mut TestAppContext, repo: &Path) -> Arc<Document> {
+    let doc = wait_shown(app, cx, "f.txt", DiffKind::Worktree);
+    let replaced = row_with(&doc, Layout::Split, 1, "TWO");
+    toggle(app, cx, Layout::Split, 0, replaced);
+    toggle(app, cx, Layout::Split, 1, replaced);
+    toggle(app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "four-b"));
+    assert!(apply(app, cx, None));
+    assert_eq!(index_text(repo, "f.txt"), "one\nTWO\nthree\nfour\nfour-b\nfive\n");
+    doc
+}
+
+/// A file with staged and unstaged edits is in both lists, and each list's comparison shows only its own part: the
+/// staged one what is in the index against HEAD, the unstaged one what is left of the file against the index.
+#[gpui::test]
+fn a_file_with_staged_and_unstaged_edits_shows_each_part_in_its_own_list(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_native_both");
+    let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
+    sandbox.write(&repo, "f.txt", FIVE_CHANGED);
+    let (app, git) = Harness::open_native(cx, &repo);
+    stage_two_changes(&app, cx, &repo);
+    assert_eq!(status(&repo), [("MM".to_string(), "f.txt".to_string())]);
+    assert_eq!(app.staged_paths(cx), ["f.txt"]);
+    assert_eq!(app.unstaged_paths(cx), ["f.txt"]);
+
+    let unstaged = app.unstaged(cx, "f.txt");
+    app.changes.update(cx, |changes, cx| changes.select(Some(&unstaged), cx));
+    let rest = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    assert_eq!((rest.additions, rest.removals), (1, 1), "only `four` -> `four-a` is left to stage");
+    assert!(doc_has_text(&rest, "four-a"));
+
+    let staged = app.staged(cx, "f.txt");
+    app.changes.update(cx, |changes, cx| changes.select(Some(&staged), cx));
+    let done = wait_shown(&app, cx, "f.txt", DiffKind::Index);
+    assert_eq!((done.additions, done.removals), (2, 1), "TWO and four-b come in, two goes out");
+    assert!(doc_has_text(&done, "TWO") && doc_has_text(&done, "four-b") && !doc_has_text(&done, "four-a"));
+    assert_eq!(selection(&app, cx), (ChangeSection::Staged, Some("f.txt".to_string())));
+
+    // Staging what is left empties the unstaged list, and the staged comparison is the whole change.
+    let unstaged = app.unstaged(cx, "f.txt");
+    app.changes.update(cx, |changes, cx| changes.select(Some(&unstaged), cx));
+    let rest = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    toggle(&app, cx, Layout::Split, 0, row_with(&rest, Layout::Split, 0, "four"));
+    toggle(&app, cx, Layout::Split, 1, row_with(&rest, Layout::Split, 1, "four-a"));
+    assert!(apply(&app, cx, None));
+    assert_eq!(index_text(&repo, "f.txt"), FIVE_CHANGED);
+    assert_eq!(status(&repo), [("M ".to_string(), "f.txt".to_string())]);
+    assert!(app.unstaged_paths(cx).is_empty());
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+}
+
+fn doc_has_text(doc: &Document, text: &str) -> bool {
+    doc.pane_rows(Layout::Split, 0)
+        .iter()
+        .chain(doc.pane_rows(Layout::Split, 1).iter())
+        .any(|&id| id != FILLER && !doc.row(id).is_note() && doc.row(id).text() == text)
+}
+
+/// A comparison read before an index write is not shown or reused after it: the key carries the index's own stamp, so
+/// the engine's write (which changes no working file) makes a new key, and the old document stays under the old one.
+#[gpui::test]
+fn a_comparison_read_before_an_index_write_is_not_reused_after_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_native_cache");
+    let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
+    sandbox.write(&repo, "f.txt", FIVE_CHANGED);
+    let (app, git) = Harness::open_native(cx, &repo);
+    let location = git.open(&repo).unwrap();
+    let service = ComparisonService::default();
+    let request = DiffRequest {
+        directory: repo.clone(),
+        path: "f.txt".into(),
+        old_path: None,
+        kind: DiffKind::Worktree,
+        commit: None,
+        parent: None,
+        ignore_whitespace: false,
+        full_context: false,
+    };
+    let before = service.read(&git, &location, &request, None).unwrap();
+    let old_key = ComparisonService::create_key(&location, &request, None);
+    assert!(service.try_get_cached(&old_key).is_some_and(|cached| Arc::ptr_eq(&cached, &before.document)));
+
+    stage_two_changes(&app, cx, &repo);
+    let new_key = ComparisonService::create_key(&location, &request, None);
+    assert_ne!(old_key, new_key, "the index changed and the key did not");
+    assert!(service.try_get_cached(&new_key).is_none(), "the document of before the write was served after it");
+    let after = service.read(&git, &location, &request, None).unwrap();
+    assert!(!after.from_cache);
+    assert_ne!(
+        (before.document.additions, before.document.removals),
+        (after.document.additions, after.document.removals)
+    );
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}
+
+/// A line request is what was on screen: when another program changed the index after the preview was read so that
+/// the picked line is no longer a change, the write is refused in the engine's words, and neither the index nor the
+/// file changes. (When the same terminal stages the whole file the request fails as well: "no changes to stage".)
+#[gpui::test]
+fn a_line_request_made_before_an_index_write_by_another_program_is_refused(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_native_stale_index");
+    let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
+    sandbox.write(&repo, "f.txt", FIVE_CHANGED);
+    let (app, git) = Harness::open_native(cx, &repo);
+    let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    let replaced = row_with(&doc, Layout::Split, 1, "TWO");
+    toggle(&app, cx, Layout::Split, 0, replaced);
+    toggle(&app, cx, Layout::Split, 1, replaced);
+    // A terminal stages exactly that change after the preview was read (the file is not touched).
+    let staged_elsewhere = "one\nTWO\nthree\nfour\nfive\n";
+    let blob = common::run_input(&repo, staged_elsewhere, &["hash-object", "-w", "--stdin"]);
+    run(&repo, &["update-index", "--cacheinfo", &format!("100644,{},f.txt", blob.trim())]);
+    assert_eq!(index_text(&repo, "f.txt"), staged_elsewhere);
+    let before = std::fs::read(repo.join("f.txt")).unwrap();
+    assert!(!apply(&app, cx, None), "a request from before the write was applied");
+    assert_eq!(index_text(&repo, "f.txt"), staged_elsewhere, "the index is as the terminal left it");
+    assert_eq!(std::fs::read(repo.join("f.txt")).unwrap(), before);
+    let error = app.operations.read_with(cx, |o, _| o.error().map(|e| format!("{} {}", e.summary, e.details)));
+    let error = error.expect("the refusal is shown");
+    assert!(error.contains("changed since it was shown"), "{error}");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
+
+    // After F5 the preview is read again and the remaining change can be staged as usual.
+    app.refresh(cx);
+    let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "four-b"));
+    assert!(apply(&app, cx, None));
+    assert_eq!(index_text(&repo, "f.txt"), "one\nTWO\nthree\nfour\nfour-b\nfive\n");
+}
+
+/// Commit after line staging takes exactly the staged lines and leaves the rest as the unstaged change; Undo, which
+/// still needs a Git program, is refused by name and leaves the commit, the index and the file as they were.
+#[gpui::test]
+fn a_commit_after_line_staging_takes_the_staged_lines_and_undo_changes_nothing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_native_commit");
+    let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
+    sandbox.write(&repo, "f.txt", FIVE_CHANGED);
+    let (app, git) = Harness::open_native(cx, &repo);
+    stage_two_changes(&app, cx, &repo);
+    assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_identity())), "no commit identity");
+    app.type_message(cx, "Two of the three changes");
+    let task = app.actions.update(cx, |actions, cx| actions.commit(cx));
+    assert!(Slot::of(task, cx).wait(cx));
+    app.when_idle(cx);
+    assert_eq!(run(&repo, &["show", "HEAD:f.txt"]), "one\nTWO\nthree\nfour\nfour-b\nfive\n");
+    assert_eq!(status(&repo), [(" M".to_string(), "f.txt".to_string())]);
+    assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), FIVE_CHANGED);
+    assert_eq!(app.unstaged_paths(cx), ["f.txt"]);
+    assert!(app.staged_paths(cx).is_empty());
+    // What is left is shown against the new index, and can be staged as well.
+    let rest = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    assert_eq!((rest.additions, rest.removals), (1, 1));
+    let head = common::head(&repo);
+
+    let task = app.actions.update(cx, |actions, cx| actions.undo(cx));
+    let undone = Slot::of(task, cx);
+    if app.is_dialog_open(cx) || pump(cx, |cx| app.is_dialog_open(cx)) {
+        app.accept(cx);
+    }
+    assert!(!undone.wait(cx), "Undo needs a Git program and must say so");
+    app.when_idle(cx);
+    assert_eq!(common::head(&repo), head, "the commit is still there");
+    assert_eq!(status(&repo), [(" M".to_string(), "f.txt".to_string())]);
+    let error = app.operations.read_with(cx, |o, _| o.error().map(|e| format!("{} {}", e.summary, e.details)));
+    assert!(error.is_some_and(|error| error.contains("can't")), "the refusal names what cannot be done");
+    eprintln!("undo asked for: {:?}", git.cli_attempts());
+}
+
+/// Rapid selection of three files ends on the third one's document, and F5 pressed in the middle of it and after it
+/// changes neither the file shown nor the line staging that follows it.
+#[gpui::test]
+fn rapid_selection_and_f5_end_on_the_latest_document(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_native_rapid");
+    let big: String = (0..3000).map(|n| format!("row {n}\n")).collect();
+    let repo = sandbox.repository("repo", &[("a.txt", FIVE), ("b.txt", big.as_str()), ("c.txt", FIVE)]);
+    sandbox.write(&repo, "a.txt", FIVE_CHANGED);
+    sandbox.write(&repo, "b.txt", &big.replace("row 7\n", "row seven\n"));
+    sandbox.write(&repo, "c.txt", FIVE_CHANGED);
+    let (app, git) = Harness::open_native(cx, &repo);
+    for path in ["a.txt", "b.txt"] {
+        let item = app.unstaged(cx, path);
+        app.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
+    }
+    app.controller.update(cx, |controller, cx| controller.refresh(false, cx));
+    let last = app.unstaged(cx, "c.txt");
+    app.changes.update(cx, |changes, cx| changes.select(Some(&last), cx));
+    let shown = wait_shown(&app, cx, "c.txt", DiffKind::Worktree);
+    app.when_idle(cx);
+    app.refresh(cx);
+    let after = wait_shown(&app, cx, "c.txt", DiffKind::Worktree);
+    assert_eq!((shown.additions, shown.removals), (after.additions, after.removals));
+    assert_eq!(selection(&app, cx), (ChangeSection::Unstaged, Some("c.txt".to_string())));
+    let comparison = comparison(&app, cx);
+    assert!(comparison.read_with(cx, |workflow, _| workflow.document().unwrap().request.path == "c.txt"));
+    // Nothing of the earlier files shows up late: give any stale read time to arrive, then look again.
+    common::drain(cx, 300);
+    assert!(comparison.read_with(cx, |workflow, _| workflow.document().unwrap().request.path == "c.txt"));
+    // The lines follow the document that is shown: a pick in it is for c.txt.
+    toggle(&app, cx, Layout::Split, 1, row_with(&after, Layout::Split, 1, "four-b"));
+    assert!(apply(&app, cx, None));
+    assert_eq!(index_text(&repo, "c.txt"), "one\ntwo\nthree\nfour\nfour-b\nfive\n");
+    assert_eq!(index_text(&repo, "a.txt"), FIVE);
     assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }

@@ -317,3 +317,39 @@ fn dates_in_the_environment_are_read_in_git_forms() {
         assert_eq!(head_id(&pair.git), outcome.id, "{date}");
     }
 }
+
+/// With nothing staged `git commit` lists what it sees (new files, changes not staged) and ends with the sentence for that
+/// case; the engine says the same, word for word.
+#[test]
+fn nothing_staged_lists_what_git_lists() {
+    let sb = Sandbox::new("commit_nothing_staged");
+    let pair = Pair::new(&sb);
+    let check = |what: &str| {
+        let (oracle, native) = commit_pair(&pair, "nothing", T0 + 810);
+        assert_eq!(oracle.code, 1, "{what}: {}", oracle.text());
+        let error = native.expect_err("nothing to commit");
+        let git_error = error.downcast_ref::<sgd_core::GitError>().expect("a Git error");
+        assert_eq!(git_error.exit_code, 1, "{what}");
+        assert_eq!(git_error.message.trim_end(), oracle.stdout.trim_end().replace("\r\n", "\n"), "{what}");
+        assert_same(what, &pair);
+    };
+    pair.both(|d| {
+        write(d, "u.txt", "untracked\n");
+        write(d, "dd/q.txt", "in a folder\n");
+    });
+    check("untracked files only");
+    pair.both(|d| write(d, "tracked.txt", "tracked\n"));
+    pair.both(|d| {
+        git_ok(d, &["add", "tracked.txt"]);
+        git_dated_ok(d, T0 + 805, &["commit", "-q", "-m", "tracked"]);
+    });
+    pair.both(|d| write(d, "tracked.txt", "tracked, edited\n"));
+    check("a modified file and untracked files");
+    pair.both(|d| {
+        std::fs::remove_file(d.join("u.txt")).unwrap();
+        std::fs::remove_dir_all(d.join("dd")).unwrap();
+    });
+    check("a modified file only");
+    pair.both(|d| std::fs::remove_file(d.join("tracked.txt")).unwrap());
+    check("a deleted file");
+}

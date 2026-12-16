@@ -247,14 +247,7 @@ pub fn commit(
                 1,
             ));
         }
-        // Git's own sentence when the working tree is clean too.
-        let clean = {
-            let mut options = git2::StatusOptions::new();
-            options.include_untracked(true).include_ignored(false).exclude_submodules(false);
-            repo.statuses(Some(&mut options)).is_ok_and(|statuses| statuses.is_empty())
-        };
-        let ending = if clean { ", working tree clean" } else { "" };
-        return Err(git_error(format!("{place}nothing to commit{ending}"), 1));
+        return Err(git_error(format!("{place}{}", nothing_staged(&repo)), 1));
     }
 
     // 4. the message file and its hooks
@@ -459,4 +452,66 @@ fn merge_heads(repo: &Repository) -> Vec<Oid> {
 #[allow(dead_code)]
 fn author_for_tests(ident: &Ident) -> String {
     format!("{} <{}>", ident.name, ident.email)
+}
+
+/// What `git commit` prints below the "On branch" line when nothing is staged: the files that changed or are new, and the
+/// closing sentence that says which of the three cases it is (a clean tree, only new files, changes not staged).
+fn nothing_staged(repo: &Repository) -> String {
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(true).include_ignored(false).exclude_submodules(false).renames_index_to_workdir(false);
+    let Ok(statuses) = repo.statuses(Some(&mut options)) else { return "nothing to commit".to_string() };
+    if statuses.is_empty() {
+        return "nothing to commit, working tree clean".to_string();
+    }
+    let mut changed: Vec<(String, &str)> = Vec::new();
+    let mut untracked: Vec<String> = Vec::new();
+    let mut known = true;
+    for entry in statuses.iter() {
+        let Ok(path) = entry.path().map(str::to_owned) else {
+            known = false;
+            continue;
+        };
+        let status = entry.status();
+        if status.contains(git2::Status::WT_NEW) && !status.intersects(git2::Status::INDEX_NEW) {
+            untracked.push(path);
+        } else if status.contains(git2::Status::WT_DELETED) {
+            changed.push((path, "deleted:    "));
+        } else if status.contains(git2::Status::WT_TYPECHANGE) {
+            changed.push((path, "typechange: "));
+        } else if status.contains(git2::Status::WT_MODIFIED) {
+            changed.push((path, "modified:   "));
+        } else {
+            // intent-to-add, a submodule or something else Git words differently: say less, not something wrong
+            known = false;
+        }
+    }
+    if !known {
+        return "nothing to commit".to_string();
+    }
+    let mut text = String::new();
+    if !changed.is_empty() {
+        let removal = changed.iter().any(|(_, label)| label.starts_with("deleted"));
+        text.push_str(&format!(
+            "Changes not staged for commit:\n  (use \"git add{} <file>...\" to update what will be committed)\n  \
+             (use \"git restore <file>...\" to discard changes in working directory)\n",
+            if removal { "/rm" } else { "" }
+        ));
+        for (path, label) in &changed {
+            text.push_str(&format!("\t{label}{path}\n"));
+        }
+        text.push('\n');
+    }
+    if !untracked.is_empty() {
+        text.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n");
+        for path in &untracked {
+            text.push_str(&format!("\t{path}\n"));
+        }
+        text.push('\n');
+    }
+    if changed.is_empty() {
+        text.push_str("nothing added to commit but untracked files present (use \"git add\" to track)");
+    } else {
+        text.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")");
+    }
+    text
 }

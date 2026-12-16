@@ -314,6 +314,32 @@ int git_credential_ssh_key_from_agent(git_credential **cred, const char *usernam
 	return 0;
 }
 
+/* Simple Git Desktop: the ssh agent, but only the key whose public half is `publickey`, a base64 text (the second field of
+ * a .pub file). It is stored in the credential's publickey, which is NULL for the agent's own order, and ssh_agent_auth
+ * offers just the agent identity with the same blob. */
+int git_credential_ssh_key_from_agent_matching(
+	git_credential **cred,
+	const char *username,
+	const char *publickey)
+{
+	git_credential_ssh_key *c;
+
+	GIT_ASSERT_ARG(publickey);
+
+	if (git_credential_ssh_key_from_agent(cred, username) < 0)
+		return -1;
+
+	c = (git_credential_ssh_key *)*cred;
+	c->publickey = git__strdup(publickey);
+	if (!c->publickey) {
+		(*cred)->free(*cred);
+		*cred = NULL;
+		return -1;
+	}
+
+	return 0;
+}
+
 int git_credential_ssh_custom_new(
 	git_credential **cred,
 	const char *username,

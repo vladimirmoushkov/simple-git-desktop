@@ -27,7 +27,7 @@ use super::dialogs::{
     UnknownHostDialog, WindowsAccountDialog,
 };
 use super::engine::SignInEngine;
-use super::request::{SignInAnswer, SignInRequest};
+use super::request::{CredentialsPrompt, SignInAnswer, SignInRequest};
 use crate::dialogs::{Completion, DialogModel, DialogService};
 use crate::platform::OsFamily;
 use crate::settings::SettingsStore;
@@ -95,7 +95,7 @@ impl SignInFlow {
         loop {
             let error = match attempt(cx).await {
                 Ok(value) => {
-                    self.keep_accepted(to_save.take(), cx).await;
+                    self.keep_accepted(to_save.take(), true, cx).await;
                     return Ok(value);
                 }
                 Err(error) => error,
@@ -103,7 +103,13 @@ impl SignInFlow {
             if is_cancelled(&error) || cancel.is_cancelled() {
                 return Err(error);
             }
-            let Some(request) = self.engine.classify(&error) else { return Err(error) };
+            let Some(request) = self.engine.classify(&error) else {
+                // The operation failed for another reason (a refused push, a 500, a lost connection). The person's tick
+                // is honoured only if the server answered a request that carried the sign-in with a success before
+                // that (a refused push is such a case); the engine says if it had not.
+                self.keep_accepted(to_save.take(), false, cx).await;
+                return Err(error);
+            };
             if prompts >= MAX_PROMPTS {
                 return Err(error);
             }
@@ -125,6 +131,15 @@ impl SignInFlow {
                         cancel.cancel();
                         return Err(anyhow::Error::new(CheckoutChanged));
                     }
+                    // a name and password chosen in the question about the Windows account answer the credentials question
+                    let request = match (&request, &answer) {
+                        (SignInRequest::WindowsAccount(account), SignInAnswer::Credentials { .. })
+                            if account.password.is_some() =>
+                        {
+                            SignInRequest::Credentials(account.password.clone().expect("checked"))
+                        }
+                        _ => request.clone(),
+                    };
                     if let (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, save, .. }) =
                         (&request, &answer)
                     {
@@ -145,10 +160,13 @@ impl SignInFlow {
     }
 
     /// Saves a sign-in the server accepted, if the person asked for that. A save that did not work is a notice.
-    async fn keep_accepted(&self, pending: Option<(String, String)>, cx: &mut AsyncApp) {
+    async fn keep_accepted(&self, pending: Option<(String, String)>, operation_succeeded: bool, cx: &mut AsyncApp) {
         let Some((url, username)) = pending else { return };
         let engine = self.engine.clone();
-        let saved = cx.background_executor().spawn(async move { engine.save_accepted(&url, &username) }).await;
+        let saved = cx
+            .background_executor()
+            .spawn(async move { engine.save_accepted(&url, &username, operation_succeeded) })
+            .await;
         match saved {
             Ok(None) => {}
             Ok(Some(notice)) => self.warnings.borrow_mut().push(notice),
@@ -197,9 +215,18 @@ impl SignInFlow {
         })
     }
 
+    async fn ask_credentials(&self, prompt: &CredentialsPrompt, cx: &mut AsyncApp) -> Asked {
+        let can_save = self.engine.can_save_credentials();
+        let (dialogs, os) = (self.dialogs.clone(), self.os);
+        let dialog = cx.new(|_| CredentialsDialog::new(prompt.clone(), can_save, os));
+        if !show(&dialogs, &dialog, cx).await {
+            return Asked::Dismissed;
+        }
+        let (username, secret, save) = dialog.update(cx, |dialog, _| dialog.take_answer());
+        Asked::Answer(SignInAnswer::Credentials { username, secret, save })
+    }
+
     async fn ask(&self, request: &SignInRequest, cx: &mut AsyncApp) -> Asked {
-        let engine = self.engine.clone();
-        let os = self.os;
         let dialogs = self.dialogs.clone();
         match request {
             SignInRequest::UnknownHostKey(prompt) => {
@@ -228,19 +255,17 @@ impl SignInFlow {
                 }
                 Asked::Answer(SignInAnswer::Passphrase(dialog.update(cx, |dialog, _| dialog.take_secret())))
             }
-            SignInRequest::Credentials(prompt) => {
-                let can_save = engine.can_save_credentials();
-                let dialog = cx.new(|_| CredentialsDialog::new(prompt.clone(), can_save, os));
-                if !show(&dialogs, &dialog, cx).await {
-                    return Asked::Dismissed;
-                }
-                let (username, secret, save) = dialog.update(cx, |dialog, _| dialog.take_answer());
-                Asked::Answer(SignInAnswer::Credentials { username, secret, save })
-            }
+            SignInRequest::Credentials(prompt) => self.ask_credentials(prompt, cx).await,
             SignInRequest::WindowsAccount(prompt) => {
                 let dialog = cx.new(|_| WindowsAccountDialog::new(prompt.clone()));
                 if !show(&dialogs, &dialog, cx).await {
                     return Asked::Dismissed;
+                }
+                // a name and password instead of the account (NTLM takes both): the credentials question follows
+                if dialog.read_with(cx, |dialog, _| dialog.wants_password())
+                    && let Some(password) = &prompt.password
+                {
+                    return self.ask_credentials(password, cx).await;
                 }
                 Asked::Answer(SignInAnswer::ApproveWindowsAccount)
             }

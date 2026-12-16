@@ -100,6 +100,9 @@ pub struct WindowsAccountPrompt {
     pub host: String,
     /// What the approval is for and kept by: `https://host[:port]` (scheme, host and port).
     pub origin: String,
+    /// The server also takes a user name and password (NTLM): the question about the account offers that too, and this
+    /// is what it then asks.
+    pub password: Option<CredentialsPrompt>,
 }
 
 /// A server sent the app to another server; the app does not follow, and nothing was sent there.

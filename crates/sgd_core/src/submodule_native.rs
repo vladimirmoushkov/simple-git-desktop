@@ -1,0 +1,434 @@
+//! `git submodule init`, `update --init --recursive`, `update --recursive` and `sync --recursive` without a Git program,
+//! for a submodule that is not in the working folder yet (and for the ones that are, as long as nothing in their
+//! folder has to change). What these commands write is decided by Git's own code (`submodule--helper.c`), and is
+//! reproduced here, in Git's order:
+//!
+//! 1. `init` writes `submodule.<name>.active`, then `.url` (a relative address resolved against the remote of the
+//!    superproject), then `.update`, each only when it is not set yet. A failure leaves what was written, as Git does.
+//! 2. `update` clones what is not populated into `.git/modules/<name>` (`submodule_clone`), detached at the recorded
+//!    commit. A submodule whose folder already has its `.git` is left alone when it is at the recorded commit.
+//! 3. `sync` copies the address from `.gitmodules` into `submodule.<name>.url` and into the remote of the submodule.
+//!
+//! What this engine does not do is refused, by name, before the first write: a submodule that must move to another
+//! commit while its folder has files (that is the second half of the work: it writes through the worktree guard),
+//! `submodule.active` pathspecs, an `update` that rebases, merges or runs a command, and pathspecs with wildcards.
+
+use crate::Git;
+use crate::cancel::{Cancel, invalid_argument};
+use crate::model::RepositoryLocation;
+use crate::native_write::config::{ConfigScope, set_config};
+use crate::process::{full_path, git_error};
+use crate::progress::Progress;
+use crate::submodule_clone::{Created, Place};
+use crate::submodule_config::{Entry, Modules, Strategy, is_relative_url, relative_url, unsupported, up_path};
+use crate::submodules::submodule_path;
+use anyhow::Result;
+use git2::{Config, Oid, Repository};
+use std::path::{Path, PathBuf};
+
+const GITLINK: u32 = 0o160000;
+
+/// What a call is doing, passed down the recursion.
+struct Call<'a> {
+    progress: Option<&'a dyn Fn(Progress)>,
+    cancel: &'a Cancel,
+    /// `update --init`: register what is not registered, and clone it.
+    init: bool,
+}
+
+/// A gitlink of the index.
+struct Link {
+    path: String,
+    recorded: Oid,
+}
+
+fn fatal(error: &git2::Error) -> anyhow::Error {
+    git_error(format!("fatal: {}", error.message()), 128)
+}
+
+impl Git {
+    pub(crate) fn open_for_submodules(&self, location: &RepositoryLocation) -> Result<Repository> {
+        self.config_context()
+            .activate()
+            .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
+        Repository::open(location.command_directory()).map_err(|error| fatal(&error))
+    }
+
+    /// The location of the repository of a populated submodule. `Git::open` declines a repository with `core.worktree`
+    /// (every submodule Git makes has one), so this reads it with libgit2 and accepts it only when its working folder
+    /// is exactly `folder`: a `core.worktree` that points elsewhere (it is in a stranger's repository) is refused.
+    pub(crate) fn open_submodule(&self, folder: &Path) -> Result<RepositoryLocation> {
+        self.config_context()
+            .activate()
+            .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
+        let repo = Repository::open(folder).map_err(|error| fatal(&error))?;
+        let workdir = repo.workdir().map(Path::to_path_buf);
+        let same = workdir.as_ref().is_some_and(|workdir| {
+            matches!((std::fs::canonicalize(workdir), std::fs::canonicalize(folder)), (Ok(a), Ok(b)) if a == b)
+        });
+        if !same || repo.is_bare() {
+            return Err(git_error(
+                format!(
+                    "fatal: the repository of the submodule '{}' does not have that folder as its working folder",
+                    folder.display()
+                ),
+                128,
+            ));
+        }
+        let trim = |path: &Path| PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']));
+        Ok(RepositoryLocation {
+            common_directory: trim(repo.commondir()),
+            git_directory: trim(repo.path()),
+            worktree_path: Some(trim(folder)),
+            is_bare: false,
+        })
+    }
+
+    /// `update --init --recursive` or `update --recursive` for `paths` (all when empty), in the repository at `location`.
+    pub(crate) fn native_update_submodules(
+        &self,
+        location: &RepositoryLocation,
+        paths: &[String],
+        init: bool,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        cancel.check()?;
+        let call = Call { progress, cancel, init };
+        self.refuse_what_needs_files(location, paths, &call)?;
+        self.update_in(location, paths, &call)
+    }
+
+    /// `sync --recursive -- <path>`.
+    pub(crate) fn native_sync_submodule(&self, location: &RepositoryLocation, path: &str) -> Result<()> {
+        let path = submodule_path(path)?;
+        self.sync_in(location, &[path])
+    }
+
+    // ---- reading ----------------------------------------------------------------------------------------------------
+
+    /// The gitlinks of the index, merged entries left out, in index order.
+    fn index_links(repo: &Repository) -> Result<(Vec<Link>, Vec<String>)> {
+        let index = repo.index().map_err(|error| fatal(&error))?;
+        let mut links = Vec::new();
+        let mut all = Vec::new();
+        for entry in index.iter() {
+            let path = String::from_utf8_lossy(&entry.path).into_owned();
+            let stage = (entry.flags >> 12) & 3;
+            if entry.mode == GITLINK && stage == 0 {
+                links.push(Link { path: path.clone(), recorded: entry.id });
+            }
+            all.push(path);
+        }
+        Ok((links, all))
+    }
+
+    /// Git's pathspec matching for plain paths: an entry is selected when it is the path or lies below it. A path
+    /// that matches nothing in the index is Git's `pathspec ... did not match` (exit 1). Wildcards and pathspec
+    /// magic are refused, since a submodule path is taken literally here.
+    fn select(links: Vec<Link>, all: &[String], paths: &[String]) -> Result<Vec<Link>> {
+        if paths.is_empty() {
+            return Ok(links);
+        }
+        let mut wanted = Vec::new();
+        for path in paths {
+            let normal = path.replace('\\', "/");
+            let normal = normal.trim_start_matches("./").trim_end_matches('/').to_string();
+            if normal.starts_with(':') || normal.contains(['*', '?', '[']) {
+                return Err(unsupported("update submodules", format!("the path '{path}' uses pattern matching")));
+            }
+            let matches =
+                |entry: &str| entry == normal || entry.strip_prefix(&normal).is_some_and(|r| r.starts_with('/'));
+            if !all.iter().any(|entry| matches(entry)) {
+                return Err(git_error(format!("error: pathspec '{path}' did not match any file(s) known to git"), 1));
+            }
+            wanted.push(normal);
+        }
+        Ok(links
+            .into_iter()
+            .filter(|link| {
+                wanted
+                    .iter()
+                    .any(|w| link.path == *w || link.path.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('/')))
+            })
+            .collect())
+    }
+
+    fn modules_of(location: &RepositoryLocation) -> Result<Modules> {
+        match &location.worktree_path {
+            Some(worktree) => Modules::read(&worktree.join(".gitmodules")),
+            None => Ok(Modules::default()),
+        }
+    }
+
+    pub(crate) fn refuse_active_pathspecs(config: &Config) -> Result<()> {
+        if config.multivar("submodule.active", None).is_ok_and(|mut entries| entries.next().is_some()) {
+            return Err(unsupported(
+                "update submodules",
+                "submodule.active is set (a list of path patterns that decides which submodules are in use)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Git's `is_submodule_active`: `submodule.<name>.active` when set, else whether the address is configured.
+    pub(crate) fn is_active(config: &Config, name: &str) -> bool {
+        match config.get_bool(&format!("submodule.{name}.active")) {
+            Ok(value) => value,
+            Err(_) => config.get_string(&format!("submodule.{name}.url")).is_ok(),
+        }
+    }
+
+    /// `branch.<HEAD>.remote` of the repository, else `origin` (Git's `get_default_remote`).
+    fn default_remote_of(repo: &Repository, config: &Config) -> String {
+        repo.find_reference("HEAD")
+            .ok()
+            .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
+            .and_then(|target| target.strip_prefix("refs/heads/").map(str::to_string))
+            .and_then(|branch| config.get_string(&format!("branch.{branch}.remote")).ok())
+            .filter(|remote| !remote.is_empty())
+            .unwrap_or_else(|| "origin".to_string())
+    }
+
+    /// Git's `resolve_relative_url(rel, up_path)`: against the address of the default remote, or, without one, against
+    /// this folder (and Git says so).
+    pub(crate) fn resolve_relative(
+        location: &RepositoryLocation,
+        repo: &Repository,
+        config: &Config,
+        url: &str,
+        up: Option<&str>,
+        notes: &mut Vec<String>,
+    ) -> Result<String> {
+        let remote = Self::default_remote_of(repo, config);
+        let key = format!("remote.{remote}.url");
+        let base = match config.get_string(&key) {
+            Ok(value) => value,
+            Err(_) => {
+                notes.push(format!(
+                    "warning: could not look up configuration '{key}'. Assuming this repository is its own \
+                     authoritative upstream."
+                ));
+                location
+                    .worktree_path
+                    .as_ref()
+                    .map(|path| crate::process::full_path(path).to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default()
+            }
+        };
+        relative_url(&base, url, up)
+    }
+
+    fn strategy_of(config: &Config, entry: &Entry) -> Result<Option<Strategy>> {
+        let key = format!("submodule.{}.update", entry.name);
+        let configured = config.get_string(&key).ok();
+        let text = configured.as_deref().or(entry.update.as_deref());
+        let Some(text) = text else { return Ok(None) };
+        match Strategy::parse(text) {
+            Some(Strategy::Command) => Err(unsupported(
+                "update submodules",
+                format!("{key} runs a command ({text}), which this engine does not start"),
+            )),
+            Some(strategy) => Ok(Some(strategy)),
+            None => Err(git_error(format!("fatal: invalid value for '{key}'"), 128)),
+        }
+    }
+
+    fn is_populated(folder: &Path) -> bool {
+        folder.join(".git").symlink_metadata().is_ok()
+    }
+
+    fn head_of(folder: &Path) -> Result<Option<Oid>> {
+        let repo = Repository::open(folder).map_err(|error| fatal(&error))?;
+        Ok(repo.head().ok().and_then(|head| head.target()))
+    }
+
+    // ---- the refusals that come before the first write --------------------------------------------------------------
+
+    /// Walks what the call will touch without writing: a populated submodule at another commit than the recorded one
+    /// needs files of its folder changed, and a strategy the engine does not do needs a command.
+    fn refuse_what_needs_files(&self, location: &RepositoryLocation, paths: &[String], call: &Call<'_>) -> Result<()> {
+        let repo = self.open_for_submodules(location)?;
+        let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+        Self::refuse_active_pathspecs(&config)?;
+        let modules = Self::modules_of(location)?;
+        let (links, all) = Self::index_links(&repo)?;
+        let selected = Self::select(links, &all, paths)?;
+        let worktree = location.worktree_path.clone().unwrap_or_default();
+        for link in selected {
+            let Some(entry) = modules.by_path(&link.path) else { continue };
+            if !call.init && !Self::is_active(&config, &entry.name) {
+                continue;
+            }
+            let strategy = Self::strategy_of(&config, entry)?;
+            if strategy == Some(Strategy::None) {
+                continue;
+            }
+            let folder = worktree.join(&link.path);
+            if !Self::is_populated(&folder) {
+                continue;
+            }
+            // populated: it must already be at the recorded commit
+            if Self::head_of(&folder)? != Some(link.recorded) {
+                return Err(unsupported(
+                    "check out the recorded commit",
+                    format!(
+                        "the submodule '{}' already has files and is at another commit; changing them is not done \
+                         by this engine yet",
+                        link.path
+                    ),
+                ));
+            }
+            if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge)) {
+                // at the recorded commit nothing is done, whatever the strategy
+            }
+            let nested = self.open_submodule(&folder)?;
+            self.refuse_what_needs_files(&nested, &[], call)?;
+        }
+        Ok(())
+    }
+
+    // ---- update ---------------------------------------------------------------------------------------------------
+
+    fn update_in(&self, location: &RepositoryLocation, paths: &[String], call: &Call<'_>) -> Result<()> {
+        let repo = self.open_for_submodules(location)?;
+        let modules = Self::modules_of(location)?;
+        let (links, all) = Self::index_links(&repo)?;
+        let selected = Self::select(links, &all, paths)?;
+        if selected.is_empty() {
+            return Ok(());
+        }
+        // 1. register (`update --init`): every selected path, in order, before any clone
+        if call.init {
+            for link in &selected {
+                self.init_one(location, &repo, &modules, link)?;
+            }
+        }
+        // 2. update each one
+        let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+        for link in &selected {
+            call.cancel.check()?;
+            let Some(entry) = modules.by_path(&link.path) else { continue };
+            if !Self::is_active(&config, &entry.name) {
+                continue;
+            }
+            let Some(url) =
+                config.get_string(&format!("submodule.{}.url", entry.name)).ok().or_else(|| entry.url.clone())
+            else {
+                continue;
+            };
+            let strategy = Self::strategy_of(&config, entry)?;
+            if strategy == Some(Strategy::None) {
+                continue;
+            }
+            let worktree = location.worktree_path.clone().unwrap_or_default();
+            let folder = worktree.join(&link.path);
+            let nested_location = if Self::is_populated(&folder) {
+                // the walk before the first write proved it is at the recorded commit
+                self.open_submodule(&folder)?
+            } else {
+                let mut notes = Vec::new();
+                let address = if is_relative_url(&url) {
+                    Self::resolve_relative(location, &repo, &config, &url, None, &mut notes)?
+                } else {
+                    url.clone()
+                };
+                let place = Place {
+                    name: &entry.name,
+                    path: &link.path,
+                    url: &address,
+                    recorded: Some(link.recorded),
+                    branch: None,
+                };
+                let mut created = Created::default();
+                match self.place_submodule(location, &place, call.progress, call.cancel, None, &mut created) {
+                    Ok((folder, _)) => self.open_submodule(&folder)?,
+                    Err(error) => return Err(created.undo_after(error)),
+                }
+            };
+            self.update_in(&nested_location, &[], call)?;
+        }
+        Ok(())
+    }
+
+    /// Git's `init_submodule` for one path.
+    fn init_one(&self, location: &RepositoryLocation, repo: &Repository, modules: &Modules, link: &Link) -> Result<()> {
+        let missing = |modules: &Modules| {
+            git_error(
+                modules
+                    .with_warnings(&format!("fatal: No url found for submodule path '{}' in .gitmodules", link.path)),
+                128,
+            )
+        };
+        let Some(entry) = modules.by_path(&link.path) else { return Err(missing(modules)) };
+        let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+        Self::refuse_active_pathspecs(&config)?;
+        let key = |suffix: &str| format!("submodule.{}.{suffix}", entry.name);
+        let write =
+            |name: &str, value: &str| set_config(self, Some(location), ConfigScope::Local, &key(name), Some(value));
+        if !Self::is_active(&config, &entry.name) {
+            write("active", "true")?;
+        }
+        if config.get_string(&key("url")).is_err() {
+            let Some(declared) = &entry.url else { return Err(missing(modules)) };
+            let url = if is_relative_url(declared) {
+                Self::resolve_relative(location, repo, &config, declared, None, &mut Vec::new())?
+            } else {
+                declared.clone()
+            };
+            write("url", &url)?;
+        }
+        if config.get_string(&key("update")).is_err()
+            && let Some(update) = &entry.update
+        {
+            write("update", update)?;
+        }
+        Ok(())
+    }
+
+    // ---- sync -----------------------------------------------------------------------------------------------------
+
+    fn sync_in(&self, location: &RepositoryLocation, paths: &[String]) -> Result<()> {
+        let repo = self.open_for_submodules(location)?;
+        let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+        Self::refuse_active_pathspecs(&config)?;
+        let modules = Self::modules_of(location)?;
+        let (links, all) = Self::index_links(&repo)?;
+        let worktree = location.worktree_path.clone().unwrap_or_default();
+        for link in Self::select(links, &all, paths)? {
+            let Some(entry) = modules.by_path(&link.path) else { continue };
+            let Some(declared) = &entry.url else { continue };
+            if !Self::is_active(&config, &entry.name) {
+                continue;
+            }
+            let (origin, super_url) = if is_relative_url(declared) {
+                let up = up_path(&link.path);
+                (
+                    Self::resolve_relative(location, &repo, &config, declared, Some(&up), &mut Vec::new())?,
+                    Self::resolve_relative(location, &repo, &config, declared, None, &mut Vec::new())?,
+                )
+            } else {
+                (declared.clone(), declared.clone())
+            };
+            set_config(
+                self,
+                Some(location),
+                ConfigScope::Local,
+                &format!("submodule.{}.url", entry.name),
+                Some(&super_url),
+            )?;
+            let folder = worktree.join(&link.path);
+            if !Self::is_populated(&folder) {
+                continue;
+            }
+            let nested = self.open_submodule(&folder)?;
+            let nested_repo = self.open_for_submodules(&nested)?;
+            let nested_config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+            let remote = Self::default_remote_of(&nested_repo, &nested_config);
+            set_config(self, Some(&nested), ConfigScope::Local, &format!("remote.{remote}.url"), Some(&origin))?;
+            drop(nested_repo);
+            self.sync_in(&nested, &[])?;
+        }
+        Ok(())
+    }
+}

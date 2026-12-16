@@ -16,7 +16,9 @@ use crate::Git;
 use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, ReadOrder, Sources};
 use crate::native_patch::convert::Converter;
 use git2::{IndexEntry, IndexTime, Repository};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 /// How many names a notice lists before it says "and N more".
 const NAMED: usize = 3;
@@ -53,15 +55,21 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
     let attributes = Attributes::new(sources);
     let index_blobs = Git2Index(repo);
     let mut index = repo.index().map_err(|error| error.message().to_string())?;
-    let entries: Vec<(String, git2::Oid, u32)> = index
+    let all: Vec<IndexEntry> = index.iter().filter(|entry| (entry.flags >> 12) & 3 == 0).collect();
+    let entries: Vec<(String, git2::Oid, Stat)> = all
         .iter()
-        .filter(|entry| (entry.flags >> 12) & 3 == 0 && entry.mode & 0o170000 == 0o100000)
-        .filter_map(|entry| Some((String::from_utf8(entry.path.clone()).ok()?, entry.id, entry.mode)))
+        .filter(|entry| entry.mode & 0o170000 == 0o100000)
+        .filter_map(|entry| {
+            let stat = Stat { size: entry.file_size, seconds: entry.mtime.seconds(), nanos: entry.mtime.nanoseconds() };
+            Some((String::from_utf8(entry.path.clone()).ok()?, entry.id, stat))
+        })
         .collect();
+    let mut disk = Disk::new(&worktree);
     let mut left: Vec<Left> = Vec::new();
     let mut unread: Vec<String> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
     let mut rewritten = false;
-    for (path, id, _mode) in entries {
+    for (path, id, stat) in entries {
         let resolved = match attributes.resolve(&path, &index_blobs) {
             Ok(resolved) => resolved,
             Err(decline) => {
@@ -83,17 +91,25 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
         };
         let Ok(blob) = repo.find_blob(id) else { continue };
         let expected = converter.to_worktree(plan, blob.content(), id);
-        let file = worktree.join(&path);
-        let Ok(metadata) = std::fs::symlink_metadata(&file) else { continue };
-        if !metadata.is_file() {
-            continue;
-        }
-        if std::fs::read(&file).ok().as_deref() == Some(&expected[..]) {
-            continue;
-        }
-        if std::fs::write(&file, &expected[..]).is_err() {
-            unread.push(format!("{path}: could not be rewritten"));
-            continue;
+        // Every write below goes through a check that nothing but the checkout touched the path: see `rewrite`.
+        let file = match disk.plain_file(&path) {
+            Ok(file) => file,
+            Err(_) => {
+                kept.push(path);
+                continue;
+            }
+        };
+        match rewrite(&file, &stat, &expected) {
+            Rewrite::Same => continue,
+            Rewrite::Done => {}
+            Rewrite::Kept => {
+                kept.push(path);
+                continue;
+            }
+            Rewrite::Failed => {
+                unread.push(format!("{path}: could not be rewritten"));
+                continue;
+            }
         }
         if refresh_stat(&mut index, &path, &file) {
             rewritten = true;
@@ -103,7 +119,18 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
         index.write().map_err(|error| error.message().to_string())?;
     }
     let mut lines = Vec::new();
+    lines.extend(collision_notice(&tree_paths(repo), &mut disk));
     lines.extend(left_notice(&left));
+    if !kept.is_empty() {
+        lines.push(format!(
+            "{} {} left as the checkout wrote {}{}: a link, another spelling of a folder or a changed file was in the \
+             way, so nothing was written there.",
+            count_of_files(kept.len()),
+            if kept.len() == 1 { "was" } else { "were" },
+            if kept.len() == 1 { "it" } else { "them" },
+            names(kept.iter().map(|text| text.as_str()))
+        ));
+    }
     if !unread.is_empty() {
         lines.push(format!(
             "The attributes of {} could not be read{}: those files hold what libgit2 wrote.",
@@ -112,6 +139,219 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
         ));
     }
     Ok(lines)
+}
+
+/// The size and modification time the checkout recorded for a file it wrote.
+struct Stat {
+    size: u32,
+    seconds: i32,
+    nanos: u32,
+}
+
+/// Looks at the disk of the clone without following a link, to prove that a path is where the checkout put it.
+struct Disk {
+    root: PathBuf,
+    listings: HashMap<PathBuf, Option<HashSet<OsString>>>,
+}
+
+fn is_link_or_reparse(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink())
+        || crate::native::is_reparse_point(path)
+}
+
+impl Disk {
+    fn new(root: &Path) -> Disk {
+        Disk { root: root.to_path_buf(), listings: HashMap::new() }
+    }
+
+    fn lists(&mut self, folder: &Path, name: &std::ffi::OsStr) -> bool {
+        self.listings
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| {
+                std::fs::read_dir(folder).ok().map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+            })
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// Whether `path` (relative, `/`) exists spelled exactly so, every folder above it a real folder. No link is
+    /// followed: a link, a junction or any other reparse point above the path says no.
+    fn exact(&mut self, path: &str, want_file: bool) -> bool {
+        self.walk(path, if want_file { Want::File } else { Want::Anything }).is_ok()
+    }
+
+    /// The full path of `path` when it is a plain file below real folders, each spelled exactly as the index spells
+    /// it, and no component is a `.git` in any spelling the system treats alike. The reason otherwise.
+    fn plain_file(&mut self, path: &str) -> Result<PathBuf, &'static str> {
+        self.walk(path, Want::File)
+    }
+
+    fn walk(&mut self, path: &str, want: Want) -> Result<PathBuf, &'static str> {
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut current = self.root.clone();
+        for (at, part) in parts.iter().enumerate() {
+            if part.is_empty() || matches!(*part, "." | "..") || crate::submodule_clone::is_dot_git_variant(part) {
+                return Err("a name that Git never writes");
+            }
+            if !self.lists(&current, std::ffi::OsStr::new(part)) {
+                return Err("not spelled as the index spells it");
+            }
+            current.push(part);
+            let last = at + 1 == parts.len();
+            if (!last || want == Want::File) && is_link_or_reparse(&current) {
+                return Err("a link");
+            }
+            let Ok(metadata) = current.symlink_metadata() else { return Err("missing") };
+            if last {
+                if want == Want::File && !metadata.is_file() {
+                    return Err("not a plain file");
+                }
+            } else if !metadata.is_dir() {
+                return Err("not a folder");
+            }
+        }
+        Ok(current)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    File,
+    Anything,
+}
+
+enum Rewrite {
+    /// Already what Git writes.
+    Same,
+    Done,
+    /// Not touched: it is not the file the checkout wrote.
+    Kept,
+    Failed,
+}
+
+/// Rewrites `file` to `expected` when, and only when, the handle opened on it (a link is not followed) is a plain file
+/// whose size and time are those the checkout recorded: it is still exactly what libgit2 wrote there.
+fn rewrite(file: &Path, written: &Stat, expected: &[u8]) -> Rewrite {
+    use std::io::{Read, Seek, Write};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link at the path is opened itself, not what it points to
+        options.custom_flags(0x0020_0000);
+    }
+    let Ok(mut handle) = options.open(file) else { return Rewrite::Failed };
+    let Ok(metadata) = handle.metadata() else { return Rewrite::Failed };
+    if !metadata.is_file() {
+        return Rewrite::Kept;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Rewrite::Kept;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // the path itself must be the file that was opened: a link would give the inode of its target
+        match file.symlink_metadata() {
+            Ok(path_meta) if path_meta.dev() == metadata.dev() && path_meta.ino() == metadata.ino() => {}
+            _ => return Rewrite::Kept,
+        }
+    }
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| (since.as_secs() as i32, since.subsec_nanos()));
+    if metadata.len() as u32 != written.size || modified != Some((written.seconds, written.nanos)) {
+        return Rewrite::Kept;
+    }
+    let mut current = Vec::new();
+    if handle.read_to_end(&mut current).is_err() {
+        return Rewrite::Failed;
+    }
+    if current == expected {
+        return Rewrite::Same;
+    }
+    let done = handle.set_len(0).and_then(|()| handle.seek(std::io::SeekFrom::Start(0))).and_then(|_| {
+        handle.write_all(expected)?;
+        handle.flush()
+    });
+    if done.is_ok() { Rewrite::Done } else { Rewrite::Failed }
+}
+
+/// The paths (files, links and submodules) of HEAD's tree: what the repository holds, whether or not the checkout could
+/// write every one of them.
+fn tree_paths(repo: &Repository) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Ok(tree) = repo.head().and_then(|head| head.peel_to_tree()) {
+        let _ = tree.walk(git2::TreeWalkMode::PreOrder, |folder, entry| {
+            if entry.kind() != Some(git2::ObjectType::Tree) {
+                paths.push(format!("{folder}{}", String::from_utf8_lossy(entry.name_bytes())));
+            }
+            git2::TreeWalkResult::Ok
+        });
+    }
+    paths
+}
+
+/// Git's clone warning for paths that differ only in capitals, on a disk that cannot hold both: one line naming each
+/// group. Nothing is said on a disk that holds them all.
+fn collision_notice(entries: &[String], disk: &mut Disk) -> Option<String> {
+    let mut groups: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    for path in entries {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for (at, part) in parts.iter().enumerate() {
+            if at > 0 {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let is_entry = at + 1 == parts.len();
+            let spellings = groups.entry(prefix.to_lowercase()).or_default();
+            if !spellings.iter().any(|(spelling, entry_flag)| *spelling == prefix && *entry_flag == is_entry) {
+                spellings.push((prefix.clone(), is_entry));
+            }
+        }
+    }
+    let mut collided: Vec<String> = Vec::new();
+    for spellings in groups.values() {
+        let distinct: HashSet<&str> = spellings.iter().map(|(spelling, _)| spelling.as_str()).collect();
+        let has_entry = spellings.iter().any(|(_, is_entry)| *is_entry);
+        let kinds_differ =
+            spellings.iter().any(|(_, is_entry)| *is_entry) && spellings.iter().any(|(_, is_entry)| !*is_entry);
+        let entries_clash = spellings.iter().filter(|(_, is_entry)| *is_entry).count() > 1;
+        if !(has_entry && distinct.len() > 1 && (kinds_differ || entries_clash)) {
+            continue;
+        }
+        // only where the disk really lost one of them
+        if spellings.iter().all(|(spelling, is_entry)| disk.exact(spelling, false) || !*is_entry) {
+            continue;
+        }
+        for (spelling, is_entry) in spellings {
+            if *is_entry {
+                collided.push(spelling.clone());
+            } else {
+                let below = format!("{spelling}/");
+                collided.extend(entries.iter().filter(|path| path.starts_with(&below)).take(1).cloned());
+            }
+        }
+    }
+    if collided.is_empty() {
+        return None;
+    }
+    collided.sort();
+    collided.dedup();
+    Some(format!(
+        "{} differ only in capitals, so this file system holds only one of each group{}: the others are not in the \
+         working folder.",
+        count_of_files(collided.len()),
+        names(collided.iter().map(|text| text.as_str()))
+    ))
 }
 
 /// The index entry of `path` with the size and times of the file as it is now, so the status does not see a change.
@@ -206,5 +446,155 @@ mod tests {
         );
         assert!(lines[1].contains("filter (y.txt)"), "{}", lines[1]);
         assert!(lines[2].contains("working-tree-encoding (x.txt)"), "{}", lines[2]);
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    //! The rewrite must never write outside the clone, below `.git`, or through a link, and only into the file the
+    //! checkout wrote. Each test builds the state a hostile repository leaves after the checkout (a link or junction
+    //! where a folder was) and runs the pass.
+
+    use super::*;
+
+    fn root(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("simplegit-clonefiles-{name}-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn engine() -> Git {
+        let empty = std::env::temp_dir().join(format!("simplegit-clonefiles-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        Git::native(vec![
+            ("ProgramFiles".to_string(), empty.display().to_string()),
+            ("LOCALAPPDATA".to_string(), empty.display().to_string()),
+        ])
+    }
+
+    /// A repository whose files are written the way a checkout writes them (LF, nothing converted) although the
+    /// attributes ask for CRLF: the pass has work to do on every `.txt`.
+    fn clone_like(folder: &Path, files: &[&str]) -> Repository {
+        let repo = Repository::init(folder).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_bool("core.autocrlf", false).unwrap();
+        std::fs::write(folder.join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+        for file in files {
+            let path = folder.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "one\ntwo\n").unwrap();
+        }
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"], git2::IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+        repo
+    }
+
+    /// A junction (Windows) or a symbolic link (elsewhere) at `link` that points to the folder `target`.
+    fn link_folder(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link.to_string_lossy().replace('/', "\\"))
+                .arg(target.to_string_lossy().replace('/', "\\"))
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    /// Replaces the real folder `folder` by a link to `target`.
+    fn replace_by_link(folder: &Path, target: &Path) {
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(link_folder(folder, target), "the system makes no link here");
+    }
+
+    fn unlink(folder: &Path) {
+        // a junction goes away with remove_dir, a symbolic link to a folder too on Windows, a link elsewhere with remove_file
+        if std::fs::remove_dir(folder).is_err() {
+            let _ = std::fs::remove_file(folder);
+        }
+    }
+
+    #[test]
+    fn a_plain_checkout_is_rewritten() {
+        let base = root("plain");
+        let clone = base.join("clone");
+        let repo = clone_like(&clone, &["a/victim.txt", "top.txt"]);
+        after_checkout(&engine(), &repo);
+        assert_eq!(std::fs::read(clone.join("a/victim.txt")).unwrap(), b"one\r\ntwo\r\n");
+        assert_eq!(std::fs::read(clone.join("top.txt")).unwrap(), b"one\r\ntwo\r\n");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn outside_is_untouched(name: &str, folder_in_clone: &str, victim: &str) {
+        let base = root(name);
+        let clone = base.join("clone");
+        let repo = clone_like(&clone, &[victim]);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join(Path::new(victim).file_name().unwrap());
+        std::fs::write(&outside_file, "mine\n").unwrap();
+        let link = clone.join(folder_in_clone);
+        replace_by_link(&link, &outside);
+        let notice = after_checkout(&engine(), &repo);
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"mine\n", "a file outside the clone was rewritten");
+        assert!(notice.iter().any(|line| line.contains("left as the checkout wrote")), "{notice:?}");
+        unlink(&link);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside() {
+        outside_is_untouched("outside", "a", "a/victim.txt");
+    }
+
+    #[test]
+    fn the_same_through_a_nested_folder() {
+        outside_is_untouched("nested", "x/a", "x/a/victim.txt");
+    }
+
+    #[test]
+    fn a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it() {
+        let base = root("dotgit");
+        let clone = base.join("clone");
+        let repo = clone_like(&clone, &["a/config.txt"]);
+        let config = clone.join(".git").join("config.txt");
+        std::fs::write(&config, "[core]\n\thooksPath = none\n").unwrap();
+        let before = std::fs::read(&config).unwrap();
+        let link = clone.join("a");
+        replace_by_link(&link, &clone.join(".git"));
+        after_checkout(&engine(), &repo);
+        assert_eq!(std::fs::read(&config).unwrap(), before, "a file below .git was rewritten");
+        unlink(&link);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_file_the_checkout_did_not_write_is_left_alone() {
+        let base = root("changed");
+        let clone = base.join("clone");
+        let repo = clone_like(&clone, &["a.txt"]);
+        // somebody else changed it after the checkout (size and time differ from the index)
+        std::fs::write(clone.join("a.txt"), "changed meanwhile\n").unwrap();
+        let notice = after_checkout(&engine(), &repo);
+        assert_eq!(std::fs::read(clone.join("a.txt")).unwrap(), b"changed meanwhile\n");
+        assert!(notice.iter().any(|line| line.contains("left as the checkout wrote")), "{notice:?}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn no_name_for_dot_git_is_ever_written() {
+        let mut disk = Disk::new(Path::new("."));
+        for refused in
+            [".git/config", "a/.GIT/config", "a/git~1/x", ".git./x", ".g\u{200c}it/x", ".git::$INDEX_ALLOCATION/x"]
+        {
+            assert!(disk.plain_file(refused).is_err(), "{refused}");
+        }
     }
 }

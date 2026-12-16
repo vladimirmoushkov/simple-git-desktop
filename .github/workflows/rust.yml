@@ -131,16 +131,28 @@ jobs:
         run: cargo test --workspace --locked --profile dev-opt --no-fail-fast
 
       # The built-in network engine against the fixture servers (HTTP with Basic, NTLM and Negotiate challenges, redirects,
-      # HTTPS with a private certificate authority, SSH servers, proxies; Python, OpenSSL and ssh-keygen start them on
-      # this machine only). One test at a time: the servers use ports and the files of one folder. The tests that are
-      # Windows-only (WinHTTP) skip themselves elsewhere. Needs `python3` (`python` on Windows) and `openssl`.
+      # HTTPS with a private certificate authority, SSH servers and a test SSH agent, proxies; Python, OpenSSL and
+      # ssh-keygen start them on this machine only). One test at a time: the servers use ports and the files of one
+      # folder. The three test files (native_transport, native_g2, native_recheck) are `#![cfg(windows)]`: WinHTTP, the
+      # Windows job object that counts launches and the agent's named pipe. On Linux and macOS this step builds them
+      # empty and runs no test, so it installs nothing there. Needs `python` (paramiko, from the pinned list below),
+      # `openssl` (Git for Windows' copy, added at the end of PATH) and `ssh-keygen` (the runner's OpenSSH).
+      - name: Python packages for the fixture servers
+        if: runner.os == 'Windows'
+        run: python -m pip install --only-binary :all: -r tools/ci/transport-tests-requirements.txt
+
       - name: Network tests with the fixture servers
         env:
           SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS: "1"
-        run: >
-          cargo test -p sgd_core --locked --profile dev-opt --no-fail-fast
-          --test native_transport --test native_g2 --test native_recheck
-          -- --test-threads=1
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # openssl and ssh-keygen: the harness looks them up on PATH and fails loudly when they are missing
+            export PATH="$PATH:/c/Program Files/Git/usr/bin"
+            command -v openssl ssh-keygen python
+          fi
+          cargo test -p sgd_core --locked --profile dev-opt --no-fail-fast \
+            --test native_transport --test native_g2 --test native_recheck --test native_nonutf8 \
+            --test native_redirect_crash --test native_savesignin --test native_submodule_net -- --test-threads=1
 
       # The binary's own headless checks on the built executable: the shell area (the window's rules, the status row,
       # the dialog host and the checks of the executable's assets, version and Git discovery; about 2 minutes on a

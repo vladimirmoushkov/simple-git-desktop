@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in six files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`; the list below says which change does what). It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in nine files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (686 files,
 9.8 MB), plus this README; the `.crate` file's SHA-256 (`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`)
 is the checksum `Cargo.lock` had before the patch. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
@@ -78,6 +78,23 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 - **Timeouts** (`winhttp_connect`, `winhttp_stream_connect`). WinHTTP waited without limit. It now uses the values of
   `GIT_OPT_SET_SERVER_CONNECT_TIMEOUT` and `GIT_OPT_SET_SERVER_TIMEOUT` (the socket stream's, which `ssh` already honours) and
   keeps its old defaults when they are 0.
+- **An address without a host** (`url_parse_finalize`, `winhttp_connect`, `git_net_url_is_ipv6`, the no-proxy match).
+  `https://`, `https:///x.git` and `https://ann@/x.git` gave a URL whose host was NULL, which the WinHTTP transport read
+  (an access violation). An `http`, `https`, `git` or `ssh` address with no host is now refused when it is parsed
+  (`malformed URL: the address has no host`; `file:///path` has none by design), `winhttp_connect` refuses a missing host
+  or port, and the two helpers that read the host accept NULL. The app refuses such an address before it connects, with a
+  sentence (`address_has_no_host`); `crates/sgd_core/tests/native_hostless.rs` covers both layers.
+- **A redirect to a location with no query** (`remove_service_suffix`). `Location: /r.git/info/refs` makes the new address
+  end in `/info/refs` with no query, and libgit2 compared `url->query` (NULL) with the service's query: an access violation
+  in clone, fetch, push and Test connection, over http and https. The query is checked first, and a NULL path (a location
+  that parsed to none) returns before `strlen`. `git_net_url_apply_redirect`'s own reads were checked: its `url->scheme`,
+  `host` and `port` reads are guarded, and a path-only location replaces `url->path` with a copy.
+  `crates/sgd_core/tests/native_redirect_crash.rs` runs the four operations over both schemes in a child process.
+- **The accepted certificate lasts as long as the request** (`send_request`, `winhttp_stream_free`). The certificate the
+  check accepted first was kept in a buffer of one `send_request` call and the callback's pointer was cleared when it
+  returned, so the later legs of an NTLM or Digest exchange, which WinHTTP sends from inside `WinHttpReceiveResponse`,
+  were not compared with it. The buffer is now a member of the stream (emptied when the next request starts, freed with
+  the stream) and the pointer stays set until then.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/winhttp.c
@@ -97,19 +114,25 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  #ifndef WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
  #define WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH 0
  #endif
-@@ -115,7 +123,10 @@
+@@ -115,7 +123,16 @@
  	unsigned sent_request : 1,
  		received_response : 1,
  		chunked : 1,
 -		status_sending_request_reached: 1;
 +		status_sending_request_reached: 1,
 +		another_certificate: 1;
-+	/* Simple Git Desktop: the certificate accepted for this request so far (DER), or NULL (see winhttp_status) */
++	/*
++	 * Simple Git Desktop: the certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
++	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, from inside WinHttpReceiveResponse, and
++	 * the certificate of each connection is compared with it in winhttp_status.
++	 */
++	git_str accepted_certificate;
++	/* points at accepted_certificate while a request is being sent or answered (see winhttp_status) */
 +	git_str *accepted;
  } winhttp_stream;
  
  typedef struct {
-@@ -157,6 +168,17 @@
+@@ -157,6 +174,17 @@
  		goto done;
  	}
  
@@ -127,7 +150,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	if ((error = user_len = git_utf8_to_16_alloc(&user, c->username)) < 0)
  		goto done;
  
-@@ -218,15 +240,27 @@
+@@ -218,15 +246,27 @@
  	const char *username,
  	const char *password)
  {
@@ -159,7 +182,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  static int acquire_fallback_cred(
  	git_credential **cred,
  	const char *url,
-@@ -282,8 +316,15 @@
+@@ -282,8 +322,15 @@
  
  	return error;
  }
@@ -177,7 +200,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int error;
  	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
-@@ -307,15 +348,28 @@
+@@ -307,15 +354,28 @@
  		return -1;
  	}
  
@@ -207,7 +230,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (error < 0 && git_error_last()->klass == GIT_ERROR_NONE)
  		git_error_set(GIT_ERROR_HTTP, "user cancelled certificate check");
-@@ -378,8 +432,9 @@
+@@ -378,8 +438,9 @@
  	BOOL peerdist = FALSE;
  	int error = -1;
  	unsigned long disable_redirects = WINHTTP_DISABLE_REDIRECTS;
@@ -219,7 +242,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	DWORD autologon_policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
  
  	const char *service_url = s->service_url;
-@@ -499,6 +554,16 @@
+@@ -499,6 +560,16 @@
  	/* Disable WinHTTP redirects so we can handle them manually. Why, you ask?
  	 * http://social.msdn.microsoft.com/Forums/windowsdesktop/en-US/b2ff8879-ab9f-4218-8f09-16d25dff87ae
  	 */
@@ -236,7 +259,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	if (!WinHttpSetOption(s->request,
  		WINHTTP_OPTION_DISABLE_FEATURE,
  		&disable_redirects,
-@@ -597,46 +662,134 @@
+@@ -597,46 +668,134 @@
  	return error;
  }
  
@@ -386,7 +409,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  }
  
  static int write_chunk(HINTERNET request, const char *buffer, size_t len)
-@@ -654,8 +807,7 @@
+@@ -654,8 +813,7 @@
  		git_str_cstr(&buf),	(DWORD)git_str_len(&buf),
  		&bytes_written)) {
  		git_str_dispose(&buf);
@@ -396,7 +419,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	git_str_dispose(&buf);
-@@ -664,16 +816,14 @@
+@@ -664,16 +822,14 @@
  	if (!WinHttpWriteData(request,
  		buffer, (DWORD)len,
  		&bytes_written)) {
@@ -415,7 +438,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	return 0;
-@@ -739,10 +889,41 @@
+@@ -739,10 +895,41 @@
  
  			break;
  
@@ -459,7 +482,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  }
  
-@@ -782,8 +963,9 @@
+@@ -782,8 +969,9 @@
  	git_str ipv6 = GIT_STR_INIT, ua = GIT_STR_INIT;
  	const char *host;
  	int error = -1;
@@ -471,7 +494,20 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	bool has_ua = true;
  	DWORD protocols =
  		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
-@@ -925,7 +1107,7 @@
+@@ -793,6 +981,12 @@
+ 
+ 	t->session = NULL;
+ 	t->connection = NULL;
++
++	/* Simple Git Desktop: never read a missing host or port (the address parser refuses such an address too) */
++	if (!t->server.url.host || !t->server.url.host[0] || !t->server.url.port) {
++		git_error_set(GIT_ERROR_NET, "malformed URL: the address has no host");
++		goto on_error;
++	}
+ 
+ 	/* Prepare port */
+ 	if (git__strntol32(&port, t->server.url.port,
+@@ -925,7 +1119,7 @@
  	return success ? 0 : -1;
  }
  
@@ -480,7 +516,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int request_failed = 1, error, attempts = 0;
  	DWORD ignore_flags, send_request_error;
-@@ -947,8 +1129,12 @@
+@@ -947,8 +1141,12 @@
  					client_cert_requested = 1;
  					break;
  				default:
@@ -495,7 +531,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  		}
  
-@@ -960,7 +1146,7 @@
+@@ -960,7 +1158,7 @@
  		if (!cert_valid ||
  			(!request_failed && s->status_sending_request_reached)) {
  			git_error_clear();
@@ -504,7 +540,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				if (git_error_last()->klass == GIT_ERROR_NONE)
  					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
  
-@@ -995,8 +1181,56 @@
+@@ -995,8 +1193,54 @@
  	return error;
  }
  
@@ -513,20 +549,18 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +	int error;
 +
 +	s->another_certificate = 0;
++	/* not reset afterwards: the callback checks the later legs of the exchange (WinHttpReceiveResponse) too */
 +	s->accepted = accepted;
 +	error = send_request_loop(s, len, chunked, accepted);
-+	s->accepted = NULL;
 +
 +	return error;
 +}
 +
 +static int send_request(winhttp_stream *s, size_t len, bool chunked)
 +{
-+	git_str accepted = GIT_STR_INIT;
-+	int error = send_request_with(s, len, chunked, &accepted);
-+
-+	git_str_dispose(&accepted);
-+	return error;
++	/* each request starts with no accepted certificate; what it accepts stays until it has been answered */
++	git_str_clear(&s->accepted_certificate);
++	return send_request_with(s, len, chunked, &s->accepted_certificate);
 +}
 +
 +/*
@@ -561,7 +595,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	winhttp_server *server,
  	const char *url_str,
  	git_credential_acquire_cb cred_cb,
-@@ -1005,7 +1239,7 @@
+@@ -1005,7 +1249,7 @@
  	int allowed_types;
  	int error = 1;
  
@@ -570,7 +604,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		return -1;
  
  	if (allowed_types) {
-@@ -1032,13 +1266,10 @@
+@@ -1032,13 +1276,10 @@
  				return error;
  		}
  
@@ -588,7 +622,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1098,8 +1329,7 @@
+@@ -1098,8 +1339,7 @@
  			if (!WinHttpWriteData(s->request,
  				"0\r\n\r\n", 5,
  				&bytes_written)) {
@@ -598,7 +632,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  		}
  		else if (s->post_body) {
-@@ -1131,8 +1361,7 @@
+@@ -1131,8 +1371,7 @@
  				if (!WinHttpWriteData(s->request, buffer,
  					bytes_read, &bytes_written)) {
  					git__free(buffer);
@@ -608,7 +642,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				}
  
  				len -= bytes_read;
-@@ -1147,8 +1376,7 @@
+@@ -1147,8 +1386,7 @@
  		}
  
  		if (!WinHttpReceiveResponse(s->request, 0)) {
@@ -618,7 +652,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		}
  
  		/* Verify that we got a 200 back */
-@@ -1220,19 +1448,52 @@
+@@ -1220,19 +1458,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
@@ -680,7 +714,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
-@@ -1241,11 +1502,18 @@
+@@ -1241,11 +1512,18 @@
  
  		/* Handle authentication failures */
  		if (status_code == HTTP_STATUS_DENIED) {
@@ -704,7 +738,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  			if (error < 0) {
  				return error;
-@@ -1256,6 +1524,7 @@
+@@ -1256,6 +1534,7 @@
  			}
  		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
  			int error = acquire_credentials(s->request,
@@ -712,7 +746,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				&t->proxy,
  				t->owner->connect_opts.proxy_opts.url,
  				t->owner->connect_opts.proxy_opts.credentials,
-@@ -1310,8 +1579,7 @@
+@@ -1310,8 +1589,7 @@
  		(DWORD)buf_size,
  		&dw_bytes_read))
  	{
@@ -722,7 +756,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	*bytes_read = dw_bytes_read;
-@@ -1346,8 +1614,7 @@
+@@ -1346,8 +1624,7 @@
  			(LPCVOID)buffer,
  			(DWORD)len,
  			&bytes_written)) {
@@ -732,12 +766,75 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	GIT_ASSERT((DWORD)len == bytes_written);
+@@ -1532,6 +1809,8 @@
+ 	winhttp_stream *s = (winhttp_stream *)stream;
+ 
+ 	winhttp_stream_close(s);
++	s->accepted = NULL;
++	git_str_dispose(&s->accepted_certificate);
+ 	git__free(s);
+ }
+ 
+@@ -1549,6 +1828,10 @@
+ 	s->parent.read = winhttp_stream_read;
+ 	s->parent.write = winhttp_stream_write_single;
+ 	s->parent.free = winhttp_stream_free;
++	{
++		git_str none = GIT_STR_INIT;
++		s->accepted_certificate = none;
++	}
+ 
+ 	*stream = s;
+ 
 ```
 
 ```diff
 --- a/libgit2/src/util/net.c
 +++ b/libgit2/src/util/net.c
-@@ -930,10 +930,90 @@
+@@ -408,6 +408,17 @@
+ 	if (parser->host_len &&
+ 	    (error = git_str_decode_percent(&host, parser->host, parser->host_len)) < 0)
+ 		goto done;
++
++	/*
++	 * Simple Git Desktop: an address with a scheme that names a server (http, https, git, ssh) and no host
++	 * (`https://`, `https:///x.git`, `https://ann@/x.git`) is refused here, so no transport reads a NULL host.
++	 * `file:///path` has no host by design.
++	 */
++	if (parser->hierarchical && !parser->host_len && scheme.size && git__strcmp(scheme.ptr, "file") != 0) {
++		git_error_set(GIT_ERROR_NET, "malformed URL: the address has no host");
++		error = GIT_EINVALIDSPEC;
++		goto done;
++	}
+ 
+ 	if (parser->port_len) {
+ 		port_specified = 1;
+@@ -894,8 +905,14 @@
+ 	size_t full_suffix_len = strlen(service_suffix);
+ 	size_t suffix_len = service_query ?
+ 		(size_t)(service_query - service_suffix) : full_suffix_len;
+-	size_t path_len = strlen(url->path);
++	size_t path_len;
+ 	ssize_t truncate = -1;
++
++	/* Simple Git Desktop: a redirect has no query, or no path, as often as it has them */
++	if (!url->path)
++		return;
++
++	path_len = strlen(url->path);
+ 
+ 	/*
+ 	 * Check for a redirect without query parameters,
+@@ -905,7 +922,7 @@
+ 		size_t suffix_offset = path_len - suffix_len;
+ 
+ 		if (git__strncmp(url->path + suffix_offset, service_suffix, suffix_len) == 0 &&
+-		    (!service_query || git__strcmp(url->query, service_query + 1) == 0)) {
++		    (!service_query || (url->query && git__strcmp(url->query, service_query + 1) == 0))) {
+ 			truncate = suffix_offset;
+ 		}
+ 	}
+@@ -930,10 +947,90 @@
  	}
  }
  
@@ -829,7 +926,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	const char *service_suffix)
  {
  	git_net_url tmp = GIT_NET_URL_INIT;
-@@ -941,6 +1021,11 @@
+@@ -941,6 +1038,11 @@
  
  	GIT_ASSERT(url);
  	GIT_ASSERT(redirect_location);
@@ -841,7 +938,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (redirect_location[0] == '/') {
  		git__free(url->path);
-@@ -950,34 +1035,47 @@
+@@ -950,34 +1052,47 @@
  			goto done;
  		}
  	} else {
@@ -911,6 +1008,29 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/* Remove the service suffix if it was given to us */
+@@ -1006,7 +1121,7 @@
+ 
+ bool git_net_url_is_ipv6(git_net_url *url)
+ {
+-	return (strchr(url->host, ':') != NULL);
++	return (url->host && strchr(url->host, ':') != NULL);
+ }
+ 
+ void git_net_url_swap(git_net_url *a, git_net_url *b)
+@@ -1096,8 +1211,12 @@
+ 		port_len = pattern_len - wildcard - domain_len - 1;
+ 	}
+ 
++	/* Simple Git Desktop: an address without a host or port matches no pattern */
++	if (!url->host)
++		return false;
++
+ 	/* A pattern's port *must* match if it's specified */
+-	if (port_len && git__strlcmp(url->port, port, port_len) != 0)
++	if (port_len && (!url->port || git__strlcmp(url->port, port, port_len) != 0))
+ 		return false;
+ 
+ 	/* No wildcard?  Host must match exactly. */
 ```
 
 ### 3. config.c and config_file.c (a setting without a value)
@@ -984,6 +1104,206 @@ once per attempt, which counts as a failed sign-in for a server that locks accou
  
  	return GIT_PASSTHROUGH;
  }
+```
+
+### 5. credential.c, credential.h, ssh_libssh2.c and lib.rs (the agent key a public key file names)
+
+`IdentityFile key.pub`, with the private half only in the SSH agent, is how people with several accounts on one host pick the
+right one, and OpenSSH offers just the agent key whose public half is that file (with `IdentitiesOnly yes` nothing else of
+the agent). libgit2's agent credential (`git_credential_ssh_key_from_agent`) tries every identity of the agent in the
+agent's order, so the first account's key could sign in as the wrong account.
+
+- `git_credential_ssh_key_from_agent_matching(out, username, publickey)` (new; `credential.c`, `credential.h`, declared in
+  `lib.rs`) is the agent credential with the base64 text of a public key (the second field of a `.pub` file) in its
+  `publickey` field, which is NULL for the agent's own order.
+- `ssh_agent_auth` (`ssh_libssh2.c`) decodes it and skips every agent identity whose blob (`libssh2_agent_publickey.blob`,
+  `blob_len`) differs. If the agent holds none, it fails with the message `no key of the ssh agent matches the public key`
+  (libgit2 keeps the message until the next try; the app reads it to name the file) and with a text that is not base64 it
+  fails with a message of its own; neither falls back to the whole agent.
+- The app reads and checks the `.pub` file itself (the key type the file names must be the type the key itself names) and
+  refuses by name a file it cannot read or parse (`network_conn.rs`, `agent_key_of_public_file`).
+
+The choice of keys (the order of the IdentityFile lines, with and without `IdentitiesOnly`, a key name with only `.pub`
+beside it, a file that cannot be read) is tested in `network_conn.rs`. The matching itself is tested against a test agent on a named pipe and the SSH fixture server, which logs the fingerprint
+of every key it is offered (`crates/sgd_core/tests/native_transport.rs`, the tests named `agent`; Windows only).
+When the agent cannot be reached or listed the message starts `cannot use the ssh agent` (nothing was offered), which the
+app tells from a refused key.
+
+```diff
+--- a/libgit2/src/libgit2/transports/credential.c
++++ b/libgit2/src/libgit2/transports/credential.c
+@@ -314,6 +314,32 @@
+ 	return 0;
+ }
+ 
++/* Simple Git Desktop: the ssh agent, but only the key whose public half is `publickey`, a base64 text (the second field of
++ * a .pub file). It is stored in the credential's publickey, which is NULL for the agent's own order, and ssh_agent_auth
++ * offers just the agent identity with the same blob. */
++int git_credential_ssh_key_from_agent_matching(
++	git_credential **cred,
++	const char *username,
++	const char *publickey)
++{
++	git_credential_ssh_key *c;
++
++	GIT_ASSERT_ARG(publickey);
++
++	if (git_credential_ssh_key_from_agent(cred, username) < 0)
++		return -1;
++
++	c = (git_credential_ssh_key *)*cred;
++	c->publickey = git__strdup(publickey);
++	if (!c->publickey) {
++		(*cred)->free(*cred);
++		*cred = NULL;
++		return -1;
++	}
++
++	return 0;
++}
++
+ int git_credential_ssh_custom_new(
+ 	git_credential **cred,
+ 	const char *username,
+```
+
+```diff
+--- a/libgit2/include/git2/credential.h
++++ b/libgit2/include/git2/credential.h
+@@ -294,6 +294,22 @@
+ 	const char *username);
+ 
+ /**
++ * Simple Git Desktop: like `git_credential_ssh_key_from_agent`, but only the
++ * agent's key whose public half is `publickey` (base64, the second field of a
++ * .pub file) is offered. If the agent holds no such key the authentication
++ * fails with the message "no key of the ssh agent matches the public key".
++ *
++ * @param out The newly created credential object.
++ * @param username username to use to authenticate
++ * @param publickey the base64 text of the public key to match
++ * @return 0 for success or an error code for failure
++ */
++GIT_EXTERN(int) git_credential_ssh_key_from_agent_matching(
++	git_credential **out,
++	const char *username,
++	const char *publickey);
++
++/**
+  * Callback for credential signing.
+  *
+  * @param session the libssh2 session
+```
+
+```diff
+--- a/libgit2/src/libgit2/transports/ssh_libssh2.c
++++ b/libgit2/src/libgit2/transports/ssh_libssh2.c
+@@ -237,23 +237,43 @@
+ 	int rc = LIBSSH2_ERROR_NONE;
+ 
+ 	struct libssh2_agent_publickey *curr, *prev = NULL;
+-
+-	LIBSSH2_AGENT *agent = libssh2_agent_init(session);
+-
+-	if (agent == NULL)
+-		return -1;
++	/* Simple Git Desktop: with a public key in the credential only the agent key with the same blob is offered */
++	git_str wanted = GIT_STR_INIT;
++	int match_only = c->publickey != NULL, matched = 0;
++
++	LIBSSH2_AGENT *agent;
++	/* Simple Git Desktop: what the failure message starts with; "cannot use the ssh agent" tells the caller that the agent was
++	 * never asked to sign (it could not be reached or listed), which is not a refusal of a key */
++	const char *failure = "error authenticating";
++
++	if (match_only &&
++	    (git_str_decode_base64(&wanted, c->publickey, strlen(c->publickey)) < 0 || wanted.size == 0)) {
++		git_str_dispose(&wanted);
++		git_error_set(GIT_ERROR_SSH, "the public key to look for in the ssh agent is not valid base64");
++		return LIBSSH2_ERROR_AUTHENTICATION_FAILED;
++	}
++
++	agent = libssh2_agent_init(session);
++
++	if (agent == NULL) {
++		git_str_dispose(&wanted);
++		return -1;
++	}
+ 
+ 	rc = libssh2_agent_connect(agent);
+ 
+ 	if (rc != LIBSSH2_ERROR_NONE) {
+ 		rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
++		failure = "cannot use the ssh agent";
+ 		goto shutdown;
+ 	}
+ 
+ 	rc = libssh2_agent_list_identities(agent);
+ 
+-	if (rc != LIBSSH2_ERROR_NONE)
++	if (rc != LIBSSH2_ERROR_NONE) {
++		failure = "cannot use the ssh agent";
+ 		goto shutdown;
++	}
+ 
+ 	while (1) {
+ 		rc = libssh2_agent_get_identity(agent, &curr, prev);
+@@ -267,9 +287,24 @@
+ 		 */
+ 		if (rc == 1) {
+ 			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
++			if (match_only && !matched) {
++				/* the message is kept: the caller reads it (see ssh_error below) */
++				libssh2_agent_disconnect(agent);
++				libssh2_agent_free(agent);
++				git_str_dispose(&wanted);
++				git_error_set(GIT_ERROR_SSH, "no key of the ssh agent matches the public key");
++				return rc;
++			}
+ 			goto shutdown;
+ 		}
+ 
++		if (match_only &&
++		    (curr->blob_len != wanted.size || memcmp(curr->blob, wanted.ptr, wanted.size) != 0)) {
++			prev = curr;
++			continue;
++		}
++
++		matched = 1;
+ 		rc = libssh2_agent_userauth(agent, c->username, curr);
+ 
+ 		if (rc == 0)
+@@ -281,10 +316,11 @@
+ shutdown:
+ 
+ 	if (rc != LIBSSH2_ERROR_NONE)
+-		ssh_error(session, "error authenticating");
++		ssh_error(session, failure);
+ 
+ 	libssh2_agent_disconnect(agent);
+ 	libssh2_agent_free(agent);
++	git_str_dispose(&wanted);
+ 
+ 	return rc;
+ }
+```
+
+```diff
+--- a/lib.rs
++++ b/lib.rs
+@@ -3547,6 +3547,12 @@
+         payload: *mut c_void,
+     ) -> c_int;
+     pub fn git_cred_ssh_key_from_agent(out: *mut *mut git_cred, username: *const c_char) -> c_int;
++    /// Simple Git Desktop: the agent, offering only the key whose public half is `publickey` (base64).
++    pub fn git_credential_ssh_key_from_agent_matching(
++        out: *mut *mut git_cred,
++        username: *const c_char,
++        publickey: *const c_char,
++    ) -> c_int;
+     pub fn git_cred_ssh_key_new(
+         out: *mut *mut git_cred,
+         username: *const c_char,
 ```
 
 ## Licence

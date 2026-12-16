@@ -13,6 +13,9 @@ pub(crate) struct RemoteRef {
     pub oid: Oid,
     /// The branch a symbolic reference (HEAD) points at.
     pub symref_target: Option<String>,
+    /// Whether the name was valid text. A name that is not UTF-8 is carried with replacement characters, to be shown;
+    /// a reference of it cannot be written exactly, so a fetch leaves it out and says so.
+    pub valid_text: bool,
 }
 
 /// `[+]src[:dst]` of a fetch refspec, with at most one `*` on each side.
@@ -356,7 +359,7 @@ mod tests {
     }
 
     fn head(name: &str, byte: u8) -> RemoteRef {
-        RemoteRef { name: name.to_string(), oid: oid(byte), symref_target: None }
+        RemoteRef { name: name.to_string(), oid: oid(byte), symref_target: None, valid_text: true }
     }
 
     fn specs(list: &[&str]) -> Vec<Spec> {

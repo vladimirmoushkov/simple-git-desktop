@@ -54,6 +54,11 @@ jobs:
         with:
           global-json-file: global.json
 
+      # OpenSSL 3 is built from source on Windows (openssl-src), which needs a full Perl: the runner image's Strawberry
+      # Perl, not the stripped one in Git for Windows' usr/bin (the same setting as .github/workflows/rust.yml).
+      - name: Perl for OpenSSL
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
+
       - name: Toolchain
         run: |
           rustup show active-toolchain || rustup toolchain install

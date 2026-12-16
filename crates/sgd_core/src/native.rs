@@ -943,6 +943,7 @@ fn short_reference(full: &str) -> String {
 }
 
 /// The records of `git status --porcelain=v2` for the checkout, from libgit2's status and the index.
+#[allow(clippy::too_many_arguments)]
 fn collect_changes(
     repo: &Repository,
     directory: &Path,
@@ -1070,7 +1071,7 @@ fn collect_changes(
                     let verdict = if state.contains(git2::Status::WT_TYPECHANGE) {
                         None
                     } else {
-                        lfs_verdict(repo, index, directory, path, &rules)
+                        lfs_verdict(repo, index, directory, path, rules)
                     };
                     match verdict {
                         Some(crate::native_lfs::Verdict::Unchanged) => {
@@ -1302,6 +1303,7 @@ fn rename_setting(config: &git2::Config, key: &str) -> Option<RenameSetting> {
 }
 
 /// The porcelain v2 fields of a submodule record: what changed inside it and the commits HEAD and the index record.
+#[allow(clippy::too_many_arguments)]
 fn describe_submodule(
     repo: &Repository,
     config: &git2::Config,
@@ -1403,10 +1405,8 @@ fn status_settings_supported(config: &git2::Config) -> Result<(), Decline> {
     if config_bool(config, "core.splitindex") == Some(true) {
         return Err(Decline::new("core.splitIndex is on (a split index)"));
     }
-    for (key, reason) in [("extensions.objectformat", "the repository's object format is not SHA-1")] {
-        if config_has(config, key) {
-            return Err(Decline::new(reason));
-        }
+    if config_has(config, "extensions.objectformat") {
+        return Err(Decline::new("the repository's object format is not SHA-1"));
     }
     let Ok(mut entries) = config.entries(Some("^filter\\.")) else {
         return Err(Decline::new("the filter settings cannot be read"));
@@ -1940,7 +1940,8 @@ pub(crate) fn try_list_commit_files(
     let mode_in = |tree: Option<&git2::Tree<'_>>, path: &str| {
         tree.and_then(|tree| tree.get_path(Path::new(path)).ok()).map_or(0, |entry| entry.filemode() as u32)
     };
-    let (mut sources, mut targets): (Vec<(usize, Candidate)>, Vec<(usize, Candidate)>) = (Vec::new(), Vec::new());
+    let mut sources: Vec<(usize, Candidate)> = Vec::new();
+    let mut targets: Vec<(usize, Candidate)> = Vec::new();
     for (index, delta) in deltas.iter().enumerate() {
         match delta.status() {
             Delta::Deleted => {

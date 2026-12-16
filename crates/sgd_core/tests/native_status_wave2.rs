@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Git, RepositoryStatus, unsupported};
+use sgd_core::{Git, RepositoryStatus};
 use std::path::{Path, PathBuf};
 
 fn native() -> Git {
@@ -50,16 +50,6 @@ fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     assert_eq!(describe(&want), describe(&got), "{what}");
     assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got
-}
-
-/// The built-in status declines with a reason that contains `part`.
-fn assert_declined(checkout: &Path, part: &str, what: &str) {
-    let built_in = native();
-    let location = built_in.open(checkout).expect("open");
-    let error = built_in.status(&location).expect_err(what);
-    let found = unsupported(&error).unwrap_or_else(|| panic!("{what}: not Unsupported: {error:#}"));
-    assert!(found.requirement.contains(part), "{what}: {found:?}");
-    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
 }
 
 fn repo(sandbox: &Sandbox, files: &[(&str, &str)]) -> PathBuf {

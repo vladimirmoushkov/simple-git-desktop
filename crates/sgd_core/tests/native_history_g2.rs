@@ -121,7 +121,7 @@ fn d10_an_encoding_it_cannot_convert_is_refused_by_name() {
     let built_in = native();
     let location = built_in.open(&path).expect("open");
     let error = built_in
-        .history_page(&location, &run(&path, &["rev-parse", "main"]).trim().to_string(), 0, 50)
+        .history_page(&location, run(&path, &["rev-parse", "main"]).trim(), 0, 50)
         .expect_err("an unknown encoding is refused");
     assert!(format!("{error:#}").contains("encoding"), "{error:#}");
 }

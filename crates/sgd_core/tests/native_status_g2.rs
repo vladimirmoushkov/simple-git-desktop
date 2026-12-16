@@ -196,7 +196,7 @@ fn d5_an_index_path_that_is_not_text_is_refused_for_that_file_only() {
 
 //@@ D2
 fn attributes_repo(sandbox: &Sandbox) -> PathBuf {
-    let path = repo(
+    repo(
         sandbox,
         &[
             (".gitattributes", "*.psd filter=lfs diff=lfs merge=lfs -text\n*.raw -filter\n*.up filter=up\n"),
@@ -204,8 +204,7 @@ fn attributes_repo(sandbox: &Sandbox) -> PathBuf {
             ("b.raw", "raw\n"),
             ("c.up", "lower\n"),
         ],
-    );
-    path
+    )
 }
 
 //@@ D2

@@ -698,3 +698,44 @@ fn drafts_that_could_not_be_read_are_not_overwritten_and_come_back_with_the_next
     assert!(saved.contains("Linked draft"), "the other checkout's message is lost: {saved}");
     assert!(saved.contains("Typed meanwhile"), "{saved}");
 }
+
+/// N3 of the recheck: after a panic in the read of the saved messages the person is told, in the same words, that what
+/// they type is not saved; typing reads the file again, and when that works the block is lifted although no refresh came.
+#[gpui::test]
+fn a_panic_in_the_read_of_the_drafts_says_that_nothing_is_saved_and_typing_lifts_the_block(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("drafts_panic");
+    let main = sandbox.repository("drafts-panic", &[("a.txt", "a\n")]);
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Saved before");
+    app.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let file = app.settings_folder.path(&["settings.drafts.json"]);
+    assert!(file.exists());
+
+    sgd_workspace::workflow::draft_test_hooks::panic_reading(&file, true);
+    let restarted = app.restart(cx, &main);
+    let text = restarted.operations.read_with(cx, |operations, _| {
+        operations.error().map(|error| format!("{} {}", error.summary, error.details)).unwrap_or_default()
+    });
+    assert!(text.contains("could not be read") && text.contains("not saved"), "the panic is not told as such: {text}");
+    assert!(text.contains("internal error"), "{text}");
+    assert!(restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked()));
+
+    // typing while it is still failing reads again and says so again (after the pause between tries)
+    std::thread::sleep(sgd_workspace::shell::ComposerViewModel::DRAFTS_RETRY + std::time::Duration::from_millis(200));
+    restarted.operations.update(cx, |operations, cx| operations.dismiss_error(cx));
+    restarted.type_message(cx, "Typed during the failure");
+    assert!(pump(cx, |cx| restarted.operations.read_with(cx, |operations, _| operations.error().is_some())));
+    let again = restarted
+        .operations
+        .read_with(cx, |operations, _| operations.error().map(|error| error.details.clone()).unwrap_or_default());
+    assert!(again.contains("not saved"), "a later failed read is silent: {again}");
+
+    // the read works again: typing lifts the block, without a refresh, and what was typed is saved with the old message
+    sgd_workspace::workflow::draft_test_hooks::panic_reading(&file, false);
+    std::thread::sleep(sgd_workspace::shell::ComposerViewModel::DRAFTS_RETRY + std::time::Duration::from_millis(200));
+    restarted.type_message(cx, "Typed after the failure");
+    assert!(pump(cx, |cx| !restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked())));
+    restarted.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("Typed after the failure"), "{saved}");
+}

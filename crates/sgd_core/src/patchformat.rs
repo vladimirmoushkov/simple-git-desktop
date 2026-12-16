@@ -203,7 +203,7 @@ pub(crate) type AbbreviationInfo = Result<(usize, Arc<Vec<PathBuf>>), Decline>;
 
 #[derive(Default)]
 pub(crate) struct AbbreviationCache {
-    entries: Mutex<HashMap<String, (String, AbbreviationInfo)>>,
+    entries: Mutex<HashMap<String, (String, AbbreviationInfo, bool)>>,
 }
 
 /// Git's automatic minimum length: max(7, ceil((msb(count) + 1) / 2)).
@@ -222,29 +222,49 @@ fn stamp(path: &Path) -> String {
 
 impl AbbreviationCache {
     /// `inspect`, reused while the pack directory and the alternates file are unchanged.
+    #[allow(dead_code)] // for a caller that does not need the doubling flag
     pub fn cached(&self, common_directory: &Path) -> AbbreviationInfo {
+        self.cached_with_doubling(common_directory).0
+    }
+
+    /// `cached`, and whether the length depends on how Git counts a multi-pack index: Git adds the objects of a pack it
+    /// has opened to the index's own count, so the count (and with it the length, by a digit) lies between ours and
+    /// ours plus the packs the index covers. A caller that must print Git's text byte for byte cannot tell.
+    pub fn cached_with_doubling(&self, common_directory: &Path) -> (AbbreviationInfo, bool) {
         let objects = common_directory.join("objects");
         let current = format!("{}|{}", stamp(&objects.join("pack")), stamp(&objects.join("info").join("alternates")));
         let key = common_directory.to_string_lossy().to_string();
         let mut entries = self.entries.lock().unwrap();
-        if let Some((cached_stamp, value)) = entries.get(&key)
+        if let Some((cached_stamp, value, doubling)) = entries.get(&key)
             && *cached_stamp == current
         {
-            return value.clone();
+            return (value.clone(), *doubling);
         }
-        let value = inspect(common_directory);
+        let (value, doubling) = inspect(common_directory);
         // A read that failed in passing is tried again next time.
         if value.as_ref().is_err_and(Decline::is_transient) {
-            return value;
+            return (value, doubling);
         }
-        entries.insert(key, (current, value.clone()));
-        value
+        entries.insert(key, (current, value.clone(), doubling));
+        (value, doubling)
     }
 }
 
 /// Supported for an object directory without alternates or an incremental multi-pack index: SHA-1, pack indexes of
 /// version 1 or 2, and at most one multi-pack index (whose object count is read).
-fn inspect(common_directory: &Path) -> AbbreviationInfo {
+fn inspect(common_directory: &Path) -> (AbbreviationInfo, bool) {
+    match inspect_counts(common_directory) {
+        Ok((count, packs, covered)) => {
+            let doubling = covered > 0 && minimum_length(count + covered) != minimum_length(count);
+            (Ok((minimum_length(count), packs)), doubling)
+        }
+        Err(decline) => (Err(decline), false),
+    }
+}
+
+/// The count, the pack indexes, and the most objects Git could count a second time (those of the packs a multi-pack
+/// index covers).
+fn inspect_counts(common_directory: &Path) -> Result<(i64, Arc<Vec<PathBuf>>, i64), Decline> {
     let objects = common_directory.join("objects");
     let pack = objects.join("pack");
     if objects.join("info").join("alternates").exists() {
@@ -258,11 +278,14 @@ fn inspect(common_directory: &Path) -> AbbreviationInfo {
     let mut count: i64 = 0;
     let mut packs = Vec::new();
     let mut in_multi_pack_index: Vec<String> = Vec::new();
+    let mut midx_objects: i64 = 0;
+    let mut covered: i64 = 0;
     let midx = pack.join("multi-pack-index");
     if midx.exists() {
         let (objects_in_index, names) = read_multi_pack_index(&midx)
             .ok_or_else(|| Decline::new("the multi-pack index is in a form that is not read"))?;
         count += objects_in_index;
+        midx_objects = objects_in_index;
         in_multi_pack_index = names;
     }
     if pack.is_dir() {
@@ -282,7 +305,9 @@ fn inspect(common_directory: &Path) -> AbbreviationInfo {
             }
             // A pack the multi-pack index lists is counted by it (Git: `approximate_object_count`).
             let name = index.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if !in_multi_pack_index.contains(&name) {
+            if in_multi_pack_index.contains(&name) {
+                covered += read_count(&index).map_or(0, i64::from);
+            } else {
                 count += read_count(&index)
                     .ok_or_else(|| Decline::new(format!("the pack index {name} is in a form that is not read")))?
                     as i64;
@@ -290,7 +315,8 @@ fn inspect(common_directory: &Path) -> AbbreviationInfo {
             packs.push(index);
         }
     }
-    Ok((minimum_length(count), Arc::new(packs)))
+    let covered = if in_multi_pack_index.is_empty() { 0 } else { covered.max(midx_objects) };
+    Ok((count, Arc::new(packs), covered))
 }
 
 /// A multi-pack index: the number of objects it lists and the names of the pack indexes it covers (None: not the

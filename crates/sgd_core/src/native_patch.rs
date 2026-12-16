@@ -116,7 +116,9 @@ fn abbrev_setting(config: &git2::Config) -> Route<Option<usize>> {
         Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => Ok(Some(40)),
         Some(value) => match config.get_i32("core.abbrev") {
             Ok(length) if (4..=40).contains(&length) => Ok(Some(length as usize)),
-            _ => unsupported(format!("core.abbrev has a value ({value}) that the in-process read does not use")),
+            _ => unsupported(format!(
+                "core.abbrev has a value ({value}) that is not a number from 4 to 40, \"no\" or \"auto\""
+            )),
         },
         None => unsupported("core.abbrev has no value or a value that is not text"),
     }
@@ -210,7 +212,7 @@ fn classify_large_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>
         }
         return Ok(true);
     }
-    unsupported(format!("a text file larger than {} KiB is not shown in-process", limit / 1024))
+    unsupported(format!("a text file larger than {} KiB is not shown", limit / 1024))
 }
 
 /// What the two sides of a pair are, for the body of the header: text that the preview parser splits like Git's output,
@@ -425,12 +427,22 @@ fn render_pair(
     {
         return unsupported("a side is larger than core.bigFileThreshold, which Git prints as binary");
     }
-    let mut setting = prepared.diff_setting(path)?;
-    if let Some((from, _)) = rename {
+    // Git applies the `diff` attribute (the driver) to regular files only: a link and a submodule get the default.
+    let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
+    let attributes_apply = old.is_none_or(regular) && new.is_none_or(regular);
+    let mut setting = if attributes_apply { prepared.diff_setting(path)? } else { attributes::DiffSetting::default() };
+    if let Some((from, _)) = rename
+        && attributes_apply
+    {
         // Git decides per side by its own path: two names with different settings are not reproduced.
         if prepared.diff_setting(from)? != setting {
             return unsupported("the old and the new name have different diff attributes");
         }
+    }
+    if prepared.export && prepared.abbreviation_uncertain {
+        return unsupported(
+            "the repository has a multi-pack index, and the length of the object ids Git prints depends on how many packs it has opened",
+        );
     }
     if setting.function_driver.is_some() && prepared.export {
         return unsupported(format!(
@@ -489,7 +501,8 @@ fn render_pair(
 /// `submodule.<name>.ignore` or an `ignore` in `.gitmodules`): the in-process pointer lines are Git's default only.
 fn submodule_display_problem(location: &RepositoryLocation, prepared: &Prepared<'_>) -> Route<()> {
     let config = &prepared.config;
-    let mut ignored = config_has(config, "diff.submodule") || config_has(config, "diff.ignoresubmodules");
+    // `diff.submodule` (log, diff) is overridden by the `--submodule=short` of every request.
+    let mut ignored = config_has(config, "diff.ignoresubmodules");
     if let Ok(mut entries) = config.entries(Some(r"^submodule\..*\.ignore$")) {
         ignored |= entries.next().is_some();
     }
@@ -500,7 +513,7 @@ fn submodule_display_problem(location: &RepositoryLocation, prepared: &Prepared<
     }
     if ignored {
         return unsupported(
-            "a setting changes how Git prints a submodule's change (diff.submodule, diff.ignoreSubmodules or an ignore setting)",
+            "a setting changes how Git prints a submodule's change (diff.ignoreSubmodules or an ignore setting)",
         );
     }
     Ok(())
@@ -531,11 +544,8 @@ fn render_rename(
         return unsupported("the old name is not a path inside the checkout");
     }
     let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
-    if old.mode == 0o160000 || new.mode == 0o160000 {
-        return unsupported("a submodule is not paired as a rename");
-    }
     if old.id != new.id && (old.is_large() || new.is_large()) {
-        return unsupported("a renamed file above the byte limit is compared by content, which is not done in-process");
+        return unsupported("a renamed file whose content is larger than the size limit is not compared");
     }
     let score = if old.id == new.id {
         similarity::MAX_SCORE
@@ -588,10 +598,43 @@ struct Prepared<'a> {
     export: bool,
     /// `core.bigFileThreshold`: Git prints a side larger than this as binary.
     big_file_threshold: Option<u64>,
-    /// The attribute files the selected Git reads that libgit2 may not (`attributes::diff_setting`).
-    foreign_attribute_files: Vec<PathBuf>,
-    /// The comparison reads a side from the working folder: the conversion attributes matter too.
-    working: bool,
+    /// The attributes of the request's checkout (its working folder, its index, the common folder's `info/attributes`).
+    attributes: attributes::Attributes,
+    /// Counting the objects of a multi-pack index can shorten the abbreviations Git prints by a digit, and Git's own
+    /// count depends on which packs it has opened: an export (Git's own text) cannot be vouched for.
+    abbreviation_uncertain: bool,
+}
+
+/// The index's copy of an attribute file.
+struct IndexAccess<'a> {
+    index: &'a IndexFile,
+    repo: &'a Repository,
+}
+
+impl attributes::IndexBlobs for IndexAccess<'_> {
+    fn attribute_blob(&self, path: &str) -> Result<attributes::IndexBlob, Decline> {
+        let entries = &self.index.entries;
+        let start = entries.partition_point(|entry| entry.path.as_bytes() < path.as_bytes());
+        let mut chosen = None;
+        for entry in entries[start..].iter().take_while(|entry| entry.path == path) {
+            if entry.stage == 0 {
+                chosen = Some(entry);
+                break;
+            }
+            if entry.stage == 2 {
+                chosen = Some(entry);
+            }
+        }
+        let Some(entry) = chosen else { return Ok(attributes::IndexBlob::Absent) };
+        if entry.mode & 0o170000 != 0o100000 {
+            return Ok(attributes::IndexBlob::Other);
+        }
+        let id =
+            Oid::from_bytes(&entry.id).map_err(|_| Decline::new(format!("the index holds a bad id for {path}")))?;
+        let blob = blob_within(self.repo, id, SMALL_WORKING_FILE_LIMIT)
+            .ok_or_else(|| Decline::new(format!("the index's {path} could not be read or is large")))?;
+        Ok(attributes::IndexBlob::Regular(blob.content().to_vec()))
+    }
 }
 
 impl Prepared<'_> {
@@ -599,9 +642,21 @@ impl Prepared<'_> {
         self.lease.repository()
     }
 
-    /// What the attributes say about the diff of `path`.
+    /// The index's copy of an attribute file, for the attributes read.
+    fn index_access(&self) -> IndexAccess<'_> {
+        IndexAccess { index: &self.index, repo: self.repo() }
+    }
+
+    /// What the attributes say about the diff of `path` (a regular file: Git gives a link or a submodule none).
     fn diff_setting(&self, path: &str) -> Route<attributes::DiffSetting> {
-        Ok(attributes::diff_setting(self.repo(), &self.config, &self.foreign_attribute_files, path, self.working)?)
+        Ok(attributes::diff_setting(&self.attributes, &self.index_access(), &self.config, path)?)
+    }
+
+    /// The conversion Git applies to `path` on its way in (`native_convert`).
+    fn conversion(&self, path: &str) -> Route<convert::Action> {
+        convert::action_for(&self.attributes, &self.index_access(), &self.config, path).or_stop(
+            "an attribute or a setting applies to the file that changes how Git converts it (a filter, ident, crlf or working-tree-encoding attribute, or an unreadable core.autocrlf)",
+        )
     }
 
     /// The index changed since `prepare` read it: the answer would mix two states.
@@ -615,9 +670,7 @@ impl Prepared<'_> {
 
     /// `bytes` as Git stores them (`native_convert`).
     fn convert(&self, path: &str, bytes: Vec<u8>) -> Route<Vec<u8>> {
-        let action = convert::action_for(self.repo(), &self.config, path).or_stop(
-            "an attribute or a setting applies to the file that changes how Git converts it (a filter, ident, crlf or working-tree-encoding attribute, or an unreadable core.autocrlf)",
-        )?;
+        let action = self.conversion(path)?;
         if action == convert::Action::Verbatim {
             return Ok(bytes);
         }
@@ -652,9 +705,7 @@ impl Prepared<'_> {
                 Ok(Some(Side::new(mode_of(executable), hash_blob(&bytes)?, bytes)))
             }
             Working::Large { prefix, size, modified, executable } => {
-                let action = convert::action_for(self.repo(), &self.config, path).or_stop(
-                    "an attribute or a setting applies to the file that changes how Git converts it (a filter, ident, crlf or working-tree-encoding attribute, or an unreadable core.autocrlf)",
-                )?;
+                let action = self.conversion(path)?;
                 // Git leaves the bytes alone for `-text`, and for `text=auto` (and `core.autocrlf`) on content with a NUL.
                 let verbatim = action == convert::Action::Verbatim
                     || (action == convert::Action::Auto && git_treats_as_binary(&prefix));
@@ -706,7 +757,7 @@ fn prepare<'a>(
     if !same_path(&request.directory, worktree) {
         return unsupported("the file is in another checkout than the one that was opened");
     }
-    let system_files = git.standard_attribute_files_reason()?;
+    let attribute_locations = git.standard_attribute_locations()?;
     let limit = purpose.limit;
     if format::needs_quoting(&request.path) {
         return unsupported("the file's name has a character that Git writes in quotes");
@@ -754,7 +805,8 @@ fn prepare<'a>(
     if let Some(problem) = plain_config_problem(&config) {
         return unsupported(problem);
     }
-    let mut abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
+    let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory);
+    let mut abbreviation = abbreviation?;
     if let Some(length) = abbrev_setting(&config)? {
         abbreviation.0 = length;
     }
@@ -765,7 +817,21 @@ fn prepare<'a>(
             _ => return unsupported("core.bigFileThreshold is not a number"),
         },
     };
-    let working = matches!(request.kind, DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict);
+    // `git diff`, `git diff --cached` and `git diff HEAD` load the index, and read a `.gitattributes` from it when the
+    // working folder has none; the comparison of two trees and a file outside the index may not.
+    let fallback = match request.kind {
+        DiffKind::Worktree | DiffKind::Index | DiffKind::Conflict => attributes::IndexFallback::Use,
+        DiffKind::Commit | DiffKind::Untracked => attributes::IndexFallback::DeclineWhenNeeded,
+    };
+    let attributes = attributes::Attributes::new(attributes::Sources::new(
+        &config,
+        attribute_locations.system,
+        attribute_locations.xdg,
+        Some(location.common_directory.join("info").join("attributes")),
+        worktree.clone(),
+        fallback,
+    )?);
+    let abbreviation_uncertain = doubling && abbrev_setting(&config)?.is_none();
     Ok(Prepared {
         lease,
         config,
@@ -777,8 +843,8 @@ fn prepare<'a>(
         index_before,
         export: purpose.export,
         big_file_threshold,
-        foreign_attribute_files: system_files,
-        working,
+        attributes,
+        abbreviation_uncertain,
     })
 }
 
@@ -1168,7 +1234,7 @@ fn apply_suppress_blank_empty(text: &[u8]) -> Vec<u8> {
 mod parity_tests;
 
 #[path = "native_attributes.rs"]
-mod attributes;
+pub(crate) mod attributes;
 
 #[path = "native_convert.rs"]
 mod convert;

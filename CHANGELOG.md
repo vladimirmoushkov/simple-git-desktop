@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- The comparison reads attributes exactly as Git does, for every attributes file: quoted patterns (`"my file.txt" -diff`) are understood, lines Git ignores (a leading `!`, a trailing `# note`) are ignored, `!diff` in a repository file stops the same attribute from your `core.attributesFile`, and the XDG attributes file is not read when `core.attributesFile` is set. A user attributes file with `* text=auto` no longer stops unstaged and untracked comparisons.
+- A commit's comparison in a linked worktree uses that worktree's `.gitattributes`, not the main checkout's. Links and submodules get no diff attributes, as in Git.
+- A submodule that moved without changing is shown as a rename, and `diff.submodule=log` no longer stops a submodule's comparison. Export patch declines where a multi-pack index could make Git print a longer object id.
+
 ### Changed
 
 - The comparison of a file is read without a Git program wherever the built-in engine can show exactly what Git shows: staged, unstaged, untracked and conflicted files, commits (the root, either parent of a merge) and stashes, with renamed files (empty ones too) paired as Git pairs them, full context and ignoring white space. Line endings are converted as Git converts them (`core.autocrlf`, `text`, `eol`) before the comparison. Text up to 4 MiB per side, binary files of any size, a submodule's pointer, and text that is not UTF-8 (shown with replacement characters; Export patch writes Git's exact bytes) are all answered. Only the attributes that change a diff matter (`-diff`, `binary`, a `diff` driver, and for a working file the conversion ones), so an attribute such as `export-ignore` or `linguist-vendored` no longer stops a comparison. What the engine does not reproduce says why instead of showing an empty comparison: a text file over 4 MiB, a name Git writes in quotes, a lone carriage return, a type change, an intent-to-add file, a split or sparse index, an incremental multi-pack index, alternates, a filter such as Git LFS on a working file, and a diff driver or a `core.bigFileThreshold` that changes the output. A file that is locked or being written by another program is reported as busy, not as unsupported.

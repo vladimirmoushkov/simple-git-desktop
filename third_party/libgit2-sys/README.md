@@ -1093,8 +1093,10 @@ agent's order, so the first account's key could sign in as the wrong account.
   refuses by name a file it cannot read or parse (`network_conn.rs`, `agent_key_of_public_file`).
 
 The choice of keys (the order of the IdentityFile lines, with and without `IdentitiesOnly`, a key name with only `.pub`
-beside it, a file that cannot be read) is tested in `network_conn.rs`. Not tested: the matching itself against a running agent,
-which needs an SSH server to authenticate to (the repository has none).
+beside it, a file that cannot be read) is tested in `network_conn.rs`. The matching itself is tested against a test agent on a named pipe and the SSH fixture server, which logs the fingerprint
+of every key it is offered (`crates/sgd_core/tests/native_transport.rs`, the tests named `agent`; Windows only).
+When the agent cannot be reached or listed the message starts `cannot use the ssh agent` (nothing was offered), which the
+app tells from a refused key.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/credential.c
@@ -1165,7 +1167,7 @@ which needs an SSH server to authenticate to (the repository has none).
 ```diff
 --- a/libgit2/src/libgit2/transports/ssh_libssh2.c
 +++ b/libgit2/src/libgit2/transports/ssh_libssh2.c
-@@ -237,11 +237,25 @@
+@@ -237,23 +237,43 @@
  	int rc = LIBSSH2_ERROR_NONE;
  
  	struct libssh2_agent_publickey *curr, *prev = NULL;
@@ -1179,6 +1181,9 @@ which needs an SSH server to authenticate to (the repository has none).
 +	int match_only = c->publickey != NULL, matched = 0;
 +
 +	LIBSSH2_AGENT *agent;
++	/* Simple Git Desktop: what the failure message starts with; "cannot use the ssh agent" tells the caller that the agent was
++	 * never asked to sign (it could not be reached or listed), which is not a refusal of a key */
++	const char *failure = "error authenticating";
 +
 +	if (match_only &&
 +	    (git_str_decode_base64(&wanted, c->publickey, strlen(c->publickey)) < 0 || wanted.size == 0)) {
@@ -1196,7 +1201,23 @@ which needs an SSH server to authenticate to (the repository has none).
  
  	rc = libssh2_agent_connect(agent);
  
-@@ -267,9 +281,24 @@
+ 	if (rc != LIBSSH2_ERROR_NONE) {
+ 		rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
++		failure = "cannot use the ssh agent";
+ 		goto shutdown;
+ 	}
+ 
+ 	rc = libssh2_agent_list_identities(agent);
+ 
+-	if (rc != LIBSSH2_ERROR_NONE)
++	if (rc != LIBSSH2_ERROR_NONE) {
++		failure = "cannot use the ssh agent";
+ 		goto shutdown;
++	}
+ 
+ 	while (1) {
+ 		rc = libssh2_agent_get_identity(agent, &curr, prev);
+@@ -267,9 +287,24 @@
  		 */
  		if (rc == 1) {
  			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
@@ -1221,7 +1242,12 @@ which needs an SSH server to authenticate to (the repository has none).
  		rc = libssh2_agent_userauth(agent, c->username, curr);
  
  		if (rc == 0)
-@@ -285,6 +314,7 @@
+@@ -281,10 +316,11 @@
+ shutdown:
+ 
+ 	if (rc != LIBSSH2_ERROR_NONE)
+-		ssh_error(session, "error authenticating");
++		ssh_error(session, failure);
  
  	libssh2_agent_disconnect(agent);
  	libssh2_agent_free(agent);

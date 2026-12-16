@@ -231,6 +231,10 @@ pub fn init() -> &'static Init {
             std::env::remove_var("SSH_AUTH_SOCK");
             std::env::remove_var("SSH_ASKPASS");
         }
+        // libssh2 (C) reads SSH_AUTH_SOCK from the C runtime's copy of the environment, which `set_var` does not change:
+        // point it at a pipe that does not exist, so that no test reaches the owner's agent (the default pipe).
+        #[cfg(windows)]
+        set_agent_socket(&format!("\\\\.\\pipe\\sgd-no-agent-{}", std::process::id()));
         // libgit2 reads its configuration from these places only (it would otherwise look in `%PROGRAMDATA%` and
         // next to a Git it finds on the PATH).
         let empty = root.join("empty");
@@ -388,6 +392,24 @@ fn keygen(ssh_keygen: &Path, kind: &str, path: &Path, passphrase: &str) {
     assert!(status.success(), "ssh-keygen {kind}");
 }
 
+/// A new key pair (`name` and `name.pub`) in this run's folder of keys, without a passphrase, that no server authorizes.
+pub fn make_key(name: &str) -> PathBuf {
+    let init = init();
+    let path = init.root.join("keys").join(name);
+    let _ = fs::remove_file(&path);
+    keygen(&init.ssh_keygen, "ed25519", &path, "");
+    path
+}
+
+/// The fingerprint (`SHA256:...`) of the public key file `key` + `.pub`, as the SSH server logs it.
+pub fn fingerprint(key: &Path) -> String {
+    let mut public = key.as_os_str().to_os_string();
+    public.push(".pub");
+    let output = Command::new(&init().ssh_keygen).arg("-lf").arg(public).output().expect("run ssh-keygen -l");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.split_whitespace().nth(1).unwrap_or_else(|| panic!("no fingerprint in {text:?}")).to_string()
+}
+
 fn make_keys(root: &Path, ssh_keygen: &Path) -> Keys {
     let dir = root.join("keys");
     fs::create_dir_all(&dir).unwrap();
@@ -522,6 +544,94 @@ fn start_proxy(python: &str, script: &Path, root: &Path) -> Server {
         .and_then(|rest| rest.trim().parse().ok())
         .unwrap_or_else(|| panic!("the proxy did not start: {line:?}"));
     Server { port, root: root.to_path_buf(), log, child: Mutex::new(child) }
+}
+
+// ---- a test SSH agent ---------------------------------------------------------------------------------------------
+
+/// Sets `SSH_AUTH_SOCK` where libssh2 reads it: the C runtime's environment (and the process's, for the children).
+#[cfg(windows)]
+pub fn set_agent_socket(value: &str) {
+    unsafe extern "C" {
+        fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> std::ffi::c_int;
+    }
+    let value = std::ffi::CString::new(value).unwrap();
+    // SAFETY: both strings are NUL-terminated; the transport tests take turns.
+    assert_eq!(unsafe { _putenv_s(c"SSH_AUTH_SOCK".as_ptr(), value.as_ptr()) }, 0);
+    unsafe { std::env::set_var("SSH_AUTH_SOCK", value.to_str().unwrap()) };
+}
+
+/// A fake SSH agent on a named pipe of this test run (Windows). While it lives, `SSH_AUTH_SOCK` of this process names
+/// its pipe, so that libssh2 (in this process) talks to it and to nothing else; dropping it removes the variable again.
+pub struct Agent {
+    child: Mutex<Child>,
+    pub log: PathBuf,
+}
+
+impl Agent {
+    /// What the agent was asked, one line each: `list` and `sign SHA256:<fingerprint>`.
+    pub fn log_lines(&self) -> Vec<String> {
+        fs::read_to_string(&self.log).map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        set_agent_socket(&format!("\\\\.\\pipe\\sgd-no-agent-{}", std::process::id()));
+        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(windows)]
+pub fn pageant_is_running() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new("Pageant").encode_wide().chain([0]).collect();
+    // SAFETY: both arguments are NUL-terminated and live through the call.
+    unsafe { FindWindowW(wide.as_ptr(), wide.as_ptr()) != 0 }
+}
+
+/// Starts a test agent holding `keys` (private key files; `passphrase` opens the ones that have one). Returns None, after
+/// saying why, when it must not run: libssh2 asks Pageant before the pipe, so if a Pageant window exists the test could
+/// reach the owner's agent, and if the pipe cannot be made the default pipe would be the owner's.
+#[cfg(windows)]
+pub fn start_agent(keys: &[&Path], passphrase: Option<&str>) -> Option<Agent> {
+    if pageant_is_running() {
+        println!("SKIPPED: a Pageant window exists, and libssh2 would ask it before the test agent");
+        return None;
+    }
+    let init = init();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("ssh_agent.py");
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pipe = format!("sgd-test-agent-{}-{n}", std::process::id());
+    let log = init.root.join(format!("agent-{n}.log"));
+    let _ = fs::remove_file(&log);
+    let mut command = Command::new(&init.python);
+    command.arg(&script).args(["--pipe", &pipe, "--log"]).arg(&log).arg("--key").args(keys);
+    if let Some(passphrase) = passphrase {
+        command.args(["--passphrase", passphrase]);
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().ok()?;
+    let mut line = String::new();
+    BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
+    if line.trim() != "READY" {
+        println!("SKIPPED: the test agent could not make its pipe ({line:?})");
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    set_agent_socket(&format!("\\\\.\\pipe\\{pipe}"));
+    Some(Agent { child: Mutex::new(child), log })
 }
 
 // ---- oracle Git ---------------------------------------------------------------------------------------------------

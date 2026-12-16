@@ -494,9 +494,16 @@ fn ssh_config() -> PathBuf {
     init().root.join("home").join(".ssh").join("config")
 }
 
-fn reset_ssh() {
+/// Starts an SSH test: false (and a message) when a Pageant window exists. libssh2 asks Pageant before anything else, and
+/// the engine now asks the agent for the key of a key file, so such a test could reach the owner's agent.
+fn reset_ssh() -> bool {
+    if harness::pageant_is_running() {
+        println!("SKIPPED: a Pageant window exists, and an SSH test could reach it");
+        return false;
+    }
     let _ = std::fs::remove_file(known_hosts());
     let _ = std::fs::remove_file(ssh_config());
+    true
 }
 
 fn key_profile(key: &Path) -> GitAuthentication {
@@ -529,7 +536,9 @@ fn auth_lines(server: &harness::Server) -> usize {
 #[test]
 fn ssh_asks_before_trusting_a_new_host_key_and_never_writes_known_hosts_by_itself() {
     gated!();
-    reset_ssh();
+    if !reset_ssh() {
+        return;
+    }
     let scratch = Scratch::new("ssh_unknown");
     let servers = &init().servers;
     let (bare, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
@@ -567,7 +576,9 @@ fn ssh_asks_before_trusting_a_new_host_key_and_never_writes_known_hosts_by_itsel
 #[test]
 fn a_host_key_alias_is_looked_up_without_the_port() {
     gated!();
-    reset_ssh();
+    if !reset_ssh() {
+        return;
+    }
     let scratch = Scratch::new("ssh_alias");
     let servers = &init().servers;
     let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
@@ -593,13 +604,17 @@ fn a_host_key_alias_is_looked_up_without_the_port() {
     let again = scratch.path("clone-again");
     let error = no_launch(|| git.clone_repository(&address, &again, &Cancel::new(), Some(&profile))).unwrap_err();
     assert!(host_key_changed(&error).is_some(), "not a changed-key error: {error:#}");
-    reset_ssh();
+    if !reset_ssh() {
+        return;
+    }
 }
 
 #[test]
 fn ssh_refuses_a_changed_or_revoked_host_key() {
     gated!();
-    reset_ssh();
+    if !reset_ssh() {
+        return;
+    }
     let scratch = Scratch::new("ssh_changed");
     let servers = &init().servers;
     let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
@@ -630,7 +645,9 @@ fn ssh_refuses_a_changed_or_revoked_host_key() {
 #[test]
 fn ssh_key_passphrases_are_asked_for_and_checked() {
     gated!();
-    reset_ssh();
+    if !reset_ssh() {
+        return;
+    }
     let scratch = Scratch::new("ssh_passphrase");
     let servers = &init().servers;
     let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
@@ -658,7 +675,9 @@ fn ssh_key_passphrases_are_asked_for_and_checked() {
 #[test]
 fn ssh_with_a_key_the_server_does_not_know_fails_after_a_bounded_number_of_tries() {
     gated!();
-    reset_ssh();
+    if !reset_ssh() {
+        return;
+    }
     let scratch = Scratch::new("ssh_stranger");
     let servers = &init().servers;
     let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
@@ -679,7 +698,9 @@ fn ssh_with_a_key_the_server_does_not_know_fails_after_a_bounded_number_of_tries
 #[test]
 fn ssh_config_settings_that_run_programs_are_refused_before_connecting() {
     gated!();
-    reset_ssh();
+    if !reset_ssh() {
+        return;
+    }
     let scratch = Scratch::new("ssh_config");
     let servers = &init().servers;
     let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
@@ -720,4 +741,224 @@ fn ssh_config_settings_that_run_programs_are_refused_before_connecting() {
     no_launch(|| git.clone_repository("ssh://work/a.git", &target, &Cancel::new(), None))
         .unwrap_or_else(|e| panic!("{e:#}"));
     assert!(target.join("b.txt").is_file());
+}
+
+// ---- the SSH agent: the key a public key file names ---------------------------------------------------------------
+//
+// The agent is a test agent of this run on a pipe of its own (`harness::start_agent`), never the owner's: with a Pageant
+// window or without a pipe the test says so and ends. The SSH server logs the fingerprint of every key it is offered, and
+// the tests compare exactly that list.
+
+/// The fingerprints the server was offered since `since` log lines, in order, and whether the last one was accepted.
+fn offered_since(server: &harness::Server, since: usize) -> Vec<String> {
+    server
+        .log_lines()
+        .iter()
+        .skip(since)
+        .filter(|line| line.starts_with("auth "))
+        .filter_map(|line| line.split_whitespace().last().map(str::to_string))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .fold(Vec::new(), |mut keys, key| {
+            // a key the server accepts is logged twice: the query of libssh2 (no signature) and the signed request
+            if keys.last() != Some(&key) {
+                keys.push(key);
+            }
+            keys
+        })
+}
+
+/// One clone over SSH with `config` as the ssh_config of the run; returns the engine's result and what was offered.
+fn clone_with_config(
+    scratch: &Scratch,
+    server: &harness::Server,
+    config: &str,
+    name: &str,
+) -> (anyhow::Result<()>, Vec<String>) {
+    std::fs::write(ssh_config(), config).unwrap();
+    std::fs::write(known_hosts(), format!("{}\n", host_line(server, false))).unwrap();
+    let git = engine();
+    let before = server.log_lines().len();
+    let target = scratch.path(name);
+    let result = no_launch(|| git.clone_repository(&ssh_address(server, "a"), &target, &Cancel::new(), None));
+    let offered = offered_since(server, before);
+    if result.is_ok() {
+        assert!(target.join("b.txt").is_file());
+    }
+    (result.map(|_| ()), offered)
+}
+
+fn identity(key: &Path, only: bool) -> String {
+    format!(
+        "Host 127.0.0.1\n  IdentityFile {}\n{}",
+        pub_only(key).display(),
+        if only { "  IdentitiesOnly yes\n" } else { "" }
+    )
+}
+
+/// A copy of the public file of `key` with no private file beside it (the private half is in the agent only).
+fn pub_only(key: &Path) -> PathBuf {
+    let name = key.file_name().unwrap().to_string_lossy().into_owned();
+    let directory = init().root.join("keys").join("public-only");
+    std::fs::create_dir_all(&directory).unwrap();
+    let copy = directory.join(format!("{name}.pub"));
+    let mut source = key.as_os_str().to_os_string();
+    source.push(".pub");
+    std::fs::copy(source, &copy).unwrap();
+    copy
+}
+
+#[test]
+fn the_agent_key_a_public_key_file_names_is_the_only_one_offered() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_one");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let (wanted, other) = (&servers.keys.ed25519, &servers.keys.stranger);
+    let extra = harness::make_key("agent-extra");
+    let Some(agent) = harness::start_agent(&[other, &extra, wanted], None) else { return };
+    let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &identity(wanted, true), "one");
+    result.unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(offered, vec![harness::fingerprint(wanted)], "one key of three");
+    let signed: Vec<String> = agent.log_lines().into_iter().filter(|line| line.starts_with("sign ")).collect();
+    assert_eq!(signed, vec![format!("sign {}", harness::fingerprint(wanted))], "{signed:?}");
+}
+
+#[test]
+fn identity_files_that_name_agent_keys_are_offered_in_the_order_of_their_lines() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_order");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let (wanted, other) = (&servers.keys.ed25519, &servers.keys.stranger);
+    let extra = harness::make_key("agent-extra");
+    let Some(_agent) = harness::start_agent(&[wanted, &extra, other], None) else { return };
+    let config = format!(
+        "Host 127.0.0.1\n  IdentityFile {}\n  IdentityFile {}\n  IdentitiesOnly yes\n",
+        pub_only(other).display(),
+        pub_only(wanted).display()
+    );
+    let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &config, "order");
+    result.unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        offered,
+        vec![harness::fingerprint(other), harness::fingerprint(wanted)],
+        "the file order, not the agent's"
+    );
+}
+
+#[test]
+fn without_identities_only_the_matching_key_comes_first_and_then_the_rest_of_the_agent() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_loose");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let (wanted, other) = (&servers.keys.ed25519, &servers.keys.stranger);
+    let extra = harness::make_key("agent-extra");
+    let Some(_agent) = harness::start_agent(&[&extra, wanted, other], None) else { return };
+    // the file names a key the server refuses: the agent's others follow, and one of them gets in
+    let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &identity(other, false), "loose");
+    result.unwrap_or_else(|e| panic!("{e:#}\n{}", servers.ssh_ed25519.debug_log()));
+    assert_eq!(
+        offered,
+        vec![harness::fingerprint(other), harness::fingerprint(&extra), harness::fingerprint(wanted)],
+        "the matching key first, then the agent in its own order until a key gets in"
+    );
+}
+
+#[test]
+fn a_key_the_agent_does_not_hold_offers_nothing_and_names_the_file() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_none");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let missing = harness::make_key("agent-missing");
+    // only the public file is left: a private file beside it would be used as the key file
+    std::fs::remove_file(&missing).unwrap();
+    let Some(_agent) = harness::start_agent(&[&servers.keys.ed25519, &servers.keys.stranger], None) else { return };
+    let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &identity(&missing, true), "none");
+    let error = result.unwrap_err();
+    assert!(offered.is_empty(), "something was offered: {offered:?}");
+    let refusal = network_refused(&error).unwrap_or_else(|| panic!("not refused by name: {error:#}"));
+    assert!(refusal.message.contains("agent-missing.pub"), "{}", refusal.message);
+    assert!(!scratch.path("none").exists());
+}
+
+#[test]
+fn a_matching_key_the_server_refuses_is_the_only_one_tried() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_refused");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let other = &servers.keys.stranger;
+    let Some(_agent) = harness::start_agent(&[&servers.keys.ed25519, other], None) else { return };
+    let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &identity(other, true), "refused");
+    let error = result.unwrap_err();
+    assert_eq!(offered, vec![harness::fingerprint(other)], "{error:#}");
+    assert!(!scratch.path("refused").exists());
+}
+
+#[test]
+fn the_agent_key_of_a_key_file_is_tried_before_the_passphrase_is_asked() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_first");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let encrypted = &servers.keys.encrypted;
+    let Some(agent) = harness::start_agent(&[encrypted], Some(PASSPHRASE)) else { return };
+    for (only, name) in [(true, "first-only"), (false, "first-loose")] {
+        // the file has a passphrase the engine does not know, and the agent holds the key unlocked
+        let config = format!(
+            "Host 127.0.0.1\n  IdentityFile {}\n{}",
+            encrypted.display(),
+            if only { "  IdentitiesOnly yes\n" } else { "" }
+        );
+        let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &config, name);
+        result.unwrap_or_else(|e| panic!("{name}: {e:#}\n{:?}", agent.log_lines()));
+        assert_eq!(offered, vec![harness::fingerprint(encrypted)], "{name}: the key was offered once");
+    }
+    assert!(agent.log_lines().iter().any(|line| line.starts_with("sign ")));
+}
+
+#[test]
+fn a_key_file_whose_key_is_not_in_the_agent_goes_on_without_a_message() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_absent");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let (wanted, encrypted) = (&servers.keys.ed25519, &servers.keys.encrypted);
+    let extra = harness::make_key("agent-extra");
+    let Some(_agent) = harness::start_agent(&[&extra], None) else { return };
+    // an unencrypted file: the agent has no such key, the file is used
+    let config = format!("Host 127.0.0.1\n  IdentityFile {}\n  IdentitiesOnly yes\n", wanted.display());
+    let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &config, "absent-file");
+    result.unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(offered, vec![harness::fingerprint(wanted)], "the agent's miss cost the server nothing");
+    // an encrypted file: the agent has no such key, and now the question about the passphrase comes
+    let config = format!("Host 127.0.0.1\n  IdentityFile {}\n  IdentitiesOnly yes\n", encrypted.display());
+    let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &config, "absent-passphrase");
+    let error = result.unwrap_err();
+    assert!(needs_passphrase(&error).is_some(), "{error:#}");
+    assert!(offered.is_empty(), "{offered:?}");
 }

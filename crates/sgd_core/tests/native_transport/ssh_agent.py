@@ -53,10 +53,10 @@ def fingerprint(blob):
     return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
 
 
-def load_key(path):
+def load_key(path, password=None):
     for cls in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
         try:
-            return cls.from_private_key_file(path)
+            return cls.from_private_key_file(path, password)
         except Exception:
             continue
     raise SystemExit(f"cannot load {path}")
@@ -149,9 +149,10 @@ def main():
     p.add_argument("--pipe", required=True)
     p.add_argument("--key", nargs="+", required=True)
     p.add_argument("--log")
+    p.add_argument("--passphrase", help="the passphrase of the keys that have one")
     ARGS = p.parse_args()
     for path in ARGS.key:
-        key = load_key(path)
+        key = load_key(path, ARGS.passphrase)
         KEYS.append((key.asbytes(), os.path.basename(path), key))
     watch_parent()
     path = "\\\\.\\pipe\\" + ARGS.pipe

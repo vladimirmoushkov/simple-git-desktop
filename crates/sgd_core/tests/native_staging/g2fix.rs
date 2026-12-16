@@ -136,6 +136,21 @@ fn the_deletions_below_a_folder_that_became_a_file_are_staged_under_an_ignore_ru
     rig.stage("only the file, which the rules leave out", &["src/app"]);
 }
 
+/// Unstage names every path that matched nothing, one line each, like `git restore --staged`.
+#[test]
+fn unstage_names_every_path_that_matched_nothing() {
+    let rig = Rig::based("g2_unmatched");
+    rig.both(|d| write(d, "kept.txt", "1\n"));
+    rig.commit_all("kept", T0 + 900);
+    let result = rig.unstage("two unknown names", &["nothere-1.txt", "nothere-2.txt"]);
+    match result {
+        Outcome::Git { code: 1, message } => {
+            assert!(message.contains("nothere-1.txt") && message.contains("nothere-2.txt"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// H3: the same for a link in the folder's place.
 #[test]
 fn a_folder_that_becomes_a_link_drops_its_entries() {

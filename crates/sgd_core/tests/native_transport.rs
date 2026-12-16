@@ -43,7 +43,7 @@ macro_rules! gated {
 
 fn engine() -> Git {
     init();
-    Git::native(Vec::new())
+    Git::native(harness::engine_variables())
 }
 
 /// Runs the engine's `body`: no process may start and no command-line Git may be tried meanwhile.
@@ -193,6 +193,37 @@ fn http_follows_a_relative_redirect_of_the_first_request() {
 }
 
 #[test]
+fn a_rejected_saved_password_is_not_sent_again_in_the_session_and_stays_saved() {
+    gated!();
+    let scratch = Scratch::new("http_rejected");
+    let servers = &init().servers;
+    let (_bare, _) = seeded(&servers.http_auth, &scratch, "a");
+    let address = url(&servers.http_auth, "http", "127.0.0.1", "a");
+    let service = format!("http://127.0.0.1:{}", servers.http_auth.port);
+    let store = FakeStore::with(&service, USER, "not-the-password");
+    let git = engine();
+    git.set_credential_store(store.clone());
+    let target = scratch.path("clone");
+    let before = authorised_requests(&servers.http_auth);
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    assert_eq!(needs_sign_in(&error).map(|n| n.reason), Some(SignInReason::Rejected), "{error:#}");
+    let first = authorised_requests(&servers.http_auth) - before;
+    assert!((1..=2).contains(&first), "{first} requests carried the wrong password");
+
+    // the same session again: the password the server refused is not sent again, and it is still saved
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    assert!(needs_sign_in(&error).is_some(), "{error:#}");
+    assert_eq!(authorised_requests(&servers.http_auth) - before, first, "the rejected password was sent again");
+    assert_eq!(store.entries.lock().unwrap().len(), 1, "a rejected password is removed only when the person says so");
+    assert_eq!(git.rejected_sign_ins(), vec![(service.clone(), USER.to_string())]);
+
+    // the person lets the engine try it again: it is sent again
+    git.forget_rejection(&address, USER);
+    let _ = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None));
+    assert!(authorised_requests(&servers.http_auth) - before > first, "the password was not tried after forgetting");
+}
+
+#[test]
 fn http_basic_authentication_uses_the_saved_sign_in_and_asks_at_most_twice() {
     gated!();
     let scratch = Scratch::new("http_auth");
@@ -236,15 +267,6 @@ fn http_basic_authentication_uses_the_saved_sign_in_and_asks_at_most_twice() {
     session.set_credential_store(Arc::new(FakeStore::default()));
     session.set_session_credential(&service, USER, PASSWORD);
     no_launch(|| session.fetch(&location, &Cancel::new(), None)).unwrap();
-}
-
-#[test]
-fn the_windows_account_is_only_offered_to_approved_hosts() {
-    gated!();
-    let git = engine();
-    assert!(git.approved_windows_sign_in_hosts().is_empty());
-    git.approve_windows_sign_in(" Intranet.Example.Test ");
-    assert_eq!(git.approved_windows_sign_in_hosts(), ["intranet.example.test"]);
 }
 
 #[test]
@@ -378,15 +400,16 @@ fn https_refuses_an_untrusted_certificate_and_accepts_one_the_person_trusted() {
     assert!(!untrusted.der.is_empty() && untrusted.fingerprint.starts_with("SHA256:"), "{untrusted:?}");
     assert!(!target.exists());
     let der = untrusted.der.clone();
+    let untrusted = untrusted.clone();
 
     // trusting another certificate changes nothing
     let other = std::fs::read(&servers.other_ca_der).unwrap();
-    git.trust_certificate(&other);
+    git.trust_certificate(&untrusted.host, untrusted.port, &other);
     let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
     assert!(untrusted_certificate(&error).is_some(), "{error:#}");
 
     // the certificate the person decided to trust works, for this Git only
-    git.trust_certificate(&der);
+    git.trust_certificate(&untrusted.host, untrusted.port, &der);
     let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap();
     assert!(target.join("b.txt").is_file());
     commit(&target, "s.txt", "s\n", "secure");

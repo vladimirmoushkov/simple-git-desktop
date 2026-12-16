@@ -7,12 +7,13 @@ use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::network_auth::{NetworkSettings, StoredCredential};
 use crate::network_error::{
-    HostKeyChanged, NeedsPassphrase, NeedsSignIn, SignInReason, UnknownHostKey, UntrustedCertificate, refused,
+    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, TimedOut,
+    UnknownHostKey, UntrustedCertificate, refused,
 };
 use crate::network_policy::{RemoteSettings, check_remote, is_http, is_ssh};
 use crate::network_ssh::{
-    Context, DiskFiles, HostKeyCheck, SshSettings, check_host_key, fingerprint, key_needs_passphrase, key_type_of,
-    parse_known_hosts, resolve,
+    Context, DiskFiles, HostKeyCheck, SshSettings, Strict, certificate_next_to, check_host_key, fingerprint,
+    is_security_key, key_needs_passphrase, key_type_of, read_known_hosts, resolve, system_ssh_directory,
 };
 use crate::process::git_error;
 use crate::transport::{GitAuthentication, GitAuthenticationKind, Url};
@@ -40,10 +41,44 @@ pub(crate) fn home_directory(git: &Git) -> Option<PathBuf> {
     get("USERPROFILE").map(PathBuf::from)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SshMethod {
     Agent,
     Key { private: PathBuf, public: Option<PathBuf> },
+}
+
+/// The agent and the key files to try when the person chose nothing: the configured `IdentityFile`s that exist, and, only
+/// when no `IdentityFile` is configured at all, the default keys (OpenSSH tries no default key once one is configured).
+/// A configured key comes before the agent's keys, the default ones after them; `IdentitiesOnly` leaves the agent out.
+fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<SshMethod> {
+    let key_of = |path: &Path| {
+        let mut public = path.as_os_str().to_os_string();
+        public.push(".pub");
+        let public = PathBuf::from(public);
+        SshMethod::Key { private: path.to_path_buf(), public: public.is_file().then_some(public) }
+    };
+    let only = ssh.is_some_and(|ssh| ssh.identities_only);
+    let configured = ssh.is_some_and(|ssh| ssh.identity_configured);
+    let mut files: Vec<PathBuf> =
+        ssh.iter().flat_map(|ssh| ssh.identity_files.iter().cloned()).filter(|path| path.is_file()).collect();
+    if !configured && let Some(home) = home {
+        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+            let path = home.join(".ssh").join(name);
+            if path.is_file() && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    }
+    let mut methods = Vec::new();
+    if !configured && !only {
+        methods.push(SshMethod::Agent);
+    }
+    methods.extend(files.iter().map(|path| key_of(path)));
+    if configured && !only {
+        methods.push(SshMethod::Agent);
+    }
+    methods.truncate(MAXIMUM_SSH_TRIES);
+    methods
 }
 
 /// The most key and agent tries of one connection. A server allows a handful (OpenSSH: six) before it hangs up.
@@ -63,6 +98,8 @@ struct LinkState {
     tried_http: RefCell<Vec<StoredCredential>>,
     /// A certificate the system did not vouch for, kept in case the connection fails because of it.
     pending_certificate: RefCell<Option<(String, Vec<u8>)>>,
+    /// The first certificate this link accepted (DER). Any other one in the same operation is refused.
+    accepted_certificate: RefCell<Option<Vec<u8>>>,
 }
 
 /// What one connection to a remote needs.
@@ -157,6 +194,7 @@ impl<'a> Link<'a> {
         cancel: &'a Cancel,
     ) -> Result<Link<'a>> {
         let settings = check_remote(git, config, url)?;
+        git.apply_network_timeouts();
         let home = home_directory(git);
         let mut link = Link {
             git,
@@ -177,10 +215,15 @@ impl<'a> Link<'a> {
             && let Some(address) = parse_ssh_address(url)
         {
             let files = DiskFiles;
+            let local = local_user(git).unwrap_or_default();
             let context = Context {
                 home: link.home.as_deref(),
                 host: &address.host,
                 user: address.user.as_deref(),
+                local_user: &local,
+                user_config: link.home.as_ref().map(|home| home.join(".ssh").join("config")),
+                system_config: system_ssh_directory(git.variable("ProgramData").as_deref())
+                    .map(|folder| folder.join("ssh_config")),
                 files: &files,
             };
             let resolved = resolve(&context)?;
@@ -241,12 +284,40 @@ impl<'a> Link<'a> {
         self.git.network()
     }
 
-    fn known_hosts_file(&self) -> PathBuf {
-        self.ssh
-            .as_ref()
-            .and_then(|ssh| ssh.user_known_hosts_file.clone())
-            .or_else(|| self.home.as_ref().map(|home| home.join(".ssh").join("known_hosts")))
-            .unwrap_or_else(|| PathBuf::from("known_hosts"))
+    /// The files the host key is looked up in: the user's (`UserKnownHostsFile`, default `~/.ssh/known_hosts` and
+    /// `known_hosts2`), then the system's (`GlobalKnownHostsFile`).
+    fn known_hosts_files(&self) -> Vec<PathBuf> {
+        let ssh = self.ssh.as_ref();
+        let mut files = match ssh.and_then(|ssh| ssh.user_known_hosts_files.clone()) {
+            Some(files) => files,
+            None => self
+                .home
+                .iter()
+                .flat_map(|home| [home.join(".ssh").join("known_hosts"), home.join(".ssh").join("known_hosts2")])
+                .collect(),
+        };
+        match ssh.and_then(|ssh| ssh.global_known_hosts_files.clone()) {
+            Some(global) => files.extend(global),
+            None => {
+                if let Some(folder) = system_ssh_directory(self.git.variable("ProgramData").as_deref()) {
+                    files.extend([folder.join("ssh_known_hosts"), folder.join("ssh_known_hosts2")]);
+                }
+            }
+        }
+        files
+    }
+
+    /// The file a trusted key is added to: the first of the user's known_hosts files (None when `none` was set).
+    fn trust_file(&self) -> Option<PathBuf> {
+        match self.ssh.as_ref().and_then(|ssh| ssh.user_known_hosts_files.clone()) {
+            Some(files) => files.into_iter().next(),
+            None => self.home.as_ref().map(|home| home.join(".ssh").join("known_hosts")),
+        }
+    }
+
+    /// What known_hosts calls the server: `HostKeyAlias`, else the host name.
+    fn lookup_name(&self, host: &str) -> String {
+        self.ssh.as_ref().and_then(|ssh| ssh.host_key_alias.clone()).unwrap_or_else(|| host.to_string())
     }
 
     fn fail(&self, error: impl Into<anyhow::Error>, message: &str) -> GitError {
@@ -274,27 +345,7 @@ impl<'a> Link<'a> {
                 _ => {}
             }
         }
-        let configured: Vec<PathBuf> =
-            self.ssh.iter().flat_map(|ssh| ssh.identity_files.iter().cloned()).filter(|path| path.is_file()).collect();
-        let only = self.ssh.as_ref().is_some_and(|ssh| ssh.identities_only);
-        let mut files = configured;
-        if (files.is_empty() || !only)
-            && let Some(home) = &self.home
-        {
-            for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-                let path = home.join(".ssh").join(name);
-                if path.is_file() && !files.contains(&path) {
-                    files.push(path);
-                }
-            }
-        }
-        let mut methods = Vec::new();
-        if !only {
-            methods.push(SshMethod::Agent);
-        }
-        methods.extend(files.iter().map(|path| key_of(path)));
-        methods.truncate(MAXIMUM_SSH_TRIES);
-        methods
+        default_ssh_methods(self.ssh.as_ref(), self.home.as_deref())
     }
 
     fn http_credentials(&self, url: &str, username: Option<&str>, allowed: CredentialType) -> Result<Cred, GitError> {
@@ -306,6 +357,11 @@ impl<'a> Link<'a> {
             username,
             reason,
         };
+        // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
+        // session (it stays saved until the person decides what to do with it)
+        if let Some(last) = self.state.tried_http.borrow().last() {
+            self.network().mark_rejected(url, last);
+        }
         let last_user = self.state.tried_http.borrow().last().map(|tried| tried.username.clone());
         let refused_before = !self.state.tried_http.borrow().is_empty();
         let refusal = |reason: SignInReason| {
@@ -360,8 +416,8 @@ impl<'a> Link<'a> {
         }
         let mut methods = self.state.methods.borrow_mut();
         let methods = methods.get_or_insert_with(|| self.ssh_methods());
-        // a key the last try used with a passphrase that did not open it, or that the server refused
-        while let Some(method) = methods.get(self.state.ssh_next.get()).cloned() {
+        // libgit2 asks again after each refused try: every call offers the next method
+        if let Some(method) = methods.get(self.state.ssh_next.get()).cloned() {
             self.state.ssh_next.set(self.state.ssh_next.get() + 1);
             match method {
                 SshMethod::Agent => {
@@ -369,11 +425,39 @@ impl<'a> Link<'a> {
                     return Cred::ssh_key_from_agent(&user);
                 }
                 SshMethod::Key { private, public } => {
+                    if is_security_key(&private) {
+                        return Err(self.fail(
+                            refused(
+                                "IdentityFile (security key)",
+                                format!(
+                                    "The key {} is a security key (FIDO), which needs OpenSSH's provider; Simple Git \
+                                     Desktop cannot sign with it. Use another key for this host.",
+                                    private.display()
+                                ),
+                            ),
+                            "a security key cannot be used",
+                        ));
+                    }
+                    if let Some(certificate) = certificate_next_to(&private) {
+                        return Err(self.fail(
+                            refused(
+                                "CertificateFile",
+                                format!(
+                                    "OpenSSH would offer the certificate {} with the key {}; Simple Git Desktop does not \
+                                     offer certificates. Rename or remove the certificate, or use another key.",
+                                    certificate.display(),
+                                    private.display()
+                                ),
+                            ),
+                            "a certificate cannot be used",
+                        ));
+                    }
                     let passphrase = self.network().passphrase(&private);
                     if passphrase.is_none() && key_needs_passphrase(&private) {
-                        *self.state.needs_passphrase.borrow_mut() =
-                            Some(NeedsPassphrase { key_path: private.clone(), rejected: false });
-                        continue;
+                        // Stop here: going on with other keys would sign in as another identity than the one asked for.
+                        let needs = NeedsPassphrase { key_path: private.clone(), rejected: false };
+                        *self.state.needs_passphrase.borrow_mut() = Some(needs.clone());
+                        return Err(self.fail(needs, "the key needs its passphrase"));
                     }
                     *self.state.last_key.borrow_mut() = Some((private.clone(), passphrase.is_some()));
                     // With a passphrase, let libssh2 read the public key out of the private one: a wrong passphrase then
@@ -407,10 +491,27 @@ impl<'a> Link<'a> {
                 ));
             };
             let key_type = key_type_of(key).unwrap_or_else(|| "unknown".to_string());
-            let file = self.known_hosts_file();
-            let text = std::fs::read_to_string(&file).unwrap_or_default();
-            let entries = parse_known_hosts(&text);
-            return match check_host_key(&entries, host, self.port_or_default(), &key_type, key) {
+            let entries = match read_known_hosts(&self.known_hosts_files()) {
+                Ok(entries) => entries,
+                Err((file, error)) => {
+                    return Err(self.fail(
+                        git_error(
+                            format!(
+                                "The SSH known_hosts file {} could not be read ({error}). Nothing was trusted and nothing \
+                                 was sent.",
+                                file.display()
+                            ),
+                            128,
+                        ),
+                        "known_hosts could not be read",
+                    ));
+                }
+            };
+            let name = self.lookup_name(host);
+            let alias = self.ssh.as_ref().and_then(|ssh| ssh.host_key_alias.clone());
+            let file = self.trust_file();
+            let strict = file.is_none() || self.ssh.as_ref().is_some_and(|ssh| ssh.strict == Strict::Yes);
+            return match check_host_key(&entries, &name, self.port_or_default(), &key_type, key) {
                 HostKeyCheck::Trusted => Ok(CertificateCheckStatus::CertificateOk),
                 HostKeyCheck::Revoked => Err(self.fail(
                     HostKeyChanged {
@@ -442,7 +543,9 @@ impl<'a> Link<'a> {
                         fingerprint: fingerprint(key),
                         key: key.to_vec(),
                         known_key_types: known_types,
-                        known_hosts_file: file,
+                        known_hosts_file: file.unwrap_or_default(),
+                        alias,
+                        strict,
                     },
                     "the host key is not known",
                 )),
@@ -450,7 +553,22 @@ impl<'a> Link<'a> {
         }
         if let Some(x509) = cert.as_x509() {
             let der = x509.data();
-            if self.network().is_certificate_trusted(der) {
+            let port = self.port;
+            // One certificate per operation: the first accepted one is the only one. A server (or something in
+            // between) that shows another after that gets nothing, whatever it is signed by.
+            if let Some(accepted) = self.state.accepted_certificate.borrow().as_ref()
+                && accepted != der
+            {
+                let changed = CertificateChanged {
+                    host: host.to_ascii_lowercase(),
+                    port,
+                    accepted: fingerprint(accepted),
+                    presented: fingerprint(der),
+                };
+                return Err(self.fail(changed, "another certificate was shown"));
+            }
+            *self.state.accepted_certificate.borrow_mut() = Some(der.to_vec());
+            if self.network().is_certificate_trusted(host, port, der) {
                 return Ok(CertificateCheckStatus::CertificateOk);
             }
             // The system's own verdict decides everything else (`valid` is not given here). If the connection then
@@ -482,9 +600,23 @@ impl<'a> Link<'a> {
         callbacks
     }
 
+    /// `remote.<name>.proxy` of the remote this link goes to (None when unset).
+    pub(crate) fn use_remote_proxy(&mut self, value: Option<String>) {
+        self.settings.remote_proxy = value;
+    }
+
     pub(crate) fn proxy(&self) -> ProxyOptions<'_> {
         let mut options = ProxyOptions::new();
-        options.auto();
+        let raw = self.settings.remote_proxy.as_deref();
+        match (crate::network_policy::proxy_choice(raw), raw) {
+            (crate::network_policy::ProxyChoice::Auto, _) => {
+                options.auto();
+            }
+            (crate::network_policy::ProxyChoice::Url(_), Some(raw)) => {
+                options.url(raw.trim());
+            }
+            _ => {}
+        }
         options
     }
 
@@ -502,6 +634,12 @@ impl<'a> Link<'a> {
         }
         let message = error.message().to_string();
         let lower = message.to_ascii_lowercase();
+        if (lower.contains("timed out") || lower.contains("timeout")) && !self.cancel.is_cancelled() {
+            return TimedOut { host: self.host.clone(), port: self.port }.into();
+        }
+        if let Some(redirect) = redirect_refused_in(&message) {
+            return redirect.into();
+        }
         if lower.contains("wrong passphrase") || lower.contains("unable to extract public key") {
             if let Some((path, true)) = self.state.last_key.borrow().clone() {
                 return NeedsPassphrase { key_path: path, rejected: true }.into();
@@ -536,7 +674,7 @@ impl<'a> Link<'a> {
         if error.code() == git2::ErrorCode::Certificate
             && let Some((host, der)) = self.state.pending_certificate.borrow().clone()
         {
-            return Git::untrusted_certificate_error(&host, &der);
+            return Git::untrusted_certificate_error(&host, self.port, &der);
         }
         if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
             if !self.is_ssh() {
@@ -558,13 +696,20 @@ impl<'a> Link<'a> {
     }
 
     fn known_key_types(&self) -> Vec<String> {
-        let text = std::fs::read_to_string(self.known_hosts_file()).unwrap_or_default();
-        let entries = parse_known_hosts(&text);
-        match check_host_key(&entries, &self.host, self.port_or_default(), "", &[]) {
+        let Ok(entries) = read_known_hosts(&self.known_hosts_files()) else { return Vec::new() };
+        match check_host_key(&entries, &self.lookup_name(&self.host), self.port_or_default(), "", &[]) {
             HostKeyCheck::Unknown(types) => types,
             _ => Vec::new(),
         }
     }
+}
+
+/// The `cannot redirect from '<from>' to '<to>'` of `git_net_url_apply_redirect` (libgit2, see third_party).
+fn redirect_refused_in(message: &str) -> Option<RedirectRefused> {
+    let rest = message.split("cannot redirect from '").nth(1)?;
+    let (from, rest) = rest.split_once("' to '")?;
+    let to = rest.split('\'').next()?;
+    Some(RedirectRefused { from: from.to_string(), to: to.to_string() })
 }
 
 fn local_user(git: &Git) -> Option<String> {
@@ -574,14 +719,21 @@ fn local_user(git: &Git) -> Option<String> {
 impl Git {
     /// The certificate a TLS connection was refused with, as an error the workspace can show: used where a callback
     /// has the certificate (see `UntrustedCertificate`).
-    pub(crate) fn untrusted_certificate_error(host: &str, der: &[u8]) -> anyhow::Error {
-        UntrustedCertificate { host: host.to_string(), fingerprint: fingerprint(der), der: der.to_vec() }.into()
+    pub(crate) fn untrusted_certificate_error(host: &str, port: u16, der: &[u8]) -> anyhow::Error {
+        UntrustedCertificate { host: host.to_string(), port, fingerprint: fingerprint(der), der: der.to_vec() }.into()
     }
 
     /// Adds the host key of an `UnknownHostKey` error to its known_hosts file, after the person checked the
     /// fingerprint. Nothing else ever writes known_hosts, and a line is never replaced.
     pub fn trust_host_key(&self, key: &UnknownHostKey) -> std::io::Result<()> {
-        crate::network_ssh::append_known_host(&key.known_hosts_file, &key.host, key.port, &key.key_type, &key.key)
+        if key.strict {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "StrictHostKeyChecking yes: the key has to be added to known_hosts by the person",
+            ));
+        }
+        let name = key.alias.as_deref().unwrap_or(&key.host);
+        crate::network_ssh::append_known_host(&key.known_hosts_file, name, key.port, &key.key_type, &key.key)
     }
 }
 
@@ -607,6 +759,64 @@ mod tests {
         assert_eq!(rewrite_ssh_url(&scp, &none), "alias:owner/repo.git");
         let url_port = parse_ssh_address("ssh://git@h:2200/x").unwrap();
         assert_eq!(rewrite_ssh_url(&url_port, &settings), "ssh://git@real.example.com:2200/x");
+    }
+
+    fn key_home(name: &str, keys: &[&str]) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("simplegit-keys-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        for key in keys {
+            std::fs::write(home.join(".ssh").join(key), "key").unwrap();
+        }
+        home
+    }
+
+    fn private_of(method: &SshMethod) -> Option<&Path> {
+        match method {
+            SshMethod::Key { private, .. } => Some(private),
+            SshMethod::Agent => None,
+        }
+    }
+
+    #[test]
+    fn default_keys_are_tried_only_when_no_identity_file_is_configured() {
+        let home = key_home("defaults", &["id_ed25519", "id_rsa", "work"]);
+        let none = default_ssh_methods(None, Some(&home));
+        assert_eq!(none.len(), 3, "the agent, then the two default keys");
+        assert_eq!(none[0], SshMethod::Agent);
+        assert_eq!(private_of(&none[1]), Some(home.join(".ssh").join("id_ed25519").as_path()));
+        // an IdentityFile line: no default key, the configured one first, then the agent
+        let configured = SshSettings {
+            identity_files: vec![home.join(".ssh").join("work")],
+            identity_configured: true,
+            ..Default::default()
+        };
+        let methods = default_ssh_methods(Some(&configured), Some(&home));
+        assert_eq!(methods.len(), 2);
+        assert_eq!(private_of(&methods[0]), Some(home.join(".ssh").join("work").as_path()));
+        assert_eq!(methods[1], SshMethod::Agent);
+        // the configured file is missing: still no default key (OpenSSH tries none either)
+        let missing = SshSettings {
+            identity_files: vec![home.join(".ssh").join("absent")],
+            identity_configured: true,
+            ..Default::default()
+        };
+        assert_eq!(default_ssh_methods(Some(&missing), Some(&home)), vec![SshMethod::Agent]);
+        // IdentitiesOnly: no agent
+        let only = SshSettings { identities_only: true, ..configured.clone() };
+        assert_eq!(default_ssh_methods(Some(&only), Some(&home)).len(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_refused_redirect_is_read_from_libgit2s_message() {
+        let found = redirect_refused_in(
+            "cannot redirect from 'http://127.0.0.1:8080' to 'https://other.example.com/a.git/info/refs'",
+        )
+        .unwrap();
+        assert_eq!(found.from, "http://127.0.0.1:8080");
+        assert_eq!(found.to, "https://other.example.com/a.git/info/refs");
+        assert!(redirect_refused_in("failed to receive response").is_none());
     }
 
     #[test]

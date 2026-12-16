@@ -17,8 +17,10 @@ Part 1: components that are not crates, and source code
 * libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the
   libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,
   under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the
-  published libgit2-sys release with one small change to libgit2 (src/libgit2/sysdir.c: no look-up of a
-  Git installation); the changed source is that folder, and its README has the diff.
+  published libgit2-sys release with small changes to five files of libgit2 (sysdir.c: no look-up of a
+  Git installation; transports/winhttp.c and util/net.c: redirects, sign-ins, certificates and timeouts;
+  config.c and config_file.c: no crash on a setting without a value); the changed source is
+  that folder, and its README has the diffs.
 * Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,
   BoringSSL code in ring): covered by the licence files of those crates, in part 3.
 

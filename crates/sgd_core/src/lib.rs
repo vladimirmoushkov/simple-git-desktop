@@ -81,10 +81,13 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
-pub use network_auth::{CredentialStore, StoredCredential, SystemCredentialStore};
+pub use network_auth::{
+    CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, StoredCredential, SystemCredentialStore,
+};
 pub use network_error::{
-    HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, SignInReason, UnknownHostKey, UntrustedCertificate,
-    host_key_changed, needs_passphrase, needs_sign_in, network_refused, unknown_host_key, untrusted_certificate,
+    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,
+    TimedOut, UnknownHostKey, UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase,
+    needs_sign_in, network_refused, redirect_refused, timed_out, unknown_host_key, untrusted_certificate,
 };
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;

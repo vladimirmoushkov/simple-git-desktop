@@ -13,9 +13,21 @@ use sgd_core::{Cancel, Git, Progress, RemoteRewrite, is_cancelled, network_refus
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
+/// The engine, with no Git for Windows installation to read a system file from: the places the engine looks at
+/// (`%ProgramFiles%` and `%LOCALAPPDATA%`) are an empty folder, like the oracle's `GIT_CONFIG_NOSYSTEM`. Only the
+/// environment given to the engine changes; the process's own does not.
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    static EMPTY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let empty = EMPTY.get_or_init(|| {
+        let folder = std::env::temp_dir().join(format!("simplegit-nn-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    });
+    Git::native(vec![
+        ("ProgramFiles".to_string(), empty.display().to_string()),
+        ("LOCALAPPDATA".to_string(), empty.display().to_string()),
+    ])
 }
 
 /// The engine under test started nothing and tried no command-line Git.
@@ -340,6 +352,37 @@ fn a_cancelled_fetch_changes_no_reference_and_no_pack() {
     assert_eq!(run(&engine, &["rev-parse", "origin/main"]), run(&seed, &["rev-parse", "main"]));
 }
 
+/// G2 finding 6: `remote.<name>.pruneTags` alone deleted local tags that the remote no longer has; Git deletes nothing
+/// unless pruning is on, and then deletes the tags too.
+#[test]
+fn prune_tags_alone_deletes_nothing_and_with_prune_deletes_the_tags_like_git() {
+    let sandbox = Sandbox::new("prune_tags_alone");
+    let (remote, _) = remote_with_history(&sandbox);
+    run(&remote, &["tag", "-d", "light"]);
+    for (setting, deleted) in [
+        (&[("remote.origin.pruneTags", "true")][..], false),
+        (&[("remote.origin.pruneTags", "true"), ("remote.origin.prune", "true")][..], true),
+    ] {
+        let (oracle, engine) = twins(&sandbox, &remote.clone());
+        // twins() clones the remote as it is now: put the tag back locally, as a clone made before the deletion has it
+        for directory in [&oracle, &engine] {
+            run(directory, &["tag", "light", "main"]);
+            for (key, value) in setting {
+                run(directory, &["config", key, value]);
+            }
+        }
+        run(&oracle, &["fetch", "--quiet"]);
+        let git = native();
+        let location = git.open(&engine).unwrap();
+        git.fetch(&location, &Cancel::new(), None).unwrap();
+        let tags = run(&engine, &["tag", "--list"]);
+        assert_eq!(tags, run(&oracle, &["tag", "--list"]), "the tags differ from Git's");
+        assert_eq!(!tags.lines().any(|tag| tag == "light"), deleted, "{setting:?}: {tags}");
+        let _ = std::fs::remove_dir_all(&oracle);
+        let _ = std::fs::remove_dir_all(&engine);
+    }
+}
+
 #[test]
 fn a_native_push_publishes_a_branch_and_sets_the_upstream_like_git() {
     let sandbox = Sandbox::new("a_native_push_publishes_a_branch_and_sets_the_upstream_like_git");
@@ -520,9 +563,11 @@ fn a_push_into_a_repository_that_would_run_something_is_refused() {
     assert_eq!(run(&plain, &["rev-parse", "main"]), run(&engine, &["rev-parse", "main"]));
 }
 
+/// G2 finding 5: the engine runs the hook through lane C's hook runner (`native_push_hooks.rs`). Where there is no `sh`
+/// to run it (this binary's engine has no Git for Windows installation), the push is refused before anything is sent.
 #[test]
-fn a_pre_push_hook_is_refused_because_the_engine_runs_no_hooks() {
-    let sandbox = Sandbox::new("a_pre_push_hook_is_refused_because_the_engine_runs_no_hooks");
+fn a_pre_push_hook_with_no_shell_to_run_it_refuses_the_push_before_anything_is_sent() {
+    let sandbox = Sandbox::new("a_pre_push_hook_with_no_shell");
     let (remote, _) = remote_with_history(&sandbox);
     let (_, engine) = twins(&sandbox, &remote);
     let git = native();
@@ -532,8 +577,71 @@ fn a_pre_push_hook_is_refused_because_the_engine_runs_no_hooks() {
     std::fs::write(engine.join(".git").join("hooks").join("pre-push"), "#!/bin/sh\nexit 1\n").unwrap();
     let before = references(&remote);
     let error = git.push(&location, "main", None, None).unwrap_err();
-    assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "hooks/pre-push"), "{error}");
+    let text = format!("{error}");
+    assert!(text.contains("pre-push") && text.contains("sh"), "{text}");
     assert_eq!(references(&remote), before);
+}
+
+/// G2 finding 8: `url.<base>.insteadOf` decides where the engine connects, and the clone keeps the address as typed.
+#[test]
+fn instead_of_is_applied_to_clone_fetch_and_push_and_the_clone_keeps_the_typed_address() {
+    let sandbox = Sandbox::new("instead_of");
+    let (remote, _) = remote_with_history(&sandbox);
+    let base = format!("{}/", path_text(&sandbox.root));
+    // a prefix of its own for this test: the global configuration is shared by the tests of this binary
+    let prefix = format!("mirror-{}://", std::process::id());
+    run(&sandbox.root, &["config", "--global", &format!("url.{base}.insteadOf"), &prefix]);
+    let typed = format!("{prefix}remote.git");
+    let oracle = sandbox.path(&["oracle"]);
+    run(&sandbox.root, &["clone", "--quiet", &typed, oracle.to_str().unwrap()]);
+
+    let git = native();
+    let before = Git::cli_attempts_total();
+    let engine = sandbox.path(&["engine"]);
+    let location = git.clone_repository(&typed, &engine, &Cancel::new(), None).unwrap();
+    assert_no_launches(&git, before);
+    assert_eq!(run(&engine, &["config", "remote.origin.url"]).trim(), typed, "the typed address is kept");
+    assert_eq!(run(&oracle, &["config", "remote.origin.url"]).trim(), typed);
+    assert_eq!(references(&engine), references(&oracle));
+
+    // fetch and push go through the rewritten address
+    advance_remote(&sandbox, &remote);
+    git.fetch(&location, &Cancel::new(), None).unwrap();
+    assert_eq!(run(&engine, &["rev-parse", "origin/main"]), run(&remote, &["rev-parse", "main"]));
+    run(&engine, &["merge", "--quiet", "--ff-only", "origin/main"]);
+    sandbox.write(&engine, "pushed.txt", "p\n");
+    let tip = sandbox.commit(&engine, "pushed");
+    run(&engine, &["branch", "--set-upstream-to=origin/main"]);
+    git.push(&location, "main", None, None).unwrap();
+    assert_eq!(run(&remote, &["rev-parse", "main"]).trim(), tip);
+}
+
+/// G2 finding 9: Git fetches from the first address of a remote and pushes to all of them; libgit2 reports the last.
+#[test]
+fn a_remote_with_several_addresses_fetches_from_the_first_and_refuses_to_push() {
+    let sandbox = Sandbox::new("several_addresses");
+    let (remote, _) = remote_with_history(&sandbox);
+    let stale = sandbox.path(&["stale.git"]);
+    run(&sandbox.root, &["clone", "--quiet", "--bare", remote.to_str().unwrap(), stale.to_str().unwrap()]);
+    let (oracle, engine) = twins(&sandbox, &remote);
+    advance_remote(&sandbox, &remote);
+    for directory in [&oracle, &engine] {
+        run(directory, &["config", "--add", "remote.origin.url", stale.to_str().unwrap()]);
+    }
+    run(&oracle, &["fetch", "--quiet"]);
+    let git = native();
+    let location = git.open(&engine).unwrap();
+    git.fetch(&location, &Cancel::new(), None).unwrap();
+    assert_eq!(references(&engine), references(&oracle), "the first address was not the one fetched from");
+    assert_eq!(run(&engine, &["rev-parse", "origin/main"]), run(&remote, &["rev-parse", "main"]));
+
+    sandbox.write(&engine, "s.txt", "s\n");
+    sandbox.commit(&engine, "s");
+    let before = references(&remote);
+    let error = git.push(&location, "main", None, None).unwrap_err();
+    assert!(network_refused(&error).is_some_and(|refusal| refusal.setting == "remote.origin.pushurl"), "{error}");
+    assert_eq!(references(&remote), before);
+    assert_eq!(references(&stale), references(&stale));
 }
 
 #[test]

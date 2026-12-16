@@ -86,17 +86,27 @@ pub struct UnknownHostKey {
     /// The file [`crate::Git::trust_host_key`] adds the key to: the `UserKnownHostsFile` of the host's ssh_config
     /// block, else `~/.ssh/known_hosts`.
     pub known_hosts_file: PathBuf,
+    /// The name the key is written under (`HostKeyAlias`), when it is not `host`.
+    pub alias: Option<String>,
+    /// `StrictHostKeyChecking yes` (or no user file to write): the key must not be offered for trust; the person has to
+    /// add it to known_hosts themselves, or change the setting.
+    pub strict: bool,
 }
 
 impl std::fmt::Display for UnknownHostKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The host key of {} is not known yet ({} key, fingerprint {}). Check the fingerprint with the server's \
-             owner, then trust it to continue.",
+            "The host key of {} is not known yet ({} key, fingerprint {}). {}",
             host_label(&self.host, self.port),
             self.key_type,
-            self.fingerprint
+            self.fingerprint,
+            if self.strict {
+                "Your SSH settings (StrictHostKeyChecking yes) allow only keys that are already in known_hosts: add \
+                 this one there yourself after checking the fingerprint with the server's owner."
+            } else {
+                "Check the fingerprint with the server's owner, then trust it to continue."
+            }
         )
     }
 }
@@ -140,10 +150,12 @@ impl std::fmt::Display for HostKeyChanged {
 impl std::error::Error for HostKeyChanged {}
 
 /// The server's TLS certificate is not trusted by the system. `der` is the certificate; the person may decide to trust
-/// it ([`crate::Git::trust_certificate`]).
+/// it ([`crate::Git::trust_certificate`], for this host and port).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrustedCertificate {
     pub host: String,
+    /// The port; the trust is for this host and port.
+    pub port: u16,
     /// "SHA256:" and the base64 of the certificate's SHA-256.
     pub fingerprint: String,
     pub der: Vec<u8>,
@@ -153,13 +165,84 @@ impl std::fmt::Display for UntrustedCertificate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The certificate of {} is not trusted by this computer (fingerprint {}). The connection was refused.",
-            self.host, self.fingerprint
+            "The certificate of {}:{} is not trusted by this computer (fingerprint {}). The connection was refused.",
+            self.host, self.port, self.fingerprint
         )
     }
 }
 
 impl std::error::Error for UntrustedCertificate {}
+
+/// A server showed one certificate and, later in the same operation, another. The engine accepts one certificate per
+/// operation: the first was accepted (trusted by the system or by the person), the second is refused and nothing was
+/// sent over its connection. There is nothing to trust: it is either an attack or a server that rotates its
+/// certificate; the person can try again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateChanged {
+    pub host: String,
+    pub port: u16,
+    /// The certificate that was accepted ("SHA256:...").
+    pub accepted: String,
+    /// The one that was shown after it.
+    pub presented: String,
+}
+
+impl std::fmt::Display for CertificateChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{} showed the certificate {} after {} was accepted. The connection was refused and nothing was sent \
+             over it. Try again; if it happens again, the server or the network is not what it was.",
+            self.host, self.port, self.presented, self.accepted
+        )
+    }
+}
+
+impl std::error::Error for CertificateChanged {}
+
+/// The server did not answer in time (it did not accept the connection, or said nothing for the read timeout; see
+/// [`crate::Git::set_network_timeouts`]). Nothing was changed. The person can try again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedOut {
+    pub host: String,
+    pub port: u16,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{} did not answer in time. Nothing was changed. Check the address and the network, then try again.",
+            self.host, self.port
+        )
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// The server answered with a redirect to another server (another host or port, or a downgrade from https). The
+/// engine never follows it: the saved sign-in, the Windows account and any trusted certificate belong to the server the
+/// person chose. Nothing was sent to the new address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectRefused {
+    /// The server the remote's address names (`https://host[:port]`).
+    pub from: String,
+    /// Where it sent the engine (no user information).
+    pub to: String,
+}
+
+impl std::fmt::Display for RedirectRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} redirected the request to {}, which is another server. Simple Git Desktop does not follow that, and \
+             nothing was sent there. If you trust {}, change the remote's address to it.",
+            self.from, self.to, self.to
+        )
+    }
+}
+
+impl std::error::Error for RedirectRefused {}
 
 /// A setting or a situation the built-in engine refuses on purpose (not a gap that will close): the message names the
 /// setting.
@@ -208,6 +291,21 @@ pub fn host_key_changed(error: &anyhow::Error) -> Option<&HostKeyChanged> {
 
 /// The [`UntrustedCertificate`] inside `error`, if that is what it is.
 pub fn untrusted_certificate(error: &anyhow::Error) -> Option<&UntrustedCertificate> {
+    find(error)
+}
+
+/// The [`CertificateChanged`] inside `error`, if that is what it is.
+pub fn certificate_changed(error: &anyhow::Error) -> Option<&CertificateChanged> {
+    find(error)
+}
+
+/// The [`TimedOut`] inside `error`, if that is what it is.
+pub fn timed_out(error: &anyhow::Error) -> Option<&TimedOut> {
+    find(error)
+}
+
+/// The [`RedirectRefused`] inside `error`, if that is what it is.
+pub fn redirect_refused(error: &anyhow::Error) -> Option<&RedirectRefused> {
     find(error)
 }
 

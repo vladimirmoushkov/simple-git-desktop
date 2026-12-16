@@ -173,6 +173,18 @@ impl Git {
         for id in commits {
             ensure_object_id(id)?;
         }
+        if self.is_native() {
+            let found = crate::native_picks::read_messages(self, location, commits).map_err(|decline| {
+                crate::process::unsupported_error("read the commit messages", decline.to_string())
+            })?;
+            cancel.check()?;
+            return found
+                .into_iter()
+                .map(|message| {
+                    message.ok_or_else(|| git_error("Git could not read one of the selected commit messages.", 1))
+                })
+                .collect();
+        }
         let mut args = strings(&["log", "--no-walk=unsorted", "--no-notes", "--format=%H%x00%B", "-z"]);
         args.extend(commits.iter().cloned());
         args.push("--".into());
@@ -427,13 +439,19 @@ impl Git {
             return Err(git_error("Choose a branch tracking a remote branch.", 1));
         };
 
-        let spec = format!("{}^{{commit}}", upstream.tracking_ref);
-        let expected = self.run(&directory, &["rev-parse", "--verify", "--quiet", &spec])?;
-        if expected.exit_code == 1 {
-            return Err(git_error("Fetch the remote branch before preparing a rewrite.", 1));
-        }
-        expected.ensure_success(&[])?;
-        let expected_commit = expected.output.trim().to_string();
+        let expected_commit = if self.is_native() {
+            crate::native_picks::rev_parse_commit(self, &directory, &upstream.tracking_ref)
+                .map_err(|decline| crate::process::unsupported_error("read the remote branch", decline.to_string()))?
+                .ok_or_else(|| git_error("Fetch the remote branch before preparing a rewrite.", 1))?
+        } else {
+            let spec = format!("{}^{{commit}}", upstream.tracking_ref);
+            let expected = self.run(&directory, &["rev-parse", "--verify", "--quiet", &spec])?;
+            if expected.exit_code == 1 {
+                return Err(git_error("Fetch the remote branch before preparing a rewrite.", 1));
+            }
+            expected.ensure_success(&[])?;
+            expected.output.trim().to_string()
+        };
         cancel.check()?;
         self.require_small_rewrite(&directory, local_commit, &expected_commit)?;
         cancel.check()?;
@@ -475,6 +493,23 @@ impl Git {
 
     /// C#: `RequireSmallRewriteAsync`.
     pub(crate) fn require_small_rewrite(&self, directory: &Path, local: &str, remote: &str) -> Result<()> {
+        if self.is_native() {
+            let (ahead, behind) =
+                crate::native_picks::divergence(self, directory, local, remote, MAXIMUM_REWRITE_DIVERGENCE).map_err(
+                    |decline| {
+                        crate::process::unsupported_error("check how far a remote rewrite reaches", decline.to_string())
+                    },
+                )?;
+            if !is_small_remote_rewrite(ahead as i64, behind as i64) {
+                return Err(git_error(
+                    format!(
+                        "Remote rewrite is available for differences of up to {MAXIMUM_REWRITE_DIVERGENCE} commits on either side."
+                    ),
+                    1,
+                ));
+            }
+            return Ok(());
+        }
         let max = format!("--max-count={}", MAXIMUM_REWRITE_DIVERGENCE * 2 + 1);
         let range = format!("{local}...{remote}");
         let result = self.run(directory, &["rev-list", "--left-right", &max, &range, "--"])?;
@@ -495,6 +530,14 @@ impl Git {
 
     /// C#: `ReadPushUrlAsync`.
     pub(crate) fn read_push_url(&self, directory: &Path, remote: &str) -> Result<String> {
+        if self.is_native() {
+            let urls = crate::native_picks::push_urls(self, directory, remote)
+                .map_err(|decline| crate::process::unsupported_error("read the push URL", decline.to_string()))?;
+            if urls.len() != 1 {
+                return Err(git_error("Remote rewrite requires a single push URL.", 1));
+            }
+            return Ok(urls.into_iter().next().unwrap_or_default());
+        }
         let result = self.run(directory, &["remote", "get-url", "--push", "--all", "--", remote])?;
         result.ensure_success(&[])?;
         let urls = lines(&result.output);
@@ -507,6 +550,10 @@ impl Git {
     /// The upstream of `branch`: its tracking reference, remote and the branch it follows there; None without one.
     /// C#: `FindUpstreamAsync`.
     pub(crate) fn find_upstream(&self, directory: &Path, branch: &str) -> Result<Option<Upstream>> {
+        if self.is_native() {
+            return crate::native_picks::upstream(self, directory, branch)
+                .map_err(|decline| crate::process::unsupported_error("read the upstream", decline.to_string()));
+        }
         let reference = format!("refs/heads/{branch}");
         let result = self.run(
             directory,
@@ -538,9 +585,17 @@ impl Git {
     ) -> Result<PathBuf> {
         ensure_object_id(expected_head)?;
         let directory = require_worktree(location)?;
-        let head = self.run(&directory, &["symbolic-ref", "--quiet", "HEAD"])?;
-        if head.exit_code != 0
-            || head.output.trim() != format!("refs/heads/{branch}")
+        let on_branch = if self.is_native() {
+            let repo = git2::Repository::open(&directory)
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            let head = repo.find_reference("HEAD").ok();
+            head.and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string)).as_deref()
+                == Some(format!("refs/heads/{branch}").as_str())
+        } else {
+            let head = self.run(&directory, &["symbolic-ref", "--quiet", "HEAD"])?;
+            head.exit_code == 0 && head.output.trim() == format!("refs/heads/{branch}")
+        };
+        if !on_branch
             || self.resolve_tip(location)?.as_deref() != Some(expected_head)
             || operation(&location.git_directory).is_some()
         {

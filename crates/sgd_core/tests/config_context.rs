@@ -298,6 +298,27 @@ fn include_if_gitdir_in_a_linked_worktree_matches_the_worktrees_git_directory_li
     assert!(git_value(&linked, "user.email", false).is_none_or(|(email, _)| email != "by-linked@example.com"));
 }
 
+/// G2: an `includeIf "hasconfig:remote.*.url:"` whose pattern matches no remote URL includes nothing in Git either, so
+/// the engine ignores it instead of refusing every read of the repository.
+#[test]
+fn include_if_hasconfig_that_matches_no_remote_is_ignored_as_git_ignores_it() {
+    let files = GlobalFiles::take();
+    let sandbox = Sandbox::new("config_hasconfig_unmatched");
+    let (path, location) = repo(&sandbox, "work");
+    run(&path, &["remote", "add", "origin", "https://other.example.org/team/work.git"]);
+    let extra = sandbox.write(&sandbox.root, "by-remote.cfg", "[user]\n\tname = By Remote\n");
+    files.set_xdg("");
+    files.set_home(&format!(
+        "[user]\n\tname = Plain\n[includeIf \"hasconfig:remote.*.url:https://example.com/**\"]\n\tpath = {}\n",
+        forward(&extra)
+    ));
+    assert_eq!(git_value(&path, "user.name", false).unwrap().0, "Plain");
+    let git = native();
+    git.open(&path).expect("an include that applies to no remote does not refuse the open");
+    assert_eq!(git.configured_author(Some(&location)).expect("author").identity.name, "Plain");
+    assert!(git.cli_attempts().is_empty());
+}
+
 #[test]
 fn include_if_hasconfig_is_declined_not_ignored() {
     let files = GlobalFiles::take();
@@ -319,7 +340,7 @@ fn include_if_hasconfig_is_declined_not_ignored() {
     assert!(found.requirement.contains("hasconfig"), "{found:?}");
     let error = git.configured_author(Some(&location)).unwrap_err();
     assert!(sgd_core::unsupported(&error).is_some_and(|u| u.requirement.contains("hasconfig")), "{error:#}");
-    let error = git.configured_author(None).unwrap_err();
-    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    // Without a repository there is no remote for the pattern to match, in Git as here: the include brings nothing.
+    assert_eq!(git.configured_author(None).expect("a global-only read").identity.name, "Core Tests");
     assert!(git.cli_attempts().is_empty());
 }

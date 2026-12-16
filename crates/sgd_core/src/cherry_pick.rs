@@ -232,7 +232,24 @@ impl Git {
         let directory = location.command_directory();
         let current_id = files.pick_head.clone().or_else(|| files.todo.first().map(|step| step.id.clone()));
         let mut current: Option<Commit> = None;
-        if let Some(id) = current_id {
+        let mut applied: Vec<Commit> = Vec::new();
+        let in_process = if self.is_native() {
+            let original = files.head.as_deref().filter(|h| is_object_id(h));
+            match crate::native_picks::cherry_pick_commits(self, location, current_id.as_deref(), original) {
+                Ok(found) => Some(found),
+                Err(decline) => {
+                    self.no_command_route("read the cherry-pick in progress", || decline.to_string())?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let in_process_done = in_process.is_some();
+        if let Some((found_current, found_applied)) = in_process {
+            current = found_current;
+            applied = found_applied;
+        } else if let Some(id) = current_id {
             let args: Vec<String> =
                 ["log", "--no-walk", "-z", "--no-notes", COMMIT_FORMAT, "--encoding=UTF-8", &id, "--"]
                     .map(String::from)
@@ -251,8 +268,8 @@ impl Git {
         } else {
             files.todo.clone()
         };
-        let mut applied: Vec<Commit> = Vec::new();
-        if let Some(original) = files.head.as_deref().filter(|h| is_object_id(h)) {
+        if in_process_done {
+        } else if let Some(original) = files.head.as_deref().filter(|h| is_object_id(h)) {
             let range = format!("{original}..HEAD");
             let args: Vec<String> =
                 ["log", "--reverse", "-z", "--no-notes", COMMIT_FORMAT, "--encoding=UTF-8", &range, "--"]
@@ -297,6 +314,22 @@ impl Git {
         ensure_object_id(tip)?;
         if let Some(head) = head {
             ensure_object_id(head)?;
+        }
+        if self.is_native() {
+            cancel.check()?;
+            return match crate::native_picks::missing_commits(self, location, head, tip, MISSING_COMMITS_LIMIT, cancel)
+            {
+                Ok((missing, complete)) => Ok(MissingCommits {
+                    head: head.unwrap_or("").to_string(),
+                    tip: tip.to_string(),
+                    missing: missing.into_iter().map(|id| id.to_lowercase()).collect(),
+                    complete,
+                }),
+                Err(_) if cancel.is_cancelled() => Err(anyhow::Error::new(Cancelled)),
+                Err(decline) => {
+                    Err(crate::process::unsupported_error("list the commits a branch lacks", decline.to_string()))
+                }
+            };
         }
         let args: Vec<String> = match head {
             None => vec!["rev-list".into(), tip.into(), "--".into()],

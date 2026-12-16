@@ -16,6 +16,8 @@ pub(crate) struct IndexEntry {
     pub assume_valid: bool,
     pub skip_worktree: bool,
     pub intent_to_add: bool,
+    /// The name is not valid UTF-8: `path` holds it with U+FFFD for the bytes that are not text.
+    pub invalid_text: bool,
 }
 
 impl IndexEntry {
@@ -143,6 +145,7 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
             offset += 2;
         }
         let name: String;
+        let invalid_text: bool;
         if version == 4 {
             // Prefix compression: varint N = bytes to drop from the previous path, then a NUL-terminated suffix.
             let strip = read_offset_varint(data, &mut offset)? as usize;
@@ -153,11 +156,14 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
             let mut bytes = previous[..previous.len() - strip].to_vec();
             bytes.extend_from_slice(&data[offset..offset + terminator]);
             offset += terminator + 1;
-            name = String::from_utf8(bytes.clone()).ok()?;
+            name = String::from_utf8_lossy(&bytes).into_owned();
+            invalid_text = std::str::from_utf8(&bytes).is_err();
             previous = bytes;
         } else {
             let terminator = data[offset..end].iter().position(|b| *b == 0)?;
-            name = std::str::from_utf8(&data[offset..offset + terminator]).ok()?.to_string();
+            let raw = &data[offset..offset + terminator];
+            name = String::from_utf8_lossy(raw).into_owned();
+            invalid_text = std::str::from_utf8(raw).is_err();
             // Entries are padded with 1..8 NULs to a multiple of eight bytes.
             offset = start + ((offset - start + terminator + 8) & !7);
             if offset > end {
@@ -172,6 +178,7 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
             assume_valid: flags & 0x8000 != 0,
             skip_worktree: extended & 0x4000 != 0,
             intent_to_add: extended & 0x2000 != 0,
+            invalid_text,
         });
     }
     let mut extensions = Vec::new();

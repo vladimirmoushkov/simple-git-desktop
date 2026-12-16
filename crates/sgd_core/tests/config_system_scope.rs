@@ -2,8 +2,9 @@
 //!
 //! Git for Windows ships a system configuration (`etc/gitconfig` of the installation) that sets `core.autocrlf=true`
 //! and more; the built-in engine reads it only at the standard install places (`config_system_install_root.rs`), and
-//! otherwise `/etc/gitconfig` on Unix and `%PROGRAMDATA%\Git\config` on Windows. A checkout whose line endings depend on that system setting therefore
-//! reads differently. This binary measures it with `GIT_CONFIG_SYSTEM` standing for the installation's file in the
+//! otherwise `/etc/gitconfig` on Unix and, on Windows, Git for Windows' own `etc\gitconfig` (never
+//! `%PROGRAMDATA%\Git\config`, which Git ignores). A checkout whose line endings depend on that system setting
+//! therefore reads differently. This binary measures it with `GIT_CONFIG_SYSTEM` standing for the installation's file in the
 //! oracle (the installed Git), and shows that the engine follows an explicit system file exactly.
 //!
 //! One test per context: this binary's native Git has no system file (`GIT_CONFIG_NOSYSTEM`), the other binary

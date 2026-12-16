@@ -7,8 +7,9 @@
 //! `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` and `GIT_CEILING_DIRECTORIES`. Scopes and precedence are Git's: system,
 //! XDG, global (`~/.gitconfig`), local, worktree. The policy for the system scope: `GIT_CONFIG_SYSTEM` when set,
 //! `GIT_CONFIG_NOSYSTEM` honoured, otherwise `/etc/gitconfig` on Unix; on Windows Git for Windows' `etc\gitconfig` at its
-//! two standard install roots (`git_for_windows_roots`) and `%PROGRAMDATA%\Git\config`. No path is found by searching
-//! PATH or the registry, and none is derived from a Git program.
+//! two standard install roots (`git_for_windows_roots`). `%PROGRAMDATA%\Git\config` is never read: libgit2 has a
+//! program-data level, Git does not (checked against Git for Windows 2.46), so that level is always pointed at nothing.
+//! No path is found by searching PATH or the registry, and none is derived from a Git program.
 //!
 //! libgit2 finds its configuration through process-wide search paths, so they are set once, from the first context,
 //! before the first handle is opened (`activate`). A second context with other paths in the same process is refused
@@ -198,10 +199,12 @@ impl ConfigContext {
         let mut attribute_system = None;
 
         // System: GIT_CONFIG_NOSYSTEM switches system and program-data files off; GIT_CONFIG_SYSTEM names the file;
-        // otherwise /etc/gitconfig on Unix and %PROGRAMDATA%\Git\config on Windows. Nothing from a Git installation.
+        // otherwise /etc/gitconfig on Unix and Git for Windows' own etc\gitconfig. Nothing from a Git installation.
+        // libgit2's program-data level (`%PROGRAMDATA%\Git\config`) is Git's no more: Git ignores that file, so it is
+        // pointed at nothing in every case (D11).
+        paths.programdata = Some(nothing.clone());
         if truthy(variable("GIT_CONFIG_NOSYSTEM")) {
             paths.system = Some(nothing.clone());
-            paths.programdata = Some(nothing.clone());
         } else {
             match variable("GIT_CONFIG_SYSTEM") {
                 Some(file) if file.is_empty() || is_null_device(&file) => paths.system = Some(nothing.clone()),
@@ -230,13 +233,6 @@ impl ConfigContext {
                                 attribute_system = Some(attributes_file.clone());
                                 attributes.push(attributes_file);
                             }
-                        }
-                        if let Some(data) = non_empty(variable("PROGRAMDATA")) {
-                            let folder = PathBuf::from(data).join("Git");
-                            if config_system.is_none() {
-                                config_system = Some(folder.join("config"));
-                            }
-                            paths.programdata = Some(folder);
                         }
                     } else {
                         paths.system = Some(PathBuf::from("/etc"));
@@ -473,6 +469,17 @@ mod tests {
         assert_eq!(paths.xdg, Some(PathBuf::from("/cfg").join("git")));
         let c = context(&[("HOME", "/home/a")]);
         assert_eq!(c.search.unwrap().xdg, Some(PathBuf::from("/home/a").join(".config").join("git")));
+    }
+
+    #[test]
+    fn the_program_data_level_is_always_off() {
+        for variables in [
+            vec![("HOME", "/h")],
+            vec![("HOME", "/h"), ("PROGRAMDATA", "/pd")],
+            vec![("HOME", "/h"), ("GIT_CONFIG_NOSYSTEM", "1")],
+        ] {
+            assert!(context(&variables).search.unwrap().programdata.unwrap().ends_with("none"), "{variables:?}");
+        }
     }
 
     #[test]

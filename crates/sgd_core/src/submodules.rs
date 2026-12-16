@@ -169,8 +169,8 @@ impl Git {
                 None => return false, // Where Git reads its global configuration is not known yet.
             },
         }
-        // System: none with GIT_CONFIG_NOSYSTEM; GIT_CONFIG_SYSTEM replaces the installation's file. Git for Windows
-        // also reads %ProgramData%\Git\config.
+        // System: none with GIT_CONFIG_NOSYSTEM; GIT_CONFIG_SYSTEM replaces the installation's file. Git ignores
+        // %ProgramData%\Git\config.
         if !is_true(self.variable("GIT_CONFIG_NOSYSTEM").as_deref()) {
             match self.variable("GIT_CONFIG_SYSTEM").filter(|value| !value.is_empty()) {
                 Some(system) => files.push(PathBuf::from(system)),
@@ -178,11 +178,6 @@ impl Git {
                     Some(installed) => files.push(installed),
                     None => return false,
                 },
-            }
-            if cfg!(windows)
-                && let Some(program_data) = self.variable("ProgramData").filter(|value| !value.is_empty())
-            {
-                files.push(Path::new(&program_data).join("Git").join("config"));
             }
         }
         let mut seen: Vec<&PathBuf> = Vec::new();

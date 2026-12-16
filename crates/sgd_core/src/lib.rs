@@ -26,8 +26,12 @@ pub mod locations;
 mod model;
 mod mutation;
 mod native;
+mod native_ignore;
+mod native_lfs;
 mod native_open;
 mod native_patch;
+mod native_picks;
+mod native_renames;
 pub mod native_write;
 mod network;
 mod network_auth;
@@ -46,6 +50,7 @@ mod progress;
 mod reads;
 mod repository;
 mod revisions;
+mod scan_gate;
 mod settings;
 mod source_text;
 mod speed_up;
@@ -81,6 +86,7 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
+pub use native_ignore::IgnoreAnswer;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
     SystemCredentialStore, normalize_origin, origin_of,

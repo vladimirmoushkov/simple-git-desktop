@@ -168,9 +168,18 @@ impl Git {
     /// A remote's URL (without credentials) and the account an HTTP(S) URL names. C#: `GetRemoteAsync`.
     pub fn get_remote(&self, location: &RepositoryLocation, name: &str) -> Result<Remote> {
         let key = format!("remote.{name}.url");
-        let result = self.run(location.command_directory(), &["config", "--null", "--get-all", &key])?;
-        result.ensure_success(&[])?;
-        let raw = result.output.split('\0').next().unwrap_or("");
+        let native_url;
+        let raw = if self.is_native() {
+            native_url = crate::native_picks::remote_url(self, location, name)
+                .map_err(|decline| crate::process::unsupported_error("read a remote", decline.to_string()))?
+                .ok_or_else(|| git_error(format!("error: No such remote '{name}'"), 1))?;
+            native_url.as_str()
+        } else {
+            let result = self.run(location.command_directory(), &["config", "--null", "--get-all", &key])?;
+            result.ensure_success(&[])?;
+            native_url = result.output.split('\0').next().unwrap_or("").to_string();
+            native_url.as_str()
+        };
         let Some(url) = HttpUrl::parse(raw) else {
             return Ok(Remote { name: name.to_string(), url: raw.to_string(), account: String::new() });
         };

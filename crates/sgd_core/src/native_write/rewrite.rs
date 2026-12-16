@@ -166,7 +166,7 @@ pub fn undo_commit(
 
     let head_lock = HeadLock::take(&repo, OP)?;
     head_lock.verify(&HeadState::Branch { name: branch.to_string(), target: Some(expected) })?;
-    let mut txn = IndexTxn::begin(&workdir, OP)?;
+    let mut txn = IndexTxn::begin(&super::resolved_folder(&workdir), OP)?;
     // Again under the locks: nobody moved the branch or started an operation since the first look
     verify_checkout(&repo, branch, expected)?;
 

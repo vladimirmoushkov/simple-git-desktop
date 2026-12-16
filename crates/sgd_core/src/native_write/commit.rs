@@ -187,7 +187,7 @@ pub fn commit(
 
     // 2. the index lock: tree objects, the cache tree, post-index-change
     let rewritten = {
-        let mut txn = IndexTxn::begin_retry(&workdir, "commit", Duration::from_millis(0))?;
+        let mut txn = IndexTxn::begin_retry(&super::resolved_folder(&workdir), "commit", Duration::from_millis(0))?;
         if txn.index.has_conflicts() {
             return Err(unmerged());
         }

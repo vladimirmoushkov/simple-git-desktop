@@ -953,7 +953,10 @@ pub fn switch_branch_with_notices(
     }
 
     // the move happens under the index lock, which is taken now, with the index read after it
-    let txn = match IndexTxn::begin(location.worktree_path.as_deref().expect("checked by open_for_write"), OP) {
+    let txn = match IndexTxn::begin(
+        &super::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write")),
+        OP,
+    ) {
         Ok(txn) => txn,
         Err(error) => return Err(stop(&mut hooks, error)),
     };

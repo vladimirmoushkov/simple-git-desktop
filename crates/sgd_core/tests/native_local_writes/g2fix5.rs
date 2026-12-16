@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-fn wait_until(what: &str, seconds: u64, condition: impl Fn() -> bool) {
+pub(super) fn wait_until(what: &str, seconds: u64, condition: impl Fn() -> bool) {
     let start = Instant::now();
     while !condition() {
         assert!(start.elapsed() < Duration::from_secs(seconds), "waited for {what}");
@@ -44,7 +44,7 @@ fn child_switch_holding_locks() {
 
 /// A real killed switch: a process that took the locks and wrote its record, killed in the middle of its writes. Its
 /// id (the process has gone) is returned.
-fn killed_switch(dir: &Path) -> u32 {
+pub(super) fn killed_switch(dir: &Path) -> u32 {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["g2fix5::child_switch_holding_locks", "--exact", "--nocapture", "--test-threads=1"])
         .env("SGD_TEST_CHILD_REPO", dir)
@@ -66,10 +66,10 @@ fn killed_switch(dir: &Path) -> u32 {
 }
 
 /// A process that stays alive for the length of the test; killed by the guard.
-struct Sleeper(Child);
+pub(super) struct Sleeper(pub Child);
 
 impl Sleeper {
-    fn start() -> Sleeper {
+    pub(super) fn start() -> Sleeper {
         #[cfg(windows)]
         let child = Command::new("ping").args(["-n", "120", "127.0.0.1"]).stdout(Stdio::null()).spawn();
         #[cfg(not(windows))]
@@ -85,11 +85,11 @@ impl Drop for Sleeper {
     }
 }
 
-fn owner_text(dir: &Path) -> String {
+pub(super) fn owner_text(dir: &Path) -> String {
     std::fs::read_to_string(git_dir(dir).join("sgd-switch-owner")).unwrap()
 }
 
-fn set_owner_field(dir: &Path, key: &str, value: &str) {
+pub(super) fn set_owner_field(dir: &Path, key: &str, value: &str) {
     let text = owner_text(dir);
     let changed: String = text
         .lines()
@@ -100,7 +100,7 @@ fn set_owner_field(dir: &Path, key: &str, value: &str) {
     std::fs::write(git_dir(dir).join("sgd-switch-owner"), changed).unwrap();
 }
 
-fn only_locks_left(dir: &Path) -> Vec<String> {
+pub(super) fn only_locks_left(dir: &Path) -> Vec<String> {
     lock_files(dir).into_iter().filter(|name| name.ends_with(".lock")).collect()
 }
 
@@ -211,7 +211,8 @@ fn n2_a_lock_that_is_not_provably_the_dead_switchs_is_never_removed() {
     std::fs::write(
         git.join("sgd-switch-owner"),
         format!(
-            "sgd-owner 1\npid {dead}\nstart -\nnonce 00112233445566778899aabbccddeeff\nhead-lock 1:2\nindex-lock 1:3\n"
+            "sgd-owner 1\nhost {}\npid {dead}\nstart -\nnonce 00112233445566778899aabbccddeeff\nhead-lock 1:2\nindex-lock 1:3\n",
+            sgd_core::native_write::lock_owner::host_name().unwrap_or_default()
         ),
     )
     .unwrap();

@@ -183,7 +183,14 @@ struct Side {
     renames: Vec<(Vec<u8>, Vec<u8>)>,
     /// a deleted blob that matches several added ones, or the reverse
     ambiguous: bool,
+    /// The renames both Git and libgit2 are sure of: identical blobs, or a score of at least `FIRM` percent by Git's
+    /// measure that libgit2 also finds at that threshold.
+    firm: BTreeSet<(Vec<u8>, Vec<u8>)>,
 }
+
+/// How similar a pair must be, by Git's measure and by libgit2's, for both to call it a rename whatever their small
+/// differences in counting (Git's threshold is 50).
+const FIRM: u16 = 65;
 
 fn kind_of(mode: u32) -> u8 {
     match mode & 0o170000 {
@@ -250,6 +257,7 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>) -> Result<Side> {
         typechanged: BTreeSet::new(),
         renames: Vec::new(),
         ambiguous: false,
+        firm: BTreeSet::new(),
     };
     for delta in diff.deltas() {
         let old = delta.old_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
@@ -305,6 +313,38 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>) -> Result<Side> {
             let new = delta.new_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
             if !out.renames.contains(&(old.clone(), new.clone())) {
                 out.renames.push((old, new));
+            }
+        }
+    }
+    // which of them both measures are sure of
+    let mut by_score: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (src, dst) in &out.renames {
+        let (Some((src_mode, src_id)), Some((dst_mode, dst_id))) = (out.deleted.get(src), out.added.get(dst)) else {
+            continue;
+        };
+        if kind_of(*src_mode) != 0 || kind_of(*dst_mode) != 0 {
+            continue;
+        }
+        if src_id == dst_id {
+            out.firm.insert((src.clone(), dst.clone()));
+        } else if let (Ok(a), Ok(b)) = (repo.find_blob(*src_id), repo.find_blob(*dst_id))
+            && git_score(a.content(), b.content()) >= u32::from(FIRM)
+        {
+            by_score.push((src.clone(), dst.clone()));
+        }
+    }
+    if !by_score.is_empty() {
+        let mut strict = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
+        let mut find = DiffFindOptions::new();
+        find.renames(true).rename_threshold(FIRM).copies(false);
+        strict.find_similar(Some(&mut find))?;
+        for delta in strict.deltas() {
+            if delta.status() == Delta::Renamed {
+                let old = delta.old_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+                let new = delta.new_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+                if by_score.contains(&(old.clone(), new.clone())) {
+                    out.firm.insert((old, new));
+                }
             }
         }
     }
@@ -404,7 +444,11 @@ fn touched(side: &Side, path: &[u8]) -> bool {
 }
 
 /// The cases libgit2 and Git are known to merge differently, found from what each side did to the base.
-fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::result::Result<(), Refusal> {
+///
+/// Answers whether the merge may be used only when it comes out clean (a rename met an edit of its source: a clean
+/// result is the same in both, the layout of a conflict is not yet).
+fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::result::Result<bool, Refusal> {
+    let mut only_if_clean = false;
     if mine.ambiguous || theirs.ambiguous {
         gate!(skip, "similar files", "a file could be the rename of more than one other file");
     }
@@ -413,6 +457,11 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
         for (src, dst) in &a.renames {
             if touched(b, src) || touched(b, dst) {
                 let reason = rename_meets(b, src, dst);
+                if reason == SOURCE_EDITED && a.firm.contains(&(src.clone(), dst.clone())) && !touched(b, dst) {
+                    // one side edited the file the other moved: the edit follows the file
+                    only_if_clean = true;
+                    continue;
+                }
                 gate!(
                     skip,
                     reason,
@@ -475,8 +524,10 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
             }
         }
     }
-    Ok(())
+    Ok(only_if_clean)
 }
+
+const SOURCE_EDITED: &str = "rename meets change: source edited";
 
 /// Which kind of meeting a rename (`src` to `dst` on one side) has with what the other side `b` did.
 fn rename_meets(b: &Side, src: &[u8], dst: &[u8]) -> &'static str {
@@ -485,7 +536,7 @@ fn rename_meets(b: &Side, src: &[u8], dst: &[u8]) -> &'static str {
     } else if b.deleted.contains_key(src) {
         "rename meets change: source deleted"
     } else if b.modified.contains_key(src) {
-        "rename meets change: source edited"
+        SOURCE_EDITED
     } else if b.added.keys().any(|p| related(p, dst)) {
         "rename meets change: destination taken"
     } else {
@@ -599,6 +650,7 @@ pub fn compute_without(
             }
         }
     }
+    let mut only_if_clean = false;
     let mut all: Vec<Tree<'_>> = vec![base_tree.clone(), our_tree.clone(), their_tree.clone()];
     for extra in &bases[1..] {
         all.push(repo.find_commit(*extra)?.tree()?);
@@ -628,8 +680,9 @@ pub fn compute_without(
             Ok(side) => side,
             Err(error) => return Ok(refuse("many changes", error.to_string())),
         };
-        if let Err(refusal) = refuse_known_differences(&mine, &theirs_side, skip) {
-            return Ok(Err(refusal));
+        match refuse_known_differences(&mine, &theirs_side, skip) {
+            Ok(clean_only) => only_if_clean = clean_only,
+            Err(refusal) => return Ok(Err(refusal)),
         }
         if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &mine, &our_tree, &theirs_side, skip) {
             return Ok(Err(refusal));
@@ -670,6 +723,12 @@ pub fn compute_without(
     options.find_renames(true).rename_threshold(50);
     let index = repo.merge_commits(&our_commit, &their_commit, Some(&options))?;
     let entries = entries_of(&index);
+    if only_if_clean && index.has_conflicts() && !skip.contains(&"rename meets change: source edited, conflicting") {
+        return Ok(refuse(
+            "rename meets change: source edited, conflicting",
+            "a file was moved on one side and edited on the other, and the two edits conflict",
+        ));
+    }
     let mut conflicts: Vec<Vec<u8>> = entries.iter().filter(|e| e.stage != 0).map(|e| e.path.clone()).collect();
     conflicts.dedup();
     Ok(Ok(Computed { index, bases, entries, conflicts }))

@@ -809,7 +809,32 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (parser->port_len) {
  		port_specified = 1;
-@@ -930,10 +941,90 @@
+@@ -894,8 +905,14 @@
+ 	size_t full_suffix_len = strlen(service_suffix);
+ 	size_t suffix_len = service_query ?
+ 		(size_t)(service_query - service_suffix) : full_suffix_len;
+-	size_t path_len = strlen(url->path);
++	size_t path_len;
+ 	ssize_t truncate = -1;
++
++	/* Simple Git Desktop: a redirect has no query, or no path, as often as it has them */
++	if (!url->path)
++		return;
++
++	path_len = strlen(url->path);
+ 
+ 	/*
+ 	 * Check for a redirect without query parameters,
+@@ -905,7 +922,7 @@
+ 		size_t suffix_offset = path_len - suffix_len;
+ 
+ 		if (git__strncmp(url->path + suffix_offset, service_suffix, suffix_len) == 0 &&
+-		    (!service_query || git__strcmp(url->query, service_query + 1) == 0)) {
++		    (!service_query || (url->query && git__strcmp(url->query, service_query + 1) == 0))) {
+ 			truncate = suffix_offset;
+ 		}
+ 	}
+@@ -930,10 +947,90 @@
  	}
  }
  
@@ -901,7 +926,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	const char *service_suffix)
  {
  	git_net_url tmp = GIT_NET_URL_INIT;
-@@ -941,6 +1032,11 @@
+@@ -941,6 +1038,11 @@
  
  	GIT_ASSERT(url);
  	GIT_ASSERT(redirect_location);
@@ -913,7 +938,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (redirect_location[0] == '/') {
  		git__free(url->path);
-@@ -950,34 +1046,47 @@
+@@ -950,34 +1052,47 @@
  			goto done;
  		}
  	} else {
@@ -983,7 +1008,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/* Remove the service suffix if it was given to us */
-@@ -1006,7 +1115,7 @@
+@@ -1006,7 +1121,7 @@
  
  bool git_net_url_is_ipv6(git_net_url *url)
  {
@@ -992,7 +1017,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  }
  
  void git_net_url_swap(git_net_url *a, git_net_url *b)
-@@ -1096,8 +1205,12 @@
+@@ -1096,8 +1211,12 @@
  		port_len = pattern_len - wildcard - domain_len - 1;
  	}
  

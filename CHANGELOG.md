@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- A clone of a repository with `.gitattributes` rules (`* text=auto`, `eol=crlf`, `ident`) is faster: the pass that writes the files libgit2 does not convert as Git does runs on several threads (at most 8, never more than the machine has cores), and libgit2 no longer asks Windows for the long name of every file's folder when it looks up its attributes. The files, the index and the notice are the same as before; a new test clones random repositories with Git and with the app and compares every file and every index entry.
 - A clone or fetch of a server with branches named `a<b`, `x|y` or `aux` (valid in Git, not as Windows file names), or with both `Main` and `main`, works as in Git: those references are kept in `packed-refs`. One that cannot be kept (its name differs only in capitals from a loose reference that is there already) is named in the notice, never dropped silently.
 - A clone of a server with a branch whose name is not text now has `refs/remotes/origin/HEAD` and every tag, as Git's clone does, and downloads the pack once (it was downloaded twice, and a tag on a commit no branch reaches was missing).
 - Pull with the built-in engine fetches the branch's remote, names the references the fetch left out beside "Pull completed", and answers up to date, diverged, no tracking information, a missing merge reference, several merge references and a detached HEAD in Git's own sentences. A pull that has to move the working folder (a fast-forward) says that this is not built in yet and changes nothing but the fetched references.

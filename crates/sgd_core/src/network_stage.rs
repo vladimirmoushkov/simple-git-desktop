@@ -384,12 +384,8 @@ mod tests {
         let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
         let signature = git2::Signature::now("Ann", "ann@example.com").unwrap();
         repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
-        let empty = std::env::temp_dir().join(format!("simplegit-stage-empty-{}", std::process::id()));
-        fs::create_dir_all(&empty).unwrap();
-        let git = crate::Git::native(vec![
-            ("ProgramFiles".to_string(), empty.display().to_string()),
-            ("LOCALAPPDATA".to_string(), empty.display().to_string()),
-        ]);
+        // as every other library test: libgit2's search paths are process-wide, and the first test to set them decides
+        let git = crate::Git::native(Vec::new());
         let target = parent.join("clone");
         git.clone_repository(&source.to_string_lossy(), &target, &crate::Cancel::new(), None).unwrap();
         *FIRST_LOOK_FOR_TESTS.lock().unwrap() = None;

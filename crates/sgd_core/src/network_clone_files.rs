@@ -14,7 +14,7 @@
 
 use crate::Git;
 use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, ReadOrder, Sources};
-use crate::native_patch::convert::Converter;
+use crate::native_patch::convert::{Converter, Plan};
 use git2::{IndexEntry, IndexTime, Repository};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -69,11 +69,13 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
     let mut unread: Vec<String> = Vec::new();
     let mut kept: Vec<String> = Vec::new();
     let mut rewritten = false;
+    // What each file needs, found in the order of the index (the attributes are read once, by one reader) ...
+    let mut steps: Vec<Step> = Vec::new();
     for (path, id, stat) in entries {
         let resolved = match attributes.resolve(&path, &index_blobs) {
             Ok(resolved) => resolved,
             Err(decline) => {
-                unread.push(format!("{path}: {decline}"));
+                steps.push(Step::Unread(format!("{path}: {decline}")));
                 continue;
             }
         };
@@ -89,30 +91,40 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
                 continue;
             }
         };
-        let Ok(blob) = repo.find_blob(id) else { continue };
-        let expected = converter.to_worktree(plan, blob.content(), id);
-        // Every write below goes through a check that nothing but the checkout touched the path: see `rewrite`.
-        let file = match disk.plain_file(&path) {
-            Ok(file) => file,
-            Err(_) => {
-                kept.push(path);
+        steps.push(Step::Job(Job { path, id, stat, plan }));
+    }
+    // ... what has to be done to the files on disk (a handful of system calls and a read for each) on a few threads ...
+    let git_dir = repo.path().to_path_buf();
+    let jobs: Vec<&Job> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Job(job) => Some(job),
+            Step::Unread(_) => None,
+        })
+        .collect();
+    let mut results = match &converter {
+        Some(converter) => run_jobs(repo, &jobs, converter, &git_dir, &worktree),
+        None => Vec::new(),
+    }
+    .into_iter();
+    // ... and their results put together in the order of the index, so the notice and the index come out as before.
+    for step in &steps {
+        let job = match step {
+            Step::Unread(text) => {
+                unread.push(text.clone());
                 continue;
             }
+            Step::Job(job) => job,
         };
-        match rewrite(&file, &stat, &expected) {
-            Rewrite::Same => continue,
-            Rewrite::Done => {}
-            Rewrite::Kept => {
-                kept.push(path);
-                continue;
+        match results.next().unwrap_or(Outcome::Skip) {
+            Outcome::Skip | Outcome::Same => {}
+            Outcome::Kept => kept.push(job.path.clone()),
+            Outcome::Failed => unread.push(format!("{}: could not be rewritten", job.path)),
+            Outcome::Done(file) => {
+                if refresh_stat(&mut index, &job.path, &file) {
+                    rewritten = true;
+                }
             }
-            Rewrite::Failed => {
-                unread.push(format!("{path}: could not be rewritten"));
-                continue;
-            }
-        }
-        if refresh_stat(&mut index, &path, &file) {
-            rewritten = true;
         }
     }
     if rewritten {
@@ -141,6 +153,90 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// What one file of the index needs: a line for the notice, or the work on its bytes.
+enum Step {
+    Unread(String),
+    Job(Job),
+}
+
+/// A file that has an attribute this pass looks at: where it is, the blob it was written from, what the checkout recorded for
+/// it, and what Git does to its content.
+struct Job {
+    path: String,
+    id: git2::Oid,
+    stat: Stat,
+    plan: Plan,
+}
+
+/// What became of one job.
+enum Outcome {
+    /// The blob could not be read: nothing is done and nothing is said.
+    Skip,
+    Same,
+    Kept,
+    Failed,
+    /// Rewritten: the full path of the file, whose index entry takes the new size and times.
+    Done(PathBuf),
+}
+
+fn work(repo: &Repository, converter: &Converter, disk: &mut Disk, job: &Job) -> Outcome {
+    let Ok(blob) = repo.find_blob(job.id) else { return Outcome::Skip };
+    let expected = converter.to_worktree(job.plan, blob.content(), job.id);
+    // Every write below goes through a check that nothing but the checkout touched the path: see `rewrite`.
+    let file = match disk.plain_file(&job.path) {
+        Ok(file) => file,
+        Err(_) => return Outcome::Kept,
+    };
+    match rewrite(&file, &job.stat, &expected) {
+        Rewrite::Same => Outcome::Same,
+        Rewrite::Done => Outcome::Done(file),
+        Rewrite::Kept => Outcome::Kept,
+        Rewrite::Failed => Outcome::Failed,
+    }
+}
+
+/// The results of `jobs`, in their order. Each thread opens the repository for itself (a handle is not shared) and takes
+/// the next block of files, so the files of a folder stay together and its listing is read once. At most 8 threads and
+/// never more than the machine has cores; the calling thread works too, with the handle it has.
+fn run_jobs(first: &Repository, jobs: &[&Job], converter: &Converter, git_dir: &Path, worktree: &Path) -> Vec<Outcome> {
+    const BLOCK: usize = 64;
+    let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = cores.min(8).min(jobs.len().div_ceil(BLOCK)).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let take = |repo: &Repository, disk: &mut Disk| -> Vec<(usize, Outcome)> {
+        let mut done = Vec::new();
+        loop {
+            let start = next.fetch_add(BLOCK, std::sync::atomic::Ordering::Relaxed);
+            if start >= jobs.len() {
+                return done;
+            }
+            for at in start..(start + BLOCK).min(jobs.len()) {
+                done.push((at, work(repo, converter, disk, jobs[at])));
+            }
+        }
+    };
+    let mut collected: Vec<(usize, Outcome)> = Vec::with_capacity(jobs.len());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..threads)
+            .map(|_| {
+                scope.spawn(|| match Repository::open(git_dir) {
+                    Ok(repo) => take(&repo, &mut Disk::new(worktree)),
+                    Err(_) => Vec::new(),
+                })
+            })
+            .collect();
+        collected.extend(take(first, &mut Disk::new(worktree)));
+        for worker in workers {
+            collected.extend(worker.join().unwrap_or_default());
+        }
+    });
+    let mut results: Vec<Option<Outcome>> = (0..jobs.len()).map(|_| None).collect();
+    for (at, outcome) in collected {
+        results[at] = Some(outcome);
+    }
+    results.into_iter().map(|outcome| outcome.unwrap_or(Outcome::Skip)).collect()
+}
+
 /// The size and modification time the checkout recorded for a file it wrote.
 struct Stat {
     size: u32,
@@ -154,9 +250,17 @@ struct Disk {
     listings: HashMap<PathBuf, Option<HashSet<OsString>>>,
 }
 
-fn is_link_or_reparse(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink())
-        || crate::native::is_reparse_point(path)
+/// A link, a junction or any other reparse point (what `native::is_reparse_point` says of a path, from its metadata).
+fn is_link_metadata(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 || metadata.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 impl Disk {
@@ -198,10 +302,11 @@ impl Disk {
             }
             current.push(part);
             let last = at + 1 == parts.len();
-            if (!last || want == Want::File) && is_link_or_reparse(&current) {
+            // one system call for each component: whether it is there, whether it is a link, and what it is
+            let Ok(metadata) = current.symlink_metadata() else { return Err("missing") };
+            if (!last || want == Want::File) && is_link_metadata(&metadata) {
                 return Err("a link");
             }
-            let Ok(metadata) = current.symlink_metadata() else { return Err("missing") };
             if last {
                 if want == Want::File && !metadata.is_file() {
                     return Err("not a plain file");
@@ -465,12 +570,8 @@ mod safety_tests {
     }
 
     fn engine() -> Git {
-        let empty = std::env::temp_dir().join(format!("simplegit-clonefiles-empty-{}", std::process::id()));
-        std::fs::create_dir_all(&empty).unwrap();
-        Git::native(vec![
-            ("ProgramFiles".to_string(), empty.display().to_string()),
-            ("LOCALAPPDATA".to_string(), empty.display().to_string()),
-        ])
+        // as every other library test: libgit2's search paths are process-wide, and the first test to set them decides
+        Git::native(Vec::new())
     }
 
     /// A repository whose files are written the way a checkout writes them (LF, nothing converted) although the

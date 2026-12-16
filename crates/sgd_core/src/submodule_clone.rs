@@ -156,7 +156,12 @@ fn linked(path: &str) -> anyhow::Error {
 
 /// A path component Git never lets a checkout create: `.git` in any spelling the system treats alike.
 pub(crate) fn is_dot_git_variant(component: &str) -> bool {
-    let folded = component.to_ascii_lowercase();
+    // HFS+ ignores some code points in names: `.g\u{200c}it` is `.git` there
+    let ignorable = |c: char| {
+        matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+    };
+    let stripped: String = component.chars().filter(|c| !ignorable(*c)).collect();
+    let folded = stripped.to_ascii_lowercase();
     let trimmed = folded.trim_end_matches(['.', ' ']);
     trimmed == ".git" || trimmed == "git~1" || trimmed.starts_with(".git:") || trimmed.starts_with("git~1:")
 }

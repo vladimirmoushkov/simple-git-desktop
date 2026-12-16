@@ -240,6 +240,19 @@ fn a_moved_file_whose_two_edits_conflict_is_laid_out_like_gits() {
     }
 }
 
+/// One side moves a file, the other deletes it: a conflict, with the base and the moved file listed at the new name.
+#[test]
+fn a_moved_file_deleted_on_the_other_side_is_laid_out_like_gits() {
+    let moved = [("a.txt", None), ("b.txt", Some(LINES))];
+    let deleted = [("a.txt", None)];
+    for flip in [false, true] {
+        let (o, t) = if flip { (&deleted[..], &moved[..]) } else { (&moved[..], &deleted[..]) };
+        let (_s, dir, o_id, t_id) = history("mv_delete", &[("a.txt", LINES), ("k.txt", "keep\n")], o, t);
+        let kind = answer(&dir, &o_id, &t_id).unwrap_or_else(|reason| panic!("(flipped {flip}) refused: {reason}"));
+        assert_eq!(kind, "both report the same conflicts", "flipped {flip}");
+    }
+}
+
 /// A rename that is close to the threshold, an edit on the other side, is refused (the two measures may differ there).
 #[test]
 fn a_rename_near_the_similarity_threshold_is_refused() {

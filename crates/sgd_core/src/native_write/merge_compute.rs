@@ -571,7 +571,10 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
         for (src, dst) in &a.renames {
             if touched(b, src) || touched(b, dst) {
                 let reason = rename_meets(b, src, dst);
-                if reason == SOURCE_EDITED && a.firm.contains(&(src.clone(), dst.clone())) && !touched(b, dst) {
+                if (reason == SOURCE_EDITED || reason == SOURCE_DELETED)
+                    && a.firm.contains(&(src.clone(), dst.clone()))
+                    && !touched(b, dst)
+                {
                     // one side edited (or deleted) the file the other moved: the edit follows the file; a deletion is
                     // a conflict, laid out at the new name
                     lifted.push((src.clone(), dst.clone()));

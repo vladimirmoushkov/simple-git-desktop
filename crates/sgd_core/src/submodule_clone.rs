@@ -257,6 +257,13 @@ pub(crate) fn checked_git_dir(common: &Path, name: &str) -> Result<PathBuf> {
         return Err(git_error(format!("fatal: refusing to use the submodule name '{name}'"), 128));
     }
     let modules = common.join("modules");
+    // `modules` itself replaced by a link would take the staging folder, the rename and the removal elsewhere
+    if is_link(&modules) {
+        return Err(git_error(
+            format!("fatal: refusing to create/use '{}' because it is a link", modules.display()),
+            128,
+        ));
+    }
     let mut current = modules.clone();
     let parts: Vec<&str> = name.split(['/', '\\']).collect();
     for (at, part) in parts.iter().enumerate() {
@@ -556,6 +563,29 @@ mod tests {
         let left = created.undo();
         assert!(outside.join("victim.txt").is_file(), "a file outside was removed through the link");
         assert!(!left.is_empty(), "the path left alone is named");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Review of `place_submodule`: the staging folder, the rename into place and the removal of the folder follow
+    /// `.git/modules`, so a link there is refused before anything is made.
+    #[cfg(windows)]
+    #[test]
+    fn a_modules_folder_that_is_a_link_is_refused() {
+        let base = std::env::temp_dir().join(format!("simplegit-modules-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (common, outside) = (base.join("common"), base.join("outside"));
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(common.join("modules").display().to_string().replace('/', "\\"))
+            .arg(outside.display().to_string().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let error = checked_git_dir(&common, "libs/web").unwrap_err();
+        assert!(format!("{error:#}").contains("is a link"), "{error:#}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "something was made outside");
         let _ = std::fs::remove_dir_all(&base);
     }
 

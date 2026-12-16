@@ -31,6 +31,16 @@ impl InternalError {
         &self.detail
     }
 
+    /// What a launch (an editor, a terminal, a web page, a download) says when it panicked: the program may or may not
+    /// have been started, and nothing is known about what it shows.
+    pub fn launch_text(&self) -> String {
+        format!(
+            "An internal error stopped this before it was known whether the program or the page was opened: look \
+             before you try again.\n\nInternal error: {}",
+            self.detail
+        )
+    }
+
     /// The error for the status row (`OperationTracker::report_error`), under `operation`'s name.
     pub fn operation_error(&self, operation: Option<&str>) -> crate::operations::OperationError {
         crate::operations::OperationError::from_text(&self.to_string(), operation)
@@ -96,6 +106,15 @@ pub async fn caught_into<T, E: From<InternalError>>(work: impl Future<Output = R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L6 of the review of the guards: a launch is not a read, and does not say "what it would have shown".
+    #[test]
+    fn a_launch_that_panicked_has_its_own_wording() {
+        let error = InternalError::from_panic(&"boom", true);
+        let text = error.launch_text();
+        assert!(!text.contains("would have shown"), "{text}");
+        assert!(text.contains("opened") && text.contains("boom"), "{text}");
+    }
 
     #[test]
     fn a_panic_becomes_an_error_and_a_result_stays_a_result() {

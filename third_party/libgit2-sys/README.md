@@ -61,6 +61,33 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   the app does for hosts the person approved. User information in a redirect target is dropped
   (`git_net_url_apply_redirect`). Not changed: with the autologon policy at "high" WinHTTP still sends the first NTLM
   message (no password proof; it carries the computer and domain names) when a server asks for Negotiate, and nothing after it.
+- **Redirects stay on the server** (`git_net_url_apply_redirect`, used by both transports). A redirect is followed only on
+  the first request (`info/refs`), and only to the same scheme, host and port, to a path on the same server, or from `http` to
+  `https` on the same host with the default ports 80 and 443. Anything else fails with `cannot redirect from '<old>' to
+  '<new>'`, which the app turns into a typed error naming the new address. `winhttp.c` also applied only `https://` locations
+  (a relative or `http://` redirect replayed the request until "too many redirects"); it now goes through
+  `git_net_url_apply_redirect` like `http.c`, passes the current address (not the first one) to the credentials callback, and
+  frees `server.cred` (and forgets the mechanisms and the "address credentials presented" flag) whenever the scheme, host or
+  port of the connection changes.
+- **One certificate per request** (`send_request`, `certificate_check`). After WinHTTP reported a certificate error, the
+  request was resent on a new connection with every certificate check off, and the callback then saw any certificate as
+  "valid". The first accepted certificate is now remembered for the request, and a connection that presents another one fails
+  with `GIT_ECERTIFICATE`. (The check of a retried request runs after the request went out, because WinHTTP reports the
+  certificate of an accepted-with-errors connection only then; the application's own rule, one certificate per operation,
+  closes the later connections.)
+- **Timeouts** (`winhttp_connect`, `winhttp_stream_connect`). WinHTTP waited without limit. It now uses the values of
+  `GIT_OPT_SET_SERVER_CONNECT_TIMEOUT` and `GIT_OPT_SET_SERVER_TIMEOUT` (the socket stream's, which `ssh` already honours) and
+  keeps its old defaults when they are 0.
+- **An address without a host** (`url_parse_finalize`, `winhttp_connect`, `git_net_url_is_ipv6`, the no-proxy match).
+  `https://`, `https:///x.git` and `https://ann@/x.git` gave a URL whose host was NULL, which the WinHTTP transport read
+  (an access violation). An `http`, `https`, `git` or `ssh` address with no host is now refused when it is parsed
+  (`malformed URL: the address has no host`; `file:///path` has none by design), `winhttp_connect` refuses a missing host
+  or port, and the two helpers that read the host accept NULL. The app refuses such an address before it connects, with a
+  sentence (`address_has_no_host`); `crates/sgd_core/tests/native_hostless.rs` covers both layers.
+- **The accepted certificate lasts as long as the stream** (`send_request`, `winhttp_stream_free`). The certificate the check
+  accepted first was kept in a buffer of one `send_request` call and the callback's pointer was cleared when it returned, so
+  the later legs of an NTLM or Digest exchange and the resends after a 401, which WinHTTP sends from inside
+  `WinHttpReceiveResponse`, were not compared with it. The buffer is now a member of the stream, freed with it.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/winhttp.c

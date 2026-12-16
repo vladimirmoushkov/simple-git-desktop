@@ -268,6 +268,7 @@ async fn the_windows_account_and_a_certificate_are_asked_once_and_applied(cx: &m
             0 => fail(SignInRequest::WindowsAccount(WindowsAccountPrompt {
                 host: "tfs.example.com".into(),
                 origin: "https://tfs.example.com".into(),
+                password: None,
             })),
             1 => fail(SignInRequest::Certificate(CertificatePrompt {
                 host: "git.example.com".into(),
@@ -284,6 +285,7 @@ async fn the_windows_account_and_a_certificate_are_asked_once_and_applied(cx: &m
     model.read_with(cx, |dialog, _| {
         assert_eq!(dialog.dialog().title.as_ref(), "Sign in to tfs.example.com with your Windows account?");
         assert!(dialog.dialog().initial_focus_cancel, "Cancel has the initial focus");
+        assert!(!dialog.dialog().has_secondary(), "a server that takes no password offers none");
     });
     cx.update(|cx| account.accept(cx));
     let certificate = h.current(cx);
@@ -297,6 +299,70 @@ async fn the_windows_account_and_a_certificate_are_asked_once_and_applied(cx: &m
     assert_eq!(task.await.unwrap(), 5);
     let kinds: Vec<_> = h.engine.applied().iter().map(|a| a.kind).collect();
     assert_eq!(kinds, ["windows-account", "certificate"]);
+}
+
+/// R6 of the second recheck: an NTLM server takes a name and password as well as the Windows account, but the app only
+/// ever asked about the account. The question now has a third button for a name and password, which opens the
+/// credentials question; what is typed is applied (and saved, if ticked) as any sign-in.
+#[gpui::test]
+async fn an_ntlm_server_offers_a_name_and_password_beside_the_windows_account(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    let task = h.start(
+        cx,
+        || true,
+        |n| match n {
+            0 => fail(SignInRequest::WindowsAccount(WindowsAccountPrompt {
+                host: "tfs.example.com".into(),
+                origin: "https://tfs.example.com".into(),
+                password: Some(credentials_prompt(
+                    "https://tfs.example.com/team/repo.git",
+                    Some("ada"),
+                    CredentialsReason::NothingStored,
+                )),
+            })),
+            _ => Ok(3),
+        },
+    );
+    let account = h.current(cx);
+    let model = account.downcast::<WindowsAccountDialog>().unwrap();
+    model.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.dialog().secondary_text.as_deref(), Some("Use a name and password"));
+    });
+    cx.update(|cx| account.accept_secondary(cx));
+    let credentials = h.current(cx);
+    let model = credentials.downcast::<CredentialsDialog>().unwrap();
+    model.update(cx, |dialog, _| {
+        dialog.set_secret(Secret::from_text(PASSWORD));
+        dialog.set_save(true);
+    });
+    cx.update(|cx| credentials.accept(cx));
+    assert_eq!(task.await.unwrap(), 3);
+    let applied = h.engine.applied();
+    assert_eq!(applied.iter().map(|a| a.kind).collect::<Vec<_>>(), ["credentials"], "the account was not approved");
+    assert_eq!(applied[0].username.as_deref(), Some("ada"));
+    assert_eq!(h.engine.saved(), [("https://tfs.example.com/team/repo.git".to_string(), "ada".to_string())]);
+    // choosing the account still approves it
+    let h = harness(cx, true);
+    let task = h.start(
+        cx,
+        || true,
+        |n| match n {
+            0 => fail(SignInRequest::WindowsAccount(WindowsAccountPrompt {
+                host: "tfs.example.com".into(),
+                origin: "https://tfs.example.com".into(),
+                password: Some(credentials_prompt(
+                    "https://tfs.example.com/team/repo.git",
+                    None,
+                    CredentialsReason::NothingStored,
+                )),
+            })),
+            _ => Ok(4),
+        },
+    );
+    let account = h.current(cx);
+    cx.update(|cx| account.accept(cx));
+    assert_eq!(task.await.unwrap(), 4);
+    assert_eq!(h.engine.applied().iter().map(|a| a.kind).collect::<Vec<_>>(), ["windows-account"]);
 }
 
 #[gpui::test]
@@ -532,6 +598,7 @@ async fn a_sign_in_is_saved_after_the_server_accepted_it_and_not_before(cx: &mut
     // the engine had the answer first, the save came last, once, under the address the server asked about
     assert_eq!(h.engine.events(), ["apply credentials", "save"]);
     assert_eq!(h.engine.saved(), [("https://git.example.com/team/repo.git".to_string(), "ada".to_string())]);
+    assert_eq!(*h.engine.save_calls.lock().unwrap(), [true], "the operation had succeeded");
     assert!(h.flow.take_warnings().is_empty());
 }
 
@@ -539,14 +606,38 @@ async fn a_sign_in_is_saved_after_the_server_accepted_it_and_not_before(cx: &mut
 async fn a_sign_in_the_server_refused_or_that_was_not_ticked_is_not_saved(cx: &mut TestAppContext) {
     // ticked, but the operation does not succeed with it
     let h = harness(cx, true);
+    *h.engine.not_accepted.lock().unwrap() = true;
     let error = sign_in_then(cx, &h, true, || Err(anyhow::anyhow!("The remote is gone."))).await.unwrap_err();
     assert!(error.to_string().contains("gone"));
     assert!(h.engine.saved().is_empty(), "nothing is saved for a sign-in that never worked");
-    assert_eq!(h.engine.events(), ["apply credentials"]);
+    // the engine was asked, said the server never accepted it, and the person is told
+    assert_eq!(h.engine.events(), ["apply credentials", "save"]);
+    assert_eq!(h.flow.take_warnings().len(), 1);
     // not ticked
     let h = harness(cx, true);
     sign_in_then(cx, &h, false, || Ok(1)).await.unwrap();
     assert!(h.engine.saved().is_empty());
+    assert_eq!(h.engine.events(), ["apply credentials"]);
+}
+
+/// R4 (low): the Save tick was lost without a word when the operation then failed for another reason, such as a rejected
+/// push, although the server had accepted the sign-in.
+#[gpui::test]
+async fn a_sign_in_the_server_accepted_is_saved_although_the_operation_then_failed_for_another_reason(
+    cx: &mut TestAppContext,
+) {
+    let h = harness(cx, true);
+    let error =
+        sign_in_then(cx, &h, true, || Err(anyhow::anyhow!("remote: pre-receive hook declined"))).await.unwrap_err();
+    assert!(error.to_string().contains("declined"));
+    // the engine decides: the flow tells it the operation had failed, and it saves only a sign-in a request got a success for
+    assert_eq!(*h.engine.save_calls.lock().unwrap(), [false]);
+    assert_eq!(h.engine.events(), ["apply credentials", "save"]);
+    assert_eq!(h.engine.saved(), [("https://git.example.com/team/repo.git".to_string(), "ada".to_string())]);
+    assert!(h.flow.take_warnings().is_empty());
+    // not ticked: nothing is asked of the engine
+    let h = harness(cx, true);
+    sign_in_then(cx, &h, false, || Err(anyhow::anyhow!("declined"))).await.unwrap_err();
     assert_eq!(h.engine.events(), ["apply credentials"]);
 }
 
@@ -765,6 +856,7 @@ async fn the_windows_account_dialog_names_the_scheme_host_and_port(cx: &mut Test
         WindowsAccountDialog::new(WindowsAccountPrompt {
             host: "tfs.example.com".into(),
             origin: "http://tfs.example.com:8080".into(),
+            password: None,
         })
     });
     dialog.read_with(cx, |dialog, _| {

@@ -184,7 +184,7 @@ impl ConfigEdit {
     pub fn begin(common_directory: &Path, operation: &str) -> Result<ConfigEdit> {
         let path = common_directory.join("config");
         let lock = common_directory.join("config.lock");
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+        match super::lock_file::create_exclusive(&lock) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(super::lock_error(operation, "config.lock"));

@@ -132,3 +132,45 @@ fn a_clone_without_such_attributes_has_no_notice() {
     let (_, notes) = git.clone_repository_noticing(&path_text(&remote), &ours, None, &Cancel::new(), None).unwrap();
     assert!(notes.is_empty(), "{notes:?}");
 }
+
+/// R1: a file `A` and a file `a/victim.txt` in one repository. On a disk that ignores capitals only one of them can
+/// be in the working folder; the notice says so (Git's clone warns), and nothing outside the clone is touched. On a disk
+/// that keeps capitals both are there and nothing is said.
+#[test]
+fn paths_that_collide_in_capitals_are_named() {
+    let sandbox = Sandbox::new("clone_collision");
+    let remote = sandbox.path(&["remote.git"]);
+    run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+    let seed = sandbox.init("seed");
+    run(&seed, &["config", "core.autocrlf", "false"]);
+    sandbox.write(&seed, "other.txt", "o\n");
+    let id = {
+        let output = std::process::Command::new(common::git_executable())
+            .current_dir(&seed)
+            .args(["hash-object", "-w", "other.txt"])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    for path in ["A", "a/victim.txt"] {
+        run(&seed, &["update-index", "--add", "--cacheinfo", &format!("100644,{id},{path}")]);
+    }
+    run(&seed, &["commit", "--quiet", "-m", "collide", "--no-verify"]);
+    run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    run(&seed, &["push", "--quiet", "origin", "main"]);
+    let outside = sandbox.write(&sandbox.root, "outside.txt", "mine\n");
+    let ours = sandbox.path(&["engine"]);
+    let (_, notes) =
+        native().clone_repository_noticing(&path_text(&remote), &ours, None, &Cancel::new(), None).unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"mine\n");
+    let names: Vec<String> =
+        std::fs::read_dir(&ours).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let both = names.iter().any(|n| n == "A") && names.iter().any(|n| n == "a");
+    let all = notes.join("\n");
+    if both {
+        assert!(!all.contains("capitals"), "{all}");
+    } else {
+        assert!(all.contains("differ only in capitals") && all.contains("(A, a/victim.txt)"), "{all}");
+        assert!(all.contains("a/victim.txt"), "{all}");
+    }
+}

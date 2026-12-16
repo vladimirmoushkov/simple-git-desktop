@@ -44,6 +44,7 @@ mod network_conn;
 mod network_error;
 mod network_native;
 mod network_policy;
+mod network_stage;
 mod network_refs;
 mod network_ssh;
 pub mod operations;
@@ -63,7 +64,11 @@ mod stamp;
 mod startup;
 mod stash;
 mod state;
+mod submodule_add;
+mod submodule_clone;
+mod submodule_config;
 mod submodule_details;
+mod submodule_native;
 mod submodule_update;
 mod submodules;
 mod sync_commits;
@@ -110,9 +115,13 @@ pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, Speed
 pub use startup::{StartupRead, StartupResult, start_read};
 pub use stash::STASH_LIST_CHANGED;
 pub use submodule_details::parse_declarations;
+#[doc(hidden)]
+pub use submodule_update::allow_unreviewed_submodule_writes;
 pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
 pub use sync_commits::SYNC_COMMIT_LIMIT;
-pub use transport::{AuthenticationProfiles, GitAuthentication, GitAuthenticationKind, url_scheme_and_host};
+pub use transport::{
+    AuthenticationProfiles, GitAuthentication, GitAuthenticationKind, address_has_no_host, url_scheme_and_host,
+};
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;

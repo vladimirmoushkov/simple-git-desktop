@@ -20,7 +20,7 @@ pub trait SignInEngine: Send + Sync {
     /// after the operation it was typed for succeeded. `Ok(Some(text))` is a notice (nothing could be written, the
     /// sign-in is kept until the app closes); an `Err` is a failed save, which the caller shows as a notice and never
     /// as a failed operation.
-    fn save_accepted(&self, url: &str, username: &str) -> anyhow::Result<Option<String>>;
+    fn save_accepted(&self, url: &str, username: &str, operation_succeeded: bool) -> anyhow::Result<Option<String>>;
 
     /// Takes back an approval of the Windows account (`origin` as `WindowsAccountPrompt::origin`): the person removed
     /// it in Settings, and it must stop working in the running app, not only after a restart.
@@ -72,9 +72,13 @@ mod fake {
         pub warning: Mutex<Option<String>>,
         /// The sign-ins `save_accepted` was asked to save: (address, user name).
         pub saved: Mutex<Vec<(String, String)>>,
+        /// For every `save_accepted` call, whether the operation had succeeded.
+        pub save_calls: Mutex<Vec<bool>>,
         /// Makes `save_accepted` fail with this text, or come back with it as a notice (`save_notice`).
         pub save_error: Mutex<Option<String>>,
         pub save_notice: Mutex<Option<String>>,
+        /// Makes `save_accepted` say the server never accepted the sign-in: nothing is saved, the notice is returned.
+        pub not_accepted: Mutex<bool>,
         /// What the person took back in Settings: `windows:<origin>` and `certificate:<host>:<port>`.
         pub forgotten: Mutex<Vec<String>>,
         /// Every call, in order, for tests that check what happens before what.
@@ -143,10 +147,19 @@ mod fake {
             Ok(self.warning.lock().expect("not poisoned").clone())
         }
 
-        fn save_accepted(&self, url: &str, username: &str) -> anyhow::Result<Option<String>> {
+        fn save_accepted(
+            &self,
+            url: &str,
+            username: &str,
+            operation_succeeded: bool,
+        ) -> anyhow::Result<Option<String>> {
             self.events.lock().expect("not poisoned").push("save".to_string());
+            self.save_calls.lock().expect("not poisoned").push(operation_succeeded);
             if let Some(text) = self.save_error.lock().expect("not poisoned").clone() {
                 anyhow::bail!(text);
+            }
+            if *self.not_accepted.lock().expect("not poisoned") {
+                return Ok(Some("The sign-in was not saved: the server did not accept it in this operation.".into()));
             }
             self.saved.lock().expect("not poisoned").push((url.to_string(), username.to_string()));
             Ok(self.save_notice.lock().expect("not poisoned").clone())

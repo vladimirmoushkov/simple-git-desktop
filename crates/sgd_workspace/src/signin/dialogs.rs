@@ -430,6 +430,10 @@ impl WindowsAccountDialog {
         let shown = prompt.origin.strip_prefix("https://").unwrap_or(&prompt.origin).to_string();
         let mut state = DialogState::new(format!("Sign in to {shown} with your Windows account?"));
         state.primary_text = "Sign in".into();
+        // NTLM also takes a name and password: a third button for that
+        if prompt.password.is_some() {
+            state.secondary_text = Some("Use a name and password".into());
+        }
         state.initial_focus_cancel = true;
         state.width = 480.0;
         Self { state, prompt }
@@ -437,6 +441,11 @@ impl WindowsAccountDialog {
 
     pub fn host(&self) -> &str {
         &self.prompt.host
+    }
+
+    /// The person chose a name and password instead of the Windows account.
+    pub fn wants_password(&self) -> bool {
+        self.state.chose_secondary()
     }
 
     pub fn message(&self) -> SharedString {

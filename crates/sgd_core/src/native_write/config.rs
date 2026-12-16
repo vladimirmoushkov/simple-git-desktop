@@ -67,10 +67,7 @@ fn open(path: &std::path::Path, create: bool) -> Result<Option<Config>> {
             std::fs::create_dir_all(parent).map_err(|e| git_error(format!("fatal: {e}"), 128))?;
         }
         // An empty file: libgit2 opens a file that exists; the lock-and-rename write then fills it.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+        super::lock_file::create_exclusive(path)
             .map(drop)
             .or_else(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })
             .map_err(|e| git_error(format!("fatal: {e}"), 128))?;

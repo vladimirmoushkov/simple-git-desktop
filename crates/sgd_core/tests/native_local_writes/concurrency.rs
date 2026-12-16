@@ -172,19 +172,71 @@ fn case_folding_is_ascii_only_and_scales() {
     let listing = git_ok(dir, &["-c", "core.quotepath=false", "ls-files"]);
     assert!(listing.lines().any(|l| l == "Docs/Readme.txt"), "{listing}");
     assert_eq!(listing.lines().count(), 3, "{listing}");
-    // many new paths in a big index: lookups are by table, not by scanning
+    // new files in folders spelled differently take the index's spelling of the folder
     let mut txn = IndexTxn::begin(dir, "test").unwrap();
-    for i in 0..3000 {
-        write(dir, &format!("bulk/f{i}.txt"), "b\n");
-    }
-    let started = Instant::now();
-    for i in 0..3000 {
-        txn.stage(&format!("bulk/f{i}.txt")).unwrap();
-    }
-    let elapsed = started.elapsed();
-    evidence("ignorecase staging", format!("3000 new paths in {elapsed:?}"));
-    assert!(elapsed < Duration::from_secs(60), "{elapsed:?}");
+    write(dir, "docs/more.txt", "m\n");
+    txn.stage("DOCS/more.txt").unwrap();
     txn.commit().unwrap();
+    let listing = git_ok(dir, &["-c", "core.quotepath=false", "ls-files"]);
+    assert!(listing.lines().any(|l| l == "Docs/more.txt" || l == "docs/more.txt"), "{listing}");
+}
+
+/// Names an index holds, made without files: libgit2's `add_path` reads and hashes a file (2.5 to 5 ms on Windows
+/// whatever we do, about what `git add` takes), which says nothing about how a name is looked up.
+fn index_with_paths(dir: &std::path::Path, count: usize) {
+    let repo = git2::Repository::open(dir).unwrap();
+    let empty = repo.blob(b"").unwrap();
+    let mut index = repo.index().unwrap();
+    for i in 0..count {
+        let path = format!("bulk/f{i}.txt");
+        let entry = git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: empty,
+            flags: 0,
+            flags_extended: 0,
+            path: path.into_bytes(),
+        };
+        index.add(&entry).unwrap();
+    }
+    index.write().unwrap();
+}
+
+/// Looking a name up costs the same in a big index as in a small one: the case-folding tables are hashed, not scanned.
+#[test]
+fn case_folding_lookups_do_not_scan_the_index() {
+    let sb = Sandbox::new("conc_fold_scale");
+    let (small, big) = (1_000usize, 10_000usize);
+    let mut per_name = Vec::new();
+    for count in [small, big] {
+        let pair = Pair::empty(&sb);
+        let dir = &pair.native;
+        git_ok(dir, &["config", "core.ignorecase", "true"]);
+        index_with_paths(dir, count);
+        // the fastest of a few runs: a loaded machine slows runs, it does not speed one up
+        let mut best = Duration::MAX;
+        for _ in 0..5 {
+            let mut txn = IndexTxn::begin(dir, "test").unwrap();
+            let started = Instant::now();
+            for i in 0..1_000 {
+                // an upper-case spelling of a name in the index: found through the table
+                txn.stage_delete(&format!("BULK/F{}.TXT", (i * 7) % count)).unwrap();
+            }
+            best = best.min(started.elapsed());
+            drop(txn);
+        }
+        evidence("ignorecase lookups", format!("1000 names in an index of {count}: {best:?}"));
+        per_name.push(best);
+    }
+    // 10 times the entries: a scan makes a lookup 10 times slower, a table does not (the removals shift entries, which
+    // costs a little more in a big index)
+    assert!(per_name[1] < per_name[0] * 6 + Duration::from_millis(20), "{per_name:?}");
 }
 
 #[test]

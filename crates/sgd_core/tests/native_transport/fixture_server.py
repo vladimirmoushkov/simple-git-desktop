@@ -10,8 +10,10 @@ Modes
   negotiate   every request gets `401` with `WWW-Authenticate: Negotiate`; an NTLM negotiate message (type 1) gets
               the challenge (type 2) with it. The log shows `msg=<type>` for an NTLM message in the request.
   basic       every request gets `401` with `WWW-Authenticate: Basic`, then the connection is closed.
-  redirect    every request gets a `301` to --to (an absolute address; `{path}` is replaced by the request's path and
+  redirect    (with --cert/--key: over TLS) every request gets a `301` to --to (an absolute address; `{path}` is replaced by the request's path and
               query), or to the bytes of --to-hex (any text, sent as it is).
+  authstatus  a request with no `Authorization` header gets `401` + `WWW-Authenticate: Basic`; one that carries it gets
+              the status --status (500, 403, ...), or, with --status 0, the connection is dropped without an answer.
   silent      accepts connections and never answers.
   certswap    TLS; a connection is served with the first --cert/--key pair until a request was answered, and
               with the next pair after each answered request (the last one stays); every request
@@ -116,6 +118,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
+        elif mode == "authstatus":
+            if not auth:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="sgd g2"')
+            elif ARGS.status == 0:
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            else:
+                self.send_response(ARGS.status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif mode == "redirect":
             if ARGS.to_hex is not None:
                 target = bytes.fromhex(ARGS.to_hex).decode("latin-1")
@@ -194,6 +211,7 @@ def main():
     p.add_argument("--log", required=True)
     p.add_argument("--to")
     p.add_argument("--to-hex", dest="to_hex")
+    p.add_argument("--status", type=int, default=500)
     p.add_argument("--cert", action="append", default=[])
     p.add_argument("--key", action="append", default=[])
     ARGS = p.parse_args()
@@ -212,6 +230,11 @@ def main():
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(cert, key)
             server.contexts.append(context)
+    if ARGS.mode == "redirect" and ARGS.cert:
+        # HTTPS: the handshake happens on the first read, in the handler's thread, so a failing client never blocks accept
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(ARGS.cert[0], ARGS.key[0])
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     print(f"READY {server.server_address[1]}", flush=True)
     try:
         server.serve_forever()

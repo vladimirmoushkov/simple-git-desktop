@@ -309,6 +309,15 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
             over!(WindowsAccountDialog::new(WindowsAccountPrompt {
                 host: "tfs.internal.example.com".into(),
                 origin: "https://tfs.internal.example.com".into(),
+                // an NTLM server: a third button for a name and password
+                password: Some(CredentialsPrompt {
+                    url: "https://tfs.internal.example.com/team/repo.git".into(),
+                    host: "tfs.internal.example.com".into(),
+                    username: None,
+                    reason: CredentialsReason::NothingStored,
+                    saved_refused: false,
+                    username_locked: false,
+                }),
             }))
         }
         "signin-certificate" => over!(CertificateDialog::new(CertificatePrompt {

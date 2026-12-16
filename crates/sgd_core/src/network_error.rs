@@ -31,6 +31,9 @@ pub struct NeedsSignIn {
     /// The address itself names the user: only that account can sign in, so the user name is not for the person to
     /// change (a sign-in of another name would never be offered).
     pub username_locked: bool,
+    /// The server also takes a user name and password (NTLM does, besides the Windows account): a question about the
+    /// Windows account can offer that too.
+    pub password_allowed: bool,
 }
 
 impl std::fmt::Display for NeedsSignIn {

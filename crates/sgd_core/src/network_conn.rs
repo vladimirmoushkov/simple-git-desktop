@@ -44,12 +44,31 @@ pub(crate) fn home_directory(git: &Git) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SshMethod {
     Agent,
-    Key { private: PathBuf, public: Option<PathBuf> },
+    /// `IdentityFile key.pub` (or `IdentityFile key` with only `key.pub` beside it) when the private half is not a file:
+    /// OpenSSH offers the agent key that matches the public file, and so do we (`Cred::ssh_key_from_agent_matching`).
+    /// A public file that cannot be read is refused by name, never answered with the whole agent.
+    AgentKey {
+        public: PathBuf,
+    },
+    /// The agent's key for an `IdentityFile` that is a file, whose public half is known (the `.pub` beside it or the
+    /// header of an `openssh-key-v1` file): OpenSSH offers the agent's key before it asks for the file's passphrase. An
+    /// agent that does not hold it costs nothing, and is passed over without a message; it does not count as a try.
+    AgentKeyOf {
+        private: PathBuf,
+        blob: String,
+    },
+    Key {
+        private: PathBuf,
+        public: Option<PathBuf>,
+    },
 }
 
-/// The agent and the key files to try when the person chose nothing: the configured `IdentityFile`s that exist, and, only
-/// when no `IdentityFile` is configured at all, the default keys (OpenSSH tries no default key once one is configured).
-/// A configured key comes before the agent's keys, the default ones after them; `IdentitiesOnly` leaves the agent out.
+/// The agent and the key files to try when the person chose nothing: the configured `IdentityFile`s, in the order of their
+/// lines, and, only when no `IdentityFile` is configured at all, the default keys (OpenSSH tries no default key once one
+/// is configured). An `IdentityFile` is a private key file (used when it exists), or a public key file (`x.pub`, or `x`
+/// with only `x.pub` beside it) whose private half the agent holds: then the agent's key with that public half.
+/// A configured key comes before the agent's other keys, the default ones after them; `IdentitiesOnly` leaves the rest of
+/// the agent out.
 fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<SshMethod> {
     let key_of = |path: &Path| {
         let mut public = path.as_os_str().to_os_string();
@@ -59,42 +78,159 @@ fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<Ss
     };
     let only = ssh.is_some_and(|ssh| ssh.identities_only);
     let configured = ssh.is_some_and(|ssh| ssh.identity_configured);
-    // `IdentityFile key.pub` names a public key: the private half is in the agent (or in the file next to it, which is
-    // used when it exists). It is no private key file itself.
-    let mut via_agent = false;
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut identities: Vec<SshMethod> = Vec::new();
+    let mut add = |method: SshMethod, list: &mut Vec<SshMethod>| {
+        if !list.contains(&method) {
+            list.push(method);
+        }
+    };
+    // a configured key file: the agent's key with its public half first, when that is known
+    let add_file_key = |path: &Path, list: &mut Vec<SshMethod>| {
+        let key = key_of(path);
+        if list.contains(&key) {
+            return;
+        }
+        let source = match &key {
+            SshMethod::Key { public: Some(public), .. } => public.clone(),
+            _ => path.to_path_buf(),
+        };
+        if let Ok(blob) = agent_key_of_public_file(&source).or_else(|_| agent_key_of_public_file(path)) {
+            list.push(SshMethod::AgentKeyOf { private: path.to_path_buf(), blob });
+        }
+        list.push(key);
+    };
     for path in ssh.iter().flat_map(|ssh| ssh.identity_files.iter()) {
         let is_public = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pub"));
         if is_public {
-            via_agent = true;
             let private = path.with_extension("");
-            if private.is_file() && !files.contains(&private) {
-                files.push(private);
+            if private.is_file() {
+                add_file_key(&private, &mut identities);
+            } else {
+                // only the agent can hold the private half
+                add(SshMethod::AgentKey { public: path.clone() }, &mut identities);
             }
-        } else if path.is_file() && !files.contains(path) {
-            files.push(path.clone());
+        } else if path.is_file() {
+            add_file_key(path, &mut identities);
+        } else {
+            // OpenSSH also takes `key.pub` for an `IdentityFile key` that is no file: the agent holds the private half
+            let mut public = path.as_os_str().to_os_string();
+            public.push(".pub");
+            let public = PathBuf::from(public);
+            if public.is_file() {
+                add(SshMethod::AgentKey { public }, &mut identities);
+            }
         }
     }
+    let mut defaults: Vec<SshMethod> = Vec::new();
     if !configured && let Some(home) = home {
         for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
             let path = home.join(".ssh").join(name);
-            if path.is_file() && !files.contains(&path) {
-                files.push(path);
+            if path.is_file() {
+                add(key_of(&path), &mut defaults);
             }
         }
     }
     let mut methods = Vec::new();
-    let agent = !only || via_agent;
+    // With `IdentitiesOnly yes` OpenSSH offers only the keys named by IdentityFile, the agent's among them when it matches
+    // a `.pub` file: the rest of the agent is not offered then (its other keys could be another account's).
+    let agent = !only;
     if !configured && agent {
         methods.push(SshMethod::Agent);
     }
-    methods.extend(files.iter().map(|path| key_of(path)));
+    methods.extend(identities);
+    methods.extend(defaults);
     if configured && agent {
         methods.push(SshMethod::Agent);
     }
-    methods.truncate(MAXIMUM_SSH_TRIES);
-    methods
+    // the agent tries for a key file ask the server nothing when the agent lacks the key: they are not counted
+    let mut counted = 0;
+    let mut kept = Vec::new();
+    for method in methods {
+        if !matches!(method, SshMethod::AgentKeyOf { .. }) {
+            if counted == MAXIMUM_SSH_TRIES {
+                break;
+            }
+            counted += 1;
+        }
+        kept.push(method);
+    }
+    kept
 }
+
+/// What an agent needs to find the key of a public key file: the base64 text of its second field. The first field (the key
+/// type) must be the type the key itself names. Any problem is a sentence naming the file.
+pub(crate) fn agent_key_of_public_file(path: &Path) -> Result<String, String> {
+    use base64::Engine as _;
+    let name = path.display();
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) if bytes.len() <= 64 * 1024 => bytes,
+        Ok(_) => return Err(format!("The public key file {name} is larger than a public key can be.")),
+        Err(error) => return Err(format!("The public key file {name} cannot be read ({error}).")),
+    };
+    if bytes.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
+        return public_blob_of_private_header(&bytes)
+            .ok_or_else(|| format!("The key file {name} does not show its public key."));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| format!("The public key file {name} is not text."))?;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .ok_or_else(|| format!("The public key file {name} is empty."))?;
+    let mut fields = line.split_whitespace();
+    let (Some(kind), Some(blob)) = (fields.next(), fields.next()) else {
+        return Err(format!("The public key file {name} does not hold a key type and a key."));
+    };
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(blob)
+        .map_err(|_| format!("The key in the public key file {name} is not valid base64."))?;
+    // the blob starts with its own key type, as a length and text
+    let named = raw
+        .get(..4)
+        .map(|length| u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize)
+        .and_then(|length| raw.get(4..4 + length));
+    if named != Some(kind.as_bytes()) {
+        return Err(format!("The key in the public key file {name} is not a {kind} key."));
+    }
+    Ok(blob.to_string())
+}
+
+/// The public key in the unencrypted header of an `openssh-key-v1` private key file, as base64 (what a `.pub` file holds
+/// in its second field).
+fn public_blob_of_private_header(file: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    let text = std::str::from_utf8(file).ok()?;
+    let body: String =
+        text.lines().filter(|line| !line.starts_with("-----")).flat_map(|line| line.trim().chars()).collect();
+    let raw = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+    let mut rest = raw.strip_prefix(b"openssh-key-v1\0")?;
+    fn take<'a>(rest: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
+        let head = rest.get(..count)?;
+        *rest = &rest[count..];
+        Some(head)
+    }
+    fn string<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let length = u32::from_be_bytes(take(rest, 4)?.try_into().ok()?) as usize;
+        take(rest, length)
+    }
+    string(&mut rest)?; // cipher
+    string(&mut rest)?; // kdf
+    string(&mut rest)?; // kdf options
+    let keys = u32::from_be_bytes(take(&mut rest, 4)?.try_into().ok()?);
+    if keys == 0 {
+        return None;
+    }
+    let blob = string(&mut rest)?;
+    Some(base64::engine::general_purpose::STANDARD.encode(blob))
+}
+
+/// The start of libgit2's message when the agent holds none of the key a public key file names (patched
+/// `ssh_agent_auth`, `third_party/libgit2-sys/README.md`).
+const NO_AGENT_KEY: &str = "no key of the ssh agent matches";
+
+/// The start of libgit2's message when the agent could not be reached or listed (patched `ssh_agent_auth`): nothing was
+/// offered to the server.
+const AGENT_UNUSABLE: &str = "cannot use the ssh agent";
 
 /// The most key and agent tries of one connection. A server allows a handful (OpenSSH: six) before it hangs up.
 const MAXIMUM_SSH_TRIES: usize = 8;
@@ -112,6 +248,12 @@ struct LinkState {
     /// The key a passphrase was just used for (a wrong one shows up as a file error).
     last_key: RefCell<Option<(PathBuf, bool)>>,
     needs_passphrase: RefCell<Option<NeedsPassphrase>>,
+    /// The public key file whose agent key was offered last, until the next try shows whether the agent had it.
+    agent_key_offered: RefCell<Option<(PathBuf, Option<PathBuf>)>>,
+    /// Key files whose key the agent offered and the server refused: the file is not tried as well.
+    agent_keys_refused: RefCell<Vec<PathBuf>>,
+    /// Public key files none of whose keys the agent holds.
+    agent_keys_missing: RefCell<Vec<PathBuf>>,
     error: RefCell<Option<anyhow::Error>>,
     tried_http: RefCell<Vec<StoredCredential>>,
     /// A certificate the system did not vouch for, kept in case the connection fails because of it.
@@ -297,6 +439,9 @@ impl<'a> Link<'a> {
         *self.state.methods.borrow_mut() = None;
         self.state.tried_http.borrow_mut().clear();
         *self.state.needs_passphrase.borrow_mut() = None;
+        *self.state.agent_key_offered.borrow_mut() = None;
+        self.state.agent_keys_missing.borrow_mut().clear();
+        self.state.agent_keys_refused.borrow_mut().clear();
         *self.state.last_key.borrow_mut() = None;
         *self.state.error.borrow_mut() = None;
         self.state.pack_sent.set(false);
@@ -305,6 +450,14 @@ impl<'a> Link<'a> {
     /// A push has sent (or is sending) its pack: what it has to say from here on is "may have reached the remote".
     pub(crate) fn mark_pack_sent(&self) {
         self.state.pack_sent.set(true);
+        // the pack goes out only after the server accepted the request that asked for the push
+        self.confirm_sent();
+    }
+
+    /// The server answered with a success after it was given a sign-in (data came back, or the push goes on).
+    pub(crate) fn confirm_sent(&self) {
+        let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
+        self.network().confirm_sent(&url);
     }
 
     pub(crate) fn is_pack_sent(&self) -> bool {
@@ -409,6 +562,7 @@ impl<'a> Link<'a> {
             reason,
             saved_refused: reason == SignInReason::Rejected && self.refused_one_is_saved(url),
             username_locked: self.state.address_user.borrow().is_some(),
+            password_allowed: allowed.contains(CredentialType::USER_PASS_PLAINTEXT),
         };
         // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
         // session (it stays saved until the person decides what to do with it)
@@ -437,12 +591,18 @@ impl<'a> Link<'a> {
             };
             if let Some(candidate) = next {
                 self.state.tried_http.borrow_mut().push(candidate.clone());
+                self.network().note_sent(url, &candidate);
                 return Cred::userpass_plaintext(&candidate.username, &candidate.secret);
             }
         }
         if allowed.contains(CredentialType::DEFAULT) {
             if self.network().is_approved(url) {
                 return Cred::default();
+            }
+            // NTLM takes a name and password as well: after one was refused, the question is for a new one (the Windows
+            // account was not what the person chose); before that, the question about the account offers both.
+            if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) && refused_before {
+                return Err(refusal(SignInReason::Rejected));
             }
             return Err(refusal(SignInReason::WindowsAccountNotApproved));
         }
@@ -467,6 +627,17 @@ impl<'a> Link<'a> {
                 "the server accepts no key",
             ));
         }
+        if let Some((file, for_private)) = self.state.agent_key_offered.borrow_mut().take() {
+            // libgit2 keeps the message of the failed try until the next one starts: it says whether the agent had the key
+            let message = GitError::last_error(0).message().to_string();
+            let missing = message.starts_with(NO_AGENT_KEY) || message.starts_with(AGENT_UNUSABLE);
+            match (missing, for_private) {
+                (true, None) => self.state.agent_keys_missing.borrow_mut().push(file),
+                // the agent had the key of a key file and the server refused it: the file would be refused as well
+                (false, Some(private)) => self.state.agent_keys_refused.borrow_mut().push(private),
+                _ => {}
+            }
+        }
         let mut methods = self.state.methods.borrow_mut();
         let methods = methods.get_or_insert_with(|| self.ssh_methods());
         // libgit2 asks again after each refused try: every call offers the next method
@@ -477,7 +648,35 @@ impl<'a> Link<'a> {
                     *self.state.last_key.borrow_mut() = None;
                     return Cred::ssh_key_from_agent(&user);
                 }
+                SshMethod::AgentKey { public } => {
+                    let blob = match agent_key_of_public_file(&public) {
+                        Ok(blob) => blob,
+                        Err(reason) => {
+                            return Err(self.fail(
+                                refused(
+                                    "IdentityFile",
+                                    format!(
+                                        "{reason} The agent's keys were not offered instead, because another key could \
+                                         sign in as another account. Fix or remove the IdentityFile line."
+                                    ),
+                                ),
+                                "a public key file cannot be used",
+                            ));
+                        }
+                    };
+                    *self.state.last_key.borrow_mut() = None;
+                    *self.state.agent_key_offered.borrow_mut() = Some((public, None));
+                    return Cred::ssh_key_from_agent_matching(&user, &blob);
+                }
+                SshMethod::AgentKeyOf { private, blob } => {
+                    *self.state.last_key.borrow_mut() = None;
+                    *self.state.agent_key_offered.borrow_mut() = Some((private.clone(), Some(private)));
+                    return Cred::ssh_key_from_agent_matching(&user, &blob);
+                }
                 SshMethod::Key { private, public } => {
+                    if self.state.agent_keys_refused.borrow().contains(&private) {
+                        continue;
+                    }
                     if is_security_key(&private) {
                         return Err(self.fail(
                             refused(
@@ -529,8 +728,17 @@ impl<'a> Link<'a> {
                 }
             }
         }
+        let missing = self.state.agent_keys_missing.borrow().clone();
         let error: anyhow::Error = match self.state.needs_passphrase.borrow().clone() {
             Some(needs) => needs.into(),
+            None if !missing.is_empty() => refused(
+                "IdentityFile",
+                format!(
+                    "The SSH agent holds no key that matches {} (or it cannot be reached). Add the key to the agent (ssh-add), or name the private \
+                     key file in IdentityFile.",
+                    missing.iter().map(|file| file.display().to_string()).collect::<Vec<_>>().join(" or ")
+                ),
+            ),
             None => git_error(
                 format!(
                     "Permission denied: {} did not accept {}'s keys. Add the key to your SSH agent, or choose a key \
@@ -760,9 +968,15 @@ impl<'a> Link<'a> {
         if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
             if !self.is_ssh() {
                 let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
+                // the server's last answer was a refusal: what was sent last was not accepted
+                let sent_last = self.state.tried_http.borrow().last().cloned();
+                if let Some(last) = &sent_last {
+                    self.network().forget_sent(&url, last);
+                }
                 return NeedsSignIn {
                     saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&url),
                     username_locked: self.state.address_user.borrow().is_some(),
+                    password_allowed: false,
                     url,
                     host: self.host.clone(),
                     username: self
@@ -866,7 +1080,7 @@ mod tests {
     fn private_of(method: &SshMethod) -> Option<&Path> {
         match method {
             SshMethod::Key { private, .. } => Some(private),
-            SshMethod::Agent => None,
+            SshMethod::Agent | SshMethod::AgentKey { .. } | SshMethod::AgentKeyOf { .. } => None,
         }
     }
 
@@ -897,6 +1111,34 @@ mod tests {
         // IdentitiesOnly: no agent
         let only = SshSettings { identities_only: true, ..configured.clone() };
         assert_eq!(default_ssh_methods(Some(&only), Some(&home)).len(), 1);
+        // a public key file whose private half is in the agent: its key (not the whole agent) with IdentitiesOnly
+        let public = home.join(".ssh").join("work-agent.pub");
+        let only_public = SshSettings {
+            identity_files: vec![public.clone()],
+            identity_configured: true,
+            identities_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            default_ssh_methods(Some(&only_public), Some(&home)),
+            vec![SshMethod::AgentKey { public: public.clone() }],
+            "no agent, no default key"
+        );
+        let beside = SshSettings {
+            identity_files: vec![home.join(".ssh").join("work.pub")],
+            identity_configured: true,
+            identities_only: true,
+            ..Default::default()
+        };
+        let methods = default_ssh_methods(Some(&beside), Some(&home));
+        assert_eq!(methods.len(), 1, "{methods:?}");
+        assert_eq!(private_of(&methods[0]), Some(home.join(".ssh").join("work").as_path()));
+        // without IdentitiesOnly: the matching key first, then the rest of the agent
+        let loose = SshSettings { identities_only: false, ..only_public };
+        assert_eq!(
+            default_ssh_methods(Some(&loose), Some(&home)),
+            vec![SshMethod::AgentKey { public }, SshMethod::Agent]
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -917,6 +1159,119 @@ mod tests {
         let git = Git::native(Vec::new());
         git.set_credential_store(std::sync::Arc::new(Empty));
         git
+    }
+
+    /// R6 of the second recheck. A server that offers NTLM takes a name and password as well as the Windows account. Before
+    /// anything was tried, the question about the account says so; after a password was refused, the account that was not
+    /// chosen is not what is asked again.
+    #[test]
+    fn a_server_that_takes_a_password_and_the_windows_account_offers_both() {
+        let url = "https://example.test/r.git";
+        let git = engine();
+        let both = CredentialType::USER_PASS_PLAINTEXT | CredentialType::DEFAULT;
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, both).is_err());
+        let needed = typed_sign_in(&link);
+        assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved);
+        assert!(needed.password_allowed, "the question can offer a name and password");
+        // Negotiate alone takes no password
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, CredentialType::DEFAULT).is_err());
+        assert!(!typed_sign_in(&link).password_allowed);
+        // a typed password is sent first, and once refused the question is for another one
+        git.set_session_credential(url, "ann", "typed");
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, both).is_ok());
+        assert!(link.http_credentials(url, None, both).is_err());
+        assert_eq!(typed_sign_in(&link).reason, SignInReason::Rejected);
+    }
+
+    /// A sign-in store in memory that can be written (no test touches a real one).
+    #[derive(Debug, Default)]
+    struct Kept {
+        entries: std::sync::Mutex<Vec<(String, StoredCredential)>>,
+    }
+
+    impl crate::CredentialStore for Kept {
+        fn writable(&self) -> bool {
+            true
+        }
+
+        fn find(&self, service: &str) -> Result<Option<StoredCredential>, String> {
+            Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+            Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+        }
+
+        fn save(&self, service: &str, credential: &StoredCredential) -> Result<(), String> {
+            let mut entries = self.entries.lock().unwrap();
+            entries.retain(|(known, _)| known != service);
+            entries.push((service.to_string(), credential.clone()));
+            Ok(())
+        }
+    }
+
+    fn account(user: &str, secret: &str) -> StoredCredential {
+        StoredCredential { username: user.to_string(), secret: secret.to_string() }
+    }
+
+    /// R4 of the second recheck. "The operation succeeded" was taken for "the typed password was accepted": when the typed
+    /// password was refused and a saved account then got in (the second of the two tries before the dialog), the refused
+    /// password was saved over the old one. Only the sign-in the server accepted is saved.
+    #[test]
+    fn a_sign_in_another_account_got_in_with_is_not_taken_for_the_typed_one_that_was_refused() {
+        let url = "https://example.test/r.git";
+        let store = std::sync::Arc::new(Kept::default());
+        store.entries.lock().unwrap().push(("https://bob@example.test".into(), account("bob", "pw-bob")));
+        let git = Git::native(Vec::new());
+        git.set_credential_store(store.clone());
+        git.set_session_credential(url, "ann", "typed-and-refused");
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        // the server refuses ann (the typed one, sent first) and lets bob (saved) in
+        for _ in 0..2 {
+            assert!(link.http_credentials(url, None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
+        }
+        let sent: Vec<String> = link.state.tried_http.borrow().iter().map(|c| c.username.clone()).collect();
+        assert_eq!(sent, ["ann", "bob"]);
+        assert_eq!(git.save_session_sign_in(url, "ann", true).unwrap(), crate::SaveOutcome::NotAccepted);
+        assert!(
+            store.entries.lock().unwrap().iter().all(|(_, c)| c.username != "ann"),
+            "the refused password was saved"
+        );
+        assert_eq!(git.rejected_sign_ins().len(), 1, "ann stays refused");
+    }
+
+    /// The typed sign-in that the server accepted is saved; one the server refused at the end of the operation is not,
+    /// although the connection went on to another request.
+    #[test]
+    fn the_sign_in_the_server_accepted_is_saved_and_the_last_refused_one_is_not() {
+        let url = "https://example.test/r.git";
+        let store = std::sync::Arc::new(Kept::default());
+        let git = Git::native(Vec::new());
+        git.set_credential_store(store.clone());
+        git.set_session_credential(url, "ann", "typed");
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
+        assert_eq!(git.save_session_sign_in(url, "ann", true).unwrap(), crate::SaveOutcome::Saved);
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        // the server refused it on the next request and gave up: nothing is saved for a later attempt
+        let git = Git::native(Vec::new());
+        git.set_credential_store(std::sync::Arc::new(Kept::default()));
+        git.set_session_credential(url, "ann", "typed");
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
+        let refused =
+            link.map_error(git2::Error::new(git2::ErrorCode::Auth, git2::ErrorClass::Http, "authentication required"));
+        assert!(crate::needs_sign_in(&refused).is_some());
+        assert_eq!(git.save_session_sign_in(url, "ann", true).unwrap(), crate::SaveOutcome::NotAccepted);
     }
 
     fn typed_sign_in(link: &Link<'_>) -> NeedsSignIn {
@@ -1023,30 +1378,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// `IdentityFile key.pub` names a public key whose private half is in the agent: it is not a private key file.
+    /// `IdentityFile key.pub` names a public key whose private half is in the agent: it is not a private key file. The
+    /// agent's key with that public half is offered, in the order of the IdentityFile lines; with `IdentitiesOnly yes`
+    /// nothing else of the agent is.
     #[test]
-    fn an_identity_file_that_is_a_public_key_means_the_agent() {
-        let home = key_home("public", &["agent_key.pub", "with_private", "with_private.pub"]);
-        let public = SshSettings {
-            identity_files: vec![home.join(".ssh").join("agent_key.pub")],
+    fn an_identity_file_that_is_a_public_key_means_that_key_of_the_agent() {
+        let home = key_home("public", &["a.pub", "b.pub", "with_private", "with_private.pub", "bare.pub", "plain"]);
+        let ssh = home.join(".ssh");
+        let settings = |files: Vec<PathBuf>, only: bool| SshSettings {
+            identity_files: files,
             identity_configured: true,
-            identities_only: true,
+            identities_only: only,
             ..Default::default()
         };
+        // two agent keys and a key file, in the order of the lines; IdentitiesOnly offers just those
+        let lines = vec![ssh.join("b.pub"), ssh.join("plain"), ssh.join("a.pub")];
         assert_eq!(
-            default_ssh_methods(Some(&public), Some(&home)),
-            vec![SshMethod::Agent],
-            "no key file, only the agent"
+            default_ssh_methods(Some(&settings(lines.clone(), true)), Some(&home)),
+            vec![
+                SshMethod::AgentKey { public: ssh.join("b.pub") },
+                SshMethod::Key { private: ssh.join("plain"), public: None },
+                SshMethod::AgentKey { public: ssh.join("a.pub") },
+            ]
         );
-        let both = SshSettings {
-            identity_files: vec![home.join(".ssh").join("with_private.pub")],
-            identity_configured: true,
-            ..Default::default()
-        };
-        let methods = default_ssh_methods(Some(&both), Some(&home));
-        assert_eq!(private_of(&methods[0]), Some(home.join(".ssh").join("with_private").as_path()));
-        assert_eq!(methods[1], SshMethod::Agent);
+        // without IdentitiesOnly the rest of the agent follows
+        let loose = default_ssh_methods(Some(&settings(lines, false)), Some(&home));
+        assert_eq!(loose.len(), 4);
+        assert_eq!(loose[3], SshMethod::Agent);
+        assert_eq!(loose[0], SshMethod::AgentKey { public: ssh.join("b.pub") });
+        // `IdentityFile bare` with only bare.pub beside it (OpenSSH matches the agent's key then)
+        let named = default_ssh_methods(Some(&settings(vec![ssh.join("bare")], true)), Some(&home));
+        assert_eq!(named, vec![SshMethod::AgentKey { public: ssh.join("bare.pub") }]);
+        // with the private file beside the public one: that file
+        let both = default_ssh_methods(Some(&settings(vec![ssh.join("with_private.pub")], true)), Some(&home));
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert_eq!(private_of(&both[0]), Some(ssh.join("with_private").as_path()));
+        // a public key file that cannot be read or parsed is refused by name, and the agent is not offered instead
+        let git = engine();
+        let cancel = Cancel::new();
+        let config = git2::Config::new().unwrap();
+        let link = Link::new(&git, &config, "ssh://git@example.test/r.git", None, &cancel).unwrap();
+        *link.state.methods.borrow_mut() =
+            Some(vec![SshMethod::AgentKey { public: ssh.join("a.pub") }, SshMethod::Agent]);
+        assert!(link.ssh_credentials(Some("git"), CredentialType::SSH_KEY).is_err());
+        let error = link.state.error.borrow_mut().take().unwrap();
+        let refusal = crate::network_refused(&error).expect("refused by name");
+        assert_eq!(refusal.setting, "IdentityFile");
+        assert!(refusal.message.contains("a.pub") && refusal.message.contains("does not hold"), "{}", refusal.message);
+        assert_eq!(link.state.ssh_next.get(), 1, "the whole agent was not tried after it");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The agent is asked for the key the file names: the second field of a public key file, checked against the key
+    /// type it names (a certificate or a damaged key is not offered under another name).
+    #[test]
+    fn a_public_key_file_is_read_into_what_the_agent_matches() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("simplegit-pubkey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut blob = Vec::new();
+        for part in [b"ssh-ed25519".as_slice(), &[7u8; 32]] {
+            blob.extend((part.len() as u32).to_be_bytes());
+            blob.extend(part);
+        }
+        let text = base64::engine::general_purpose::STANDARD.encode(&blob);
+        let good = dir.join("good.pub");
+        std::fs::write(&good, format!("# a comment\nssh-ed25519 {text} ann@example.com\n")).unwrap();
+        assert_eq!(agent_key_of_public_file(&good), Ok(text.clone()));
+        let problem = |name: &str, content: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            let message = agent_key_of_public_file(&path).unwrap_err();
+            assert!(message.contains(name), "the file is named: {message}");
+            message
+        };
+        assert!(problem("empty.pub", "\n# nothing\n").contains("empty"));
+        assert!(problem("short.pub", "ssh-ed25519\n").contains("key type and a key"));
+        assert!(problem("base.pub", "ssh-ed25519 !!!!\n").contains("base64"));
+        assert!(problem("kind.pub", &format!("ssh-rsa {text} x\n")).contains("not a ssh-rsa key"));
+        let message = agent_key_of_public_file(&dir.join("absent.pub")).unwrap_err();
+        assert!(message.contains("absent.pub") && message.contains("cannot be read"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -337,18 +337,31 @@ fn a_cherry_pick_in_progress_and_the_history_of_another_branch_ask_for_no_git_pr
     assert_eq!(error_text(&harness, cx), None);
 }
 
-/// A failed read of the cherry-pick in progress is shown, not swallowed (the commit being picked is in a character set
-/// the built-in engine does not convert).
+/// The commit being picked is in a character set the built-in engine does not convert. History's rule for such a commit
+/// (D10) holds for the banner too: it is shown with its text as it is, and its subject carries the note that the text
+/// could not be read exactly; nothing is swallowed and nothing is refused.
 #[gpui::test]
-fn a_cherry_pick_that_cannot_be_read_says_so(cx: &mut TestAppContext) {
+fn a_cherry_pick_in_a_character_set_that_is_not_converted_is_shown_with_the_note(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("git_missing_pick_encoding");
     let checkout = stopped_cherry_pick(&sandbox, Some("Shift_JIS"));
     let folder = Sandbox::new("git_missing_pick_encoding_start");
     let git = native(&folder);
     let harness = Harness::start(cx, git.clone(), Some(&checkout), None, Rc::new(folder), |_: &mut AppSettings| {});
-    assert!(common::pump(cx, |cx| harness.operations.read_with(cx, |o, _| o.has_error())), "no error was shown");
-    let text = error_text(&harness, cx).unwrap_or_default();
-    assert!(text.contains("cherry-pick"), "{text}");
-    assert!(text.contains("character set"), "{text}");
+    let banner = harness.shell.read_with(cx, |shell, _| shell.cherry_pick().clone());
+    assert!(
+        common::pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible())),
+        "the banner of the stopped cherry-pick did not show ({:?})",
+        error_text(&harness, cx)
+    );
+    let subject = banner
+        .read_with(cx, |banner, _| banner.state().and_then(|state| state.current.as_ref().map(|c| c.subject.clone())))
+        .expect("the commit being picked is shown");
+    assert!(subject.contains("Shift_JIS"), "{subject}");
+    assert!(subject.contains("replacement characters"), "{subject}");
+    // the note also reaches the line the banner shows
+    let steps = banner.read_with(cx, |banner, _| banner.steps());
+    let stopped = steps.iter().find(|step| step.is_stopped()).expect("the stopped step");
+    assert!(stopped.text.contains("Shift_JIS"), "{}", stopped.text);
+    assert_eq!(error_text(&harness, cx), None);
     assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }

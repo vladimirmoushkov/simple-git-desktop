@@ -537,7 +537,9 @@ impl ShellViewModel {
             move |label: &'static str, launcher: Arc<dyn ShellLauncher>, work: LaunchWork, cx: &mut gpui::App| {
                 let operations = operations.clone();
                 cx.spawn(async move |cx| {
-                    let result = cx.background_spawn(async move { work(launcher.as_ref()) }).await;
+                    let result = cx
+                        .background_spawn(crate::threading::caught_into(async move { work(launcher.as_ref()) }))
+                        .await;
                     if let Err(error) = result {
                         let error = OperationError::from_text(error.message(), Some(label));
                         operations.update(cx, |tracker, cx| tracker.report_error(error, cx)).ok();

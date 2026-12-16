@@ -515,7 +515,9 @@ impl StashWorkflow {
         self.files_operation = operation;
         let (git, location, entry) = (session.git.clone(), session.location.clone(), item.entry.clone());
         self.files_task = Some(cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move { git.stash_changes(&location, &entry).map(Arc::new) });
+            let read = cx.background_spawn(crate::threading::guarded_read(async move {
+                git.stash_changes(&location, &entry).map(Arc::new)
+            }));
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
@@ -641,7 +643,9 @@ impl StashWorkflow {
         self.reading = true;
         self.read_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { if location.is_bare { Ok(Vec::new()) } else { git.stashes(&location) } })
+                .background_spawn(crate::threading::guarded_read(async move {
+                    if location.is_bare { Ok(Vec::new()) } else { git.stashes(&location) }
+                }))
                 .await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
@@ -658,8 +662,17 @@ impl StashWorkflow {
                         this.items_repository = Some(repository);
                         this.apply(entries, &session, cx);
                     }
-                    // The previous list stays; the next refresh asks again. A background read does not raise an error.
-                    Err(error) => log::warn!("reading the stashes failed: {error:#}"),
+                    // The previous list stays; the next refresh asks again. A background read does not raise an error,
+                    // except a panic: that is a fault of the app, and an empty list at open would say "no stashes".
+                    Err(error) => {
+                        if let Some(internal) = error.downcast_ref::<crate::threading::InternalError>() {
+                            this.operations.update(cx, |tracker, cx| {
+                                tracker.report_error(internal.operation_error(Some("Reading the stashes")), cx)
+                            });
+                        } else {
+                            log::warn!("reading the stashes failed: {error:#}");
+                        }
+                    }
                 }
             })
             .ok();

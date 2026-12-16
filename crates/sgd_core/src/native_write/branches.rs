@@ -42,13 +42,15 @@ use super::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
 use super::head::{HeadLock, LogEntry, now_line};
 use super::hooks::{HookSet, Strength};
 use super::identity::{self, Ident};
-use super::index_txn::{IndexTxn, Settings};
+use super::index_txn::IndexTxn;
+use super::lock_owner::SwitchOwner;
 use super::refs::{self, HeadState};
-use super::worktree_guard;
+use super::worktree_guard::{self, MoveRequest, Wording};
+use super::worktree_writer;
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
-use git2::{ErrorCode, Oid, Repository};
+use git2::{Oid, Repository};
 use std::path::{Path, PathBuf};
 
 const BRANCH_HOOKS: [&str; 3] = ["reference-transaction", "post-checkout", "post-index-change"];
@@ -88,7 +90,7 @@ fn symbolic_line(new_branch: &str) -> Vec<u8> {
 // ------------------------------------------------------------------------------------------ reference-transaction
 
 /// `prepared` for one ref update. A hook that refuses stops the operation (and gets `aborted`).
-fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
+pub(super) fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
     if let Err(error) =
         hooks.run("reference-transaction", &["prepared".into()], Some(line), &[], Strength::Aborts, cancel)
     {
@@ -99,7 +101,7 @@ fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
 }
 
 /// `committed` or `aborted`; these only report.
-fn ended(hooks: &mut HookSet, state: &str, line: &[u8]) {
+pub(super) fn ended(hooks: &mut HookSet, state: &str, line: &[u8]) {
     let _ = hooks.run("reference-transaction", &[state.into()], Some(line), &[], Strength::Reports, &Cancel::new());
 }
 
@@ -877,24 +879,19 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
     Ok(Target::Remote { id, tracking_ref, remote, merge })
 }
 
-/// Libgit2's conflict error is not Git's: Git names the files.
-fn checkout_conflict(paths: Vec<String>, error: &git2::Error) -> anyhow::Error {
-    if paths.is_empty() {
-        git_error(
-            format!(
-                "error: Your local changes to the following files would be overwritten by checkout:\n{}\n\
-                 Please commit your changes or stash them before you switch branches.\nAborting",
-                error.message()
-            ),
-            1,
-        )
-    } else {
-        checkout_guards::would_be_overwritten(&paths)
-    }
-}
-
 /// `git switch -- <name>`.
 pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cancel: &Cancel) -> Result<()> {
+    switch_branch_with_notices(git, location, name, cancel).map(|_| ())
+}
+
+/// `git switch -- <name>`, returning the notices of files that could not be handled (as Git prints warnings and goes
+/// on): each names a file that was left as it is or as the old branch had it, and that shows as changed.
+pub fn switch_branch_with_notices(
+    git: &Git,
+    location: &RepositoryLocation,
+    name: &str,
+    cancel: &Cancel,
+) -> Result<Vec<String>> {
     const OP: &str = "switch branches";
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
@@ -910,7 +907,7 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let head = HeadState::read(&repo)?;
     if matches!(target, Target::Local { .. }) {
         if matches!(&head, HeadState::Branch { name: current, .. } if current == name) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let uses = branch_uses(&repo, name, false);
         if !uses.is_empty() {
@@ -925,20 +922,20 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let old_commit = head.commit().and_then(|id| repo.find_commit(id).ok());
     let old_tree = old_commit.as_ref().and_then(|c| c.tree().ok());
     let changes: Vec<Change> = checkout_guards::changes(&repo, old_tree.as_ref(), &new_tree)?;
-    guards::refuse_attribute_files_naming_filters(&repo, &changes)?;
-    guards::refuse_filtered_switch(git, &repo, &repo.index().map_err(|e| super::fatal(&e))?, OP, &changes)?;
-    guards::refuse_changed_conversion_rules(git, &repo, &repo.index().map_err(|e| super::fatal(&e))?, OP, &changes)?;
     drop((new_tree, old_tree, new_commit, old_commit));
-    let workdir = location.worktree_path.clone().expect("checked by open_for_write");
-    checkout_guards::refuse_submodule_removal(&workdir, &changes)?;
-    let settings = Settings::read(&repo);
-    checkout_guards::refuse_case_collisions(&workdir, settings.ignorecase, &changes)?;
-    // the proof, a first time before anything is announced or locked: a refusal here costs nothing
-    worktree_guard::prove(git, location, &repo, &repo.index().map_err(|e| super::fatal(&e))?, &changes, OP)?;
+    let request = MoveRequest { git, location, operation: OP, wording: Wording::SWITCH, changes: &changes };
+    // the proof, a first time before anything is announced or locked: a refusal here costs nothing, and its token is
+    // used again when the index under the lock is what it saw
+    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| super::fatal(&e))?)?;
     cancel.check()?;
+
+    // The owner file comes before any lock: a switch of ours that was killed leaves HEAD.lock and index.lock, which are
+    // removed here only when they are provably that switch's own (see `lock_owner`); a live owner is never disturbed.
+    let mut owner = SwitchOwner::claim(repo.path(), OP)?;
 
     // HEAD is locked first and checked: from here on nobody can move it, and a failure to move it later is not a surprise.
     let lock = HeadLock::take(&repo, OP)?;
+    owner.locked_head(&repo.path().join("HEAD.lock"))?;
     lock.verify(&head)?;
     let head_line = symbolic_line(name);
     let mut lines: Vec<Vec<u8>> = Vec::new();
@@ -955,28 +952,28 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         return Err(stop(&mut hooks, error.into()));
     }
 
-    // the checkout happens under the index lock, which is taken now, with the index read after it
-    let txn = match IndexTxn::begin(&workdir, OP) {
+    // the move happens under the index lock, which is taken now, with the index read after it
+    let txn = match IndexTxn::begin(
+        &super::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write")),
+        OP,
+    ) {
         Ok(txn) => txn,
         Err(error) => return Err(stop(&mut hooks, error)),
     };
-    if let Err(error) = checkout_guards::refuse_unmerged(&txn.index)
-        .and_then(|()| checkout_guards::refuse_staged_changes(&txn.index, &changes))
-        .and_then(|()| guards::refuse_filtered_switch(git, &txn.repo, &txn.index, OP, &changes))
-        .and_then(|()| guards::refuse_changed_conversion_rules(git, &txn.repo, &txn.index, OP, &changes))
-    {
+    if let Err(error) = owner.locked_index(&repo.path().join("index.lock")) {
         return Err(stop(&mut hooks, error));
     }
-    // and again under the index lock, directly before the checkout: this is the proof that counts
-    let proof = match worktree_guard::prove(git, location, &txn.repo, &txn.index, &changes, OP) {
-        Ok(proof) => proof,
-        Err(error) => return Err(stop(&mut hooks, error)),
+    // directly before the move, under the lock, the proof that counts: the first one when the index is what it saw
+    let mut txn = txn;
+    let token = if first.still_valid(&txn.index) {
+        first
+    } else {
+        match worktree_guard::prove_move(&request, &txn.repo, &txn.index) {
+            Ok(token) => token,
+            Err(error) => return Err(stop(&mut hooks, error)),
+        }
     };
-    let object = match txn.repo.find_commit(target_id) {
-        Ok(object) => object,
-        Err(error) => return Err(stop(&mut hooks, super::fatal(&error))),
-    };
-    // The branch of a remote-only name is made before any file changes, so that a refusal or a failure of the checkout
+    // The branch of a remote-only name is made before any file changes, so that a refusal or a failure of the move
     // takes it back and a second switch has nothing left to do but the files.
     let before_config = std::fs::read_to_string(location.common_directory.join("config")).ok();
     let mut made_branch = false;
@@ -1010,59 +1007,30 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
             take_back_branch(&repo, location, name, target_id, &before_config, OP);
         }
     };
-    let conflicts = std::cell::RefCell::new(Vec::<String>::new());
-    // only the paths the move writes or removes, and not those whose index entry already is the target's (Git leaves
-    // their working files alone); an empty list must not become "everything"
-    let to_write: Vec<&Change> = changes.iter().filter(|c| !proof.skip.contains(&c.path)).collect();
-    let checked_out = if to_write.is_empty() {
-        Ok(())
-    } else {
-        let mut options = git2::build::CheckoutBuilder::new();
-        options.safe();
-        options.disable_pathspec_match(true);
-        for change in &to_write {
-            options.path(&change.path);
-        }
-        options.notify_on(git2::CheckoutNotificationType::CONFLICT);
-        options.notify(|_, path, _, _, _| {
-            if let Some(path) = path {
-                conflicts.borrow_mut().push(path.to_string_lossy().replace('\\', "/"));
-            }
-            true
-        });
-        txn.repo.checkout_tree(object.as_object(), Some(&mut options))
-    };
-    drop(object);
     let old_label = head.reflog_name();
+    let git_dir = repo.path().to_path_buf();
     let halfway = |cause: String| -> anyhow::Error {
         super::partial_error(
             OP,
             format!(
                 "Some files already belong to '{name}', but the branch you are on ('{old_label}') and the saved \
                  index were not changed. Cause: {cause}. Fix that and switch again: the files that were written are \
-                 recognised."
+                 accepted when they hold what the branch says."
             ),
         )
     };
-    if let Err(error) = checked_out {
-        let found = std::mem::take(&mut *conflicts.borrow_mut());
-        take_back();
-        let refusal = if error.code() == ErrorCode::Conflict {
-            // libgit2 checks everything before it writes anything: nothing changed
-            checkout_conflict(found, &error)
-        } else {
-            halfway(error.message().to_string())
-        };
-        return Err(stop(&mut hooks, refusal));
-    }
-    let wrong = worktree_guard::verify_written(&txn.repo, &txn.index, &changes, &proof.skip);
-    if !wrong.is_empty() {
-        take_back();
-        return Err(stop(
-            &mut hooks,
-            halfway(format!("what was written is not what the target says: {}", wrong.join("; "))),
-        ));
-    }
+    let applied = match worktree_writer::apply(token, &mut txn.index) {
+        Ok(applied) => applied,
+        Err(stopped) => {
+            take_back();
+            let error = if stopped.changed {
+                halfway(stopped.cause)
+            } else {
+                git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
+            };
+            return Err(stop(&mut hooks, error));
+        }
+    };
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {
@@ -1070,6 +1038,7 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
             return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
         }
     };
+    worktree_writer::forget_record(&git_dir);
     if rewritten {
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
     }
@@ -1104,5 +1073,186 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         Strength::Reports,
         &Cancel::new(),
     );
+    Ok(applied.notices)
+}
+
+// ----------------------------------------------------------------------------------- an interrupted rename
+
+/// A rename of `x` to `x/y` (or back) that stopped between removing the old name and moving HEAD: the process died, or
+/// the power went. What the repository holds then is the branch under a temporary name (`sgd-renaming-...`), maybe the
+/// new name, the old name's reflog in a file of its own, and `HEAD.lock` and `config.lock` that nobody will remove.
+/// [`interrupted_rename`] finds this when a repository is opened; [`finish_interrupted_rename`] finishes the rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedRename {
+    pub old: String,
+    pub new: String,
+    /// The branch's commit.
+    pub tip: String,
+    /// The temporary name, as a full reference.
+    pub temporary: String,
+    /// The old name no longer exists: the rename must be finished, not just cleaned up.
+    pub old_is_gone: bool,
+    /// The new name exists already.
+    pub new_exists: bool,
+    /// Lock files (relative to the common Git folder) that finishing removes: older than the temporary name, so they
+    /// belong to the rename that died.
+    pub stale_locks: Vec<String>,
+}
+
+impl std::fmt::Display for InterruptedRename {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Renaming the branch '{}' to '{}' was interrupted. {}",
+            self.old,
+            self.new,
+            if self.old_is_gone {
+                "The branch is kept safe under a temporary name; finishing the rename makes it '".to_string()
+                    + &self.new
+                    + "'."
+            } else {
+                "The old name is still there; cleaning up removes what the interrupted rename left.".to_string()
+            }
+        )
+    }
+}
+
+fn admin_folders(repo: &Repository) -> Vec<(PathBuf, String)> {
+    let common = repo.commondir().to_path_buf();
+    let mut out = vec![(common.clone(), String::new())];
+    if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                out.push((entry.path(), format!("worktrees/{}/", entry.file_name().to_string_lossy())));
+            }
+        }
+    }
+    out
+}
+
+/// The interrupted rename of the repository at `location`, if there is one. Call it while no write runs in this
+/// repository (a rename that is running has a live owner and is skipped, but the caller's own process is not asked).
+pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRename> {
+    let repo = Repository::open(&location.git_directory).ok()?;
+    let common = repo.commondir().to_path_buf();
+    let names: Vec<String> = repo
+        .references_glob("refs/heads/sgd-renaming-*")
+        .ok()?
+        .flatten()
+        .filter_map(|reference| reference.name().ok().map(str::to_string))
+        .collect();
+    for temporary in names {
+        let Some(owner) = temporary
+            .strip_prefix("refs/heads/sgd-renaming-")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if owner != std::process::id() && worktree_writer::process_alive(owner) {
+            continue;
+        }
+        let Some(tip) = repo.find_reference(&temporary).ok().and_then(|r| r.target()) else { continue };
+        let log = common.join("logs").join(&temporary);
+        let Ok(text) = std::fs::read_to_string(&log) else { continue };
+        let Some(message) = text.lines().last().and_then(|line| line.split_once('\t')).map(|(_, m)| m.to_string())
+        else {
+            continue;
+        };
+        let Some((old, new)) =
+            message.strip_prefix("Branch: renamed refs/heads/").and_then(|rest| rest.split_once(" to refs/heads/"))
+        else {
+            continue;
+        };
+        let born = std::fs::metadata(&log).and_then(|m| m.modified()).ok();
+        let older = |path: &Path| match (std::fs::metadata(path).and_then(|m| m.modified()), born) {
+            (Ok(lock), Some(born)) => lock <= born + std::time::Duration::from_secs(2),
+            _ => false,
+        };
+        let mut stale_locks = Vec::new();
+        for (admin, prefix) in admin_folders(&repo) {
+            let head = std::fs::read_to_string(admin.join("HEAD")).unwrap_or_default();
+            let lock = admin.join("HEAD.lock");
+            if head.trim() == format!("ref: refs/heads/{old}") && lock.exists() && older(&lock) {
+                stale_locks.push(format!("{prefix}HEAD.lock"));
+            }
+        }
+        if common.join("config.lock").exists() && older(&common.join("config.lock")) {
+            stale_locks.push("config.lock".to_string());
+        }
+        return Some(InterruptedRename {
+            old: old.to_string(),
+            new: new.to_string(),
+            tip: tip.to_string(),
+            temporary,
+            old_is_gone: !exists(&repo, old),
+            new_exists: exists(&repo, new),
+            stale_locks,
+        });
+    }
+    None
+}
+
+/// Finishes an interrupted rename: the new name (with the old name's reflog), the branch's settings, every HEAD that
+/// named the old branch, then the temporary name goes and the stale locks with it. When the old name is still there the
+/// rename had not begun: only the leftovers are removed. Nothing is removed that is not provably the dead rename's.
+pub fn finish_interrupted_rename(
+    git: &Git,
+    location: &RepositoryLocation,
+    found: &InterruptedRename,
+    cancel: &Cancel,
+) -> Result<()> {
+    const OP: &str = "finish a branch rename";
+    cancel.check()?;
+    let repo = super::open_for_write(git, location, OP)?;
+    let current = interrupted_rename(location)
+        .filter(|c| c.temporary == found.temporary)
+        .ok_or_else(|| git_error("fatal: the rename is no longer interrupted; nothing was changed", 128))?;
+    let common = repo.commondir().to_path_buf();
+    let tip = Oid::from_str(&current.tip).map_err(|e| super::fatal(&e))?;
+    let who = committer(git, &repo)?;
+    let mut hooks = HookSet::locate(git, &repo);
+    hooks.ensure_runnable(OP, &["reference-transaction"])?;
+    let (old, new) = (current.old.as_str(), current.new.as_str());
+    let message = format!("Branch: renamed {} to {}", branch_ref(old), branch_ref(new));
+    // the locks of the dead rename (proved older than its temporary name)
+    for lock in &current.stale_locks {
+        let _ = std::fs::remove_file(common.join(lock));
+    }
+    // the reflog the dead rename kept, if it got as far as writing it
+    let kept: Option<PathBuf> = std::fs::read_dir(common.join("logs")).ok().and_then(|entries| {
+        let prefix = format!("sgd-reflog-{}-", current.temporary.rsplit('-').nth(1).unwrap_or(""));
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
+    });
+    if current.old_is_gone {
+        if !current.new_exists {
+            make_ref(&repo, &mut hooks, &branch_ref(new), tip, &who, &message, cancel)?;
+        }
+        if let Some(kept) = &kept {
+            let target = common.join("logs").join(branch_ref(new));
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            super::index_txn::rename_with_retry(kept, &target, std::time::Duration::from_millis(300))
+                .map_err(|e| super::fatal(&e))?;
+        }
+        config_text::edit_config(&common, OP, |text| config_text::rename_branch_sections(text, old, new))?;
+        let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
+        for (admin, _) in admin_folders(&repo) {
+            let head = std::fs::read_to_string(admin.join("HEAD")).unwrap_or_default();
+            if head.trim() != format!("ref: refs/heads/{old}") {
+                continue;
+            }
+            let lock = HeadLock::take_in(&admin, OP, log_all)?;
+            lock.verify_symref(&branch_ref(old))?;
+            repoint_head(lock, admin.components().eq(repo.path().components()), new, tip, &who, &message)?;
+        }
+    } else if let Some(kept) = &kept {
+        let _ = std::fs::remove_file(kept);
+    }
+    drop_ref(&repo, &mut hooks, &current.temporary, tip, OP, cancel)?;
     Ok(())
 }

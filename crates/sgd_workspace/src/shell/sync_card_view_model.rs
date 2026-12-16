@@ -332,7 +332,7 @@ impl SyncCardViewModel {
         let read = self.read.clone();
         let job = cx.background_spawn({
             let cancel = cancel.clone();
-            async move { read(&git, &location, needs, generation, &cancel) }
+            crate::threading::guarded_read(async move { read(&git, &location, needs, generation, &cancel) })
         });
         self.request = Some(cx.spawn(async move |this, cx| {
             let result = job.await;

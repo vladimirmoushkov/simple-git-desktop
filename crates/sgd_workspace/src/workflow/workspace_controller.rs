@@ -455,7 +455,7 @@ impl WorkspaceController {
         let busy_cancel = cancel.clone();
         let recent: Vec<RecentRepository> = self.settings.read(cx).current().recent.clone();
         let path = path.to_path_buf();
-        let read = cx.background_spawn(async move {
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
             let full = std::path::absolute(&path).unwrap_or(path);
             let fresh = || {
                 let git = own.clone();
@@ -511,7 +511,7 @@ impl WorkspaceController {
             let session =
                 WorkspaceSession::new(git, location, status, main, alias.as_deref()).with_superproject(superproject);
             anyhow::Ok(OpenRead { session, unstaged, staged, entries, scan, remember })
-        });
+        }));
         self.open_task = Some(cx.spawn(async move |this, cx| {
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
@@ -641,7 +641,7 @@ impl WorkspaceController {
         cx.emit(WorkspaceEvent::RefreshStarted { background });
         let (git, location) = (session.git.clone(), session.location.clone());
         let watch = self.watch.clone();
-        let read = cx.background_spawn(async move {
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
             // What the read starts from: an unchanged signal and stamps later mean this status is still Git's answer.
             let sequence = watch.sequence();
             let before = watch.is_watching(&location).then(|| Baseline::read(&git, &location, sequence));
@@ -652,7 +652,7 @@ impl WorkspaceController {
             let (unstaged, staged) = ChangesWorkflow::build_lists(&status);
             let (entries, scan) = list_submodules(&git, &location, &status);
             anyhow::Ok((status, baseline, unstaged, staged, entries, scan))
-        });
+        }));
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
@@ -774,12 +774,13 @@ impl WorkspaceController {
         let ticket = self.check_ticket;
         let refreshes = self.refresh_ticket;
         let watch = self.watch.clone();
+        // A check that panicked does not say "unchanged": the status is read again and the error is shown.
         let check = cx.background_spawn({
             let session = session.clone_parts();
-            async move {
+            crate::threading::caught(async move {
                 Baseline::read(&session.0, &session.1, baseline.sequence) == baseline
                     && watch.sequence() == baseline.sequence
-            }
+            })
         });
         self.check_task = Some(cx.spawn(async move |this, cx| {
             let unchanged = check.await;
@@ -791,10 +792,15 @@ impl WorkspaceController {
                 {
                     return;
                 }
-                if unchanged {
-                    this.refreshes_skipped += 1;
-                } else {
-                    this.refresh(true, cx);
+                match unchanged {
+                    Ok(true) => this.refreshes_skipped += 1,
+                    Ok(false) => this.refresh(true, cx),
+                    Err(error) => {
+                        this.refresh(true, cx);
+                        this.operations.update(cx, |tracker, cx| {
+                            tracker.report_error(error.operation_error(Some("Checking for changes")), cx)
+                        });
+                    }
                 }
             })
             .ok();
@@ -930,7 +936,18 @@ impl WorkspaceController {
             return;
         }
         let (git, location) = (previous.git.clone(), previous.location.clone());
-        cx.background_spawn(async move { git.close_repository(&location) }).detach();
+        let closing = cx.background_spawn(crate::threading::caught(async move { git.close_repository(&location) }));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = closing.await {
+                this.update(cx, |this, cx| {
+                    this.operations.update(cx, |tracker, cx| {
+                        tracker.report_error(error.operation_error(Some("Closing the repository")), cx)
+                    })
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /// The main checkout (Git's first worktree): the folder holding `.git`, or the bare repository itself.
@@ -984,6 +1001,28 @@ fn retry_when_busy<T>(
         }
         other => other,
     }
+}
+
+/// Why a status cannot vouch that a checkout has nothing to lose, or None when it can: it was refused, or it left files
+/// out ("unread"). Anything that deletes or overwrites on the strength of "no changes" asks this first, because a file
+/// the status could not read may be the one that would be lost.
+pub fn unknown_state(status: &RepositoryStatus) -> Option<String> {
+    unknown_reason(status).map(|reason| format!("{reason}. Check it with Git first."))
+}
+
+/// `unknown_state` without its advice: "its changes could not be read (...)" or "a.bin and 2 more files could not be read
+/// (...), so it may hold changes".
+pub fn unknown_reason(status: &RepositoryStatus) -> Option<String> {
+    if let Some(refused) = &status.refused {
+        return Some(format!("its changes could not be read ({refused})"));
+    }
+    let first = status.unread.first()?;
+    let more = match status.unread.len() - 1 {
+        0 => String::new(),
+        1 => " and 1 more file".to_string(),
+        n => format!(" and {n} more files"),
+    };
+    Some(format!("{}{more} could not be read ({}), so it may hold changes", first.path, first.reason))
 }
 
 /// What the status row says about the status: the files it left out (D5, D2: the first one with its reason and how many
@@ -1063,5 +1102,30 @@ mod open_retry_tests {
         assert_eq!(other.unwrap_err().to_string(), "not a repository");
         let cancelled = retry_when_busy(Err(busy()), Duration::ZERO, || true, never);
         assert!(sgd_core::busy(&cancelled.unwrap_err()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod unknown_state_tests {
+    use sgd_core::{RepositoryStatus, UnreadPath};
+
+    use super::unknown_state;
+
+    /// G2 recheck N4: a status that was refused or left files out must not read as "nothing here can be lost".
+    #[test]
+    fn a_status_that_was_refused_or_left_files_out_does_not_vouch_for_a_clean_checkout() {
+        let clean = RepositoryStatus::default();
+        assert_eq!(unknown_state(&clean), None);
+        let refused = RepositoryStatus { refused: Some("a replace ref".into()), ..RepositoryStatus::default() };
+        assert!(unknown_state(&refused).is_some_and(|text| text.contains("a replace ref")));
+        let mut unread = RepositoryStatus::default();
+        unread.unread.push(UnreadPath { path: "big.bin".into(), reason: "a filter converts it".into() });
+        unread.unread.push(UnreadPath { path: "other.bin".into(), reason: "a filter converts it".into() });
+        let text = unknown_state(&unread).expect("unread files are unknown state");
+        assert!(text.contains("big.bin") && text.contains("and 1 more file") && text.contains("a filter"), "{text}");
+        // The stash button's sentence: how many files could not be read, and why.
+        let reason = super::unknown_reason(&unread).expect("unread files are unknown state");
+        assert!(reason.starts_with("big.bin and 1 more file could not be read (a filter converts it)"), "{reason}");
+        assert!(!reason.contains("Check it with Git"), "{reason}");
     }
 }

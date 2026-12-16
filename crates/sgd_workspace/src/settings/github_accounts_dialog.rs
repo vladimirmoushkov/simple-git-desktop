@@ -173,7 +173,9 @@ impl GitHubAccountsDialog {
                 .read_with(cx, |dialog, _| dialog.store.clone())?
                 .ok_or_else(|| anyhow::anyhow!("The sign-in store is not available."))?;
             let backend = store.clone();
-            cx.background_executor().spawn(async move { backend.sign_in(&username, &secret) }).await?;
+            cx.background_executor()
+                .spawn(crate::threading::guarded(async move { backend.sign_in(&username, &secret) }))
+                .await?;
             operations
                 .update(cx, |tracker, cx| tracker.show_notice(Some("Signed in to GitHub".into()), Vec::new(), cx));
             refresh(&this, cx, store, lifetime).await
@@ -210,7 +212,7 @@ impl GitHubAccountsDialog {
                 .read_with(cx, |dialog, _| dialog.store.clone())?
                 .ok_or_else(|| anyhow::anyhow!("The sign-in store is not available."))?;
             let (backend, name) = (store.clone(), account.clone());
-            cx.background_executor().spawn(async move { backend.forget(&name) }).await?;
+            cx.background_executor().spawn(crate::threading::guarded(async move { backend.forget(&name) })).await?;
             operations.update(cx, |tracker, cx| {
                 tracker.show_notice(Some(format!("Forgot {account} on github.com").into()), Vec::new(), cx)
             });
@@ -292,7 +294,8 @@ async fn refresh(
     store: Arc<dyn GitHubAccounts>,
     cancel: Cancel,
 ) -> anyhow::Result<()> {
-    let accounts = cx.background_executor().spawn(async move { store.list(&cancel) }).await?;
+    let accounts =
+        cx.background_executor().spawn(crate::threading::guarded_read(async move { store.list(&cancel) })).await?;
     this.update(cx, |dialog, cx| dialog.apply_accounts(accounts, cx))?;
     Ok(())
 }

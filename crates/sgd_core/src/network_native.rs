@@ -149,7 +149,8 @@ fn is_anonymous_remote(name: &str) -> bool {
 /// What `branch.<name>.remote` and `.merge` say about a branch: the remote and the branch it follows there.
 fn upstream_of(config: &Config, branch: &str) -> Option<(String, String)> {
     let remote = config.get_string(&format!("branch.{branch}.remote")).ok()?;
-    let merge = config.get_string(&format!("branch.{branch}.merge")).ok()?;
+    // Git tracks the first `branch.<name>.merge` value it reads; libgit2's `get_string` gives the last.
+    let merge = crate::native_picks::first_merge(config, branch)?;
     (!remote.is_empty() && remote != "." && merge.starts_with("refs/heads/")).then_some((remote, merge))
 }
 

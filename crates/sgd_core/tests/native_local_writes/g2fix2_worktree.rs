@@ -148,9 +148,9 @@ fn an_untracked_file_is_not_overwritten_by_a_name_with_other_capitals() {
     }
 }
 
-/// N6: the target changes `.gitattributes` from `eol=lf` to `eol=crlf`.
+/// N6: the target changes `.gitattributes` from `eol=lf` to `eol=crlf`: the switch writes the file as Git does.
 #[test]
-fn a_switch_that_changes_the_line_ending_rules_of_a_file_it_writes_is_refused() {
+fn a_switch_that_changes_the_line_ending_rules_of_a_file_it_writes_matches_git() {
     let sb = Sandbox::new("g2fix2_n6");
     let pair = Pair::new(&sb);
     pair.both(|d| {
@@ -162,11 +162,9 @@ fn a_switch_that_changes_the_line_ending_rules_of_a_file_it_writes_is_refused() 
         commit_all(d, T0 + 560, "crlf");
         git_ok(d, &["switch", "-q", "main"]);
     });
-    let before = snapshot(&pair.native);
-    let result = switch_branch(&native(), &pair.location(), "t", &Cancel::new());
-    let error = result.expect_err("refused");
-    assert!(is_unsupported(&error), "{error:#}");
-    assert_eq!(snapshot(&pair.native), before);
+    let (git, ours) = switch_both("N6 rules change", &pair, "t");
+    assert!(git && ours, "both switch");
+    assert_eq!(std::fs::read(pair.native.join("w.txt")).unwrap(), b"one\r\ntwo\r\n");
 }
 
 // ----- libgit2 and Git read conversion rules differently (second recheck, findings 1 and 2) -----
@@ -200,13 +198,11 @@ fn rules_case(what: &str, main_rules: &str, topic_rules: &str, files: &[(&str, &
     });
     let (git_went, ours_went) = switch_both(&format!("rules {what}"), &pair, "t");
     assert!(git_went, "{what}: Git is expected to switch ({})", "oracle");
-    if !ours_went {
-        evidence(&format!("g2fix2 worktree rules {what}"), "refused");
-    }
+    assert!(ours_went, "{what}: the engine converts with the target's rules and switches");
 }
 
 #[test]
-fn a_switch_never_writes_files_by_other_line_ending_rules_than_gits() {
+fn a_switch_writes_files_by_the_line_ending_rules_of_the_target_as_git_does() {
     let crlf = "one\r\ntwo\r\n";
     let lf = "one\ntwo\n";
     // finding 1: the rules change between the branches

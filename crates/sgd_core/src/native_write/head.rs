@@ -61,7 +61,7 @@ impl HeadLock {
     pub fn take_in(admin: &Path, operation: &str, log_all: bool) -> Result<HeadLock> {
         let head = admin.join("HEAD");
         let lock = admin.join("HEAD.lock");
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+        match super::lock_file::create_exclusive(&lock) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(super::lock_error(operation, "HEAD.lock"));

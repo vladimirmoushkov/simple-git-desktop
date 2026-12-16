@@ -22,6 +22,7 @@ use sgd_core::Cancel;
 
 use super::remote_authentication::{AuthenticationMode, AuthenticationRules, RemoteUrls};
 use super::{GitAuthentication, GitAuthenticationKind};
+use crate::operations::OperationError;
 use crate::platform::{
     AgentStatus, FileFilter, FilePicker, KnownFolder, OsFamily, OsPaths, SystemProbe, ToolDiscovery,
 };
@@ -219,14 +220,15 @@ impl AuthenticationFields {
         let url = self.url.trim().to_string();
         let probe = self.discovery.probe().clone();
         let cancel = cancel.clone();
-        let job = cx.background_spawn(async move {
+        let job = cx.background_spawn(crate::threading::caught(async move {
             let paths = value.as_ref().and_then(|value| path_problem(value, probe.as_ref()));
             let full =
                 if url.is_empty() { None } else { AuthenticationRules::problem(value.as_ref(), &url, probe.as_ref()) };
             (paths, full)
-        });
+        }));
         cx.spawn(async move |this, cx| {
-            let (paths, full) = job.await;
+            // A check that panicked does not say "no problem": the error goes to the caller, which does not save.
+            let (paths, full) = job.await?;
             if cancel.is_cancelled() {
                 return Err(anyhow::Error::new(sgd_core::Cancelled));
             }
@@ -295,7 +297,7 @@ impl AuthenticationFields {
         }
         self.is_detecting = true;
         let discovery = self.discovery.clone();
-        let job = cx.background_spawn(async move { agent_status(&discovery) });
+        let job = cx.background_spawn(crate::threading::caught(async move { agent_status(&discovery) }));
         self.detection_task = cx.spawn(async move |this, cx| {
             let status = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -303,8 +305,13 @@ impl AuthenticationFields {
                     return;
                 }
                 this.is_detecting = false;
-                this.detection_text = Some(status.description).filter(|text| !text.is_empty());
-                this.detection_ok = status.available;
+                // A check that panicked does not say an agent is there or is not there: it says it could not look.
+                let (text, available) = match status {
+                    Ok(status) => (status.description, status.available),
+                    Err(error) => (OperationError::headline(&error.to_string()), false),
+                };
+                this.detection_text = Some(text).filter(|text| !text.is_empty());
+                this.detection_ok = available;
                 cx.notify();
             });
         });
@@ -321,11 +328,13 @@ impl AuthenticationFields {
             self.set_path_problem(None, cx);
             return;
         };
-        let job = cx.background_spawn(async move { path_problem(&value, probe.as_ref()) });
+        let job = cx.background_spawn(crate::threading::caught(async move { path_problem(&value, probe.as_ref()) }));
         self.path_task = cx.spawn(async move |this, cx| {
             let problem = job.await;
             let _ = this.update(cx, |this, cx| {
                 if generation == this.path_generation {
+                    // A check that panicked is a problem with the paths, not "no problem".
+                    let problem = problem.unwrap_or_else(|error| Some(OperationError::headline(&error.to_string())));
                     this.set_path_problem(problem, cx);
                 }
             });

@@ -15,7 +15,7 @@ use crate::platform::{HttpTextResponse, ShellLaunchError};
 use crate::settings::{AppSettings, SettingsLocation};
 use crate::threading::ManualClock;
 
-type Answer = Box<dyn Fn(Duration) -> anyhow::Result<HttpTextResponse> + Send + Sync>;
+type Answer = Arc<dyn Fn(Duration) -> anyhow::Result<HttpTextResponse> + Send + Sync>;
 
 /// An HTTP client that never touches the network: it records each request and answers as told.
 struct FakeHttp {
@@ -27,14 +27,14 @@ impl FakeHttp {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             requests: Mutex::new(Vec::new()),
-            answer: Mutex::new(Box::new(|_| {
+            answer: Mutex::new(Arc::new(|_| {
                 Ok(HttpTextResponse { status_code: 200, body: release("v0.35.0", false, false, None) })
             })),
         })
     }
 
     fn answer_with(&self, answer: impl Fn(Duration) -> anyhow::Result<HttpTextResponse> + Send + Sync + 'static) {
-        *self.answer.lock().unwrap() = Box::new(answer);
+        *self.answer.lock().unwrap() = Arc::new(answer);
     }
 
     fn answer_release(&self, tag: &str) {
@@ -56,8 +56,9 @@ impl HttpFetcher for FakeHttp {
         timeout: Duration,
     ) -> anyhow::Result<HttpTextResponse> {
         self.requests.lock().unwrap().push((uri.into(), user_agent.into(), accept.into(), timeout));
-        let answer = self.answer.lock().unwrap();
-        (*answer)(timeout)
+        // Not called under the lock: an answer that panics must not poison it.
+        let answer = self.answer.lock().unwrap().clone();
+        answer(timeout)
     }
 }
 
@@ -82,14 +83,23 @@ fn release(tag: &str, draft: bool, prerelease: bool, url: Option<&str>) -> Strin
 #[derive(Default)]
 struct RecordingLauncher {
     calls: Mutex<Vec<String>>,
+    panic_next: std::sync::atomic::AtomicBool,
 }
 
 impl RecordingLauncher {
+    /// The next launch panics (a fault of the platform's launcher, as the worker sees it).
+    fn panic_on_next_launch(&self) {
+        self.panic_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
 
     fn record(&self, call: String) -> Result<(), ShellLaunchError> {
+        if self.panic_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("the launcher failed");
+        }
         self.calls.lock().unwrap().push(call);
         Ok(())
     }
@@ -589,6 +599,59 @@ async fn failures_are_silent_and_not_retried_before_the_next_interval(cx: &mut T
         assert_eq!(test.http.requests().len(), 1, "{what}");
         test.finish(cx);
     }
+}
+
+#[gpui::test]
+async fn a_check_that_panics_is_a_failed_check_and_the_next_one_works(cx: &mut TestAppContext) {
+    // A panic on the worker would end the app on Windows. Here it is a check that failed: it never says "up to date",
+    // offers nothing, and the next check (a day later) asks again.
+    let cx = cx.add_empty_window();
+    let mut test = UpdateFixture::new(cx);
+    test.http.answer_with(|_| panic!("the answer could not be read"));
+    assert_eq!(test.check(cx).await, UpdateCheckOutcome::Failed);
+    assert_eq!(test.notice(cx), None);
+    assert!(test.pending(cx).is_none());
+    test.operations.read_with(cx, |tracker, _| assert!(!tracker.is_busy()));
+    assert_eq!(test.check(cx).await, UpdateCheckOutcome::NotDue);
+
+    test.http.answer_release("v0.36.0");
+    test.restart(cx);
+    test.advance(UpdateCheck::INTERVAL, cx);
+    assert_eq!(test.check(cx).await, UpdateCheckOutcome::Available);
+    assert_eq!(test.notice(cx).as_deref(), Some("Simple Git Desktop 0.36.0 is available"));
+    test.finish(cx);
+}
+
+#[gpui::test]
+async fn a_launch_that_panics_is_an_error_in_the_status_row_and_the_next_one_works(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let mut test = UpdateFixture::new(cx);
+    assert_eq!(test.check(cx).await, UpdateCheckOutcome::Available);
+    test.launcher.panic_on_next_launch();
+    test.press("Download", cx);
+    cx.run_until_parked();
+    let error = test.operations.read_with(cx, |tracker, _| tracker.error().cloned()).expect("the panic is shown");
+    // a launch has its own wording (L6 of the review of the guards), not the read text
+    assert!(
+        error.summary.starts_with("An internal error stopped this before it was known whether"),
+        "{}",
+        error.summary
+    );
+    assert!(!error.summary.contains("would have shown"), "{}", error.summary);
+    assert_eq!(error.operation.as_deref(), Some("Download"));
+    assert!(test.launcher.calls().is_empty());
+
+    // The workers still work: the next check offers the release again, and Download opens it.
+    test.operations.update(cx, |tracker, cx| tracker.dismiss_error(cx));
+    test.clear_notice(cx);
+    test.restart(cx);
+    test.advance(UpdateCheck::INTERVAL, cx);
+    assert_eq!(test.check(cx).await, UpdateCheckOutcome::Available);
+    test.press("Download", cx);
+    cx.run_until_parked();
+    assert_eq!(test.launcher.calls().len(), 1);
+    test.operations.read_with(cx, |tracker, _| assert!(!tracker.has_error()));
+    test.finish(cx);
 }
 
 #[gpui::test]

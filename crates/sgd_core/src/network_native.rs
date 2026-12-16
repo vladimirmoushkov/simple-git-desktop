@@ -30,7 +30,7 @@ use anyhow::Result;
 use git2::build::{CheckoutBuilder, CloneLocal, RepoBuilder};
 use git2::{AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The working state of one network operation.
 struct Engine<'a> {
@@ -115,6 +115,11 @@ fn remote_addresses(config: &Config, name: &str, push: bool) -> Vec<String> {
         return push_urls.iter().map(|url| instead_of(config, url)).collect();
     }
     urls.into_iter().map(|url| replace_prefix(config, &url, "pushinsteadof").unwrap_or(url)).collect()
+}
+
+/// A name that is no configured remote but names a place: `.`, a path or an address.
+fn is_anonymous_remote(name: &str) -> bool {
+    name == "." || name.contains(['/', '\\', ':']) || Path::new(name).exists()
 }
 
 /// What `branch.<name>.remote` and `.merge` say about a branch: the remote and the branch it follows there.
@@ -224,13 +229,41 @@ impl<'a> Engine<'a> {
             })?,
         };
         let profile = authentication_for(profiles, Some(&name));
-        let remote = self.repo.find_remote(&name).map_err(|_| is_missing_remote(&name))?;
-        // Git fetches from the first address of the remote (libgit2 reports the last one).
-        let url =
-            remote_addresses(&self.config, &name, false).into_iter().next().ok_or_else(|| is_missing_remote(&name))?;
-        let specs: Vec<String> =
-            remote.fetch_refspecs().iter().flat_map(|all| all.iter().flatten().flatten().map(String::from)).collect();
-        drop(remote);
+        let typed_address = self.repo.find_remote(&name).is_err() && is_anonymous_remote(&name);
+        let (url, specs): (String, Vec<String>) = match self.repo.find_remote(&name) {
+            Ok(remote) => {
+                // Git fetches from the first address of the remote (libgit2 reports the last one).
+                let url = remote_addresses(&self.config, &name, false)
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| is_missing_remote(&name))?;
+                let specs: Vec<String> = remote
+                    .fetch_refspecs()
+                    .iter()
+                    .flat_map(|all| all.iter().flatten().flatten().map(String::from))
+                    .collect();
+                (url, specs)
+            }
+            // `branch.<name>.remote` may be `.` (this repository) or an address: an anonymous remote that fetches the
+            // branch's merge reference (else HEAD) into FETCH_HEAD only
+            Err(_) if is_anonymous_remote(&name) => {
+                let url = if name == "." {
+                    self.repo.commondir().to_string_lossy().into_owned()
+                } else {
+                    instead_of(&self.config, &name)
+                };
+                let merge = current_branch(&self.repo).and_then(|branch| {
+                    let remote_of = self.config.get_string(&format!("branch.{branch}.remote")).ok()?;
+                    let merge = self.config.get_string(&format!("branch.{branch}.merge")).ok()?;
+                    (remote_of == name).then_some(merge)
+                });
+                (url, vec![merge.unwrap_or_else(|| "HEAD".to_string())])
+            }
+            Err(_) => return Err(is_missing_remote(&name)),
+        };
+        // FETCH_HEAD shows the address as it is written in the configuration
+        let written = url.clone();
+        let url = self.relative_to_worktree(url);
         let tags = match self.config.get_string(&format!("remote.{name}.tagopt")).ok().as_deref() {
             Some("--tags") => TagMode::All,
             Some("--no-tags") => TagMode::No,
@@ -257,7 +290,8 @@ impl<'a> Engine<'a> {
             .repo
             .remote_anonymous(&link.connect_url)
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
-        let mut wanted: Vec<String> = specs.iter().map(spec_text).collect();
+        // libgit2 does not read negative refspecs when it chooses what to download: they are applied to the plan below
+        let mut wanted: Vec<String> = specs.iter().filter(|spec| !spec.negative).map(spec_text).collect();
         if tags == TagMode::All {
             wanted.push("refs/tags/*:refs/tags/*".to_string());
         }
@@ -274,7 +308,10 @@ impl<'a> Engine<'a> {
             let odb = self.repo.odb().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             let exists = |id: Oid| odb.exists(id);
             let has_ref = |name: &str| self.repo.find_reference(name).is_ok();
-            let followed = followed_tags(&heads, &plan, &exists, &has_ref);
+            let followed: Vec<_> = followed_tags(&heads, &plan, &exists, &has_ref)
+                .into_iter()
+                .filter(|update| !specs.iter().any(|spec| spec.excludes(&update.source)))
+                .collect();
             let missing: Vec<String> = followed
                 .iter()
                 .filter(|update| !odb.exists(update.oid))
@@ -323,25 +360,68 @@ impl<'a> Engine<'a> {
         };
         apply(&self.repo, &name, &plan.updates, &deletes)?;
         if self.config.get_bool("fetch.writeFetchHEAD").unwrap_or(true) {
-            self.write_fetch_head(&name, &link.display_url, &plan)?;
+            // an anonymous remote is written as it was typed (`.`, a path), a named one by its address
+            let shown = if typed_address {
+                crate::network_conn::anonymize_url(&name)
+            } else {
+                crate::network_conn::anonymize_url(&written)
+            };
+            self.write_fetch_head(&name, &shown, &plan)?;
         }
         Ok(())
     }
 
-    /// Git refuses to fetch into the branch that is checked out of a non-bare repository.
-    fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
-        if self.repo.is_bare() {
-            return Ok(());
+    /// A relative local path names a place from the worktree's top folder, as Git reads it, whatever folder the app runs in.
+    fn relative_to_worktree(&self, url: String) -> String {
+        match local_path(&url) {
+            Some(path) if path.is_relative() && !url.contains("://") => {
+                full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path)).to_string_lossy().into_owned()
+            }
+            _ => url,
         }
-        let Some(branch) = current_branch(&self.repo) else { return Ok(()) };
-        let reference = format!("refs/heads/{branch}");
-        if plan.updates.iter().any(|update| update.local == reference) {
-            return Err(git_error(
-                format!("fatal: Refusing to fetch into current branch {reference} of non-bare repository"),
-                128,
-            ));
+    }
+
+    /// Git refuses to fetch into a branch that is checked out in any worktree of the repository.
+    fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
+        for (reference, path) in self.checked_out_branches() {
+            if plan.updates.iter().any(|update| update.local == reference) {
+                return Err(git_error(
+                    format!("fatal: refusing to fetch into branch '{reference}' checked out at '{}'", path.display()),
+                    128,
+                ));
+            }
         }
         Ok(())
+    }
+
+    /// The branches checked out right now, with the worktree each is checked out in: the main worktree's and every linked
+    /// worktree's (a bare repository has none).
+    fn checked_out_branches(&self) -> Vec<(String, PathBuf)> {
+        let mut found = Vec::new();
+        let mut note = |repository: &Repository| {
+            if let (Some(branch), Some(workdir)) = (current_branch(repository), repository.workdir()) {
+                found.push((format!("refs/heads/{branch}"), workdir.to_path_buf()));
+            }
+        };
+        note(&self.repo);
+        if let Ok(main) = Repository::open(self.repo.commondir())
+            && !main.is_bare()
+            && main.workdir() != self.repo.workdir()
+        {
+            note(&main);
+        }
+        let main = Repository::open(self.repo.commondir()).ok();
+        let names = main.as_ref().and_then(|main| main.worktrees().ok());
+        for name in names.iter().flat_map(|names| names.iter().flatten().flatten()) {
+            if let Some(main) = &main
+                && let Ok(worktree) = main.find_worktree(name)
+                && let Ok(linked) = Repository::open_from_worktree(&worktree)
+                && linked.workdir() != self.repo.workdir()
+            {
+                note(&linked);
+            }
+        }
+        found
     }
 
     fn local_references(&self) -> Vec<String> {
@@ -379,6 +459,9 @@ impl<'a> Engine<'a> {
             let merge = self.config.get_string(&format!("branch.{branch}.merge")).ok()?;
             (remote_of == remote).then_some(merge)
         });
+        // Git writes the address without trailing slashes and without a final `.git`
+        let url = url.trim_end_matches('/');
+        let url = if url.len() > 5 { url.strip_suffix(".git").unwrap_or(url) } else { url };
         let mut lines: Vec<(bool, String)> = Vec::new();
         for fetched in &plan.fetched {
             let merges = merge.as_deref() == Some(fetched.source.as_str());
@@ -436,6 +519,7 @@ impl<'a> Engine<'a> {
             .collect();
         drop(remote);
         let spec = Spec::parse(refspec).ok_or_else(|| invalid_argument("The refspec is not valid."))?;
+        let url = self.relative_to_worktree(url);
         let link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         if let Some(path) = local_path(&url) {
             let absolute = if path.is_absolute() {

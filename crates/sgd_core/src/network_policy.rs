@@ -19,9 +19,6 @@ use std::path::{Path, PathBuf};
 pub(crate) struct RemoteSettings {
     /// `http.extraHeader` lines, in order.
     pub extra_headers: Vec<String>,
-    /// `http.sslCAInfo` and `http.sslCAPath` (Linux only; elsewhere they are refused).
-    pub ca_file: Option<PathBuf>,
-    pub ca_dir: Option<PathBuf>,
 }
 
 fn is_false(value: &str) -> bool {
@@ -203,17 +200,17 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         let ca_path = http_values(config, url, "sslCAPath").pop().or_else(|| git.variable("GIT_SSL_CAPATH"));
         let ca_info = ca_info.filter(|value| !value.is_empty());
         let ca_path = ca_path.filter(|value| !value.is_empty());
-        if cfg!(target_os = "linux") {
-            settings.ca_file = ca_info.map(PathBuf::from);
-            settings.ca_dir = ca_path.map(PathBuf::from);
-        } else if ca_info.is_some() || ca_path.is_some() {
+        // Git's http.sslCAInfo / sslCAPath REPLACE the trusted authorities for that remote. libgit2 can only add to one
+        // process-wide set (every later connection of the process would trust the file too), and so can the system
+        // store: neither is the setting's meaning, so it is refused on every system, never silently left out.
+        if ca_info.is_some() || ca_path.is_some() {
             let setting = if ca_info.is_some() { "http.sslCAInfo" } else { "http.sslCAPath" };
             return Err(refused(
                 setting,
                 format!(
-                    "This repository sets {setting}. On this system the connection is checked against the system \
-                     certificate store only, so a separate certificate file is not supported. Add the authority to \
-                     the system store, or remove the setting."
+                    "This repository sets {setting}. The connection is checked against the system certificate store \
+                     only, so a separate certificate file would silently trust more (or other) authorities than the \
+                     setting says. Add the authority to the system store, or remove the setting."
                 ),
             ));
         }
@@ -376,6 +373,26 @@ mod tests {
         assert!(is_ssh("ssh://example.com/x"));
         assert!(!is_ssh("C:\\x"));
         assert!(!is_ssh("https://example.com/x"));
+    }
+
+    #[test]
+    fn a_pinned_authority_is_refused_on_every_system() {
+        let dir = std::env::temp_dir().join(format!("simplegit-policy-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        for (text, setting) in [
+            ("[http]\n\tsslCAInfo = /etc/pinned.pem\n", "http.sslCAInfo"),
+            ("[http \"https://example.com\"]\n\tsslCAPath = /etc/pinned\n", "http.sslCAPath"),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let config = Config::open(&file).unwrap();
+            let git = Git::native(Vec::new());
+            let error = check_remote(&git, &config, "https://example.com/r.git").unwrap_err();
+            assert_eq!(crate::network_refused(&error).unwrap().setting, setting);
+            // it applies to http(s) addresses only
+            assert!(check_remote(&git, &config, "ssh://git@example.com/r.git").is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

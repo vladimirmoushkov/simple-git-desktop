@@ -328,6 +328,29 @@ fn declared_files(relative: &str, declared: &[Declared]) -> Vec<String> {
     files
 }
 
+/// Every `mod name;` of `text`, with the `#[path = "..."]` on the lines before it. For a file that is itself test-only:
+/// the files it declares are test-only too, without an attribute of their own.
+fn file_modules(text: &str) -> Vec<Declared> {
+    let mut modules = Vec::new();
+    let mut path: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("#[path") {
+            path = rest.split('"').nth(1).map(str::to_string);
+        } else if line.starts_with("#[") {
+            // another attribute of the same item
+        } else {
+            let item =
+                line.trim_start_matches("pub(crate) ").trim_start_matches("pub(super) ").trim_start_matches("pub ");
+            if let Some(name) = item.strip_prefix("mod ").and_then(|rest| rest.strip_suffix(';')) {
+                modules.push(Declared { name: name.trim().to_string(), path: path.take() });
+            }
+            path = None;
+        }
+    }
+    modules
+}
+
 /// The problems in `files` (path relative to `crates` with `/`, and the text).
 fn scan(files: &[(String, String)]) -> Vec<String> {
     let mut test_only: HashSet<String> = HashSet::new();
@@ -337,7 +360,23 @@ fn scan(files: &[(String, String)]) -> Vec<String> {
         test_only.extend(declared_files(relative, &declared));
         stripped.push((relative.clone(), code));
     }
-    let under_test_only = |file: &str| test_only.iter().any(|only| file == only || file.starts_with(only.as_str()));
+    // The modules of a test-only file are test-only as well, at any depth.
+    let is_under = |only: &HashSet<String>, file: &str| only.iter().any(|o| file == o || file.starts_with(o.as_str()));
+    let mut followed: HashSet<&str> = HashSet::new();
+    loop {
+        let next: Vec<&(String, String)> = files
+            .iter()
+            .filter(|(relative, _)| !followed.contains(relative.as_str()) && is_under(&test_only, relative))
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        for (relative, text) in next {
+            followed.insert(relative);
+            test_only.extend(declared_files(relative, &file_modules(text)));
+        }
+    }
+    let under_test_only = |file: &str| is_under(&test_only, file);
     let mut problems = Vec::new();
     for (name, code) in stripped {
         if is_tooling(&name) || under_test_only(&name) {
@@ -452,6 +491,26 @@ fn a_path_attribute_names_the_exempt_file_relative_to_the_declaring_folder() {
         ("sgd_core/src/shared/tests.rs".to_string(), call.to_string()),
     ];
     assert_eq!(scan(&files), Vec::<String>::new());
+}
+
+#[test]
+fn the_modules_of_a_test_file_are_exempt_and_those_of_a_production_file_are_not() {
+    let call = "fn x() {\n    Git::find();\n}\n";
+    let nested = "use super::*;\n#[path = \"recheck_tests.rs\"]\nmod recheck;\n";
+    let files = |attribute: &str| {
+        vec![
+            ("sgd_core/src/patch.rs".to_string(), format!("{attribute}#[path = \"tests_a.rs\"]\nmod tests_a;\n")),
+            ("sgd_core/src/tests_a.rs".to_string(), nested.to_string()),
+            ("sgd_core/src/recheck_tests.rs".to_string(), call.to_string()),
+            ("sgd_core/src/other.rs".to_string(), call.to_string()),
+        ]
+    };
+    assert_eq!(scan(&files("#[cfg(test)]\n")), ["sgd_core/src/other.rs:2: Git::find("]);
+    // The same tree without `#[cfg(test)]` at its top is production code, all of it.
+    assert_eq!(
+        scan(&files("")),
+        ["sgd_core/src/recheck_tests.rs:2: Git::find(", "sgd_core/src/other.rs:2: Git::find("]
+    );
 }
 
 #[test]

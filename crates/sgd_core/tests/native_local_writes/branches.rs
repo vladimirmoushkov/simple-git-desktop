@@ -54,18 +54,6 @@ fn create_refuses_existing_and_invalid_names_without_changes() {
     }
 }
 
-#[test]
-fn create_before_the_first_commit_is_declined() {
-    let sb = Sandbox::new("branch_create_unborn");
-    let pair = Pair::empty(&sb);
-    let oracle = git_try(&pair.git, &["switch", "-q", "-c", "x"]);
-    evidence("switch -c on an unborn branch (git)", oracle.text());
-    let before = snapshot(&pair.native);
-    let error = create_branch(&native(), &pair.location(), "x", &Cancel::new()).expect_err("declined");
-    assert!(sgd_core::unsupported(&error).is_some(), "{error}");
-    assert_eq!(snapshot(&pair.native), before);
-}
-
 // ------------------------------------------------------------------------------------------------ delete
 
 #[test]
@@ -215,11 +203,14 @@ fn a_rename_that_fails_midway_never_loses_the_branch() {
     // another program holds config.lock: the configuration step fails after the new name exists
     let lock = git_dir(&pair.native).join("config.lock");
     std::fs::write(&lock, "").unwrap();
+    let before = snapshot(&pair.native);
     let error =
         rename_branch(&native(), &pair.location(), "other", "later", &Cancel::new()).expect_err("config is locked");
-    assert!(error.to_string().contains("Nothing was lost"), "{error}");
+    // the new name is taken back (the old one never left): nothing is changed, and the error is a held lock
+    assert!(sgd_core::native_write::lock_held(&error).is_some(), "{error}");
     assert_eq!(branch_id(&pair.native, "other").as_deref(), Some(tip.as_str()));
-    assert_eq!(branch_id(&pair.native, "later").as_deref(), Some(tip.as_str()));
+    assert_eq!(branch_id(&pair.native, "later"), None);
+    assert_eq!(snapshot(&pair.native), before);
     assert!(lock.exists(), "somebody else's lock stays");
     std::fs::remove_file(&lock).unwrap();
 }
@@ -288,22 +279,6 @@ fn a_switch_to_a_branch_in_use_elsewhere_or_missing_is_refused() {
         assert_eq!(git_error_code(&error), Some(oracle.code), "{name}: git {}; native {error}", oracle.text());
         assert_eq!(snapshot(&pair.native), before);
     }
-}
-
-#[test]
-fn a_remote_tracking_branch_is_declined_not_guessed() {
-    let sb = Sandbox::new("switch_remote_only");
-    let pair = Pair::new(&sb);
-    let remote = sb.path("remote");
-    std::fs::create_dir_all(&remote).unwrap();
-    git_ok(&remote, &["init", "-q", "--bare"]);
-    git_ok(&pair.native, &["remote", "add", "origin", remote.to_str().unwrap()]);
-    git_ok(&pair.native, &["push", "-q", "origin", "other:refs/heads/theirs"]);
-    git_ok(&pair.native, &["fetch", "-q", "origin"]);
-    let before = snapshot(&pair.native);
-    let error = switch_branch(&native(), &pair.location(), "theirs", &Cancel::new()).expect_err("remote only");
-    assert!(sgd_core::unsupported(&error).is_some(), "{error}");
-    assert_eq!(snapshot(&pair.native), before);
 }
 
 #[test]

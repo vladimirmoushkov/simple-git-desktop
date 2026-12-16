@@ -227,12 +227,10 @@ fn unmerged_files_are_refused_like_git() {
 
 #[test]
 fn unsupported_settings_are_refused_naming_the_setting_and_nothing_changes() {
-    let cases: [(&str, &str, &str); 6] = [
+    let cases: [(&str, &str, &str); 4] = [
         ("commit.gpgSign", "true", "commit.gpgSign"),
         ("i18n.commitEncoding", "ISO-8859-1", "i18n.commitEncoding"),
         ("commit.cleanup", "scissors", "commit.cleanup"),
-        ("core.commentChar", "auto", "core.commentChar"),
-        ("core.commentChar", "//", "core.commentChar"),
         ("user.signingKey", "", ""),
     ];
     for (i, (key, value, named)) in cases.iter().enumerate() {

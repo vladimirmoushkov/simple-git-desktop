@@ -81,9 +81,25 @@ pub(crate) enum IndexFallback {
     DeclineWhenNeeded,
 }
 
+/// Which copy of a `.gitattributes` Git reads first (attr.c `read_attr`, by the direction of the command).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ReadOrder {
+    /// `GIT_ATTR_CHECKIN`: the working file, and the index's copy when there is none. What `git add`, `git commit`
+    /// and `git diff` do.
+    #[default]
+    FileThenIndex,
+    /// `GIT_ATTR_CHECKOUT`: the index's copy, and the working file when the index has none. What `git checkout` and
+    /// `git switch` do while they write files; the index is then the one the command is building (the target's).
+    IndexThenFile,
+}
+
 /// What the index holds for one path, as far as an attribute file is concerned.
 pub(crate) enum IndexBlob {
+    /// The index has no such entry (the working file is then read, in either order).
     Absent,
+    /// The index will not have it and neither will the working folder (a checkout removes it before it writes):
+    /// nothing is read. Only a caller that knows the result of a move returns this.
+    Removed,
     Regular(Vec<u8>),
     /// An entry that is not a regular file (a link, a submodule): Git's reading of it is not reproduced.
     Other,
@@ -134,6 +150,7 @@ pub(crate) struct Sources {
     pub worktree: PathBuf,
     pub ignore_case: bool,
     pub fallback: IndexFallback,
+    pub order: ReadOrder,
 }
 
 impl Sources {
@@ -151,7 +168,13 @@ impl Sources {
         }
         let ignore_case = config.get_bool("core.ignorecase").unwrap_or(cfg!(windows));
         let global = global_file(config, xdg)?;
-        Ok(Sources { system, global, info, worktree, ignore_case, fallback })
+        Ok(Sources { system, global, info, worktree, ignore_case, fallback, order: ReadOrder::FileThenIndex })
+    }
+
+    /// The same sources, read in another order (see [`ReadOrder`]).
+    pub fn with_order(mut self, order: ReadOrder) -> Sources {
+        self.order = order;
+        self
     }
 }
 
@@ -828,11 +851,21 @@ impl Attributes {
             if directory.is_empty() { ".gitattributes".to_string() } else { format!("{directory}/.gitattributes") };
         let file = self.sources.worktree.join(&relative);
         self.cached(&format!("dir:{directory}"), &file, || {
+            if self.sources.order == ReadOrder::IndexThenFile {
+                return match index.attribute_blob(&relative)? {
+                    IndexBlob::Regular(bytes) => Ok(Some((bytes, directory.is_empty()))),
+                    IndexBlob::Removed => Ok(None),
+                    IndexBlob::Other => Err(Decline::new(format!(
+                        "{relative} is a link or a submodule in the index, which is not read"
+                    ))),
+                    IndexBlob::Absent => Ok(read_checked(&file)?.map(|bytes| (bytes, directory.is_empty()))),
+                };
+            }
             if let Some(bytes) = read_checked(&file)? {
                 return Ok(Some((bytes, directory.is_empty())));
             }
             match index.attribute_blob(&relative)? {
-                IndexBlob::Absent => Ok(None),
+                IndexBlob::Absent | IndexBlob::Removed => Ok(None),
                 IndexBlob::Other => {
                     Err(Decline::new(format!("{relative} is a link or a submodule in the index, which is not read")))
                 }

@@ -343,12 +343,13 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         Strength::Reports,
         &Cancel::new(),
     );
-    // The branch exists; a `post-checkout` that fails makes the call fail with the hook's exit code and its output, as
+    // The branch exists; a `post-checkout` that fails makes the call fail with exit code 1 and the hook's output, as
     // `git switch --create` does.
     if let Ok(Some(run)) = hook
         && run.code != 0
     {
-        return Err(git_error(run.output.trim_end().to_string(), run.code));
+        // `git switch --create` has printed "Switched to a new branch" by then, and exits 1 whatever the hook's code was
+        return Err(git_error(format!("Switched to a new branch '{name}'\n{}", run.output.trim_end()), 1));
     }
     Ok(())
 }

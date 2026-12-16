@@ -183,6 +183,23 @@ fn a_branch_name_that_clashes_with_a_branch_folder_is_refused_in_gits_words() {
 }
 
 #[test]
+fn a_post_checkout_hook_with_another_code_fails_the_call_with_one_and_gits_first_line() {
+    let sb = Sandbox::new("wiring_create_hook_code");
+    let pair = Pair::new(&sb);
+    pair.both(|d| write(d, ".git/hooks/post-checkout", "#!/bin/sh\necho 'hook says hi'\nexit 3\n"));
+    let oracle = git_dated_try(&pair.git, T0 + 500, &["switch", "--create", "topic"]);
+    assert_eq!(oracle.code, 1, "{}", oracle.text());
+    let git = native_dated(T0 + 500);
+    let error = git.create_branch(&pair.location(), "topic").expect_err("the hook fails the call");
+    let failed = error.downcast_ref::<sgd_core::GitError>().expect("a Git error");
+    assert_eq!(failed.exit_code, 1, "{error:#}");
+    assert_eq!(failed.message.trim_end(), oracle.stderr.trim_end().replace("\r\n", "\n"), "{error:#}");
+    assert!(failed.message.starts_with("Switched to a new branch 'topic'"), "{}", failed.message);
+    assert_same("create with a post-checkout that exits 3", &pair);
+    no_program(&git);
+}
+
+#[test]
 fn a_failing_post_checkout_hook_still_leaves_the_new_branch_and_fails_the_call_like_git() {
     let sb = Sandbox::new("wiring_create_hook");
     let pair = Pair::new(&sb);

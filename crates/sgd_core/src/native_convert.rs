@@ -246,6 +246,7 @@ pub(super) fn index_blob_has_cr(index: &IndexFile, repo: &Repository, path: &str
 /// convert.c `enum convert_crlf_action`, after `convert_attrs` has settled it (`text` has become `TextCrlf` or
 /// `TextInput`, an undefined action has become `Binary` or one of the `Auto` kinds by `core.autocrlf`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // convert.c's names
 pub(crate) enum Crlf {
     Binary,
     TextInput,
@@ -418,7 +419,7 @@ impl Converter {
     /// only when the answer decides (`text=auto`, with a CRLF in the content): `Some(content)`, or None when the path
     /// has no regular entry; Err when it could not be read.
     pub(crate) fn to_git(
-        &self,
+        self,
         plan: Plan,
         path: &str,
         mut bytes: Vec<u8>,
@@ -484,7 +485,8 @@ impl Converter {
 
     /// Blob content on its way out to the working folder (`convert_to_working_tree`: `ident`, then line ends).
     /// `id` is the blob's object id, which `ident` writes into the file.
-    pub(crate) fn to_worktree<'a>(&self, plan: Plan, content: &'a [u8], id: Oid) -> Cow<'a, [u8]> {
+    #[allow(dead_code)] // the switch, the clone and the status of other lanes call it
+    pub(crate) fn to_worktree<'a>(self, plan: Plan, content: &'a [u8], id: Oid) -> Cow<'a, [u8]> {
         let mut out = Cow::Borrowed(content);
         if plan.ident
             && let Some(expanded) = ident_to_worktree(&out, id)
@@ -573,6 +575,7 @@ fn ident_to_git(bytes: Vec<u8>) -> Vec<u8> {
 
 /// convert.c `ident_to_worktree`: `$Id$` and `$Id: ... $` on one line become `$Id: <blob id> $`. None when there is
 /// nothing to expand.
+#[allow(dead_code)] // reached through `to_worktree`
 fn ident_to_worktree(bytes: &[u8], id: Oid) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = 0;

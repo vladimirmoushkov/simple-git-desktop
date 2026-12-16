@@ -27,12 +27,23 @@ pub enum Outcome {
     Other(String),
 }
 
+/// A line of Git's stderr that only warns: the line-end warnings of `core.safecrlf=warn`, the one about a `!` in a
+/// `.gitattributes` line (with its second line) and the like. They change nothing that is staged.
+fn is_git_warning(line: &str) -> bool {
+    line.starts_with("warning: ") || line.starts_with("Use '\\!' for literal leading exclamation")
+}
+
 pub fn outcome(result: anyhow::Result<()>) -> Outcome {
     match result {
         Ok(()) => Outcome::Done,
         Err(error) => {
             if let Some(git) = error.downcast_ref::<sgd_core::GitError>() {
-                Outcome::Git { code: git.exit_code, message: git.message.trim().replace("\r\n", "\n") }
+                // `core.safecrlf=warn` (Git's default) makes Git print "warning: in the working copy of ..." on stderr
+                // for each file whose line ends it would change; the engine does not print them (nothing stages
+                // differently), so they are left out of the comparison.
+                let message = git.message.trim().replace("\r\n", "\n");
+                let message: Vec<&str> = message.lines().filter(|line| !is_git_warning(line)).collect();
+                Outcome::Git { code: git.exit_code, message: message.join("\n") }
             } else if let Some(unsupported) = sgd_core::unsupported(&error) {
                 Outcome::Unsupported(unsupported.to_string())
             } else {
@@ -180,7 +191,10 @@ pub fn normalized_debug(dir: &Path) -> String {
         } else if let Some(rest) = trimmed.strip_prefix("size: ") {
             // Both Git and libgit2 write size 0 for an entry that is racily clean (the file's time is not before
             // the index's), so whether the size is the file's depends on timing; only the flags are compared.
-            out.push_str(&format!("  size: *{}", rest.split_once('\t').map_or(String::new(), |(_, flags)| format!("\t{flags}"))));
+            out.push_str(&format!(
+                "  size: *{}",
+                rest.split_once('\t').map_or(String::new(), |(_, flags)| format!("\t{flags}"))
+            ));
         } else {
             out.push_str(&format!("  {trimmed}"));
         }
@@ -213,7 +227,7 @@ fn forget_stat(dir: &Path) {
     use std::process::{Command, Stdio};
     let listing = git_ok(dir, &["ls-files", "-s", "-z"]);
     let mut command = Command::new("git");
-    command.current_dir(dir).args(["update-index", "--index-info", "-z"]).env("LC_ALL", "C");
+    command.current_dir(dir).args(["update-index", "-z", "--index-info"]).env("LC_ALL", "C");
     for (name, value) in base_variables() {
         command.env(name, value);
     }

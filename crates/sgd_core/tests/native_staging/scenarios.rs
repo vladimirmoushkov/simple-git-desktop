@@ -290,6 +290,44 @@ fn ignored_files_named_explicitly() {
     assert!(matches!(outcome, Outcome::Git { code: 1, .. }), "{outcome:?}");
 }
 
+/// Git names the topmost ignored folder, not the file in it, and says nothing about ignored files met while it walks a
+/// folder; a `!` rule and a rule that ends in a slash are Git's, not libgit2's.
+#[test]
+fn an_ignored_folder_is_the_name_git_reports() {
+    let rig = Rig::based("sc_ignored_folder");
+    rig.both(|d| {
+        write(d, ".gitignore", "ign/\n*.log\nlogs/*\n!logs/.gitkeep\ndeep/*/\nbin/*\n!bin/tool.sh\n");
+        write(d, "ign/a.txt", "a\n");
+        write(d, "ign/b.txt", "b\n");
+        write(d, "sub/x.log", "x\n");
+        write(d, "sub/y.txt", "y\n");
+        write(d, "logs/a.log", "a\n");
+        write(d, "logs/.gitkeep", "k\n");
+        write(d, "deep/a/f", "f\n");
+        write(d, "deep/h.txt", "h\n");
+        write(d, "bin/tool.sh", "t\n");
+        write(d, "bin/other", "o\n");
+    });
+    for (what, paths) in [
+        ("a file in an ignored folder", vec!["ign/a.txt"]),
+        ("two files in it", vec!["ign/a.txt", "ign/b.txt"]),
+        ("the folder and a file in it", vec!["ign", "ign/a.txt"]),
+        ("an ignored file in a folder that is not", vec!["sub/x.log", "sub/y.txt"]),
+        ("a folder with an ignored file", vec!["sub"]),
+        ("a file below a folder rule with a star", vec!["deep/a/f"]),
+        ("a folder the rule with a star ignores", vec!["deep/a"]),
+        ("a folder that holds one", vec!["deep"]),
+        ("a file a ! rule takes back", vec!["logs/.gitkeep", "logs/a.log"]),
+        ("a folder with a taken-back file", vec!["logs"]),
+        ("the other form of the same rule", vec!["bin/tool.sh", "bin/other"]),
+    ] {
+        rig.stage(what, &paths);
+        rig.both(|d| {
+            git_ok(d, &["reset", "-q"]);
+        });
+    }
+}
+
 #[test]
 fn a_tracked_file_that_is_now_ignored_is_still_staged() {
     let rig = Rig::based("sc_ignored_tracked");

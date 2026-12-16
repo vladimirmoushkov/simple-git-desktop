@@ -9,7 +9,7 @@
 use crate::compare::*;
 use crate::lines::{changed_lines, patch_of, pick_of, request};
 use crate::support::*;
-use sgd_core::{Cancel, DiffKind};
+use sgd_core::{Cancel, Change, DiffKind};
 use std::path::Path;
 
 struct Rng(u64);
@@ -93,7 +93,8 @@ fn random_text(rng: &mut Rng) -> Vec<u8> {
             1 => " $Id: stale $",
             _ => "",
         };
-        let line = format!("{} {}{}{keyword}", WORDS[rng.below(WORDS.len())], n, if rng.chance(10) { "\tx" } else { "" });
+        let line =
+            format!("{} {}{}{keyword}", WORDS[rng.below(WORDS.len())], n, if rng.chance(10) { "\tx" } else { "" });
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(eol);
     }
@@ -142,10 +143,26 @@ fn write_bytes(dir: &Path, name: &str, bytes: &[u8]) {
 fn reset(dir: &Path) {
     git_ok(dir, &["reset", "-q", "--hard", "HEAD"]);
     git_ok(dir, &["clean", "-fdxq"]);
-    for name in ["f", "a.txt", "b.txt"] {
-        let _ = name;
-    }
+    let _ = std::fs::remove_file(dir.join(".git").join("info").join("exclude"));
 }
+
+/// Ignore rules that libgit2 reads differently from Git (a `!` rule that takes back one inside a folder's `*`, a rule
+/// that ends in a slash, a nested file that takes a rule back, `info/exclude`): the files they are about, and which
+/// of them to name in a request.
+/// A label, the rule files (path, text) and the files and folders the round names.
+type IgnoreSetup = (&'static str, &'static [(&'static str, &'static str)], &'static [&'static str]);
+
+const IGNORE_SETUPS: [IgnoreSetup; 5] = [
+    ("logs/* !.gitkeep", &[(".gitignore", "logs/*\n!.gitkeep\n")], &["logs/a.log", "logs/.gitkeep", "logs/d/x.log"]),
+    ("bin/* !tool.sh", &[(".gitignore", "bin/*\n!tool.sh\n")], &["bin/tool.sh", "bin/other", "bin"]),
+    ("*/", &[(".gitignore", "*/\n")], &["gen/x.txt", "top.dat", "gen"]),
+    (
+        "nested takes back",
+        &[(".gitignore", "*.tmp\n"), ("sub/.gitignore", "!keep.tmp\n")],
+        &["top.tmp", "sub/keep.tmp", "sub/other.tmp", "sub"],
+    ),
+    ("info/exclude", &[(".git/info/exclude", "ign/\n*.bak\n")], &["ign/a.txt", "x.bak", "y.txt", "ign"]),
+];
 
 /// One round. Returns what it did, for the evidence.
 fn round(rig: &Rig, seed: u64, number: u64) -> String {
@@ -163,6 +180,9 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
     let attributes = random_attributes(&mut rng);
     // a rule that is changed in the working folder after the commit and not staged: `git add` reads the file
     let working_attributes = if rng.chance(20) { Some(random_attributes(&mut rng)) } else { None };
+    let uses_ident = [&attributes, working_attributes.as_ref().unwrap_or(&None)]
+        .iter()
+        .any(|a| a.as_ref().is_some_and(|text| text.contains("ident")));
     log.push(format!("autocrlf={auto} attributes={attributes:?} unstaged attributes={working_attributes:?}"));
     rig.both(|d| {
         reset(d);
@@ -170,7 +190,7 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
         for name in NAMES {
             let _ = std::fs::remove_file(d.join(name));
         }
-        match attributes {
+        match &attributes {
             Some(text) => write_bytes(d, ".gitattributes", text.as_bytes()),
             None => {
                 let _ = std::fs::remove_file(d.join(".gitattributes"));
@@ -191,6 +211,31 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
                 let _ = std::fs::remove_file(d.join(".gitattributes"));
             }
         });
+    }
+    // ignore rules, and some of the files they are about named in one request (ignored files too: Git's hint)
+    if rng.chance(30) {
+        let (label, rules, files) = IGNORE_SETUPS[rng.below(IGNORE_SETUPS.len())];
+        rig.both(|d| {
+            for (file, text) in rules {
+                let _ = std::fs::create_dir_all(d.join(file).parent().unwrap());
+                write_bytes(d, file, text.as_bytes());
+            }
+            for file in files {
+                if !file.contains('/') && !file.contains('.') {
+                    continue; // a folder name: asked as it is, not created as a file
+                }
+                write_bytes(d, file, b"line\n");
+            }
+        });
+        let named: Vec<Change> = files.iter().filter(|_| rng.chance(65)).map(|f| plain(f)).collect();
+        if !named.is_empty() {
+            log.push(format!(
+                "ignore {label}: stage {}",
+                named.iter().map(|c| c.path.as_str()).collect::<Vec<_>>().join(",")
+            ));
+            let (g, n) = rig.run_stage(&named);
+            assert_eq!(g, n, "seed {seed} round {number}: stage named files with rules '{label}': {named:?}");
+        }
     }
     // the working folder: edits, deletions, new files, renames, a folder where a file was
     let mut touched: Vec<String> = Vec::new();
@@ -265,7 +310,10 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
                 assert_eq!(g, n, "{what}: unstage {chosen:?}");
             }
             _ => {
-                // lines of one file
+                // lines of one file (not where `ident` applies: staging lines of such a file is refused by name)
+                if uses_ident {
+                    continue;
+                }
                 let unstage = rng.chance(35);
                 let candidates: Vec<_> = status
                     .iter()

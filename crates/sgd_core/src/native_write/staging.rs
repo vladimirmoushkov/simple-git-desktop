@@ -40,10 +40,10 @@
 use super::guards::IndexView;
 use super::hooks::{HookSet, Strength};
 use super::index_txn::IndexTxn;
+use crate::IgnoreAnswer;
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
 use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
 use crate::native_patch::attributes::{Attributes, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
-use crate::IgnoreAnswer;
 use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
 use crate::native_patch::{Stop, try_export_patch};
 use crate::process::{busy_error, git_error, unsupported_error};
@@ -320,6 +320,23 @@ fn ignored_by_git(git: &Git, location: &RepositoryLocation, operation: &str, pat
         .collect()
 }
 
+/// What the ignore questions need: the engine and the checkout.
+struct Rules<'a> {
+    git: &'a Git,
+    location: &'a RepositoryLocation,
+}
+
+/// `a/`, `a/b/` for `a/b/c`: the folders above a path, topmost first.
+fn ancestor_folders(path: &str) -> Vec<String> {
+    path.match_indices('/').map(|(at, _)| path[..=at].to_string()).collect()
+}
+
+/// Whether the index holds an entry below `folder` (written with its trailing slash).
+fn has_entries_under(index: &Index, folder: &str) -> bool {
+    let at = lower_bound(index, folder.as_bytes());
+    index.get(at).is_some_and(|entry| entry.path.starts_with(folder.as_bytes()))
+}
+
 fn plan_stage(
     git: &Git,
     location: &RepositoryLocation,
@@ -329,22 +346,47 @@ fn plan_stage(
     cancel: &Cancel,
 ) -> Result<StagePlan> {
     let mut plan = StagePlan::default();
+    let rules = Rules { git, location };
     let mut folded: Option<HashSet<Vec<u8>>> = None;
-    // Files that the index does not know, asked together.
-    let mut untracked: Vec<&str> = Vec::new();
+    // What Git's rules are asked about, all at once: the files the index does not know, the folders named, and the
+    // folders above each of them (Git reports the topmost ignored folder, not the file inside it).
+    let mut asked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (position, path) in paths.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
         }
-        if entries_named(&txn.index, path).is_empty()
-            && std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| !meta.is_dir())
-            && !folded_tracked(txn, path, &mut folded)
-        {
-            untracked.push(path);
+        let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else { continue };
+        if meta.is_dir() {
+            asked.insert(format!("{path}/"));
+        } else if entries_named(&txn.index, path).is_empty() && !folded_tracked(txn, path, &mut folded) {
+            asked.insert(path.clone());
+        } else {
+            continue;
+        }
+        for folder in ancestor_folders(path) {
+            asked.insert(folder);
         }
     }
+    let asked: Vec<String> = asked.into_iter().collect();
+    let asked_refs: Vec<&str> = asked.iter().map(String::as_str).collect();
     let answers: std::collections::HashMap<&str, bool> =
-        untracked.iter().copied().zip(ignored_by_git(git, location, STAGE, &untracked)?).collect();
+        asked_refs.iter().copied().zip(ignored_by_git(git, location, STAGE, &asked_refs)?).collect();
+    // The name Git reports for an ignored path: the topmost folder above it that its rules exclude and in which the
+    // index holds nothing, else the path itself.
+    let reported = |path: &str, folder: bool| -> Option<String> {
+        let own = if folder { format!("{path}/") } else { path.to_string() };
+        if !answers.get(own.as_str()).copied().unwrap_or(false) {
+            return None;
+        }
+        let top = ancestor_folders(path)
+            .into_iter()
+            .chain(folder.then(|| own.clone()))
+            .find(|dir| answers.get(dir.as_str()).copied().unwrap_or(false) && !has_entries_under(&txn.index, dir));
+        Some(match top {
+            Some(dir) => dir.trim_end_matches('/').to_string(),
+            None => path.to_string(),
+        })
+    };
     for (position, path) in paths.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
@@ -357,14 +399,17 @@ fn plan_stage(
             ));
         }
         match std::fs::symlink_metadata(workdir.join(path)) {
-            Ok(meta) if meta.is_dir() => plan_folder(git, location, txn, workdir, path, &named, &mut plan, cancel)?,
+            Ok(meta) if meta.is_dir() => match reported(path, true) {
+                Some(top) => plan.ignored.push(top),
+                None => plan_folder(&rules, txn, workdir, path, &named, &mut plan, cancel)?,
+            },
             Ok(_) => {
                 // Git matches the path as it was spelled, so a tracked file asked for in another case is left alone.
                 if named.is_empty() && folded_tracked(txn, path, &mut folded) {
                     continue;
                 }
-                if named.is_empty() && answers.get(path.as_str()).copied().unwrap_or(false) {
-                    plan.ignored.push(path.clone());
+                if let Some(top) = named.is_empty().then(|| reported(path, false)).flatten() {
+                    plan.ignored.push(top);
                 } else {
                     plan.adds.push(path.clone());
                 }
@@ -387,8 +432,7 @@ fn plan_stage(
 
 /// A folder given by name: its own repository becomes a pointer; otherwise what changed below it.
 fn plan_folder(
-    git: &Git,
-    location: &RepositoryLocation,
+    rules: &Rules<'_>,
     txn: &IndexTxn,
     workdir: &Path,
     path: &str,
@@ -454,7 +498,7 @@ fn plan_folder(
     }
     let mut asked: Vec<&str> = ignored_folders.iter().map(String::as_str).collect();
     asked.extend(found_adds.iter().filter(|(_, ask)| *ask).map(|(found, _)| found.as_str()));
-    let answers = ignored_by_git(git, location, STAGE, &asked)?;
+    let answers = ignored_by_git(rules.git, rules.location, STAGE, &asked)?;
     for (folder, ignored) in ignored_folders.iter().zip(&answers) {
         if !ignored {
             return Err(unsupported_error(
@@ -778,9 +822,13 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     finish(txn, &mut hooks, cancel)?;
     phase("index written");
     if !plan.ignored.is_empty() {
+        // Git lists each once, sorted.
+        let mut ignored = plan.ignored.clone();
+        ignored.sort();
+        ignored.dedup();
         let advice = txn_advice;
         let mut message =
-            format!("The following paths are ignored by one of your .gitignore files:\n{}", plan.ignored.join("\n"));
+            format!("The following paths are ignored by one of your .gitignore files:\n{}", ignored.join("\n"));
         if advice {
             message.push_str(
                 "\nhint: Use -f if you really want to add them.\nhint: Disable this message with \"git config advice.addIgnoredFile false\"",
@@ -916,6 +964,11 @@ fn blocker_in(git: &Git, repo: &Repository, index: &Index, path: &str) -> Result
     if entries_named(index, path).iter().any(|entry| entry.flags_extended & INTENT_TO_ADD != 0) {
         return Ok(Some(format!(
             "Lines of {name} can't be staged one by one yet: it is marked intent-to-add. Stage the whole file."
+        )));
+    }
+    if !matches!(resolved.get("ident"), Setting::Unspecified | Setting::Unset) {
+        return Ok(Some(format!(
+            "Lines of {name} can't be staged one by one yet: Git expands $Id$ in it. Stage the whole file."
         )));
     }
     if let Setting::Value(value) = resolved.get("filter") {

@@ -23,7 +23,9 @@
 use crate::Git;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_ignore::IgnoreAnswer;
-use crate::native_worktrees::{Context, Registered, clean_os, context, find, lock_reason, real_text, refuse_submodules};
+use crate::native_worktrees::{
+    Context, Registered, clean_os, context, find, lock_reason, real_text, refuse_submodules,
+};
 use crate::native_write::checkout_guards::Change;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
 use crate::native_write::worktree_writer;
@@ -34,7 +36,6 @@ use git2::{ObjectType, Repository, TreeWalkMode, TreeWalkResult};
 use std::path::{Path, PathBuf};
 
 const REMOVE: &str = "remove a worktree";
-const GITLINK: u32 = 0o160000;
 
 const WORDING: Wording = Wording {
     verb: "removal",
@@ -75,7 +76,9 @@ fn step(name: &str, changed: bool) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) if changed => Err(partial_error(
             REMOVE,
-            format!("{error}. Some files of the worktree are gone (they were the committed ones); remove it again to finish."),
+            format!(
+                "{error}. Some files of the worktree are gone (they were the committed ones); remove it again to finish."
+            ),
         )),
         Err(error) => Err(nothing_changed(error)),
     }
@@ -119,13 +122,17 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
         }
         if force == 0 {
             refuse_submodules(&found.admin, &folder, REMOVE)?;
-            refuse_unclean(git, &folder, &arg)?;
+            // a removal of ours that stopped halfway left the tracked files it deleted missing: they are not changes
+            // of the person's, and the proof of the move and the look at the other files below still apply
+            if !found.admin.join(MARKER).exists() {
+                refuse_unclean(git, &folder, &arg)?;
+            }
         }
     }
     step("worktree-remove:checked", false)?;
     if present {
         if force == 0 {
-            remove_clean(git, &folder)?;
+            remove_clean(git, &folder, &found.admin, earlier_attempt(&found.admin).as_deref())?;
         } else {
             remove_everything(&folder)?;
         }
@@ -139,7 +146,8 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
 /// the registration.
 fn validate(ctx: &Context, found: &Registered, location: &RepositoryLocation, folder: &Path) -> Result<()> {
     let dotgit = format!("{}/.git", found.path);
-    let fail = |detail: String| git_error(format!("fatal: validation failed, cannot remove working tree: {detail}"), 128);
+    let fail =
+        |detail: String| git_error(format!("fatal: validation failed, cannot remove working tree: {detail}"), 128);
     let file = folder.join(".git");
     match std::fs::symlink_metadata(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -158,8 +166,7 @@ fn validate(ctx: &Context, found: &Registered, location: &RepositoryLocation, fo
     if target.is_empty() {
         return Err(fail(format!("'{dotgit}' is not a .git file, error code 6")));
     }
-    let target_path =
-        if Path::new(target).is_absolute() { PathBuf::from(target) } else { folder.join(target) };
+    let target_path = if Path::new(target).is_absolute() { PathBuf::from(target) } else { folder.join(target) };
     if !target_path.join("HEAD").is_file() {
         return Err(fail(format!("'{dotgit}' is not a .git file, error code 7")));
     }
@@ -201,7 +208,10 @@ fn refuse_unclean(git: &Git, folder: &Path, arg: &str) -> Result<()> {
         ));
     }
     if !status.changes.is_empty() {
-        return Err(git_error(format!("fatal: '{arg}' contains modified or untracked files, use --force to delete it"), 128));
+        return Err(git_error(
+            format!("fatal: '{arg}' contains modified or untracked files, use --force to delete it"),
+            128,
+        ));
     }
     Ok(())
 }
@@ -244,7 +254,18 @@ fn head_files(repo: &Repository) -> Result<Vec<Change>> {
     Ok(out)
 }
 
-fn remove_clean(git: &Git, folder: &Path) -> Result<()> {
+/// The marker a removal of ours leaves in the registration once it has started to delete files: the next removal knows
+/// that the tracked files that are missing were taken out by it, not by the person. It lists, one path a line, what the
+/// ignore rules said was ignored (the rules are files of the worktree, which that removal may have deleted already).
+const MARKER: &str = "sgd-removing";
+
+/// The ignored paths an earlier removal of ours recorded, when there is one.
+fn earlier_attempt(admin: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(admin.join(MARKER)).ok()?;
+    Some(text.lines().map(str::to_string).collect())
+}
+
+fn remove_clean(git: &Git, folder: &Path, admin: &Path, earlier: Option<&[String]>) -> Result<()> {
     let resolved = native_write::resolved_folder(folder);
     // The worktree's own handle and index. No `index.lock` is taken: the worktree goes away, a lock left by a crash
     // would block the next removal, and the writer looks at every file once more before it removes it.
@@ -254,7 +275,23 @@ fn remove_clean(git: &Git, folder: &Path) -> Result<()> {
     let changes = head_files(&repo)?;
     let request = MoveRequest { git, location: &opened, operation: REMOVE, wording: WORDING, changes: &changes };
     let token = prove_move(&request, &repo, &index)?;
+    // what is in the folder besides the tracked files, told apart before any file goes (the rules to ignore it are
+    // tracked files themselves): ignored things are deleted afterwards, anything else is not ours to delete
+    let plan = plan_leftovers(git, &opened, &resolved, &index, earlier)?;
+    if !plan.untracked.is_empty() {
+        return Err(git_error(
+            format!(
+                "fatal: '{}' contains modified or untracked files, use --force to delete it; nothing was changed ({})",
+                folder.display(),
+                list(&plan.untracked)
+            ),
+            128,
+        ));
+    }
     step("worktree-remove:proved", false)?;
+    let recorded: String =
+        plan.ignored.iter().filter(|path| !path.contains(['\n', '\r'])).map(|path| format!("{path}\n")).collect();
+    std::fs::write(admin.join(MARKER), recorded).map_err(|e| nothing_changed(clean_os(&e)))?;
     git.release_readers(&opened);
     let applied = worktree_writer::apply(token, &mut index).map_err(|stopped| {
         if stopped.changed {
@@ -281,16 +318,19 @@ fn remove_clean(git: &Git, folder: &Path) -> Result<()> {
     // the index is not saved: the registration goes with it
     drop((index, repo));
     step("worktree-remove:files-gone", true)?;
-    let kept = clear_ignored(git, &opened, &resolved)?;
-    if !kept.is_empty() {
-        return Err(partial_error(
-            REMOVE,
-            format!(
-                "The committed files are gone, but these are not ignored and were kept: {}. The worktree stays \
-                 registered; look at them, then remove it again.",
-                list(&kept)
-            ),
-        ));
+    for path in &plan.ignored {
+        delete_below(&resolved.join(path)).map_err(|e| {
+            partial_error(REMOVE, format!("failed to delete '{path}': {}; the worktree was kept", clean_os(&e)))
+        })?;
+    }
+    // the folders that are empty now, the deepest first
+    let mut visited = plan.visited;
+    visited.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
+    for dir in visited.iter().filter(|dir| !dir.is_empty()) {
+        let at = resolved.join(dir);
+        if see(&at) == Kind::Dir {
+            let _ = std::fs::remove_dir(&at);
+        }
     }
     step("worktree-remove:leftovers-gone", true)?;
     finish_folder(&resolved)
@@ -298,32 +338,55 @@ fn remove_clean(git: &Git, folder: &Path) -> Result<()> {
 
 fn list(paths: &[String]) -> String {
     let first: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
-    format!("{}{}", first.join(", "), if paths.len() > 5 { format!(" and {} more", paths.len() - 5) } else { String::new() })
+    format!(
+        "{}{}",
+        first.join(", "),
+        if paths.len() > 5 { format!(" and {} more", paths.len() - 5) } else { String::new() }
+    )
 }
 
-/// Deletes what is left below the folder when the ignore reader says Git ignores it; returns what it kept (not
-/// ignored, or not decidable). Folders that end up empty are removed. Never follows a link.
-fn clear_ignored(git: &Git, opened: &RepositoryLocation, folder: &Path) -> Result<Vec<String>> {
-    let mut kept: Vec<String> = Vec::new();
-    let mut visited: Vec<String> = Vec::new();
+/// What the folder holds besides the tracked files.
+struct Leftovers {
+    /// Ignored files and folders (top-most): deleted with the worktree.
+    ignored: Vec<String>,
+    /// Not tracked and not ignored (or not decidable): the person's, never deleted.
+    untracked: Vec<String>,
+    /// The folders looked into.
+    visited: Vec<String>,
+}
+
+fn plan_leftovers(
+    git: &Git,
+    opened: &RepositoryLocation,
+    folder: &Path,
+    index: &git2::Index,
+    earlier: Option<&[String]>,
+) -> Result<Leftovers> {
+    let mut files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in index.iter() {
+        let path = String::from_utf8_lossy(&entry.path).into_owned();
+        files.insert(path);
+    }
+    let unreadable = |dir: &str, error: &std::io::Error| {
+        nothing_changed(format!("the folder '{dir}' could not be read ({})", clean_os(error)))
+    };
+    let mut plan = Leftovers { ignored: Vec::new(), untracked: Vec::new(), visited: Vec::new() };
     let mut level: Vec<String> = vec![String::new()];
     while !level.is_empty() {
         let mut children: Vec<(String, bool)> = Vec::new();
         for dir in &level {
             let at = if dir.is_empty() { folder.to_path_buf() } else { folder.join(dir) };
-            let entries = std::fs::read_dir(&at).map_err(|e| {
-                partial_error(REMOVE, format!("the folder '{}' could not be read ({}); the worktree was kept", dir, clean_os(&e)))
-            })?;
-            visited.push(dir.clone());
-            for entry in entries {
-                let entry = entry.map_err(|e| {
-                    partial_error(REMOVE, format!("the folder '{}' could not be read ({}); the worktree was kept", dir, clean_os(&e)))
-                })?;
+            plan.visited.push(dir.clone());
+            for entry in std::fs::read_dir(&at).map_err(|e| unreadable(dir, &e))? {
+                let entry = entry.map_err(|e| unreadable(dir, &e))?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if dir.is_empty() && name == ".git" {
                     continue;
                 }
                 let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
+                if files.contains(&relative) && see(&at.join(entry.file_name())) != Kind::Dir {
+                    continue; // tracked: the writer's
+                }
                 let is_dir = see(&at.join(entry.file_name())) == Kind::Dir;
                 children.push((relative, is_dir));
             }
@@ -334,32 +397,25 @@ fn clear_ignored(git: &Git, opened: &RepositoryLocation, folder: &Path) -> Resul
         let asked: Vec<String> =
             children.iter().map(|(path, is_dir)| if *is_dir { format!("{path}/") } else { path.clone() }).collect();
         let refs: Vec<&str> = asked.iter().map(String::as_str).collect();
-        let answers = git.paths_ignored(opened, &refs);
+        // a removal of ours that stopped halfway recorded what was ignored; the rules are not to be read from the
+        // folder any more
+        let answers = match earlier {
+            Some(known) => children
+                .iter()
+                .map(|(path, _)| if known.contains(path) { IgnoreAnswer::Ignored } else { IgnoreAnswer::NotIgnored })
+                .collect(),
+            None => git.paths_ignored(opened, &refs),
+        };
         level = Vec::new();
         for ((path, is_dir), answer) in children.into_iter().zip(answers) {
             match answer {
-                IgnoreAnswer::Ignored => {
-                    delete_below(&folder.join(&path)).map_err(|e| {
-                        partial_error(
-                            REMOVE,
-                            format!("failed to delete '{path}': {}; the worktree was kept", clean_os(&e)),
-                        )
-                    })?;
-                }
+                IgnoreAnswer::Ignored => plan.ignored.push(path),
                 _ if is_dir => level.push(path),
-                _ => kept.push(path),
+                _ => plan.untracked.push(path),
             }
         }
     }
-    // the folders that are empty now, the deepest first
-    visited.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
-    for dir in visited.iter().filter(|dir| !dir.is_empty()) {
-        let at = folder.join(dir);
-        if see(&at) == Kind::Dir {
-            let _ = std::fs::remove_dir(&at);
-        }
-    }
-    Ok(kept)
+    Ok(plan)
 }
 
 /// Deletes one name below the worktree: a link as a link, a folder with everything in it (std's recursive delete
@@ -393,11 +449,15 @@ fn finish_folder(folder: &Path) -> Result<()> {
     if !leftover.is_empty() {
         return Err(partial_error(
             REMOVE,
-            format!("These were left in the worktree's folder: {}. The worktree was kept.", list(&leftover)),
+            format!(
+                "These are not ignored and were kept: {}. The worktree stays registered; look at them, then remove it again.",
+                list(&leftover)
+            ),
         ));
     }
-    delete_below(&folder.join(".git"))
-        .map_err(|e| partial_error(REMOVE, format!("failed to delete '.git': {}; the worktree was kept", clean_os(&e))))?;
+    delete_below(&folder.join(".git")).map_err(|e| {
+        partial_error(REMOVE, format!("failed to delete '.git': {}; the worktree was kept", clean_os(&e)))
+    })?;
     std::fs::remove_dir(folder).map_err(|e| {
         partial_error(
             REMOVE,
@@ -428,7 +488,10 @@ fn remove_everything(folder: &Path) -> Result<()> {
     if !failed.is_empty() {
         return Err(partial_error(
             REMOVE,
-            format!("failed to delete {}. The worktree was kept; remove it again after closing what holds them.", list(&failed)),
+            format!(
+                "failed to delete {}. The worktree was kept; remove it again after closing what holds them.",
+                list(&failed)
+            ),
         ));
     }
     step("worktree-remove:contents-gone", true)?;

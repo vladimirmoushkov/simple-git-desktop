@@ -56,6 +56,11 @@ impl Spec {
         Some(spec)
     }
 
+    /// Whether the reference `name` is one this refspec's source selects.
+    pub fn selects(&self, name: &str) -> bool {
+        self.capture(name).is_some()
+    }
+
     pub fn is_glob(&self) -> bool {
         self.src.contains('*')
     }

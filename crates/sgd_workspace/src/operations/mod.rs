@@ -560,7 +560,8 @@ impl OperationTracker {
 
     /// Runs `work` as an operation on a background thread and ends the operation by its outcome (C#: `RunAsync`).
     /// Resolves to the work's value when it succeeded; `None` when it failed, was cancelled, or could not start (a
-    /// write while another runs: that error is shown like a failure).
+    /// write while another runs: that error is shown like a failure). A panic in the work is a failure too, never the
+    /// end of the app (`threading::guarded`).
     pub fn run<T, F, Fut>(
         this: &Entity<Self>,
         text: impl Into<SharedString>,
@@ -584,7 +585,7 @@ impl OperationTracker {
         });
         let Ok(handle) = started else { return Task::ready(None) };
         let id = handle.id();
-        let job = cx.background_spawn(work(handle));
+        let job = cx.background_spawn(crate::threading::guarded(work(handle)));
         let this = this.downgrade();
         cx.spawn(async move |cx| {
             let result = job.await;

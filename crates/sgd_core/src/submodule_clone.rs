@@ -38,6 +38,7 @@ impl Created {
         self.files.push(path);
     }
 
+    #[cfg(test)]
     pub(crate) fn dir(&mut self, path: PathBuf) {
         self.dirs.push(path);
     }

@@ -1,4 +1,4 @@
-//! While the built-in submodule writes are not reviewed (T7b), Initialize, Check out recorded, Sync URL and Add refuse in
+//! While the built-in submodule writes are not reviewed (T7b), Initialize, Check out recorded, Check out latest, Sync URL and Add refuse in
 //! native mode by name, before anything is looked at or written. This binary never turns the switch on
 //! (`allow_unreviewed_submodule_writes`); the tests of the engine itself are in `native_submodules.rs` and
 //! `native_submodule_net.rs`, which do.
@@ -18,8 +18,12 @@ fn native() -> Git {
     ])
 }
 
+fn errors_latest(git: &Git, location: &sgd_core::RepositoryLocation, cancel: &Cancel) -> anyhow::Error {
+    git.check_out_latest_submodule(location, "libs/lib", None, cancel).unwrap_err()
+}
+
 #[test]
-fn the_four_submodule_writes_refuse_by_name_in_native_mode_and_change_nothing() {
+fn the_five_submodule_writes_refuse_by_name_in_native_mode_and_change_nothing() {
     let sandbox = Sandbox::new("submodule_switch");
     let lib = sandbox.init("lib");
     sandbox.write(&lib, "l.txt", "l\n");
@@ -37,13 +41,19 @@ fn the_four_submodule_writes_refuse_by_name_in_native_mode_and_change_nothing() 
         git.initialize_submodules(&location, &paths, None, &cancel).unwrap_err(),
         git.check_out_recorded_submodules(&location, &paths, None, &cancel).unwrap_err(),
         git.sync_submodule_url(&location, "libs/lib").unwrap_err(),
+        git.check_out_latest_submodule(&location, "libs/lib", None, &cancel).unwrap_err(),
         git.add_submodule(&location, &address, "libs/lib", None, None, &cancel).unwrap_err(),
     ];
     for error in errors {
         let text = format!("{error:#}");
         assert!(text.contains("is not built into Simple Git Desktop yet"), "{text}");
+
         assert!(sgd_core::unsupported(&error).is_some(), "not the typed refusal: {text}");
     }
+    // Check out latest is refused by the switch, by the name of its operation, not by a command route that happens to refuse
+    assert!(
+        format!("{:#}", errors_latest(&git, &location, &cancel)).contains("check out the latest commit of a submodule")
+    );
     assert_eq!(git.processes_started(), 0);
     assert_eq!(before, (std::fs::read(sup.join(".git/config")).unwrap(), run(&sup, &["ls-files", "--stage"])));
     assert!(!sup.join("libs").exists() && !sup.join(".gitmodules").exists());

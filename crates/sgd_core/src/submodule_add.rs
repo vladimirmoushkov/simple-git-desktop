@@ -231,5 +231,48 @@ fn remove_empty_section(config: &Path, name: &str) {
         return;
     }
     let kept: String = lines[..at].iter().chain(lines[end..].iter()).copied().collect();
-    let _ = std::fs::write(config, kept);
+    // through `config.lock`, as Git writes the file: a lock somebody else holds leaves the (harmless) header where it is
+    let lock = config.with_file_name("config.lock");
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) else { return };
+    let written = std::io::Write::write_all(&mut file, kept.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() || std::fs::rename(&lock, config).is_err() {
+        let _ = std::fs::remove_file(&lock);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::remove_empty_section;
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("simplegit-subadd-{name}-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn the_empty_section_is_removed_through_config_lock_and_a_held_lock_leaves_the_file_alone() {
+        let root = folder("config");
+        let config = root.join("config");
+        let text = "[core]\n\tbare = false\n[submodule \"libs\"]\n[remote \"origin\"]\n\turl = x\n";
+        std::fs::write(&config, text).unwrap();
+        // somebody else holds config.lock: nothing is written, and their lock is not removed
+        std::fs::write(root.join("config.lock"), "theirs").unwrap();
+        remove_empty_section(&config, "libs");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(root.join("config.lock")).unwrap(), "theirs");
+        std::fs::remove_file(root.join("config.lock")).unwrap();
+        remove_empty_section(&config, "libs");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = x\n"
+        );
+        assert!(!root.join("config.lock").exists(), "the lock is released");
+        // a section with a setting stays
+        std::fs::write(&config, "[submodule \"libs\"]\n\turl = y\n").unwrap();
+        remove_empty_section(&config, "libs");
+        assert!(std::fs::read_to_string(&config).unwrap().contains("url = y"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

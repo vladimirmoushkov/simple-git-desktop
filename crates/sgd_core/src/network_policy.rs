@@ -154,6 +154,10 @@ fn protocol_name(url: &str) -> String {
 /// when Git would refuse it (`never`, or `user` with the variable at 0). The defaults: http, https, git, ssh and file
 /// are always allowed, `ext` never, anything else only when the person asked for it.
 pub(crate) fn check_protocol_allowed(git: &Git, config: &Config, url: &str) -> Result<()> {
+    // a remote helper is refused as a whole by `check_remote`, with the better explanation
+    if is_remote_helper(url) {
+        return Ok(());
+    }
     let name = protocol_name(url);
     let specific = format!("protocol.{name}.allow");
     let configured = config

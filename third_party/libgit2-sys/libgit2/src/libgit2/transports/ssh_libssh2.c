@@ -237,11 +237,25 @@ static int ssh_agent_auth(LIBSSH2_SESSION *session, git_credential_ssh_key *c) {
 	int rc = LIBSSH2_ERROR_NONE;
 
 	struct libssh2_agent_publickey *curr, *prev = NULL;
+	/* Simple Git Desktop: with a public key in the credential only the agent key with the same blob is offered */
+	git_str wanted = GIT_STR_INIT;
+	int match_only = c->publickey != NULL, matched = 0;
 
-	LIBSSH2_AGENT *agent = libssh2_agent_init(session);
+	LIBSSH2_AGENT *agent;
 
-	if (agent == NULL)
+	if (match_only &&
+	    (git_str_decode_base64(&wanted, c->publickey, strlen(c->publickey)) < 0 || wanted.size == 0)) {
+		git_str_dispose(&wanted);
+		git_error_set(GIT_ERROR_SSH, "the public key to look for in the ssh agent is not valid base64");
+		return LIBSSH2_ERROR_AUTHENTICATION_FAILED;
+	}
+
+	agent = libssh2_agent_init(session);
+
+	if (agent == NULL) {
+		git_str_dispose(&wanted);
 		return -1;
+	}
 
 	rc = libssh2_agent_connect(agent);
 
@@ -267,9 +281,24 @@ static int ssh_agent_auth(LIBSSH2_SESSION *session, git_credential_ssh_key *c) {
 		 */
 		if (rc == 1) {
 			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
+			if (match_only && !matched) {
+				/* the message is kept: the caller reads it (see ssh_error below) */
+				libssh2_agent_disconnect(agent);
+				libssh2_agent_free(agent);
+				git_str_dispose(&wanted);
+				git_error_set(GIT_ERROR_SSH, "no key of the ssh agent matches the public key");
+				return rc;
+			}
 			goto shutdown;
 		}
 
+		if (match_only &&
+		    (curr->blob_len != wanted.size || memcmp(curr->blob, wanted.ptr, wanted.size) != 0)) {
+			prev = curr;
+			continue;
+		}
+
+		matched = 1;
 		rc = libssh2_agent_userauth(agent, c->username, curr);
 
 		if (rc == 0)
@@ -285,6 +314,7 @@ shutdown:
 
 	libssh2_agent_disconnect(agent);
 	libssh2_agent_free(agent);
+	git_str_dispose(&wanted);
 
 	return rc;
 }

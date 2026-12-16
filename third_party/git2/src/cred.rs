@@ -54,6 +54,20 @@ impl Cred {
         }
     }
 
+    /// Create a new ssh key credential object used for querying an ssh-agent, offering only the agent's key whose public
+    /// half is `publickey`, the base64 text of a public key (the second field of a `.pub` file). Simple Git Desktop's
+    /// patch: if the agent holds no such key the authentication fails with "no key of the ssh agent matches ...".
+    pub fn ssh_key_from_agent_matching(username: &str, publickey: &str) -> Result<Cred, Error> {
+        crate::init();
+        let mut out = ptr::null_mut();
+        let username = CString::new(username)?;
+        let publickey = CString::new(publickey)?;
+        unsafe {
+            try_call!(raw::git_credential_ssh_key_from_agent_matching(&mut out, username, publickey));
+            Ok(Binding::from_raw(out))
+        }
+    }
+
     /// Create a new passphrase-protected ssh key credential object.
     pub fn ssh_key(
         username: &str,

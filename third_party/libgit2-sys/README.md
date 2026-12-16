@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in six files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`; the list below says which change does what). It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in nine files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (686 files,
 9.8 MB), plus this README; the `.crate` file's SHA-256 (`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`)
 is the checksum `Cargo.lock` had before the patch. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
@@ -1073,6 +1073,180 @@ once per attempt, which counts as a failed sign-in for a server that locks accou
  
  	return GIT_PASSTHROUGH;
  }
+```
+
+### 5. credential.c, credential.h, ssh_libssh2.c and lib.rs (the agent key a public key file names)
+
+`IdentityFile key.pub`, with the private half only in the SSH agent, is how people with several accounts on one host pick the
+right one, and OpenSSH offers just the agent key whose public half is that file (with `IdentitiesOnly yes` nothing else of
+the agent). libgit2's agent credential (`git_credential_ssh_key_from_agent`) tries every identity of the agent in the
+agent's order, so the first account's key could sign in as the wrong account.
+
+- `git_credential_ssh_key_from_agent_matching(out, username, publickey)` (new; `credential.c`, `credential.h`, declared in
+  `lib.rs`) is the agent credential with the base64 text of a public key (the second field of a `.pub` file) in its
+  `publickey` field, which is NULL for the agent's own order.
+- `ssh_agent_auth` (`ssh_libssh2.c`) decodes it and skips every agent identity whose blob (`libssh2_agent_publickey.blob`,
+  `blob_len`) differs. If the agent holds none, it fails with the message `no key of the ssh agent matches the public key`
+  (libgit2 keeps the message until the next try; the app reads it to name the file) and with a text that is not base64 it
+  fails with a message of its own; neither falls back to the whole agent.
+- The app reads and checks the `.pub` file itself (the key type the file names must be the type the key itself names) and
+  refuses by name a file it cannot read or parse (`network_conn.rs`, `agent_key_of_public_file`).
+
+The choice of keys (the order of the IdentityFile lines, with and without `IdentitiesOnly`, a key name with only `.pub`
+beside it, a file that cannot be read) is tested in `network_conn.rs`. Not tested: the matching itself against a running agent,
+which needs an SSH server to authenticate to (the repository has none).
+
+```diff
+--- a/libgit2/src/libgit2/transports/credential.c
++++ b/libgit2/src/libgit2/transports/credential.c
+@@ -314,6 +314,32 @@
+ 	return 0;
+ }
+ 
++/* Simple Git Desktop: the ssh agent, but only the key whose public half is `publickey`, a base64 text (the second field of
++ * a .pub file). It is stored in the credential's publickey, which is NULL for the agent's own order, and ssh_agent_auth
++ * offers just the agent identity with the same blob. */
++int git_credential_ssh_key_from_agent_matching(
++	git_credential **cred,
++	const char *username,
++	const char *publickey)
++{
++	git_credential_ssh_key *c;
++
++	GIT_ASSERT_ARG(publickey);
++
++	if (git_credential_ssh_key_from_agent(cred, username) < 0)
++		return -1;
++
++	c = (git_credential_ssh_key *)*cred;
++	c->publickey = git__strdup(publickey);
++	if (!c->publickey) {
++		(*cred)->free(*cred);
++		*cred = NULL;
++		return -1;
++	}
++
++	return 0;
++}
++
+ int git_credential_ssh_custom_new(
+ 	git_credential **cred,
+ 	const char *username,
+```
+
+```diff
+--- a/libgit2/include/git2/credential.h
++++ b/libgit2/include/git2/credential.h
+@@ -294,6 +294,22 @@
+ 	const char *username);
+ 
+ /**
++ * Simple Git Desktop: like `git_credential_ssh_key_from_agent`, but only the
++ * agent's key whose public half is `publickey` (base64, the second field of a
++ * .pub file) is offered. If the agent holds no such key the authentication
++ * fails with the message "no key of the ssh agent matches the public key".
++ *
++ * @param out The newly created credential object.
++ * @param username username to use to authenticate
++ * @param publickey the base64 text of the public key to match
++ * @return 0 for success or an error code for failure
++ */
++GIT_EXTERN(int) git_credential_ssh_key_from_agent_matching(
++	git_credential **out,
++	const char *username,
++	const char *publickey);
++
++/**
+  * Callback for credential signing.
+  *
+  * @param session the libssh2 session
+```
+
+```diff
+--- a/libgit2/src/libgit2/transports/ssh_libssh2.c
++++ b/libgit2/src/libgit2/transports/ssh_libssh2.c
+@@ -237,11 +237,25 @@
+ 	int rc = LIBSSH2_ERROR_NONE;
+ 
+ 	struct libssh2_agent_publickey *curr, *prev = NULL;
+-
+-	LIBSSH2_AGENT *agent = libssh2_agent_init(session);
+-
+-	if (agent == NULL)
+-		return -1;
++	/* Simple Git Desktop: with a public key in the credential only the agent key with the same blob is offered */
++	git_str wanted = GIT_STR_INIT;
++	int match_only = c->publickey != NULL, matched = 0;
++
++	LIBSSH2_AGENT *agent;
++
++	if (match_only &&
++	    (git_str_decode_base64(&wanted, c->publickey, strlen(c->publickey)) < 0 || wanted.size == 0)) {
++		git_str_dispose(&wanted);
++		git_error_set(GIT_ERROR_SSH, "the public key to look for in the ssh agent is not valid base64");
++		return LIBSSH2_ERROR_AUTHENTICATION_FAILED;
++	}
++
++	agent = libssh2_agent_init(session);
++
++	if (agent == NULL) {
++		git_str_dispose(&wanted);
++		return -1;
++	}
+ 
+ 	rc = libssh2_agent_connect(agent);
+ 
+@@ -267,9 +281,24 @@
+ 		 */
+ 		if (rc == 1) {
+ 			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
++			if (match_only && !matched) {
++				/* the message is kept: the caller reads it (see ssh_error below) */
++				libssh2_agent_disconnect(agent);
++				libssh2_agent_free(agent);
++				git_str_dispose(&wanted);
++				git_error_set(GIT_ERROR_SSH, "no key of the ssh agent matches the public key");
++				return rc;
++			}
+ 			goto shutdown;
+ 		}
+ 
++		if (match_only &&
++		    (curr->blob_len != wanted.size || memcmp(curr->blob, wanted.ptr, wanted.size) != 0)) {
++			prev = curr;
++			continue;
++		}
++
++		matched = 1;
+ 		rc = libssh2_agent_userauth(agent, c->username, curr);
+ 
+ 		if (rc == 0)
+@@ -285,6 +314,7 @@
+ 
+ 	libssh2_agent_disconnect(agent);
+ 	libssh2_agent_free(agent);
++	git_str_dispose(&wanted);
+ 
+ 	return rc;
+ }
+```
+
+```diff
+--- a/lib.rs
++++ b/lib.rs
+@@ -3547,6 +3547,12 @@
+         payload: *mut c_void,
+     ) -> c_int;
+     pub fn git_cred_ssh_key_from_agent(out: *mut *mut git_cred, username: *const c_char) -> c_int;
++    /// Simple Git Desktop: the agent, offering only the key whose public half is `publickey` (base64).
++    pub fn git_credential_ssh_key_from_agent_matching(
++        out: *mut *mut git_cred,
++        username: *const c_char,
++        publickey: *const c_char,
++    ) -> c_int;
+     pub fn git_cred_ssh_key_new(
+         out: *mut *mut git_cred,
+         username: *const c_char,
 ```
 
 ## Licence

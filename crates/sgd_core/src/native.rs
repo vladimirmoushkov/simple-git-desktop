@@ -1089,9 +1089,13 @@ fn collect_changes(
                     };
                     match verdict {
                         Some(crate::native_lfs::Verdict::Unchanged) => {
-                            state &= !git2::Status::WT_MODIFIED;
-                            if state.is_empty() {
-                                continue;
+                            // The content is the pointer's; a changed executable bit is still a change to Git
+                            // (`core.filemode`), and libgit2 reported this row for it.
+                            if !lfs_mode_changed(index, directory, path, config_bool(config, "core.filemode")) {
+                                state &= !git2::Status::WT_MODIFIED;
+                                if state.is_empty() {
+                                    continue;
+                                }
                             }
                         }
                         Some(crate::native_lfs::Verdict::Modified) => {}
@@ -1222,6 +1226,31 @@ fn lfs_verdict(
     }
     let content = repo.find_blob(id).ok()?.content().to_vec();
     rules.lfs.compare(&format!("{}|{path}", directory.display()), &directory.join(path), &content, rules.stop)
+}
+
+/// Whether the executable bit of the working file differs from the index entry's, which Git reports as a change when
+/// `core.filemode` is true (its default). Where the file system has no such bit (Windows) a file is not executable, as
+/// Git for Windows reads it.
+fn lfs_mode_changed(index: Option<&IndexFile>, directory: &Path, path: &str, filemode: Option<bool>) -> bool {
+    if filemode == Some(false) {
+        return false;
+    }
+    let Some(entry) = index.and_then(|index| index.find(path)) else { return false };
+    if !entry.is_regular_file() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(directory.join(path)) else { return false };
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = {
+        let _ = metadata;
+        false
+    };
+    executable != (entry.mode == 0o100755)
 }
 
 /// The mode of `path` in HEAD's tree (0 when it is not there).

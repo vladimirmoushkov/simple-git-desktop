@@ -243,3 +243,28 @@ fn attr_tree_refuses_the_files_that_need_conversion_only() {
     assert!(status.changes.iter().any(|c| c.path == "c.txt" && c.is_untracked), "{status:?}");
     assert!(built_in.cli_attempts().is_empty());
 }
+
+/// G2 recheck N3: an LFS file whose content is its pointer's but whose executable bit differs from the index is a
+/// change to Git (`core.filemode`), as it is for any file.
+#[test]
+fn n3_an_lfs_file_with_a_changed_mode_is_modified() {
+    let sandbox = Sandbox::new("g2_lfs_mode");
+    let path = lfs_repository(&sandbox);
+    run(&path, &["config", "core.filemode", "true"]);
+    // Windows has no executable bit: there the index says executable and the file cannot be.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = path.join("assets/big.bin");
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        run(&path, &["update-index", "--chmod=+x", "assets/big.bin"]);
+        run(&path, &["commit", "--quiet", "-m", "executable"]);
+    }
+    let got = assert_same(&path, "an LFS file with another mode");
+    assert!(got.changes.iter().any(|c| c.path == "assets/big.bin" && c.worktree_code == 'M'), "{got:?}");
+}

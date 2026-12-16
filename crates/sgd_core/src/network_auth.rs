@@ -337,6 +337,12 @@ pub fn normalize_origin(text: &str) -> Option<String> {
     Some(if port == default_port { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{port}") })
 }
 
+/// The origin (`https://host[:port]`, in the form the Windows account is approved by) of an HTTP(S) address, or None for
+/// any other address.
+pub fn origin_of(url: &str) -> Option<String> {
+    service_of(url).and_then(|(service, _)| normalize_origin(&service))
+}
+
 /// The scheme-and-host part of an address, in Git Credential Manager's form, and the user name the address carries.
 pub(crate) fn service_of(url: &str) -> Option<(String, Option<String>)> {
     let parsed = crate::transport::Url::parse(url)?;
@@ -612,7 +618,10 @@ impl Git {
     /// only.
     pub fn trust_certificate(&self, host: &str, port: u16, der: &[u8]) {
         let host = host.to_ascii_lowercase();
+        // One certificate per host and port, as the settings keep it: trusting another one replaces the earlier one.
+        self.network().trusted_fingerprints.lock().unwrap().retain(|(h, p, _)| !(*h == host && *p == port));
         let mut all = self.network().trusted_certificates.lock().unwrap();
+        all.retain(|(h, p, known)| !(*h == host && *p == port) || known == der);
         if !all.iter().any(|(h, p, known)| *h == host && *p == port && known == der) {
             all.push((host, port, der.to_vec()));
         }
@@ -854,6 +863,32 @@ mod tests {
         ] {
             assert_eq!(normalize_origin(text).as_deref(), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn trusting_another_certificate_for_a_server_replaces_the_one_trusted_before() {
+        let git = engine(Arc::new(Memory::default()));
+        let network = git.network();
+        git.trust_certificate("git.example.com", 443, b"first");
+        git.trust_certificate("git.example.com", 8443, b"other port");
+        git.trust_certificate("Git.Example.com", 443, b"second");
+        assert!(!network.is_certificate_trusted("git.example.com", 443, b"first"), "replaced, not added");
+        assert!(network.is_certificate_trusted("git.example.com", 443, b"second"));
+        assert!(network.is_certificate_trusted("git.example.com", 8443, b"other port"), "another port is untouched");
+        // the same for one that was restored from the settings
+        let restored = crate::network_ssh::fingerprint(b"restored");
+        assert!(git.trust_certificate_fingerprint("old.example.com", 443, &restored));
+        git.trust_certificate("old.example.com", 443, b"new");
+        assert!(!network.is_certificate_trusted("old.example.com", 443, b"restored"));
+        assert!(network.is_certificate_trusted("old.example.com", 443, b"new"));
+    }
+
+    #[test]
+    fn the_origin_of_an_address_is_what_the_approval_is_kept_by() {
+        assert_eq!(origin_of("https://ann@Git.Example.com:443/team/r.git").as_deref(), Some("https://git.example.com"));
+        assert_eq!(origin_of("http://git.example.com:8080/r.git").as_deref(), Some("http://git.example.com:8080"));
+        assert_eq!(origin_of("ssh://git@git.example.com/r.git"), None);
+        assert_eq!(origin_of("not an address"), None);
     }
 
     #[test]

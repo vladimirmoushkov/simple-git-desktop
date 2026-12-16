@@ -28,6 +28,9 @@ pub struct NeedsSignIn {
     /// The refused sign-in is one saved in the system's store (so the person can replace it or forget it); false for
     /// one typed in this session and for every reason but `Rejected`.
     pub saved_refused: bool,
+    /// The address itself names the user: only that account can sign in, so the user name is not for the person to
+    /// change (a sign-in of another name would never be offered).
+    pub username_locked: bool,
 }
 
 impl std::fmt::Display for NeedsSignIn {

@@ -121,6 +121,8 @@ struct LinkState {
     /// The address the credentials callback was asked about last (the connection's current one: a redirect from http
     /// to https changes it). A sign-in belongs to this address, not to the one the person typed.
     current_url: RefCell<Option<String>>,
+    /// The user name the address carries, if it names one (libgit2 gives it to every credentials callback).
+    address_user: RefCell<Option<String>>,
     /// A push has sent its pack: from here every failure may have reached the remote.
     pack_sent: Cell<bool>,
 }
@@ -397,12 +399,16 @@ impl<'a> Link<'a> {
         let tries = self.state.http_tries.get();
         self.state.http_tries.set(tries + 1);
         *self.state.current_url.borrow_mut() = Some(anonymize_url(url));
+        if let Some(name) = username.filter(|name| !name.is_empty()) {
+            *self.state.address_user.borrow_mut() = Some(name.to_string());
+        }
         let needs = |reason: SignInReason, username: Option<String>| NeedsSignIn {
             url: anonymize_url(url),
             host: self.host.clone(),
             username,
             reason,
             saved_refused: reason == SignInReason::Rejected && self.refused_one_is_saved(url),
+            username_locked: self.state.address_user.borrow().is_some(),
         };
         // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
         // session (it stays saved until the person decides what to do with it)
@@ -692,7 +698,7 @@ impl<'a> Link<'a> {
         let lower = message.to_ascii_lowercase();
         // libgit2 gives a code for a timeout of its own sockets and of WinHTTP (patched, see third_party); the words are
         // for the transports that only say so in their message (libssh2).
-        if (error.raw_code() as i32 == GIT_TIMEOUT
+        if (error.raw_code() == GIT_TIMEOUT
             || ((lower.contains("timed out") || lower.contains("timeout")) && self.is_ssh()))
             && !self.cancel.is_cancelled()
         {
@@ -756,9 +762,16 @@ impl<'a> Link<'a> {
                 let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
                 return NeedsSignIn {
                     saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&url),
+                    username_locked: self.state.address_user.borrow().is_some(),
                     url,
                     host: self.host.clone(),
-                    username: self.state.tried_http.borrow().last().map(|tried| tried.username.clone()),
+                    username: self
+                        .state
+                        .tried_http
+                        .borrow()
+                        .last()
+                        .map(|tried| tried.username.clone())
+                        .or_else(|| self.state.address_user.borrow().clone()),
                     reason: if self.state.http_tries.get() == 0 {
                         SignInReason::NothingStored
                     } else {
@@ -940,6 +953,28 @@ mod tests {
         assert!(link.http_credentials("http://example.test/r.git", None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
         let sent = link.state.tried_http.borrow().clone();
         assert_eq!(sent[0].secret, "typed-for-http", "never the one typed for https");
+    }
+
+    /// An address that names the user allows that account only: the dialog must not offer another name (a saved
+    /// sign-in of any other name is never tried for that address, so the person would be asked for ever).
+    #[test]
+    fn an_address_that_names_the_user_locks_the_user_name() {
+        let git = engine();
+        let cancel = Cancel::new();
+        let config = git2::Config::new().unwrap();
+        let link = Link::new(&git, &config, "https://ann@example.test/r.git", None, &cancel).unwrap();
+        let asked =
+            link.http_credentials("https://ann@example.test/r.git", Some("ann"), CredentialType::USER_PASS_PLAINTEXT);
+        assert!(asked.is_err());
+        let needed = typed_sign_in(&link);
+        assert_eq!((needed.username.as_deref(), needed.username_locked), (Some("ann"), true));
+        assert_eq!(needed.url, "https://example.test/r.git", "the user name is not part of the shown address");
+        let link = Link::new(&git, &config, "https://example.test/r.git", None, &cancel).unwrap();
+        assert!(
+            link.http_credentials("https://example.test/r.git", None, CredentialType::USER_PASS_PLAINTEXT).is_err()
+        );
+        let needed = typed_sign_in(&link);
+        assert_eq!((needed.username, needed.username_locked), (None, false));
     }
 
     /// N4 of the recheck. OpenSSH looks a `HostKeyAlias` up as it is; a port is part of the name only without one.

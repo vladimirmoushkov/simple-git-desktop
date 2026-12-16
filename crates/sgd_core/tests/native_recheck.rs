@@ -1,6 +1,9 @@
-//! The G2 recheck's blockers about the network engine, as tests against odd servers (`native_transport/fixture_server.py`).
-//! Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, no process started by the engine, a fake
-//! credential store, nothing of the owner's credentials, SSH setup or certificate store.
+//! The G2 recheck's blockers about the network engine, as tests against odd servers (`native_transport/fixture_server.py`):
+//! N1 (a server's `Location` with a missing part ended the process), N2 (a password or header went to a server with
+//! another certificate before the certificate was checked), finding 7 (what a push says once its pack is sent) and the
+//! Windows account (nothing is sent before the person approved the server). Same rules as `native_g2.rs`: gated by
+//! `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, no process started by the engine, a fake credential store, nothing of the
+//! owner's credentials, SSH setup or certificate store.
 //!
 //! Each test was written to fail on the code the recheck looked at (`2bd99b4`) and to pass on the fix.
 #![cfg(windows)]
@@ -9,7 +12,10 @@
 mod harness;
 
 use harness::{PASSWORD, Scratch, USER, count_launches, init, run_git, serial};
-use sgd_core::{Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, redirect_refused, timed_out};
+use sgd_core::{
+    Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, redirect_refused,
+    timed_out,
+};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};

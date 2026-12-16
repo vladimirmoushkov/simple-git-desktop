@@ -939,6 +939,30 @@ fn the_agent_key_of_a_key_file_is_tried_before_the_passphrase_is_asked() {
 }
 
 #[test]
+fn an_agent_that_cannot_list_its_keys_does_not_stop_the_key_file() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_nolist");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let wanted = &servers.keys.ed25519;
+    let Some(agent) = harness::start_agent_with(&[wanted], None, &["--fail-list"]) else { return };
+    for (only, name) in [(true, "nolist-only"), (false, "nolist-loose")] {
+        let config = format!(
+            "Host 127.0.0.1\n  IdentityFile {}\n{}",
+            wanted.display(),
+            if only { "  IdentitiesOnly yes\n" } else { "" }
+        );
+        let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &config, name);
+        result.unwrap_or_else(|e| panic!("{name}: {e:#}\n{:?}", agent.log_lines()));
+        assert_eq!(offered, vec![harness::fingerprint(wanted)], "{name}: the key file was used");
+    }
+    assert!(agent.log_lines().iter().any(|line| line == "list"), "the agent was never asked");
+}
+
+#[test]
 fn a_key_file_whose_key_is_not_in_the_agent_goes_on_without_a_message() {
     gated!();
     if !reset_ssh() {

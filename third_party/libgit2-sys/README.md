@@ -1120,6 +1120,7 @@ agent's order, so the first account's key could sign in as the wrong account.
   `blob_len`) differs. If the agent holds none, it fails with the message `no key of the ssh agent matches the public key`
   (libgit2 keeps the message until the next try; the app reads it to name the file) and with a text that is not base64 it
   fails with a message of its own; neither falls back to the whole agent.
+- An agent that connects but cannot list its keys (or fails to give one) is an authentication failure with the message `cannot use the ssh agent`, like one that cannot be reached, so the key file is tried next; libssh2's own agent error code ended the connection.
 - The app reads and checks the `.pub` file itself (the key type the file names must be the type the key itself names) and
   refuses by name a file it cannot read or parse (`network_conn.rs`, `agent_key_of_public_file`).
 
@@ -1198,7 +1199,7 @@ app tells from a refused key.
 ```diff
 --- a/libgit2/src/libgit2/transports/ssh_libssh2.c
 +++ b/libgit2/src/libgit2/transports/ssh_libssh2.c
-@@ -237,23 +237,43 @@
+@@ -237,29 +237,55 @@
  	int rc = LIBSSH2_ERROR_NONE;
  
  	struct libssh2_agent_publickey *curr, *prev = NULL;
@@ -1242,13 +1243,26 @@ app tells from a refused key.
  
 -	if (rc != LIBSSH2_ERROR_NONE)
 +	if (rc != LIBSSH2_ERROR_NONE) {
++		/* Simple Git Desktop: like the connect failure, an authentication failure (the key file is tried next) and
++		 * not the agent's own error code, which ends the connection */
++		rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
 +		failure = "cannot use the ssh agent";
  		goto shutdown;
 +	}
  
  	while (1) {
  		rc = libssh2_agent_get_identity(agent, &curr, prev);
-@@ -267,9 +287,24 @@
+ 
+-		if (rc < 0)
++		if (rc < 0) {
++			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
++			failure = "cannot use the ssh agent";
+ 			goto shutdown;
++		}
+ 
+ 		/* rc is set to 1 whenever the ssh agent ran out of keys to check.
+ 		 * Set the error code to authentication failure rather than erroring
+@@ -267,9 +293,24 @@
  		 */
  		if (rc == 1) {
  			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
@@ -1273,7 +1287,7 @@ app tells from a refused key.
  		rc = libssh2_agent_userauth(agent, c->username, curr);
  
  		if (rc == 0)
-@@ -281,10 +316,11 @@
+@@ -281,10 +322,11 @@
  shutdown:
  
  	if (rc != LIBSSH2_ERROR_NONE)

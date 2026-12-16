@@ -600,6 +600,11 @@ pub fn pageant_is_running() -> bool {
 /// reach the owner's agent, and if the pipe cannot be made the default pipe would be the owner's.
 #[cfg(windows)]
 pub fn start_agent(keys: &[&Path], passphrase: Option<&str>) -> Option<Agent> {
+    start_agent_with(keys, passphrase, &[])
+}
+
+/// `start_agent` with more arguments for the agent script (`--fail-list`).
+pub fn start_agent_with(keys: &[&Path], passphrase: Option<&str>, more: &[&str]) -> Option<Agent> {
     if pageant_is_running() {
         println!("SKIPPED: a Pageant window exists, and libssh2 would ask it before the test agent");
         return None;
@@ -616,6 +621,7 @@ pub fn start_agent(keys: &[&Path], passphrase: Option<&str>) -> Option<Agent> {
     if let Some(passphrase) = passphrase {
         command.args(["--passphrase", passphrase]);
     }
+    command.args(more);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     {
         use std::os::windows::process::CommandExt;

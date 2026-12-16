@@ -3,7 +3,9 @@
 its own (libssh2 on Windows reads the address from SSH_AUTH_SOCK) and holds the private keys it is given, so that a test
 can see which keys the client asks about and signs with. It never talks to, or looks for, any other agent.
 
-  python ssh_agent.py --pipe <name> --key <openssh private key file>... [--log FILE]
+  python ssh_agent.py --pipe <name> --key <openssh private key file>... [--log FILE] [--fail-list]
+
+--fail-list: the agent answers the list request with SSH_AGENT_FAILURE (it connects, but cannot list its keys).
 
 Prints `READY` once the pipe exists. Speaks the agent protocol's two requests: SSH2_AGENTC_REQUEST_IDENTITIES and
 SSH2_AGENTC_SIGN_REQUEST. Every request is appended to --log: `list`, `sign SHA256:<fingerprint of the key asked>`.
@@ -91,6 +93,9 @@ def handle_request(handle, message):
     kind = message[0]
     if kind == 11:  # SSH2_AGENTC_REQUEST_IDENTITIES
         log("list")
+        if ARGS.fail_list:
+            reply(handle, bytes([5]))
+            return
         body = struct.pack(">I", len(KEYS))
         for blob, comment, _ in KEYS:
             body += string(blob) + string(comment.encode())
@@ -149,6 +154,7 @@ def main():
     p.add_argument("--pipe", required=True)
     p.add_argument("--key", nargs="+", required=True)
     p.add_argument("--log")
+    p.add_argument("--fail-list", action="store_true")
     p.add_argument("--passphrase", help="the passphrase of the keys that have one")
     ARGS = p.parse_args()
     for path in ARGS.key:

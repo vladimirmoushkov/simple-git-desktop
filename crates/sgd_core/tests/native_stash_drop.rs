@@ -2,10 +2,12 @@
 //! every drop of every position of the list, the last entry included; a list that changed meanwhile is refused and
 //! nothing is touched.
 
-#[path = "native_local_writes/support.rs"]
-mod support;
+#[path = "common/mod.rs"]
+mod common;
 #[path = "t5c_support/dump.rs"]
 mod dump;
+#[path = "native_local_writes/support.rs"]
+mod support;
 
 use sgd_core::{Cancel, STASH_LIST_CHANGED, StashEntry};
 use std::path::{Path, PathBuf};
@@ -32,7 +34,11 @@ fn recipe(dir: &Path, stashes: usize) {
         write(dir, "a.txt", &format!("a change {n}\n"));
         if n % 2 == 1 {
             write(dir, &format!("new{n}.txt"), "untracked\n");
-            git_dated_ok(dir, T0 + 60 * (n as i64 + 1), &["stash", "push", "-q", "--include-untracked", "-m", &format!("stash number {n}")]);
+            git_dated_ok(
+                dir,
+                T0 + 60 * (n as i64 + 1),
+                &["stash", "push", "-q", "--include-untracked", "-m", &format!("stash number {n}")],
+            );
         } else {
             git_dated_ok(dir, T0 + 60 * (n as i64 + 1), &["stash", "push", "-q", "-m", &format!("stash number {n}")]);
         }
@@ -57,7 +63,8 @@ fn same_state(side: &Sides, context: &str) {
     if g != n {
         let g_lines: Vec<&str> = g.lines().collect();
         let n_lines: Vec<&str> = n.lines().collect();
-        let first = g_lines.iter().zip(n_lines.iter()).position(|(a, b)| a != b).unwrap_or(g_lines.len().min(n_lines.len()));
+        let first =
+            g_lines.iter().zip(n_lines.iter()).position(|(a, b)| a != b).unwrap_or(g_lines.len().min(n_lines.len()));
         let from = first.saturating_sub(3);
         panic!(
             "the folders differ {context}\n--- git (from line {from})\n{}\n--- native\n{}",
@@ -75,7 +82,8 @@ fn drop_both(side: &Sides, position: usize) {
     native().drop_stash(&location(&side.native), &entry, &Cancel::new()).unwrap_or_else(|e| panic!("{e:#}"));
     same_state(side, &format!("after dropping stash@{{{position}}}"));
     // the list Git reports is the list the app reports
-    let after: Vec<String> = git_ok(&side.native, &["stash", "list", "--format=%H"]).lines().map(str::to_string).collect();
+    let after: Vec<String> =
+        git_ok(&side.native, &["stash", "list", "--format=%H"]).lines().map(str::to_string).collect();
     let ids: Vec<String> = entries(side).into_iter().map(|e| e.id).collect();
     assert_eq!(ids, after);
 }

@@ -141,7 +141,8 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
         last_new = new.clone();
     }
     if !any {
-        std::fs::remove_file(&reference).map_err(|e| git_error(format!("fatal: cannot delete refs/stash: {e}"), 128))?;
+        std::fs::remove_file(&reference)
+            .map_err(|e| git_error(format!("fatal: cannot delete refs/stash: {e}"), 128))?;
         std::fs::remove_file(&log).map_err(|e| git_error(format!("fatal: cannot delete the stash list: {e}"), 128))?;
         return Ok(true);
     }
@@ -150,12 +151,4 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
         ref_lock.replace(&reference, &format!("{last_new}\n"))?;
     }
     Ok(true)
-}
-
-/// The commit ids of the stash list, newest first (what `git stash list --format=%H` prints).
-pub(crate) fn list_ids(location: &RepositoryLocation) -> Result<Vec<String>> {
-    let log = location.common_directory.join("logs").join("refs").join("stash");
-    let mut ids: Vec<String> = read_log(&log)?.into_iter().map(|(_, new, _)| new).collect();
-    ids.reverse();
-    Ok(ids)
 }

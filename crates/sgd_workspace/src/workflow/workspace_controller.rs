@@ -1099,8 +1099,7 @@ mod unknown_state_tests {
     fn a_status_that_was_refused_or_left_files_out_does_not_vouch_for_a_clean_checkout() {
         let clean = RepositoryStatus::default();
         assert_eq!(unknown_state(&clean), None);
-        let mut refused = RepositoryStatus::default();
-        refused.refused = Some("a replace ref".into());
+        let refused = RepositoryStatus { refused: Some("a replace ref".into()), ..RepositoryStatus::default() };
         assert!(unknown_state(&refused).is_some_and(|text| text.contains("a replace ref")));
         let mut unread = RepositoryStatus::default();
         unread.unread.push(UnreadPath { path: "big.bin".into(), reason: "a filter converts it".into() });

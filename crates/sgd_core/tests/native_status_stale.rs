@@ -200,7 +200,7 @@ fn n7_generated_attributes_contents_and_edits_give_what_git_gives() {
         let sandbox = Sandbox::new("n7_generated");
         let checkout: PathBuf = sandbox.init("repo");
         run(&checkout, &["config", "core.autocrlf", autocrlf]);
-        let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ (round as u64 + 1) * 0x1234_5679);
+        let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ ((round as u64 + 1) * 0x1234_5679));
         let files: Vec<String> = (0..30).map(|n| format!("d{}/f{n:02}.txt", n % 3)).collect();
         let first: Vec<usize> = files.iter().map(|_| random.below(ATTRIBUTES.len())).collect();
         let second: Vec<usize> = files

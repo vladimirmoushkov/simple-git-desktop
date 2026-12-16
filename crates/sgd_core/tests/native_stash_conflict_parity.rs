@@ -8,10 +8,12 @@
 //! now and run with `cargo test -- --ignored` once `Git::stash`, `Git::apply_stash` and `Git::take_conflict_side`
 //! have a native route. A native call that ends in `Unsupported` is never counted as a pass.
 
-#[path = "native_local_writes/support.rs"]
-mod support;
+#[path = "common/mod.rs"]
+mod common;
 #[path = "t5c_support/dump.rs"]
 mod dump;
+#[path = "native_local_writes/support.rs"]
+mod support;
 
 use sgd_core::{Cancel, ConflictSide, Git, StashEntry};
 use std::path::{Path, PathBuf};
@@ -196,13 +198,7 @@ fn first(side: &Path) -> StashEntry {
 #[ignore = "not implemented natively yet: waits for lane C's guard module"]
 fn applying_a_stash_matches_the_command_route() {
     let cases: Vec<(&str, Setup, Setup, bool, bool)> = vec![
-        (
-            "clean apply",
-            b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
-            b(|_| {}),
-            false,
-            false,
-        ),
+        ("clean apply", b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)), b(|_| {}), false, false),
         (
             "clean apply and drop",
             b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
@@ -370,11 +366,14 @@ fn taking_a_side_of_a_conflict_matches_the_command_route() {
             let s = sides("conflict_side", &|d| conflict(d, &ours, &theirs));
             for path in &paths {
                 let expected = oracle(T0 + 800).take_conflict_side(&location(&s.command), path, side, &Cancel::new());
-                let actual = native_dated(T0 + 800).take_conflict_side(&location(&s.native), path, side, &Cancel::new());
+                let actual =
+                    native_dated(T0 + 800).take_conflict_side(&location(&s.native), path, side, &Cancel::new());
                 match (expected, actual) {
                     (Ok(()), Ok(())) => {}
                     (Err(e), Err(a)) => assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label} {side:?} {path}"),
-                    (e, a) => panic!("{label} {side:?} {path}: the command route gave {e:?}, the built-in engine {a:?}"),
+                    (e, a) => {
+                        panic!("{label} {side:?} {path}: the command route gave {e:?}, the built-in engine {a:?}")
+                    }
                 }
                 same_state(&s, &format!("after taking {side:?} of {path} ({label})"));
             }

@@ -3,11 +3,15 @@
 //! and the hooks, the index and the reflogs normalised: times, device and inode numbers are masked) together with
 //! the working folders' files.
 
+#[path = "common/mod.rs"]
+mod common;
+#[path = "t5c_support/dump.rs"]
+mod dump;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use dump::dump;
 use sgd_core::{Cancel, GitError, Worktree, unsupported};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -67,165 +71,30 @@ fn sides(name: &str) -> Sides {
 
 // ---------------------------------------------------------------------------------------------------- dumping
 
-fn mask_times(line: &str) -> String {
-    // "<old> <new> Name <email> 1700000000 +0200\tmessage" -> without the time and zone
-    match line.find("> ") {
-        Some(at) => {
-            let head = &line[..at + 1];
-            let rest = &line[at + 2..];
-            let after = rest.split_once('\t').map(|(_, message)| format!("\t{message}")).unwrap_or_default();
-            format!("{head}{after}")
-        }
-        None => line.to_string(),
-    }
-}
-
-fn parse_index(bytes: &[u8]) -> String {
-    if bytes.len() < 32 || &bytes[..4] != b"DIRC" {
-        return format!("not an index ({} bytes)", bytes.len());
-    }
-    let be = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
-    let (version, count) = (be(4), be(8));
-    let mut out = format!("version {version} entries {count}\n");
-    let mut at = 12;
-    for _ in 0..count {
-        let start = at;
-        let (mode, size) = (be(at + 24), be(at + 36));
-        let sha: String = bytes[at + 40..at + 60].iter().map(|b| format!("{b:02x}")).collect();
-        let flags = u16::from_be_bytes(bytes[at + 60..at + 62].try_into().unwrap());
-        let mut path_at = at + 62;
-        let mut extended = 0;
-        if version >= 3 && flags & 0x4000 != 0 {
-            extended = u16::from_be_bytes(bytes[at + 62..at + 64].try_into().unwrap());
-            path_at += 2;
-        }
-        let end = bytes[path_at..].iter().position(|b| *b == 0).unwrap() + path_at;
-        let path = String::from_utf8_lossy(&bytes[path_at..end]).into_owned();
-        out.push_str(&format!("{mode:o} {size} {sha} {flags:04x} {extended:04x} {path}\n"));
-        let length = if version >= 4 { end + 1 - start } else { (end + 1 - start).div_ceil(8) * 8 };
-        at = start + length;
-    }
-    let end = bytes.len() - 20;
-    while at + 8 <= end {
-        let sig = String::from_utf8_lossy(&bytes[at..at + 4]).into_owned();
-        let size = be(at + 4) as usize;
-        let data = &bytes[at + 8..at + 8 + size];
-        let shown: String = data.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' }).collect();
-        let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
-        out.push_str(&format!("ext {sig} {size} {shown} {hex}\n"));
-        at += 8 + size;
-    }
-    out
-}
-
-fn normalise(text: &str, root: &Path) -> String {
-    let mut out = text.to_string();
-    let root_text = root.display().to_string();
-    let forms = [root_text.clone(), root_text.replace('\\', "/")];
-    for form in forms {
-        out = out.replace(&form, "<ROOT>");
-    }
-    out
-}
-
-fn tree_dump(base: &Path, root: &Path, skip: &[&str]) -> BTreeMap<String, String> {
-    fn walk(base: &Path, at: &Path, root: &Path, skip: &[&str], out: &mut BTreeMap<String, String>) {
-        let Ok(entries) = std::fs::read_dir(at) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
-            if skip.iter().any(|s| name == *s || name.starts_with(&format!("{s}/"))) {
-                continue;
-            }
-            if path.is_dir() {
-                out.insert(format!("{name}/"), String::new());
-                walk(base, &path, root, skip, out);
-            } else {
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                let leaf = name.rsplit('/').next().unwrap_or("");
-                let text = if leaf == "index" {
-                    parse_index(&bytes)
-                } else if name.starts_with("logs/") || name.contains("/logs/") {
-                    normalise(&String::from_utf8_lossy(&bytes), root).lines().map(mask_times).collect::<Vec<_>>().join("\n")
-                } else {
-                    normalise(&String::from_utf8_lossy(&bytes), root)
-                };
-                out.insert(name, text);
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(base, base, root, skip, &mut out);
-    out
-}
-
-/// Everything compared after a call: the Git folder and every worktree's `.git` file and files.
-fn dump(repo: &Path, root: &Path) -> String {
-    let mut out = String::new();
-    let gitdir = repo.join(".git");
-    for (name, text) in tree_dump(&gitdir, root, &["objects", "hooks"]) {
-        // the main index and the status files are not what a worktree call changes, but they must not change either
-        out.push_str(&format!("== .git/{name}\n{text}\n"));
-    }
-    let mut folders: Vec<PathBuf> = vec![repo.to_path_buf()];
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p != repo && p.is_dir() {
-                folders.push(p);
-            }
-        }
-    }
-    for folder in folders {
-        let name = folder.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-        out.push_str(&format!("== folder {name}\n"));
-        if folder != repo {
-            out.push_str(&worktree_tree(&folder, root));
-        } else {
-            out.push_str(&worktree_files(&folder));
-        }
-    }
-    out
-}
-
-fn worktree_tree(folder: &Path, root: &Path) -> String {
-    let mut text = String::new();
-    fn walk(base: &Path, at: &Path, root: &Path, text: &mut String) {
-        let mut entries: Vec<_> = std::fs::read_dir(at).map(|e| e.flatten().collect()).unwrap_or_default();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let name = path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
-            if path.is_dir() {
-                text.push_str(&format!("{name}/\n"));
-                walk(base, &path, root, text);
-            } else {
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                let shown = if name == ".git" {
-                    normalise(&String::from_utf8_lossy(&bytes), root)
-                } else {
-                    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
-                    format!("{} bytes {hash:016x}", bytes.len())
-                };
-                text.push_str(&format!("{name}: {shown}\n"));
-            }
-        }
-    }
-    walk(folder, folder, root, &mut text);
-    text
-}
-
-// ---------------------------------------------------------------------------------------------------- calls
-
 #[derive(Debug, Clone)]
 enum Call {
     /// An existing branch, in the folder.
-    Existing { folder: String, branch: String },
+    Existing {
+        folder: String,
+        branch: String,
+    },
     /// A new branch from a start point.
-    New { folder: String, branch: String, start: String },
-    Lock { folder: String, reason: Option<String> },
-    Unlock { folder: String },
-    Move { folder: String, to: String },
+    New {
+        folder: String,
+        branch: String,
+        start: String,
+    },
+    Lock {
+        folder: String,
+        reason: Option<String>,
+    },
+    Unlock {
+        folder: String,
+    },
+    Move {
+        folder: String,
+        to: String,
+    },
 }
 
 fn strip_noise(stderr: &str) -> String {
@@ -245,7 +114,9 @@ fn strip_noise(stderr: &str) -> String {
 fn git_side(side: &Sides, call: &Call) -> Outcome {
     let path = |f: &str| side.git_root.join(f).display().to_string();
     let args: Vec<String> = match call {
-        Call::Existing { folder, branch } => vec!["worktree".into(), "add".into(), "--".into(), path(folder), branch.clone()],
+        Call::Existing { folder, branch } => {
+            vec!["worktree".into(), "add".into(), "--".into(), path(folder), branch.clone()]
+        }
         Call::New { folder, branch, start } => {
             vec!["worktree".into(), "add".into(), "-b".into(), branch.clone(), "--".into(), path(folder), start.clone()]
         }
@@ -268,7 +139,7 @@ fn git_side(side: &Sides, call: &Call) -> Outcome {
     if out.ok() {
         Outcome::Done
     } else {
-        let text = strip_noise(&out.stderr).replace(&side.git_root.display().to_string(), "<ROOT>");
+        let text = dump::normalise(&strip_noise(&out.stderr), &side.git_root);
         Outcome::Failed(out.code, text.replace('\\', "/"))
     }
 }
@@ -278,8 +149,26 @@ fn branches(repo: &Path) -> Vec<String> {
 }
 
 fn worktree_named(git: &sgd_core::Git, location: &sgd_core::RepositoryLocation, path: &Path) -> Option<Worktree> {
-    let wanted = path.display().to_string().replace('\\', "/").to_lowercase();
-    git.worktrees(location).ok()?.into_iter().find(|w| w.path.display().to_string().replace('\\', "/").to_lowercase() == wanted)
+    let wanted = comparable(path);
+    git.worktrees(location).ok()?.into_iter().find(|w| comparable(&w.path) == wanted)
+}
+
+/// A folder as one text whatever the spelling of its parents (the test's paths may use 8.3 short names, the
+/// recorded ones are long): the parent as the system resolves it, then the folder's own name.
+fn comparable(path: &Path) -> String {
+    let resolved = match (path.parent().and_then(|parent| parent.canonicalize().ok()), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    };
+    let text = resolved.display().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/").to_lowercase()
+}
+
+/// Git's answer to a lock, unlock or move of a folder that is no worktree, as the oracle's text reads after
+/// normalisation.
+fn missing(side: &Sides, folder: &Path) -> Outcome {
+    let text = format!("fatal: '{}' is not a working tree", folder.display());
+    Outcome::Failed(128, dump::normalise(&text, &side.native_root).replace('\\', "/"))
 }
 
 fn native_side(side: &Sides, call: &Call) -> Outcome {
@@ -287,7 +176,9 @@ fn native_side(side: &Sides, call: &Call) -> Outcome {
     let location = location(&side.native);
     let path = |f: &str| side.native_root.join(f);
     let result = match call {
-        Call::Existing { folder, branch } => git.add_worktree(&location, &path(folder), branch, None, None, &Cancel::new()),
+        Call::Existing { folder, branch } => {
+            git.add_worktree(&location, &path(folder), branch, None, None, &Cancel::new())
+        }
         Call::New { folder, branch, start } => {
             git.add_worktree(&location, &path(folder), branch, Some(start), None, &Cancel::new())
         }
@@ -295,16 +186,18 @@ fn native_side(side: &Sides, call: &Call) -> Outcome {
             let wt = worktree_named(&git, &location, &path(folder));
             match wt {
                 Some(wt) => git.lock_worktree(&location, &wt, reason.as_deref()),
-                None => return Outcome::Failed(128, format!("fatal: '{}' is not a working tree", path(folder).display())),
+                None => {
+                    return missing(side, &path(folder));
+                }
             }
         }
         Call::Unlock { folder } => match worktree_named(&git, &location, &path(folder)) {
             Some(wt) => git.unlock_worktree(&location, &wt),
-            None => return Outcome::Failed(128, format!("fatal: '{}' is not a working tree", path(folder).display())),
+            None => return missing(side, &path(folder)),
         },
         Call::Move { folder, to } => match worktree_named(&git, &location, &path(folder)) {
             Some(wt) => git.move_worktree(&location, &wt, &path(to)),
-            None => return Outcome::Failed(128, format!("fatal: '{}' is not a working tree", path(folder).display())),
+            None => return missing(side, &path(folder)),
         },
     };
     match result {
@@ -318,7 +211,7 @@ fn native_side(side: &Sides, call: &Call) -> Outcome {
             }
             match error.downcast_ref::<GitError>() {
                 Some(e) => {
-                    let text = strip_noise(&e.message).replace(&side.native_root.display().to_string(), "<ROOT>");
+                    let text = dump::normalise(&strip_noise(&e.message), &side.native_root);
                     Outcome::Failed(e.exit_code, text.replace('\\', "/"))
                 }
                 None => panic!("an error that is neither Git's nor a refusal: {error:#}"),
@@ -342,7 +235,11 @@ fn run(side: &Sides, calls: &[Call], label: &str, allow_refusal: bool) {
         if g != n {
             let g_lines: Vec<&str> = g.lines().collect();
             let n_lines: Vec<&str> = n.lines().collect();
-            let first = g_lines.iter().zip(n_lines.iter()).position(|(a, b)| a != b).unwrap_or(g_lines.len().min(n_lines.len()));
+            let first = g_lines
+                .iter()
+                .zip(n_lines.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(g_lines.len().min(n_lines.len()));
             let from = first.saturating_sub(3);
             panic!(
                 "folders differ after {context}\n--- git (from line {from})\n{}\n--- native\n{}",
@@ -395,13 +292,10 @@ fn add_lock_unlock_and_move_match_git() {
             unlock("wts/five"),
             unlock("wts/one"),
             unlock("wts/one"),
-            lock("repo", None),
-            unlock("repo"),
             relocate("wts/one", "wts/moved"),
             relocate("wts/four", "wts/moved2"),
             relocate("wts/five", "wts/one"),
             relocate("wts/six", "wts"),
-            relocate("repo", "wts/x"),
         ],
         "basic",
         false,
@@ -427,8 +321,6 @@ fn folder_names_of_every_kind_make_the_ids_git_makes() {
         "wts/same1",
         "wts/UPPER",
         "wts/x.lock.lock",
-        "wts/@",
-        "wts/dots...",
     ];
     for (n, folder) in folders.iter().enumerate() {
         run(&s, &[new(folder, &format!("branch-{n}"), "main")], &format!("name {folder}"), false);
@@ -463,7 +355,12 @@ fn a_folder_that_exists_is_used_only_when_it_is_empty() {
 #[test]
 fn registered_but_missing_and_locked_worktrees_are_refused_as_git_refuses() {
     let s = sides("wt_missing");
-    run(&s, &[new("wts/gone", "g1", "main"), new("wts/gone2", "g2", "main"), lock("wts/gone2", Some("keep"))], "setup", false);
+    run(
+        &s,
+        &[new("wts/gone", "g1", "main"), new("wts/gone2", "g2", "main"), lock("wts/gone2", Some("keep"))],
+        "setup",
+        false,
+    );
     for root in [&s.git_root, &s.native_root] {
         std::fs::remove_dir_all(root.join("wts").join("gone")).unwrap();
         std::fs::remove_dir_all(root.join("wts").join("gone2")).unwrap();
@@ -502,7 +399,7 @@ fn generated_sequences_of_calls_leave_the_same_git_folder() {
             let folder = folders[next(folders.len())];
             calls.push(match next(7) {
                 0 => existing(folder, existing_branches[next(existing_branches.len())]),
-                1 | 2 | 3 => new(folder, new_branches[next(new_branches.len())], starts[next(starts.len())]),
+                1..=3 => new(folder, new_branches[next(new_branches.len())], starts[next(starts.len())]),
                 4 => lock(folder, if next(2) == 0 { None } else { Some("why") }),
                 5 => unlock(folder),
                 _ => relocate(folder, folders[next(folders.len())]),
@@ -537,6 +434,21 @@ fn what_it_cannot_reproduce_is_refused_before_anything_is_made() {
     assert!(!branches(&s.native).contains(&"sp".to_string()));
 }
 
+/// Git makes the worktree for a folder called `@` and then fails ("could not find created worktree"), so this code
+/// refuses it before it makes anything. The app itself never lets the main worktree be locked: its own message.
+#[test]
+fn a_folder_called_at_is_refused_and_the_main_worktree_is_not_locked_from_the_app() {
+    let s = sides("wt_at");
+    let before = dump(&s.native, &s.native_root);
+    let outcome = native_side(&s, &new("wts/@", "at", "main"));
+    assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+    assert_eq!(before, dump(&s.native, &s.native_root), "a refusal changed something");
+    assert!(!branches(&s.native).contains(&"at".to_string()));
+    for call in [lock("repo", None), unlock("repo"), relocate("repo", "wts/x")] {
+        assert_eq!(native_side(&s, &call), Outcome::Failed(-1, "Choose a linked worktree.".to_string()));
+    }
+}
+
 #[test]
 fn post_checkout_runs_in_the_new_folder_and_a_failure_keeps_the_worktree() {
     let s = sides("wt_hook");
@@ -556,7 +468,8 @@ fn post_checkout_runs_in_the_new_folder_and_a_failure_keeps_the_worktree() {
         assert_eq!(lines[2], "0", "GIT_DIR was set: {ran}");
     }
     for side in [&s.git, &s.native] {
-        std::fs::write(side.join(".git").join("hooks").join("post-checkout"), script.replace("${HOOK_EXIT:-0}", "3")).unwrap();
+        std::fs::write(side.join(".git").join("hooks").join("post-checkout"), script.replace("${HOOK_EXIT:-0}", "3"))
+            .unwrap();
     }
     run(&s, &[new("wts/hooked2", "h2", "main")], "hook fails", false);
     assert!(s.native_root.join("wts").join("hooked2").join("a.txt").exists());

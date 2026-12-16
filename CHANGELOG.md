@@ -9,6 +9,15 @@
 
 ### Fixed
 
+- A tracked file that was touched, or whose line endings or attributes changed, is judged as `git status` judges it: another size is modified without reading it, otherwise it is read through the same conversion Git applies and compared with the index. A file a filter converts, or one whose attributes cannot be read, is named as unread instead of guessed.
+- Ignored files are decided by the app's own reader of `.gitignore`, `info/exclude` and the global ignore files (negations, ignored folders, omitted files), so a file inside an ignored folder that is tracked is still seen.
+- Files the status could not read never count as "nothing changed" where something is deleted afterwards: Remove submodule, Delete worktree and the stash command say how many files could not be read and why.
+- A commit in a character set the engine cannot convert (for example ISO-8859-15) no longer stops the whole History page: it is listed with replacement characters and a note on its subject. Searching the messages still refuses by name.
+- `includeIf "hasconfig:remote.*.url:…"` matches as Git matches (`**/` may match no folder, `*` stays inside a path part).
+- The first `branch.<name>.merge` value names the upstream, as Git reads it, and an LFS file whose mode changed is shown as modified.
+- A failed refresh scan no longer blocks the next one, and an LFS file edited without changing its size or modification time is noticed.
+- A worktree added from the app leaves the same files as `git worktree add` (including the empty `refs` folder and the index's cache-tree order). If adding fails, the branch it created is removed as well: a deliberate difference from Git, which leaves it behind.
+- Adding a remote or changing its address rewrites the configuration file as Git does, also when the entry is written on its section's header line.
 - A status Git could answer for most files no longer refuses everything: a file the built-in engine cannot read exactly (an index entry it does not read, an attribute rule it does not apply, an LFS file it cannot compare) is named in the status row with its reason, and every other row is listed and acts as Git's. The checkout opens even when the whole status is refused: History, branches and the stash list work, and Changes says why.
 - An empty repository on any branch name, a file deleted from the index and still on disk, names that differ only in capitals on Windows and macOS, a repository with replace refs or grafts, and commits in Latin-1 or Windows-1252 are read as Git reads them (or refused by name).
 - The built-in status reads Git's attribute files exactly (quoted patterns, a leading `!`, a trailing `# note`) with one parsed set per scan: a status with 5,000 changed files took 47 seconds and takes 35 ms.

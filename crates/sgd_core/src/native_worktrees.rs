@@ -27,7 +27,7 @@ use crate::model::{RepositoryLocation, Worktree};
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
-use crate::native_write::identity::{self, Ident, ReflogIdentity};
+use crate::native_write::identity::{self, Ident};
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
@@ -43,13 +43,31 @@ fn io_fatal(error: &std::io::Error) -> anyhow::Error {
 
 /// The folder as Git writes it into its own files: resolved, `/` as the separator, no verbatim prefix.
 fn real_text(path: &Path) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| crate::process::full_path(path));
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| resolve_existing_prefix(path));
     let text = resolved.to_string_lossy().into_owned();
     let text = match text.strip_prefix(r"\\?\UNC\") {
         Some(rest) => format!("//{rest}"),
         None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
     };
     text.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+/// A path that does not exist (any more) as the system would spell it: its nearest existing parent resolved (long
+/// names, links), the rest as written.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let full = crate::process::full_path(path);
+    let mut rest = Vec::new();
+    let mut at = full.as_path();
+    while let Some(parent) = at.parent() {
+        if let Some(name) = at.file_name() {
+            rest.push(name.to_os_string());
+        }
+        if let Ok(resolved) = std::fs::canonicalize(parent) {
+            return rest.iter().rev().fold(resolved, |built, name| built.join(name));
+        }
+        at = parent;
+    }
+    full
 }
 
 fn same_place(left: &str, right: &str, ignorecase: bool) -> bool {
@@ -183,14 +201,23 @@ pub(crate) fn relocate(
         };
         target = format!("{}{}", target.trim_end_matches(['/', '\\']), &name[at..]);
     }
-    if Path::new(&target).exists() {
-        return Err(git_error(format!("fatal: target '{target}' already exists"), 128));
+    // Git's `check_candidate_path`: an existing folder is in the way unless it is empty
+    let target_path = Path::new(&target);
+    if target_path.exists() {
+        let empty_folder = target_path.is_dir() && std::fs::read_dir(target_path).is_ok_and(|mut e| e.next().is_none());
+        if !empty_folder {
+            return Err(git_error(format!("fatal: '{target}' already exists"), 128));
+        }
+        return Err(unsupported_error(MOVE, "the destination is an empty folder, which Git moves the worktree onto"));
     }
     let source = PathBuf::from(&found.path);
     if !source.join(".git").is_file() || !source.is_dir() {
         return Err(git_error(
-            format!("fatal: validation failed, cannot move working tree: '{}' does not exist", source.join(".git").display())
-                .replace('\\', "/"),
+            format!(
+                "fatal: validation failed, cannot move working tree: '{}' does not exist",
+                source.join(".git").display()
+            )
+            .replace('\\', "/"),
             128,
         ));
     }
@@ -198,7 +225,9 @@ pub(crate) fn relocate(
         let tail = if reason.is_empty() {
             "cannot move a locked working tree;\nuse 'move -f -f' to override or unlock first".to_string()
         } else {
-            format!("cannot move a locked working tree, lock reason: {reason}\nuse 'move -f -f' to override or unlock first")
+            format!(
+                "cannot move a locked working tree, lock reason: {reason}\nuse 'move -f -f' to override or unlock first"
+            )
         };
         return Err(git_error(format!("fatal: {tail}"), 128));
     }
@@ -265,13 +294,10 @@ pub(crate) fn sanitized_name(raw: &str) -> String {
     let mut out = String::new();
     let mut last = '\0';
     for ch in raw.chars() {
-        let forbidden = ch.is_control()
-            || matches!(ch, ' ' | '~' | '^' | ':' | '?' | '[' | '\\' | '*' | '\u{7f}');
+        let forbidden = ch.is_control() || matches!(ch, ' ' | '~' | '^' | ':' | '?' | '[' | '\\' | '*' | '\u{7f}');
         if ch == '.' && last == '.' {
             // ".." collapses to one "."
-        } else if forbidden {
-            out.push('-');
-        } else if ch == '{' && last == '@' {
+        } else if forbidden || (ch == '{' && last == '@') {
             out.push('-');
         } else {
             out.push(ch);
@@ -376,14 +402,19 @@ fn refuse_unreproduced(git: &Git, ctx: &Context, mut hooks: HookSet) -> Result<H
         ("worktree.userelativepaths", "worktree.useRelativePaths"),
     ] {
         if config.get_bool(key).unwrap_or(false) {
-            return Err(unsupported_error(ADD, format!("{name} is on, which is not reproduced yet; nothing was changed")));
+            return Err(unsupported_error(
+                ADD,
+                format!("{name} is on, which is not reproduced yet; nothing was changed"),
+            ));
         }
     }
     for hook in ["reference-transaction", "post-index-change"] {
         if hooks.is_active(hook) {
             return Err(unsupported_error(
                 ADD,
-                format!("the {hook} hook is active, and Git would run it several times while it makes a worktree; nothing was changed"),
+                format!(
+                    "the {hook} hook is active, and Git would run it several times while it makes a worktree; nothing was changed"
+                ),
             ));
         }
     }
@@ -397,9 +428,8 @@ fn resolve_start(repo: &Repository, typed: &str) -> Result<Start> {
     let invalid = || git_error(format!("fatal: invalid reference: {typed}"), 128);
     let (object, reference) = repo.revparse_ext(typed).map_err(|_| invalid())?;
     let commit = object.peel_to_commit().map_err(|_| invalid())?;
-    let remote_ref = reference
-        .and_then(|r| r.name().ok().map(str::to_string))
-        .filter(|name| name.starts_with("refs/remotes/"));
+    let remote_ref =
+        reference.and_then(|r| r.name().ok().map(str::to_string)).filter(|name| name.starts_with("refs/remotes/"));
     Ok(Start { id: commit.id(), typed: typed.to_string(), remote_ref })
 }
 
@@ -428,7 +458,9 @@ fn tracking_for(repo: &Repository, tracking_ref: &str) -> Result<Option<(String,
         1 => Ok(matches.pop()),
         _ => Err(unsupported_error(
             ADD,
-            format!("more than one remote's fetch rules map {tracking_ref}, so what the new branch follows is not clear; nothing was changed"),
+            format!(
+                "more than one remote's fetch rules map {tracking_ref}, so what the new branch follows is not clear; nothing was changed"
+            ),
         )),
     }
 }
@@ -478,7 +510,9 @@ pub(crate) fn add(
                 if ctx.repo.find_reference(&name).is_ok() {
                     return Err(unsupported_error(
                         ADD,
-                        format!("{name} exists as well as the branch, and Git would pick by its own rules; nothing was changed"),
+                        format!(
+                            "{name} exists as well as the branch, and Git would pick by its own rules; nothing was changed"
+                        ),
                     ));
                 }
             }
@@ -500,6 +534,23 @@ pub(crate) fn add(
     }
 
     // the folder
+    if base_name(&path_text) == "@" {
+        // Git makes the worktree and then fails with "could not find created worktree '@'", leaving it half done
+        return Err(unsupported_error(ADD, "Git cannot add a worktree whose folder is called @"));
+    }
+    let mut ancestor = path.parent();
+    while let Some(folder) = ancestor.filter(|folder| !folder.as_os_str().is_empty()) {
+        match std::fs::metadata(folder) {
+            Ok(found) if !found.is_dir() => {
+                return Err(git_error(
+                    format!("fatal: could not create leading directories of '{path_text}/.git': Not a directory"),
+                    128,
+                ));
+            }
+            Ok(_) => break,
+            Err(_) => ancestor = folder.parent(),
+        }
+    }
     let existing = path.exists();
     if existing && !(path.is_dir() && std::fs::read_dir(path).map(|mut e| e.next().is_none()).unwrap_or(false)) {
         return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
@@ -637,7 +688,9 @@ fn tracking_setting(repo: &Repository, tracking_ref: &str) -> Result<Option<(Str
     {
         return Err(unsupported_error(
             ADD,
-            format!("branch.autoSetupRebase is {value}, so Git would also set branch.<name>.rebase; that is not done yet"),
+            format!(
+                "branch.autoSetupRebase is {value}, so Git would also set branch.<name>.rebase; that is not done yet"
+            ),
         ));
     }
     Ok(found)
@@ -670,6 +723,81 @@ fn missing_parents(path: &Path) -> Vec<PathBuf> {
     missing
 }
 
+/// Puts the subfolders of the index's cache-tree extension (TREE) in the order Git writes them (`subtree_name_cmp`:
+/// the shorter name first, then by bytes; libgit2 keeps the order of the tree objects) and renews the checksum, so
+/// that the new worktree's index is the file `git worktree add` leaves. Anything it does not understand leaves the
+/// file as libgit2 wrote it: the cache-tree is an optimisation, never read for its answers.
+fn reorder_cache_tree(index: &Path) {
+    use sha1::{Digest, Sha1};
+    struct Node {
+        name: Vec<u8>,
+        counts: Vec<u8>,
+        id: Option<[u8; 20]>,
+        children: Vec<Node>,
+    }
+    fn parse(bytes: &[u8], at: &mut usize) -> Option<Node> {
+        let nul = bytes.get(*at..)?.iter().position(|b| *b == 0)? + *at;
+        let name = bytes[*at..nul].to_vec();
+        let newline = bytes.get(nul + 1..)?.iter().position(|b| *b == b'\n')? + nul + 1;
+        let counts = bytes[nul + 1..newline].to_vec();
+        let text = std::str::from_utf8(&counts).ok()?;
+        let (entries, subtrees) = text.split_once(' ')?;
+        let (entries, subtrees): (i64, usize) = (entries.parse().ok()?, subtrees.parse().ok()?);
+        *at = newline + 1;
+        let id = if entries >= 0 {
+            let id: [u8; 20] = bytes.get(*at..*at + 20)?.try_into().ok()?;
+            *at += 20;
+            Some(id)
+        } else {
+            None
+        };
+        let mut children = Vec::new();
+        for _ in 0..subtrees {
+            children.push(parse(bytes, at)?);
+        }
+        Some(Node { name, counts, id, children })
+    }
+    fn write(node: &mut Node, out: &mut Vec<u8>) {
+        out.extend_from_slice(&node.name);
+        out.push(0);
+        out.extend_from_slice(&node.counts);
+        out.push(b'\n');
+        if let Some(id) = node.id {
+            out.extend_from_slice(&id);
+        }
+        node.children.sort_by(|a, b| (a.name.len(), &a.name).cmp(&(b.name.len(), &b.name)));
+        for child in &mut node.children {
+            write(child, out);
+        }
+    }
+    let Ok(mut bytes) = std::fs::read(index) else { return };
+    if bytes.len() < 32 + 8 {
+        return;
+    }
+    let end = bytes.len() - 20;
+    // the TREE extension: the last one, ending where the checksum starts
+    let Some(start) = (12..end.saturating_sub(7)).rev().find(|&at| {
+        &bytes[at..at + 4] == b"TREE"
+            && u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize + at + 8 == end
+    }) else {
+        return;
+    };
+    let mut at = start + 8;
+    let Some(mut root) = parse(&bytes, &mut at) else { return };
+    if at != end {
+        return;
+    }
+    let mut out = Vec::with_capacity(end - start - 8);
+    write(&mut root, &mut out);
+    if out.len() != end - start - 8 {
+        return;
+    }
+    bytes[start + 8..end].copy_from_slice(&out);
+    let sum = Sha1::digest(&bytes[..end]);
+    bytes[end..].copy_from_slice(&sum);
+    let _ = std::fs::write(index, &bytes);
+}
+
 fn write(path: &Path, text: &str) -> Result<()> {
     std::fs::write(path, text).map_err(|e| io_fatal(&e))
 }
@@ -680,16 +808,22 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     let BuildRequest { path, existing, branch, full_branch, target, who, cancel, .. } = *request;
     // the branch, then its settings
     if let Some(start) = request.new_start {
-        let _identity = ReflogIdentity::apply(&ctx.repo, who)?;
-        ctx.repo
-            .reference(full_branch, start.id, false, &format!("branch: Created from {}", start.typed))
-            .map_err(|e| match e.code() {
-                ErrorCode::Exists => git_error(format!("fatal: a branch named '{branch}' already exists"), 255),
-                _ => crate::native_write::fatal(&e),
-            })?;
+        identity::update_ref(
+            &ctx.repo,
+            full_branch,
+            start.id,
+            None,
+            who,
+            &format!("branch: Created from {}", start.typed),
+        )
+        .map_err(|e| match e.code() {
+            ErrorCode::Exists => git_error(format!("fatal: a branch named '{branch}' already exists"), 255),
+            _ => crate::native_write::fatal(&e),
+        })?;
         journal.branch = Some((full_branch.to_string(), start.id));
         if let Some((remote, merge)) = request.tracking {
-            let mut config = git2::Config::open(&ctx.common.join("config")).map_err(|e| crate::native_write::fatal(&e))?;
+            let mut config =
+                git2::Config::open(&ctx.common.join("config")).map_err(|e| crate::native_write::fatal(&e))?;
             journal.config_section_of = Some(branch.to_string());
             config.set_str(&format!("branch.{branch}.remote"), remote).map_err(|e| crate::native_write::fatal(&e))?;
             config.set_str(&format!("branch.{branch}.merge"), merge).map_err(|e| crate::native_write::fatal(&e))?;
@@ -719,6 +853,8 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         }
     };
     journal.admin = Some(admin.clone());
+    // Git makes the (empty) `refs` folder of a linked worktree
+    std::fs::create_dir(admin.join("refs")).map_err(|e| io_fatal(&e))?;
     // the working folder
     for folder in missing_parents(path) {
         std::fs::create_dir(&folder).map_err(|e| io_fatal(&e))?;
@@ -750,6 +886,8 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     index.write_tree().map_err(|e| crate::native_write::fatal(&e))?;
     index.write().map_err(|e| crate::native_write::fatal(&e))?;
     drop((tree, commit, index));
+    // libgit2 lists the cache-tree's subfolders in tree order, Git by name length first
+    reorder_cache_tree(&admin.join("index"));
     // ORIG_HEAD and HEAD's reflog, as `reset --hard` leaves them
     write(&admin.join("ORIG_HEAD"), &format!("{target}\n"))?;
     let logs = admin.join("logs");

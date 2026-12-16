@@ -5,6 +5,8 @@
 //! A configuration this code refuses by name is a pass only where the case says it must refuse; a refusal anywhere
 //! else fails, so nothing is skipped silently.
 
+#[path = "common/mod.rs"]
+mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
@@ -39,7 +41,8 @@ fn first_error_line(stderr: &str, url: &str) -> String {
 
 fn native_outcome(dir: &Path, add: bool, name: &str, url: &str) -> Outcome {
     let git = native();
-    let location = location(dir);
+    // A configuration libgit2 itself cannot read (a bad escape): the checkout cannot be opened, nothing is written.
+    let Ok(location) = git.open(dir) else { return Outcome::Refused };
     let remote = Remote { name: name.to_string(), url: url.to_string(), account: String::new() };
     match git.save_remote(&location, &remote, add) {
         Ok(()) => Outcome::Done,
@@ -50,7 +53,16 @@ fn native_outcome(dir: &Path, add: bool, name: &str, url: &str) -> Outcome {
             match error.downcast_ref::<GitError>() {
                 Some(e) => {
                     assert!(!e.message.contains(url) || url.is_empty(), "the address is in an error: {}", e.message);
-                    Outcome::Failed(e.exit_code, e.message.lines().find(|l| l.starts_with("error: ") || l.starts_with("fatal: ") && !l.contains("could not set")).unwrap_or("").to_string())
+                    Outcome::Failed(
+                        e.exit_code,
+                        e.message
+                            .lines()
+                            .find(|l| {
+                                l.starts_with("error: ") || l.starts_with("fatal: ") && !l.contains("could not set")
+                            })
+                            .unwrap_or("")
+                            .to_string(),
+                    )
                 }
                 None => panic!("an error that is neither Git's nor a refusal: {error:#}"),
             }
@@ -140,7 +152,12 @@ fn add_and_set_url_write_the_bytes_git_writes() {
         ("crlf no newline at end", "[core]\r\n\tbare = false\r\n[remote \"o\"]\r\n\turl = A".to_string()),
         ("comments around", format!("# top\n{CORE}[remote \"o\"]\n  # c\n\turl = A ; why\n\n# tail\n[x]\n\ty=1\n")),
         ("spaced and shouting", format!("{CORE}[remote \"o\"]\n    URL   =    \"A;b\"   ; cmt\n")),
-        ("several sections", format!("{CORE}[remote \"o\"]\n[remote \"o\"]\n\tfetch = f\n[remote \"p\"]\n\turl=z\n[REMOTE \"o\"]\n\tpushurl=p\n# end")),
+        (
+            "several sections",
+            format!(
+                "{CORE}[remote \"o\"]\n[remote \"o\"]\n\tfetch = f\n[remote \"p\"]\n\turl=z\n[REMOTE \"o\"]\n\tpushurl=p\n# end"
+            ),
+        ),
         ("empty section last", format!("{CORE}[remote \"o\"]\n\tfetch = f\n[remote \"o\"]\n")),
         ("empty section only", format!("{CORE}[remote \"o\"]\n")),
         ("section with only comments", format!("{CORE}[remote \"o\"]\n\t# only\n\n[x]\n\ta=1\n")),
@@ -150,7 +167,10 @@ fn add_and_set_url_write_the_bytes_git_writes() {
         ("pushurl and url", format!("{CORE}[remote \"o\"]\n\turl = A\n\tpushurl = P\n\tfetch = +a:b\n")),
         ("two urls", format!("{CORE}[remote \"o\"]\n\turl = A\n\turl = B\n")),
         ("two urls in two sections", format!("{CORE}[remote \"o\"]\n\turl = A\n[remote \"o\"]\n\turl = B\n")),
-        ("url in the last of two sections", format!("{CORE}[remote \"o\"]\n\tfetch = f\n[remote \"o\"]\n\turl = B\n[y]\n\ta=1\n")),
+        (
+            "url in the last of two sections",
+            format!("{CORE}[remote \"o\"]\n\tfetch = f\n[remote \"o\"]\n\turl = B\n[y]\n\ta=1\n"),
+        ),
         ("other remotes only", format!("{CORE}[remote \"p\"]\n\turl = P\n[remote \"q\"]\n\turl = Q\n")),
         ("section name by case", format!("{CORE}[Remote \"o\"]\n\tURL = A\n")),
         ("subsection by case", format!("{CORE}[remote \"O\"]\n\turl = A\n")),
@@ -159,7 +179,7 @@ fn add_and_set_url_write_the_bytes_git_writes() {
         ("variable with no value elsewhere", format!("{CORE}[x]\n\tflag\n[remote \"o\"]\n\turl = A\n")),
         ("long unicode comment", format!("{CORE}# zażółć gęślą jaźń\n[remote \"o\"]\n\turl = A # コメント\n")),
         ("a blank line at the end", format!("{CORE}[remote \"o\"]\n\turl = A\n\n")),
-        ("remote entry in the middle of the file", format!("[a]\n\tb=1\n[remote \"o\"]\n\turl = A\n[c]\n\td=2\n")),
+        ("remote entry in the middle of the file", "[a]\n\tb=1\n[remote \"o\"]\n\turl = A\n[c]\n\td=2\n".to_string()),
     ];
     let names = ["o", "a\"b", "x/y", "döner"];
     let urls = [
@@ -249,9 +269,23 @@ fn a_remote_known_only_to_an_include_or_the_worktree_config_follows_git() {
         std::fs::write(git_dir(dir).join("inc.cfg"), "[remote \"o\"]\n\turl = included\n\tfetch = +a:b\n").unwrap();
     };
     let include_config = format!("{CORE}[include]\n\tpath = inc.cfg\n");
-    compare(&pair, "include set-url", &include_config, &[(false, "o", "https://example.com/n.git")], false, &extra_include);
+    compare(
+        &pair,
+        "include set-url",
+        &include_config,
+        &[(false, "o", "https://example.com/n.git")],
+        false,
+        &extra_include,
+    );
     compare(&pair, "include add", &include_config, &[(true, "o", "https://example.com/n.git")], false, &extra_include);
-    compare(&pair, "include add other", &include_config, &[(true, "p", "https://example.com/n.git")], false, &extra_include);
+    compare(
+        &pair,
+        "include add other",
+        &include_config,
+        &[(true, "p", "https://example.com/n.git")],
+        false,
+        &extra_include,
+    );
     compare(
         &pair,
         "include then set twice",
@@ -267,14 +301,21 @@ fn a_remote_known_only_to_an_include_or_the_worktree_config_follows_git() {
     let on = "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n";
     compare(&pair, "worktree config on, set-url", on, &[(false, "w", "https://example.com/w.git")], false, &worktree);
     compare(&pair, "worktree config on, add", on, &[(true, "w", "https://example.com/w.git")], false, &worktree);
-    compare(&pair, "worktree config off, set-url", CORE, &[(false, "w", "u")], false, &worktree);
-    compare(&pair, "worktree config off, add", CORE, &[(true, "w", "u")], false, &worktree);
+    compare(
+        &pair,
+        "worktree config off, set-url",
+        CORE,
+        &[(false, "w", "https://example.com/u.git")],
+        false,
+        &worktree,
+    );
+    compare(&pair, "worktree config off, add", CORE, &[(true, "w", "https://example.com/u.git")], false, &worktree);
     // a legacy remotes/<name> file is Git's business, not ours
     let legacy = |dir: &Path| {
         std::fs::create_dir_all(git_dir(dir).join("remotes")).unwrap();
         std::fs::write(git_dir(dir).join("remotes").join("old"), "URL: legacy\n").unwrap();
     };
-    compare(&pair, "legacy remotes file", CORE, &[(true, "old", "u")], true, &legacy);
+    compare(&pair, "legacy remotes file", CORE, &[(true, "old", "https://example.com/u.git")], true, &legacy);
 }
 
 #[test]

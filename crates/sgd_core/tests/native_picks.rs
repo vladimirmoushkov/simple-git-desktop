@@ -394,9 +394,8 @@ fn n5_the_first_merge_value_names_the_upstream() {
     run(&path, &["config", "branch.main.remote", "origin"]);
     run(&path, &["config", "branch.main.merge", "refs/heads/main"]);
     run(&path, &["config", "--add", "branch.main.merge", "refs/heads/dev"]);
-    let describe = |status: &sgd_core::RepositoryStatus| {
-        format!("{:?} {} {}", status.upstream, status.ahead, status.behind)
-    };
+    let describe =
+        |status: &sgd_core::RepositoryStatus| format!("{:?} {} {}", status.upstream, status.ahead, status.behind);
     let oracle = common::git();
     let want = describe(&oracle.status_recursive(&oracle.open(&path).unwrap()).unwrap());
     assert!(want.contains("origin/main"), "Git tracks the first value: {want}");

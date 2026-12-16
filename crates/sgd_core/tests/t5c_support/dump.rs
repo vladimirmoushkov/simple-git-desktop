@@ -51,7 +51,8 @@ pub fn parse_index(bytes: &[u8]) -> String {
         let sig = String::from_utf8_lossy(&bytes[at..at + 4]).into_owned();
         let size = be(at + 4) as usize;
         let data = &bytes[at + 8..at + 8 + size];
-        let shown: String = data.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' }).collect();
+        let shown: String =
+            data.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' }).collect();
         let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
         out.push_str(&format!("ext {sig} {size} {shown} {hex}\n"));
         at += 8 + size;
@@ -61,8 +62,33 @@ pub fn parse_index(bytes: &[u8]) -> String {
 
 pub fn normalise(text: &str, root: &Path) -> String {
     let mut out = text.to_string();
-    let root_text = root.display().to_string();
-    let forms = [root_text.clone(), root_text.replace('\\', "/")];
+    // The folder as the test names it (on Windows often with 8.3 short names), as the system spells it (long
+    // names, which is what Git and the engine write into `gitdir` files) and as Git's shell shows it (`/tmp/...`).
+    let mut forms: Vec<String> = Vec::new();
+    fn add(forms: &mut Vec<String>, path: String) {
+        forms.push(path.replace('\\', "/"));
+        forms.push(path);
+    }
+    add(&mut forms, root.display().to_string());
+    if let Ok(long) = root.canonicalize() {
+        let long = long.display().to_string();
+        let long = long.strip_prefix(r"\\?\").unwrap_or(&long).to_string();
+        if let Ok(temp) = std::env::temp_dir().canonicalize() {
+            let temp = temp.display().to_string();
+            let temp = temp.strip_prefix(r"\\?\").unwrap_or(&temp).to_string();
+            if let Some(rest) = long.strip_prefix(&temp) {
+                forms.push(format!("/tmp{}", rest.replace('\\', "/")));
+            }
+        }
+        // Git's shell writes the drive as `/c/...`
+        if let Some((drive, rest)) = long.split_once(":\\") {
+            forms.push(format!("/{}/{}", drive.to_ascii_lowercase(), rest.replace('\\', "/")));
+        }
+        add(&mut forms, long);
+    }
+    // the longest spelling first, so that a shorter one never leaves a tail behind
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    forms.dedup();
     for form in forms {
         out = out.replace(&form, "<ROOT>");
     }
@@ -87,7 +113,11 @@ pub fn tree_dump(base: &Path, root: &Path, skip: &[&str]) -> BTreeMap<String, St
                 let text = if leaf == "index" {
                     parse_index(&bytes)
                 } else if name.starts_with("logs/") || name.contains("/logs/") {
-                    normalise(&String::from_utf8_lossy(&bytes), root).lines().map(mask_times).collect::<Vec<_>>().join("\n")
+                    normalise(&String::from_utf8_lossy(&bytes), root)
+                        .lines()
+                        .map(mask_times)
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 } else {
                     normalise(&String::from_utf8_lossy(&bytes), root)
                 };
@@ -142,10 +172,12 @@ pub fn worktree_tree(folder: &Path, root: &Path) -> String {
                 walk(base, &path, root, text);
             } else {
                 let bytes = std::fs::read(&path).unwrap_or_default();
-                let shown = if name == ".git" {
+                let shown = if name == ".git" || name.ends_with("/.git") {
                     normalise(&String::from_utf8_lossy(&bytes), root)
                 } else {
-                    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+                    let hash = bytes
+                        .iter()
+                        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
                     format!("{} bytes {hash:016x}", bytes.len())
                 };
                 text.push_str(&format!("{name}: {shown}\n"));
@@ -155,4 +187,3 @@ pub fn worktree_tree(folder: &Path, root: &Path) -> String {
     walk(folder, folder, root, &mut text);
     text
 }
-

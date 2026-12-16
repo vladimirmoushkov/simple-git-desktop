@@ -31,13 +31,7 @@ use git2::{ConfigLevel, Repository};
 const OPERATION: &str = "save the remote";
 
 /// `git remote add` (`add`) or `git remote set-url` of remote `name` to `url`.
-pub(crate) fn save_remote(
-    git: &Git,
-    location: &RepositoryLocation,
-    name: &str,
-    url: &str,
-    add: bool,
-) -> Result<()> {
+pub(crate) fn save_remote(git: &Git, location: &RepositoryLocation, name: &str, url: &str, add: bool) -> Result<()> {
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(OPERATION, reason.reason().to_string()));
     }
@@ -91,9 +85,8 @@ fn configured_in_repository(git: &Git, location: &RepositoryLocation, name: &str
     git.standard_attribute_files_reason().map_err(|decline| unsupported_error(OPERATION, decline.to_string()))?;
     let repo = Repository::open(location.command_directory())
         .map_err(|e| git_error(format!("fatal: {}", e.message()), 128))?;
-    let config = repo
-        .config()
-        .map_err(|e| unsupported_error(OPERATION, format!("the configuration cannot be read ({e})")))?;
+    let config =
+        repo.config().map_err(|e| unsupported_error(OPERATION, format!("the configuration cannot be read ({e})")))?;
     if let Some(decline) = crate::native::unreadable_include(&config) {
         return Err(unsupported_error(OPERATION, decline.reason().to_string()));
     }
@@ -150,14 +143,21 @@ fn set_value(text: &str, name: &str, key: &str, value: &str, append: bool) -> Re
         if !entry.has_value {
             return Err(unsupported_error(OPERATION, format!("remote.{name}.{key} has no value in the config file")));
         }
-        if entry.on_header_line {
-            return Err(unsupported_error(
-                OPERATION,
-                format!("remote.{name}.{key} is written on its section's header line in the config file"),
-            ));
+        let mut out = String::with_capacity(text.len() + line.len() + 1);
+        if let Some(header_end) = entry.header_end {
+            // `[remote "o"] url = f`: Git cuts the entry from its header, which keeps its line, and writes the new
+            // one on a line of its own. A comment or a carriage return on that line is not worked out: refused.
+            if text[entry.line_start..entry.line_end].contains(['#', ';', '\r']) {
+                return Err(unsupported_error(
+                    OPERATION,
+                    format!("remote.{name}.{key} is written on its section's header line, with more on that line"),
+                ));
+            }
+            out.push_str(&text[..header_end]);
+            out.push('\n');
+        } else {
+            out.push_str(&text[..entry.line_start]);
         }
-        let mut out = String::with_capacity(text.len() + line.len());
-        out.push_str(&text[..entry.line_start]);
         out.push_str(&line);
         out.push_str(&text[entry.line_end..]);
         return Ok(out);
@@ -217,7 +217,8 @@ fn written_value(value: &str) -> String {
 struct Entry {
     key: String,
     has_value: bool,
-    on_header_line: bool,
+    /// Where the section header ends (after its `]`) when this entry is written on the header's line.
+    header_end: Option<usize>,
     line_start: usize,
     line_end: usize,
 }
@@ -258,7 +259,7 @@ fn parse(text: &str, name: &str) -> Result<Parsed> {
             continue;
         }
         let mut entry_text = rest;
-        let mut on_header_line = false;
+        let mut header_end = None;
         if let Some(after_bracket) = rest.strip_prefix('[') {
             let (section, subsection, tail) = parse_header(after_bracket)?;
             in_section = true;
@@ -266,12 +267,13 @@ fn parse(text: &str, name: &str) -> Result<Parsed> {
             if in_target {
                 parsed.insert_at = Some(offset);
             }
+            let after_header = line_start + (tail.as_ptr() as usize - raw.as_ptr() as usize);
             let tail = tail.trim_start_matches([' ', '\t']);
             if tail.is_empty() || tail.starts_with(['#', ';']) {
                 continue;
             }
             entry_text = tail;
-            on_header_line = true;
+            header_end = Some(after_header);
         }
         if !in_section {
             return Err(refuse("a variable before its first section"));
@@ -281,7 +283,7 @@ fn parse(text: &str, name: &str) -> Result<Parsed> {
             parsed.matching.push(Entry {
                 key: key.to_ascii_lowercase(),
                 has_value,
-                on_header_line,
+                header_end,
                 line_start,
                 line_end: offset,
             });

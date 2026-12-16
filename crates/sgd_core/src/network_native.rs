@@ -979,66 +979,12 @@ impl Git {
         std::fs::create_dir(&stage)
             .map_err(|error| git_error(format!("Could not prepare a clone in {}. {error}", root.display()), -1))?;
         let outcome = (|| -> Result<()> {
-            let global =
-                Config::open_default().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
-            let address = match local_path(remote) {
-                Some(local) => {
-                    let absolute = if local.is_absolute() { local } else { full_path(parent.join(local)) };
-                    absolute.to_string_lossy().replace('\\', "/")
-                }
-                None => remote.to_string(),
-            };
-            // `url.<base>.insteadOf` decides where the engine connects; the repository keeps the address as typed.
-            let connect = instead_of(&global, &address);
-            crate::network_policy::check_protocol_allowed(self, &global, &connect)?;
-            crate::network_policy::check_transfer_settings(&global, false, true)?;
-            let link = Link::new(self, &global, &connect, profile, cancel)?;
+            self.clone_to_stage(remote, parent, &stage, progress, cancel, profile, None)?;
             let report = |progress_value: Progress| {
                 if let Some(report) = progress {
                     report(progress_value);
                 }
             };
-            report(Progress::phase(Progress::CONNECTING, true));
-            let transfer = |stats: &git2::Progress<'_>| -> bool {
-                let total = stats.total_objects();
-                let received = stats.received_objects();
-                let (phase, completed, of) = if received < total || stats.total_deltas() == 0 {
-                    ("Receiving objects", received, total)
-                } else {
-                    ("Resolving deltas", stats.indexed_deltas(), stats.total_deltas())
-                };
-                report(Progress {
-                    phase: phase.to_string(),
-                    percent: (of > 0).then(|| (completed * 100 / of) as i32),
-                    completed: Some(completed as i64),
-                    total: Some(of as i64),
-                    can_cancel: true,
-                    is_remote: false,
-                    detail: None,
-                });
-                !cancel.is_cancelled()
-            };
-            link.new_connection();
-            let mut callbacks = link.callbacks();
-            callbacks.transfer_progress(|stats| transfer(&stats));
-            let mut fetch = FetchOptions::new();
-            fetch.remote_callbacks(callbacks);
-            fetch.proxy_options(link.proxy());
-            fetch.custom_headers(&link.headers());
-            // the tags that point into the history that arrives, as `git clone` follows them
-            fetch.download_tags(AutotagOption::Auto);
-            let mut checkout = CheckoutBuilder::new();
-            // The files are written in the final place, below.
-            checkout.dry_run();
-            let mut builder = RepoBuilder::new();
-            builder.fetch_options(fetch).with_checkout(checkout).clone_local(CloneLocal::None);
-            let cloned = builder.clone(&link.connect_url, &stage).map_err(|error| link.map_error(error))?;
-            // The address the person typed (an SSH alias, an address `insteadOf` rewrites), not the one the connection
-            // was made to, is what the repository remembers, as with Git.
-            cloned
-                .remote_set_url("origin", &address)
-                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
-            drop(cloned);
             cancel.check()?;
             report(Progress::phase(Progress::FINISHING, false));
             if existed {
@@ -1099,6 +1045,87 @@ impl Git {
         checkout.map_err(|error| {
             git_error(format!("The repository was cloned to {} but checkout failed.\n\n{error}", path.display()), -1)
         })
+    }
+}
+
+impl Git {
+    /// The transfer half of a clone: connects (policy, sign-in, proxy, time limits and Cancel as for any transfer),
+    /// downloads into `stage` (a folder that holds `.git` afterwards, with no file checked out) and leaves the address
+    /// as typed in `remote "origin"`. Relative local addresses are read from `base`. `from_user` is the value of
+    /// `GIT_PROTOCOL_FROM_USER` for the policy: a submodule clone is not the person's own request (`Some(false)`).
+    /// Returns the address the repository remembers.
+    pub(crate) fn clone_to_stage(
+        &self,
+        remote: &str,
+        base: &Path,
+        stage: &Path,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        profile: Option<&GitAuthentication>,
+        from_user: Option<bool>,
+    ) -> Result<String> {
+        let parent = base;
+        let global =
+            Config::open_default().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        let address = match local_path(remote) {
+            Some(local) => {
+                let absolute = if local.is_absolute() { local } else { full_path(parent.join(local)) };
+                absolute.to_string_lossy().replace('\\', "/")
+            }
+            None => remote.to_string(),
+        };
+        // `url.<base>.insteadOf` decides where the engine connects; the repository keeps the address as typed.
+        let connect = instead_of(&global, &address);
+        crate::network_policy::check_protocol_allowed_as(self, &global, &connect, from_user)?;
+        crate::network_policy::check_transfer_settings(&global, false, true)?;
+        let link = Link::new(self, &global, &connect, profile, cancel)?;
+        let report = |progress_value: Progress| {
+            if let Some(report) = progress {
+                report(progress_value);
+            }
+        };
+        report(Progress::phase(Progress::CONNECTING, true));
+        let transfer = |stats: &git2::Progress<'_>| -> bool {
+            let total = stats.total_objects();
+            let received = stats.received_objects();
+            let (phase, completed, of) = if received < total || stats.total_deltas() == 0 {
+                ("Receiving objects", received, total)
+            } else {
+                ("Resolving deltas", stats.indexed_deltas(), stats.total_deltas())
+            };
+            report(Progress {
+                phase: phase.to_string(),
+                percent: (of > 0).then(|| (completed * 100 / of) as i32),
+                completed: Some(completed as i64),
+                total: Some(of as i64),
+                can_cancel: true,
+                is_remote: false,
+                detail: None,
+            });
+            !cancel.is_cancelled()
+        };
+        link.new_connection();
+        let mut callbacks = link.callbacks();
+        callbacks.transfer_progress(|stats| transfer(&stats));
+        let mut fetch = FetchOptions::new();
+        fetch.remote_callbacks(callbacks);
+        fetch.proxy_options(link.proxy());
+        fetch.custom_headers(&link.headers());
+        // the tags that point into the history that arrives, as `git clone` follows them
+        fetch.download_tags(AutotagOption::Auto);
+        let mut checkout = CheckoutBuilder::new();
+        // The files are written in the final place, below.
+        checkout.dry_run();
+        let mut builder = RepoBuilder::new();
+        builder.fetch_options(fetch).with_checkout(checkout).clone_local(CloneLocal::None);
+        let cloned = builder.clone(&link.connect_url, stage).map_err(|error| link.map_error(error))?;
+        // The address the person typed (an SSH alias, an address `insteadOf` rewrites), not the one the connection
+        // was made to, is what the repository remembers, as with Git.
+        cloned
+            .remote_set_url("origin", &address)
+            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        drop(cloned);
+        Ok(address)
     }
 }
 

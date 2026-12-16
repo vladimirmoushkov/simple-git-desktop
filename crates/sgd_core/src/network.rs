@@ -595,7 +595,7 @@ pub(crate) fn remove_clone(path: &Path) {
 }
 
 /// Git's object files are read-only on Windows: clear the attribute below `path` (links are not followed).
-fn clear_read_only(path: &Path) {
+pub(crate) fn clear_read_only(path: &Path) {
     let Ok(entries) = std::fs::read_dir(path) else { return };
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };

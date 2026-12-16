@@ -35,6 +35,9 @@ impl Git {
         let mut args = strings(&["submodule", "update", "--init", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
         self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+            if self.is_native() {
+                return self.native_update_submodules(checkout, paths, true, progress, cancel);
+            }
             self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
         })
     }
@@ -52,6 +55,9 @@ impl Git {
         let mut args = strings(&["submodule", "update", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
         self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+            if self.is_native() {
+                return self.native_update_submodules(checkout, paths, false, progress, cancel);
+            }
             self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
         })
     }
@@ -75,6 +81,9 @@ impl Git {
     /// `git submodule sync --recursive -- <path>`: the URL in `.gitmodules` replaces the configured one.
     /// C#: `SyncSubmoduleUrlAsync`.
     pub fn sync_submodule_url(&self, checkout: &RepositoryLocation, path: &str) -> Result<()> {
+        if self.is_native() {
+            return self.in_write_lock(checkout, &Cancel::new(), None, || self.native_sync_submodule(checkout, path));
+        }
         self.mutate(checkout, &strings(&["submodule", "sync", "--recursive", "--", path]), true, false, None)
     }
 

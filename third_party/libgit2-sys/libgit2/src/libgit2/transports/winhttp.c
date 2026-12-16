@@ -976,6 +976,12 @@ static int winhttp_connect(
 	t->session = NULL;
 	t->connection = NULL;
 
+	/* Simple Git Desktop: never read a missing host or port (the address parser refuses such an address too) */
+	if (!t->server.url.host || !t->server.url.host[0] || !t->server.url.port) {
+		git_error_set(GIT_ERROR_NET, "malformed URL: the address has no host");
+		goto on_error;
+	}
+
 	/* Prepare port */
 	if (git__strntol32(&port, t->server.url.port,
 			   strlen(t->server.url.port), NULL, 10) < 0)

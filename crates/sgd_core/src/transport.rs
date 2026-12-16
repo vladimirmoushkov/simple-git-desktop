@@ -214,6 +214,23 @@ pub fn url_scheme_and_host(text: &str) -> Option<(String, String)> {
     Url::parse(text).map(|url| (url.scheme, url.host))
 }
 
+/// An address of a kind that names a server (`http`, `https`, `git`, `ssh`) with nothing where the host belongs:
+/// `https://`, `https:///x.git`, `https://ann@/x.git`. No transport can connect to it, and one of them ended the
+/// process on it, so it is refused before any connection and while it is typed.
+pub fn address_has_no_host(text: &str) -> bool {
+    let Some((scheme, rest)) = text.trim().split_once("://") else { return false };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "git" | "ssh" | "git+ssh" | "ssh+git") {
+        return false;
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match host_port.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => host_port.split(':').next().unwrap_or(""),
+    };
+    host.is_empty()
+}
+
 /// C#: `IsSshUrl`.
 fn is_ssh_url(url: &str) -> bool {
     if let Some(uri) = Url::parse(url)
@@ -357,6 +374,39 @@ impl Git {
             }),
             _ => None,
         })
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::address_has_no_host;
+
+    #[test]
+    fn addresses_without_a_host_are_found() {
+        for bare in [
+            "https://",
+            "http://",
+            "https:///x.git",
+            "https://ann@/x.git",
+            "HTTPS://:443/x",
+            "ssh:///x",
+            "git://",
+            "https://[]/x",
+        ] {
+            assert!(address_has_no_host(bare), "{bare}");
+        }
+        for fine in [
+            "https://example.com/x.git",
+            "https://ann@example.com:8443/x",
+            "https://[::1]/x",
+            "file:///tmp/x",
+            "C:/repos/x",
+            "git@example.com:org/x.git",
+            "/srv/x",
+            "ftp://",
+        ] {
+            assert!(!address_has_no_host(fine), "{fine}");
+        }
     }
 }
 

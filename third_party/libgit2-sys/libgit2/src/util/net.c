@@ -409,6 +409,17 @@ static int url_parse_finalize(git_net_url *url, git_net_url_parser *parser)
 	    (error = git_str_decode_percent(&host, parser->host, parser->host_len)) < 0)
 		goto done;
 
+	/*
+	 * Simple Git Desktop: an address with a scheme that names a server (http, https, git, ssh) and no host
+	 * (`https://`, `https:///x.git`, `https://ann@/x.git`) is refused here, so no transport reads a NULL host.
+	 * `file:///path` has no host by design.
+	 */
+	if (parser->hierarchical && !parser->host_len && scheme.size && git__strcmp(scheme.ptr, "file") != 0) {
+		git_error_set(GIT_ERROR_NET, "malformed URL: the address has no host");
+		error = GIT_EINVALIDSPEC;
+		goto done;
+	}
+
 	if (parser->port_len) {
 		port_specified = 1;
 		error = git_str_put(&port, parser->port, parser->port_len);
@@ -1104,7 +1115,7 @@ bool git_net_url_is_default_port(git_net_url *url)
 
 bool git_net_url_is_ipv6(git_net_url *url)
 {
-	return (strchr(url->host, ':') != NULL);
+	return (url->host && strchr(url->host, ':') != NULL);
 }
 
 void git_net_url_swap(git_net_url *a, git_net_url *b)
@@ -1194,8 +1205,12 @@ static bool matches_pattern(
 		port_len = pattern_len - wildcard - domain_len - 1;
 	}
 
+	/* Simple Git Desktop: an address without a host or port matches no pattern */
+	if (!url->host)
+		return false;
+
 	/* A pattern's port *must* match if it's specified */
-	if (port_len && git__strlcmp(url->port, port, port_len) != 0)
+	if (port_len && (!url->port || git__strlcmp(url->port, port, port_len) != 0))
 		return false;
 
 	/* No wildcard?  Host must match exactly. */

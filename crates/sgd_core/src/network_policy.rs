@@ -10,6 +10,7 @@
 
 use crate::Git;
 use crate::network_error::refused;
+use crate::process::git_error;
 use anyhow::Result;
 use git2::Config;
 use std::path::{Path, PathBuf};
@@ -184,7 +185,8 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
             (specific.clone(), default.to_string())
         }
     };
-    let from_user = from_user.unwrap_or_else(|| git.variable("GIT_PROTOCOL_FROM_USER").is_none_or(|value| value != "0"));
+    let from_user =
+        from_user.unwrap_or_else(|| git.variable("GIT_PROTOCOL_FROM_USER").is_none_or(|value| value != "0"));
     let allowed = match value.as_str() {
         "always" => true,
         "never" => false,
@@ -273,6 +275,15 @@ pub(crate) fn is_http(url: &str) -> bool {
 
 /// Checks the settings that apply to a connection to `url` and returns what can be honoured.
 pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<RemoteSettings> {
+    if crate::transport::address_has_no_host(url) {
+        return Err(git_error(
+            format!(
+                "fatal: The address {} has no host name. Enter an address such as https://example.com/owner/repo.git.",
+                crate::network_conn::anonymize_url(url)
+            ),
+            128,
+        ));
+    }
     if is_remote_helper(url) {
         return Err(refused(
             "remote helper",

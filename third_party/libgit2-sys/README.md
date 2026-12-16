@@ -61,23 +61,6 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   the app does for hosts the person approved. User information in a redirect target is dropped
   (`git_net_url_apply_redirect`). Not changed: with the autologon policy at "high" WinHTTP still sends the first NTLM
   message (no password proof; it carries the computer and domain names) when a server asks for Negotiate, and nothing after it.
-- **Redirects stay on the server** (`git_net_url_apply_redirect`, used by both transports). A redirect is followed only on
-  the first request (`info/refs`), and only to the same scheme, host and port, to a path on the same server, or from `http` to
-  `https` on the same host with the default ports 80 and 443. Anything else fails with `cannot redirect from '<old>' to
-  '<new>'`, which the app turns into a typed error naming the new address. `winhttp.c` also applied only `https://` locations
-  (a relative or `http://` redirect replayed the request until "too many redirects"); it now goes through
-  `git_net_url_apply_redirect` like `http.c`, passes the current address (not the first one) to the credentials callback, and
-  frees `server.cred` (and forgets the mechanisms and the "address credentials presented" flag) whenever the scheme, host or
-  port of the connection changes.
-- **One certificate per request** (`send_request`, `certificate_check`). After WinHTTP reported a certificate error, the
-  request was resent on a new connection with every certificate check off, and the callback then saw any certificate as
-  "valid". The first accepted certificate is now remembered for the request, and a connection that presents another one fails
-  with `GIT_ECERTIFICATE`. (The check of a retried request runs after the request went out, because WinHTTP reports the
-  certificate of an accepted-with-errors connection only then; the application's own rule, one certificate per operation,
-  closes the later connections.)
-- **Timeouts** (`winhttp_connect`, `winhttp_stream_connect`). WinHTTP waited without limit. It now uses the values of
-  `GIT_OPT_SET_SERVER_CONNECT_TIMEOUT` and `GIT_OPT_SET_SERVER_TIMEOUT` (the socket stream's, which `ssh` already honours) and
-  keeps its old defaults when they are 0.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/winhttp.c
@@ -471,7 +454,20 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	bool has_ua = true;
  	DWORD protocols =
  		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
-@@ -925,7 +1107,7 @@
+@@ -793,6 +975,12 @@
+ 
+ 	t->session = NULL;
+ 	t->connection = NULL;
++
++	/* Simple Git Desktop: never read a missing host or port (the address parser refuses such an address too) */
++	if (!t->server.url.host || !t->server.url.host[0] || !t->server.url.port) {
++		git_error_set(GIT_ERROR_NET, "malformed URL: the address has no host");
++		goto on_error;
++	}
+ 
+ 	/* Prepare port */
+ 	if (git__strntol32(&port, t->server.url.port,
+@@ -925,7 +1113,7 @@
  	return success ? 0 : -1;
  }
  
@@ -480,7 +476,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int request_failed = 1, error, attempts = 0;
  	DWORD ignore_flags, send_request_error;
-@@ -947,8 +1129,12 @@
+@@ -947,8 +1135,12 @@
  					client_cert_requested = 1;
  					break;
  				default:
@@ -495,7 +491,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  		}
  
-@@ -960,7 +1146,7 @@
+@@ -960,7 +1152,7 @@
  		if (!cert_valid ||
  			(!request_failed && s->status_sending_request_reached)) {
  			git_error_clear();
@@ -504,7 +500,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				if (git_error_last()->klass == GIT_ERROR_NONE)
  					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
  
-@@ -995,8 +1181,56 @@
+@@ -995,8 +1187,56 @@
  	return error;
  }
  
@@ -561,7 +557,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	winhttp_server *server,
  	const char *url_str,
  	git_credential_acquire_cb cred_cb,
-@@ -1005,7 +1239,7 @@
+@@ -1005,7 +1245,7 @@
  	int allowed_types;
  	int error = 1;
  
@@ -570,7 +566,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		return -1;
  
  	if (allowed_types) {
-@@ -1032,13 +1266,10 @@
+@@ -1032,13 +1272,10 @@
  				return error;
  		}
  
@@ -588,7 +584,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1098,8 +1329,7 @@
+@@ -1098,8 +1335,7 @@
  			if (!WinHttpWriteData(s->request,
  				"0\r\n\r\n", 5,
  				&bytes_written)) {
@@ -598,7 +594,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  		}
  		else if (s->post_body) {
-@@ -1131,8 +1361,7 @@
+@@ -1131,8 +1367,7 @@
  				if (!WinHttpWriteData(s->request, buffer,
  					bytes_read, &bytes_written)) {
  					git__free(buffer);
@@ -608,7 +604,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				}
  
  				len -= bytes_read;
-@@ -1147,8 +1376,7 @@
+@@ -1147,8 +1382,7 @@
  		}
  
  		if (!WinHttpReceiveResponse(s->request, 0)) {
@@ -618,7 +614,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		}
  
  		/* Verify that we got a 200 back */
-@@ -1220,19 +1448,52 @@
+@@ -1220,19 +1454,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
@@ -680,7 +676,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
-@@ -1241,11 +1502,18 @@
+@@ -1241,11 +1508,18 @@
  
  		/* Handle authentication failures */
  		if (status_code == HTTP_STATUS_DENIED) {
@@ -704,7 +700,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  			if (error < 0) {
  				return error;
-@@ -1256,6 +1524,7 @@
+@@ -1256,6 +1530,7 @@
  			}
  		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
  			int error = acquire_credentials(s->request,
@@ -712,7 +708,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				&t->proxy,
  				t->owner->connect_opts.proxy_opts.url,
  				t->owner->connect_opts.proxy_opts.credentials,
-@@ -1310,8 +1579,7 @@
+@@ -1310,8 +1585,7 @@
  		(DWORD)buf_size,
  		&dw_bytes_read))
  	{
@@ -722,7 +718,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	*bytes_read = dw_bytes_read;
-@@ -1346,8 +1614,7 @@
+@@ -1346,8 +1620,7 @@
  			(LPCVOID)buffer,
  			(DWORD)len,
  			&bytes_written)) {
@@ -737,7 +733,25 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 ```diff
 --- a/libgit2/src/util/net.c
 +++ b/libgit2/src/util/net.c
-@@ -930,10 +930,90 @@
+@@ -408,6 +408,17 @@
+ 	if (parser->host_len &&
+ 	    (error = git_str_decode_percent(&host, parser->host, parser->host_len)) < 0)
+ 		goto done;
++
++	/*
++	 * Simple Git Desktop: an address with a scheme that names a server (http, https, git, ssh) and no host
++	 * (`https://`, `https:///x.git`, `https://ann@/x.git`) is refused here, so no transport reads a NULL host.
++	 * `file:///path` has no host by design.
++	 */
++	if (parser->hierarchical && !parser->host_len && scheme.size && git__strcmp(scheme.ptr, "file") != 0) {
++		git_error_set(GIT_ERROR_NET, "malformed URL: the address has no host");
++		error = GIT_EINVALIDSPEC;
++		goto done;
++	}
+ 
+ 	if (parser->port_len) {
+ 		port_specified = 1;
+@@ -930,10 +941,90 @@
  	}
  }
  
@@ -829,7 +843,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	const char *service_suffix)
  {
  	git_net_url tmp = GIT_NET_URL_INIT;
-@@ -941,6 +1021,11 @@
+@@ -941,6 +1032,11 @@
  
  	GIT_ASSERT(url);
  	GIT_ASSERT(redirect_location);
@@ -841,7 +855,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (redirect_location[0] == '/') {
  		git__free(url->path);
-@@ -950,34 +1035,47 @@
+@@ -950,34 +1046,47 @@
  			goto done;
  		}
  	} else {
@@ -911,6 +925,29 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/* Remove the service suffix if it was given to us */
+@@ -1006,7 +1115,7 @@
+ 
+ bool git_net_url_is_ipv6(git_net_url *url)
+ {
+-	return (strchr(url->host, ':') != NULL);
++	return (url->host && strchr(url->host, ':') != NULL);
+ }
+ 
+ void git_net_url_swap(git_net_url *a, git_net_url *b)
+@@ -1096,8 +1205,12 @@
+ 		port_len = pattern_len - wildcard - domain_len - 1;
+ 	}
+ 
++	/* Simple Git Desktop: an address without a host or port matches no pattern */
++	if (!url->host)
++		return false;
++
+ 	/* A pattern's port *must* match if it's specified */
+-	if (port_len && git__strlcmp(url->port, port, port_len) != 0)
++	if (port_len && (!url->port || git__strlcmp(url->port, port, port_len) != 0))
+ 		return false;
+ 
+ 	/* No wildcard?  Host must match exactly. */
 ```
 
 ### 3. config.c and config_file.c (a setting without a value)

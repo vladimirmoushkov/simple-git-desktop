@@ -105,8 +105,14 @@ fn cancel_stops_a_running_hook_and_leaves_the_repository_as_it_was() {
     let git = native_dated(T0 + 300);
     let cancel = Cancel::new();
     let token = cancel.clone();
+    let marker = pair.native.join(".git/started");
     let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(2500));
+        // Cancel once the hook is running (a loaded machine may take seconds to get there).
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while !marker.exists() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
         token.cancel();
     });
     let started = Instant::now();

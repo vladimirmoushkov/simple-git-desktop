@@ -243,17 +243,17 @@ pub(super) fn index_blob_has_cr(index: &IndexFile, repo: &Repository, path: &str
 // `.gitattributes` is never asked. The caller resolves the attributes with `Attributes` in the direction of its command
 // (`ReadOrder::FileThenIndex` to add and compare, `IndexThenFile` to check out) and hands the result to `plan`.
 
-/// convert.c `enum convert_crlf_action`, after `convert_attrs` has settled it (`text` has become `TextCrlf` or
-/// `TextInput`, an undefined action has become `Binary` or one of the `Auto` kinds by `core.autocrlf`).
+/// convert.c `enum convert_crlf_action` (`CRLF_TEXT_CRLF` is `TextToWindows`, `CRLF_AUTO_CRLF` is `AutoToWindows`),
+/// after `convert_attrs` has settled it (`text` has become `TextToWindows` or `TextInput`, an undefined action has
+/// become `Binary` or one of the `Auto` kinds by `core.autocrlf`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::enum_variant_names)] // convert.c's names
 pub(crate) enum Crlf {
     Binary,
     TextInput,
-    TextCrlf,
+    TextToWindows,
     Auto,
     AutoInput,
-    AutoCrlf,
+    AutoToWindows,
 }
 
 /// What Git does to the content of one path: line ends, and the `ident` keyword.
@@ -393,21 +393,21 @@ impl Converter {
         let crlf = match (state, eol) {
             (Said::Binary, _) => Crlf::Binary,
             (Said::Auto, Some(false)) => Crlf::AutoInput,
-            (Said::Auto, Some(true)) => Crlf::AutoCrlf,
+            (Said::Auto, Some(true)) => Crlf::AutoToWindows,
             (Said::Auto, None) => Crlf::Auto,
             (_, Some(false)) => Crlf::TextInput,
-            (_, Some(true)) => Crlf::TextCrlf,
+            (_, Some(true)) => Crlf::TextToWindows,
             (Said::TextInput, None) => Crlf::TextInput,
             (Said::Text, None) => {
                 if self.eol_is_crlf {
-                    Crlf::TextCrlf
+                    Crlf::TextToWindows
                 } else {
                     Crlf::TextInput
                 }
             }
             (Said::Undefined, None) => match self.autocrlf {
                 AutoCrlf::False => Crlf::Binary,
-                AutoCrlf::True => Crlf::AutoCrlf,
+                AutoCrlf::True => Crlf::AutoToWindows,
                 AutoCrlf::Input => Crlf::AutoInput,
             },
         };
@@ -427,7 +427,7 @@ impl Converter {
     ) -> Result<Vec<u8>, Stopped> {
         if plan.crlf != Crlf::Binary && !bytes.is_empty() {
             let stats = gather(&bytes);
-            let automatic = matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf);
+            let automatic = matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoToWindows);
             let mut drop_cr = stats.crlf > 0;
             let mut stop = false;
             if automatic {
@@ -459,14 +459,14 @@ impl Converter {
     /// convert.c `check_global_conv_flags_eol` for `core.safecrlf=true`: "git add" and then "git checkout" must give
     /// the file back.
     fn check_round_trip(&self, crlf: Crlf, path: &str, stats: &Stats, drop_cr: bool) -> Result<(), Stopped> {
-        let automatic = matches!(crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf);
+        let automatic = matches!(crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoToWindows);
         let (mut new_crlf, mut new_lonelf) = (stats.crlf, stats.lonelf);
         if drop_cr {
             new_lonelf += new_crlf;
             new_crlf = 0;
         }
         let output_crlf = match crlf {
-            Crlf::TextCrlf | Crlf::AutoCrlf => true,
+            Crlf::TextToWindows | Crlf::AutoToWindows => true,
             Crlf::Auto => self.eol_is_crlf,
             _ => false,
         };
@@ -495,7 +495,7 @@ impl Converter {
         }
         let output_crlf = match plan.crlf {
             Crlf::Binary | Crlf::TextInput | Crlf::AutoInput => false,
-            Crlf::TextCrlf | Crlf::AutoCrlf => true,
+            Crlf::TextToWindows | Crlf::AutoToWindows => true,
             Crlf::Auto => self.eol_is_crlf,
         };
         if !output_crlf || out.is_empty() {
@@ -505,7 +505,7 @@ impl Converter {
         if stats.lonelf == 0 {
             return out;
         }
-        if matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf)
+        if matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoToWindows)
             && (stats.lonecr > 0 || stats.crlf > 0 || is_binary(&stats))
         {
             return out;

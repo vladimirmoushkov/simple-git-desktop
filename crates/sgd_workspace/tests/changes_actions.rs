@@ -933,7 +933,7 @@ fn cancel_stops_a_running_commit_hook_and_leaves_the_repository_as_it_was(cx: &m
     app.type_message(cx, "Cancel me");
     let done = Rc::new(Cell::new(false));
     let _subscription = cx.update(|cx| {
-        let done = done.clone();
+        let (done, repo) = (done.clone(), repo.clone());
         cx.subscribe(&app.operations, move |tracker, _: &sgd_workspace::operations::OperationEvent, cx| {
             if done.get() {
                 return;
@@ -943,8 +943,14 @@ fn cancel_stops_a_running_commit_hook_and_leaves_the_repository_as_it_was(cx: &m
                 assert!(operation.can_cancel(), "{} offers Cancel", operation.text());
                 done.set(true);
                 let token = operation.cancel_token().clone();
+                let marker = repo.join(".git/started");
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    // Cancel once the hook is running (a loaded machine may take seconds to get there).
+                    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while !marker.exists() && std::time::Instant::now() < give_up {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
                     token.cancel();
                 });
             }

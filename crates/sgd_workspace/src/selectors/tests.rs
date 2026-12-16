@@ -115,6 +115,48 @@ fn keyboard_highlight_moves_within_the_filtered_rows_and_enter_accepts(cx: &mut 
     assert_eq!(selector.read_with(cx, |s, _| s.message()).as_deref(), Some("Nothing matches “zzz”"));
 }
 
+#[gpui::test]
+fn a_read_that_panics_shows_an_error_not_an_empty_list_and_the_next_read_works(cx: &mut TestAppContext) {
+    // A panic on the worker would end the app on Windows. Here it is the read's error, shown in place of the rows.
+    let fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = fails.clone();
+    let selector = cx.new(|_| {
+        SelectorViewModel::new(
+            "Worktrees",
+            "Find a worktree",
+            "None",
+            &[],
+            SelectorSource {
+                prepare_stamp: None,
+                prepare_read: Some(Rc::new(move |_| {
+                    let flag = flag.clone();
+                    let job: Job<Vec<Arc<Row>>> = Box::new(move |_| {
+                        if flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            panic!("the worktrees could not be read");
+                        }
+                        Ok(rows())
+                    });
+                    Ok(job)
+                })),
+                accept: Rc::new(|_, _| {}),
+                before_open: None,
+            },
+        )
+    });
+    cx.update(|cx| SelectorViewModel::opened(&selector, cx));
+    cx.run_until_parked();
+    let message = selector.read_with(cx, |s, _| s.message()).expect("the error is shown");
+    assert!(message.starts_with("An internal error stopped this read."), "{message}");
+    assert!(selector.read_with(cx, |s, _| s.items().is_empty()));
+    assert!(!fails.load(std::sync::atomic::Ordering::SeqCst));
+
+    selector.update(cx, |s, cx| s.closed(cx));
+    cx.update(|cx| SelectorViewModel::opened(&selector, cx));
+    cx.run_until_parked();
+    assert_eq!(selector.read_with(cx, |s, _| s.items().len()), 4);
+    assert_eq!(selector.read_with(cx, |s, _| s.message()), None);
+}
+
 fn worktree(path: &str, head: &str, branch: Option<&str>) -> Worktree {
     Worktree {
         path: PathBuf::from(path),

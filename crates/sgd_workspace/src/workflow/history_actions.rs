@@ -294,7 +294,7 @@ impl HistoryActions {
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { work() }).await;
+            let result = cx.background_spawn(crate::threading::caught_into(async move { work() })).await;
             if let Err(error) = result {
                 this.update(cx, |this, cx| this.report(error.message(), label, cx)).ok();
             }
@@ -600,8 +600,8 @@ impl HistoryActions {
         };
         let shared = self.shared.file.clone();
         self.file_task = Some(cx.spawn(async move |this, cx| {
-            let (exists, folder) = cx
-                .background_spawn(async move {
+            let probed = cx
+                .background_spawn(crate::threading::caught(async move {
                     let exists = path.is_file();
                     let mut folder = path.parent().map(Path::to_path_buf);
                     while let Some(candidate) = &folder
@@ -611,9 +611,15 @@ impl HistoryActions {
                     }
                     let folder = folder.filter(|folder| is_inside(Path::new(&root), folder));
                     (exists, folder)
-                })
+                }))
                 .await;
             this.update(cx, |this, cx| {
+                // A probe that panicked does not say the file exists or is missing: the file commands are off and the
+                // error shows.
+                let (exists, folder) = match &probed {
+                    Ok((exists, folder)) => (*exists, folder.clone()),
+                    Err(_) => (false, None),
+                };
                 {
                     let mut state = shared.borrow_mut();
                     if state.generation != generation {
@@ -623,6 +629,11 @@ impl HistoryActions {
                     state.folder = folder;
                 }
                 this.refresh_file_commands(cx);
+                if let Err(error) = &probed {
+                    this.operations.update(cx, |tracker, cx| {
+                        tracker.report_error(error.operation_error(Some("Checking the file")), cx)
+                    });
+                }
             })
             .ok();
         }));

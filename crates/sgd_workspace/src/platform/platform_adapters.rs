@@ -85,6 +85,12 @@ impl ShellLaunchError {
     }
 }
 
+impl From<crate::threading::InternalError> for ShellLaunchError {
+    fn from(error: crate::threading::InternalError) -> Self {
+        Self::new(error.launch_text())
+    }
+}
+
 impl fmt::Display for ShellLaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
@@ -207,6 +213,20 @@ mod tests {
         let plain = ShellLaunchError::new("No terminal was found.");
         assert_eq!(plain.message(), "No terminal was found.");
         assert!(std::error::Error::source(&plain).is_none());
+    }
+
+    /// L6 of the review of the guards: a launch that panicked is not described as a read.
+    #[test]
+    fn a_launch_that_panicked_says_so_in_its_own_words() {
+        let result: Result<(), ShellLaunchError> = futures::executor::block_on(crate::threading::caught_into(async {
+            if true {
+                panic!("the launcher failed");
+            }
+            Ok(())
+        }));
+        let text = result.unwrap_err().to_string();
+        assert!(text.contains("the launcher failed") && text.contains("opened"), "{text}");
+        assert!(!text.contains("would have shown") && !text.contains("Nothing was changed"), "{text}");
     }
 
     struct Minimal;

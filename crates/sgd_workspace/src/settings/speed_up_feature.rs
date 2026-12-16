@@ -141,7 +141,7 @@ impl SpeedUpFeature {
         let calls = self.git.clone();
         let job = cx.background_spawn({
             let (git, location) = (git.clone(), location.clone());
-            async move { calls.apply(&git, &location) }
+            crate::threading::guarded(async move { calls.apply(&git, &location) })
         });
         let operations = self.operations.clone();
         cx.spawn(async move |this, cx| {
@@ -213,7 +213,7 @@ impl SpeedUpFeature {
         let id = handle.id();
         let watch = WaitingWatch::start(&self.operations, &self.git, &git, &location, &caption, cx);
         let calls = self.git.clone();
-        let job = cx.background_spawn(async move { calls.remove(&git, &location) });
+        let job = cx.background_spawn(crate::threading::guarded(async move { calls.remove(&git, &location) }));
         let operations = self.operations.clone();
         cx.spawn(async move |_, cx| {
             let result = job.await;
@@ -263,7 +263,7 @@ impl SpeedUpFeature {
         if self.settings.read(cx).current().speed_up_git_offered {
             return;
         }
-        let existing = cx.background_spawn(async move {
+        let existing = cx.background_spawn(crate::threading::caught(async move {
             listed
                 .into_iter()
                 .filter(|entry| {
@@ -271,11 +271,21 @@ impl SpeedUpFeature {
                         || std::path::Path::new(&entry.main_path).is_dir()
                 })
                 .collect::<Vec<_>>()
-        });
+        }));
         let (workspace, settings, operations, os) =
             (self.workspace.clone(), self.settings.clone(), self.operations.clone(), self.os);
         self.offer = cx.spawn(async move |this, cx| {
-            let existing = existing.await;
+            // A look at the folders that panicked is not "no repository": nothing is offered, the one-time flag stays
+            // unused for the next start, and the error shows.
+            let existing = match existing.await {
+                Ok(existing) => existing,
+                Err(error) => {
+                    operations.update(cx, |tracker, cx| {
+                        tracker.report_error(error.operation_error(Some("Speed up Git")), cx)
+                    });
+                    return;
+                }
+            };
             if !existing.is_empty() {
                 not_opening(&workspace, cx).await;
             }
@@ -334,7 +344,7 @@ impl SpeedUpFeature {
                 );
                 let probe = entry.clone();
                 let path = cx
-                    .background_spawn(async move {
+                    .background_spawn(crate::threading::caught(async move {
                         if std::path::Path::new(&probe.checkout_path).is_dir() {
                             Some(probe.checkout_path)
                         } else if std::path::Path::new(&probe.main_path).is_dir() {
@@ -342,8 +352,16 @@ impl SpeedUpFeature {
                         } else {
                             None
                         }
-                    })
+                    }))
                     .await;
+                let path = match path {
+                    Ok(path) => path,
+                    // A look at the folders that panicked is not "folder missing": the repository is a failure.
+                    Err(error) => {
+                        failures.push((entry.caption(), error.to_string()));
+                        continue;
+                    }
+                };
                 let Some(path) = path else {
                     missing += 1;
                     continue;
@@ -364,7 +382,11 @@ impl SpeedUpFeature {
                     Some(open) => open,
                     None => {
                         let git = shared.clone();
-                        let opened = cx.background_spawn(async move { git.open(std::path::Path::new(&path)) }).await;
+                        let opened = cx
+                            .background_spawn(crate::threading::guarded_read(async move {
+                                git.open(std::path::Path::new(&path))
+                            }))
+                            .await;
                         match opened {
                             Ok(location) => (shared.clone(), location),
                             Err(error) => {
@@ -381,7 +403,8 @@ impl SpeedUpFeature {
                 let watch =
                     cx.update(|cx| WaitingWatch::start(&operations, &calls, &git, &location, &entry.caption(), cx));
                 let apply = calls.clone();
-                let result = cx.background_spawn(async move { apply.apply(&git, &location) }).await;
+                let result =
+                    cx.background_spawn(crate::threading::guarded(async move { apply.apply(&git, &location) })).await;
                 cx.update(|cx| watch.end(cx));
                 match result {
                     Ok(_) => done += 1,

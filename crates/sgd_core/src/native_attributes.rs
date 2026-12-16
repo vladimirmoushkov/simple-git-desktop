@@ -189,9 +189,8 @@ pub(crate) fn named_file(config: &git2::Config, key: &str, xdg: Option<PathBuf>)
     if !entry.has_value() {
         return Err(Decline::new(format!("{key} has no value")));
     }
-    let value = std::str::from_utf8(entry.value_bytes())
-        .map_err(|_| Decline::new(format!("{key} is not text")))?
-        .to_string();
+    let value =
+        std::str::from_utf8(entry.value_bytes()).map_err(|_| Decline::new(format!("{key} is not text")))?.to_string();
     if value.is_empty() {
         return Ok(None);
     }
@@ -733,6 +732,14 @@ impl Resolved {
     /// The setting of `name`; unspecified when no line settled it or one said `!name`.
     pub fn get(&self, name: &str) -> Setting {
         self.values.get(name).cloned().unwrap_or(Setting::Unspecified)
+    }
+
+    /// The same settings with nothing said about `name` (a `filter` the configuration has no command for, which Git
+    /// does not run).
+    pub fn without(&self, name: &str) -> Resolved {
+        let mut values = self.values.clone();
+        values.remove(name);
+        Resolved { values }
     }
 
     /// Whether a line settled `name` (`!name` included).

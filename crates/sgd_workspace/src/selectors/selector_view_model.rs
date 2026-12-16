@@ -327,7 +327,7 @@ impl<T: SelectorRow> SelectorViewModel<T> {
             .ok();
         });
         let worker_cancel = cancel.clone();
-        let read = cx.background_spawn(async move {
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
             let stamp = match stamp_job {
                 Some(job) => Some(job(&worker_cancel)?),
                 None => None,
@@ -337,7 +337,7 @@ impl<T: SelectorRow> SelectorViewModel<T> {
             }
             let items = read_job(&worker_cancel)?;
             anyhow::Ok(Loaded { items: Some(items), stamp })
-        });
+        }));
         self.load_task = cx.spawn(async move |this, cx| {
             let result = read.await;
             crate::latency::draw_main_soon();

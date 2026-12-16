@@ -21,6 +21,8 @@ pub struct Matches {
     hits: Vec<Match>,
     more: bool,
     position: usize,
+    /// The search stopped by an error: it has no matches to show, and it does not say "No matches".
+    failure: Option<String>,
 }
 
 impl Matches {
@@ -35,7 +37,15 @@ impl Matches {
         }
     }
 
+    /// A search that did not finish: no hit, and a status that says why.
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self { failure: Some(reason.into()), ..Self::default() }
+    }
+
     pub fn status(&self) -> String {
+        if let Some(reason) = &self.failure {
+            return reason.clone();
+        }
         if self.hits.is_empty() {
             return "No matches".into();
         }
@@ -135,6 +145,14 @@ mod tests {
         assert_eq!(hits.current(), Some(Match { row: 0, pane: 0, start: 3, end: 6 }));
         cancel.cancel();
         assert_eq!(find(&doc, Layout::Split, "apple", &cancel).current(), None);
+    }
+
+    #[test]
+    fn a_search_that_failed_has_no_hit_and_does_not_say_there_are_no_matches() {
+        let failed = Matches::failed("The search failed: internal error");
+        assert_eq!(failed.current(), None);
+        assert_eq!(failed.status(), "The search failed: internal error");
+        assert_eq!(Matches::default().status(), "No matches");
     }
 
     #[test]

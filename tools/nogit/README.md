@@ -12,6 +12,7 @@ real Git as the oracle to prepare fixtures before a measured run.
 | `new-fixture.ps1` | Prepares disposable fixture repositories (`marker`, `marker-untracked`, `plain`, `linked`, `unborn`) with an expectation file. |
 | `scan-launch-plans.ps1`, `scan-allow.txt`, `scan-fixture/` | The source scan: fails when a launch plan or argument list in `crates/` names Git. Cross-platform (`pwsh`). `-SelfTest` scans the planted launches of `scan-fixture/` (the positive control). |
 | `scrub-logs.ps1` | Replaces the account name in evidence files with `%USERPROFILE%`. |
+| `run-perf-checkpoint.ps1`, `lib/perf-edit-after-usable.ps1` | The G2 performance checkpoint: the built-in engine build against BUILD004, interleaved, medians and p90 (see "The performance checkpoint"). Windows. |
 | `build-probe-tools.ps1` | Builds the control programs in `probe-tools/` (its own Cargo workspace, no dependencies). |
 | `probe-tools/` | `git.exe` (the tripwire), `spawn-chain.exe` (starts `cmd.exe`/git/failing launches), `noop.exe`. |
 | `lib/JobGate.cs`, `lib/Gate.ps1` | The Job-object launcher (C#, compiled by `Add-Type`) and the helper functions. |
@@ -224,3 +225,40 @@ on the fixture:
 
 `SIMPLE_GIT_DESKTOP_COMPARISON_TIMINGS=<file>` adds one JSON line per comparison event (`docs/RUST.md`, "Comparison
 reads without a Git program").
+
+## The performance checkpoint
+
+`run-perf-checkpoint.ps1` runs the candidate (the built-in engine build) and BUILD004 interleaved (A B B A A B B A, one
+discarded warm-up round, at least 5 measured rounds) through the bench runner (`simplegit-bench`, `tools/README.md`) on its
+private desktop, and prints and writes `perf-checkpoint.md` and `.json` with the median and p90 of each metric, the ratio
+candidate / BUILD004 and the 50 ms target of the small diffs. Nothing is shown on the screen; HOME, the global Git
+configuration and the settings are private; it never runs Git (BUILD004 runs its own).
+
+```powershell
+# the numbers that count: both builds from --release, a quiet machine (the runner waits until other load is below -MaxLoad)
+pwsh -NoProfile -File tools/nogit/run-perf-checkpoint.ps1 -Candidate C:\x\release\simple-git-desktop.exe -Rounds 7
+# the dry run (one round, no waiting): proves the script and the fixtures; the numbers do not count
+pwsh -NoProfile -File tools/nogit/run-perf-checkpoint.ps1 -Candidate C:\x\simple-git-desktop.exe -DryRun [-Only status-5k,diff-staged]
+```
+
+BUILD004 is `artifacts\nogit\proof\baseline-bin\simple-git-desktop.exe` (lane B's `dev-opt` build of 5d1b7ff, version
+`1.0.0-rc.1.build.4`; pass `-Baseline` for another). The fixtures are the generated ones of `artifacts\fixtures` (`changes`:
+about 3,000 files, 12 unstaged and 2 staged changes; `medium`: 5,000 paths, 20,000 commits; `large`: 100,000 paths,
+1,000,000 commits, 1.6 GB), made by `simplegit-bench fixture` and `tools/gpui/new_changes_fixture.py`; the script checks that they
+exist and that 10 GB are free, and creates nothing outside `-Out` (default `artifacts\nogit\perf\<stamp>`).
+
+| Series | Measures | Milestone |
+| --- | --- | --- |
+| `open-3k` | the app on a 3,000-file checkout to usable | `startup.usable` |
+| `status-5k`, `status-100k` | the first status (applied and input accepted) | `startup.usable` |
+| `refresh-edit-5k`, `refresh-edit-100k` | F5 after ONE edited file, and F5 with nothing changed | first and later `refresh` actions of the traces |
+| `diff-unstaged` | a small diff (30-200 changed lines) from the unstaged list, target < 50 ms | `changes.selectFile.first` |
+| `diff-staged` | the same from the staged list, target < 50 ms (candidate only) | `changes.selectStaged.first` |
+| `history-20k`, `history-1m` | History's first commit row | `history.enter.first` |
+
+The refresh series start a hidden helper (`lib/perf-edit-after-usable.ps1`, stopped by its PID and a stop file) that appends
+one line to the first file of the fixture's `docs` folder after each run's `usable` and puts the file back, bytes and time,
+after the run; the script compares the file's SHA-256 before and after, and reports a first F5 that did not see the edit (the
+`done` event's `listsKept` is still true) as invalid. That is the only write to a fixture. `select-staged`
+(`crates/sgd_app/src/bench.rs`, `staged_select`) clicks the staged list's files in turn (`--set stagedClicks=N`, default 6);
+BUILD004's driver does not have it, so that series runs the candidate alone.

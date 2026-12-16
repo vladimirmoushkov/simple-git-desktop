@@ -214,6 +214,31 @@ fn add_and_set_url_write_the_bytes_git_writes() {
     }
 }
 
+/// A value that ends in an escaped backslash is not a line that continues: it is saved and read back as Git does, and a
+/// later save in a file that has such a line goes on.
+#[test]
+fn a_value_ending_in_a_backslash_is_saved_and_read_back_as_git_does() {
+    let pair = Pair::new("remote_backslash");
+    for (label, config) in
+        [("plain", CORE.to_string()), ("a line already there", format!("{CORE}[remote \"p\"]\n\turl = C:\\\\x\\\\\n"))]
+    {
+        compare(
+            &pair,
+            label,
+            &config,
+            &[
+                (true, "o", "C:\\dir\\repo\\"),
+                (false, "o", "D:\\x\\\\"),
+                (false, "o", "plain"),
+                (true, "q", "back\\"),
+                (false, "p", "E:\\y\\"),
+            ],
+            false,
+            &no_extra,
+        );
+    }
+}
+
 #[test]
 fn sequences_of_saves_leave_the_same_file() {
     // a tiny deterministic generator

@@ -496,3 +496,194 @@ fn a_failure_in_the_middle_removes_exactly_what_the_call_made() {
     assert_eq!(before, dump(&s.native, &s.native_root), "the failed call left something behind");
     assert!(!branches(&s.native).contains(&"u2".to_string()));
 }
+
+// ------------------------------------------------------------------------------ the review of T5c (F1 to F8)
+
+/// What a failpoint hook does at a named step of the build: it can break the step (`Some(false)`), and it runs code of
+/// the test (another program at work) before that.
+fn fail_at(step: &'static str, before: impl Fn() + 'static) {
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+        if name == step {
+            before();
+            Some(false)
+        } else {
+            None
+        }
+    })));
+}
+
+/// The admin folder the one worktree being made has: the only entry of `.git/worktrees` that is new.
+fn admin_folders(repo: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(repo.join(".git").join("worktrees"))
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+/// F1: a failed add removes the parent folders it made only while they are empty. Another program's files in them
+/// stay (Git removes the worktree's own folder only), and an empty parent goes.
+#[test]
+fn f1_a_failed_add_leaves_files_that_another_program_put_in_the_folders_it_made() {
+    let s = sides("wt_f1");
+    let sibling = s.native_root.join("fresh").join("sibling").join("keep.txt");
+    let hook_sibling = sibling.clone();
+    fail_at("add:checkout", move || {
+        std::fs::create_dir_all(hook_sibling.parent().unwrap()).unwrap();
+        std::fs::write(&hook_sibling, "theirs").unwrap();
+    });
+    let outcome = native_side(&s, &new("fresh/wt", "f1", "main"));
+    sgd_core::native_write::set_failpoint(None);
+    assert!(matches!(outcome, Outcome::Failed(..)), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "theirs", "another program's file was deleted");
+    assert!(!s.native_root.join("fresh").join("wt").exists(), "the worktree's own folder is still there");
+    assert!(admin_folders(&s.native).is_empty());
+    assert!(!branches(&s.native).contains(&"f1".to_string()));
+
+    // with nothing of anybody else's in it, the parent goes too
+    fail_at("add:checkout", || {});
+    let outcome = native_side(&s, &new("lonely/wt", "f1b", "main"));
+    sgd_core::native_write::set_failpoint(None);
+    assert!(matches!(outcome, Outcome::Failed(..)), "{outcome:?}");
+    assert!(!s.native_root.join("lonely").exists(), "an empty parent folder was left behind");
+}
+
+/// F2: the settings a branch of that name had before come back as they were when the add fails.
+#[test]
+fn f2_a_failed_add_keeps_the_settings_the_branch_had_before() {
+    let s = sides("wt_f2");
+    let config = s.native.join(".git").join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("[branch \"x\"]\n\tdescription = keep me\n");
+    std::fs::write(&config, &text).unwrap();
+    fail_at("add:checkout", || {});
+    let outcome = native_side(&s, &new("wts/x", "x", "origin/topic"));
+    sgd_core::native_write::set_failpoint(None);
+    assert!(matches!(outcome, Outcome::Failed(..)), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text, "the config is not what it was");
+    assert!(!branches(&s.native).contains(&"x".to_string()));
+    assert!(!config.with_file_name("config.lock").exists());
+}
+
+/// F3: the folder of a registered worktree that is missing (locked or not) is not a place to move to.
+#[test]
+fn f3_a_worktree_is_not_moved_onto_the_folder_of_a_missing_registered_one() {
+    let s = sides("wt_f3");
+    run(
+        &s,
+        &[
+            new("wts/gone", "g1", "main"),
+            new("wts/gone2", "g2", "main"),
+            lock("wts/gone2", Some("keep")),
+            new("wts/mover", "m1", "main"),
+        ],
+        "setup",
+        false,
+    );
+    for root in [&s.git_root, &s.native_root] {
+        std::fs::remove_dir_all(root.join("wts").join("gone")).unwrap();
+        std::fs::remove_dir_all(root.join("wts").join("gone2")).unwrap();
+    }
+    run(
+        &s,
+        &[relocate("wts/mover", "wts/gone"), relocate("wts/mover", "wts/gone2"), relocate("wts/mover", "wts/free")],
+        "move onto missing ones",
+        false,
+    );
+}
+
+/// F4: `<admin>/modules` is a refusal as for Git, and an index that cannot be read is not "no submodules".
+#[test]
+fn f4_a_worktree_with_a_modules_folder_or_an_unreadable_index_is_not_moved() {
+    let s = sides("wt_f4");
+    run(&s, &[new("wts/sub", "s1", "main"), new("wts/plain", "s2", "main")], "setup", false);
+    for root in [&s.git, &s.native] {
+        let admin = root.join(".git").join("worktrees").join("sub");
+        std::fs::create_dir_all(admin.join("modules").join("deinitialised")).unwrap();
+    }
+    run(&s, &[relocate("wts/sub", "wts/sub-moved"), relocate("wts/plain", "wts/plain-moved")], "modules", false);
+
+    // an index of a kind this engine cannot read (not an index at all): refused, nothing moved
+    let admin = s.native.join(".git").join("worktrees").join("plain-moved");
+    std::fs::write(admin.join("index"), b"not an index").unwrap();
+    let outcome = native_side(&s, &relocate("wts/plain-moved", "wts/again"));
+    assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+    assert!(s.native_root.join("wts").join("plain-moved").exists());
+    assert!(!s.native_root.join("wts").join("again").exists());
+}
+
+/// F5: the new worktree's index is written under an `index.lock` of ours and moved into place whole: while it is
+/// written, the lock is there and `index` is not.
+#[test]
+fn f5_the_index_of_the_new_worktree_is_written_under_its_own_lock() {
+    let s = sides("wt_f5");
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(bool, bool)>::new()));
+    let sink = seen.clone();
+    let root = s.native.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+        if name == "add:index" {
+            for admin in admin_folders(&root) {
+                sink.borrow_mut().push((admin.join("index.lock").exists(), admin.join("index").exists()));
+            }
+        }
+        None
+    })));
+    let outcome = native_side(&s, &new("wts/five", "f5", "main"));
+    sgd_core::native_write::set_failpoint(None);
+    assert_eq!(outcome, Outcome::Done);
+    assert_eq!(*seen.borrow(), vec![(true, false)], "the lock is ours and the index is not written in place");
+    let admin = admin_folders(&s.native).remove(0);
+    assert!(admin.join("index").exists());
+    assert!(!admin.join("index.lock").exists());
+}
+
+/// F5: when the add fails after the index was written into the locked copy, nothing of it is left.
+#[test]
+fn f5_a_failed_add_leaves_no_index_lock_and_no_half_written_index() {
+    let s = sides("wt_f5b");
+    fail_at("add:index", || {});
+    let before = dump(&s.native, &s.native_root);
+    let outcome = native_side(&s, &new("wts/five", "f5b", "main"));
+    sgd_core::native_write::set_failpoint(None);
+    assert!(matches!(outcome, Outcome::Failed(..)), "{outcome:?}");
+    assert_eq!(before, dump(&s.native, &s.native_root), "the failed call left something behind");
+}
+
+/// F7: a folder name that ends in a dot or a space is refused before anything is made (Windows takes the dot or the
+/// space off, so the folder would not be the one asked for; Git fails after it made the branch).
+#[cfg(windows)]
+#[test]
+fn f7_a_folder_name_ending_in_a_dot_or_a_space_is_refused_before_anything_is_made() {
+    let s = sides("wt_f7");
+    let before = dump(&s.native, &s.native_root);
+    for folder in ["wts/foo.", "wts/bar ", "wts/baz. ", "dots./inside"] {
+        let outcome = native_side(&s, &new(folder, "f7", "main"));
+        match &outcome {
+            Outcome::Failed(128, text) => assert!(text.contains("Invalid argument"), "{folder}: {text}"),
+            other => panic!("{folder}: {other:?}"),
+        }
+        assert_eq!(before, dump(&s.native, &s.native_root), "{folder}: something was made");
+        assert!(!branches(&s.native).contains(&"f7".to_string()), "{folder}");
+    }
+}
+
+/// F8: while the worktree is made, its admin folder holds Git's `locked` file ("initializing"), so that a
+/// `git worktree prune` cannot take the half-made entry; it is gone when the add is done.
+#[test]
+fn f8_the_worktree_is_marked_as_initializing_while_it_is_made() {
+    let s = sides("wt_f8");
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let sink = seen.clone();
+    let root = s.native.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+        if name == "add:checkout" || name == "add:index" {
+            for admin in admin_folders(&root) {
+                sink.borrow_mut().push(std::fs::read_to_string(admin.join("locked")).unwrap_or_default());
+            }
+        }
+        None
+    })));
+    let outcome = native_side(&s, &new("wts/eight", "f8", "main"));
+    sgd_core::native_write::set_failpoint(None);
+    assert_eq!(outcome, Outcome::Done);
+    assert_eq!(*seen.borrow(), vec!["initializing\n".to_string(), "initializing\n".to_string()]);
+    assert!(admin_folders(&s.native).iter().all(|admin| !admin.join("locked").exists()));
+}

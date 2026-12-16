@@ -28,6 +28,7 @@ use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
+use crate::native_write::index_txn::IndexTxn;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
@@ -131,6 +132,29 @@ fn lock_reason(admin: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// Git's `check_candidate_path`, after "already exists": `path` is the folder of a registered worktree (whose folder is
+/// missing), locked or not, and `command` is what Git's message tells to override with.
+fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command: &str) -> Result<()> {
+    let Some(known) = find(ctx, all, path_text) else { return Ok(()) };
+    if known.main {
+        return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
+    }
+    Err(match lock_reason(&known.admin) {
+        Some(_) => git_error(
+            format!(
+                "fatal: '{path_text}' is a missing but locked worktree;\nuse '{command} -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear"
+            ),
+            128,
+        ),
+        None => git_error(
+            format!(
+                "fatal: '{path_text}' is a missing but already registered worktree;\nuse '{command} -f' to override, or 'prune' or 'remove' to clear"
+            ),
+            128,
+        ),
+    })
+}
+
 fn lock_error_text(prefix: &str, arg: &str, reason: &str) -> anyhow::Error {
     if reason.is_empty() {
         git_error(format!("fatal: '{arg}' {prefix}"), 128)
@@ -208,8 +232,10 @@ pub(crate) fn relocate(
         if !empty_folder {
             return Err(git_error(format!("fatal: '{target}' already exists"), 128));
         }
+        refuse_registered(&ctx, &all, &target, "move")?;
         return Err(unsupported_error(MOVE, "the destination is an empty folder, which Git moves the worktree onto"));
     }
+    refuse_registered(&ctx, &all, &target, "move")?;
     let source = PathBuf::from(&found.path);
     if !source.join(".git").is_file() || !source.is_dir() {
         return Err(git_error(
@@ -231,7 +257,7 @@ pub(crate) fn relocate(
         };
         return Err(git_error(format!("fatal: {tail}"), 128));
     }
-    refuse_submodules(&found.admin, &source)?;
+    refuse_submodules(&found.admin, &source, MOVE)?;
     if let Some(parent) = Path::new(&target).parent().filter(|p| !p.as_os_str().is_empty()) {
         // Git does not create the destination's parents
         if !parent.is_dir() {
@@ -264,13 +290,34 @@ fn clean_os(error: &std::io::Error) -> String {
 }
 
 /// `validate_no_submodules`: a worktree with a checked-out submodule is neither moved nor removed.
-fn refuse_submodules(admin: &Path, folder: &Path) -> Result<()> {
-    let Ok(index) = git2::Index::open(&admin.join("index")) else { return Ok(()) };
+///
+/// Git looks at `<admin>/modules` first (the Git directories of the submodules, kept after a deinitialisation too), then
+/// at the index. An index that is there but that this engine cannot read does not say "no submodules": the move is
+/// refused, with nothing changed. No index at all has none.
+fn refuse_submodules(admin: &Path, folder: &Path, operation: &str) -> Result<()> {
+    const MESSAGE: &str = "fatal: working trees containing submodules cannot be moved or removed";
+    if admin.join("modules").is_dir() {
+        return Err(git_error(MESSAGE, 128));
+    }
+    let file = admin.join("index");
+    let index = match git2::Index::open(&file) {
+        Ok(index) => index,
+        Err(_) if !file.exists() => return Ok(()),
+        Err(error) => {
+            return Err(unsupported_error(
+                operation,
+                format!(
+                    "the index of the worktree cannot be read here ({}), so submodules cannot be ruled out; nothing was changed",
+                    error.message()
+                ),
+            ));
+        }
+    };
     for entry in index.iter() {
         if entry.mode & 0o170000 == 0o160000 {
             let relative = String::from_utf8_lossy(&entry.path).into_owned();
             if folder.join(&relative).join(".git").exists() {
-                return Err(git_error("fatal: working trees containing submodules cannot be moved or removed", 128));
+                return Err(git_error(MESSAGE, 128));
             }
         }
     }
@@ -328,12 +375,18 @@ fn base_name(path: &str) -> String {
 /// What this call made, so that a failure takes exactly that away.
 #[derive(Default)]
 struct Journal {
+    /// The parent folders this call made (empty when made): they go only while they are still empty, because somebody
+    /// else may have put files in them since.
     folders: Vec<PathBuf>,
+    /// The worktree's own folder, when this call made it: it goes with whatever is in it, as with Git.
+    made: Option<PathBuf>,
     /// An existing empty folder the worktree is made in: its contents go on undo, the folder stays.
     emptied: Option<PathBuf>,
     admin: Option<PathBuf>,
     branch: Option<(String, Oid)>,
     config_section_of: Option<String>,
+    /// The config file as it was before the branch's settings were set.
+    config_before: Option<String>,
 }
 
 impl Journal {
@@ -346,8 +399,11 @@ impl Journal {
                 let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
             }
         }
-        for folder in self.folders.drain(..).rev() {
+        if let Some(folder) = self.made.take() {
             let _ = std::fs::remove_dir_all(&folder);
+        }
+        for folder in self.folders.drain(..).rev() {
+            let _ = std::fs::remove_dir(&folder);
         }
         if let Some(admin) = self.admin.take() {
             let _ = std::fs::remove_dir_all(&admin);
@@ -359,10 +415,11 @@ impl Journal {
             }
         }
         if let Some(name) = self.config_section_of.take() {
+            let before = self.config_before.take();
             let _ = crate::native_write::config_text::edit_config(
                 common_config.parent().unwrap_or(common_config),
                 ADD,
-                |text| crate::native_write::config_text::remove_branch_sections(text, &name),
+                |text| crate::native_write::config_text::restore_branch_sections(text, &before, &name),
             );
         }
         if let Some((full, id)) = self.branch.take() {
@@ -538,6 +595,24 @@ pub(crate) fn add(
         // Git makes the worktree and then fails with "could not find created worktree '@'", leaving it half done
         return Err(unsupported_error(ADD, "Git cannot add a worktree whose folder is called @"));
     }
+    // Windows takes a trailing dot or space off a name, so that a folder it is asked to make is not the one asked for:
+    // Git fails there ("Invalid argument", after it made the branch); nothing is made here
+    if cfg!(windows) {
+        let ends_badly = |name: &str| name.ends_with('.') || name.ends_with(' ');
+        let base = base_name(&path_text);
+        if base.ends_with('.') {
+            return Err(git_error(
+                format!("fatal: could not create directory of '.git/worktrees/{base}': Invalid argument"),
+                128,
+            ));
+        }
+        if ends_badly(&base) || missing_parents(path).iter().any(|folder| ends_badly(&folder.to_string_lossy())) {
+            return Err(git_error(
+                format!("fatal: could not create leading directories of '{path_text}/.git': Invalid argument"),
+                128,
+            ));
+        }
+    }
     let mut ancestor = path.parent();
     while let Some(folder) = ancestor.filter(|folder| !folder.as_os_str().is_empty()) {
         match std::fs::metadata(folder) {
@@ -556,25 +631,7 @@ pub(crate) fn add(
         return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
     }
     let all = registered(&ctx);
-    if let Some(known) = find(&ctx, &all, &path_text) {
-        if !known.main {
-            return Err(match lock_reason(&known.admin) {
-                Some(_) => git_error(
-                    format!(
-                        "fatal: '{path_text}' is a missing but locked worktree;\nuse 'add -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear"
-                    ),
-                    128,
-                ),
-                None => git_error(
-                    format!(
-                        "fatal: '{path_text}' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear"
-                    ),
-                    128,
-                ),
-            });
-        }
-        return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
-    }
+    refuse_registered(&ctx, &all, &path_text, "add")?;
     if new_start.is_none() {
         let uses = branch_uses(&ctx.repo, branch, true);
         if !uses.is_empty() {
@@ -798,6 +855,12 @@ fn reorder_cache_tree(index: &Path) {
     let _ = std::fs::write(index, &bytes);
 }
 
+/// A named step of the build, where a test can make the file system refuse (`native_write::set_failpoint`).
+fn step(name: &str) -> Result<()> {
+    crate::native_write::failpoint(name)
+        .map_err(|error| git_error(format!("fatal: could not make the worktree: {error}"), 128))
+}
+
 fn write(path: &Path, text: &str) -> Result<()> {
     std::fs::write(path, text).map_err(|e| io_fatal(&e))
 }
@@ -824,6 +887,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         if let Some((remote, merge)) = request.tracking {
             let mut config =
                 git2::Config::open(&ctx.common.join("config")).map_err(|e| crate::native_write::fatal(&e))?;
+            journal.config_before = std::fs::read_to_string(ctx.common.join("config")).ok();
             journal.config_section_of = Some(branch.to_string());
             config.set_str(&format!("branch.{branch}.remote"), remote).map_err(|e| crate::native_write::fatal(&e))?;
             config.set_str(&format!("branch.{branch}.merge"), merge).map_err(|e| crate::native_write::fatal(&e))?;
@@ -855,6 +919,8 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     journal.admin = Some(admin.clone());
     // Git makes the (empty) `refs` folder of a linked worktree
     std::fs::create_dir(admin.join("refs")).map_err(|e| io_fatal(&e))?;
+    // Git's mark of a worktree that is still being made: a `git worktree prune` leaves it alone until the file goes
+    write(&admin.join("locked"), "initializing\n")?;
     // the working folder
     for folder in missing_parents(path) {
         std::fs::create_dir(&folder).map_err(|e| io_fatal(&e))?;
@@ -864,7 +930,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         journal.emptied = Some(path.to_path_buf());
     } else {
         std::fs::create_dir(path).map_err(|e| io_fatal(&e))?;
-        journal.folders.push(path.to_path_buf());
+        journal.made = Some(path.to_path_buf());
     }
     let work_text = real_text(path);
     let admin_text = real_text(&admin);
@@ -872,22 +938,27 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     write(&admin.join("gitdir"), &format!("{work_text}/.git\n"))?;
     write(&admin.join("commondir"), "../..\n")?;
     write(&admin.join("HEAD"), &format!("ref: {full_branch}\n"))?;
+    step("add:checkout")?;
     cancel.check()?;
-    // the files and the index
-    let work_repo = Repository::open(path).map_err(|e| crate::native_write::fatal(&e))?;
-    let commit = work_repo.find_commit(target).map_err(|e| crate::native_write::fatal(&e))?;
-    let tree = commit.tree().map_err(|e| crate::native_write::fatal(&e))?;
+    // the files and the index, under an `index.lock` of ours: nobody else's index write is overwritten, and a failure or
+    // a kill leaves no half-written index (the lock file is all that is left, as with Git)
+    let mut txn = IndexTxn::begin(path, ADD)?;
     {
+        let commit = txn.repo.find_commit(target).map_err(|e| crate::native_write::fatal(&e))?;
         let mut options = git2::build::CheckoutBuilder::new();
         options.force();
-        work_repo.checkout_tree(commit.as_object(), Some(&mut options)).map_err(|e| crate::native_write::fatal(&e))?;
+        txn.repo.checkout_tree(commit.as_object(), Some(&mut options)).map_err(|e| crate::native_write::fatal(&e))?;
     }
-    let mut index = work_repo.index().map_err(|e| crate::native_write::fatal(&e))?;
-    index.write_tree().map_err(|e| crate::native_write::fatal(&e))?;
-    index.write().map_err(|e| crate::native_write::fatal(&e))?;
-    drop((tree, commit, index));
-    // libgit2 lists the cache-tree's subfolders in tree order, Git by name length first
-    reorder_cache_tree(&admin.join("index"));
+    txn.index.write_tree().map_err(|e| crate::native_write::fatal(&e))?;
+    txn.index.write().map_err(|e| crate::native_write::fatal(&e))?;
+    // libgit2 lists the cache-tree's subfolders in tree order, Git by name length first: the locked copy is reordered
+    // and read back (libgit2 keeps the order it reads), and only then does it replace the index
+    if let Some(copy) = txn.index.path().map(Path::to_path_buf) {
+        reorder_cache_tree(&copy);
+        txn.index.read(true).map_err(|e| crate::native_write::fatal(&e))?;
+    }
+    step("add:index")?;
+    txn.commit().map_err(|e| crate::native_write::fatal(&e))?;
     // ORIG_HEAD and HEAD's reflog, as `reset --hard` leaves them
     write(&admin.join("ORIG_HEAD"), &format!("{target}\n"))?;
     let logs = admin.join("logs");
@@ -895,6 +966,6 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     let first = reflog_line(zero_id(), target, who, None);
     let second = reflog_line(target, target, who, Some("reset: moving to HEAD"));
     write(&logs.join("HEAD"), &format!("{first}{second}"))?;
-    drop(work_repo);
+    std::fs::remove_file(admin.join("locked")).map_err(|e| io_fatal(&e))?;
     Ok((admin, path.to_path_buf()))
 }

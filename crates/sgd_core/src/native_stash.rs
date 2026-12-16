@@ -23,6 +23,9 @@ const ZERO: &str = "0000000000000000000000000000000000000000";
 
 struct Held {
     lock: PathBuf,
+    /// The lock was renamed over its target: the name is free again, and a lock that appears under it now is somebody
+    /// else's, not ours to remove.
+    done: bool,
 }
 
 impl Held {
@@ -34,7 +37,7 @@ impl Held {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
             Ok(file) => {
                 drop(file);
-                Ok(Held { lock })
+                Ok(Held { lock, done: false })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(crate::native_write::lock_error(OP, format!("{name}.lock")))
@@ -44,7 +47,7 @@ impl Held {
     }
 
     /// Fills the lock file and renames it over `target`.
-    fn replace(&self, target: &Path, content: &str) -> Result<()> {
+    fn replace(&mut self, target: &Path, content: &str) -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -55,13 +58,17 @@ impl Held {
             .map_err(|e| git_error(format!("fatal: cannot write {}: {e}", self.lock.display()), 128))?;
         drop(file);
         crate::native_write::index_txn::rename_with_retry(&self.lock, target, std::time::Duration::from_millis(300))
-            .map_err(|e| crate::native_write::fatal(&e))
+            .map_err(|e| crate::native_write::fatal(&e))?;
+        self.done = true;
+        Ok(())
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock);
+        if !self.done {
+            let _ = std::fs::remove_file(&self.lock);
+        }
     }
 }
 
@@ -115,8 +122,8 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
     }
     let reference = common.join("refs").join("stash");
     let log = common.join("logs").join("refs").join("stash");
-    let ref_lock = Held::take(&reference, "refs/stash")?;
-    let log_lock = Held::take(&log, "logs/refs/stash")?;
+    let mut ref_lock = Held::take(&reference, "refs/stash")?;
+    let mut log_lock = Held::take(&log, "logs/refs/stash")?;
     let lines = read_log(&log)?;
     let current = std::fs::read_to_string(&reference).ok().map(|t| t.trim().to_string());
     if current.as_deref() != lines.last().map(|(_, new, _)| new.as_str()) {
@@ -151,4 +158,55 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
         ref_lock.replace(&reference, &format!("{last_new}\n"))?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of its own in the temporary folder, removed when it goes out of scope.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let path = std::env::temp_dir().join(format!("sgd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Folder(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_lock_somebody_else_took_after_the_rename_is_not_removed() {
+        let folder = Folder::new("held-after");
+        let target = folder.path().join("stash");
+        let mut held = Held::take(&target, "stash").unwrap();
+        held.replace(&target, "after\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after\n");
+        // another Git takes the lock between the rename and the end of the call
+        let foreign = folder.path().join("stash.lock");
+        std::fs::write(&foreign, "theirs").unwrap();
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn a_lock_that_was_not_used_is_removed() {
+        let folder = Folder::new("held-unused");
+        let target = folder.path().join("stash");
+        let held = Held::take(&target, "stash").unwrap();
+        assert!(folder.path().join("stash.lock").exists());
+        drop(held);
+        assert!(!folder.path().join("stash.lock").exists());
+    }
 }

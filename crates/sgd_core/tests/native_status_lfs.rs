@@ -270,3 +270,28 @@ fn n3_an_lfs_file_with_a_changed_mode_is_modified() {
     let got = assert_same(&path, "an LFS file with another mode");
     assert!(got.changes.iter().any(|c| c.path == "assets/big.bin" && c.worktree_code == 'M'), "{got:?}");
 }
+
+/// F11 of the review of T5c: a file committed as plain text, and a rule that makes it an LFS file afterwards. Its
+/// stat data no longer fit the entry once it is rewritten (the same bytes), and Git's clean filter then gives a
+/// pointer, which is not the blob in the index: ` M`. The built-in status read only the rows libgit2 reported, so it
+/// said nothing.
+#[test]
+fn f11_a_stale_lfs_entry_is_compared_with_its_pointer_too() {
+    let sandbox = Sandbox::new("g2_lfs_stale");
+    let path = lfs_repository(&sandbox);
+    sandbox.write(&path, "a.dat", "committed as plain text\n");
+    run(&path, &["add", "a.dat"]);
+    run(&path, &["commit", "--quiet", "-m", "plain data"]);
+    sandbox.write(
+        &path,
+        ".gitattributes",
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n*.dat filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    run(&path, &["add", ".gitattributes"]);
+    run(&path, &["commit", "--quiet", "-m", "dat files are LFS files now"]);
+    assert_same(&path, "nothing rewritten yet");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    sandbox.write(&path, "a.dat", "committed as plain text\n");
+    let got = assert_same(&path, "the same bytes rewritten");
+    assert!(got.changes.iter().any(|c| c.path == "a.dat" && c.worktree_code == 'M'), "{got:?}");
+}

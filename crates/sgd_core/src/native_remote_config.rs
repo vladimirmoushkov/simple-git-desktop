@@ -251,7 +251,9 @@ fn parse(text: &str, name: &str) -> Result<Parsed> {
         if line.contains(['\r', '\0']) {
             return Err(refuse("a stray carriage return or NUL"));
         }
-        if line.ends_with('\\') {
+        // a backslash before the end of the line continues it; two are an escaped backslash, which Git reads as one
+        // (`url = C:\dir\repo\\` is the value `C:\dir\repo\`), and so on in pairs
+        if (line.len() - line.trim_end_matches('\\').len()) % 2 == 1 {
             return Err(refuse("a line that continues on the next one"));
         }
         let rest = line.trim_start_matches([' ', '\t']);

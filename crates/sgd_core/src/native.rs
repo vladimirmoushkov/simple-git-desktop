@@ -1320,7 +1320,16 @@ fn stale_verdicts(
             continue;
         }
         let plan = match rules.classify(&converter, &item.path) {
-            Ok(Class::Lfs) => continue,
+            // An LFS file is compared with its pointer, as for the rows libgit2 reports.
+            Ok(Class::Lfs) => {
+                let verdict = match lfs_verdict(repo, Some(index), directory, &item.path, rules) {
+                    Some(crate::native_lfs::Verdict::Unchanged) => Verdict::Clean,
+                    Some(crate::native_lfs::Verdict::Modified) => Verdict::Modified,
+                    None => Verdict::Unread("it is an LFS file that could not be compared with its pointer".into()),
+                };
+                verdicts.insert(item.path, verdict);
+                continue;
+            }
             Ok(Class::Plain(plan)) => plan,
             Err(reason) => {
                 verdicts.insert(item.path, Verdict::Unread(reason));

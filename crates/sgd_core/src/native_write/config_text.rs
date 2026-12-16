@@ -93,6 +93,16 @@ pub fn remove_branch_sections(text: &str, name: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// What a call that set a branch's settings puts back when it fails: the whole file as it was before (`before`) when only
+/// this branch's sections differ from it, so that settings the branch had before (a description, say) come back exactly;
+/// else, because somebody else changed the file meanwhile, only this branch's sections go. None: nothing to change.
+pub fn restore_branch_sections(text: &str, before: &Option<String>, name: &str) -> Option<String> {
+    let Some(before) = before else { return remove_branch_sections(text, name) };
+    let ours_only = remove_branch_sections(text, name).unwrap_or_else(|| text.to_string())
+        == remove_branch_sections(before, name).unwrap_or_else(|| before.clone());
+    if ours_only { (text != before).then(|| before.clone()) } else { remove_branch_sections(text, name) }
+}
+
 /// `<common>/config` under its `config.lock`: the text is read while the lock is ours, and what replaces it is
 /// written into the lock and renamed over the file, keeping the file's mode. Dropped without [`ConfigEdit::commit`]
 /// the lock is removed and the file is as it was. A lock somebody else holds is reported, never removed.

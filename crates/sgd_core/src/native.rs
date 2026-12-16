@@ -1841,6 +1841,25 @@ pub(crate) fn commit_texts(commit: &git2::Commit) -> Option<(String, String)> {
     Some((decode_text(charset, commit.author().name_bytes())?, decode_text(charset, commit.message_bytes())?))
 }
 
+/// What a History row shows of a commit whose character set cannot be converted here (Git converts with iconv): the
+/// text as it is, bytes that are not UTF-8 as U+FFFD, and a note on the subject saying so. One such commit must not
+/// refuse the whole page. Searching the messages stays strict (`commit_texts`): a match on text that is not
+/// converted could differ from Git's.
+fn commit_texts_shown(commit: &git2::Commit) -> Option<(String, String)> {
+    if let Some(texts) = commit_texts(commit) {
+        return Some(texts);
+    }
+    let name = match commit.message_encoding() {
+        Ok(Some(name)) => name.to_string(),
+        _ => "an unknown character set".to_string(),
+    };
+    let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let message = lossy(commit.message_bytes());
+    let subject = git_subject(&message);
+    let note = format!("[message in {name}, which this version cannot convert: shown with replacement characters]");
+    Some((lossy(commit.author().name_bytes()), format!("{subject} {note}")))
+}
+
 /// The commit IDs of History in Git's default order (revision.c, no limiting options): pop the newest commit from a
 /// list sorted by committer date, where a parent is inserted after every queued commit with the same or a newer date;
 /// parents are queued once. Returns the `wanted` IDs after the first `skip` that `keep` (a test of the message)
@@ -1904,7 +1923,7 @@ pub(crate) fn commit_record(repo: &Repository, id: Oid, zulu: Option<bool>) -> O
     if zulu.is_none() && when.offset_minutes() == 0 {
         return None;
     }
-    let (name, message) = commit_texts(&current)?;
+    let (name, message) = commit_texts_shown(&current)?;
     Some(Commit {
         id: id.to_string(),
         parents: current.parent_ids().map(|p| p.to_string()).collect(),
@@ -2075,7 +2094,7 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     if zulu.is_none() && when.offset_minutes() == 0 {
         return None;
     }
-    let (name, message) = commit_texts(&commit)?;
+    let (name, message) = commit_texts_shown(&commit)?;
     Some(Commit {
         id: commit.id().to_string(),
         parents: commit.parent_ids().map(|id| id.to_string()).collect(),

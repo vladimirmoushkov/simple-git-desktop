@@ -124,6 +124,10 @@ pub struct IndexTxn {
     fold: Option<Fold>,
     /// The index file's bytes as they were when the transaction began (for "did anything change").
     before: Option<Vec<u8>>,
+    /// The modification time (whole seconds) of the index file that was read: what Git calls the index's timestamp.
+    index_seconds: Option<i64>,
+    /// Whether the racily clean entries have been looked at (`smudge_racy`).
+    smudged: bool,
 }
 
 thread_local! {
@@ -224,10 +228,15 @@ impl IndexTxn {
                 file.set_modified(modified).map_err(|e| io_anyhow(&e))?;
             }
         }
+        let index_seconds = before
+            .as_ref()
+            .and_then(|_| std::fs::metadata(&target).and_then(|m| m.modified()).ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
         let mut index = Index::open(&work).map_err(|e| unreadable(&e))?;
         repo.set_index(&mut index).map_err(|e| unreadable(&e))?;
         let settings = Settings::read(&repo);
-        Ok(IndexTxn { repo, index, settings, guard, target, fold: None, before })
+        Ok(IndexTxn { repo, index, settings, guard, target, fold: None, before, index_seconds, smudged: false })
     }
 
     /// `begin`, retrying only while the lock is held by somebody else, for at most `budget`. A lock that outlives the
@@ -451,12 +460,63 @@ impl IndexTxn {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// Git's `ce_smudge_racily_clean_entry`, as it runs before an index is written: an entry whose file was last
+    /// modified in the same second as the index file that was read, or later, may have been edited again within the
+    /// resolution of the file system and still look unchanged (same size, same time) to a Git that compares whole
+    /// seconds (Git for Windows does). If the file's content differs from the entry's blob, the entry's size becomes 0,
+    /// which no real file has, so that every later `status`, `diff` or `commit -a` looks at the content. An entry
+    /// whose file holds what the entry holds keeps its size; one whose file cannot be read is smudged.
+    ///
+    /// `blob_id` answers which blob Git would store for `bytes` read from `path` (None: it cannot be told here); the
+    /// default, [`IndexTxn::smudge_racy_raw`], hashes the bytes as they are, which smudges a file that Git converts
+    /// on its way in (line ends) even when its converted content equals the entry's: harmless, only slower.
+    pub fn smudge_racy(&mut self, blob_id: &mut dyn FnMut(&Repository, &Index, &str, Vec<u8>, &IndexEntry) -> Option<git2::Oid>) {
+        self.smudged = true;
+        let (Some(seconds), Some(workdir)) = (self.index_seconds, self.repo.workdir().map(Path::to_path_buf)) else {
+            return;
+        };
+        let mut smudge: Vec<IndexEntry> = Vec::new();
+        for entry in self.index.iter() {
+            let stage = (entry.flags >> 12) & 3;
+            let mode = entry.mode & 0o170000;
+            if stage != 0
+                || entry.file_size == 0
+                || i64::from(entry.mtime.seconds()) < seconds
+                || entry.flags & ASSUME_VALID != 0
+                || entry.flags_extended & (INTENT_TO_ADD | SKIP_WORKTREE) != 0
+                || mode == 0o160000
+            {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&entry.path).into_owned();
+            let same = read_for_comparison(&workdir.join(&name), mode == 0o120000)
+                .and_then(|bytes| blob_id(&self.repo, &self.index, &name, bytes, &entry))
+                .is_some_and(|id| id == entry.id);
+            if !same {
+                smudge.push(entry);
+            }
+        }
+        for mut entry in smudge {
+            entry.file_size = 0;
+            // (the entry exists and keeps its path, so adding it only replaces it)
+            let _ = self.index.add(&entry);
+        }
+    }
+
+    /// [`IndexTxn::smudge_racy`] with the bytes of a file taken as they are, unless it was done already.
+    fn smudge_racy_raw(&mut self) {
+        if !self.smudged {
+            self.smudge_racy(&mut |_, _, _, bytes, _| git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok());
+        }
+    }
+
     /// Writes the edited index and moves it into place, unless its bytes equal what was there (then the lock is
     /// released and `index` is untouched, as Git rolls back a lock it does not need). True when the file changed.
     pub fn commit_if_changed(mut self) -> Result<bool, Error> {
         if self.before.is_none() && self.index.is_empty() {
             return Ok(false);
         }
+        self.smudge_racy_raw();
         self.index.write()?;
         let after = std::fs::read(&self.guard.work).map_err(|e| io_error(&e))?;
         if self.before.as_deref() == Some(after.as_slice()) {
@@ -472,6 +532,7 @@ impl IndexTxn {
     /// Writes the edited index into the copy and moves the copy over the lock and the lock over `index`. The lock is
     /// removed on failure (the index is then unchanged).
     pub fn commit(mut self) -> Result<(), Error> {
+        self.smudge_racy_raw();
         self.index.write()?;
         let budget = Duration::from_millis(300);
         rename_with_retry(&self.guard.work, &self.guard.lock, budget)?;
@@ -479,6 +540,23 @@ impl IndexTxn {
         self.guard.done = true;
         Ok(())
     }
+}
+
+const INTENT_TO_ADD: u16 = 0x2000;
+const SKIP_WORKTREE: u16 = 0x4000;
+
+/// A file bigger than this is not read to compare it: its entry is smudged.
+const COMPARE_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// What a file holds as an index entry would hold it: the bytes of a regular file, the target of a link (or, where
+/// links are files, the file). None when the path is neither (or is too big): the entry is then smudged.
+fn read_for_comparison(path: &Path, link: bool) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if link && meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path).ok()?;
+        return Some(target.to_string_lossy().into_owned().into_bytes());
+    }
+    if meta.is_file() && meta.len() <= COMPARE_LIMIT { std::fs::read(path).ok() } else { None }
 }
 
 fn io_anyhow(error: &std::io::Error) -> anyhow::Error {

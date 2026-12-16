@@ -186,12 +186,26 @@ fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<
 }
 
 /// Commits the transaction and, when the index file changed, runs `post-index-change` as `git add` does.
-fn finish(txn: IndexTxn, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
+fn finish(mut txn: IndexTxn, git: &Git, operation: &str, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
+    smudge_racy_entries(&mut txn, git, operation);
     let rewritten = txn.commit_if_changed().map_err(|e| super::fatal(&e))?;
     if rewritten {
         hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, cancel)?;
     }
     Ok(())
+}
+
+/// Git's racily-clean smudge (`IndexTxn::smudge_racy`), with the content of a file read as `git add` reads it. What cannot
+/// be set up (the attributes could not be read) leaves the bytes-as-they-are comparison, which smudges more.
+fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str) {
+    let Ok(names) = ConversionNames::new(git, &txn.repo, operation) else { return };
+    let Ok(converter) = names.converter(operation) else { return };
+    let converter = converter.without_safecrlf();
+    txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
+        let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
+        let content = converter.clone().to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
+        git2::Oid::hash_object(ObjectType::Blob, &content).ok()
+    });
 }
 
 fn head_tree(repo: &Repository) -> Result<Option<git2::Tree<'_>>> {
@@ -867,7 +881,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     cancel.check()?;
     let txn_advice = advice_enabled(&txn.repo);
     phase("deletions done");
-    finish(txn, &mut hooks, cancel)?;
+    finish(txn, git, STAGE, &mut hooks, cancel)?;
     phase("index written");
     if !plan.ignored.is_empty() {
         // Git lists each once, sorted.
@@ -986,7 +1000,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
         txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;
     }
     cancel.check()?;
-    finish(txn, &mut hooks, cancel)
+    finish(txn, git, UNSTAGE, &mut hooks, cancel)
 }
 
 // ------------------------------------------------------------------------------------------------ lines
@@ -1190,5 +1204,5 @@ pub fn apply_lines(
         let id = txn.repo.blob(&applied).map_err(|e| super::fatal(&e))?;
         txn.index.add(&zero_entry(&path, mode, id)).map_err(|e| super::fatal(&e))?;
     }
-    finish(txn, &mut hooks, cancel)
+    finish(txn, git, LINES, &mut hooks, cancel)
 }

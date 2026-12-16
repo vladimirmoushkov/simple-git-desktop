@@ -17,6 +17,7 @@ mod support;
 
 mod compare;
 mod lines;
+mod racy;
 mod random;
 mod scenarios;
 mod timing;

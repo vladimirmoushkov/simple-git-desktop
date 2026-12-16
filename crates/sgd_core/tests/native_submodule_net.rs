@@ -50,6 +50,7 @@ impl CredentialStore for Store {
 
 fn engine() -> Git {
     init();
+    sgd_core::allow_unreviewed_submodule_writes(true);
     Git::native(harness::engine_variables())
 }
 

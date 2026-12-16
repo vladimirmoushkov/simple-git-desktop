@@ -15,6 +15,31 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+/// THE switch for the submodule writes of the built-in engine (T7b): they are not reviewed yet, and some of them write into
+/// folders that already hold files (which waits for the worktree guard). While it is off, Initialize, Check out recorded,
+/// Sync URL and Add refuse in native mode by name, before anything is looked at or written. Remove it, and
+/// `allow_unreviewed_submodule_writes`, when T7b passes its review. The engine code and its tests (which turn it on) stay.
+static UNREVIEWED_SUBMODULE_WRITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests only: lets the built-in engine do the submodule writes that the switch above refuses.
+#[doc(hidden)]
+pub fn allow_unreviewed_submodule_writes(allowed: bool) {
+    UNREVIEWED_SUBMODULE_WRITES.store(allowed, std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Git {
+    /// In native mode: refuses `what` while the submodule writes are switched off.
+    fn refuse_unreviewed_submodule_write(&self, what: &str) -> Result<()> {
+        if self.is_native() && !UNREVIEWED_SUBMODULE_WRITES.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::process::unsupported_error(
+                what.to_string(),
+                "this part of Git is not built into Simple Git Desktop yet",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
 }
@@ -32,6 +57,7 @@ impl Git {
         if paths.is_empty() {
             return Err(invalid_argument("Choose a submodule to initialize."));
         }
+        self.refuse_unreviewed_submodule_write("initialize a submodule")?;
         let mut args = strings(&["submodule", "update", "--init", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
         self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
@@ -52,6 +78,7 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        self.refuse_unreviewed_submodule_write("check out the recorded commit of a submodule")?;
         let mut args = strings(&["submodule", "update", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
         self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
@@ -81,6 +108,7 @@ impl Git {
     /// `git submodule sync --recursive -- <path>`: the URL in `.gitmodules` replaces the configured one.
     /// C#: `SyncSubmoduleUrlAsync`.
     pub fn sync_submodule_url(&self, checkout: &RepositoryLocation, path: &str) -> Result<()> {
+        self.refuse_unreviewed_submodule_write("copy the address of a submodule")?;
         if self.is_native() {
             return self.in_write_lock(checkout, &Cancel::new(), None, || self.native_sync_submodule(checkout, path));
         }
@@ -106,6 +134,7 @@ impl Git {
             ));
         }
         let relative = submodule_path(path)?;
+        self.refuse_unreviewed_submodule_write("add a submodule")?;
         self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
             if self.is_native() {
                 if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {

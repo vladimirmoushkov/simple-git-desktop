@@ -111,6 +111,8 @@ pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, Speed
 pub use startup::{StartupRead, StartupResult, start_read};
 pub use stash::STASH_LIST_CHANGED;
 pub use submodule_details::parse_declarations;
+#[doc(hidden)]
+pub use submodule_update::allow_unreviewed_submodule_writes;
 pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
 pub use sync_commits::SYNC_COMMIT_LIMIT;
 pub use transport::{

@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable();
+    // the switch that refuses these writes in the app (T7b is not reviewed): the tests of the engine run them
+    sgd_core::allow_unreviewed_submodule_writes(true);
     let empty = std::env::temp_dir().join(format!("simplegit-submodules-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     Git::native(vec![

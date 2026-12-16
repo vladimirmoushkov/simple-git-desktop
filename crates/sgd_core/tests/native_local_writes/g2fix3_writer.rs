@@ -395,7 +395,7 @@ fn leftover_temporary_files_of_a_stopped_move_are_cleaned_up_by_exact_name() {
         id
     };
     let listed = temp_name_for(dead, "a.txt");
-    let ours = temp_name_for(std::process::id(), "z.txt");
+    let ours = temp_name_for(std::process::id(), "q.txt");
     write(&pair.native, &listed, "half a file");
     write(&pair.native, &ours, "a file of this process that no record lists");
     std::fs::write(

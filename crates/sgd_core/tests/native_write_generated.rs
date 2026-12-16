@@ -1046,8 +1046,12 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
             // a file saved between the proof and the write stays as it was saved, whatever the switch brings
             let path = round.late_edit.clone().unwrap();
             let saved = format!("file {} {:016x}", "LATE EDIT\n".len(), hash_bytes(b"LATE EDIT\n"));
-            if ours_after.files.get(&path) != Some(&saved) {
-                problems.push(format!("(a) the late edit of {path} was lost: {:?}", ours_after.files.get(&path)));
+            // the save went to whichever spelling the disk has (a case-insensitive disk finds the file by either)
+            let found = ours_after.files.get(&path).or_else(|| {
+                ours_after.files.iter().find(|(k, _)| fold(k.as_str()) == fold(path.as_str())).map(|(_, v)| v)
+            });
+            if found != Some(&saved) {
+                problems.push(format!("(a) the late edit of {path} was lost: {:?}", found));
             }
             if !oracle.ok() {
                 problems.push(format!("(b) ours succeeded where Git refused: {}", oracle.text().trim()));

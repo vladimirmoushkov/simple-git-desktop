@@ -340,6 +340,52 @@ fn n3_a_link_in_the_way_stops_the_sweep_and_a_refusal_deletes_nothing() {
     let _ = std::fs::remove_file(&link);
 }
 
+/// N3: a record that lists a path below a junction does not make the sweep reach through it, when the move goes ahead.
+#[test]
+fn n3_the_sweep_does_not_go_through_a_junction_when_the_move_goes_ahead() {
+    let sb = Sandbox::new("g2fix5_n3_link2");
+    let pair = Pair::new(&sb);
+    add_edit_branch(&pair);
+    let dead = {
+        let mut child =
+            Command::new(super::common::git_executable()).arg("--version").stdout(Stdio::null()).spawn().unwrap();
+        let id = child.id();
+        child.wait().unwrap();
+        id
+    };
+    let outside = sb.path("outside2");
+    std::fs::create_dir_all(&outside).unwrap();
+    let temp = temp_name_for(dead, "lnk/a.txt");
+    std::fs::write(outside.join(&temp), "not ours to delete").unwrap();
+    let link = pair.native.join("lnk");
+    #[cfg(windows)]
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&outside)
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+    assert!(made, "a link for the test");
+    std::fs::write(
+        git_dir(&pair.native).join("sgd-written"),
+        format!("sgd-written 1\nowner {dead}\n100644 0000000000000000000000000000000000000000 lnk/a.txt\n"),
+    )
+    .unwrap();
+    switch_branch(&native(), &pair.location(), "edit", &Cancel::new()).expect("the switch goes ahead");
+    assert_eq!(
+        std::fs::read_to_string(outside.join(&temp)).unwrap(),
+        "not ours to delete",
+        "nothing outside is deleted"
+    );
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&link);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&link);
+}
+
 /// N3: the temporary file a record lists is swept when the move goes ahead; one it does not list is somebody's file.
 #[test]
 fn n3_a_listed_temporary_file_is_swept_and_an_unlisted_one_stays() {

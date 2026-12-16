@@ -1,0 +1,715 @@
+//! A generated comparison of `native_write::merge_compute::compute` with `git merge-tree --write-tree`.
+//!
+//! Each round builds a small history (a base tree, two sides that each change it in one to three commits, sometimes a
+//! criss-cross with two merge bases, sometimes two unrelated histories), merges one side into the other with Git
+//! (`merge-tree`, the oracle) and with the engine, and checks:
+//!
+//! - when the engine does not refuse, its answer equals Git's: the same tree when Git merges cleanly; otherwise the same
+//!   conflicted paths with the same stage entries and the same clean entries.
+//! - when the engine refuses, the reason is counted (and whether Git merged cleanly or conflicted).
+//!
+//! `SGD_GEN_PROFILE=gentle` makes smaller histories (one or two commits of one or two changes per side), closer to
+//! what a person merges. The seed is printed and set with `SGD_GEN_SEED`; `SGD_GEN_ROUNDS` sets the number of rounds, `SGD_GEN_THREADS` the
+//! threads, `SGD_GEN_ONLY=<round>` runs one round again with its description. `SGD_GEN_EXPECT_FAILURES=1` makes the
+//! test pass when it finds violations.
+
+#[path = "common/mod.rs"]
+mod common;
+#[path = "native_local_writes/support.rs"]
+mod support;
+
+use sgd_core::native_write::merge_compute::{Computed, compute, compute_without};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use support::*;
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn percent(&mut self, p: u64) -> bool {
+        self.next() % 100 < p
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    Blob { bytes: Vec<u8>, exec: bool },
+    Link(String),
+    Gitlink(String),
+}
+
+type Tree = BTreeMap<String, Node>;
+
+const POOL: &[&str] = &[
+    "a.txt",
+    "b.txt",
+    "c.txt",
+    "d/a.txt",
+    "d/b.txt",
+    "d/e/f.txt",
+    "e/a.txt",
+    "e/b.txt",
+    "docs/g.txt",
+    "Docs/h.txt",
+    "m/n.txt",
+    "x/y/z.txt",
+    "n/n.txt",
+    "bin.dat",
+    "run.sh",
+    "k.txt",
+    "link",
+    "sub",
+    "d.txt",
+];
+const WORDS: &[&str] = &["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa"];
+
+fn text(rng: &mut Rng, lines: usize) -> Vec<u8> {
+    let eol = if rng.percent(6) { "\r\n" } else { "\n" };
+    let mut out = String::new();
+    for i in 0..lines {
+        // some repeated lines make the differences ambiguous; most are distinct
+        let word = if rng.percent(25) { rng.pick(WORDS).to_string() } else { format!("{} {}", rng.pick(WORDS), i) };
+        out.push_str(&format!("{word}{eol}"));
+    }
+    out.into_bytes()
+}
+
+fn lines_of(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes).split_inclusive('\n').map(str::to_string).collect()
+}
+
+fn edit_text(rng: &mut Rng, bytes: &[u8]) -> Vec<u8> {
+    let mut lines = lines_of(bytes);
+    let eol = if bytes.windows(2).any(|w| w == b"\r\n") { "\r\n" } else { "\n" };
+    for _ in 0..1 + rng.below(2) {
+        match rng.below(4) {
+            0 if !lines.is_empty() => {
+                let at = rng.below(lines.len());
+                lines[at] = format!("{} changed{}{eol}", rng.pick(WORDS), rng.below(4));
+            }
+            1 => {
+                let at = rng.below(lines.len() + 1);
+                lines.insert(at, format!("{} new{}{eol}", rng.pick(WORDS), rng.below(4)));
+            }
+            2 if lines.len() > 1 => {
+                let at = rng.below(lines.len());
+                lines.remove(at);
+            }
+            _ if lines.len() > 2 => {
+                let at = rng.below(lines.len() - 1);
+                lines.swap(at, at + 1);
+            }
+            _ => lines.push(format!("tail{eol}")),
+        }
+    }
+    lines.concat().into_bytes()
+}
+
+/// Whether `path` can be added to `tree`: no file in the way above it and nothing below it.
+fn fits(tree: &Tree, path: &str) -> bool {
+    !tree.keys().any(|k| k == path || k.starts_with(&format!("{path}/")) || path.starts_with(&format!("{k}/")))
+}
+
+fn files_in(tree: &Tree, folder: &str) -> Vec<String> {
+    tree.keys().filter(|k| k.starts_with(&format!("{folder}/"))).cloned().collect()
+}
+
+fn folders(tree: &Tree) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for key in tree.keys() {
+        let mut at = 0;
+        while let Some(i) = key[at..].find('/') {
+            out.insert(key[..at + i].to_string());
+            at += i + 1;
+        }
+    }
+    out
+}
+
+fn random_node(rng: &mut Rng) -> Node {
+    match rng.below(20) {
+        0 => Node::Link(rng.pick(&["a.txt", "d/a.txt", "missing"]).to_string()),
+        1 => Node::Gitlink(format!("{:040x}", rng.next() as u128 * 0x1_0000_0001)),
+        2 => Node::Blob { bytes: vec![0, 1, 2, rng.below(250) as u8, 0, 7, 9], exec: false },
+        _ => {
+            let lines = 4 + rng.below(9);
+            Node::Blob { bytes: text(rng, lines), exec: rng.percent(8) }
+        }
+    }
+}
+
+fn base_tree(rng: &mut Rng) -> Tree {
+    let mut tree = Tree::new();
+    for _ in 0..3 + rng.below(6) {
+        let path = rng.pick(POOL).to_string();
+        if fits(&tree, &path) {
+            let node = random_node(rng);
+            tree.insert(path, node);
+        }
+    }
+    if tree.is_empty() {
+        tree.insert("a.txt".into(), Node::Blob { bytes: text(rng, 6), exec: false });
+    }
+    tree
+}
+
+/// One random change of one side, described in `log`.
+fn mutate(rng: &mut Rng, tree: &mut Tree, log: &mut Vec<String>) {
+    let keys: Vec<String> = tree.keys().cloned().collect();
+    match rng.below(24) {
+        0..=5 if !keys.is_empty() => {
+            let key = rng.pick(&keys).clone();
+            match tree.get(&key).cloned() {
+                Some(Node::Blob { bytes, exec }) => {
+                    let new =
+                        if bytes.contains(&0) { vec![0, 3, rng.below(250) as u8, 0] } else { edit_text(rng, &bytes) };
+                    tree.insert(key.clone(), Node::Blob { bytes: new, exec });
+                    log.push(format!("edit {key}"));
+                }
+                Some(Node::Link(_)) => {
+                    tree.insert(key.clone(), Node::Link(rng.pick(&["b.txt", "c.txt"]).to_string()));
+                    log.push(format!("retarget {key}"));
+                }
+                Some(Node::Gitlink(_)) => {
+                    tree.insert(key.clone(), Node::Gitlink(format!("{:040x}", rng.next() as u128 * 0x3_0000_0001)));
+                    log.push(format!("move submodule {key}"));
+                }
+                None => {}
+            }
+        }
+        6 | 7 => {
+            let path = rng.pick(POOL).to_string();
+            if fits(tree, &path) {
+                let node = random_node(rng);
+                tree.insert(path.clone(), node);
+                log.push(format!("add {path}"));
+            }
+        }
+        8 | 9 if !keys.is_empty() => {
+            let key = rng.pick(&keys).clone();
+            tree.remove(&key);
+            log.push(format!("delete {key}"));
+        }
+        10..=13 if !keys.is_empty() => {
+            // rename, with an edit half of the time
+            let key = rng.pick(&keys).clone();
+            let target = rng.pick(POOL).to_string();
+            let node = tree.get(&key).cloned().unwrap();
+            tree.remove(&key);
+            if fits(tree, &target) {
+                let node = match node {
+                    Node::Blob { bytes, exec } if rng.percent(50) && !bytes.contains(&0) => {
+                        Node::Blob { bytes: edit_text(rng, &bytes), exec }
+                    }
+                    other => other,
+                };
+                tree.insert(target.clone(), node);
+                log.push(format!("rename {key} -> {target}"));
+            } else {
+                tree.insert(key, node);
+            }
+        }
+        14 | 15 => {
+            // a folder moves
+            let all: Vec<String> = folders(tree).into_iter().collect();
+            if let Some(folder) = (!all.is_empty()).then(|| rng.pick(&all).clone()) {
+                let target = rng.pick(&["e", "n", "moved", "d2"]).to_string();
+                let members = files_in(tree, &folder);
+                let moved: Vec<(String, String)> =
+                    members.iter().map(|old| (old.clone(), format!("{target}{}", &old[folder.len()..]))).collect();
+                let removed: Vec<(String, Node)> =
+                    moved.iter().map(|(old, _)| (old.clone(), tree.remove(old).unwrap())).collect();
+                if moved.iter().all(|(_, new)| fits(tree, new)) {
+                    for ((_, new), (_, node)) in moved.iter().zip(removed) {
+                        tree.insert(new.clone(), node);
+                    }
+                    log.push(format!("move folder {folder} -> {target}"));
+                } else {
+                    for (old, node) in removed {
+                        tree.insert(old, node);
+                    }
+                }
+            }
+        }
+        16 if !keys.is_empty() => {
+            let key = rng.pick(&keys).clone();
+            if let Some(Node::Blob { bytes, exec }) = tree.get(&key).cloned() {
+                tree.insert(key.clone(), Node::Blob { bytes, exec: !exec });
+                log.push(format!("chmod {key}"));
+            }
+        }
+        17 if !keys.is_empty() => {
+            // the kind changes: a file becomes a folder with a file in it, or a link
+            let key = rng.pick(&keys).clone();
+            let node = tree.remove(&key).unwrap();
+            let inner = format!("{key}/inner.txt");
+            if rng.percent(50) && fits(tree, &inner) {
+                let child = random_node(rng);
+                tree.insert(inner, child);
+                log.push(format!("file {key} becomes a folder"));
+            } else {
+                let _ = node;
+                tree.insert(key.clone(), Node::Link("a.txt".into()));
+                log.push(format!("file {key} becomes a link"));
+            }
+        }
+        18 if !keys.is_empty() => {
+            // a copy
+            let key = rng.pick(&keys).clone();
+            let target = rng.pick(POOL).to_string();
+            if fits(tree, &target)
+                && let Some(node) = tree.get(&key).cloned()
+            {
+                tree.insert(target.clone(), node);
+                log.push(format!("copy {key} -> {target}"));
+            }
+        }
+        19 if rng.percent(40) => {
+            let rule = rng
+                .pick(&[
+                    "*.txt text eol=crlf\n",
+                    "*.dat binary\n",
+                    "*.txt merge=union\n",
+                    "*.txt -merge\n",
+                    "docs/* merge=binary\n",
+                    "*.sh eol=lf\n",
+                    "# nothing here\n",
+                ])
+                .to_string();
+            tree.insert(".gitattributes".into(), Node::Blob { bytes: rule.clone().into_bytes(), exec: false });
+            log.push(format!(".gitattributes {}", rule.trim()));
+        }
+        _ if !keys.is_empty() => {
+            // a small edit again: most merges are about text
+            let key = rng.pick(&keys).clone();
+            if let Some(Node::Blob { bytes, exec }) = tree.get(&key).cloned()
+                && !bytes.contains(&0)
+            {
+                tree.insert(key.clone(), Node::Blob { bytes: edit_text(rng, &bytes), exec });
+                log.push(format!("edit {key}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+struct Spec {
+    tree: Tree,
+    parents: Vec<usize>,
+}
+
+fn fast_import(dir: &Path, specs: &[Spec]) -> Vec<String> {
+    let mut stream: Vec<u8> = Vec::new();
+    for (i, spec) in specs.iter().enumerate() {
+        let message = format!("commit {i}\n");
+        stream.extend(format!("commit refs/sgdgen/c{i}\nmark :{}\n", i + 1).bytes());
+        stream.extend(format!("committer Gen <gen@example.com> {} +0000\n", T0 + i as i64 * 10).bytes());
+        stream.extend(format!("data {}\n{message}", message.len()).bytes());
+        if let Some(first) = spec.parents.first() {
+            stream.extend(format!("from :{}\n", first + 1).bytes());
+        }
+        for other in spec.parents.iter().skip(1) {
+            stream.extend(format!("merge :{}\n", other + 1).bytes());
+        }
+        stream.extend(b"deleteall\n");
+        for (path, node) in &spec.tree {
+            match node {
+                Node::Blob { bytes, exec } => {
+                    stream.extend(
+                        format!("M {} inline {path}\ndata {}\n", if *exec { "100755" } else { "100644" }, bytes.len())
+                            .bytes(),
+                    );
+                    stream.extend(bytes);
+                    stream.push(b'\n');
+                }
+                Node::Link(target) => {
+                    stream.extend(format!("M 120000 inline {path}\ndata {}\n{target}\n", target.len()).bytes());
+                }
+                Node::Gitlink(id) => stream.extend(format!("M 160000 {id} {path}\n").bytes()),
+            }
+        }
+        stream.push(b'\n');
+    }
+    let mut command = Command::new(common::git_executable());
+    command.current_dir(dir).args(["fast-import", "--quiet"]).env("LC_ALL", "C");
+    for (k, v) in base_variables() {
+        command.env(k, v);
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().expect("start git fast-import");
+    let mut input = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        let _ = input.write_all(&stream);
+    });
+    let output = child.wait_with_output().unwrap();
+    let _ = writer.join();
+    assert!(output.status.success(), "fast-import: {}", String::from_utf8_lossy(&output.stderr));
+    (0..specs.len()).map(|i| git_ok(dir, &["rev-parse", &format!("refs/sgdgen/c{i}")]).trim().to_string()).collect()
+}
+
+enum Oracle {
+    Clean(String),
+    Conflict { tree: String, stages: Vec<(u16, String, String, String)> },
+    Failed(i32, String),
+}
+
+fn run_oracle(dir: &Path, ours: &str, theirs: &str) -> Oracle {
+    let mut command = Command::new(common::git_executable());
+    command
+        .current_dir(dir)
+        .args(["merge-tree", "--write-tree", "-z", "--no-messages", ours, theirs])
+        .env("LC_ALL", "C");
+    for (k, v) in base_variables() {
+        command.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().expect("start git merge-tree");
+    let code = output.status.code().unwrap_or(-1);
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    match code {
+        0 => Oracle::Clean(raw.trim_end_matches('\0').trim().to_string()),
+        1 => {
+            let mut parts = raw.split('\0');
+            let tree = parts.next().unwrap_or("").to_string();
+            let mut stages = Vec::new();
+            for record in parts {
+                if record.is_empty() {
+                    break;
+                }
+                // `<mode> <object> <stage>\t<path>`
+                let Some((head, path)) = record.split_once('\t') else { continue };
+                let fields: Vec<&str> = head.split(' ').collect();
+                if fields.len() == 3 {
+                    stages.push((
+                        fields[2].parse().unwrap_or(9),
+                        fields[0].to_string(),
+                        fields[1].to_string(),
+                        path.to_string(),
+                    ));
+                }
+            }
+            stages.sort_by(|a, b| (&a.3, a.0).cmp(&(&b.3, b.0)));
+            Oracle::Conflict { tree, stages }
+        }
+        other => Oracle::Failed(other, String::from_utf8_lossy(&output.stderr).trim().to_string()),
+    }
+}
+
+fn mode_text(mode: u32) -> String {
+    format!("{mode:06o}")
+}
+
+#[derive(Default)]
+struct Totals {
+    rounds: usize,
+    counts: BTreeMap<String, usize>,
+    violations: Vec<String>,
+}
+
+fn bump(totals: &mut Totals, key: impl Into<String>) {
+    *totals.counts.entry(key.into()).or_default() += 1;
+}
+
+fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) {
+    // returns (count keys, violations)
+    let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(number as u64));
+    let sandbox = Sandbox::new(&format!("mg{number}"));
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    let ignorecase = rng.percent(30);
+    git_ok(&dir, &["config", "core.ignorecase", if ignorecase { "true" } else { "false" }]);
+    let mut description: Vec<String> = Vec::new();
+    // settings
+    for (key, values) in [
+        ("merge.renames", &["false", "true"][..]),
+        ("merge.directoryRenames", &["true", "false"][..]),
+        ("merge.renormalize", &["true"][..]),
+        ("diff.renameLimit", &["3"][..]),
+    ] {
+        if rng.percent(3) {
+            let value = rng.pick(values);
+            git_ok(&dir, &["config", key, value]);
+            description.push(format!("config {key}={value}"));
+        }
+    }
+
+    let base = base_tree(&mut rng);
+    let mut specs = vec![Spec { tree: base.clone(), parents: vec![] }];
+    let unrelated = rng.percent(2);
+    let gentle = std::env::var("SGD_GEN_PROFILE").is_ok_and(|v| v == "gentle");
+    let criss_cross = !unrelated && rng.percent(if gentle { 3 } else { 10 });
+    let mut side_tip = [0usize, 0usize];
+    let mut trees = [base.clone(), base.clone()];
+    let mut start = [0usize, 0usize];
+    if unrelated {
+        let other = base_tree(&mut rng);
+        specs.push(Spec { tree: other.clone(), parents: vec![] });
+        trees[1] = other;
+        start[1] = 1;
+        side_tip[1] = 1;
+        description.push("unrelated histories".into());
+    }
+    let mut side_logs: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    for side in 0..2 {
+        let mut parent = start[side];
+        let commits = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
+        for _ in 0..commits {
+            let mut log = Vec::new();
+            let changes = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
+            for _ in 0..changes {
+                mutate(&mut rng, &mut trees[side], &mut log);
+            }
+            side_logs[side].extend(log);
+            specs.push(Spec { tree: trees[side].clone(), parents: vec![parent] });
+            parent = specs.len() - 1;
+        }
+        side_tip[side] = parent;
+    }
+    if criss_cross {
+        // each side merges the other's first commit, then both go on: two merge bases
+        let (a, b) = (side_tip[0], side_tip[1]);
+        for (side, (mine, theirs)) in [(a, b), (b, a)].into_iter().enumerate() {
+            let mut tree = trees[side].clone();
+            let mut log = Vec::new();
+            mutate(&mut rng, &mut tree, &mut log);
+            side_logs[side].push(format!("merge of the other side ({})", log.join(", ")));
+            specs.push(Spec { tree: tree.clone(), parents: vec![mine, theirs] });
+            let merged = specs.len() - 1;
+            let mut log2 = Vec::new();
+            mutate(&mut rng, &mut tree, &mut log2);
+            side_logs[side].extend(log2);
+            specs.push(Spec { tree: tree.clone(), parents: vec![merged] });
+            side_tip[side] = specs.len() - 1;
+            trees[side] = tree;
+        }
+        description.push("criss-cross".into());
+    }
+    description.push(format!("ours: {}", side_logs[0].join("; ")));
+    description.push(format!("theirs: {}", side_logs[1].join("; ")));
+    let ids = fast_import(&dir, &specs);
+    let (ours, theirs) = if rng.percent(50) { (side_tip[0], side_tip[1]) } else { (side_tip[1], side_tip[0]) };
+    let (ours, theirs) = (ids[ours].clone(), ids[theirs].clone());
+    if verbose {
+        println!("round {number}: {}", description.join(" | "));
+    }
+
+    let oracle = run_oracle(&dir, &ours, &theirs);
+    let repo = git2::Repository::open(&dir).unwrap();
+    let engine = compute(&repo, git2::Oid::from_str(&ours).unwrap(), git2::Oid::from_str(&theirs).unwrap());
+    let git_kind = match &oracle {
+        Oracle::Clean(_) => "git merges cleanly",
+        Oracle::Conflict { .. } => "git reports conflicts",
+        Oracle::Failed(..) => "git fails",
+    };
+    let mut keys = Vec::new();
+    let mut violations = Vec::new();
+    let say = |what: String| format!("round {number} (seed {seed}): {what}\n    {}", description.join("\n    "));
+    match engine {
+        Err(error) => violations.push(say(format!("the engine failed: {error:#}"))),
+        Ok(Err(refusal)) => {
+            keys.push(format!("{git_kind}, engine refuses: {}", refusal.reason));
+            // the measurement: what would lifting this one rule give, by Git's own answer
+            if std::env::var("SGD_GEN_EXPLORE").is_ok() && !matches!(oracle, Oracle::Failed(..)) {
+                let lifted = compute_without(
+                    &repo,
+                    git2::Oid::from_str(&ours).unwrap(),
+                    git2::Oid::from_str(&theirs).unwrap(),
+                    &[refusal.reason],
+                );
+                let key = match lifted {
+                    Err(error) => format!("lifting fails: {error:#}"),
+                    Ok(Err(still)) => format!("still refused by {}", still.reason),
+                    Ok(Ok(computed)) => match judge(&oracle, &dir, &repo, computed) {
+                        Ok(_) => "lifting agrees with git".to_string(),
+                        Err(message) => {
+                            let kind = message.lines().next().unwrap_or("").chars().take(60).collect::<String>();
+                            if verbose {
+                                println!("EXPLORE round {number}: {}\n  {message}", description.join(" | "));
+                            }
+                            format!("lifting differs: {kind}")
+                        }
+                    },
+                };
+                println!("EXPLORE round {number}: {} ({git_kind}): {key}", refusal.reason);
+                keys.push(format!("explore {} ({git_kind}): {key}", refusal.reason));
+            }
+        }
+        Ok(Ok(computed)) => match &oracle {
+            Oracle::Failed(code, text) => {
+                // Git failed (for example an unrelated history); the engine must not have answered
+                violations.push(say(format!("git failed ({code}: {text}) and the engine answered")));
+            }
+            _ => match judge(&oracle, &dir, &repo, computed) {
+                Ok(key) => keys.push(key.to_string()),
+                Err(message) => violations.push(say(message)),
+            },
+        },
+    }
+    (keys, violations)
+}
+
+/// Compares an answer of the engine with Git's. `Ok` names the kind of agreement, `Err` the difference.
+fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Computed) -> Result<&'static str, String> {
+    match oracle {
+        Oracle::Failed(..) => Err("git failed and the engine answered".to_string()),
+        Oracle::Clean(tree) => {
+            if !computed.is_clean() {
+                return Err(format!(
+                    "git merges cleanly, the engine reports conflicts in {:?}",
+                    computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
+                ));
+            }
+            let mut index = computed.index;
+            let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            if &ours_tree != tree {
+                return Err(format!("both merge cleanly to different trees: git {tree}, engine {ours_tree}"));
+            }
+            Ok("both merge cleanly to the same tree")
+        }
+        Oracle::Conflict { tree, stages } => {
+            let engine_stages = stage_lines(&computed);
+            if computed.is_clean() {
+                return Err("git reports conflicts, the engine merges cleanly".to_string());
+            }
+            if &engine_stages != stages {
+                return Err(format!("conflict entries differ:\n  git    {stages:?}\n  engine {engine_stages:?}"));
+            }
+            // the clean part equals Git's tree without the conflicted paths
+            let conflicted: BTreeSet<String> = stages.iter().map(|s| s.3.clone()).collect();
+            let git_clean = tree_entries(dir, tree, &conflicted);
+            let engine_clean: Vec<(String, String, String)> = computed
+                .entries
+                .iter()
+                .filter(|e| e.stage == 0)
+                .map(|e| (String::from_utf8_lossy(&e.path).into_owned(), mode_text(e.mode), e.id.to_string()))
+                .filter(|(p, _, _)| !conflicted.contains(p))
+                .collect();
+            if git_clean != engine_clean {
+                return Err(format!("the clean part differs:\n  git    {git_clean:?}\n  engine {engine_clean:?}"));
+            }
+            Ok("both report the same conflicts")
+        }
+    }
+}
+
+fn stage_lines(computed: &Computed) -> Vec<(u16, String, String, String)> {
+    let mut lines: Vec<(u16, String, String, String)> = computed
+        .entries
+        .iter()
+        .filter(|e| e.stage != 0)
+        .map(|e| (e.stage, mode_text(e.mode), e.id.to_string(), String::from_utf8_lossy(&e.path).into_owned()))
+        .collect();
+    lines.sort_by(|a, b| (&a.3, a.0).cmp(&(&b.3, b.0)));
+    lines
+}
+
+fn tree_entries(dir: &Path, tree: &str, skip: &BTreeSet<String>) -> Vec<(String, String, String)> {
+    let listing = git_ok(dir, &["ls-tree", "-r", "-z", tree]);
+    let mut out: Vec<(String, String, String)> = listing
+        .split('\0')
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| {
+            let (head, path) = r.split_once('\t')?;
+            let fields: Vec<&str> = head.split(' ').collect();
+            Some((path.to_string(), fields[0].to_string(), fields[2].to_string()))
+        })
+        .filter(|(p, _, _)| !skip.contains(p))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
+    let seed: u64 = std::env::var("SGD_GEN_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(20_261_217);
+    let rounds: usize = std::env::var("SGD_GEN_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+    let threads: usize = std::env::var("SGD_GEN_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let only: Option<usize> = std::env::var("SGD_GEN_ONLY").ok().and_then(|s| s.parse().ok());
+    println!("seed {seed}, rounds {rounds}, threads {threads}");
+    // libgit2 reads no configuration of the person running the test
+    {
+        let home = environment().home.clone();
+        for level in [
+            git2::ConfigLevel::Global,
+            git2::ConfigLevel::XDG,
+            git2::ConfigLevel::System,
+            git2::ConfigLevel::ProgramData,
+        ] {
+            // SAFETY: called before any repository is opened by this test process
+            unsafe {
+                let _ = git2::opts::set_search_path(level, &home);
+            }
+        }
+    }
+    let totals = Mutex::new(Totals::default());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let numbers: Vec<usize> = match only {
+        Some(n) => vec![n],
+        None => (0..rounds).collect(),
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&number) = numbers.get(at) else { break };
+                    let (keys, violations) = round(seed, number, only.is_some());
+                    let mut totals = totals.lock().unwrap();
+                    totals.rounds += 1;
+                    for key in keys {
+                        bump(&mut totals, key);
+                    }
+                    totals.violations.extend(violations);
+                }
+            });
+        }
+    });
+    let totals = totals.into_inner().unwrap();
+    for (key, count) in &totals.counts {
+        println!("{count:6} x {key}");
+    }
+    for violation in &totals.violations {
+        println!("VIOLATION {violation}");
+    }
+    evidence(
+        &format!("generated merge seed {seed}"),
+        format!("rounds {}; violations {}", totals.rounds, totals.violations.len()),
+    );
+    for (key, count) in &totals.counts {
+        evidence(&format!("generated merge seed {seed}: {key}"), format!("{count}"));
+    }
+    if std::env::var("SGD_GEN_EXPECT_FAILURES").is_ok() {
+        assert!(!totals.violations.is_empty(), "the generator was expected to find violations");
+    } else {
+        assert!(totals.violations.is_empty(), "{} violations; seed {seed}", totals.violations.len());
+    }
+}

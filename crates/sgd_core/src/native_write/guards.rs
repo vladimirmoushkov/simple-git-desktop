@@ -408,6 +408,49 @@ fn refuse_named(operation: &str, found: &[String]) -> Result<()> {
     ))
 }
 
+/// The attributes that change how a file's bytes come out on the disk.
+const CONVERSION_RULES: [&str; 6] = ["text", "eol", "crlf", "ident", "filter", "working-tree-encoding"];
+
+/// A switch that changes the conversion rules of a file it writes: libgit2 writes such a file by the rules the
+/// working folder has now, Git by the target's, so the line endings would come out wrong. Refused until files come out
+/// as Git writes them.
+pub(crate) fn refuse_changed_conversion_rules(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    operation: &str,
+    changes: &[Change],
+) -> Result<()> {
+    let regular = |entry: Option<(Oid, u32)>| entry.is_some_and(|(_, mode)| mode & 0o170000 == 0o100000);
+    let target = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    // libgit2 writes by what the index says now, before the move updates it
+    let current = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    let after = IndexView::after_switch(repo, index, changes);
+    let now = IndexView::new(repo, index);
+    let mut found: Vec<&str> = Vec::new();
+    for change in changes.iter().filter(|change| regular(change.new)) {
+        let wanted = target.attributes.resolve(&change.path, &after).map_err(|d| undecided(operation, &d))?;
+        let have = current.attributes.resolve(&change.path, &now).map_err(|d| undecided(operation, &d))?;
+        if CONVERSION_RULES.iter().any(|name| wanted.get(name) != have.get(name)) {
+            found.push(change.path.as_str());
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(unsupported_error(
+        operation.to_string(),
+        format!(
+            "the branch you are switching to has other line-ending or conversion rules (text, eol, ident, filter) for \
+             {} {}: {}{}; files would be written by the old rules; nothing was changed",
+            found.len(),
+            if found.len() == 1 { "file" } else { "files" },
+            found.iter().take(3).copied().collect::<Vec<_>>().join(", "),
+            if found.len() > 3 { ", ..." } else { "" }
+        ),
+    ))
+}
+
 /// Staging: refuses when one of `paths` has a `filter` or a `working-tree-encoding`, read the way `git add` reads
 /// attributes (the working file first, then the index, here the one under the lock).
 pub(crate) fn refuse_filtered_staging(

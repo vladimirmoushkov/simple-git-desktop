@@ -59,7 +59,7 @@ fn is_symbolic_link(path: &Path) -> bool {
             returned: *mut u32,
             overlapped: *mut core::ffi::c_void,
         ) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
     }
     const FILE_SHARE_ALL: u32 = 0x7;
     const OPEN_EXISTING: u32 = 3;
@@ -96,7 +96,7 @@ fn is_symbolic_link(path: &Path) -> bool {
             &mut returned,
             std::ptr::null_mut(),
         );
-        CloseHandle(handle);
+        CloseHandle(handle as *mut core::ffi::c_void);
         if read == 0 || returned < 4 {
             return true;
         }

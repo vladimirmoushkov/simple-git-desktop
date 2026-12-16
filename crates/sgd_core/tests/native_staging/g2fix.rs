@@ -3,7 +3,7 @@
 use crate::compare::*;
 use crate::lines::request;
 use crate::support::*;
-use sgd_core::{DiffKind, LinePick};
+use sgd_core::{DiffKind, LinePick, PickedLine};
 use std::path::Path;
 
 fn done(outcome: Outcome) {
@@ -13,7 +13,7 @@ fn done(outcome: Outcome) {
 /// Makes `link` a link to the folder `target` (relative to the link's folder). False where the machine cannot.
 fn folder_link(target: &str, link: &Path) -> bool {
     #[cfg(windows)]
-    let result = std::os::windows::fs::symlink_dir(target, link);
+    let result = std::os::windows::fs::symlink_dir(target.replace('/', "\\"), link);
     #[cfg(not(windows))]
     let result = std::os::unix::fs::symlink(target, link);
     result.is_ok()
@@ -53,7 +53,8 @@ fn a_path_beyond_a_symbolic_link_is_refused() {
         }
     }
     // the lines of such a file are not read through the link
-    let pick = LinePick::default();
+    let mut pick = LinePick::default();
+    pick.added.push(PickedLine { number: 1, text: "outside".to_string() });
     let result = outcome(rig.native.apply_lines(
         &location(&rig.pair.native),
         &request(&rig.pair.native, "d/x", DiffKind::Worktree),

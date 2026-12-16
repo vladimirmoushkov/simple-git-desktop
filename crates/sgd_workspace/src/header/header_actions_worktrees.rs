@@ -14,7 +14,7 @@ use super::sync_rules::n0;
 use crate::operations::{OperationError, OperationHandle, OperationOptions};
 use crate::selectors::WorktreeItem;
 use crate::settings::PathKeys;
-use crate::workflow::{WorkspaceSession, display};
+use crate::workflow::{WorkspaceSession, display, unknown_state};
 
 type WithTree = Box<dyn FnOnce(&mut HeaderActions, Rc<WorkspaceSession>, Worktree, &mut Context<HeaderActions>)>;
 
@@ -337,6 +337,9 @@ impl HeaderActions {
                                 ),
                                 cx,
                             );
+                        } else if let Some(unknown) = status.as_ref().and_then(unknown_state) {
+                            // A status that left files out, or was refused, does not say the worktree is clean.
+                            dialog.refuse(format!("{name} cannot be deleted from here: {unknown}"), cx);
                         } else if is_active && fallback.is_none() {
                             dialog.refuse("Open a different checkout before removing this one.", cx);
                         } else {

@@ -2288,7 +2288,9 @@ pub(crate) fn count_unreferenced(repo: &Repository) -> Option<usize> {
 }
 
 /// How many entries `git status --porcelain=v2 --no-renames` (untracked files as Git's default prints them: a
-/// folder with nothing tracked in it once) prints in the checkout at `directory`.
+/// folder with nothing tracked in it once) prints in the checkout at `directory`. A file the status could not read
+/// counts as a change: this count says whether removing or moving the submodule loses work, and "unread" must never
+/// read as "nothing there".
 pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize, Decline> {
     let location = git.open(directory).or_decline("the submodule cannot be opened")?;
     let status = read_status_with(git, &location, true, &|| false)?;
@@ -2306,6 +2308,9 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
         }
     }
     let mut entries: HashSet<String> = HashSet::new();
+    for unread in &status.unread {
+        entries.insert(unread.path.clone());
+    }
     for change in &status.changes {
         if !change.is_untracked {
             entries.insert(change.path.clone());

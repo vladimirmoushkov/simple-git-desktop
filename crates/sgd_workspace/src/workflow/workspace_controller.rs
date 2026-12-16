@@ -986,6 +986,22 @@ fn retry_when_busy<T>(
     }
 }
 
+/// Why a status cannot vouch that a checkout has nothing to lose, or None when it can: it was refused, or it left files
+/// out ("unread"). Anything that deletes or overwrites on the strength of "no changes" asks this first, because a file
+/// the status could not read may be the one that would be lost.
+pub fn unknown_state(status: &RepositoryStatus) -> Option<String> {
+    if let Some(refused) = &status.refused {
+        return Some(format!("its changes could not be read ({refused}). Check it with Git first."));
+    }
+    let first = status.unread.first()?;
+    let more = match status.unread.len() - 1 {
+        0 => String::new(),
+        1 => " and 1 more file".to_string(),
+        n => format!(" and {n} more files"),
+    };
+    Some(format!("{}{more} could not be read ({}), so it may hold changes. Check it with Git first.", first.path, first.reason))
+}
+
 /// What the status row says about the status: the files it left out (D5, D2: the first one with its reason and how many
 /// more), and where it answered differently from Git on purpose (`status.renames=copies`, a submodule ignore rule).
 pub fn unread_notice(status: &RepositoryStatus) -> Option<String> {
@@ -1063,5 +1079,27 @@ mod open_retry_tests {
         assert_eq!(other.unwrap_err().to_string(), "not a repository");
         let cancelled = retry_when_busy(Err(busy()), Duration::ZERO, || true, never);
         assert!(sgd_core::busy(&cancelled.unwrap_err()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod unknown_state_tests {
+    use sgd_core::{RepositoryStatus, UnreadPath};
+
+    use super::unknown_state;
+
+    /// G2 recheck N4: a status that was refused or left files out must not read as "nothing here can be lost".
+    #[test]
+    fn a_status_that_was_refused_or_left_files_out_does_not_vouch_for_a_clean_checkout() {
+        let clean = RepositoryStatus::default();
+        assert_eq!(unknown_state(&clean), None);
+        let mut refused = RepositoryStatus::default();
+        refused.refused = Some("a replace ref".into());
+        assert!(unknown_state(&refused).is_some_and(|text| text.contains("a replace ref")));
+        let mut unread = RepositoryStatus::default();
+        unread.unread.push(UnreadPath { path: "big.bin".into(), reason: "a filter converts it".into() });
+        unread.unread.push(UnreadPath { path: "other.bin".into(), reason: "a filter converts it".into() });
+        let text = unknown_state(&unread).expect("unread files are unknown state");
+        assert!(text.contains("big.bin") && text.contains("and 1 more file") && text.contains("a filter"), "{text}");
     }
 }

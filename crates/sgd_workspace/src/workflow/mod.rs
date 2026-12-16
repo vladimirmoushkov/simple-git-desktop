@@ -66,4 +66,6 @@ pub use submodules_workflow::{
     SubmoduleCommitLine, SubmoduleDetail, SubmoduleItem, SubmoduleStateKind, SubmodulesEvent, SubmodulesWorkflow,
 };
 pub use undo_commit_dialog::UndoCommitDialog;
-pub use workspace_controller::{WorkspaceController, WorkspaceEvent, WorkspaceSession, WorkspaceView, display};
+pub use workspace_controller::{
+    WorkspaceController, WorkspaceEvent, WorkspaceSession, WorkspaceView, display, unknown_state,
+};

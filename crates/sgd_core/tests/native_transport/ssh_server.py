@@ -10,6 +10,8 @@ Prints `READY <port>` once it listens. Only public-key authentication is offered
 channel is bridged to the process. Every authentication attempt and command is appended to --log.
 """
 import argparse
+import base64
+import hashlib
 import os
 import shlex
 import socket
@@ -56,7 +58,9 @@ class Server(paramiko.ServerInterface):
 
     def check_auth_publickey(self, username, key):
         ok = (key.get_name(), key.get_base64()) in self.authorized
-        log(f"auth {username} {key.get_name()} {'ok' if ok else 'rejected'}")
+        # the fingerprint (OpenSSH's SHA256 form) of every key offered, so a test can check exactly which keys were tried
+        digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+        log(f"auth {username} {key.get_name()} {'ok' if ok else 'rejected'} SHA256:{digest}")
         return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
 
     def check_channel_exec_request(self, channel, command):

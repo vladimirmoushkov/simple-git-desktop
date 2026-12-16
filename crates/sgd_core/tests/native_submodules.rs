@@ -394,10 +394,11 @@ fn add_matches_git_for_another_branch() {
 }
 
 /// What a refused add must leave alone: both configuration files, the index, the folders.
-fn snapshot(copy: &Path) -> (Vec<u8>, Vec<u8>, String, bool, bool) {
+fn snapshot(copy: &Path) -> (String, String, String, bool, bool) {
+    let text = |path: PathBuf| String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
     (
-        std::fs::read(copy.join(".git").join("config")).unwrap(),
-        std::fs::read(copy.join(".gitmodules")).unwrap(),
+        text(copy.join(".git").join("config")),
+        text(copy.join(".gitmodules")),
         run(copy, &["ls-files", "--stage"]),
         copy.join("libs").join("extra").exists(),
         copy.join(".git").join("modules").join("libs").join("extra").exists(),
@@ -467,7 +468,7 @@ fn a_failed_add_takes_back_exactly_what_it_made() {
     assert!(format!("{error:#}").contains("index.lock"), "{error:#}");
     assert!(ours.join(".git").join("index.lock").exists(), "the other writer's lock was removed");
     std::fs::remove_file(ours.join(".git").join("index.lock")).unwrap();
-    assert_eq!(snapshot(&ours), before, "the failed add left something");
+    assert_eq!(snapshot(&ours), before, "the failed add left something: {error:#}");
     assert!(!ours.join("libs").join("extra").exists());
     // and the add works once the lock is gone
     git.add_submodule(&location(&git, &ours), &inner, "libs/extra", None, None, &Cancel::new()).unwrap();

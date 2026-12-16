@@ -202,6 +202,10 @@ impl Git {
                 if wrote_url {
                     let _ = set_config(self, Some(checkout), ConfigScope::Local, &url_key, None);
                 }
+                // `git config --unset` leaves the section's header behind; the repository had none before this call
+                if !had_url && !had_active {
+                    remove_empty_section(&repo.commondir().join("config"), name);
+                }
                 let _ = match &previous_modules {
                     Some(bytes) => std::fs::write(&modules_file, bytes),
                     None => std::fs::remove_file(&modules_file),
@@ -210,4 +214,22 @@ impl Git {
             }
         }
     }
+}
+
+/// Removes the header `[submodule "<name>"]` of `config` when no setting is left under it (the header an unset leaves).
+fn remove_empty_section(config: &Path, name: &str) {
+    let Ok(bytes) = std::fs::read(config) else { return };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let header = format!("[submodule \"{name}\"]");
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let Some(at) = lines.iter().position(|line| line.trim_end_matches(['\r', '\n']) == header) else { return };
+    let end = lines[at + 1..]
+        .iter()
+        .position(|line| line.trim_start().starts_with('['))
+        .map_or(lines.len(), |offset| at + 1 + offset);
+    if lines[at + 1..end].iter().any(|line| !line.trim().is_empty()) {
+        return;
+    }
+    let kept: String = lines[..at].iter().chain(lines[end..].iter()).copied().collect();
+    let _ = std::fs::write(config, kept);
 }

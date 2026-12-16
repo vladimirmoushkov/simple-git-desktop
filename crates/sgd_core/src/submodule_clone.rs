@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Created {
     files: Vec<PathBuf>,
     dirs: Vec<PathBuf>,
+    /// Folders this call moved into place whole: everything in them is ours, also what was written there afterwards (the
+    /// repository's index, its logs).
+    trees: Vec<PathBuf>,
 }
 
 /// `remove_file` removes a read-only file by itself (Windows 10 and later). The attribute is never cleared first: the file
@@ -76,6 +79,7 @@ impl Created {
             }
         }
         self.dirs.push(root.to_path_buf());
+        self.trees.push(root.to_path_buf());
         walk(root, self);
     }
 
@@ -109,6 +113,13 @@ impl Created {
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 left.insert(file.display().to_string());
+            }
+        }
+        // what was written into a repository folder after it was moved in: the whole tree goes, the link-free way (a link
+        // inside is removed itself, never followed)
+        for tree in self.trees.iter().rev() {
+            if !through_a_link(tree) && !is_link(tree) {
+                let _ = std::fs::remove_dir_all(tree);
             }
         }
         let mut dirs = self.dirs;

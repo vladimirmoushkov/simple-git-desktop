@@ -343,8 +343,42 @@ impl Git {
 
     /// `git worktree remove`. C#: `RemoveWorktreeAsync`.
     pub fn remove_worktree(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<()> {
-        let args = strings(&["worktree", "remove", "--", &linked_path(worktree)?]);
+        self.remove_worktree_with(location, worktree, 0)
+    }
+
+    /// `git worktree remove` with `--force` given `force` times (0, 1: a worktree with changes or submodules, 2: also
+    /// a locked one). The app asks for 0 only: it explains a worktree with changes instead.
+    pub fn remove_worktree_with(&self, location: &RepositoryLocation, worktree: &Worktree, force: u8) -> Result<()> {
+        let path = linked_path(worktree)?;
+        if self.is_native() {
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                let from = self.checkout_outside(location, worktree)?;
+                self.release_readers(location);
+                crate::native_worktree_remove::remove(self, &from, worktree, force)
+            });
+        }
+        let mut args = strings(&["worktree", "remove"]);
+        for _ in 0..force.min(2) {
+            args.push("--force".to_string());
+        }
+        args.push("--".to_string());
+        args.push(path);
         self.relocate_worktree(location, worktree, &args, true)
+    }
+
+    /// The checkout a removal runs from: the open one, unless it is the worktree itself (then another one that is
+    /// present, as `relocate_worktree` picks it).
+    fn checkout_outside(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<RepositoryLocation> {
+        if !same_text(&text(location.command_directory()), &text(&worktree.path)) {
+            return Ok(location.clone());
+        }
+        let other = self
+            .worktrees(location)?
+            .into_iter()
+            .find(|candidate| candidate.path != worktree.path && !candidate.is_prunable && candidate.path.is_dir())
+            .map(|candidate| candidate.path)
+            .ok_or_else(|| git_error("Open another checkout before moving or removing this worktree.", -1))?;
+        self.open(&other)
     }
 
     /// C#: `RelocateWorktreeAsync`: a move or removal runs from another checkout when the open one is the worktree

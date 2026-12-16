@@ -43,7 +43,7 @@ fn io_fatal(error: &std::io::Error) -> anyhow::Error {
 }
 
 /// The folder as Git writes it into its own files: resolved, `/` as the separator, no verbatim prefix.
-fn real_text(path: &Path) -> String {
+pub(crate) fn real_text(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| resolve_existing_prefix(path));
     let text = resolved.to_string_lossy().into_owned();
     let text = match text.strip_prefix(r"\\?\UNC\") {
@@ -71,20 +71,20 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
     full
 }
 
-fn same_place(left: &str, right: &str, ignorecase: bool) -> bool {
+pub(crate) fn same_place(left: &str, right: &str, ignorecase: bool) -> bool {
     if ignorecase { left.to_lowercase() == right.to_lowercase() } else { left == right }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // the repository's side
 
-struct Context {
-    repo: Repository,
-    common: PathBuf,
-    ignorecase: bool,
+pub(crate) struct Context {
+    pub(crate) repo: Repository,
+    pub(crate) common: PathBuf,
+    pub(crate) ignorecase: bool,
 }
 
-fn context(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<Context> {
+pub(crate) fn context(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<Context> {
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(operation, reason.reason().to_string()));
     }
@@ -100,13 +100,13 @@ fn context(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<
 }
 
 /// One registered worktree: its admin folder, the folder it says it is at, and whether it is the main one.
-struct Registered {
-    admin: PathBuf,
-    path: String,
-    main: bool,
+pub(crate) struct Registered {
+    pub(crate) admin: PathBuf,
+    pub(crate) path: String,
+    pub(crate) main: bool,
 }
 
-fn registered(ctx: &Context) -> Vec<Registered> {
+pub(crate) fn registered(ctx: &Context) -> Vec<Registered> {
     let main_path = ctx.common.parent().map(real_text).unwrap_or_default();
     let mut found = vec![Registered { admin: ctx.common.clone(), path: main_path, main: true }];
     if let Ok(entries) = std::fs::read_dir(ctx.common.join("worktrees")) {
@@ -122,12 +122,12 @@ fn registered(ctx: &Context) -> Vec<Registered> {
     found
 }
 
-fn find<'a>(ctx: &Context, all: &'a [Registered], arg: &str) -> Option<&'a Registered> {
+pub(crate) fn find<'a>(ctx: &Context, all: &'a [Registered], arg: &str) -> Option<&'a Registered> {
     let wanted = real_text(Path::new(arg));
     all.iter().find(|r| same_place(&real_text(Path::new(&r.path)), &wanted, ctx.ignorecase))
 }
 
-fn lock_reason(admin: &Path) -> Option<String> {
+pub(crate) fn lock_reason(admin: &Path) -> Option<String> {
     let bytes = std::fs::read(admin.join("locked")).ok()?;
     Some(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string())
 }
@@ -283,7 +283,7 @@ pub(crate) fn relocate(
     Ok(())
 }
 
-fn clean_os(error: &std::io::Error) -> String {
+pub(crate) fn clean_os(error: &std::io::Error) -> String {
     let text = error.to_string();
     // "No such file or directory (os error 2)" -> Git's strerror text
     text.split(" (os error").next().unwrap_or(&text).to_string()
@@ -294,7 +294,7 @@ fn clean_os(error: &std::io::Error) -> String {
 /// Git looks at `<admin>/modules` first (the Git directories of the submodules, kept after a deinitialisation too), then
 /// at the index. An index that is there but that this engine cannot read does not say "no submodules": the move is
 /// refused, with nothing changed. No index at all has none.
-fn refuse_submodules(admin: &Path, folder: &Path, operation: &str) -> Result<()> {
+pub(crate) fn refuse_submodules(admin: &Path, folder: &Path, operation: &str) -> Result<()> {
     const MESSAGE: &str = "fatal: working trees containing submodules cannot be moved or removed";
     if admin.join("modules").is_dir() {
         return Err(git_error(MESSAGE, 128));
@@ -756,7 +756,29 @@ fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change]) -> Resul
         }
     }
     let index = git2::Index::new().map_err(|e| crate::native_write::fatal(&e))?;
-    guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
+    refuse_filtered_add(git, repo, &index, changes)
+}
+
+/// The files a new worktree writes are converted by the rules of the target (read the way checkout reads them: the
+/// index being built first, then the working file); any naming a conversion, or any attribute that cannot be read,
+/// refuses the add. (Formerly `guards::refuse_filtered_switch`, which the switch no longer uses.)
+fn refuse_filtered_add(git: &Git, repo: &Repository, index: &git2::Index, changes: &[Change]) -> Result<()> {
+    use crate::native_patch::attributes::ReadOrder;
+    use crate::native_write::guards::{FilterCheck, IndexView, refuse_named};
+    let regular = |entry: Option<(Oid, u32)>| entry.is_some_and(|(_, mode)| mode & 0o170000 == 0o100000);
+    let written = FilterCheck::new(git, repo, ADD, ReadOrder::IndexThenFile)?;
+    let after = IndexView::after_switch(repo, index, changes);
+    let mut found = Vec::new();
+    for change in changes.iter().filter(|change| regular(change.new)) {
+        let resolved = written.resolve(&change.path, &after).map_err(|d| crate::native_write::guards::undecided(ADD, &d))?;
+        if ["filter", "working-tree-encoding"]
+            .iter()
+            .any(|name| matches!(resolved.get(name), crate::native_patch::attributes::Setting::Value(_)))
+        {
+            found.push(change.path.clone());
+        }
+    }
+    refuse_named(ADD, &found)
 }
 
 /// `branch.autoSetupMerge`: what the new branch follows when it starts at a remote-tracking branch.

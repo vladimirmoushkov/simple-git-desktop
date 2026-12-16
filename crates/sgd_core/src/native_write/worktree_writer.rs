@@ -123,10 +123,9 @@ impl Token {
         if index.has_conflicts() {
             return false;
         }
-        self.0
-            .prints
-            .iter()
-            .all(|(path, print)| index.get_path(Path::new(path), 0).map(|entry| print_of(&entry)) == *print)
+        self.0.prints.iter().all(|(path, print)| {
+            super::checkout_guards::exact_entry(index, path).map(|entry| print_of(&entry)) == *print
+        })
     }
 
     /// The paths the move writes or removes.
@@ -237,6 +236,9 @@ fn clear_readonly(path: &Path) {
 #[cfg(not(windows))]
 fn clear_readonly(_: &Path) {}
 
+/// What `can_replace` says when another program holds the file open: the one answer that is not a refusal of rights.
+pub(super) const HELD_OPEN: &str = "another program holds it open";
+
 /// Whether the file at `path` can be removed or replaced now. On Windows that is opening it with delete access, which
 /// fails while another program holds it open without sharing delete. Elsewhere a held file is no obstacle.
 pub(super) fn can_replace(path: &Path) -> Result<(), String> {
@@ -254,9 +256,7 @@ pub(super) fn can_replace(path: &Path) -> Result<(), String> {
             .open(path)
         {
             Ok(_) => Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
-                Err("another program holds it open".to_string())
-            }
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => Err(HELD_OPEN.to_string()),
             // a read-only file is made writable just before it is replaced
             Err(error)
                 if error.raw_os_error() == Some(5)
@@ -265,6 +265,14 @@ pub(super) fn can_replace(path: &Path) -> Result<(), String> {
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // `CreateFile` also asks for SYNCHRONIZE and FILE_READ_ATTRIBUTES, which a file whose reading is denied
+            // denies (GENERIC_READ includes them), though deleting it needs DELETE alone: the same question is put
+            // to the system as a delete puts it
+            Err(error) if error.raw_os_error() == Some(5) => match open_for_delete_only(path) {
+                Some(Ok(())) => Ok(()),
+                Some(Err(HELD)) => Err(HELD_OPEN.to_string()),
+                Some(Err(_)) | None => Err(error.to_string()),
+            },
             Err(error) => Err(error.to_string()),
         }
     }
@@ -273,6 +281,78 @@ pub(super) fn can_replace(path: &Path) -> Result<(), String> {
         let _ = path;
         Ok(())
     }
+}
+
+/// Opens `path` with DELETE access alone (no SYNCHRONIZE, no FILE_READ_ATTRIBUTES), without following a link, as the
+/// system's own delete does. `Some(Ok)` it could be deleted now, `Some(Err(HELD))` another program holds it open,
+/// `Some(Err(DENIED))` the rights say no, `None` the question could not be put (a name that is not a plain path).
+#[cfg(windows)]
+const HELD: u32 = 0xC000_0043;
+#[cfg(windows)]
+fn open_for_delete_only(path: &Path) -> Option<Result<(), u32>> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root: *mut c_void,
+        name: *mut UnicodeString,
+        attributes: u32,
+        descriptor: *mut c_void,
+        quality: *mut c_void,
+    }
+    #[repr(C)]
+    struct IoStatus {
+        status: isize,
+        information: usize,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtOpenFile(
+            handle: *mut *mut c_void,
+            access: u32,
+            attributes: *mut ObjectAttributes,
+            status: *mut IoStatus,
+            share: u32,
+            options: u32,
+        ) -> i32;
+        fn NtClose(handle: *mut c_void) -> i32;
+    }
+    const DELETE: u32 = 0x0001_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const CASE_INSENSITIVE: u32 = 0x40;
+    let full = std::path::absolute(path).ok()?;
+    let text = full.to_str()?;
+    if text.starts_with("\\\\") {
+        return None;
+    }
+    let mut wide: Vec<u16> = std::ffi::OsString::from(format!("\\??\\{text}")).encode_wide().collect();
+    let bytes = u16::try_from(wide.len() * 2).ok()?;
+    let mut name = UnicodeString { length: bytes, maximum: bytes, buffer: wide.as_mut_ptr() };
+    let mut attributes = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root: std::ptr::null_mut(),
+        name: &mut name,
+        attributes: CASE_INSENSITIVE,
+        descriptor: std::ptr::null_mut(),
+        quality: std::ptr::null_mut(),
+    };
+    let mut status = IoStatus { status: 0, information: 0 };
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    // SAFETY: every pointer is to a live local; the handle, if one is returned, is closed before returning.
+    let answer = unsafe { NtOpenFile(&mut handle, DELETE, &mut attributes, &mut status, 7, OPEN_REPARSE_POINT) };
+    if answer >= 0 {
+        // SAFETY: `handle` was just returned by `NtOpenFile`.
+        unsafe { NtClose(handle) };
+        return Some(Ok(()));
+    }
+    Some(Err(answer as u32))
 }
 
 // ------------------------------------------------------------------------------------- temporary files, dead owners
@@ -354,9 +434,23 @@ pub(super) fn load_record(git_dir: &Path) -> HashMap<String, (Oid, u32)> {
     out
 }
 
+/// The process that wrote the record and when it was saved: what tells a later try that the locks it finds are those
+/// of a switch that was killed.
+pub(super) fn record_owner(git_dir: &Path) -> Option<(u32, std::time::SystemTime)> {
+    let path = git_dir.join(RECORD);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut lines = text.lines();
+    if lines.next() != Some("sgd-written 1") {
+        return None;
+    }
+    let pid: u32 = lines.next()?.strip_prefix("owner ")?.trim().parse().ok()?;
+    Some((pid, std::fs::metadata(&path).ok()?.modified().ok()?))
+}
+
 /// Every path of the move that has a target is in it, those an earlier try wrote too: a third try must still know them.
 fn save_record(git_dir: &Path, jobs: &[&Job]) -> std::io::Result<()> {
-    let mut text = String::from("sgd-written 1\n");
+    // the owner's process id: a later try can tell the locks of a switch that was killed from somebody else's
+    let mut text = format!("sgd-written 1\nowner {}\n", std::process::id());
     for job in jobs {
         if let Some((id, mode)) = job.new
             && !job.path.contains(['\n', '\r'])
@@ -655,6 +749,68 @@ pub(super) fn link_kind(target: &str, base: &Path, is_folder: impl Fn(&Path) -> 
     if is_folder(&base.join(&text)) { LinkAs::Folder } else { LinkAs::File }
 }
 
+/// Whether `path` is a folder, found out one part at a time with `symlink_metadata`: a link on the way is followed only
+/// when its own target is relative (then its target is walked the same way, at most 40 links in all); a link whose
+/// target is absolute, rooted, has a drive or is a network path ends the question with "no", without a look at it. So a
+/// chain of links in the checkout can never lead Windows to a network share, which `Path::is_dir` would contact.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn folder_without_following_outside(path: &Path) -> bool {
+    use std::path::Component;
+    let mut pending: Vec<std::ffi::OsString> = Vec::new();
+    let mut resolved = std::path::PathBuf::new();
+    let mut parts = path.components();
+    for part in parts.by_ref() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => resolved.push(part.as_os_str()),
+            _ => {
+                pending.push(part.as_os_str().to_os_string());
+                break;
+            }
+        }
+    }
+    let mut rest: Vec<std::ffi::OsString> = parts.map(|part| part.as_os_str().to_os_string()).collect();
+    rest.reverse();
+    pending.reverse();
+    rest.extend(pending);
+    let mut links = 0;
+    let mut was_folder = true;
+    while let Some(name) = rest.pop() {
+        if name == "." {
+            continue;
+        }
+        if name == ".." {
+            if !resolved.pop() {
+                return false;
+            }
+            was_folder = true;
+            continue;
+        }
+        if !was_folder {
+            return false;
+        }
+        let next = resolved.join(&name);
+        let Ok(meta) = std::fs::symlink_metadata(&next) else { return false };
+        if is_link(&meta, &next) {
+            links += 1;
+            if links > 40 {
+                return false;
+            }
+            let Ok(target) = std::fs::read_link(&next) else { return false };
+            let text = target.to_string_lossy().replace('/', "\\");
+            if target.has_root() || target.is_absolute() || text.starts_with('\\') || text.contains(':') {
+                return false;
+            }
+            for piece in target.components().rev() {
+                rest.push(piece.as_os_str().to_os_string());
+            }
+            continue;
+        }
+        was_folder = meta.is_dir();
+        resolved = next;
+    }
+    was_folder
+}
+
 fn make_link(target_text: &[u8], temporary: &Path, symlinks: bool) -> std::io::Result<std::fs::Metadata> {
     if symlinks {
         let text = std::str::from_utf8(target_text)
@@ -666,7 +822,7 @@ fn make_link(target_text: &[u8], temporary: &Path, symlinks: bool) -> std::io::R
             // Windows resolves a link's target only with backslashes in it; Git writes it that way too
             let text_here = text.replace('/', "\\");
             let base = temporary.parent().unwrap_or(Path::new(""));
-            match link_kind(text, base, |target| target.is_dir()) {
+            match link_kind(text, base, folder_without_following_outside) {
                 LinkAs::Folder => std::os::windows::fs::symlink_dir(&text_here, temporary)?,
                 LinkAs::File => std::os::windows::fs::symlink_file(&text_here, temporary)?,
             }
@@ -757,7 +913,7 @@ pub(super) fn parallel_with<T: Sync, R: Send, S>(
 // -------------------------------------------------------------------------------------------------------- apply
 
 /// Files above this size are written one at a time.
-const LARGE_FILE: u64 = 16 * 1024 * 1024;
+pub(super) const LARGE_FILE: u64 = 16 * 1024 * 1024;
 
 /// The path `target` names when read from the folder of the link at `link` (both with `/`), without `.` and `..`.
 fn resolve_link(link: &str, target: &str) -> String {
@@ -986,7 +1142,8 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
     let old_skip: HashMap<&str, ()> = writes
         .iter()
         .filter(|job| {
-            index.get_path(Path::new(&job.path), 0).is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
+            super::checkout_guards::exact_entry(index, &job.path)
+                .is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
         })
         .map(|job| (job.path.as_str(), ()))
         .collect();
@@ -1036,6 +1193,46 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chain_of_links_is_followed_inside_the_checkout_and_never_to_an_absolute_target() {
+        let root = std::env::temp_dir().join(format!("sgd-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real/inner")).unwrap();
+        std::fs::write(root.join("file.txt"), "x").unwrap();
+        // links need rights some accounts lack; the plain cases below do not
+        assert!(folder_without_following_outside(&root.join("real/inner")));
+        assert!(folder_without_following_outside(&root.join("real/../real/inner")));
+        assert!(!folder_without_following_outside(&root.join("file.txt")));
+        assert!(!folder_without_following_outside(&root.join("file.txt/below")));
+        assert!(!folder_without_following_outside(&root.join("nothing")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("real", root.join("a")).unwrap();
+            symlink("a", root.join("b")).unwrap();
+            symlink("real/inner", root.join("c")).unwrap();
+            symlink(root.join("real"), root.join("abs")).unwrap();
+            symlink("loop2", root.join("loop1")).unwrap();
+            symlink("loop1", root.join("loop2")).unwrap();
+            assert!(folder_without_following_outside(&root.join("b")));
+            assert!(folder_without_following_outside(&root.join("b/inner")));
+            assert!(folder_without_following_outside(&root.join("c")));
+            assert!(!folder_without_following_outside(&root.join("abs")), "an absolute target is not followed");
+            assert!(!folder_without_following_outside(&root.join("loop1")), "a loop ends");
+        }
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir("real", root.join("a")).is_ok() {
+            std::os::windows::fs::symlink_dir("a", root.join("b")).unwrap();
+            std::os::windows::fs::symlink_dir(root.join("real"), root.join("abs")).unwrap();
+            std::os::windows::fs::symlink_dir("\\\\server\\share\\x", root.join("net")).unwrap();
+            assert!(folder_without_following_outside(&root.join("b")));
+            assert!(folder_without_following_outside(&root.join("b/inner")));
+            assert!(!folder_without_following_outside(&root.join("abs")), "an absolute target is not followed");
+            assert!(!folder_without_following_outside(&root.join("net")), "a network target is not followed");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_link_is_a_folder_link_only_when_a_relative_target_is_a_folder() {

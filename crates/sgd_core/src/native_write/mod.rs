@@ -125,10 +125,12 @@ pub struct LockHeld {
 
 impl std::fmt::Display for LockHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // two locks are named together ("HEAD.lock and index.lock")
+        let (verb, what) = if self.lock.contains(" and ") { ("exist", "those files") } else { ("exists", "that file") };
         write!(
             f,
-            "Another program is using this repository, so the {} was not done and nothing was changed ({} exists). \
-             Try again in a moment. If no Git program is running, remove that file.",
+            "Another program is using this repository, so the {} was not done and nothing was changed ({} {verb}). \
+             Try again in a moment. If no Git program is running, remove {what}.",
             self.operation, self.lock
         )
     }

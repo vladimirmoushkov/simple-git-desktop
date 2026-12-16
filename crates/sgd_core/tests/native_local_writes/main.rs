@@ -35,6 +35,7 @@ mod g2fix2_failures;
 mod g2fix2_worktree;
 mod g2fix3_notes;
 mod g2fix3_writer;
+mod g2fix4;
 mod hooks;
 mod init;
 mod t5d_commit_pick;

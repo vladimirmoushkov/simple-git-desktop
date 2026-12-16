@@ -71,6 +71,17 @@ pub fn would_be_overwritten_with(paths: &[String], verb: &str, advice: &str) -> 
     )
 }
 
+/// The stage-0 entry of exactly this path. With `core.ignorecase` libgit2's `get_path` finds `K.log` when the index
+/// holds `k.log`, which is another path to Git's checkout (a capitals-only rename is a removal and an addition); a
+/// different spelling found is looked for again among all entries, which only happens for such names.
+pub fn exact_entry(index: &Index, path: &str) -> Option<git2::IndexEntry> {
+    let found = index.get_path(Path::new(path), 0)?;
+    if found.path == path.as_bytes() {
+        return Some(found);
+    }
+    index.iter().find(|entry| (entry.flags >> 12) & 3 == 0 && entry.path == path.as_bytes())
+}
+
 /// Git's wording for a switch that would lose local changes.
 pub fn would_be_overwritten(paths: &[String]) -> anyhow::Error {
     would_be_overwritten_with(paths, "checkout", "Please commit your changes or stash them before you switch branches.")
@@ -90,7 +101,7 @@ pub fn refuse_unmerged(index: &Index) -> Result<()> {
 pub fn refuse_staged_changes(index: &Index, changes: &[Change]) -> Result<()> {
     let mut found = Vec::new();
     for change in changes {
-        let staged = index.get_path(Path::new(&change.path), 0).map(|entry| (entry.id, entry.mode));
+        let staged = exact_entry(index, &change.path).map(|entry| (entry.id, entry.mode));
         if staged == change.old || staged == change.new {
             continue;
         }
@@ -112,7 +123,7 @@ pub fn refuse_submodule_removal(workdir: &Path, operation: &str, changes: &[Chan
         let folder = workdir.join(&change.path);
         let has_content = match std::fs::read_dir(&folder) {
             Ok(mut entries) => entries.next().is_some(),
-            Err(_) => folder.exists(),
+            Err(_) => std::fs::symlink_metadata(&folder).is_ok(),
         };
         if has_content {
             held.push(change.path.clone());

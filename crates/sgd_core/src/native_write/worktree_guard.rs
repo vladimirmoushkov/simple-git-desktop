@@ -64,6 +64,9 @@ const STAGED_SWAP: &str = "a staged change lies where a folder becomes a file (o
 const SHAPE: &str = "what is on the disk is not the kind of thing the repository has at that path";
 const UNREADABLE: &str = "a folder or file could not be read, so what it holds is unknown";
 const HELD: &str = "a file that will be replaced or removed is held open by another program";
+const UNDECIDED: &str = "it cannot be told whether an ignore rule matches these, and this engine does not guess";
+const BLOCKED: &str = "a file that will be replaced or removed cannot be replaced by this engine";
+const TOO_LONG: &str = "Filename too long: a path is longer than Windows allows (core.longpaths is not on)";
 const MISSING: &str = "an object the move needs is not in the repository";
 
 /// The words of Git's refusals, which differ by operation.
@@ -108,6 +111,10 @@ struct Found {
     gone_swap: Vec<String>,
     staged_swap: Vec<String>,
     unreadable: Vec<String>,
+    undecided: Vec<String>,
+    /// Untracked folders (embedded repositories) the move would replace by a file: Git's "directories would lose
+    /// untracked files in them".
+    untracked_dirs: Vec<String>,
     /// Tracked, changed on the disk: Git's "local changes ... would be overwritten".
     modified: Vec<String>,
     /// Untracked, in the way: Git's "untracked working tree files would be overwritten".
@@ -126,6 +133,8 @@ impl Found {
             && self.gone_swap.is_empty()
             && self.staged_swap.is_empty()
             && self.unreadable.is_empty()
+            && self.undecided.is_empty()
+            && self.untracked_dirs.is_empty()
             && self.modified.is_empty()
             && self.untracked.is_empty()
     }
@@ -140,7 +149,8 @@ impl Found {
             && self.swap.is_empty()
             && self.gone_swap.is_empty()
             && self.staged_swap.is_empty()
-            && self.unreadable.is_empty())
+            && self.unreadable.is_empty()
+            && self.undecided.is_empty())
     }
 }
 
@@ -195,8 +205,8 @@ enum Look {
     OtherSpelling,
     /// The same, and the entry differs only in ASCII capitals: this is the name the disk has (relative path).
     CaseOnly(String),
-    /// A part above is a link or reparse point.
-    Linked,
+    /// A part above is a link or reparse point; its path.
+    Linked(String),
     /// A part above is a file where a folder would be needed; its path.
     FileAbove(String),
     /// A folder could not be read.
@@ -315,7 +325,7 @@ impl<'a> Disk<'a> {
                 }
             };
             match known {
-                Part::Linked => return Look::Linked,
+                Part::Linked => return Look::Linked(parts[..=at].join("/")),
                 Part::File => return Look::FileAbove(parts[..=at].join("/")),
                 Part::Dir => current = next,
             }
@@ -371,7 +381,7 @@ fn uncovered_below(
             }
         };
         if meta.is_dir() && !writer::is_link(&meta, &entry.path()) {
-            if entry.path().join(".git").exists() {
+            if std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
                 out.push((path, true));
             } else {
                 uncovered_below(&entry.path(), &path, covered, out, unreadable);
@@ -482,6 +492,15 @@ fn content_id(
         };
         return Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());
     }
+    // A file that nothing converts is hashed as it is read, in pieces: no memory for it, whatever its size.
+    if plan.crlf == crate::native_patch::convert::Crlf::Binary && !plan.ident {
+        return Oid::hash_file(git2::ObjectType::Blob, &full).map_err(|e| e.message().to_string());
+    }
+    // A converted file is read whole; the large ones one at a time, so that eight workers never hold eight of them.
+    let _one_large_at_a_time = std::fs::symlink_metadata(&full)
+        .ok()
+        .filter(|meta| meta.len() > writer::LARGE_FILE)
+        .map(|_| LARGE_READS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
     let mut quiet = *converter;
     quiet.safecrlf = crate::native_patch::convert::SafeCrlf::Off;
@@ -492,6 +511,9 @@ fn content_id(
     let converted = quiet.to_git(plan, path, bytes, &mut from_index).map_err(|stopped| format!("{stopped:?}"))?;
     Oid::hash_object(git2::ObjectType::Blob, &converted).map_err(|e| e.message().to_string())
 }
+
+/// Held while a file over the writer's size limit is read into memory for the comparison.
+static LARGE_READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the move writes for `id`: the blob through the converter, or a link's target.
 fn expected_bytes(repo: &Repository, converter: &Converter, plan: Plan, id: Oid, mode: u32) -> Option<Vec<u8>> {
@@ -510,7 +532,26 @@ fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode:
     {
         return target.to_string_lossy().replace('\\', "/").as_bytes() == expected;
     }
-    std::fs::read(&full).is_ok_and(|content| content == expected)
+    // compared as it is read: a large file is never held whole
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(&full) else { return false };
+    if file.metadata().map_or(true, |meta| meta.len() != expected.len() as u64) {
+        return false;
+    }
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut at = 0usize;
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return at == expected.len(),
+            Ok(count) => {
+                if at + count > expected.len() || buffer[..count] != expected[at..at + count] {
+                    return false;
+                }
+                at += count;
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Proves the move of `request.changes` safe under `index` (the caller's locked copy) of `repo`, or refuses, and
@@ -528,9 +569,14 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     // Git itself would not write (a `..` part, `.git` in any spelling) or that this system cannot hold refuses the
     // move. libgit2's checkout did this for us; the writer of this engine does not use it.
     let mut named: Vec<String> = Vec::new();
+    // `core.protectNTFS` and `core.protectHFS` as Git reads them, over each system's default
+    let protect = repo
+        .config()
+        .map(|config| path_rules::Protect::from_config(&config, System::here()))
+        .unwrap_or(path_rules::Protect::default_for(System::here()));
     for change in changes {
         for side in [change.old, change.new].into_iter().flatten() {
-            if let Some(problem) = path_rules::refuse_path(&change.path, side.1, System::here()) {
+            if let Some(problem) = path_rules::refuse_path_with(&change.path, side.1, System::here(), protect) {
                 named.push(format!("{} ({problem})", change.path.escape_debug()));
                 break;
             }
@@ -544,6 +590,29 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     }
     let settings = Settings::read(repo);
     let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|e| super::fatal(&e))?;
+    // Windows cannot create a long path unless `core.longpaths` is on: Git for Windows stops there ("Filename too
+    // long"), so this refuses before a file is written
+    {
+        let longpaths = config.get_bool("core.longpaths").unwrap_or(false);
+        let base = workdir.to_string_lossy();
+        let base_len = base.trim_end_matches(['/', '\\']).encode_utf16().count();
+        let long: Vec<String> = changes
+            .iter()
+            .filter(|c| matches!(c.new, Some((_, mode)) if mode != GITLINK))
+            .filter(|c| path_rules::too_long_for(base_len, &c.path, System::here(), longpaths))
+            .map(|c| c.path.clone())
+            .collect();
+        if !long.is_empty() {
+            return Err(unsupported_error(
+                operation.to_string(),
+                format!(
+                    "{}: {}; nothing was changed. Git needs core.longpaths for these as well",
+                    TOO_LONG,
+                    shown(&long)
+                ),
+            ));
+        }
+    }
     let converter = Converter::from_config(&config)
         .map_err(|reason| unsupported_error(operation.to_string(), format!("{reason}; nothing was changed")))?;
     // the checks that need no look at the disk
@@ -598,7 +667,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     for change in changes {
         let path = change.path.as_str();
         // rule 3, first half: the index already has the target's entry
-        let staged = index.get_path(Path::new(path), 0).map(|entry| (entry.id, entry.mode));
+        let staged = checkout_guards::exact_entry(index, path).map(|entry| (entry.id, entry.mode));
         if change.new.is_some() && staged == change.new {
             continue;
         }
@@ -619,11 +688,19 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         // a folder that becomes a file, or a file that becomes a folder, at a name an ignore rule matches
         let turns = (change.old.is_none() && change.new.is_some() && folders_leaving.contains(path))
             || (change.new.is_none() && change.old.is_some() && folders_arriving.contains(path));
-        // an error counts as ignored, which refuses
-        let libgit2_ignores = |name: &str| repo.is_path_ignored(name).unwrap_or(true);
-        if turns && (libgit2_ignores(path) || libgit2_ignores(&format!("{path}/"))) {
-            found.swap.push(path.to_string());
-            continue;
+        if turns {
+            // an answer that is an error is no answer: it is said so, not called "ignored"
+            match (repo.is_path_ignored(path), repo.is_path_ignored(format!("{path}/"))) {
+                (Err(_), _) | (_, Err(_)) => {
+                    found.undecided.push(path.to_string());
+                    continue;
+                }
+                (Ok(a), Ok(b)) if a || b => {
+                    found.swap.push(path.to_string());
+                    continue;
+                }
+                _ => {}
+            }
         }
         // rules 1 and 5, and what is on the disk
         let seen = match disk.look(path) {
@@ -652,9 +729,15 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                 }
                 None
             }
-            Look::Linked => {
-                found.linked.push(path.to_string());
-                continue;
+            Look::Linked(link) => {
+                // a link the move itself removes (a link that becomes a folder) goes first, as a file above does: its
+                // own job judges it, and the removal takes only the link, never what it points to
+                if change.new.is_some() && removed_only.contains(link.as_str()) {
+                    None
+                } else {
+                    found.linked.push(path.to_string());
+                    continue;
+                }
             }
             Look::FileAbove(file) => {
                 // a file where a folder is needed: fine when the move removes that file (rule 2 judges it), and a
@@ -759,6 +842,9 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                         listed.into_iter().map(|(p, _)| p).collect()
                     });
                 }
+            } else if std::fs::symlink_metadata(workdir.join(path).join(".git")).is_ok() {
+                // an untracked folder that is a repository of its own: somebody's work, listed as the folder
+                found.untracked_dirs.push(path.to_string());
             } else {
                 let mut listed = Vec::new();
                 uncovered_below(&workdir.join(path), path, &removed, &mut listed, &mut found.unreadable);
@@ -837,7 +923,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     let candidates: Vec<(usize, Entry)> = to_check
         .iter()
         .filter_map(|&at| {
-            let entry = index.get_path(Path::new(&jobs[at].path), 0)?;
+            let entry = checkout_guards::exact_entry(index, &jobs[at].path)?;
             Some((at, Entry::of(&entry)))
         })
         .collect();
@@ -972,10 +1058,19 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         .collect();
     let answers = parallel(&replaceable, &stop, |job| can_replace(&workdir.join(&job.path)));
     let mut held: Vec<String> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
     for (job, answer) in replaceable.iter().zip(answers) {
-        if let Some(Err(reason)) = answer {
-            held.push(format!("{} ({reason})", job.path));
+        match answer {
+            Some(Err(reason)) if reason == writer::HELD_OPEN => held.push(format!("{} ({reason})", job.path)),
+            Some(Err(reason)) => blocked.push(format!("{} ({reason})", job.path)),
+            _ => {}
         }
+    }
+    if !blocked.is_empty() {
+        return Err(unsupported_error(
+            operation.to_string(),
+            format!("{}: {}; nothing was changed", BLOCKED, shown(&blocked)),
+        ));
     }
     if !held.is_empty() {
         return Err(unsupported_error(
@@ -990,7 +1085,9 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
 
     let prints = changes
         .iter()
-        .map(|change| (change.path.clone(), index.get_path(Path::new(&change.path), 0).map(|entry| print_of(&entry))))
+        .map(|change| {
+            (change.path.clone(), checkout_guards::exact_entry(index, &change.path).map(|entry| print_of(&entry)))
+        })
         .collect();
     Ok(Token(Prepared { workdir: workdir.to_path_buf(), git_dir, settings, converter, jobs, prints }))
 }
@@ -1010,7 +1107,8 @@ fn refusal_with_ignore(request: &MoveRequest<'_>, mut found: Found) -> anyhow::E
         for (path, answer) in unknown.into_iter().zip(answers) {
             match answer {
                 IgnoreAnswer::NotIgnored => found.untracked.push(path),
-                IgnoreAnswer::Ignored | IgnoreAnswer::CannotTell(_) => found.ignored.push(path),
+                IgnoreAnswer::Ignored => found.ignored.push(path),
+                IgnoreAnswer::CannotTell(_) => found.undecided.push(path),
             }
         }
     }
@@ -1019,7 +1117,12 @@ fn refusal_with_ignore(request: &MoveRequest<'_>, mut found: Found) -> anyhow::E
 
 fn refusal(operation: &str, wording: &Wording, found: Found) -> anyhow::Error {
     let mut reasons: Vec<String> = Vec::new();
-    let list = |what: &str, paths: &[String]| format!("{what}: {}", shown(paths));
+    // each name once, in the order it was found
+    let list = |what: &str, paths: &[String]| {
+        let mut seen = HashSet::new();
+        let unique: Vec<String> = paths.iter().filter(|p| seen.insert(p.as_str())).cloned().collect();
+        format!("{what}: {}", shown(&unique))
+    };
     if !found.spelling.is_empty() {
         reasons.push(list(SPELLING, &found.spelling));
     }
@@ -1034,6 +1137,9 @@ fn refusal(operation: &str, wording: &Wording, found: Found) -> anyhow::Error {
     }
     if !found.ignored.is_empty() {
         reasons.push(list(IGNORED, &found.ignored));
+    }
+    if !found.undecided.is_empty() {
+        reasons.push(list(UNDECIDED, &found.undecided));
     }
     if !found.shape.is_empty() {
         reasons.push(list(SHAPE, &found.shape));
@@ -1056,5 +1162,28 @@ fn refusal(operation: &str, wording: &Wording, found: Found) -> anyhow::Error {
     let mut untracked = found.untracked;
     untracked.sort();
     untracked.dedup();
-    untracked_overwritten(&untracked, wording)
+    let mut folders = found.untracked_dirs;
+    folders.sort();
+    folders.dedup();
+    if folders.is_empty() {
+        return untracked_overwritten(&untracked, wording);
+    }
+    // Git's two messages in its order (the folders first), under one "Aborting"
+    let mut text = String::from("error: Updating the following directories would lose untracked files in them:\n");
+    for folder in &folders {
+        text.push_str(&format!("\t{folder}\n"));
+    }
+    if untracked.is_empty() {
+        text.push_str("\nAborting");
+    } else {
+        text.push_str(&format!(
+            "\nerror: The following untracked working tree files would be overwritten by {}:\n",
+            wording.verb
+        ));
+        for path in &untracked {
+            text.push_str(&format!("\t{path}\n"));
+        }
+        text.push_str(&format!("{}\nAborting", wording.move_advice));
+    }
+    git_error(text, 1)
 }

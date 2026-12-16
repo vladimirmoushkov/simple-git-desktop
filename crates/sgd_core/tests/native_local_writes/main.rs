@@ -8,6 +8,9 @@
 //!
 //! Evidence lines (`EVIDENCE|topic|...`) go to stdout and to `NATIVE_WRITE_EVIDENCE` when set.
 
+#[path = "../common/mod.rs"]
+#[allow(dead_code)]
+mod common;
 mod support;
 
 mod branches;

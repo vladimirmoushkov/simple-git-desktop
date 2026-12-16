@@ -89,7 +89,7 @@ impl Out {
 }
 
 pub fn git_try_env(dir: &Path, env: &[(String, String)], args: &[&str]) -> Out {
-    let mut command = Command::new("git");
+    let mut command = Command::new(super::common::git_executable());
     command
         .current_dir(dir)
         .args(args)

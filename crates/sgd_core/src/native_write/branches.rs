@@ -934,7 +934,7 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let settings = Settings::read(&repo);
     checkout_guards::refuse_case_collisions(&workdir, settings.ignorecase, &changes)?;
     // the proof, a first time before anything is announced or locked: a refusal here costs nothing
-    worktree_guard::prove(&repo, &repo.index().map_err(|e| super::fatal(&e))?, &changes, OP)?;
+    worktree_guard::prove(git, location, &repo, &repo.index().map_err(|e| super::fatal(&e))?, &changes, OP)?;
     cancel.check()?;
 
     // HEAD is locked first and checked: from here on nobody can move it, and a failure to move it later is not a surprise.
@@ -968,7 +968,7 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         return Err(stop(&mut hooks, error));
     }
     // and again under the index lock, directly before the checkout: this is the proof that counts
-    let proof = match worktree_guard::prove(&txn.repo, &txn.index, &changes, OP) {
+    let proof = match worktree_guard::prove(git, location, &txn.repo, &txn.index, &changes, OP) {
         Ok(proof) => proof,
         Err(error) => return Err(stop(&mut hooks, error)),
     };

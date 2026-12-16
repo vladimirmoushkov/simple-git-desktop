@@ -17,6 +17,9 @@
 //! `SGD_GEN_EXPECT_FAILURES=1` makes the test pass when it finds violations (it then prints them): used to show that
 //! the generator finds a known defect.
 
+#[path = "common/mod.rs"]
+#[allow(dead_code)]
+mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
@@ -250,7 +253,7 @@ fn mutate(tree: &Tree, rng: &mut Rng, counter: &mut Counter, gitlink: &str, allo
 // Git, in bulk
 
 fn git_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(common::git_executable());
     command
         .current_dir(dir)
         .args(args)

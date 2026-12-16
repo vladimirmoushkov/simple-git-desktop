@@ -28,6 +28,9 @@
 //! ignored content: the checkout removes tracked files and empty folders only, and Git leaves the folder as well.
 
 use super::checkout_guards::Change;
+use crate::Git;
+use crate::model::RepositoryLocation;
+use crate::native_ignore::IgnoreAnswer;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, Oid, Repository, Status};
@@ -59,6 +62,8 @@ struct Found {
     linked: Vec<String>,
     bytes: Vec<String>,
     ignored: Vec<String>,
+    /// Untracked or ignored: told apart at the end, by the ignore reader, for the wording only (both refuse).
+    unknown: Vec<String>,
     shape: Vec<String>,
     swap: Vec<String>,
     gone_swap: Vec<String>,
@@ -75,6 +80,7 @@ impl Found {
             && self.linked.is_empty()
             && self.bytes.is_empty()
             && self.ignored.is_empty()
+            && self.unknown.is_empty()
             && self.shape.is_empty()
             && self.swap.is_empty()
             && self.gone_swap.is_empty()
@@ -238,7 +244,14 @@ fn uncovered_below(folder: &Path, relative: &str, covered: &HashSet<&str>, out: 
 
 /// Proves the move of `changes` safe under the locked `index` of `repo`, or refuses. `verb` is "checkout" for Git's
 /// wording of untracked files in the way.
-pub fn prove(repo: &Repository, index: &Index, changes: &[Change], operation: &str) -> Result<Proof> {
+pub fn prove(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    index: &Index,
+    changes: &[Change],
+    operation: &str,
+) -> Result<Proof> {
     let workdir = repo.workdir().ok_or_else(|| {
         unsupported_error(
             operation.to_string(),
@@ -253,7 +266,6 @@ pub fn prove(repo: &Repository, index: &Index, changes: &[Change], operation: &s
         .filter(|c| matches!(c.old, Some((_, mode)) if mode != GITLINK))
         .map(|c| c.path.as_str())
         .collect();
-    let ignored = |path: &str| repo.is_path_ignored(path).unwrap_or(false);
     // the folders the move removes files from and adds files to: a name in both roles changes between file and folder
     let folders = |wanted: bool| -> HashSet<&str> {
         let mut set = HashSet::new();
@@ -325,11 +337,7 @@ pub fn prove(repo: &Repository, index: &Index, changes: &[Change], operation: &s
                 // a file where a folder is needed: fine when the move removes that file (rule 2 judges it), and a
                 // removal has nothing to write there
                 if change.new.is_some() && !removed.contains(file.as_str()) {
-                    if ignored(&file) {
-                        found.ignored.push(file);
-                    } else {
-                        found.untracked.push(file);
-                    }
+                    found.unknown.push(file);
                 }
                 continue;
             }
@@ -396,18 +404,10 @@ pub fn prove(repo: &Repository, index: &Index, changes: &[Change], operation: &s
             } else {
                 let mut listed = Vec::new();
                 uncovered_below(&workdir.join(path), path, &removed, &mut listed);
-                for entry in listed {
-                    if ignored(&entry) {
-                        found.ignored.push(entry);
-                    } else {
-                        found.untracked.push(entry);
-                    }
-                }
+                found.unknown.extend(listed);
             }
-        } else if ignored(path) && staged.is_none() {
-            found.ignored.push(path.to_string());
         } else if staged.is_none() {
-            found.untracked.push(path.to_string());
+            found.unknown.push(path.to_string());
         } else {
             // tracked in the index with something else than the target's entry: the staged-change guard's business
             found.modified.push(path.to_string());
@@ -415,6 +415,19 @@ pub fn prove(repo: &Repository, index: &Index, changes: &[Change], operation: &s
     }
     if found.is_empty() {
         return Ok(proof);
+    }
+    // Ignored against untracked is the ignore reader's answer (Git's own rules), used for the wording only: both
+    // refuse. A path it cannot judge counts as ignored, the refusal that says this engine does not do it.
+    if !found.unknown.is_empty() {
+        let unknown = std::mem::take(&mut found.unknown);
+        let asked: Vec<&str> = unknown.iter().map(String::as_str).collect();
+        let answers = git.paths_ignored(location, &asked);
+        for (path, answer) in unknown.into_iter().zip(answers) {
+            match answer {
+                IgnoreAnswer::NotIgnored => found.untracked.push(path),
+                IgnoreAnswer::Ignored | IgnoreAnswer::CannotTell(_) => found.ignored.push(path),
+            }
+        }
     }
     Err(refusal(operation, found))
 }

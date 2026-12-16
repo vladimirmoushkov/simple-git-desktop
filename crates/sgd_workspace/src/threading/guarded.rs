@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn a_plain_value_is_never_made_from_a_panic() {
-        assert_eq!(futures::executor::block_on(caught(async { true })).unwrap(), true);
+        assert!(futures::executor::block_on(caught(async { true })).unwrap());
         let panicked = futures::executor::block_on(caught(async {
             let empty: Vec<u8> = Vec::new();
             let first: u8 = *empty.first().expect("an empty list");

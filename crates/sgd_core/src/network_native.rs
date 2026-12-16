@@ -967,7 +967,7 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
         profile: Option<&GitAuthentication>,
-    ) -> Result<RepositoryLocation> {
+    ) -> Result<(RepositoryLocation, Vec<String>)> {
         cancel.check()?;
         self.config_context().activate().map_err(|reason| unsupported_error("clone", reason.reason().to_string()))?;
         let existed = path.try_exists()?;
@@ -1067,7 +1067,7 @@ impl Git {
         }
         outcome?;
 
-        let checkout = (|| -> Result<RepositoryLocation> {
+        let checkout = (|| -> Result<(RepositoryLocation, Vec<String>)> {
             let location = self.open(path)?;
             let repository =
                 Repository::open(path).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
@@ -1090,8 +1090,11 @@ impl Git {
                 repository
                     .checkout_head(Some(&mut options))
                     .map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
+                // Files with attributes libgit2 does not honour are written as Git writes them, or named for the notice
+                let notes = crate::network_clone_files::after_checkout(self, &repository);
+                return Ok((location, notes));
             }
-            Ok(location)
+            Ok((location, Vec::new()))
         })();
         checkout.map_err(|error| {
             git_error(format!("The repository was cloned to {} but checkout failed.\n\n{error}", path.display()), -1)

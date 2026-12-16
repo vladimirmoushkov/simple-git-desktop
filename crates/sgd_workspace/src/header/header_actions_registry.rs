@@ -290,7 +290,7 @@ impl HeaderActions {
                             may_prompt,
                             Some(mirror),
                         );
-                        let location = git.clone_repository_with_progress(
+                        let (location, notes) = git.clone_repository_noticing(
                             &url,
                             &destination,
                             Some(&|value| progress.report(value)),
@@ -316,7 +316,7 @@ impl HeaderActions {
                             }
                             _ => None,
                         };
-                        anyhow::Ok(remote)
+                        anyhow::Ok((remote, notes))
                     })
                     .await
             });
@@ -324,7 +324,7 @@ impl HeaderActions {
             running.store(false, Ordering::SeqCst);
             drop(ticker);
             match result {
-                Ok(save) => {
+                Ok((save, notes)) => {
                     if let Some((common, remote, authentication)) = save {
                         cx.update(|cx| {
                             RemoteAuthenticationStore::save(
@@ -339,10 +339,17 @@ impl HeaderActions {
                     operations.update(cx, |tracker, cx| {
                         tracker.complete(id, Some("Repository cloned".into()), Vec::new(), cx)
                     });
-                    // A sign-in that could not be saved is said once, beside the result.
-                    if let Some(warning) = flow.take_warnings().into_iter().next() {
+                    // A sign-in that could not be saved, and files the checkout left as they are stored (Git LFS, filters,
+                    // encodings), are said beside the result, never as a failure.
+                    let mut said: Vec<String> = flow.take_warnings().into_iter().take(1).collect();
+                    said.extend(notes);
+                    if !said.is_empty() {
                         operations.update(cx, |tracker, cx| {
-                            tracker.show_notice(Some(format!("Repository cloned. {warning}").into()), Vec::new(), cx)
+                            tracker.show_notice(
+                                Some(format!("Repository cloned. {}", said.join(" ")).into()),
+                                Vec::new(),
+                                cx,
+                            )
                         });
                     }
                     dialog.update(cx, |dialog, _| {

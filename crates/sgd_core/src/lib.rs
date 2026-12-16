@@ -35,6 +35,7 @@ mod native_renames;
 pub mod native_write;
 mod network;
 mod network_auth;
+mod network_clone_files;
 mod network_conn;
 mod network_error;
 mod network_native;

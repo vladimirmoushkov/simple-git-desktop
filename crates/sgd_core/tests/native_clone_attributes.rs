@@ -1,0 +1,134 @@
+//! The first checkout of a native clone and `.gitattributes` (recheck 2, finding 4): a file with a `filter` (Git LFS or
+//! a person's own) or a `working-tree-encoding` is written as it is stored and named in the notice that goes with the
+//! success; every other file holds the bytes Git writes, also where libgit2 reads the attributes wrongly (a quoted
+//! pattern). The installed Git makes the same clone as the oracle.
+
+mod common;
+
+use common::{Sandbox, run, run_with};
+use sgd_core::{Cancel, Git};
+use std::path::{Path, PathBuf};
+
+fn native() -> Git {
+    common::git_executable();
+    let empty = std::env::temp_dir().join(format!("simplegit-cloneattr-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).unwrap();
+    Git::native(vec![
+        ("ProgramFiles".to_string(), empty.display().to_string()),
+        ("LOCALAPPDATA".to_string(), empty.display().to_string()),
+    ])
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// A bare remote whose files were committed first and whose `.gitattributes` came in a later commit, so Git stored the
+/// bytes below as they are (nothing is converted on the way in).
+fn remote_with_attributes(sandbox: &Sandbox) -> PathBuf {
+    let remote = sandbox.path(&["remote.git"]);
+    run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+    let seed = sandbox.init("seed");
+    run(&seed, &["config", "core.autocrlf", "false"]);
+    sandbox.write(&seed, "a.crlf", "one\ntwo\n");
+    sandbox.write(&seed, "quoted name.txt", "q1\nq2\n");
+    sandbox.write(&seed, "id.txt", "$Id$\nx\n");
+    sandbox.write(
+        &seed,
+        "big.lfs",
+        "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 5\n",
+    );
+    sandbox.write(&seed, "note.enc", "hello\n");
+    sandbox.write(&seed, "mine.dat", "m\n");
+    sandbox.write(&seed, "plain.txt", "p\n");
+    sandbox.commit(&seed, "files");
+    sandbox.write(
+        &seed,
+        ".gitattributes",
+        "*.crlf text eol=crlf\n\"quoted name.txt\" text eol=crlf\nid.txt ident\n*.lfs filter=lfs diff=lfs merge=lfs -text\n\
+         *.enc working-tree-encoding=UTF-16\n*.dat filter=mine\n",
+    );
+    sandbox.commit(&seed, "attributes");
+    run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    run(&seed, &["push", "--quiet", "origin", "main"]);
+    remote
+}
+
+fn files(directory: &Path) -> Vec<String> {
+    run(directory, &["ls-files"]).lines().map(str::to_string).collect()
+}
+
+#[test]
+fn a_clone_writes_git_bytes_and_names_what_it_left_as_stored() {
+    let sandbox = Sandbox::new("clone_attributes");
+    let remote = remote_with_attributes(&sandbox);
+    let oracle = sandbox.path(&["oracle"]);
+    // Git LFS, where it is installed, would try to download the pointer's content: Git's own clone skips it, as the
+    // engine's does.
+    let skip = [("GIT_LFS_SKIP_SMUDGE", "1")];
+    run_with(
+        &skip,
+        &sandbox.root,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            remote.to_str().unwrap(),
+            oracle.to_str().unwrap(),
+        ],
+    );
+
+    let git = native();
+    let ours = sandbox.path(&["engine"]);
+    let (location, notes) = git
+        .clone_repository_noticing(&path_text(&remote), &ours, None, &Cancel::new(), None)
+        .expect("the clone succeeds");
+    assert!(location.worktree_path.is_some());
+
+    // every file that is not named holds Git's bytes
+    let named = ["note.enc", "big.lfs", "mine.dat"];
+    assert_eq!(files(&ours), files(&oracle));
+    for file in files(&ours) {
+        if named.contains(&file.as_str()) {
+            continue;
+        }
+        let (ours_bytes, theirs_bytes) =
+            (std::fs::read(ours.join(&file)).unwrap(), std::fs::read(oracle.join(&file)).unwrap());
+        assert_eq!(ours_bytes, theirs_bytes, "{file}");
+    }
+    assert_eq!(std::fs::read(ours.join("a.crlf")).unwrap(), b"one\r\ntwo\r\n");
+    assert_eq!(std::fs::read(ours.join("quoted name.txt")).unwrap(), b"q1\r\nq2\r\n");
+    assert!(std::fs::read_to_string(ours.join("id.txt")).unwrap().starts_with("$Id: "), "ident is expanded");
+    // what is named is stored as it is: the pointer for Git LFS, the bytes of the other two
+    assert!(std::fs::read_to_string(ours.join("big.lfs")).unwrap().starts_with("version https://git-lfs.github.com/"));
+    assert_eq!(std::fs::read(ours.join("note.enc")).unwrap(), b"hello\n");
+    assert_eq!(std::fs::read(ours.join("mine.dat")).unwrap(), b"m\n");
+    // Git, with the same stored bytes, shows the clone as clean
+    assert_eq!(run_with(&skip, &ours, &["status", "--porcelain"]), "");
+
+    let all = notes.join("\n");
+    assert!(all.contains("big.lfs") && all.contains("Git LFS") && all.contains("not downloaded"), "{all}");
+    assert!(all.contains("note.enc") && all.contains("working-tree-encoding"), "{all}");
+    assert!(all.contains("mine.dat") && all.contains("filter"), "{all}");
+    for plain in ["a.crlf", "quoted name.txt", "id.txt", "plain.txt"] {
+        assert!(!all.contains(plain), "{plain} is not named: {all}");
+    }
+}
+
+#[test]
+fn a_clone_without_such_attributes_has_no_notice() {
+    let sandbox = Sandbox::new("clone_attributes_none");
+    let remote = sandbox.path(&["remote.git"]);
+    run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+    let seed = sandbox.init("seed");
+    sandbox.write(&seed, "a.txt", "a\n");
+    sandbox.commit(&seed, "one");
+    run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    run(&seed, &["push", "--quiet", "origin", "main"]);
+    let git = native();
+    let ours = sandbox.path(&["engine"]);
+    let (_, notes) = git.clone_repository_noticing(&path_text(&remote), &ours, None, &Cancel::new(), None).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+}

@@ -1,0 +1,518 @@
+//! Git's ignore rules (`dir.c`), read the way Git reads them, to decide which files of the working folder are
+//! untracked and which are ignored.
+//!
+//! libgit2's own answer is not used. Its `does_negate_rule` drops a `!` rule that it believes has no effect, and
+//! believes it wrongly: with `logs/*` and then `!.gitkeep`, Git lists a new `logs/.gitkeep` and libgit2 calls it
+//! ignored; `*/` hides new files of the top folder. A hidden new file is a file "Stage all" and a commit never see, so
+//! the built-in status asks libgit2 only which files it found, and decides here whether Git would ignore each.
+//!
+//! What is reproduced (`dir.c`: `prep_exclude`, `last_matching_pattern`, `match_basename`, `match_pathname`,
+//! `parse_path_pattern`, `trim_trailing_spaces`; wildmatch.c, through `native_attributes`):
+//!
+//! - The sources, in the order Git asks them: the `.gitignore` files from the folder of the path up to the top of the
+//!   checkout (a nearer file beats a farther one), then `$GIT_COMMON_DIR/info/exclude`, then `core.excludesFile` (or
+//!   else `<xdg>/git/ignore`). In each file the last matching line wins, and a source with a match decides.
+//! - A folder that is excluded is not entered: everything below it is ignored whatever a later `!` line says, and a
+//!   `.gitignore` inside it is not read. A `!` line can only bring back what its own folder did not exclude.
+//! - A line ending in `/` names folders only; a line without a `/` (a trailing one does not count) matches the name
+//!   at any depth; a line with a `/` is anchored at the folder of its file; `**`, brackets and escapes as wildmatch;
+//!   `\#` and `\!` at the start; trailing blanks (not tabs) removed unless escaped; a byte order mark at the top of a
+//!   file skipped; `core.ignorecase` folds ASCII letters.
+//!
+//! What is declined (the whole status, with the reason): a `.gitignore` that is a link or a folder, a file with a NUL
+//! byte or above 16 MiB (Git skips a large one with a warning), `core.excludesFile` in a form Git resolves elsewhere.
+
+use crate::native_patch::attributes::{Pattern, match_basename, match_pathname, named_file};
+use crate::process::Decline;
+use crate::Git;
+use crate::index::IndexFile;
+use crate::model::RepositoryLocation;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Larger than any real `.gitignore`; Git itself reads up to 100 MB.
+const FILE_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+struct Rule {
+    pattern: Pattern,
+    negative: bool,
+}
+
+type Rules = Arc<Vec<Rule>>;
+
+/// Where one folder stands: whether it, or a folder above it, is excluded; else the `.gitignore` files that apply
+/// below it (the top folder's first, this folder's last), each with the folder it belongs to.
+struct Folder {
+    excluded: bool,
+    stack: Vec<(String, Rules)>,
+}
+
+pub(crate) struct Ignore {
+    worktree: PathBuf,
+    fold: bool,
+    info: Option<Rules>,
+    global: Option<Rules>,
+    folders: Mutex<HashMap<String, Arc<Folder>>>,
+}
+
+impl Ignore {
+    /// `xdg_ignore`: `<xdg>/git/ignore`, which Git reads only when `core.excludesFile` is not set.
+    pub(crate) fn new(
+        config: &git2::Config,
+        xdg_ignore: Option<PathBuf>,
+        common_directory: &Path,
+        worktree: &Path,
+    ) -> Result<Ignore, Decline> {
+        let fold = config.get_bool("core.ignorecase").unwrap_or(false);
+        let global = match named_file(config, "core.excludesFile", xdg_ignore)? {
+            Some(file) => read_file(&file, false)?.map(|bytes| parse(&bytes)),
+            None => None,
+        };
+        let info = read_file(&common_directory.join("info").join("exclude"), false)?.map(|bytes| parse(&bytes));
+        Ok(Ignore {
+            worktree: worktree.to_path_buf(),
+            fold,
+            info: info.map(Arc::new),
+            global: global.map(Arc::new),
+            folders: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Whether Git ignores `path` (relative to the checkout, with `/`, no trailing slash); `is_dir` says it is a
+    /// folder. Whether the path is tracked is not asked here.
+    pub(crate) fn is_ignored(&self, path: &str, is_dir: bool) -> Result<bool, Decline> {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let folder = self.folder(parent)?;
+        if folder.excluded {
+            return Ok(true);
+        }
+        Ok(self.last_match(&folder.stack, path, is_dir).unwrap_or(false))
+    }
+
+    /// The folder `directory` (relative, `""` is the top one), read once.
+    fn folder(&self, directory: &str) -> Result<Arc<Folder>, Decline> {
+        if let Some(known) = self.folders.lock().expect("the folder table is not poisoned").get(directory) {
+            return Ok(known.clone());
+        }
+        let built = if directory.is_empty() {
+            Folder { excluded: false, stack: self.own_file("")?.into_iter().collect() }
+        } else {
+            let parent = self.folder(directory.rsplit_once('/').map_or("", |(parent, _)| parent))?;
+            if parent.excluded || self.last_match(&parent.stack, directory, true).unwrap_or(false) {
+                Folder { excluded: true, stack: Vec::new() }
+            } else {
+                let mut stack = parent.stack.clone();
+                stack.extend(self.own_file(directory)?);
+                Folder { excluded: false, stack }
+            }
+        };
+        let built = Arc::new(built);
+        self.folders.lock().expect("the folder table is not poisoned").insert(directory.to_string(), built.clone());
+        Ok(built)
+    }
+
+    /// The `.gitignore` of a folder, when it has one with a line in it.
+    fn own_file(&self, directory: &str) -> Result<Option<(String, Rules)>, Decline> {
+        let file = if directory.is_empty() {
+            self.worktree.join(".gitignore")
+        } else {
+            self.worktree.join(directory).join(".gitignore")
+        };
+        let Some(bytes) = read_file(&file, true)? else { return Ok(None) };
+        let rules = parse(&bytes);
+        Ok((!rules.is_empty()).then(|| (directory.to_string(), Arc::new(rules))))
+    }
+
+    /// `last_matching_pattern_from_lists`: Some(true) when the last matching line excludes, Some(false) when it is a
+    /// `!` line, None when no line matches.
+    fn last_match(&self, stack: &[(String, Rules)], path: &str, is_dir: bool) -> Option<bool> {
+        let bytes = path.as_bytes();
+        let basename = &bytes[bytes.iter().rposition(|c| *c == b'/').map_or(0, |at| at + 1)..];
+        for (base, rules) in stack.iter().rev() {
+            if let Some(answer) = self.in_rules(rules, bytes, basename, base.as_bytes(), is_dir) {
+                return Some(answer);
+            }
+        }
+        for rules in [&self.info, &self.global].into_iter().flatten() {
+            if let Some(answer) = self.in_rules(rules, bytes, basename, b"", is_dir) {
+                return Some(answer);
+            }
+        }
+        None
+    }
+
+    fn in_rules(&self, rules: &[Rule], path: &[u8], basename: &[u8], base: &[u8], is_dir: bool) -> Option<bool> {
+        for rule in rules.iter().rev() {
+            let pattern = &rule.pattern;
+            if pattern.must_be_dir && !is_dir {
+                continue;
+            }
+            let hit = if pattern.no_dir {
+                match_basename(basename, pattern, self.fold)
+            } else {
+                match_pathname(path, base, pattern, self.fold)
+            };
+            if hit {
+                return Some(!rule.negative);
+            }
+        }
+        None
+    }
+
+    /// `read_directory`: the untracked files of the whole checkout, as `git status --untracked-files=all` lists them:
+    /// files the index does not hold and no rule ignores, and nested repositories as `folder/`. An excluded folder is
+    /// not entered whatever it holds; a folder the index holds as a submodule is not either. Names that are not text
+    /// and links to folders (read as folders by Git) are returned in `unread`.
+    ///
+    /// The folders are read by `threads` workers: opening and listing a folder costs most, and it waits on the file
+    /// system, so a checkout of 10,000 folders is walked in a fraction of the time (and beside libgit2's own walk).
+    pub(crate) fn walk(&self, tracked: &Tracked<'_>, threads: usize) -> Result<Walked, Decline> {
+        struct Work {
+            queue: Vec<String>,
+            busy: usize,
+            found: Walked,
+            failed: Option<Decline>,
+        }
+        let work = Mutex::new(Work { queue: vec![String::new()], busy: 0, found: Walked::default(), failed: None });
+        let wake = Condvar::new();
+        std::thread::scope(|scope| {
+            for _ in 0..threads.max(1) {
+                scope.spawn(|| {
+                    loop {
+                        let directory = {
+                            let mut state = work.lock().expect("the walk state is not poisoned");
+                            loop {
+                                if state.failed.is_some() || (state.queue.is_empty() && state.busy == 0) {
+                                    wake.notify_all();
+                                    return;
+                                }
+                                if let Some(directory) = state.queue.pop() {
+                                    state.busy += 1;
+                                    break directory;
+                                }
+                                state = wake.wait(state).expect("the walk state is not poisoned");
+                            }
+                        };
+                        let mut local = Walked::default();
+                        let mut below = Vec::new();
+                        let outcome = self.list(&directory, tracked, &mut local, &mut below);
+                        let mut state = work.lock().expect("the walk state is not poisoned");
+                        state.busy -= 1;
+                        match outcome {
+                            Ok(()) => {
+                                state.queue.extend(below);
+                                state.found.files.extend(local.files);
+                                state.found.nested.extend(local.nested);
+                                state.found.unread.extend(local.unread);
+                            }
+                            Err(decline) => {
+                                state.failed.get_or_insert(decline);
+                            }
+                        }
+                        wake.notify_all();
+                    }
+                });
+            }
+        });
+        let state = work.into_inner().expect("the walk state is not poisoned");
+        match state.failed {
+            Some(decline) => Err(decline),
+            None => Ok(state.found),
+        }
+    }
+
+    /// One folder of the walk: its untracked files and nested repositories go to `found`, the folders to enter next to
+    /// `below`.
+    fn list(
+        &self,
+        directory: &str,
+        tracked: &Tracked<'_>,
+        found: &mut Walked,
+        below: &mut Vec<String>,
+    ) -> Result<(), Decline> {
+        let folder = if directory.is_empty() { self.worktree.clone() } else { self.worktree.join(directory) };
+        let entries = std::fs::read_dir(&folder)
+            .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                let shown = format!("{directory}/{}", name.to_string_lossy());
+                found.unread.push((shown.trim_start_matches('/').to_string(), crate::native::NOT_TEXT.to_string()));
+                continue;
+            };
+            if name == ".git" || (self.fold && name.eq_ignore_ascii_case(".git")) {
+                continue;
+            }
+            let path = if directory.is_empty() { name.to_string() } else { format!("{directory}/{name}") };
+            let kind = entry
+                .file_type()
+                .map_err(|error| Decline::transient(format!("{path} could not be read ({error})")))?;
+            if cfg!(windows) && kind.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
+                // A junction (or a link to a folder) is a folder to Git, which then applies the folder patterns to it.
+                found.unread.push((
+                    path,
+                    "it is a link to a folder, which Git may read as a folder and libgit2 as a file".to_string(),
+                ));
+            } else if kind.is_dir() {
+                if tracked.is_gitlink(&path) || self.is_ignored(&path, true)? {
+                    continue;
+                }
+                if entry.path().join(".git").exists() && !tracked.holds_files_below(&path) {
+                    found.nested.push(format!("{path}/"));
+                    continue;
+                }
+                below.push(path);
+            } else if !tracked.has_file(&path) && !self.is_ignored(&path, false)? {
+                found.files.push(path);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the index holds, asked the way Git asks it (`index_file_exists`, `directory_exists_in_index`): with
+/// `core.ignorecase` a name is found whatever the case of its letters.
+pub(crate) struct Tracked<'a> {
+    index: Option<&'a IndexFile>,
+    fold: bool,
+    /// Lower-case names of every entry (only when folding).
+    folded: HashSet<String>,
+    /// The submodules (gitlinks), as `folded` is.
+    gitlinks: HashSet<String>,
+}
+
+impl<'a> Tracked<'a> {
+    pub(crate) fn new(index: Option<&'a IndexFile>, fold: bool) -> Tracked<'a> {
+        let entries = index.map(|index| index.entries.as_slice()).unwrap_or_default();
+        let mut folded = HashSet::with_capacity(if fold { entries.len() } else { 0 });
+        let mut gitlinks = HashSet::new();
+        for entry in entries {
+            if entry.mode == 0o160000 {
+                gitlinks.insert(if fold { entry.path.to_ascii_lowercase() } else { entry.path.clone() });
+            }
+            if fold {
+                folded.insert(entry.path.to_ascii_lowercase());
+            }
+        }
+        Tracked { index, fold, folded, gitlinks }
+    }
+
+    pub(crate) fn has_file(&self, path: &str) -> bool {
+        if self.fold {
+            self.folded.contains(&path.to_ascii_lowercase())
+        } else {
+            self.index.is_some_and(|index| index.find(path).is_some())
+        }
+    }
+
+    pub(crate) fn is_gitlink(&self, path: &str) -> bool {
+        if self.gitlinks.is_empty() {
+            return false;
+        }
+        self.gitlinks.contains(&if self.fold { path.to_ascii_lowercase() } else { path.to_string() })
+    }
+
+    /// Whether the index has an entry below the folder `path` (Git then reads the folder, not a nested repository).
+    fn holds_files_below(&self, path: &str) -> bool {
+        let Some(index) = self.index else { return false };
+        if self.fold {
+            // A rare question (a nested repository), so the entries are read through rather than indexed.
+            let prefix = format!("{}/", path.to_ascii_lowercase());
+            return index.entries.iter().any(|entry| entry.path.to_ascii_lowercase().starts_with(&prefix));
+        }
+        let prefix = format!("{path}/");
+        let at = index.entries.partition_point(|entry| entry.path.as_bytes() < prefix.as_bytes());
+        index.entries.get(at).is_some_and(|entry| entry.path.starts_with(&prefix))
+    }
+}
+
+/// What `Ignore::walk` found.
+#[derive(Default)]
+pub(crate) struct Walked {
+    pub files: Vec<String>,
+    pub nested: Vec<String>,
+    pub unread: Vec<(String, String)>,
+}
+
+/// A file Git reads for patterns: None when it is missing. `no_follow` is a `.gitignore` of the checkout, which Git
+/// opens without following links (and skips with a warning); it is declined here, as `.gitattributes` are.
+fn read_file(file: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, Decline> {
+    let transient = |error: std::io::Error| Decline::transient(format!("{} could not be read ({error})", file.display()));
+    let metadata = match std::fs::symlink_metadata(file) {
+        Ok(metadata) => metadata,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(transient(error)),
+    };
+    let metadata = if metadata.file_type().is_symlink() || crate::native::is_reparse_point(file) {
+        if no_follow {
+            return Err(Decline::new(format!("{} is a link, which Git does not read", file.display())));
+        }
+        match std::fs::metadata(file) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(transient(error)),
+        }
+    } else {
+        metadata
+    };
+    if !metadata.is_file() {
+        if no_follow {
+            return Err(Decline::new(format!("{} is not a file", file.display())));
+        }
+        return Ok(None);
+    }
+    if metadata.len() > FILE_LIMIT {
+        return Err(Decline::new(format!("{} is larger than {} MiB", file.display(), FILE_LIMIT / 1024 / 1024)));
+    }
+    let bytes = std::fs::read(file).map_err(transient)?;
+    if bytes.contains(&0) {
+        return Err(Decline::new(format!("{} has a NUL byte", file.display())));
+    }
+    Ok(Some(bytes))
+}
+
+/// `add_patterns_from_buffer`: the lines of a file, with the blanks, comments and `!` handled as Git handles them.
+fn parse(bytes: &[u8]) -> Vec<Rule> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    let mut rules = Vec::new();
+    for line in bytes.split(|c| *c == b'\n') {
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = trim_trailing_spaces(line);
+        let (negative, text) = match line.strip_prefix(b"!") {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        rules.push(Rule { pattern: Pattern::from_line(text), negative });
+    }
+    rules
+}
+
+/// dir.c `trim_trailing_spaces`: spaces (not tabs) at the end go, unless a backslash escapes one.
+fn trim_trailing_spaces(line: &[u8]) -> &[u8] {
+    let mut last_space: Option<usize> = None;
+    let mut at = 0;
+    while at < line.len() {
+        match line[at] {
+            b' ' => {
+                if last_space.is_none() {
+                    last_space = Some(at);
+                }
+            }
+            b'\\' => {
+                at += 1;
+                if at >= line.len() {
+                    return line;
+                }
+                last_space = None;
+            }
+            _ => last_space = None,
+        }
+        at += 1;
+    }
+    match last_space {
+        Some(at) => &line[..at],
+        None => line,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The question other code asks: is this path ignored?
+
+/// What Git's rules say about one path (see [`Git::paths_ignored`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IgnoreAnswer {
+    /// Git ignores it: a rule matches it, or a folder above it is excluded.
+    Ignored,
+    /// Git does not ignore it: no rule matches, a `!` rule brings it back, or the index holds it.
+    NotIgnored,
+    /// The rules cannot be read the way Git reads them (the reason says why). A caller must not take this for either
+    /// answer: a guard refuses, a list shows the path.
+    CannotTell(String),
+}
+
+impl Git {
+    /// Whether Git ignores each of `paths`, as `git check-ignore` answers for them (without `--no-index`):
+    ///
+    /// - a path is relative to the working folder, written with `/`; a trailing `/` says it is a folder, otherwise it
+    ///   is a folder when the working folder has one of that name and a file when not (a link is a file);
+    /// - a path the index holds (a file, or a submodule) is `NotIgnored` whatever the rules say: Git never ignores a
+    ///   tracked file;
+    /// - a path below an excluded folder is `Ignored` even when a later `!` rule names it, and even when the index
+    ///   holds other files in that folder (`out/new.txt` under `out/`);
+    /// - a folder is asked as a folder (`build/` as `build/`), so a rule ending in `/` matches it.
+    ///
+    /// The rule files are read once for the whole call, the answers come in the order of `paths`.
+    pub fn paths_ignored(&self, location: &RepositoryLocation, paths: &[&str]) -> Vec<IgnoreAnswer> {
+        let everything = |reason: String| vec![IgnoreAnswer::CannotTell(reason); paths.len()];
+        let setup = match IgnoreSetup::new(self, location) {
+            Ok(setup) => setup,
+            Err(decline) => return everything(decline.to_string()),
+        };
+        let tracked = Tracked::new(setup.index.as_deref(), setup.fold);
+        paths.iter().map(|path| setup.answer(path, &tracked)).collect()
+    }
+}
+
+struct IgnoreSetup {
+    worktree: PathBuf,
+    ignore: Ignore,
+    index: Option<Arc<IndexFile>>,
+    fold: bool,
+}
+
+impl IgnoreSetup {
+    fn new(git: &Git, location: &RepositoryLocation) -> Result<IgnoreSetup, Decline> {
+        use crate::process::OrDecline;
+        git.standard_attribute_files_reason()?;
+        let worktree = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
+        let lease = git.engine().open(git, worktree, location).or_decline("the repository cannot be opened")?;
+        let config = lease.repository().config().or_decline("the configuration cannot be read")?;
+        let ignore = Ignore::new(&config, git.standard_ignore_file()?, &location.common_directory, worktree)?;
+        let index_path = location.git_directory.join("index");
+        let index = if index_path.exists() {
+            let index = git.engine().indexes.read(&index_path).or_decline("the index cannot be read")?;
+            if index.has_extension("link") || index.has_extension("sdir") {
+                return Err(Decline::new("the index is a split or sparse index"));
+            }
+            Some(index)
+        } else {
+            None
+        };
+        let fold = config.get_bool("core.ignorecase").unwrap_or(false);
+        Ok(IgnoreSetup { worktree: worktree.clone(), ignore, index, fold })
+    }
+
+    fn answer(&self, path: &str, tracked: &Tracked<'_>) -> IgnoreAnswer {
+        let is_dir_given = path.ends_with('/');
+        let bare = path.trim_end_matches('/');
+        if bare.is_empty()
+            || bare.starts_with('/')
+            || bare.contains('\\')
+            || bare.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git"))
+        {
+            return IgnoreAnswer::CannotTell(format!("{path} is not a path inside the working folder"));
+        }
+        if tracked.has_file(bare) || tracked.is_gitlink(bare) {
+            return IgnoreAnswer::NotIgnored;
+        }
+        let is_dir = is_dir_given
+            || std::fs::symlink_metadata(self.worktree.join(bare)).is_ok_and(|metadata| metadata.file_type().is_dir());
+        match self.ignore.is_ignored(bare, is_dir) {
+            Ok(true) => IgnoreAnswer::Ignored,
+            Ok(false) => IgnoreAnswer::NotIgnored,
+            Err(decline) => IgnoreAnswer::CannotTell(decline.to_string()),
+        }
+    }
+}

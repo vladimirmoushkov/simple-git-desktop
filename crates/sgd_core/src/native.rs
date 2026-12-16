@@ -234,6 +234,16 @@ impl Git {
         Ok(found)
     }
 
+    /// `<xdg>/git/ignore`, which Git reads only when `core.excludesFile` is not set.
+    pub(crate) fn standard_ignore_file(&self) -> Result<Option<PathBuf>, Decline> {
+        let locations = if self.is_native() {
+            self.config_context().locations()
+        } else {
+            self.locations().current().or_decline("where this Git reads its configuration is not known yet")?
+        };
+        Ok(locations.attributes_global.map(|file| file.with_file_name("ignore")))
+    }
+
     /// The built-in engine's: its configuration context names the files, or the variable that blocks the read.
     fn native_attribute_files(&self) -> Result<Vec<PathBuf>, Decline> {
         let context = self.config_context();
@@ -792,6 +802,13 @@ fn read_status_with(
     }
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
+    // Which files are untracked and which are ignored is decided here, by Git's rules (`native_ignore`), not by libgit2's.
+    let ignore = crate::native_ignore::Ignore::new(
+        &config,
+        git.standard_ignore_file()?,
+        &location.common_directory,
+        directory,
+    )?;
     let rules = ConversionRules::new(
         repo,
         &config,
@@ -821,7 +838,7 @@ fn read_status_with(
     }
     let BranchState { tip, branch, upstream: upstream_name, ahead, behind } = branch_state(repo, &config, unborn_ok)?;
     let mut changes =
-        collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions, &rules)?;
+        collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions, &rules, &ignore)?;
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
         || operation(git_directory) != operation_before
@@ -953,6 +970,7 @@ fn collect_changes(
     no_renames: bool,
     exceptions: &mut IndexExceptions,
     rules: &ConversionRules<'_>,
+    ignore: &crate::native_ignore::Ignore,
 ) -> Result<Vec<Change>, Decline> {
     // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies, which are shown as
     // renames only, and the status says so.
@@ -969,15 +987,26 @@ fn collect_changes(
             Some(RenameSetting::On) | None => true,
         };
     let mut options = StatusOptions::new();
+    // The untracked files are listed by `native_ignore`, by Git's rules: libgit2 drops a `!` rule it believes has no
+    // effect, and leaves some files out of both of its lists.
     options
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
+        .include_untracked(false)
         .include_ignored(false)
         // Git pairs the deleted and the created files itself (`native_renames`), in its own order of preference.
         .renames_head_to_index(false)
         .renames_index_to_workdir(false);
     checkpoint(rules.stop)?;
-    let statuses = repo.statuses(Some(&mut options)).or_decline("libgit2 could not read the status")?;
+    // Beside libgit2's walk (which compares the tracked files), the untracked files are listed by Git's rules.
+    let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+    let (statuses, walked) = std::thread::scope(|scope| {
+        let walking = scope.spawn(|| ignore.walk(&crate::native_ignore::Tracked::new(index, fold), threads));
+        let statuses = repo.statuses(Some(&mut options));
+        let walked = walking.join().unwrap_or_else(|_| Err(Decline::new("the walk of the working folder failed")));
+        (statuses, walked)
+    });
+    let statuses = statuses.or_decline("libgit2 could not read the status")?;
+    let walked = walked?;
     checkpoint(rules.stop)?;
     // Which stages each unmerged path has (1 base, 2 ours, 3 theirs): the letters of the `u` records.
     let mut stages: HashMap<&str, u8> = HashMap::new();
@@ -996,7 +1025,6 @@ fn collect_changes(
     // Submodule rows, described once the renames are known (a moved submodule is no longer in `.gitmodules`).
     let mut submodules: Vec<(usize, git2::Status)> = Vec::new();
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
-    let mut folders: HashMap<String, bool> = HashMap::new();
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
     for (position, entry) in statuses.iter().enumerate() {
         if position % 256 == 255 {
@@ -1037,20 +1065,6 @@ fn collect_changes(
             change.index_code = codes.next().unwrap_or('U');
             change.worktree_code = codes.next().unwrap_or('U');
             change.is_unmerged = true;
-            changes.push(change);
-            continue;
-        }
-        if path.ends_with('/') {
-            // An untracked folder libgit2 does not enter is a nested repository: Git lists it with its slash.
-            let nested =
-                state == git2::Status::WT_NEW && directory.join(path.trim_end_matches('/')).join(".git").exists();
-            if !nested {
-                return Err(Decline::new("a folder is listed as a change that is not a nested repository"));
-            }
-            let mut change = plain_change(path);
-            change.index_code = '?';
-            change.worktree_code = '?';
-            change.is_untracked = true;
             changes.push(change);
             continue;
         }
@@ -1097,44 +1111,10 @@ fn collect_changes(
                 }
             }
         }
-        if state.contains(git2::Status::INDEX_DELETED) && state.contains(git2::Status::WT_NEW) {
-            // `git rm --cached` of a file that is still there: Git lists the staged deletion and the untracked file
-            // as two records, libgit2 as one entry with both flags.
-            let mut deleted = plain_change(path);
-            deleted.index_code = 'D';
-            if let Some(delta) = &head_to_index {
-                sources.push((
-                    changes.len(),
-                    Candidate { path: path.to_string(), id: delta.old_file().id(), mode: head_mode(&head_tree, path) },
-                ));
-            }
-            changes.push(deleted);
-            let mut untracked = plain_change(path);
-            untracked.index_code = '?';
-            untracked.worktree_code = '?';
-            untracked.is_untracked = true;
-            changes.push(untracked);
-            continue;
-        }
         let change = match workspace_change(path, state) {
             Some(change) => change,
             None => return Err(Decline::new("a change is a kind that is not described yet")),
         };
-        if change.is_untracked {
-            if cfg!(windows) && std::fs::metadata(directory.join(path)).is_ok_and(|m| m.is_dir()) {
-                // A junction (or a link to a folder) is a folder to Git, which then applies the folder patterns
-                // (`node_modules/`) to it; libgit2 treats it as a link.
-                exceptions.unread.push(UnreadPath {
-                    path: path.to_string(),
-                    reason: "it is a link to a folder, which Git may read as a folder and libgit2 as a file"
-                        .to_string(),
-                });
-                continue;
-            }
-            if under_ignored_folder(repo, path, &mut folders) {
-                continue;
-            }
-        }
         if let Some(delta) = &head_to_index
             && !state.contains(git2::Status::CONFLICTED)
         {
@@ -1157,6 +1137,20 @@ fn collect_changes(
         if gitlink {
             submodules.push((changes.len(), state));
         }
+        changes.push(change);
+    }
+    // The untracked files, as `git status --untracked-files=all` lists them.
+    for (path, reason) in walked.unread {
+        exceptions.unread.push(UnreadPath { path, reason });
+    }
+    for path in walked.files.into_iter().chain(walked.nested) {
+        if refused.contains(&path) {
+            continue;
+        }
+        let mut change = plain_change(&path);
+        change.index_code = '?';
+        change.worktree_code = '?';
+        change.is_untracked = true;
         changes.push(change);
     }
     // Renames, as Git pairs them.
@@ -1247,18 +1241,6 @@ pub(crate) fn blob_reader(repo: &Repository) -> impl FnMut(Oid) -> Option<Vec<u8
         let blob = repo.find_blob(id).ok()?;
         (blob.size() <= RENAME_FILE_LIMIT).then(|| blob.content().to_vec())
     }
-}
-
-/// Whether a folder above the untracked `path` is ignored. Git ignores everything under an ignored folder, whatever a
-/// later `!` pattern says about the names inside; libgit2 lists such files when the folder holds a tracked file.
-fn under_ignored_folder(repo: &Repository, path: &str, known: &mut HashMap<String, bool>) -> bool {
-    let Some((folder, _)) = path.rsplit_once('/') else { return false };
-    if let Some(answer) = known.get(folder) {
-        return *answer;
-    }
-    let ignored = repo.status_should_ignore(Path::new(&format!("{folder}/"))).unwrap_or(false);
-    known.insert(folder.to_string(), ignored);
-    ignored
 }
 
 fn plain_change(path: &str) -> Change {
@@ -1432,7 +1414,7 @@ fn unread_sorted(mut unread: Vec<UnreadPath>) -> Vec<UnreadPath> {
     unread
 }
 
-const NOT_TEXT: &str = "its name is not valid text";
+pub(crate) const NOT_TEXT: &str = "its name is not valid text";
 
 /// What single index entries ask of the status: files it leaves out (with the reason), and files whose working copy Git
 /// does not look at. Any other entry of the index is read as it is.

@@ -167,7 +167,9 @@ fn new_node(rng: &mut Rng, counter: &mut Counter, path: &str, gitlink: &str) -> 
     }
     match rng.below(10) {
         // a link whose target has folders in it (it is read back with the other separator on Windows)
-        0 if rng.percent(50) => Node::Link(format!("s/x{}/{}", rng.below(3), counter.text("l").trim().replace('#', "-"))),
+        0 if rng.percent(50) => {
+            Node::Link(format!("s/x{}/{}", rng.below(3), counter.text("l").trim().replace('#', "-")))
+        }
         0 => Node::Link(format!("target-{}", counter.text("l").trim())),
         1 => Node::Blob { text: body(rng, counter, path), exec: true },
         _ => Node::Blob { text: body(rng, counter, path), exec: false },
@@ -719,7 +721,10 @@ fn disturb(
                         let mut args = flags.to_vec();
                         args.push(&name);
                         if git_try(dir, &args).ok() {
-                            round.notes.push(format!("{} {name}", if flags.len() == 3 { "intent-to-add" } else { "staged new" }));
+                            round.notes.push(format!(
+                                "{} {name}",
+                                if flags.len() == 3 { "intent-to-add" } else { "staged new" }
+                            ));
                         }
                     }
                 }
@@ -974,8 +979,12 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
     // what is held open or unreadable is so in both copies while both run
     let held: Vec<std::fs::File> =
         round.hold.iter().flat_map(|path| [hold_open(&g.join(path)), hold_open(&n.join(path))]).flatten().collect();
-    let unreadable: Vec<Unreadable> =
-        round.unreadable.iter().flat_map(|path| [Unreadable::make(&g.join(path)), Unreadable::make(&n.join(path))]).flatten().collect();
+    let unreadable: Vec<Unreadable> = round
+        .unreadable
+        .iter()
+        .flat_map(|path| [Unreadable::make(&g.join(path)), Unreadable::make(&n.join(path))])
+        .flatten()
+        .collect();
 
     let oracle = git_try(&g, &["switch", "-q", "t"]);
     let location = location_of(&n);
@@ -1185,7 +1194,15 @@ fn a_generated_switch_loses_nothing_and_matches_git() {
                 git_only += 1;
                 let key = match other {
                     Outcome::Unsupported(reason) => format!("refused: {reason}"),
-                    Outcome::Conflict(_) => "refused: Git-style conflict where Git succeeds".to_string(),
+                    Outcome::Conflict(text) => {
+                        if std::env::var("SGD_GEN_SHOW_CONFLICTS").is_ok() {
+                            println!(
+                                "CONFLICT seed {seed} round {index}: {}\n    {description}",
+                                text.lines().take(3).collect::<Vec<_>>().join(" | ")
+                            );
+                        }
+                        "refused: Git-style conflict where Git succeeds".to_string()
+                    }
                     Outcome::Partial(_) => "partial write".to_string(),
                     _ => "other error".to_string(),
                 };

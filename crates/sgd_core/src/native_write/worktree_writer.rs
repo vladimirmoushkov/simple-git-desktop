@@ -17,9 +17,9 @@
 //! same move, tried again, accepts the files that already hold the target's content.
 
 use super::index_txn::Settings;
+use super::path_rules;
 use crate::native_patch::convert::{Converter, Plan};
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
-use super::path_rules;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,6 +30,9 @@ pub(super) const SYMLINK: u32 = 0o120000;
 const TEMP_PREFIX: &str = ".sgd-write-";
 const TEMP_SUFFIX: &str = ".tmp";
 const RECORD: &str = "sgd-written";
+/// The skip-worktree bit of an index entry's extended flags, and the flag that says extended flags are there.
+const SKIP_WORKTREE: u16 = 0x4000;
+const EXTENDED: u16 = 0x4000;
 
 /// What the disk had at one path when it was looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +79,15 @@ pub(super) fn see(path: &Path) -> Seen {
 pub(super) type Print = (Oid, u32, u16, u16, i32, u32, u32);
 
 pub(super) fn print_of(entry: &IndexEntry) -> Print {
-    (entry.id, entry.mode, entry.flags, entry.flags_extended, entry.mtime.seconds(), entry.mtime.nanoseconds(), entry.file_size)
+    (
+        entry.id,
+        entry.mode,
+        entry.flags,
+        entry.flags_extended,
+        entry.mtime.seconds(),
+        entry.mtime.nanoseconds(),
+        entry.file_size,
+    )
 }
 
 /// One path the move changes, and what is known about it.
@@ -234,7 +245,13 @@ pub(super) fn can_replace(path: &Path) -> Result<(), String> {
         use std::os::windows::fs::OpenOptionsExt;
         const DELETE: u32 = 0x0001_0000;
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        match std::fs::OpenOptions::new().access_mode(DELETE).share_mode(7).custom_flags(OPEN_REPARSE_POINT).open(path)
+        // a link to a folder can only be opened as a directory
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        match std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(7)
+            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+            .open(path)
         {
             Ok(_) => Ok(()),
             Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
@@ -419,10 +436,16 @@ impl Worker<'_> {
                 match std::fs::symlink_metadata(&current) {
                     Ok(meta) => {
                         if is_link(&meta, &current) {
-                            return Err(format!("{} is a link, which is not followed", rel(&self.prepared.workdir, &current)));
+                            return Err(format!(
+                                "{} is a link, which is not followed",
+                                rel(&self.prepared.workdir, &current)
+                            ));
                         }
                         if !meta.is_dir() {
-                            return Err(format!("{} is a file where a folder is needed", rel(&self.prepared.workdir, &current)));
+                            return Err(format!(
+                                "{} is a file where a folder is needed",
+                                rel(&self.prepared.workdir, &current)
+                            ));
                         }
                         break;
                     }
@@ -463,7 +486,10 @@ impl Worker<'_> {
             return Outcome::Removed;
         }
         if now != job.seen {
-            return Outcome::Kept(format!("{} changed while the branch was being switched and was left as it is", job.path));
+            return Outcome::Kept(format!(
+                "{} changed while the branch was being switched and was left as it is",
+                job.path
+            ));
         }
         clear_readonly(&path);
         let removed = match now.kind {
@@ -564,8 +590,13 @@ impl Worker<'_> {
         let entry = entry_from(&job.path, mode, id, Some(&stat_of(&temporary_meta)));
         // the stat of the file we wrote, unless somebody saved it between the rename and now
         match std::fs::symlink_metadata(&path) {
-            Ok(after) if after.len() == temporary_meta.len() && after.modified().ok() == temporary_meta.modified().ok() => {
-                Outcome::Wrote(IndexEntry { ctime: IndexTime::new(stat_of(&after).ctime.0, stat_of(&after).ctime.1), ..entry })
+            Ok(after)
+                if after.len() == temporary_meta.len() && after.modified().ok() == temporary_meta.modified().ok() =>
+            {
+                Outcome::Wrote(IndexEntry {
+                    ctime: IndexTime::new(stat_of(&after).ctime.0, stat_of(&after).ctime.1),
+                    ..entry
+                })
             }
             _ => Outcome::WroteUntrusted(entry_from(&job.path, mode, id, None)),
         }
@@ -573,7 +604,13 @@ impl Worker<'_> {
 
     /// Writes the content (or the link) to `temporary`; the metadata of what was made. The blob is read in place and
     /// copied only when the conversion changes it.
-    fn make_temporary(&mut self, job: &Job, temporary: &Path, id: Oid, mode: u32) -> std::io::Result<std::fs::Metadata> {
+    fn make_temporary(
+        &mut self,
+        job: &Job,
+        temporary: &Path,
+        id: Oid,
+        mode: u32,
+    ) -> std::io::Result<std::fs::Metadata> {
         let other = |text: String| std::io::Error::other(text);
         let converter = self.prepared.converter;
         let symlinks = self.prepared.settings.symlinks;
@@ -666,7 +703,11 @@ pub(super) fn worker_count(items: usize) -> usize {
 }
 
 /// Runs `work` for every item on several threads and returns the answers in the order of the items.
-pub(super) fn parallel<T: Sync, R: Send>(items: &[T], stop: &AtomicBool, work: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
+pub(super) fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    stop: &AtomicBool,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<Option<R>> {
     parallel_with(items, stop, || (), |(), item| work(item))
 }
 
@@ -754,9 +795,9 @@ fn order_links<'a>(repo: Option<&Repository>, links: &[&'a Job]) -> Vec<&'a Job>
     let mut out: Vec<usize> = Vec::new();
     while !remaining.is_empty() {
         let (ready, waiting): (Vec<usize>, Vec<usize>) = remaining.iter().partition(|&&at| {
-            !remaining
-                .iter()
-                .any(|&other| other != at && resolved[at].as_deref().is_some_and(|target| through(target, &links[other].path)))
+            !remaining.iter().any(|&other| {
+                other != at && resolved[at].as_deref().is_some_and(|target| through(target, &links[other].path))
+            })
         });
         if ready.is_empty() {
             out.extend(waiting);
@@ -780,7 +821,11 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
     let removals: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_none()).collect();
     if prepared.jobs.iter().any(|job| !path_rules::only_plain_components(&job.path)) {
         // the writer's own lock, whatever the proof said: a path that is not one plain name below another leaves
-        let bad = prepared.jobs.iter().find(|job| !path_rules::only_plain_components(&job.path)).map(|job| job.path.escape_debug().to_string());
+        let bad = prepared
+            .jobs
+            .iter()
+            .find(|job| !path_rules::only_plain_components(&job.path))
+            .map(|job| job.path.escape_debug().to_string());
         return Err(Stopped {
             notices,
             cause: format!("{} is not a plain name inside the working folder", bad.unwrap_or_default()),
@@ -855,7 +900,8 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
     // whole file and its converted copy), then the links, which Windows must make as links to a file or to a folder
     // and can only decide once the targets are there, a link to another link last
     injected("worktree:writes", changed, notices.clone())?;
-    let (links, files): (Vec<&Job>, Vec<&Job>) = writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
+    let (links, files): (Vec<&Job>, Vec<&Job>) =
+        writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
         let answers = parallel_with(group, &stop, make_worker, |worker, job| {
@@ -911,7 +957,10 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
         match answer {
             Some(Outcome::Wrote(entry)) => entries.push(entry),
             Some(Outcome::WroteUntrusted(entry)) => {
-                notices.push(format!("{} was saved by another program while it was written; it shows as changed", job.path));
+                notices.push(format!(
+                    "{} was saved by another program while it was written; it shows as changed",
+                    job.path
+                ));
                 entries.push(entry);
             }
             Some(Outcome::Kept(text)) | Some(Outcome::Failed(text)) => {
@@ -933,15 +982,50 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
     }
 
     injected("worktree:index", true, notices.clone())?;
-    // 3. the index: removals first, so that a file and a folder of one name never meet in it
+    // 3. the index: removals first (the entries that had the skip-worktree flag are noted before they go)
+    let old_skip: HashMap<&str, ()> = writes
+        .iter()
+        .filter(|job| {
+            index.get_path(Path::new(&job.path), 0).is_some_and(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
+        })
+        .map(|job| (job.path.as_str(), ()))
+        .collect();
+    // the old entries stay until the removals below; a path that is both removed and written keeps nothing, so that a file and a folder of one name never meet in it
     for path in &dropped {
         let _ = index.remove(Path::new(path), 0);
     }
     for entry in &entries {
+        // a replaced entry keeps Git's skip-worktree flag (and only that one: the others start again)
+        let path = String::from_utf8_lossy(&entry.path).into_owned();
+        let skip = old_skip.contains_key(path.as_str());
+        let kept;
+        let entry = if skip {
+            kept = IndexEntry {
+                ctime: entry.ctime,
+                mtime: entry.mtime,
+                dev: entry.dev,
+                ino: entry.ino,
+                mode: entry.mode,
+                uid: entry.uid,
+                gid: entry.gid,
+                file_size: entry.file_size,
+                id: entry.id,
+                flags: entry.flags | EXTENDED,
+                flags_extended: entry.flags_extended | SKIP_WORKTREE,
+                path: entry.path.clone(),
+            };
+            &kept
+        } else {
+            entry
+        };
         if let Err(error) = index.add(entry) {
             return Err(Stopped {
                 notices,
-                cause: format!("the index entry of {} could not be made ({})", String::from_utf8_lossy(&entry.path), error.message()),
+                cause: format!(
+                    "the index entry of {} could not be made ({})",
+                    String::from_utf8_lossy(&entry.path),
+                    error.message()
+                ),
                 changed: true,
             });
         }
@@ -963,15 +1047,9 @@ mod tests {
         let base = Path::new("base");
         assert_eq!(link_kind("sub/dir", base, &folder), LinkAs::Folder);
         assert_eq!(asked.borrow().len(), 1);
-        for never_looked_at in [
-            "\\\\server\\share\\x",
-            "//server/share/x",
-            "/rooted/x",
-            "\\rooted\\x",
-            "C:\\x",
-            "c:/x",
-            "D:rel",
-        ] {
+        for never_looked_at in
+            ["\\\\server\\share\\x", "//server/share/x", "/rooted/x", "\\rooted\\x", "C:\\x", "c:/x", "D:rel"]
+        {
             asked.borrow_mut().clear();
             assert_eq!(link_kind(never_looked_at, base, &folder), LinkAs::File, "{never_looked_at}");
             assert!(asked.borrow().is_empty(), "{never_looked_at} must not be looked at");

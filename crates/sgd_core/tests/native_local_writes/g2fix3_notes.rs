@@ -52,7 +52,10 @@ fn w1_a_name_that_leaves_the_checkout_or_enters_the_git_folder_is_refused() {
         assert_eq!(snapshot(&pair.native), before, "{what}: nothing changed");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "marker\n", "{what}: the file outside is untouched");
         assert!(!git_dir(&pair.native).join("w1-planted").exists(), "{what}: nothing planted in the Git folder");
-        evidence(&format!("g2fix3 W1 {what}"), format!("git {}; ours refused", if oracle.ok() { "switched" } else { "refused" }));
+        evidence(
+            &format!("g2fix3 W1 {what}"),
+            format!("git {}; ours refused", if oracle.ok() { "switched" } else { "refused" }),
+        );
         assert!(!oracle.ok(), "{what}: Git refuses it too: {}", oracle.text());
     }
 }
@@ -62,7 +65,20 @@ fn w1_a_name_that_leaves_the_checkout_or_enters_the_git_folder_is_refused() {
 fn w1_the_name_rules_are_tested_for_every_system() {
     use path_rules::{System, refuse_path};
     for system in [System::Windows, System::Mac, System::Other] {
-        for bad in ["a/../../x", "..", "../x", "a/./b", "", "/abs", "a//b", ".git/config", ".GIT/x", "git~1/x", ".git /x", ".git:x/y"] {
+        for bad in [
+            "a/../../x",
+            "..",
+            "../x",
+            "a/./b",
+            "",
+            "/abs",
+            "a//b",
+            ".git/config",
+            ".GIT/x",
+            "git~1/x",
+            ".git /x",
+            ".git:x/y",
+        ] {
             assert!(refuse_path(bad, 0o100644, system).is_some(), "{bad:?} on {system:?}");
         }
         assert!(refuse_path("docs/readme.md", 0o100644, system).is_none());
@@ -237,7 +253,11 @@ fn w6_a_removal_does_not_follow_a_folder_that_became_a_link() {
     set_failpoint(None);
     let notices = result.expect("the switch finishes, the file is left");
     assert!(notices.iter().any(|n| n.contains("dd/f.txt")), "{notices:?}");
-    assert_eq!(std::fs::read_to_string(outside.join("f.txt")).unwrap(), "inside\n", "the file behind the link is untouched");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("f.txt")).unwrap(),
+        "inside\n",
+        "the file behind the link is untouched"
+    );
 }
 
 fn make_folder_link(link: &Path, target: &Path) {
@@ -304,7 +324,10 @@ fn two_added_names_that_differ_only_in_capitals_are_named_in_the_notice() {
         repo.commit(Some("refs/heads/twins"), &who, &who, "twins", &tree, &[&parent]).unwrap();
     }
     let notices = switch_branch_with_notices(&native(), &pair.location(), "twins", &Cancel::new()).expect("switches");
-    assert!(notices.iter().any(|n| n.to_lowercase().contains("capitals") && n.to_lowercase().contains("twin.txt")), "{notices:?}");
+    assert!(
+        notices.iter().any(|n| n.to_lowercase().contains("capitals") && n.to_lowercase().contains("twin.txt")),
+        "{notices:?}"
+    );
     assert!(notices.iter().all(|n| !n.contains("changed while the branch was being switched")), "{notices:?}");
 }
 

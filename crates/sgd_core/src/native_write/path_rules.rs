@@ -191,7 +191,19 @@ mod tests {
     #[test]
     fn every_ntfs_spelling_of_dot_git_is_refused_on_every_system() {
         for system in [System::Windows, System::Mac, System::Other] {
-            for bad in [".git", ".GIT", ".Git/hooks/x", "a/.git/config", ".git.", ".git ", ".git. .", ".git:stream", "git~1", "GIT~1/x", "a\\.git\\x"] {
+            for bad in [
+                ".git",
+                ".GIT",
+                ".Git/hooks/x",
+                "a/.git/config",
+                ".git.",
+                ".git ",
+                ".git. .",
+                ".git:stream",
+                "git~1",
+                "GIT~1/x",
+                "a\\.git\\x",
+            ] {
                 assert!(refused(bad, system), "{bad:?} on {system:?}");
             }
             for good in [".gitignore", ".gitattributes", ".github/x", "git~0", "xgit~1", "a.git", ".gitx"] {
@@ -212,10 +224,16 @@ mod tests {
     #[test]
     fn a_link_named_dot_gitmodules_is_refused_but_a_file_of_that_name_is_not() {
         for system in [System::Windows, System::Mac, System::Other] {
-            for bad in [".gitmodules", ".GitModules", ".gitmodules.", ".gitmodules ", "gitmod~1", "gi7eba~1", "d/.gitmodules"] {
+            for bad in
+                [".gitmodules", ".GitModules", ".gitmodules.", ".gitmodules ", "gitmod~1", "gi7eba~1", "d/.gitmodules"]
+            {
                 assert!(refuse_path(bad, SYMLINK, system).is_some(), "{bad:?} link on {system:?}");
-                assert!(refuse_path(bad, FILE, system).is_none() || bad.ends_with('.') && system == System::Windows
-                    || bad.ends_with(' ') && system == System::Windows, "{bad:?} file on {system:?}");
+                assert!(
+                    refuse_path(bad, FILE, system).is_none()
+                        || bad.ends_with('.') && system == System::Windows
+                        || bad.ends_with(' ') && system == System::Windows,
+                    "{bad:?} file on {system:?}"
+                );
             }
         }
         assert!(refuse_path(".g\u{200d}itmodules", SYMLINK, System::Mac).is_some());
@@ -224,7 +242,23 @@ mod tests {
 
     #[test]
     fn windows_names_are_refused_only_on_windows() {
-        for bad in ["aux", "AUX.txt", "aux .txt", "con", "nul", "com1", "LPT9.x", "conin$", "CONOUT$.log", "trail.", "sp ", "a:b", "a<b", "a*b", "d/nul/x"] {
+        for bad in [
+            "aux",
+            "AUX.txt",
+            "aux .txt",
+            "con",
+            "nul",
+            "com1",
+            "LPT9.x",
+            "conin$",
+            "CONOUT$.log",
+            "trail.",
+            "sp ",
+            "a:b",
+            "a<b",
+            "a*b",
+            "d/nul/x",
+        ] {
             assert!(refused(bad, System::Windows), "{bad:?}");
             assert!(!refused(bad, System::Other) || bad.contains("\\"), "{bad:?} is a fine name elsewhere");
         }

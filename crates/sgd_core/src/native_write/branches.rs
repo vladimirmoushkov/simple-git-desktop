@@ -1153,11 +1153,9 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRe
             continue;
         };
         let born = std::fs::metadata(&log).and_then(|m| m.modified()).ok();
-        let older = |path: &Path| {
-            match (std::fs::metadata(path).and_then(|m| m.modified()), born) {
-                (Ok(lock), Some(born)) => lock <= born + std::time::Duration::from_secs(2),
-                _ => false,
-            }
+        let older = |path: &Path| match (std::fs::metadata(path).and_then(|m| m.modified()), born) {
+            (Ok(lock), Some(born)) => lock <= born + std::time::Duration::from_secs(2),
+            _ => false,
         };
         let mut stale_locks = Vec::new();
         for (admin, prefix) in admin_folders(&repo) {
@@ -1212,7 +1210,10 @@ pub fn finish_interrupted_rename(
     // the reflog the dead rename kept, if it got as far as writing it
     let kept: Option<PathBuf> = std::fs::read_dir(common.join("logs")).ok().and_then(|entries| {
         let prefix = format!("sgd-reflog-{}-", current.temporary.rsplit('-').nth(1).unwrap_or(""));
-        entries.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
     });
     if current.old_is_gone {
         if !current.new_exists {

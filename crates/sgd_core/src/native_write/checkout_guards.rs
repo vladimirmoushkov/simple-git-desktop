@@ -73,11 +73,7 @@ pub fn would_be_overwritten_with(paths: &[String], verb: &str, advice: &str) -> 
 
 /// Git's wording for a switch that would lose local changes.
 pub fn would_be_overwritten(paths: &[String]) -> anyhow::Error {
-    would_be_overwritten_with(
-        paths,
-        "checkout",
-        "Please commit your changes or stash them before you switch branches.",
-    )
+    would_be_overwritten_with(paths, "checkout", "Please commit your changes or stash them before you switch branches.")
 }
 
 /// Git refuses a switch while the index has unmerged entries.

@@ -38,8 +38,8 @@ use super::guards::{self, FilterCheck, IndexView};
 use super::index_txn::Settings;
 use super::path_rules::{self, System};
 use super::worktree_writer::{
-    self as writer, GITLINK, Job, Kind, Prepared, SYMLINK, Seen, Token, can_replace, parallel, parallel_with, print_of, see,
-    sweep_temp,
+    self as writer, GITLINK, Job, Kind, Prepared, SYMLINK, Seen, Token, can_replace, parallel, parallel_with, print_of,
+    see, sweep_temp,
 };
 use crate::Git;
 use crate::model::RepositoryLocation;
@@ -60,8 +60,7 @@ const BYTES: &str = "a path that this system cannot hold exactly or that is not 
 const IGNORED: &str = "an ignored file would be overwritten (Git overwrites it, this engine does not yet)";
 const SWAP: &str = "the move turns a folder into a file (or the reverse) at a name that an ignore rule matches, and this engine and Git may decide differently there";
 const GONE_SWAP: &str = "a tracked file that is missing from the disk is replaced by a folder or by another kind of file, which this engine does not do";
-const STAGED_SWAP: &str =
-    "a staged change lies where a folder becomes a file (or a file a folder), which this engine does not handle like Git";
+const STAGED_SWAP: &str = "a staged change lies where a folder becomes a file (or a file a folder), which this engine does not handle like Git";
 const SHAPE: &str = "what is on the disk is not the kind of thing the repository has at that path";
 const UNREADABLE: &str = "a folder or file could not be read, so what it holds is unknown";
 const HELD: &str = "a file that will be replaced or removed is held open by another program";
@@ -225,7 +224,9 @@ impl<'a> Disk<'a> {
                     }
                     if failed { Listed::Unreadable } else { Listed::Folder(Listing { names, folded: None }) }
                 }
-                Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                Err(error)
+                    if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
+                {
                     Listed::Missing
                 }
                 Err(_) => Listed::Unreadable,
@@ -339,7 +340,9 @@ fn uncovered_below(
 ) {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return;
+        }
         Err(_) => {
             unreadable.push(relative.to_string());
             return;
@@ -420,8 +423,12 @@ impl Entry {
 enum Stat {
     /// The stat is the index's and not racy: unchanged.
     Same,
-    /// The stat differs, or is too new to trust: the content decides.
+    /// The stat differs from the index's: the content decides (for an assume-unchanged or skip-worktree file, which Git
+    /// judges by its stat alone, it is a change).
     Differs,
+    /// The stat is the index's but too new to trust (the file was written in the second the index was): the content
+    /// decides, for every file.
+    Racy,
     /// The kind (or the executable bit) differs: changed.
     Changed,
 }
@@ -448,14 +455,9 @@ fn stat_check(path: &Path, entry: &Entry, seen: &Seen, filemode: bool, symlinks:
     let now = writer::stat_of(&meta);
     let nsec_equal = entry.mtime.1 == 0 || now.mtime.1 == 0 || entry.mtime.1 == now.mtime.1;
     let ino_equal = entry.ino == 0 || now.ino == 0 || entry.ino == now.ino;
-    if now.size == entry.size
-        && now.mtime.0 == entry.mtime.0
-        && nsec_equal
-        && now.ctime.0 == entry.ctime.0
-        && ino_equal
-        && (entry.mtime.0 as i64) < index_time
+    if now.size == entry.size && now.mtime.0 == entry.mtime.0 && nsec_equal && now.ctime.0 == entry.ctime.0 && ino_equal
     {
-        Stat::Same
+        if (entry.mtime.0 as i64) < index_time { Stat::Same } else { Stat::Racy }
     } else {
         Stat::Differs
     }
@@ -516,7 +518,10 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     let operation = request.operation;
     let changes = request.changes;
     let workdir = repo.workdir().ok_or_else(|| {
-        unsupported_error(operation.to_string(), "the repository has no working folder; nothing was changed".to_string())
+        unsupported_error(
+            operation.to_string(),
+            "the repository has no working folder; nothing was changed".to_string(),
+        )
     })?;
     // The names come from trees, which are data from a server: before any other rule, and on every system, a name that
     // Git itself would not write (a `..` part, `.git` in any spelling) or that this system cannot hold refuses the
@@ -548,16 +553,24 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
 
     let git_dir = repo.path().to_path_buf();
     let record = writer::load_record(&git_dir);
-    let mut disk =
-        Disk { workdir, ignorecase: settings.ignorecase, listings: HashMap::new(), parts: HashMap::new(), unreadable: Vec::new() };
+    let mut disk = Disk {
+        workdir,
+        ignorecase: settings.ignorecase,
+        listings: HashMap::new(),
+        parts: HashMap::new(),
+        unreadable: Vec::new(),
+    };
     let mut found = Found::default();
     let removed: HashSet<&str> = changes
         .iter()
         .filter(|c| matches!(c.old, Some((_, mode)) if mode != GITLINK))
         .map(|c| c.path.as_str())
         .collect();
-    let removed_only: HashSet<&str> =
-        changes.iter().filter(|c| c.new.is_none() && matches!(c.old, Some((_, mode)) if mode != GITLINK)).map(|c| c.path.as_str()).collect();
+    let removed_only: HashSet<&str> = changes
+        .iter()
+        .filter(|c| c.new.is_none() && matches!(c.old, Some((_, mode)) if mode != GITLINK))
+        .map(|c| c.path.as_str())
+        .collect();
     // the folders the move removes files from and adds files to: a name in both roles changes between file and folder
     let folders = |wanted: bool| -> HashSet<&str> {
         let mut set = HashSet::new();
@@ -701,14 +714,30 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                     uncovered_below(&workdir.join(path), path, &removed, &mut inside, &mut found.unreadable);
                     found.untracked.extend(inside.into_iter().map(|(p, _)| p));
                 }
-                jobs.push(Job { path: path.to_string(), old: change.old, new: change.new, seen, plan: None, already: false, size: 0 });
+                jobs.push(Job {
+                    path: path.to_string(),
+                    old: change.old,
+                    new: change.new,
+                    seen,
+                    plan: None,
+                    already: false,
+                    size: 0,
+                });
                 continue;
             }
             if is_dir {
                 found.shape.push(format!("{path} (a folder is there)"));
                 continue;
             }
-            jobs.push(Job { path: path.to_string(), old: change.old, new: change.new, seen, plan: None, already: false, size: 0 });
+            jobs.push(Job {
+                path: path.to_string(),
+                old: change.old,
+                new: change.new,
+                seen,
+                plan: None,
+                already: false,
+                size: 0,
+            });
             to_check.push(jobs.len() - 1);
             continue;
         }
@@ -741,11 +770,27 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                     }
                 }
             }
-            jobs.push(Job { path: path.to_string(), old: None, new: change.new, seen, plan: None, already: false, size: 0 });
+            jobs.push(Job {
+                path: path.to_string(),
+                old: None,
+                new: change.new,
+                seen,
+                plan: None,
+                already: false,
+                size: 0,
+            });
         } else if staged.is_none() {
             // something untracked is there: only an earlier attempt of this very move may have put it there
             if record.get(path) == Some(&(new_id, new_mode)) {
-                jobs.push(Job { path: path.to_string(), old: None, new: change.new, seen, plan: None, already: false, size: 0 });
+                jobs.push(Job {
+                    path: path.to_string(),
+                    old: None,
+                    new: change.new,
+                    seen,
+                    plan: None,
+                    already: false,
+                    size: 0,
+                });
                 maybe_done.push(jobs.len() - 1);
             } else {
                 found.unknown.push(path.to_string());
@@ -797,8 +842,14 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         .collect();
     let stop = AtomicBool::new(false);
     let stats = parallel(&candidates, &stop, |(at, entry)| {
-        let checked =
-            stat_check(&workdir.join(&jobs[*at].path), entry, &jobs[*at].seen, settings.filemode, settings.symlinks, index_time);
+        let checked = stat_check(
+            &workdir.join(&jobs[*at].path),
+            entry,
+            &jobs[*at].seen,
+            settings.filemode,
+            settings.symlinks,
+            index_time,
+        );
         // Git's checkout looks at an assume-unchanged or skip-worktree file by its stat alone (its flags are ignored for
         // this, and the index refresh does not look at such files): a stat that differs is a change, whatever the content
         if entry.not_looked_at() && matches!(checked, Stat::Differs) { Stat::Changed } else { checked }
@@ -808,23 +859,35 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         match stat {
             Some(Stat::Same) => {}
             Some(Stat::Changed) | None => found.modified.push(jobs[*at].path.clone()),
-            Some(Stat::Differs) => {
+            Some(Stat::Differs | Stat::Racy) => {
                 let plan = if entry.mode == SYMLINK {
                     Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false }
                 } else {
-                    let resolved = leaving.resolve(&jobs[*at].path, now).map_err(|d| guards::undecided(operation, &d))?;
-                    converter
-                        .plan(&resolved)
-                        .map_err(|_| unsupported_error(operation.to_string(), format!("{} names a filter; nothing was changed", jobs[*at].path)))?
+                    let resolved =
+                        leaving.resolve(&jobs[*at].path, now).map_err(|d| guards::undecided(operation, &d))?;
+                    converter.plan(&resolved).map_err(|_| {
+                        unsupported_error(
+                            operation.to_string(),
+                            format!("{} names a filter; nothing was changed", jobs[*at].path),
+                        )
+                    })?
                 };
                 hashed.push((*at, entry.clone(), plan));
             }
         }
     }
-    let verdicts = parallel_with(&hashed, &stop, || Repository::open(workdir).ok(), |worker_repo, (at, entry, plan)| {
-        let Some(worker_repo) = worker_repo.as_ref() else { return Err("the repository could not be opened".to_string()) };
-        content_id(worker_repo, &converter, workdir, &jobs[*at].path, entry, *plan, settings.symlinks).map(|id| id == entry.id)
-    });
+    let verdicts = parallel_with(
+        &hashed,
+        &stop,
+        || Repository::open(workdir).ok(),
+        |worker_repo, (at, entry, plan)| {
+            let Some(worker_repo) = worker_repo.as_ref() else {
+                return Err("the repository could not be opened".to_string());
+            };
+            content_id(worker_repo, &converter, workdir, &jobs[*at].path, entry, *plan, settings.symlinks)
+                .map(|id| id == entry.id)
+        },
+    );
     for ((at, _, _), verdict) in hashed.iter().zip(verdicts) {
         match verdict {
             Some(Ok(true)) => {}
@@ -839,16 +902,17 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     let mut still_modified = Vec::new();
     let mut accepted: HashSet<String> = HashSet::new();
     let job_at: HashMap<&str, usize> = jobs.iter().enumerate().map(|(at, job)| (job.path.as_str(), at)).collect();
-    let by_path: Vec<Option<&Job>> = found.modified.iter().map(|path| job_at.get(path.as_str()).map(|&at| &jobs[at])).collect();
+    let by_path: Vec<Option<&Job>> =
+        found.modified.iter().map(|path| job_at.get(path.as_str()).map(|&at| &jobs[at])).collect();
     for (path, job) in std::mem::take(&mut found.modified).into_iter().zip(by_path) {
         let ok = job.is_some_and(|job| {
             job.new.is_some_and(|(id, mode)| {
-                record.get(&path) == Some(&(id, mode))
-                    && {
-                        let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
-                        expected_bytes(repo, &converter, plan, id, mode)
-                            .is_some_and(|bytes| disk_holds(workdir, &path, &bytes, settings.symlinks, mode))
-                    }
+                record.get(&path) == Some(&(id, mode)) && {
+                    let plan =
+                        job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
+                    expected_bytes(repo, &converter, plan, id, mode)
+                        .is_some_and(|bytes| disk_holds(workdir, &path, &bytes, settings.symlinks, mode))
+                }
             })
         });
         if ok {
@@ -915,7 +979,11 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     if !held.is_empty() {
         return Err(unsupported_error(
             operation.to_string(),
-            format!("{}: {}; nothing was changed. Close the program that has it open and try again", HELD, shown(&held)),
+            format!(
+                "{}: {}; nothing was changed. Close the program that has it open and try again",
+                HELD,
+                shown(&held)
+            ),
         ));
     }
 
@@ -923,14 +991,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         .iter()
         .map(|change| (change.path.clone(), index.get_path(Path::new(&change.path), 0).map(|entry| print_of(&entry))))
         .collect();
-    Ok(Token(Prepared {
-        workdir: workdir.to_path_buf(),
-        git_dir,
-        settings,
-        converter,
-        jobs,
-        prints,
-    }))
+    Ok(Token(Prepared { workdir: workdir.to_path_buf(), git_dir, settings, converter, jobs, prints }))
 }
 
 fn shown(paths: &[String]) -> String {

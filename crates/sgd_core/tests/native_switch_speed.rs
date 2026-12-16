@@ -26,7 +26,9 @@ fn env_usize(name: &str, default: usize) -> usize {
 fn text_of(file: usize, version: usize) -> String {
     let mut text = String::new();
     for line in 0..8 {
-        text.push_str(&format!("file {file} version {version} line {line}: the quick brown fox jumps over the lazy dog\n"));
+        text.push_str(&format!(
+            "file {file} version {version} line {line}: the quick brown fox jumps over the lazy dog\n"
+        ));
     }
     text
 }
@@ -138,7 +140,8 @@ fn switching_is_not_much_slower_than_git() {
         );
         git_ok(&git_copy, &["switch", "-q", "main"]);
         switch_branch(&native(), &location(&our_copy), "main", &Cancel::new()).unwrap();
-        let (git_ms, our_ms) = (git_total.as_secs_f64() * 1000.0 / turns as f64, our_total.as_secs_f64() * 1000.0 / turns as f64);
+        let (git_ms, our_ms) =
+            (git_total.as_secs_f64() * 1000.0 / turns as f64, our_total.as_secs_f64() * 1000.0 / turns as f64);
         let ratio = our_ms / git_ms;
         worst = worst.max(ratio);
         evidence(

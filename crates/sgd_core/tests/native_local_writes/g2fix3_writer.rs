@@ -19,7 +19,20 @@ pub(super) fn switch_both(what: &str, pair: &Pair, target: &str) -> (bool, bool)
     let oracle = git_try(&pair.git, &["switch", "-q", target]);
     let before = snapshot(&pair.native);
     let ours = switch_branch(&native(), &pair.location(), target, &Cancel::new());
-    evidence(&format!("g2fix3 writer {what}"), format!("git {}; ours {}", oracle.ok(), ours.is_ok()));
+    evidence(
+        &format!("g2fix3 writer {what}"),
+        format!(
+            "git {}; ours {}",
+            oracle.ok(),
+            match &ours {
+                Ok(()) => "true".to_string(),
+                Err(error) => format!(
+                    "false ({})",
+                    format!("{error:#}").lines().next().unwrap_or("").chars().take(200).collect::<String>()
+                ),
+            }
+        ),
+    );
     if oracle.ok() {
         match &ours {
             Ok(()) => assert_same(what, pair),
@@ -123,7 +136,10 @@ fn r2_a_file_that_is_held_open_refuses_by_name_and_changes_nothing() {
     }
     #[cfg(not(windows))]
     {
-        evidence("g2fix3 writer R2 held", "not run: another program's open file does not stop a replace on this system");
+        evidence(
+            "g2fix3 writer R2 held",
+            "not run: another program's open file does not stop a replace on this system",
+        );
         let (git, ours) = switch_both("R2 held (not held here)", &pair, "edit");
         assert!(git && ours);
     }
@@ -143,7 +159,8 @@ fn r2_a_save_between_the_proof_and_the_write_is_kept_and_the_switch_finishes() {
         }
         None
     })));
-    let result = sgd_core::native_write::switch_branch_with_notices(&native(), &pair.location(), "edit", &Cancel::new());
+    let result =
+        sgd_core::native_write::switch_branch_with_notices(&native(), &pair.location(), "edit", &Cancel::new());
     set_failpoint(None);
     let notices = result.expect("the switch finishes");
     assert!(notices.iter().any(|n| n.contains("a.txt")), "{notices:?}");
@@ -169,7 +186,8 @@ fn r2_a_save_just_after_the_write_is_no_error() {
         }
         None
     })));
-    let result = sgd_core::native_write::switch_branch_with_notices(&native(), &pair.location(), "edit", &Cancel::new());
+    let result =
+        sgd_core::native_write::switch_branch_with_notices(&native(), &pair.location(), "edit", &Cancel::new());
     set_failpoint(None);
     let notices = result.expect("the switch finishes");
     assert!(notices.is_empty(), "{notices:?}");
@@ -401,7 +419,9 @@ fn a_switch_leaves_no_temporary_file() {
 fn r6_an_interrupted_rename_is_found_and_finished() {
     use sgd_core::native_write::{finish_interrupted_rename, interrupted_rename, rename_branch};
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    for (old, new, die_at) in [("x", "x/y", "rename:new-ref"), ("x/y", "x", "rename:new-ref"), ("x", "x/y", "rename:old-ref")] {
+    for (old, new, die_at) in
+        [("x", "x/y", "rename:new-ref"), ("x/y", "x", "rename:new-ref"), ("x", "x/y", "rename:old-ref")]
+    {
         let sb = Sandbox::new("g2fix3_r6");
         let pair = Pair::new(&sb);
         pair.both(|d| {

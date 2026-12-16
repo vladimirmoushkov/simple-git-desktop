@@ -103,6 +103,9 @@ struct LinkState {
     pending_certificate: RefCell<Option<(String, Vec<u8>)>>,
     /// The first certificate this link accepted (DER). Any other one in the same operation is refused.
     accepted_certificate: RefCell<Option<Vec<u8>>>,
+    /// The address the credentials callback was asked about last (the connection's current one: a redirect from http
+    /// to https changes it). A sign-in belongs to this address, not to the one the person typed.
+    current_url: RefCell<Option<String>>,
     /// A push has sent its pack: from here every failure may have reached the remote.
     pack_sent: Cell<bool>,
 }
@@ -372,8 +375,9 @@ impl<'a> Link<'a> {
     fn http_credentials(&self, url: &str, username: Option<&str>, allowed: CredentialType) -> Result<Cred, GitError> {
         let tries = self.state.http_tries.get();
         self.state.http_tries.set(tries + 1);
+        *self.state.current_url.borrow_mut() = Some(anonymize_url(url));
         let needs = |reason: SignInReason, username: Option<String>| NeedsSignIn {
-            url: self.display_url.clone(),
+            url: anonymize_url(url),
             host: self.host.clone(),
             username,
             reason,
@@ -719,8 +723,10 @@ impl<'a> Link<'a> {
         }
         if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
             if !self.is_ssh() {
+                let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
                 return NeedsSignIn {
-                    url: self.display_url.clone(),
+                    saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&url),
+                    url,
                     host: self.host.clone(),
                     username: self.state.tried_http.borrow().last().map(|tried| tried.username.clone()),
                     reason: if self.state.http_tries.get() == 0 {
@@ -728,7 +734,6 @@ impl<'a> Link<'a> {
                     } else {
                         SignInReason::Rejected
                     },
-                    saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&self.display_url),
                 }
                 .into();
             }
@@ -848,6 +853,61 @@ mod tests {
         let only = SshSettings { identities_only: true, ..configured.clone() };
         assert_eq!(default_ssh_methods(Some(&only), Some(&home)).len(), 1);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[derive(Debug, Default)]
+    struct Empty;
+
+    impl crate::CredentialStore for Empty {
+        fn find(&self, _: &str) -> Result<Option<StoredCredential>, String> {
+            Ok(None)
+        }
+
+        fn list(&self, _: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn engine() -> Git {
+        let git = Git::native(Vec::new());
+        git.set_credential_store(std::sync::Arc::new(Empty));
+        git
+    }
+
+    fn typed_sign_in(link: &Link<'_>) -> NeedsSignIn {
+        let error = link.state.error.borrow_mut().take().expect("a typed error");
+        crate::needs_sign_in(&error).expect("a sign-in error").clone()
+    }
+
+    /// N3 of the recheck. The sign-in belongs to the address the connection has now (a redirect from http to https
+    /// changes the scheme), not to the one the person typed: it is asked about, found and saved under that one.
+    #[test]
+    fn a_sign_in_belongs_to_the_address_the_connection_has_now() {
+        let git = engine();
+        let cancel = Cancel::new();
+        let config = git2::Config::new().unwrap();
+        let link = Link::new(&git, &config, "http://example.test/r.git", None, &cancel).unwrap();
+        // what libgit2 asks about after the server sent the connection to https
+        let asked = link.http_credentials("https://example.test/r.git", None, CredentialType::USER_PASS_PLAINTEXT);
+        assert!(asked.is_err());
+        let needed = typed_sign_in(&link);
+        assert_eq!(needed.url, "https://example.test/r.git", "the typed address is not the one to file it under");
+        assert_eq!(needed.host, "example.test");
+
+        // a sign-in for the plain address is not offered over the encrypted one, and the other way round
+        let git = engine();
+        git.set_session_credential("http://example.test/r.git", "ann", "typed-for-http");
+        let link = Link::new(&git, &config, "https://example.test/r.git", None, &cancel).unwrap();
+        assert!(
+            link.http_credentials("https://example.test/r.git", None, CredentialType::USER_PASS_PLAINTEXT).is_err()
+        );
+        git.set_session_credential("https://example.test/r.git", "ann", "typed-for-https");
+        let link = Link::new(&git, &config, "https://example.test/r.git", None, &cancel).unwrap();
+        assert!(link.http_credentials("https://example.test/r.git", None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
+        let link = Link::new(&git, &config, "http://example.test/r.git", None, &cancel).unwrap();
+        assert!(link.http_credentials("http://example.test/r.git", None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
+        let sent = link.state.tried_http.borrow().clone();
+        assert_eq!(sent[0].secret, "typed-for-http", "never the one typed for https");
     }
 
     #[test]

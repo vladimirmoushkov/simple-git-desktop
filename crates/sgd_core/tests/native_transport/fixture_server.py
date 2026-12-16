@@ -11,7 +11,7 @@ Modes
               the challenge (type 2) with it. The log shows `msg=<type>` for an NTLM message in the request.
   basic       every request gets `401` with `WWW-Authenticate: Basic`, then the connection is closed.
   redirect    every request gets a `301` to --to (an absolute address; `{path}` is replaced by the request's path and
-              query).
+              query), or to the bytes of --to-hex (any text, sent as it is).
   silent      accepts connections and never answers.
   certswap    TLS; a connection is served with the first --cert/--key pair until a request was answered, and
               with the next pair after each answered request (the last one stays); every request
@@ -112,7 +112,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
         elif mode == "redirect":
-            target = ARGS.to.replace("{path}", self.path)
+            if ARGS.to_hex is not None:
+                target = bytes.fromhex(ARGS.to_hex).decode("latin-1")
+            else:
+                target = ARGS.to.replace("{path}", self.path)
             self.send_response(301)
             self.send_header("Location", target)
             self.send_header("Content-Length", "0")
@@ -185,6 +188,7 @@ def main():
     p.add_argument("--root")
     p.add_argument("--log", required=True)
     p.add_argument("--to")
+    p.add_argument("--to-hex", dest="to_hex")
     p.add_argument("--cert", action="append", default=[])
     p.add_argument("--key", action="append", default=[])
     ARGS = p.parse_args()

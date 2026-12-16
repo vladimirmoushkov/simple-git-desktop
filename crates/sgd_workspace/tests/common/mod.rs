@@ -380,9 +380,18 @@ impl Harness {
     /// As `open`, over the built-in Git engine: no Git program is ever started (`git.cli_attempts()` lists what the
     /// engine could not do and refused). The harness's own checks read the checkout with the Git CLI as the oracle.
     pub fn open_native(cx: &mut TestAppContext, checkout: &Path) -> (Harness, Git) {
+        Self::open_native_configured(cx, checkout, |_| {})
+    }
+
+    /// `open_native`, with `configure` applied to the loaded settings first.
+    pub fn open_native_configured(
+        cx: &mut TestAppContext,
+        checkout: &Path,
+        configure: impl FnOnce(&mut AppSettings),
+    ) -> (Harness, Git) {
         let folder = Rc::new(Sandbox::new("settings"));
         let git = Git::native(Vec::<(String, String)>::new());
-        let harness = Self::start(cx, git.clone(), Some(checkout), None, folder, |_| {});
+        let harness = Self::start(cx, git.clone(), Some(checkout), None, folder, configure);
         let opened = pump(cx, |cx| {
             harness.controller.read_with(cx, |c, _| !c.is_opening())
                 || harness.operations.read_with(cx, |o, _| o.has_error())

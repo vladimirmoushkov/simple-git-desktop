@@ -7,6 +7,8 @@
 //! Evidence lines (`EVIDENCE|topic|...`) go to stdout and to `NATIVE_WRITE_EVIDENCE` when set.
 //! The generated comparison reads `STAGING_SEED` (a number; printed at the start) and `STAGING_ROUNDS`.
 
+#[path = "../common/mod.rs"]
+mod common;
 #[path = "../native_write/rawindex.rs"]
 #[allow(dead_code)]
 mod rawindex;

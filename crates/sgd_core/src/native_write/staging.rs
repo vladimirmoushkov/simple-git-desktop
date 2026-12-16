@@ -806,7 +806,8 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
         // once and kept), then the new files. The same order here, so a `.gitattributes` that goes in this call is
         // seen as Git sees it.
         let view = StagedView { inner: IndexView::new(&txn.repo, &txn.index), removed: Default::default() };
-        let (mut tracked, mut new): (Vec<(&str, usize)>, Vec<(&str, usize)>) = (Vec::new(), Vec::new());
+        let mut tracked: Vec<(&str, usize)> = Vec::new();
+        let mut new: Vec<(&str, usize)> = Vec::new();
         for (at, path) in plan.adds.iter().enumerate() {
             let known = !entries_named(&txn.index, path).is_empty();
             if known {

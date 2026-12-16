@@ -15,7 +15,7 @@ use sgd_workspace::dialogs::DialogDefault;
 use sgd_workspace::settings::GitIdentity;
 use sgd_workspace::workflow::{ChangeSection, FileItem, UndoCommitDialog, WorkspaceEvent};
 
-use common::{Harness, Sandbox, Slot, drain, pump, run, status};
+use common::{Harness, Sandbox, Slot, drain, head, pump, run, status};
 
 fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
     entries.iter().map(|(code, path)| (code.to_string(), path.to_string())).collect()
@@ -43,6 +43,27 @@ fn unstage(app: &Harness, cx: &mut TestAppContext, items: &[Arc<FileItem>]) -> b
 fn stage_all(app: &Harness, cx: &mut TestAppContext) -> bool {
     let items = app.changes.read_with(cx, |changes, _| changes.unstaged().to_vec());
     stage(app, cx, &items)
+}
+
+/// The checkout opened over the Git program or over the built-in engine (`native`): the same cases run on both routes.
+fn open_on(
+    cx: &mut TestAppContext,
+    repo: &Path,
+    native: bool,
+    configure: impl FnOnce(&mut sgd_workspace::settings::AppSettings),
+) -> (Harness, Option<sgd_core::Git>) {
+    if native {
+        let (app, git) = Harness::open_native_configured(cx, repo, configure);
+        (app, Some(git))
+    } else {
+        (Harness::open_configured(cx, repo, configure), None)
+    }
+}
+
+fn no_program_was_asked(git: Option<sgd_core::Git>) {
+    if let Some(git) = git {
+        assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+    }
 }
 
 fn commit(app: &Harness, cx: &mut TestAppContext) -> bool {
@@ -338,25 +359,29 @@ fn a_detached_head_commits_but_offers_no_strip_or_undo(cx: &mut TestAppContext) 
     });
 }
 
+fn executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap(); // Git runs executable hooks only
+    }
+    let _ = path;
+}
+
 // C#: ChangesGitTests.A_failing_hook_keeps_the_draft_and_its_output_is_in_the_details.
-#[gpui::test]
-fn a_failing_hook_keeps_the_draft_and_its_output_is_in_the_details(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("hook");
+fn a_failing_hook_keeps_the_draft_and_its_output_is_in_the_details_on(cx: &mut TestAppContext, native: bool) {
+    let sandbox = Sandbox::new(if native { "hook_native" } else { "hook" });
     let repo = sandbox.repository("hook", &[("a.txt", "a\n")]);
     let hook = sandbox.write(
         &repo,
         ".git/hooks/pre-commit",
         "#!/bin/sh\necho 'lint: trailing whitespace in a.txt' >&2\nexit 1\n",
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap(); // Git runs executable hooks only
-    }
-    let _ = hook;
+    executable(&hook);
     sandbox.write(&repo, "a.txt", "a changed\n");
     run(&repo, &["add", "a.txt"]);
-    let app = Harness::open(cx, &repo);
+    let before = head(&repo);
+    let (app, git) = open_on(cx, &repo, native, |_| {});
     wait_identity(&app, cx);
     app.type_message(cx, "Rejected by the hook");
     assert!(!commit(&app, cx));
@@ -365,16 +390,30 @@ fn a_failing_hook_keeps_the_draft_and_its_output_is_in_the_details(cx: &mut Test
     assert!(error.details.contains("lint: trailing whitespace in a.txt"), "{}", error.details);
     assert_eq!(app.message(cx), "Rejected by the hook");
     assert_eq!(status(&repo), pairs(&[("M ", "a.txt")]));
+    // The state after a failed hook is the state before the commit: no new commit, the staged file still staged.
+    assert_eq!(head(&repo), before);
+    assert!(app.composer.read_with(cx, |composer, cx| composer.can_commit(cx)), "the commit can be tried again");
+    no_program_was_asked(git);
+}
+
+// C#: ChangesGitTests.A_failing_hook_keeps_the_draft_and_its_output_is_in_the_details.
+#[gpui::test]
+fn a_failing_hook_keeps_the_draft_and_its_output_is_in_the_details(cx: &mut TestAppContext) {
+    a_failing_hook_keeps_the_draft_and_its_output_is_in_the_details_on(cx, false);
+}
+
+#[gpui::test]
+fn a_failing_hook_keeps_the_draft_and_its_output_is_in_the_details_in_process(cx: &mut TestAppContext) {
+    a_failing_hook_keeps_the_draft_and_its_output_is_in_the_details_on(cx, true);
 }
 
 // C#: ChangesGitTests.An_explicit_identity_is_the_commit_author.
-#[gpui::test]
-fn an_explicit_identity_is_the_commit_author(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("identity");
+fn an_explicit_identity_is_the_commit_author_on(cx: &mut TestAppContext, native: bool) {
+    let sandbox = Sandbox::new(if native { "identity_native" } else { "identity" });
     let repo = sandbox.repository("identity", &[("a.txt", "a\n")]);
     sandbox.write(&repo, "a.txt", "a changed\n");
     run(&repo, &["add", "a.txt"]);
-    let app = Harness::open_configured(cx, &repo, |settings| {
+    let (app, git) = open_on(cx, &repo, native, |settings| {
         settings.author_profiles = vec![GitIdentity::new("Robin Example", "robin@example.invalid")];
     });
     let robin = app
@@ -389,6 +428,19 @@ fn an_explicit_identity_is_the_commit_author(cx: &mut TestAppContext) {
     wait_identity(&app, cx);
     assert!(commit(&app, cx));
     assert_eq!(run(&repo, &["log", "-1", "--format=%an <%ae>"]).trim(), "Robin Example <robin@example.invalid>");
+    assert_eq!(run(&repo, &["log", "-1", "--format=%cn <%ce>"]).trim(), "Robin Example <robin@example.invalid>");
+    no_program_was_asked(git);
+}
+
+// C#: ChangesGitTests.An_explicit_identity_is_the_commit_author.
+#[gpui::test]
+fn an_explicit_identity_is_the_commit_author(cx: &mut TestAppContext) {
+    an_explicit_identity_is_the_commit_author_on(cx, false);
+}
+
+#[gpui::test]
+fn an_explicit_identity_is_the_commit_author_in_process(cx: &mut TestAppContext) {
+    an_explicit_identity_is_the_commit_author_on(cx, true);
 }
 
 // C#: ChangesGitTests.Drafts_are_kept_per_checkout_across_switches_and_restarts_until_committed.
@@ -692,5 +744,222 @@ fn files_are_staged_and_unstaged_by_the_built_in_engine(cx: &mut TestAppContext)
         sorted_by_path(status(&repo)),
         pairs(&[(" M", "a.txt"), (" D", "b.txt"), ("??", "c.txt"), ("??", "new name.txt"), (" D", "old name.txt"),])
     );
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+}
+
+// ------------------------------------------------------------- commit on both routes (T5a, second half)
+
+/// The first commit of a new repository, the message as Git cleans it up, the notice, the identity of Git's own
+/// configuration: the same on both routes.
+fn the_first_commit_cleans_the_message_and_names_the_commit_on(cx: &mut TestAppContext, native: bool) {
+    let sandbox = Sandbox::new(if native { "first_native" } else { "first_command" });
+    let repo = sandbox.repository("empty", &[]);
+    sandbox.write(&repo, "first.txt", "first\n");
+    sandbox.write(&repo, "dir/second.txt", "second\n");
+    let (app, git) = open_on(cx, &repo, native, |_| {});
+    assert!(stage_all(&app, cx));
+    wait_identity(&app, cx);
+    app.type_message(cx, "  First commit  \n\n\n\nBody line  \n\n");
+    assert!(commit(&app, cx));
+    app.when_idle(cx);
+    assert_eq!(run(&repo, &["log", "-1", "--format=%B"]).trim_end(), "First commit\n\nBody line");
+    assert_eq!(run(&repo, &["log", "-1", "--format=%an <%ae>"]).trim(), "Test Author <test@example.invalid>");
+    assert_eq!(run(&repo, &["log", "-1", "--format=%P"]).trim(), "", "the first commit has no parent");
+    assert_eq!(run(&repo, &["ls-tree", "-r", "--name-only", "HEAD"]).trim(), "dir/second.txt\nfirst.txt");
+    assert_eq!(run(&repo, &["reflog", "-1", "--format=%gs"]).trim(), "commit (initial): First commit");
+    assert_eq!(run(&repo, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/main");
+    run(&repo, &["fsck", "--strict", "--no-progress"]);
+    assert_eq!(status(&repo), Vec::<(String, String)>::new());
+    assert_eq!(app.message(cx), "", "the draft is cleared once the commit is made");
+    let id = head(&repo);
+    assert_eq!(app.notice(cx).as_deref(), Some(format!("Committed {} · First commit", &id[..8]).as_str()));
+    // The button is disabled again, with the reason, once nothing is staged.
+    let reason = app.composer.read_with(cx, |composer, cx| composer.commit_blocked_reason(cx));
+    assert_eq!(reason.as_deref(), Some("Stage the files to commit"));
+    no_program_was_asked(git);
+}
+
+#[gpui::test]
+fn the_first_commit_cleans_the_message_and_names_the_commit(cx: &mut TestAppContext) {
+    the_first_commit_cleans_the_message_and_names_the_commit_on(cx, false);
+}
+
+#[gpui::test]
+fn the_first_commit_cleans_the_message_and_names_the_commit_in_process(cx: &mut TestAppContext) {
+    the_first_commit_cleans_the_message_and_names_the_commit_on(cx, true);
+}
+
+/// `pre-commit`, `commit-msg` (which may rewrite the message, as a sign-off hook does) and `post-commit` run in
+/// Git's order, on both routes.
+fn the_commit_hooks_run_in_order_and_may_rewrite_the_message_on(cx: &mut TestAppContext, native: bool) {
+    let sandbox = Sandbox::new(if native { "hooks_native" } else { "hooks_command" });
+    let repo = sandbox.repository("hooks", &[("a.txt", "a\n")]);
+    for (name, body) in [
+        ("pre-commit", "echo pre >> .git/order\n"),
+        ("commit-msg", "echo msg >> .git/order\nprintf '\\nSigned-off-by: Hook <hook@example.invalid>\\n' >> \"$1\"\n"),
+        ("post-commit", "echo post >> .git/order\n"),
+    ] {
+        let hook = sandbox.write(&repo, &format!(".git/hooks/{name}"), &format!("#!/bin/sh\n{body}"));
+        executable(&hook);
+    }
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["add", "a.txt"]);
+    let (app, git) = open_on(cx, &repo, native, |_| {});
+    wait_identity(&app, cx);
+    app.type_message(cx, "Hooked");
+    assert!(commit(&app, cx));
+    app.when_idle(cx);
+    let order = std::fs::read_to_string(repo.join(".git/order")).unwrap();
+    assert_eq!(order.replace("\r\n", "\n"), "pre\nmsg\npost\n");
+    assert_eq!(
+        run(&repo, &["log", "-1", "--format=%B"]).trim_end(),
+        "Hooked\n\nSigned-off-by: Hook <hook@example.invalid>"
+    );
+    assert_eq!(status(&repo), Vec::<(String, String)>::new());
+    no_program_was_asked(git);
+}
+
+#[gpui::test]
+fn the_commit_hooks_run_in_order_and_may_rewrite_the_message(cx: &mut TestAppContext) {
+    the_commit_hooks_run_in_order_and_may_rewrite_the_message_on(cx, false);
+}
+
+#[gpui::test]
+fn the_commit_hooks_run_in_order_and_may_rewrite_the_message_in_process(cx: &mut TestAppContext) {
+    the_commit_hooks_run_in_order_and_may_rewrite_the_message_on(cx, true);
+}
+
+/// A `commit-msg` hook that refuses keeps the draft, the staged files and HEAD, and its words are in the details.
+fn a_refusing_commit_msg_hook_leaves_everything_as_it_was_on(cx: &mut TestAppContext, native: bool) {
+    let sandbox = Sandbox::new(if native { "msg_hook_native" } else { "msg_hook_command" });
+    let repo = sandbox.repository("msghook", &[("a.txt", "a\n")]);
+    let hook = sandbox.write(&repo, ".git/hooks/commit-msg", "#!/bin/sh\necho 'subject too vague' >&2\nexit 3\n");
+    executable(&hook);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["add", "a.txt"]);
+    let before = head(&repo);
+    let (app, git) = open_on(cx, &repo, native, |_| {});
+    wait_identity(&app, cx);
+    app.type_message(cx, "stuff");
+    assert!(!commit(&app, cx));
+    app.when_idle(cx);
+    let error = app.operations.read_with(cx, |operations, _| operations.error().cloned()).expect("an error");
+    assert!(error.details.contains("subject too vague"), "{}", error.details);
+    assert_eq!(app.message(cx), "stuff");
+    assert_eq!(head(&repo), before);
+    assert_eq!(status(&repo), pairs(&[("M ", "a.txt")]));
+    assert_eq!(app.staged_paths(cx), ["a.txt"], "the list was read again after the failure");
+    no_program_was_asked(git);
+}
+
+#[gpui::test]
+fn a_refusing_commit_msg_hook_leaves_everything_as_it_was(cx: &mut TestAppContext) {
+    a_refusing_commit_msg_hook_leaves_everything_as_it_was_on(cx, false);
+}
+
+#[gpui::test]
+fn a_refusing_commit_msg_hook_leaves_everything_as_it_was_in_process(cx: &mut TestAppContext) {
+    a_refusing_commit_msg_hook_leaves_everything_as_it_was_on(cx, true);
+}
+
+/// Nothing staged: the Commit button is disabled with its reason on both routes (an empty commit cannot be asked
+/// for, and a tree equal to HEAD's is "nothing to commit").
+fn nothing_staged_disables_the_commit_with_a_reason_on(cx: &mut TestAppContext, native: bool) {
+    let sandbox = Sandbox::new(if native { "empty_native" } else { "empty_command" });
+    let repo = sandbox.repository("nothing", &[("a.txt", "a\n")]);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    let (app, git) = open_on(cx, &repo, native, |_| {});
+    wait_identity(&app, cx);
+    app.type_message(cx, "Nothing to say");
+    let reason = app.composer.read_with(cx, |composer, cx| composer.commit_blocked_reason(cx));
+    assert_eq!(reason.as_deref(), Some("Stage the files to commit"));
+    let commands = app.shell.read_with(cx, |shell, _| shell.commands().clone());
+    assert!(!commands.read_with(cx, |commands, cx| commands.can_execute(changes_commands::COMMIT, cx)));
+    assert!(!commit(&app, cx));
+    assert_eq!(status(&repo), pairs(&[(" M", "a.txt")]));
+    no_program_was_asked(git);
+}
+
+#[gpui::test]
+fn nothing_staged_disables_the_commit_with_a_reason(cx: &mut TestAppContext) {
+    nothing_staged_disables_the_commit_with_a_reason_on(cx, false);
+}
+
+#[gpui::test]
+fn nothing_staged_disables_the_commit_with_a_reason_in_process(cx: &mut TestAppContext) {
+    nothing_staged_disables_the_commit_with_a_reason_on(cx, true);
+}
+
+/// A repository that signs its commits: the built-in engine says so by name before it writes anything (an unsigned
+/// commit in its place would be wrong); the draft stays and nothing changed.
+#[gpui::test]
+fn signing_is_refused_by_name_before_anything_is_written(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("signing_native");
+    let repo = sandbox.repository("signed", &[("a.txt", "a\n")]);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["add", "a.txt"]);
+    run(&repo, &["config", "commit.gpgsign", "true"]);
+    let before = head(&repo);
+    let message_file = std::fs::read(repo.join(".git/COMMIT_EDITMSG")).ok();
+    let (app, git) = Harness::open_native(cx, &repo);
+    wait_identity(&app, cx);
+    app.type_message(cx, "Signed, please");
+    assert!(!commit(&app, cx));
+    app.when_idle(cx);
+    let error = app.operations.read_with(cx, |operations, _| operations.error().cloned()).expect("an error");
+    assert!(error.details.contains("commit.gpgSign"), "{}", error.details);
+    assert!(error.details.contains("signed commits are not available"), "{}", error.details);
+    assert_eq!(head(&repo), before);
+    assert_eq!(status(&repo), pairs(&[("M ", "a.txt")]));
+    assert_eq!(std::fs::read(repo.join(".git/COMMIT_EDITMSG")).ok(), message_file, "nothing was written");
+    assert_eq!(app.message(cx), "Signed, please");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+}
+
+/// The built-in engine offers Cancel while a hook runs: the hook is stopped, nothing is committed, the draft and the
+/// staged files stay. (The test executor runs the commit on the test thread, so the token is cancelled from a thread
+/// of its own, as the Cancel button's click would.)
+#[gpui::test]
+fn cancel_stops_a_running_commit_hook_and_leaves_the_repository_as_it_was(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cancel_hook_native");
+    let repo = sandbox.repository("cancel", &[("a.txt", "a\n")]);
+    let hook = sandbox.write(&repo, ".git/hooks/pre-commit", "#!/bin/sh\necho started > .git/started\nsleep 60\n");
+    executable(&hook);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["add", "a.txt"]);
+    let before = head(&repo);
+    let (app, git) = Harness::open_native(cx, &repo);
+    wait_identity(&app, cx);
+    app.type_message(cx, "Cancel me");
+    let done = Rc::new(Cell::new(false));
+    let _subscription = cx.update(|cx| {
+        let done = done.clone();
+        cx.subscribe(&app.operations, move |tracker, _: &sgd_workspace::operations::OperationEvent, cx| {
+            if done.get() {
+                return;
+            }
+            let operation = tracker.read(cx).running().iter().find(|op| op.text().starts_with("Committing"));
+            if let Some(operation) = operation {
+                assert!(operation.can_cancel(), "{} offers Cancel", operation.text());
+                done.set(true);
+                let token = operation.cancel_token().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    token.cancel();
+                });
+            }
+        })
+    });
+    let started = std::time::Instant::now();
+    assert!(!commit(&app, cx));
+    assert!(started.elapsed().as_secs() < 30, "cancel took {:?}", started.elapsed());
+    app.when_idle(cx);
+    assert!(done.get(), "the commit was offered Cancel");
+    assert!(repo.join(".git/started").exists(), "the hook had started");
+    assert_eq!(head(&repo), before);
+    assert_eq!(status(&repo), pairs(&[("M ", "a.txt")]));
+    assert_eq!(app.message(cx), "Cancel me");
+    assert!(!app.operations.read_with(cx, |operations, _| operations.has_error()));
+    assert!(!repo.join(".git/index.lock").exists() && !repo.join(".git/HEAD.lock").exists());
     assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }

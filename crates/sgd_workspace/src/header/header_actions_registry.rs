@@ -69,18 +69,6 @@ impl HeaderActions {
                 return;
             };
             this.update(cx, |this, cx| {
-                // The built-in engine cannot create a repository yet: say so before anything changes on disk, and
-                // without an attempt to run a Git program.
-                if git.is_native() {
-                    let pending = anyhow::Error::new(sgd_core::Unsupported {
-                        operation: "create a repository".into(),
-                        requirement: "that is not available yet".into(),
-                    });
-                    this.operations.update(cx, |tracker, cx| {
-                        tracker.report_error(OperationError::from_error(&pending, Some("Initialize")), cx)
-                    });
-                    return;
-                }
                 if this.is_writing(cx) {
                     this.show_notice(BLOCKED_BY_WRITE, cx);
                     return;

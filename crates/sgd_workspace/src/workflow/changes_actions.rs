@@ -338,12 +338,17 @@ impl ChangesActions {
             }
         });
         let write_message = message.clone();
-        let write = self.write(
+        // A Git program's commit cannot be stopped once it runs. The built-in engine's can, up to the moment its branch
+        // moves, so Cancel is offered while its hooks run (a cancelled commit leaves the staged files and the draft).
+        let cancellable = session.git.is_native();
+        let write = self.write_with(
             &session,
             "Committing…".to_string(),
-            move |git, location| {
-                // Core's tracked commit: a stopped Git's lock files are reported; no Cancel once it runs.
-                git.commit(&location, &write_message, identity.as_ref(), Some(&|_: Progress| {}), &Cancel::new())?;
+            cancellable,
+            move |git, location, cancel| {
+                // Core's tracked commit: a stopped Git's lock files are reported.
+                let cancel = if cancellable { cancel } else { Cancel::new() };
+                git.commit(&location, &write_message, identity.as_ref(), Some(&|_: Progress| {}), &cancel)?;
                 git.resolve_tip(&location)
             },
             Some(select),

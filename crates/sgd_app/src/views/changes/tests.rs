@@ -333,6 +333,56 @@ fn primary_enter_commits_from_the_message_box_and_undo_returns_the_message(cx: &
     assert!(dialog, "undo asks for confirmation");
 }
 
+/// The same keyboard commit over the built-in engine: a hook that refuses keeps the message and the staged file and
+/// says why; the retry makes the commit, with no Git program asked for.
+#[sgd_selfcheck_macros::view_test]
+fn primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_commit_native");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "a.txt", "two\n");
+    common::run(&checkout, &["add", "a.txt"]);
+    let hook = sandbox.write(
+        &checkout,
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\nif [ -e .git/refuse ]; then echo 'blocked by the hook' >&2; exit 1; fi\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = hook;
+    sandbox.write(&checkout, ".git/refuse", "");
+    let before = common::run(&checkout, &["rev-parse", "HEAD"]);
+    let mut view = ViewHarness::open_native(cx, &checkout);
+    let composer_model = composer(&mut view);
+    let ready = composer_model.clone();
+    assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
+    view.settle();
+    composer_model.update(&mut view.cx, |composer, cx| composer.request_message_focus(cx));
+    view.settle();
+    view.cx.simulate_input("Committed in process");
+    view.cx.run_until_parked();
+
+    view.press(&format!("{}-enter", primary()));
+    wait_idle(&mut view);
+    assert_eq!(common::run(&checkout, &["rev-parse", "HEAD"]), before, "the hook refused: no commit");
+    assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "Committed in process");
+    let details = view.read(|workspace, cx| {
+        workspace.shell().read(cx).operations().read(cx).error().map(|error| error.details.clone()).unwrap_or_default()
+    });
+    assert!(details.contains("blocked by the hook"), "{details}");
+    assert_eq!(staged(&mut view).len(), 1, "the file is still staged");
+
+    std::fs::remove_file(checkout.join(".git/refuse")).unwrap();
+    view.press(&format!("{}-enter", primary()));
+    wait_idle(&mut view);
+    assert_eq!(common::run(&checkout, &["log", "-1", "--format=%s"]).trim(), "Committed in process");
+    assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "");
+    assert!(staged(&mut view).is_empty());
+    assert_eq!(sgd_core::Git::cli_attempts_total(), 0, "a Git program was asked for");
+}
+
 #[sgd_selfcheck_macros::view_test]
 fn the_identity_picker_opens_with_the_choices_and_chooses_from_the_keyboard(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_identity");

@@ -90,6 +90,12 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   that parsed to none) returns before `strlen`. `git_net_url_apply_redirect`'s own reads were checked: its `url->scheme`,
   `host` and `port` reads are guarded, and a path-only location replaces `url->path` with a copy.
   `crates/sgd_core/tests/native_redirect_crash.rs` runs the four operations over both schemes in a child process.
+- **A redirect to another tail is refused** (`git_net_url_apply_redirect`, `redirect_different_tail`). The address a redirect
+  leads to must end with what was asked for (`/info/refs?service=...`), as in Git; anything else (a location with no query, a
+  place of another name, the other service) fails with `unable to update url base from redirection: asked for: <address>,
+  redirect: <location>` before another request is sent. Before, the rest of the address was guessed and the next requests went
+  to wrong addresses (`.../info/refs/info/refs?service=...`, a POST to `.../info/refs/git-upload-pack`).
+  `native_redirect_crash.rs` counts the server's requests for clone, fetch, Test connection and push.
 - **The accepted certificate lasts as long as the request** (`send_request`, `winhttp_stream_free`). The certificate the
   check accepted first was kept in a buffer of one `send_request` call and the callback's pointer was cleared when it
   returned, so the later legs of an NTLM or Digest exchange, which WinHTTP sends from inside `WinHttpReceiveResponse`,
@@ -809,6 +815,15 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (parser->port_len) {
  		port_specified = 1;
+@@ -886,7 +897,7 @@
+  * Check for both, starting with the stripped case first,
+  * since it appears to be more common.
+  */
+-static void remove_service_suffix(
++static bool remove_service_suffix(
+ 	git_net_url *url,
+ 	const char *service_suffix)
+ {
 @@ -894,8 +905,14 @@
  	size_t full_suffix_len = strlen(service_suffix);
  	size_t suffix_len = service_query ?
@@ -819,7 +834,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +
 +	/* Simple Git Desktop: a redirect has no query, or no path, as often as it has them */
 +	if (!url->path)
-+		return;
++		return false;
 +
 +	path_len = strlen(url->path);
  
@@ -834,10 +849,19 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			truncate = suffix_offset;
  		}
  	}
-@@ -930,10 +947,90 @@
- 	}
- }
+@@ -927,20 +944,149 @@
  
+ 		git__free(url->query);
+ 		url->query = NULL;
+-	}
+-}
+-
++		return true;
++	}
++
++	return false;
++}
++
 +/*
 + * Simple Git Desktop: how a redirect is written in an error message. Never any user information; a location that is
 + * not an address (a path) stays as it is.
@@ -910,6 +934,33 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +	return -1;
 +}
 +
++static int redirect_different_tail(const char *asked, const char *location)
++{
++	git_str to = GIT_STR_INIT;
++	size_t i;
++
++	redirect_display(&to, location);
++
++	if (!git_str_oom(&to)) {
++		if (to.size > 200) {
++			git_str_truncate(&to, 200);
++			git_str_puts(&to, "...");
++		}
++
++		for (i = 0; i < to.size; i++) {
++			unsigned char c = (unsigned char)to.ptr[i];
++			if (c < 0x20 || c == 0x7f)
++				to.ptr[i] = '?';
++		}
++
++		git_error_set(GIT_ERROR_NET, "unable to update url base from redirection: asked for: %s, redirect: %s", asked,
++			to.ptr);
++	}
++
++	git_str_dispose(&to);
++	return -1;
++}
++
 +/*
 + * Simple Git Desktop: a redirect stays on the server the person chose. It is followed only when the request may be
 + * redirected at all (the first one, `info/refs`), and then only to a path of the same server, to the same scheme, host
@@ -926,10 +977,24 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	const char *service_suffix)
  {
  	git_net_url tmp = GIT_NET_URL_INIT;
-@@ -941,6 +1038,11 @@
++	git_str asked = GIT_STR_INIT;
+ 	int error = 0;
  
  	GIT_ASSERT(url);
  	GIT_ASSERT(redirect_location);
++
++	if (service_suffix && allow_redirect) {
++		/* what was asked for, for the message (no user information) */
++		size_t path_len = url->path ? strlen(url->path) : 0;
++		const char *suffix = service_suffix;
++
++		origin_display(&asked, url);
++		if (path_len)
++			git_str_put(&asked, url->path, path_len);
++		if (path_len && url->path[path_len - 1] == '/' && suffix[0] == '/')
++			suffix++;
++		git_str_puts(&asked, suffix);
++	}
 +
 +	if (!allow_redirect) {
 +		error = redirect_refused(url, redirect_location);
@@ -938,7 +1003,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (redirect_location[0] == '/') {
  		git__free(url->path);
-@@ -950,34 +1052,47 @@
+@@ -950,41 +1096,62 @@
  			goto done;
  		}
  	} else {
@@ -999,16 +1064,36 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +		tmp.password = NULL;
  
  		git_net_url_swap(url, &tmp);
+-	}
+-
+-	/* Remove the service suffix if it was given to us */
+-	if (service_suffix)
+-		remove_service_suffix(url, service_suffix);
 +
 +		/* `tmp` holds the previous address now */
 +		url->username = tmp.username;
 +		tmp.username = NULL;
 +		url->password = tmp.password;
 +		tmp.password = NULL;
- 	}
++	}
++
++	/*
++	 * Remove the service suffix if it was given to us. Simple Git Desktop: as Git does ("unable to update url base from
++	 * redirection"), a redirect to an address that does not end with what was asked for (`/info/refs?service=...`) is
++	 * refused before anything else is sent: the rest of the address would be guessed, and the next request would go to
++	 * a wrong one.
++	 */
++	if (service_suffix && !remove_service_suffix(url, service_suffix)) {
++		error = redirect_different_tail(asked.ptr ? asked.ptr : "", redirect_location);
++		goto done;
++	}
  
- 	/* Remove the service suffix if it was given to us */
-@@ -1006,7 +1121,7 @@
+ done:
++	git_str_dispose(&asked);
+ 	git_net_url_dispose(&tmp);
+ 	return error;
+ }
+@@ -1006,7 +1173,7 @@
  
  bool git_net_url_is_ipv6(git_net_url *url)
  {
@@ -1017,7 +1102,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  }
  
  void git_net_url_swap(git_net_url *a, git_net_url *b)
-@@ -1096,8 +1211,12 @@
+@@ -1096,8 +1263,12 @@
  		port_len = pattern_len - wildcard - domain_len - 1;
  	}
  

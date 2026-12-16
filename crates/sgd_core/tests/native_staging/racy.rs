@@ -108,7 +108,8 @@ fn attempt(first_native: bool, later: Later, edit: bool) -> Option<()> {
             native_dated(T0 + 900).commit(&location(&dir), "g", None, None, &Cancel::new()).expect("commit");
         }
     }
-    let context = format!("first by {}, then {later:?}, edited: {edit}", if first_native { "the engine" } else { "Git" });
+    let context =
+        format!("first by {}, then {later:?}, edited: {edit}", if first_native { "the engine" } else { "Git" });
     if edit {
         assert_eq!(index_size(&dir, "f"), 0, "{context}: the racily clean entry of f must be smudged");
         let status = git(&["status", "--porcelain", "--", "f"]);

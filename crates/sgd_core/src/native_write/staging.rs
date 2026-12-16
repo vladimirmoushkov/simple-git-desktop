@@ -211,7 +211,7 @@ fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str) {
     let converter = converter.without_safecrlf();
     txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
         let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
-        let content = converter.clone().to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
+        let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
         git2::Oid::hash_object(ObjectType::Blob, &content).ok()
     });
 }
@@ -301,10 +301,7 @@ struct StagePlan {
 /// `advice.addIgnoredFile`: off when it is a false boolean, `Some(true)` when it is set to true (Git then does not
 /// add its "Disable this message" line), `None` when it is not set (Git hints, and says how to turn the hint off).
 fn advice_setting(repo: &Repository) -> Option<bool> {
-    match repo.config().and_then(|config| config.get_bool("advice.addignoredfile")) {
-        Ok(on) => Some(on),
-        Err(_) => None,
-    }
+    repo.config().and_then(|config| config.get_bool("advice.addignoredfile")).ok()
 }
 
 /// Git's pathspec check of `git add`: a path with a symbolic link among its folders is refused, nothing is staged.
@@ -415,6 +412,16 @@ fn plan_stage(
     let mut plan = StagePlan::default();
     let rules = Rules { git, location };
     let mut folded: Option<HashSet<Vec<u8>>> = None;
+    // Another repository that a path of the request goes into: Git stages nothing for it, not even its pointer.
+    let entered: HashSet<&str> = paths
+        .iter()
+        .flat_map(|path| {
+            path.match_indices('/')
+                .map(|(at, _)| &path[..at])
+                .filter(|folder| is_embedded_repository(workdir, folder) && paths_under(&txn.index, folder).is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     // What Git's rules are asked about, all at once: the files the index does not know, the folders named, and the
     // folders above each of them (Git reports the topmost ignored folder, not the file inside it).
     let mut asked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -454,11 +461,14 @@ fn plan_stage(
             .into_iter()
             .chain(folder.then(|| own.clone()))
             .find(|dir| answers.get(dir.as_str()).copied().unwrap_or(false));
-        match top {
+        let found = match top {
             Some(dir) => Some(dir.trim_end_matches('/').to_string()),
             None if !folder && answers.get(own.as_str()).copied().unwrap_or(false) => Some(path.to_string()),
             None => None,
-        }
+        };
+        // Git walks the names the disk has: a path spelled in another case (a folder `d` that is `D` on a
+        // case-insensitive disk) is not walked as it was spelled, so nothing is reported for it.
+        found.filter(|_| spelled_as_on_disk(workdir, path))
     };
     for (position, path) in paths.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
@@ -476,6 +486,11 @@ fn plan_stage(
             ));
         }
         match std::fs::symlink_metadata(workdir.join(path)) {
+            Ok(meta) if meta.is_dir() && entered.contains(path.as_str()) && is_embedded_repository(workdir, path) => {
+                // (its files are not staged either: see `inside_untracked_repository`; an ignore rule that matches the
+                // folder is still reported)
+                plan.ignored.extend(reported(path, true));
+            }
             Ok(meta) if meta.is_dir() => {
                 // An ignored folder is named in Git's hint, and what is tracked in it is still staged.
                 plan.ignored.extend(reported(path, true));
@@ -492,12 +507,25 @@ fn plan_stage(
                 if !own_ignored {
                     plan.adds.push(path.clone());
                     plan.replaced.extend(paths_under(&txn.index, path));
+                } else {
+                    // The file itself is left out, but what the index holds below the name is gone from the disk: Git
+                    // stages those deletions (as it does for every other path that no longer exists).
+                    plan.replaced.extend(
+                        paths_under(&txn.index, path).into_iter().filter(|name| !is_skip_worktree(&txn.index, name)),
+                    );
                 }
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
                 let below = paths_under(&txn.index, path);
                 if named.is_empty() && below.is_empty() {
                     return Err(no_match(path));
+                }
+                if named.is_empty() && below.iter().all(|name| is_skip_worktree(&txn.index, name)) {
+                    // everything the path matches is outside the sparse checkout: Git answers with a hint of its own
+                    return Err(unsupported_error(
+                        STAGE,
+                        format!("{path} is outside the sparse checkout (skip-worktree); nothing was changed"),
+                    ));
                 }
                 plan.ignored.extend(reported(path, false));
                 if !named.is_empty() {
@@ -511,6 +539,23 @@ fn plan_stage(
     Ok(plan)
 }
 
+/// Whether `path` is not spelled on the disk in another case than written here (only a case-insensitive disk can say
+/// no); a part that is not there at all passes.
+fn spelled_as_on_disk(workdir: &Path, path: &str) -> bool {
+    let mut folder = workdir.to_path_buf();
+    for part in path.split('/') {
+        let Ok(entries) = std::fs::read_dir(&folder) else { return true };
+        let names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
+        if names.iter().any(|name| name.to_str() == Some(part)) {
+            folder.push(part);
+            continue;
+        }
+        // Not there at all (a deleted file) is not a spelling question; there in another case is.
+        return !names.iter().any(|name| name.to_string_lossy().to_lowercase() == part.to_lowercase());
+    }
+    true
+}
+
 /// A folder given by name: its own repository becomes a pointer; otherwise what changed below it.
 fn plan_folder(
     rules: &Rules<'_>,
@@ -522,6 +567,7 @@ fn plan_folder(
     cancel: &Cancel,
 ) -> Result<()> {
     let below = paths_under(&txn.index, path);
+    let before = (plan.adds.len(), plan.deletes.len(), plan.embedded.len());
     if is_embedded_repository(workdir, path) {
         if !named.iter().all(|entry| entry.mode == MODE_GITLINK) || !below.is_empty() {
             return Err(unsupported_error(
@@ -600,6 +646,16 @@ fn plan_folder(
             continue;
         }
         plan.adds.push(found);
+    }
+    if before == (plan.adds.len(), plan.deletes.len(), plan.embedded.len())
+        && !below.is_empty()
+        && below.iter().all(|name| is_skip_worktree(&txn.index, name))
+    {
+        // everything the folder holds is outside the sparse checkout: Git answers with a hint of its own
+        return Err(unsupported_error(
+            STAGE,
+            format!("{path} is outside the sparse checkout (skip-worktree); nothing was changed"),
+        ));
     }
     Ok(())
 }
@@ -1044,22 +1100,26 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
         let restored: BTreeSet<&str> = restore.iter().map(|(name, _, _)| name.as_str()).collect();
         // A name is displaced when a restored entry is a file where it has a folder, or a folder where it has a file:
         // one of its folders is restored, or it is a folder of a restored name (sets: the work stays linear).
-        let restored_folders: HashSet<&str> = restored
-            .iter()
-            .flat_map(|name| name.match_indices('/').map(move |(at, _)| &name[..at]))
-            .collect();
+        let restored_folders: HashSet<&str> =
+            restored.iter().flat_map(|name| name.match_indices('/').map(move |(at, _)| &name[..at])).collect();
         let displaced = |name: &str| {
             restored_folders.contains(name) || name.match_indices('/').any(|(at, _)| restored.contains(&name[..at]))
         };
+        // Git names every pathspec that matched nothing, one line each, and stops after looking at all of them.
+        let mut unmatched: Vec<String> = Vec::new();
         for (path, names, head_empty) in &planned {
             if *head_empty && names.iter().all(|name| displaced(name)) {
-                return Err(git_error(format!("error: pathspec '{path}' did not match any file(s) known to git"), 1));
+                unmatched.push(format!("error: pathspec '{path}' did not match any file(s) known to git"));
+                continue;
             }
             for name in names {
                 if !restored.contains(name.as_str()) {
                     remove.insert(name.clone());
                 }
             }
+        }
+        if !unmatched.is_empty() {
+            return Err(git_error(unmatched.join("\n"), 1));
         }
     }
     drop(tree);

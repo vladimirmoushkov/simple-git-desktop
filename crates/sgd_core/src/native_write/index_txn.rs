@@ -114,6 +114,9 @@ impl Fold {
     }
 }
 
+/// Which blob Git would store for the bytes read from a path (see [`IndexTxn::smudge_racy`]).
+pub type BlobIdOf<'a> = dyn FnMut(&Repository, &Index, &str, Vec<u8>, &IndexEntry) -> Option<git2::Oid> + 'a;
+
 pub struct IndexTxn {
     /// A repository handle of its own, whose index is the locked copy.
     pub repo: Repository,
@@ -475,7 +478,7 @@ impl IndexTxn {
     /// `blob_id` answers which blob Git would store for `bytes` read from `path` (None: it cannot be told here); the
     /// default, [`IndexTxn::smudge_racy_raw`], hashes the bytes as they are, which smudges a file that Git converts
     /// on its way in (line ends) even when its converted content equals the entry's: harmless, only slower.
-    pub fn smudge_racy(&mut self, blob_id: &mut dyn FnMut(&Repository, &Index, &str, Vec<u8>, &IndexEntry) -> Option<git2::Oid>) {
+    pub fn smudge_racy(&mut self, blob_id: &mut BlobIdOf<'_>) {
         self.smudged = true;
         let (Some(seconds), Some(workdir)) = (self.index_seconds, self.repo.workdir().map(Path::to_path_buf)) else {
             return;

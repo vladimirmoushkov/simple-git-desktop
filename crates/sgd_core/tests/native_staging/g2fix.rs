@@ -11,7 +11,7 @@ fn done(outcome: Outcome) {
 }
 
 /// Makes `link` a link to the folder `target` (relative to the link's folder). False where the machine cannot.
-fn folder_link(target: &str, link: &Path) -> bool {
+pub fn folder_link(target: &str, link: &Path) -> bool {
     #[cfg(windows)]
     let result = std::os::windows::fs::symlink_dir(target.replace('/', "\\"), link);
     #[cfg(not(windows))]
@@ -122,6 +122,20 @@ fn a_folder_that_becomes_a_file_drops_its_entries() {
     done(rig.stage("only the new file", &["src/app"]));
 }
 
+/// A folder that becomes a file inside a folder the ignore rules exclude (`*/`): the file is left out, and Git still
+/// stages the deletions of what stood below its name, and says which folder is ignored.
+#[test]
+fn the_deletions_below_a_folder_that_became_a_file_are_staged_under_an_ignore_rule() {
+    let rig = Rig::based("g2_ignored_dir_to_file");
+    commit_folder(&rig, T0 + 800);
+    rig.both(|d| {
+        write(d, ".gitignore", "*/\n");
+        remove_folder(d);
+        write(d, "src/app", "now a file\n");
+    });
+    rig.stage("only the file, which the rules leave out", &["src/app"]);
+}
+
 /// H3: the same for a link in the folder's place.
 #[test]
 fn a_folder_that_becomes_a_link_drops_its_entries() {
@@ -169,8 +183,10 @@ fn a_folder_renamed_in_case_gives_its_new_files_the_new_spelling() {
         write(d, "lib/new.txt", "new\n");
     });
     done(rig.stage("stage all of the renamed folder", &["Lib/old.txt", "lib/new.txt"]));
-    assert!(git_ok(&rig.pair.native, &["ls-files"]).contains("lib/new.txt"), "the new file has the folder's new spelling");
-
+    assert!(
+        git_ok(&rig.pair.native, &["ls-files"]).contains("lib/new.txt"),
+        "the new file has the folder's new spelling"
+    );
 }
 
 /// M2: a skip-worktree file is missing on purpose; staging its folder, or a missing folder above it, keeps it.
@@ -232,7 +248,10 @@ fn paths_inside_a_submodule_or_another_repository() {
     rig.both(|d| write(&d.join("n"), "f.txt", "inner file\n"));
     let outcome = rig.stage("a file inside the submodule", &["n/f.txt"]);
     evidence("staging", format!("g2 L1: a file inside a submodule: {outcome:?}"));
-    assert!(matches!(&outcome, Outcome::Git { code: 128, message } if message.contains("is in submodule")), "{outcome:?}");
+    assert!(
+        matches!(&outcome, Outcome::Git { code: 128, message } if message.contains("is in submodule")),
+        "{outcome:?}"
+    );
     // another repository the index does not know
     let rig = Rig::based("g2_in_repository");
     rig.both(|d| {
@@ -250,7 +269,10 @@ fn paths_inside_a_submodule_or_another_repository() {
     });
     let outcome = rig.stage("a stray file where a submodule is not checked out", &["n/z.txt"]);
     evidence("staging", format!("g2 L1: a stray file in an unpopulated submodule: {outcome:?}"));
-    assert!(matches!(&outcome, Outcome::Git { code: 128, message } if message.contains("is in submodule")), "{outcome:?}");
+    assert!(
+        matches!(&outcome, Outcome::Git { code: 128, message } if message.contains("is in submodule")),
+        "{outcome:?}"
+    );
 }
 
 /// L4: with `advice.addIgnoredFile` set to true Git does not add the line that says how to turn the hint off.

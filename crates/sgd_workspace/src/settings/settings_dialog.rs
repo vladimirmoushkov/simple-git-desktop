@@ -578,12 +578,13 @@ impl DialogModel for SettingsDialog {
         let os = self.host.os();
         self.state.set_busy_text(Some("Checking the editor…".into()));
         let editor_check = editor.clone();
-        let problem = cx.background_spawn(async move {
+        let problem = cx.background_spawn(crate::threading::caught(async move {
             if editor_check.is_empty() { None } else { executable_problem(&editor_check, os, "editor") }
-        });
+        }));
         let cancel = cancel.clone();
         Accepting::Wait(cx.spawn(async move |this, cx| {
-            let editor_problem = problem.await;
+            // A check that panicked does not say "no problem": the error goes to the dialog and nothing is saved.
+            let editor_problem = problem.await?;
             let failed = editor_problem.is_some();
             this.update(cx, |dialog, cx| {
                 dialog.editor_error = editor_problem;

@@ -85,6 +85,12 @@ impl ShellLaunchError {
     }
 }
 
+impl From<crate::threading::InternalError> for ShellLaunchError {
+    fn from(error: crate::threading::InternalError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
 impl fmt::Display for ShellLaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)

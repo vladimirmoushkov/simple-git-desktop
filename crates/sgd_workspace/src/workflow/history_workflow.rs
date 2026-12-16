@@ -673,7 +673,9 @@ impl HistoryWorkflow {
         let session = session.clone();
         self.unpushed_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { git.list_unpushed_commits(&location, sgd_core::UNPUSHED_COMMIT_LIMIT) })
+                .background_spawn(crate::threading::guarded_read(async move {
+                    git.list_unpushed_commits(&location, sgd_core::UNPUSHED_COMMIT_LIMIT)
+                }))
                 .await;
             // The first-parent marks stay on failure; the next refresh (a new session) asks again.
             let Ok(result) = result else { return };
@@ -1073,7 +1075,7 @@ impl HistoryWorkflow {
         let read_tip = tip.clone();
         let now = Utc::now();
         self.commits_task = Some(cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move {
+            let read = cx.background_spawn(crate::threading::guarded_read(async move {
                 let page = match &read_query {
                     None => git.history_page(&location, &read_tip, number, PAGE_SIZE),
                     Some(query) => git.history_search_page(&location, &read_tip, query, number, PAGE_SIZE),
@@ -1081,7 +1083,7 @@ impl HistoryWorkflow {
                 let items: Vec<Arc<CommitItem>> =
                     page.items.into_iter().map(|commit| Arc::new(CommitItem::new(commit, now))).collect();
                 anyhow::Ok((items, page.has_next))
-            });
+            }));
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
@@ -1335,7 +1337,9 @@ impl HistoryWorkflow {
         }
         let (git, location, tip) = (session.git.clone(), session.location.clone(), tip.to_string());
         self.count_task = Some(cx.spawn(async move |this, cx| {
-            let count = cx.background_spawn(async move { git.count_commits(&location, &tip) }).await;
+            let count = cx
+                .background_spawn(crate::threading::guarded_read(async move { git.count_commits(&location, &tip) }))
+                .await;
             // The range shows without a total when the count fails.
             let Ok(count) = count else { return };
             crate::latency::draw_main_soon();
@@ -1399,12 +1403,12 @@ impl HistoryWorkflow {
         let id = commit.commit.id.clone();
         let read_parent = parent.clone();
         self.files_task = Some(cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move {
+            let read = cx.background_spawn(crate::threading::guarded_read(async move {
                 let files = git.commit_files(&location, &id, read_parent.as_deref())?;
                 anyhow::Ok(Arc::new(
                     files.iter().map(|file| Arc::new(FileItem::from_commit_file(file))).collect::<Vec<_>>(),
                 ))
-            });
+            }));
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {

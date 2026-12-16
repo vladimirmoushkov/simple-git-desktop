@@ -186,7 +186,22 @@ impl SettingsHost {
             return tools.clone();
         }
         let discovery = self.discovery.clone();
-        let tools = cx.background_spawn(async move { discovery.discover() }).boxed_local().shared();
+        let operations = self.operations.clone();
+        // A search that panicked does not say "no editors are installed": the error shows and the lists keep waiting.
+        let tools = cx
+            .spawn(async move |cx| {
+                match cx.background_spawn(crate::threading::caught(async move { discovery.discover() })).await {
+                    Ok(tools) => tools,
+                    Err(error) => {
+                        operations.update(cx, |tracker, cx| {
+                            tracker.report_error(error.operation_error(Some("Looking for editors")), cx)
+                        });
+                        futures::future::pending().await
+                    }
+                }
+            })
+            .boxed_local()
+            .shared();
         *self.tools.borrow_mut() = Some(tools.clone());
         tools
     }
@@ -233,7 +248,8 @@ impl SettingsHost {
         let read = cx
             .spawn(async move |cx| {
                 let git = git.await?;
-                let job = cx.background_spawn(async move { git.configured_identity(None) });
+                let job =
+                    cx.background_spawn(crate::threading::guarded_read(async move { git.configured_identity(None) }));
                 let limit = cx.background_executor().timer(Self::GLOBAL_IDENTITY_LIMIT);
                 match futures::future::select(job, limit).await {
                     futures::future::Either::Left((Ok(identity), _)) if identity.is_complete() => {

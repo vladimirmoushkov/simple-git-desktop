@@ -157,18 +157,30 @@ impl CommitEditorDialog {
         let generation = self.render_generation;
         self.is_rendering = true;
         cx.notify();
-        let work =
-            cx.background_spawn(async move { CommitMarkdown::parse_cancellable(&text, &|| cancel.is_cancelled()) });
+        let work = cx.background_spawn(crate::threading::caught(async move {
+            CommitMarkdown::parse_cancellable(&text, &|| cancel.is_cancelled())
+        }));
         self.render_task = Some(cx.spawn(async move |this, cx| {
             let blocks = work.await;
             this.update(cx, |this, cx| {
                 if generation != this.render_generation {
                     return;
                 }
-                if let Some(blocks) = blocks {
-                    this.preview = blocks;
-                    this.is_rendering = false;
-                    cx.notify();
+                match blocks {
+                    Ok(Some(blocks)) => {
+                        this.preview = blocks;
+                        this.is_rendering = false;
+                        cx.notify();
+                    }
+                    // Cancelled: a newer render is on its way.
+                    Ok(None) => {}
+                    // A preview that panicked is not an empty or an old one: it is cleared and the error shows.
+                    Err(error) => {
+                        this.preview = Default::default();
+                        this.is_rendering = false;
+                        this.state.error = Some(crate::operations::OperationError::headline(&error.to_string()));
+                        cx.notify();
+                    }
                 }
             })
             .ok();

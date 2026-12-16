@@ -455,7 +455,7 @@ impl WorkspaceController {
         let busy_cancel = cancel.clone();
         let recent: Vec<RecentRepository> = self.settings.read(cx).current().recent.clone();
         let path = path.to_path_buf();
-        let read = cx.background_spawn(async move {
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
             let full = std::path::absolute(&path).unwrap_or(path);
             let fresh = || {
                 let git = own.clone();
@@ -511,7 +511,7 @@ impl WorkspaceController {
             let session =
                 WorkspaceSession::new(git, location, status, main, alias.as_deref()).with_superproject(superproject);
             anyhow::Ok(OpenRead { session, unstaged, staged, entries, scan, remember })
-        });
+        }));
         self.open_task = Some(cx.spawn(async move |this, cx| {
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
@@ -641,7 +641,7 @@ impl WorkspaceController {
         cx.emit(WorkspaceEvent::RefreshStarted { background });
         let (git, location) = (session.git.clone(), session.location.clone());
         let watch = self.watch.clone();
-        let read = cx.background_spawn(async move {
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
             // What the read starts from: an unchanged signal and stamps later mean this status is still Git's answer.
             let sequence = watch.sequence();
             let before = watch.is_watching(&location).then(|| Baseline::read(&git, &location, sequence));
@@ -652,7 +652,7 @@ impl WorkspaceController {
             let (unstaged, staged) = ChangesWorkflow::build_lists(&status);
             let (entries, scan) = list_submodules(&git, &location, &status);
             anyhow::Ok((status, baseline, unstaged, staged, entries, scan))
-        });
+        }));
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
@@ -774,12 +774,13 @@ impl WorkspaceController {
         let ticket = self.check_ticket;
         let refreshes = self.refresh_ticket;
         let watch = self.watch.clone();
+        // A check that panicked does not say "unchanged": the status is read again and the error is shown.
         let check = cx.background_spawn({
             let session = session.clone_parts();
-            async move {
+            crate::threading::caught(async move {
                 Baseline::read(&session.0, &session.1, baseline.sequence) == baseline
                     && watch.sequence() == baseline.sequence
-            }
+            })
         });
         self.check_task = Some(cx.spawn(async move |this, cx| {
             let unchanged = check.await;
@@ -791,10 +792,15 @@ impl WorkspaceController {
                 {
                     return;
                 }
-                if unchanged {
-                    this.refreshes_skipped += 1;
-                } else {
-                    this.refresh(true, cx);
+                match unchanged {
+                    Ok(true) => this.refreshes_skipped += 1,
+                    Ok(false) => this.refresh(true, cx),
+                    Err(error) => {
+                        this.refresh(true, cx);
+                        this.operations.update(cx, |tracker, cx| {
+                            tracker.report_error(error.operation_error(Some("Checking for changes")), cx)
+                        });
+                    }
                 }
             })
             .ok();
@@ -930,7 +936,18 @@ impl WorkspaceController {
             return;
         }
         let (git, location) = (previous.git.clone(), previous.location.clone());
-        cx.background_spawn(async move { git.close_repository(&location) }).detach();
+        let closing = cx.background_spawn(crate::threading::caught(async move { git.close_repository(&location) }));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = closing.await {
+                this.update(cx, |this, cx| {
+                    this.operations.update(cx, |tracker, cx| {
+                        tracker.report_error(error.operation_error(Some("Closing the repository")), cx)
+                    })
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /// The main checkout (Git's first worktree): the folder holding `.git`, or the bare repository itself.

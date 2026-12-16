@@ -134,11 +134,22 @@ impl ComposerViewModel {
         let drafts = Arc::new(DraftStore::new((!file.as_os_str().is_empty()).then(|| DraftStore::path_beside(&file))));
         let load = {
             let drafts = drafts.clone();
-            cx.background_spawn(async move { drafts.load() })
+            cx.background_spawn(crate::threading::caught(async move { drafts.load() }))
         };
+        let operations_for_drafts = operations.clone();
         let drafts_task = Some(cx.spawn(async move |this, cx| {
-            load.await;
-            this.update(cx, |this, cx| this.on_drafts_loaded(cx)).ok();
+            let loaded = load.await;
+            this.update(cx, |this, cx| match loaded {
+                Ok(()) => this.on_drafts_loaded(cx),
+                // A draft that was not read is not shown as empty: the error says so, and no draft is put in the box.
+                Err(error) => {
+                    this.drafts_task = None;
+                    operations_for_drafts.update(cx, |tracker, cx| {
+                        tracker.report_error(error.operation_error(Some("Reading the saved commit messages")), cx)
+                    });
+                }
+            })
+            .ok();
         }));
         let subscriptions = vec![
             cx.subscribe(&changes, |this, _, event: &ChangesEvent, cx| {
@@ -634,7 +645,8 @@ impl ComposerViewModel {
         self.author_generation += 1;
         let generation = self.author_generation;
         let git = session.git.clone();
-        let read = cx.background_spawn(async move { git.configured_author(Some(&checkout)) });
+        let read =
+            cx.background_spawn(crate::threading::guarded_read(async move { git.configured_author(Some(&checkout)) }));
         self.author_task = Some(cx.spawn(async move |this, cx| {
             let result: anyhow::Result<ConfiguredAuthor> = read.await;
             crate::latency::draw_main_soon();
@@ -812,7 +824,7 @@ impl ComposerViewModel {
         let (git, checkout) = (session.git.clone(), session.location.clone());
         let directory = checkout.git_directory.to_string_lossy().into_owned();
         let read_head = head.clone();
-        let read = cx.background_spawn(async move {
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
             if tracked {
                 let unpushed = git.list_unpushed_commits(&checkout, sgd_core::UNPUSHED_COMMIT_LIMIT)?;
                 if !unpushed.ids.iter().any(|id| id.eq_ignore_ascii_case(&read_head)) {
@@ -820,7 +832,7 @@ impl ComposerViewModel {
                 }
             }
             git.read_pending_tip(&checkout, &read_head, local_only, &Cancel::new())
-        });
+        }));
         self.pending_task = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
             crate::latency::draw_main_soon();

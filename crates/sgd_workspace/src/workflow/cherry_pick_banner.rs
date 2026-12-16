@@ -362,7 +362,9 @@ impl CherryPickBanner {
         let generation = self.generation;
         let (git, location) = (session.git.clone(), session.location.clone());
         self.read_task = Some(cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move { git.read_cherry_pick_state(&location) }).await;
+            let read = cx
+                .background_spawn(crate::threading::guarded_read(async move { git.read_cherry_pick_state(&location) }))
+                .await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 if generation != this.generation {

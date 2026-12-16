@@ -515,7 +515,9 @@ impl StashWorkflow {
         self.files_operation = operation;
         let (git, location, entry) = (session.git.clone(), session.location.clone(), item.entry.clone());
         self.files_task = Some(cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move { git.stash_changes(&location, &entry).map(Arc::new) });
+            let read = cx.background_spawn(crate::threading::guarded_read(async move {
+                git.stash_changes(&location, &entry).map(Arc::new)
+            }));
             let outcome = unless_cancelled(read, cancel).await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
@@ -641,7 +643,9 @@ impl StashWorkflow {
         self.reading = true;
         self.read_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { if location.is_bare { Ok(Vec::new()) } else { git.stashes(&location) } })
+                .background_spawn(crate::threading::guarded_read(async move {
+                    if location.is_bare { Ok(Vec::new()) } else { git.stashes(&location) }
+                }))
                 .await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {

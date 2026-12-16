@@ -164,7 +164,7 @@ impl SubmoduleScan {
         let lifetime = self.lifetime.clone();
         let list = cx.background_spawn({
             let git = git.clone();
-            async move { git.list_submodule_checkouts(&location).unwrap_or_default() }
+            crate::threading::caught(async move { git.list_submodule_checkouts(&location).unwrap_or_default() })
         });
         self.list_task = Some(cx.spawn(async move |this, cx| {
             let submodules = list.await;
@@ -174,7 +174,11 @@ impl SubmoduleScan {
                 }
                 this.listing = false;
                 this.list_task = None;
-                this.reconcile(&git, submodules, force, cx);
+                match submodules {
+                    Ok(submodules) => this.reconcile(&git, submodules, force, cx),
+                    // A list that panicked is not an empty list: what is known stays, nothing is marked as gone.
+                    Err(error) => log::error!("listing the submodules failed: {}", error.detail()),
+                }
             })
             .ok();
         }));
@@ -253,7 +257,9 @@ impl SubmoduleScan {
             let (submodule, cancel) = (entry.submodule.clone(), entry.cancel.token().clone());
             let read = cx.background_spawn({
                 let (git, cancel) = (git.clone(), cancel.clone());
-                async move { git.count_changes_inside(&submodule, INSIDE_LIMIT, &cancel) }
+                crate::threading::guarded_read(
+                    async move { git.count_changes_inside(&submodule, INSIDE_LIMIT, &cancel) },
+                )
             });
             let git = git.clone();
             // Not stored: dropping the task of a replaced entry would leave its slot taken.

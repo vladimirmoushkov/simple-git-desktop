@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -355,7 +355,14 @@ impl Writer {
         }
         state.writing = true;
         let writer = self.clone();
-        let spawned = thread::Builder::new().name("sgd-settings-writer".into()).spawn(move || writer.write_loop());
+        let spawned = thread::Builder::new().name("sgd-settings-writer".into()).spawn(move || {
+            // A panic ends only this thread, but `writing` would stay set: every later save would wait for a writer
+            // that is gone, and `flush` (on the UI thread, when the app closes) would wait for ever.
+            let again = writer.clone();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || writer.write_loop())).is_err() {
+                again.stopped_by_panic();
+            }
+        });
         if spawned.is_err() {
             state.writing = false;
         }
@@ -405,6 +412,30 @@ impl Writer {
             self.idle.notify_all();
             return;
         }
+    }
+}
+
+impl Writer {
+    /// The writer thread ended by a panic: the save is reported as failed (it was not written), the next save starts
+    /// a new writer, and everything that waits for this one is let go.
+    fn stopped_by_panic(&self) {
+        let problem = SettingsProblem {
+            message: format!(
+                "Settings could not be saved to {}: an internal error stopped the save.",
+                self.file.display()
+            ),
+            preserved_path: None,
+        };
+        *self.problem.lock().unwrap_or_else(PoisonError::into_inner) = Some(problem.clone());
+        let handlers: Vec<WriteFailedHandler> =
+            self.write_failed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for handler in handlers {
+            // A handler that panics must not keep the others from hearing of it.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&problem)));
+        }
+        let mut state = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        state.writing = false;
+        self.idle.notify_all();
     }
 }
 
@@ -832,6 +863,31 @@ mod tests {
         assert_eq!(loaded(SettingsLocation::new(&file)).1.git_path.as_deref(), Some("kept"));
         assert_eq!(reported.lock().unwrap().len(), 1);
         assert!(files_matching(&root, ".tmp").is_empty());
+    }
+
+    #[test]
+    fn a_panic_in_the_writer_does_not_leave_a_save_waiting_for_ever() {
+        let root = root();
+        let file = at(&root, "settings.json");
+        let mut store = SettingsStore::new(SettingsLocation::new(&file));
+        store.load();
+        let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = heard.clone();
+        // The first handler panics (it runs on the writer thread, after the failed write); the second still hears.
+        store.on_write_failed(|_| panic!("a handler that fails"));
+        store.on_write_failed(move |problem| sink.lock().unwrap().push(problem.message.clone()));
+        fs::create_dir(&file).unwrap();
+        store.update(|s| s.git_path = Some("lost".into()));
+        // Returns (a writer that panicked used to leave `writing` set, and this waited for ever).
+        store.flush();
+        assert!(store.problem().is_some());
+
+        // The next save starts a new writer and writes.
+        fs::remove_dir(&file).unwrap();
+        store.update(|s| s.git_path = Some("after".into()));
+        store.flush();
+        assert_eq!(loaded(SettingsLocation::new(&file)).1.git_path.as_deref(), Some("after"));
+        assert!(!heard.lock().unwrap().is_empty());
     }
 
     // ------------------------------------------------------------------ damaged and unreadable files

@@ -39,7 +39,7 @@ use super::index_txn::Settings;
 use super::path_rules::{self, System};
 use super::worktree_writer::{
     self as writer, GITLINK, Job, Kind, Prepared, SYMLINK, Seen, Token, can_replace, parallel, parallel_with, print_of,
-    see, sweep_temp,
+    see,
 };
 use crate::Git;
 use crate::model::RepositoryLocation;
@@ -187,6 +187,8 @@ struct Disk<'a> {
     /// Parts of paths already judged: a folder (true) or something else.
     parts: HashMap<PathBuf, Part>,
     unreadable: Vec<String>,
+    /// Exact paths of temporary files of an earlier stopped move (hidden from the comparison).
+    stale: &'a HashSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -219,13 +221,22 @@ impl<'a> Disk<'a> {
             let listed = match std::fs::read_dir(folder) {
                 Ok(entries) => {
                     let mut names = HashSet::new();
+                    let here = self.relative(folder);
                     let mut failed = false;
                     for entry in entries {
                         match entry {
                             Ok(entry) => {
                                 let name = entry.file_name();
-                                // a temporary file of an interrupted write of ours is not somebody's file
-                                if !name.to_str().is_some_and(|n| sweep_temp(folder, n)) {
+                                // a temporary file of an earlier stopped move of ours, by its exact name (the record
+                                // lists it), is not somebody's file
+                                let hidden = name.to_str().is_some_and(|n| {
+                                    if here == "." {
+                                        self.stale.contains(n)
+                                    } else {
+                                        self.stale.contains(&format!("{here}/{n}"))
+                                    }
+                                });
+                                if !hidden {
                                     names.insert(name);
                                 }
                             }
@@ -347,6 +358,7 @@ fn uncovered_below(
     covered: &HashSet<&str>,
     out: &mut Vec<(String, bool)>,
     unreadable: &mut Vec<String>,
+    stale: &HashSet<String>,
 ) {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -367,10 +379,11 @@ fn uncovered_below(
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if sweep_temp(folder, &name) {
+        let path = format!("{relative}/{name}");
+        // a temporary file of an earlier stopped move of ours, by its exact name: not somebody's file
+        if stale.contains(&path) {
             continue;
         }
-        let path = format!("{relative}/{name}");
         let meta = match std::fs::symlink_metadata(entry.path()) {
             Ok(meta) => meta,
             // gone since it was listed: nothing there
@@ -384,7 +397,7 @@ fn uncovered_below(
             if std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
                 out.push((path, true));
             } else {
-                uncovered_below(&entry.path(), &path, covered, out, unreadable);
+                uncovered_below(&entry.path(), &path, covered, out, unreadable, stale);
             }
         } else if !covered.contains(path.as_str()) {
             out.push((path, false));
@@ -492,6 +505,13 @@ fn content_id(
         };
         return Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());
     }
+    // A file whose reading is denied cannot be proved to hold what the index says: like Git, which then takes it as
+    // changed, this is told apart from other failures (the caller words it as local changes).
+    if let Err(error) = std::fs::File::open(&full)
+        && error.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        return Err(READ_DENIED.to_string());
+    }
     // A file that nothing converts is hashed as it is read, in pieces: no memory for it, whatever its size.
     if plan.crlf == crate::native_patch::convert::Crlf::Binary && !plan.ident {
         return Oid::hash_file(git2::ObjectType::Blob, &full).map_err(|e| e.message().to_string());
@@ -511,6 +531,9 @@ fn content_id(
     let converted = quiet.to_git(plan, path, bytes, &mut from_index).map_err(|stopped| format!("{stopped:?}"))?;
     Oid::hash_object(git2::ObjectType::Blob, &converted).map_err(|e| e.message().to_string())
 }
+
+/// What `content_id` answers for a file whose reading is denied.
+const READ_DENIED: &str = "reading is denied";
 
 /// Held while a file over the writer's size limit is read into memory for the comparison.
 static LARGE_READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -623,12 +646,14 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
 
     let git_dir = repo.path().to_path_buf();
     let record = writer::load_record(&git_dir);
+    let stale: HashSet<String> = writer::record_temps(&git_dir).into_iter().collect();
     let mut disk = Disk {
         workdir,
         ignorecase: settings.ignorecase,
         listings: HashMap::new(),
         parts: HashMap::new(),
         unreadable: Vec::new(),
+        stale: &stale,
     };
     let mut found = Found::default();
     let removed: HashSet<&str> = changes
@@ -719,7 +744,14 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                     } else {
                         let mut listed = Vec::new();
                         let mut unreadable = Vec::new();
-                        uncovered_below(&workdir.join(&actual), &actual, &removed_only, &mut listed, &mut unreadable);
+                        uncovered_below(
+                            &workdir.join(&actual),
+                            &actual,
+                            &removed_only,
+                            &mut listed,
+                            &mut unreadable,
+                            &stale,
+                        );
                         seen.kind == Kind::Dir && listed.is_empty() && unreadable.is_empty()
                     }
                 };
@@ -795,7 +827,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                 // own check of removed submodules); nothing else to judge here
                 if change.new.is_some_and(|(_, mode)| mode != GITLINK) && is_dir {
                     let mut inside = Vec::new();
-                    uncovered_below(&workdir.join(path), path, &removed, &mut inside, &mut found.unreadable);
+                    uncovered_below(&workdir.join(path), path, &removed, &mut inside, &mut found.unreadable, &stale);
                     found.untracked.extend(inside.into_iter().map(|(p, _)| p));
                 }
                 jobs.push(Job {
@@ -835,7 +867,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                 let empty = std::fs::read_dir(&inside).map(|mut e| e.next().is_none()).unwrap_or(false);
                 if !empty && !names_commit(&inside, new_id) {
                     let mut listed = Vec::new();
-                    uncovered_below(&inside, path, &removed, &mut listed, &mut found.unreadable);
+                    uncovered_below(&inside, path, &removed, &mut listed, &mut found.unreadable, &stale);
                     found.untracked.extend(if listed.is_empty() {
                         vec![path.to_string()]
                     } else {
@@ -847,7 +879,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                 found.untracked_dirs.push(path.to_string());
             } else {
                 let mut listed = Vec::new();
-                uncovered_below(&workdir.join(path), path, &removed, &mut listed, &mut found.unreadable);
+                uncovered_below(&workdir.join(path), path, &removed, &mut listed, &mut found.unreadable, &stale);
                 for (listed_path, repository) in listed {
                     // an embedded repository is somebody's work whatever an ignore rule says
                     if repository {
@@ -979,6 +1011,8 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         match verdict {
             Some(Ok(true)) => {}
             Some(Ok(false)) => found.modified.push(jobs[*at].path.clone()),
+            // Git cannot compare it either, and calls it changed
+            Some(Err(reason)) if reason == READ_DENIED => found.modified.push(jobs[*at].path.clone()),
             Some(Err(reason)) => {
                 found.shape.push(format!("{} (its state could not be read: {reason})", jobs[*at].path));
             }
@@ -1089,7 +1123,15 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
             (change.path.clone(), checkout_guards::exact_entry(index, &change.path).map(|entry| print_of(&entry)))
         })
         .collect();
-    Ok(Token(Prepared { workdir: workdir.to_path_buf(), git_dir, settings, converter, jobs, prints }))
+    Ok(Token(Prepared {
+        workdir: workdir.to_path_buf(),
+        git_dir,
+        settings,
+        converter,
+        jobs,
+        prints,
+        stale_temps: stale.into_iter().collect(),
+    }))
 }
 
 fn shown(paths: &[String]) -> String {

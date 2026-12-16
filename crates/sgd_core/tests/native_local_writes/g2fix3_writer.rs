@@ -376,9 +376,11 @@ fn a_file_or_folder_renamed_only_in_capitals_switches_when_the_old_one_is_clean(
     assert_eq!(read(&pair2.native, "README"), "my edit\n");
 }
 
-/// Temporary files of ours that nobody owns any more are removed by the next write; those of a running process stay.
+/// The temporary files of a stopped move that its record lists by exact name are removed by the next move that goes
+/// ahead; a file that only looks like one is somebody's (round 5, N3).
 #[test]
-fn leftover_temporary_files_of_dead_processes_are_cleaned_up() {
+fn leftover_temporary_files_of_a_stopped_move_are_cleaned_up_by_exact_name() {
+    use sgd_core::native_write::worktree_writer::temp_name_for;
     let sb = Sandbox::new("g2fix3_temp");
     let pair = Pair::new(&sb);
     add_edit_branch(&pair);
@@ -392,14 +394,21 @@ fn leftover_temporary_files_of_dead_processes_are_cleaned_up() {
         child.wait().unwrap();
         id
     };
-    let ours = std::process::id();
-    write(&pair.native, &format!(".sgd-write-{dead}-0.tmp"), "half a file");
-    write(&pair.native, &format!(".sgd-write-{ours}-7.tmp"), "half a file");
+    let listed = temp_name_for(dead, "a.txt");
+    let ours = temp_name_for(std::process::id(), "z.txt");
+    write(&pair.native, &listed, "half a file");
+    write(&pair.native, &ours, "a file of this process that no record lists");
+    std::fs::write(
+        git_dir(&pair.native).join("sgd-written"),
+        format!("sgd-written 1\nowner {dead}\n100644 0000000000000000000000000000000000000000 a.txt\n"),
+    )
+    .unwrap();
     let status_before = git_ok(&pair.native, &["status", "--porcelain", "--untracked-files=all"]);
     assert!(status_before.contains(".sgd-write-"));
     switch_branch(&native(), &pair.location(), "edit", &Cancel::new()).expect("the switch");
     let names = worktree_files(&pair.native);
-    assert!(!names.contains(".sgd-write-"), "no leftover of a dead process or of an earlier call: {names}");
+    assert!(!names.contains(&listed), "the file the record lists is gone: {names}");
+    assert!(names.contains(&ours), "a file no record lists is not touched: {names}");
 }
 
 /// A move never leaves a temporary file behind, whatever the outcome.

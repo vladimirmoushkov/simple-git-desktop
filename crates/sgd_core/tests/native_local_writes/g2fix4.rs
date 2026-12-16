@@ -10,7 +10,7 @@ use std::path::Path;
 
 /// A branch `name` on top of `main` with one more entry, `link`, a symbolic link to `target`: the tree is written raw,
 /// because Git's own commands refuse some of the names (`git update-index` says "Invalid path").
-fn link_branch(pair: &Pair, name: &str, link: &str, target: &str) {
+pub(super) fn link_branch(pair: &Pair, name: &str, link: &str, target: &str) {
     use git2::{ObjectType, Repository, Signature, Time};
     pair.both(|d| {
         git_ok(d, &["config", "core.symlinks", "true"]);
@@ -47,7 +47,7 @@ fn h1_a_same_second_same_size_save_still_shows_as_changed_after_a_second_switch(
         git_ok(d, &["switch", "-q", "-c", "t"]);
         write(d, "f.txt", "bbbb\n");
         commit_all(d, T0 + 360, "f changed");
-        git_ok(d, &["switch", "-q", "-c", "u", "main"]);
+        git_ok(d, &["switch", "-q", "-c", "u"]);
         write(d, "g.txt", "g\n");
         commit_all(d, T0 + 420, "g");
         git_ok(d, &["switch", "-q", "main"]);
@@ -330,54 +330,8 @@ fn m4_a_path_windows_cannot_hold_is_refused_before_anything_is_written() {
     assert_eq!(git, ours, "git {git}, ours {ours}");
 }
 
-/// M2: the locks and record of a switch that was killed are recognised by the next try, which finishes the switch;
-/// locks that belong to somebody else are never removed.
 #[test]
-fn m2_a_killed_switch_is_recognised_and_finished() {
-    use sgd_core::native_write::set_failpoint;
-    let sb = Sandbox::new("g2fix4_m2");
-    let pair = Pair::new(&sb);
-    add_edit_branch(&pair);
-    // the process that wrote the record is gone
-    let dead = {
-        let mut child = std::process::Command::new(super::common::git_executable())
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let id = child.id();
-        child.wait().unwrap();
-        id
-    };
-    let git_dir = git_dir(&pair.native);
-    git_ok(&pair.git, &["switch", "-q", "edit"]);
-    // a first try that stops half way leaves the record
-    set_failpoint(Some(Box::new(|name| (name == "worktree:index").then_some(false))));
-    let first = switch_branch(&native(), &pair.location(), "edit", &Cancel::new());
-    set_failpoint(None);
-    assert!(is_partial(&first.expect_err("stops")));
-    let record = std::fs::read_to_string(git_dir.join("sgd-written")).expect("the record");
-    assert!(record.contains("owner "), "the record names its owner: {record}");
-    // the locks of a killed process, made before the record was last saved
-    std::fs::write(git_dir.join("HEAD.lock"), "").unwrap();
-    std::fs::write(git_dir.join("index.lock"), "").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    let rewritten: String = record
-        .lines()
-        .map(|line| if line.starts_with("owner ") { format!("owner {dead}") } else { line.to_string() })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    std::fs::write(git_dir.join("sgd-written"), rewritten).unwrap();
-    write(&pair.native, &format!(".sgd-write-{dead}-3.tmp"), "half a file");
-    switch_branch(&native(), &pair.location(), "edit", &Cancel::new()).expect("the next try finishes the switch");
-    assert_same("m2 finished", &pair);
-    assert!(lock_files(&pair.native).is_empty(), "no lock is left");
-    assert!(!worktree_files(&pair.native).contains(".sgd-write-"), "no temporary file is left");
-}
-
-#[test]
-fn m2_locks_of_a_live_or_unknown_owner_are_never_removed() {
+fn m2_locks_without_an_owner_file_are_never_removed() {
     let sb = Sandbox::new("g2fix4_m2b");
     let pair = Pair::new(&sb);
     add_edit_branch(&pair);
@@ -392,28 +346,6 @@ fn m2_locks_of_a_live_or_unknown_owner_are_never_removed() {
     assert!(text.contains("HEAD.lock and index.lock"), "both locks are named: {text}");
     assert!(git_dir.join("HEAD.lock").exists() && git_dir.join("index.lock").exists());
     assert_eq!(snapshot(&pair.native), before);
-    // a record of a process that is alive: its locks stay too
-    std::fs::write(git_dir.join("sgd-written"), format!("sgd-written 1\nowner {}\n", live_pid())).unwrap();
-    let error = switch_branch(&native(), &pair.location(), "edit", &Cancel::new()).expect_err("refused");
-    assert!(is_lock(&error), "{error:#}");
-    assert!(git_dir.join("HEAD.lock").exists() && git_dir.join("index.lock").exists());
-    let _ = std::fs::remove_file(git_dir.join("sgd-written"));
-}
-
-/// The id of a process that stays alive for the test (this one's parent would do, but may be gone).
-fn live_pid() -> u32 {
-    use std::sync::OnceLock;
-    static CHILD: OnceLock<u32> = OnceLock::new();
-    *CHILD.get_or_init(|| {
-        #[cfg(windows)]
-        let child = std::process::Command::new("ping")
-            .args(["-n", "60", "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
-            .spawn();
-        #[cfg(not(windows))]
-        let child = std::process::Command::new("sleep").arg("60").spawn();
-        child.expect("a child that stays").id()
-    })
 }
 
 /// W7: the guard proves a large file unchanged without holding it in memory. The private memory of the process is

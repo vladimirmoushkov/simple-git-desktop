@@ -43,6 +43,7 @@ use super::head::{HeadLock, LogEntry, now_line};
 use super::hooks::{HookSet, Strength};
 use super::identity::{self, Ident};
 use super::index_txn::IndexTxn;
+use super::lock_owner::SwitchOwner;
 use super::refs::{self, HeadState};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
@@ -928,11 +929,13 @@ pub fn switch_branch_with_notices(
     let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| super::fatal(&e))?)?;
     cancel.check()?;
 
-    // A switch of ours that was killed leaves HEAD.lock and index.lock: those are removed when they are provably its own
-    recover_interrupted_switch(repo.path(), OP)?;
+    // The owner file comes before any lock: a switch of ours that was killed leaves HEAD.lock and index.lock, which are
+    // removed here only when they are provably that switch's own (see `lock_owner`); a live owner is never disturbed.
+    let mut owner = SwitchOwner::claim(repo.path(), OP)?;
 
     // HEAD is locked first and checked: from here on nobody can move it, and a failure to move it later is not a surprise.
     let lock = HeadLock::take(&repo, OP)?;
+    owner.locked_head(&repo.path().join("HEAD.lock"))?;
     lock.verify(&head)?;
     let head_line = symbolic_line(name);
     let mut lines: Vec<Vec<u8>> = Vec::new();
@@ -954,6 +957,9 @@ pub fn switch_branch_with_notices(
         Ok(txn) => txn,
         Err(error) => return Err(stop(&mut hooks, error)),
     };
+    if let Err(error) = owner.locked_index(&repo.path().join("index.lock")) {
+        return Err(stop(&mut hooks, error));
+    }
     // directly before the move, under the lock, the proof that counts: the first one when the index is what it saw
     let mut txn = txn;
     let token = if first.still_valid(&txn.index) {
@@ -1065,36 +1071,6 @@ pub fn switch_branch_with_notices(
         &Cancel::new(),
     );
     Ok(applied.notices)
-}
-
-// ---------------------------------------------------------------------------------- an interrupted switch
-
-/// Removes `HEAD.lock` and `index.lock` when a switch of ours that was killed left them, and says by name which locks
-/// are still there when they are anybody else's. A lock is ours when all of this holds: a record of a switch is in the
-/// Git folder, the process that wrote it is gone, and the lock was made before the record was saved (the switch takes
-/// its locks first; a lock that appeared later is somebody's else, and one whose age cannot be told is left alone).
-/// A lock whose owner is alive or cannot be identified is never removed.
-fn recover_interrupted_switch(git_dir: &Path, operation: &str) -> Result<()> {
-    let mut remaining: Vec<&str> = Vec::new();
-    let owner = worktree_writer::record_owner(git_dir);
-    for name in ["HEAD.lock", "index.lock"] {
-        let path = git_dir.join(name);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        let ours = owner.is_some_and(|(pid, saved)| {
-            pid != std::process::id()
-                && !worktree_writer::process_alive(pid)
-                && match meta.created() {
-                    Ok(made) => made <= saved,
-                    // no creation time on this file system: an empty lock last touched before the record was saved
-                    Err(_) => meta.len() == 0 && meta.modified().is_ok_and(|touched| touched <= saved),
-                }
-        });
-        if ours && std::fs::remove_file(&path).is_ok() {
-            continue;
-        }
-        remaining.push(name);
-    }
-    if remaining.is_empty() { Ok(()) } else { Err(super::lock_error(operation, remaining.join(" and "))) }
 }
 
 // ----------------------------------------------------------------------------------- an interrupted rename

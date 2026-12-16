@@ -662,8 +662,17 @@ impl StashWorkflow {
                         this.items_repository = Some(repository);
                         this.apply(entries, &session, cx);
                     }
-                    // The previous list stays; the next refresh asks again. A background read does not raise an error.
-                    Err(error) => log::warn!("reading the stashes failed: {error:#}"),
+                    // The previous list stays; the next refresh asks again. A background read does not raise an error,
+                    // except a panic: that is a fault of the app, and an empty list at open would say "no stashes".
+                    Err(error) => {
+                        if let Some(internal) = error.downcast_ref::<crate::threading::InternalError>() {
+                            this.operations.update(cx, |tracker, cx| {
+                                tracker.report_error(internal.operation_error(Some("Reading the stashes")), cx)
+                            });
+                        } else {
+                            log::warn!("reading the stashes failed: {error:#}");
+                        }
+                    }
                 }
             })
             .ok();

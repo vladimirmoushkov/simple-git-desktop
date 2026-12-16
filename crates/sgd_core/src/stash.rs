@@ -39,6 +39,8 @@ impl Git {
     /// The repository's stashes, newest first (`git stash list`; C#: `ListStashesAsync`). Empty for a bare
     /// repository.
     pub fn stashes(&self, location: &RepositoryLocation) -> Result<Vec<StashEntry>> {
+        // a named step where a test makes the read fail or panic (`native_write::set_failpoint`)
+        crate::native_write::failpoint("read:stashes")?;
         let Some(directory) = &location.worktree_path else { return Ok(vec![]) };
         // Git lists the stash from its reflog. With the files backend and no reflog there is nothing to list (Git prints
         // nothing even when refs/stash itself exists), so no process is needed: the common case of a repository that

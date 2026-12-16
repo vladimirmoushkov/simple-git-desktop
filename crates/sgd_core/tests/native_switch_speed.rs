@@ -1,0 +1,150 @@
+//! How long `native_write::switch_branch` takes next to `git switch`, in a repository of 10,000 files where 10, 1,000
+//! and 10,000 of them differ between the branches. The two are measured in turns (Git, ours, Git, ours, ...), in two
+//! copies of one repository, going to the branch and back, so that a busy machine slows both alike.
+//!
+//! Run with `cargo test --test native_switch_speed -- --ignored --nocapture`. `SGD_SPEED_REPS` sets the number of
+//! turns (3), `SGD_SPEED_FILES` the size of the repository (10,000) and `SGD_SPEED_MAX` the largest ratio of ours to
+//! Git's that passes (1.5). Each result is an `EVIDENCE|speed switch ...` line.
+
+#[path = "common/mod.rs"]
+mod common;
+#[path = "native_local_writes/support.rs"]
+mod support;
+
+use sgd_core::Cancel;
+use sgd_core::native_write::switch_branch;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use support::*;
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn text_of(file: usize, version: usize) -> String {
+    let mut text = String::new();
+    for line in 0..8 {
+        text.push_str(&format!("file {file} version {version} line {line}: the quick brown fox jumps over the lazy dog\n"));
+    }
+    text
+}
+
+fn path_of(file: usize) -> String {
+    format!("dir{:03}/sub{}/file{:05}.txt", file / 100, file % 3, file)
+}
+
+fn build(dir: &Path, files: usize, sizes: &[usize]) {
+    std::fs::create_dir_all(dir).unwrap();
+    git_ok(dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(dir, &["config", "user.name", COMMITTER.0]);
+    git_ok(dir, &["config", "user.email", COMMITTER.1]);
+    git_ok(dir, &["config", "core.autocrlf", "false"]);
+    let mut stream: Vec<u8> = Vec::new();
+    let mut mark = 0usize;
+    let mut blob = |stream: &mut Vec<u8>, text: &str| -> usize {
+        mark += 1;
+        stream.extend_from_slice(format!("blob\nmark :{mark}\ndata {}\n{text}\n", text.len()).as_bytes());
+        mark
+    };
+    let base: Vec<usize> = (0..files).map(|f| blob(&mut stream, &text_of(f, 0))).collect();
+    let commit = |stream: &mut Vec<u8>, reference: &str, number: usize, parent: Option<usize>, ids: &[usize]| {
+        stream.extend_from_slice(
+            format!(
+                "commit {reference}\nmark :{number}\ncommitter Fixture Committer <committer@example.com> {} +0000\ndata 1\nc\n",
+                T0 + number as i64
+            )
+            .as_bytes(),
+        );
+        if let Some(parent) = parent {
+            stream.extend_from_slice(format!("from :{parent}\n").as_bytes());
+        }
+        stream.extend_from_slice(b"deleteall\n");
+        for (file, id) in ids.iter().enumerate() {
+            stream.extend_from_slice(format!("M 100644 :{id} {}\n", path_of(file)).as_bytes());
+        }
+        stream.push(b'\n');
+    };
+    let base_commit = 1_000_000;
+    commit(&mut stream, "refs/heads/main", base_commit, None, &base);
+    for (at, &size) in sizes.iter().enumerate() {
+        let mut ids = base.clone();
+        for (file, id) in ids.iter_mut().enumerate().take(size.min(files)) {
+            *id = blob(&mut stream, &text_of(file, 1));
+        }
+        commit(&mut stream, &format!("refs/heads/b{size}"), base_commit + 1 + at, Some(base_commit), &ids);
+    }
+    stream.extend_from_slice(b"done\n");
+    let mut command = Command::new(common::git_executable());
+    command.current_dir(dir).args(["fast-import", "--quiet", "--done"]).stdin(Stdio::piped());
+    for (name, value) in base_variables() {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&stream).unwrap();
+    assert!(child.wait().unwrap().success());
+    git_ok(dir, &["checkout", "-q", "-f", "main"]);
+}
+
+fn time_git(dir: &Path, branch: &str) -> Duration {
+    let started = Instant::now();
+    git_ok(dir, &["switch", "-q", branch]);
+    started.elapsed()
+}
+
+fn time_ours(dir: &Path, branch: &str) -> Duration {
+    let location = location(dir);
+    let started = Instant::now();
+    switch_branch(&native(), &location, branch, &Cancel::new()).expect("the switch");
+    started.elapsed()
+}
+
+#[test]
+#[ignore = "a measurement, not a check: run it with --ignored"]
+fn switching_is_not_much_slower_than_git() {
+    let files = env_usize("SGD_SPEED_FILES", 10_000);
+    let reps = env_usize("SGD_SPEED_REPS", 3);
+    let limit: f64 = std::env::var("SGD_SPEED_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5);
+    let sizes: Vec<usize> = [10usize, 1_000, 10_000].into_iter().map(|n| n.min(files)).collect();
+    let sb = Sandbox::new("speed");
+    let (git_copy, our_copy) = (sb.path("git"), sb.path("ours"));
+    build(&git_copy, files, &sizes);
+    build(&our_copy, files, &sizes);
+    // warm both once, so the first turn does not pay for a cold cache
+    for dir in [&git_copy, &our_copy] {
+        git_ok(dir, &["status", "--porcelain"]);
+    }
+    let mut worst: f64 = 0.0;
+    for &size in &sizes {
+        let branch = format!("b{size}");
+        let (mut git_total, mut our_total) = (Duration::ZERO, Duration::ZERO);
+        let mut turns = 0u32;
+        for _ in 0..reps {
+            git_total += time_git(&git_copy, &branch);
+            our_total += time_ours(&our_copy, &branch);
+            git_total += time_git(&git_copy, "main");
+            our_total += time_ours(&our_copy, "main");
+            turns += 2;
+        }
+        // one last look: the same result
+        git_ok(&git_copy, &["switch", "-q", &branch]);
+        switch_branch(&native(), &location(&our_copy), &branch, &Cancel::new()).unwrap();
+        assert_eq!(git_ok(&git_copy, &["status", "--porcelain"]), git_ok(&our_copy, &["status", "--porcelain"]));
+        assert_eq!(
+            git_ok(&git_copy, &["diff", "--stat"]),
+            git_ok(&our_copy, &["diff", "--stat"]),
+            "the files are the same"
+        );
+        git_ok(&git_copy, &["switch", "-q", "main"]);
+        switch_branch(&native(), &location(&our_copy), "main", &Cancel::new()).unwrap();
+        let (git_ms, our_ms) = (git_total.as_secs_f64() * 1000.0 / turns as f64, our_total.as_secs_f64() * 1000.0 / turns as f64);
+        let ratio = our_ms / git_ms;
+        worst = worst.max(ratio);
+        evidence(
+            &format!("speed switch {size} changed files in {files}"),
+            format!("git {git_ms:.0} ms; ours {our_ms:.0} ms; ratio {ratio:.2}; {turns} switches each, in turns"),
+        );
+    }
+    assert!(worst <= limit, "the slowest ratio to Git was {worst:.2}, the limit is {limit}");
+}

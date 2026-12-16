@@ -30,7 +30,7 @@ fn the_identity_file_cannot_be_the_reason_for_a_half_switch() {
 
 #[cfg(windows)]
 #[test]
-fn a_checkout_that_stops_halfway_is_reported_as_partial_and_a_retry_finishes_it() {
+fn a_file_held_open_refuses_the_switch_before_any_file_changes_and_a_retry_finishes_it() {
     use std::os::windows::fs::OpenOptionsExt;
     let sb = Sandbox::new("g2_f08_partial");
     let pair = Pair::new(&sb);
@@ -44,17 +44,13 @@ fn a_checkout_that_stops_halfway_is_reported_as_partial_and_a_retry_finishes_it(
     });
     // now: on withz (a.txt = a, z.txt = z1); switch to edit (a.txt = a2, z.txt = z2); z.txt is held open
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(pair.native.join("z.txt")).unwrap();
-    let before_head = read(&git_dir(&pair.native), "HEAD");
+    let before = snapshot(&pair.native);
     let error = switch_branch(&native(), &pair.location(), "edit", &Cancel::new()).expect_err("z.txt is held");
-    assert!(is_partial(&error) || git_error_code_is_conflict(&error), "{error}");
-    assert_eq!(read(&git_dir(&pair.native), "HEAD"), before_head, "HEAD must not move on a failed checkout");
+    assert!(is_unsupported(&error) && !is_partial(&error), "{error}");
+    assert!(error.to_string().contains("z.txt"), "the file is named: {error}");
+    assert_eq!(snapshot(&pair.native), before, "nothing changed: not even a.txt");
     drop(held);
     switch_branch(&native(), &pair.location(), "edit", &Cancel::new()).expect("the retry finishes the switch");
     git_ok(&pair.git, &["switch", "-q", "edit"]);
-    assert_same("retry after a partial checkout", &pair);
-}
-
-#[cfg(windows)]
-fn git_error_code_is_conflict(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<sgd_core::GitError>().is_some_and(|e| e.exit_code == 1)
+    assert_same("retry after a refusal", &pair);
 }

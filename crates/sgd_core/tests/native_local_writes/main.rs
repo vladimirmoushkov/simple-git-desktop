@@ -33,6 +33,7 @@ mod g2_gaps;
 mod g2_part2;
 mod g2fix2_failures;
 mod g2fix2_worktree;
+mod g2fix3_writer;
 mod hooks;
 mod init;
 mod t5d_rewrite;

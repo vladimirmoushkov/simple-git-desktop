@@ -1,18 +1,11 @@
-//! What libgit2's checkout does that `git switch` does not, found before the checkout starts and refused by name.
-//!
-//! libgit2's safe checkout compares the working tree with the commit it leaves, so it does not notice:
-//! - staged changes that the switch would replace (Git refuses: "would be overwritten");
-//! - a submodule's folder that is removed with everything in it (Git leaves it in place);
-//! - on a case-insensitive file system, an untracked `C.TXT` where the branch brings `c.txt`, or a file the branch
-//!   renames only in capitals (Git's index knows both are one file; the private index of a write has no such setting).
-//!
-//! Every function here only reads; a refusal changes nothing.
+//! Reads for a branch move that the guard in `worktree_guard` builds on: the files two trees differ in, the staged
+//! changes a move would replace (Git refuses: "would be overwritten"), and the submodule folders a move would remove
+//! (Git leaves them in place). Every function here only reads; a refusal changes nothing.
 
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Delta, Index, Oid, Repository, Tree};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const GITLINK: u32 = 0o160000;
 
@@ -64,18 +57,26 @@ pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Res
     Ok(merged)
 }
 
-/// Git's wording for a switch that would lose local changes.
-pub fn would_be_overwritten(paths: &[String]) -> anyhow::Error {
+/// Git's wording for a move that would lose local changes: `verb` is "checkout" for a switch, `advice` the last line.
+pub fn would_be_overwritten_with(paths: &[String], verb: &str, advice: &str) -> anyhow::Error {
     let mut list = String::new();
     for path in paths {
         list.push_str(&format!("\t{path}\n"));
     }
     git_error(
         format!(
-            "error: Your local changes to the following files would be overwritten by checkout:\n{list}\
-             Please commit your changes or stash them before you switch branches.\nAborting"
+            "error: Your local changes to the following files would be overwritten by {verb}:\n{list}{advice}\nAborting"
         ),
         1,
+    )
+}
+
+/// Git's wording for a switch that would lose local changes.
+pub fn would_be_overwritten(paths: &[String]) -> anyhow::Error {
+    would_be_overwritten_with(
+        paths,
+        "checkout",
+        "Please commit your changes or stash them before you switch branches.",
     )
 }
 
@@ -104,7 +105,7 @@ pub fn refuse_staged_changes(index: &Index, changes: &[Change]) -> Result<()> {
 
 /// A submodule folder the branch being entered does not have: libgit2 removes the folder with its files, ignored
 /// files and uncommitted work; Git keeps it. Refused while the folder holds anything.
-pub fn refuse_submodule_removal(workdir: &Path, changes: &[Change]) -> Result<()> {
+pub fn refuse_submodule_removal(workdir: &Path, operation: &str, changes: &[Change]) -> Result<()> {
     let mut held = Vec::new();
     for change in changes {
         let leaves = matches!(change.old, Some((_, mode)) if mode == GITLINK)
@@ -125,68 +126,11 @@ pub fn refuse_submodule_removal(workdir: &Path, changes: &[Change]) -> Result<()
         return Ok(());
     }
     Err(unsupported_error(
-        "switch branches",
+        operation,
         format!(
             "the folder of the submodule {} is not part of the branch you are switching to, and it holds files; Git \
              leaves such a folder in place, and this engine would remove it with everything in it. Nothing was changed",
             held.join(", ")
         ),
     ))
-}
-
-fn fold(text: &str) -> String {
-    text.to_ascii_lowercase()
-}
-
-/// With `core.ignorecase`: a path the branch adds that differs from a path it removes only in capitals (a file
-/// renamed `A.txt` to `a.txt` in the target branch), and a name already on disk, untracked, that differs from one the
-/// branch brings only in capitals. Git's case-insensitive index treats each pair as one file; libgit2's private index
-/// does not, and would overwrite or remove the user's file.
-pub fn refuse_case_collisions(workdir: &Path, ignorecase: bool, changes: &[Change]) -> Result<()> {
-    if !ignorecase {
-        return Ok(());
-    }
-    let removed: HashMap<String, &str> =
-        changes.iter().filter(|c| c.new.is_none()).map(|c| (fold(&c.path), c.path.as_str())).collect();
-    let added: Vec<&Change> = changes.iter().filter(|c| c.old.is_none()).collect();
-    for change in &added {
-        if let Some(other) = removed.get(&fold(&change.path))
-            && *other != change.path
-        {
-            return Err(collision(&change.path, other, "the branch you are leaving has"));
-        }
-    }
-    let mut listed: HashMap<PathBuf, Vec<String>> = HashMap::new();
-    for change in &added {
-        let mut folder = workdir.to_path_buf();
-        for part in change.path.split('/') {
-            let names = listed.entry(folder.clone()).or_insert_with(|| {
-                std::fs::read_dir(&folder)
-                    .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-                    .unwrap_or_default()
-            });
-            if let Some(clash) = names.iter().find(|name| name.as_str() != part && fold(name) == fold(part)) {
-                return Err(collision(
-                    &change.path,
-                    &folder.join(clash).strip_prefix(workdir).unwrap_or(Path::new(clash)).to_string_lossy(),
-                    "your working folder already has",
-                ));
-            }
-            if !names.iter().any(|name| name == part) {
-                break;
-            }
-            folder.push(part);
-        }
-    }
-    Ok(())
-}
-
-fn collision(wanted: &str, existing: &str, who: &str) -> anyhow::Error {
-    unsupported_error(
-        "switch branches",
-        format!(
-            "{who} {existing}, and the branch brings {wanted}: the two names differ only in capitals, which this file \
-             system treats as one file, and this engine cannot yet switch safely there. Nothing was changed"
-        ),
-    )
 }

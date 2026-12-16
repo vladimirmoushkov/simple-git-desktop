@@ -39,8 +39,12 @@ pub mod merge_state;
 pub mod refs;
 pub mod rewrite;
 pub mod worktree_guard;
+pub mod worktree_writer;
 
-pub use branches::{BranchDeleted, create_branch, delete_branch, rename_branch, switch_branch};
+pub use branches::{
+    BranchDeleted, InterruptedRename, create_branch, delete_branch, finish_interrupted_rename, interrupted_rename,
+    rename_branch, switch_branch, switch_branch_with_notices,
+};
 pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};

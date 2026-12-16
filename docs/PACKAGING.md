@@ -85,7 +85,7 @@ writes a sidecar manifest. The installer holds exactly the portable package's ap
   window layout, built without mounting anything; a second container reads it back with other tools (dmg2img,
   fsck.hfsplus, 7-Zip) and checks every entry and the app's signature.
 - **Linux:** `/opt/simple-git-desktop` with `/usr/bin/simple-git-desktop`, the menu entry, icons, a man page and
-  the licences; dependencies are declared per format (Git 2.36 or later). `packaging/test-linux-packages.ps1`
+  the licences; dependencies are declared per format (the Rust packages depend on no Git; the OpenSSL 3 library, libssl3, is the one the network engine needs). `packaging/test-linux-packages.ps1`
   installs, checks, starts, reinstalls and removes each package in clean containers of ten distributions.
 
 SHA256SUMS lists every package and installer in the version folder.

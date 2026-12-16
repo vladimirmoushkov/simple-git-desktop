@@ -4,9 +4,8 @@ Build {{COMMIT}}
 REQUIREMENTS
 - Windows 10 or Windows 11, 64-bit (x64), with a graphics driver that supports
   Direct3D 11 (every current PC does).
-- Git for Windows 2.36 or later (https://git-scm.com/download/win). The
-  client runs Git for its work. It finds git.exe on PATH, in
-  "Program Files\Git", in %LOCALAPPDATA%\Programs\Git or in a Scoop install.
+- No Git installation: the app reads and writes repositories itself and signs
+  in to servers with Windows Credential Manager.
 - Nothing else: the app is one program, SimpleGitDesktop.exe.
 
 HOW TO RUN

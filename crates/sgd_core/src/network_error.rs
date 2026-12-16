@@ -86,17 +86,27 @@ pub struct UnknownHostKey {
     /// The file [`crate::Git::trust_host_key`] adds the key to: the `UserKnownHostsFile` of the host's ssh_config
     /// block, else `~/.ssh/known_hosts`.
     pub known_hosts_file: PathBuf,
+    /// The name the key is written under (`HostKeyAlias`), when it is not `host`.
+    pub alias: Option<String>,
+    /// `StrictHostKeyChecking yes` (or no user file to write): the key must not be offered for trust; the person has to
+    /// add it to known_hosts themselves, or change the setting.
+    pub strict: bool,
 }
 
 impl std::fmt::Display for UnknownHostKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The host key of {} is not known yet ({} key, fingerprint {}). Check the fingerprint with the server's \
-             owner, then trust it to continue.",
+            "The host key of {} is not known yet ({} key, fingerprint {}). {}",
             host_label(&self.host, self.port),
             self.key_type,
-            self.fingerprint
+            self.fingerprint,
+            if self.strict {
+                "Your SSH settings (StrictHostKeyChecking yes) allow only keys that are already in known_hosts: add \
+                 this one there yourself after checking the fingerprint with the server's owner."
+            } else {
+                "Check the fingerprint with the server's owner, then trust it to continue."
+            }
         )
     }
 }

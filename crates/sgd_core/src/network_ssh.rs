@@ -1,14 +1,18 @@
 //! The SSH side of the built-in network engine that is app code and not libgit2: the `ssh_config` subset, the
-//! known_hosts file and the key files. libssh2 (through libgit2) does the connection; it reads neither `ssh_config` nor
+//! known_hosts files and the key files. libssh2 (through libgit2) does the connection; it reads neither `ssh_config` nor
 //! any known_hosts file but `~/.ssh/known_hosts`, so this module decides the user, port, host name, key files and
-//! whether a host key may be trusted, and refuses what needs OpenSSH (ProxyJump, ProxyCommand, `Match exec`) before a
-//! connection is made.
+//! whether a host key may be trusted, and refuses what needs OpenSSH before a connection is made.
 //!
-//! The `ssh_config` subset: `Host` blocks with `*`, `?` and `!` patterns, `Match all|host|originalhost|user`, `Include`
-//! (a path or a pattern in its last part) and the keywords `HostName`, `User`, `Port`, `IdentityFile`,
-//! `IdentitiesOnly` and `UserKnownHostsFile`; the first value wins, as in OpenSSH, and `IdentityFile` accumulates.
-//! Everything else is ignored, except what changes where the connection goes or how it is made and that this engine
-//! cannot do: those keywords are refused with their name.
+//! What is read, as OpenSSH reads it (`ssh -G` is the oracle in the tests): the user's `~/.ssh/config`, then the
+//! system-wide file (`/etc/ssh/ssh_config`, `%ProgramData%\ssh\ssh_config`); `Host` blocks (`*`, `?`, `!`),
+//! `Match all|host|originalhost|user|localuser` (evaluated against the host name and user known at that line, the user
+//! falling back to the local one), `Include` (patterns in every part of the path, `~`, tokens); quotes and backslash
+//! escapes; tokens (`%h %n %p %r %u %d %k %L %l %C %%`) in `HostName`, `IdentityFile`, `UserKnownHostsFile`,
+//! `GlobalKnownHostsFile` and `Include`; `HostName`, `User`, `Port`, `IdentityFile`, `IdentitiesOnly`,
+//! `UserKnownHostsFile`, `GlobalKnownHostsFile`, `HostKeyAlias` and `StrictHostKeyChecking`. The first value wins and
+//! `IdentityFile` accumulates. What needs OpenSSH or another program is refused by name, and only when it applies to
+//! the host: `ProxyJump`, `ProxyCommand`, `Match exec|canonical|final|tagged|localnetwork`, `CertificateFile`,
+//! `PKCS11Provider`, `SecurityKeyProvider`, `CanonicalizeHostname`, `IdentityAgent`.
 
 use crate::network_error::refused;
 use anyhow::Result;
@@ -16,42 +20,59 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use std::path::{Path, PathBuf};
 
+/// `StrictHostKeyChecking`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Strict {
+    /// Not set, `ask`, `accept-new`, `no`, `off`: an unknown key is offered to the person (the app never adds to
+    /// known_hosts without that explicit decision, whatever the setting says).
+    #[default]
+    Ask,
+    /// `yes` (and `true`): an unknown key is not offered at all.
+    Yes,
+}
+
 /// What `ssh_config` says about one host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SshSettings {
     pub host_name: Option<String>,
     pub user: Option<String>,
     pub port: Option<u16>,
+    /// The `IdentityFile` lines, tokens expanded.
     pub identity_files: Vec<PathBuf>,
+    /// An `IdentityFile` line applied: OpenSSH then tries no default key, whether the files exist or not.
+    pub identity_configured: bool,
     pub identities_only: bool,
-    pub user_known_hosts_file: Option<PathBuf>,
+    /// `UserKnownHostsFile`: None is the default (`~/.ssh/known_hosts` and `known_hosts2`), an empty list is `none`.
+    pub user_known_hosts_files: Option<Vec<PathBuf>>,
+    pub global_known_hosts_files: Option<Vec<PathBuf>>,
+    pub host_key_alias: Option<String>,
+    pub strict: Strict,
 }
 
 /// Reads files for the parser (a seam for the tests).
 pub(crate) trait FileSource {
     fn read(&self, path: &Path) -> Option<String>;
-    /// The files in `dir` whose name matches `pattern` (`*` and `?`), sorted by name.
-    fn matching(&self, dir: &Path, pattern: &str) -> Vec<PathBuf>;
+    /// The entries of `dir` (files and folders), by name.
+    fn list(&self, dir: &Path) -> Vec<PathBuf>;
+    fn is_dir(&self, path: &Path) -> bool;
 }
 
 pub(crate) struct DiskFiles;
 
 impl FileSource for DiskFiles {
     fn read(&self, path: &Path) -> Option<String> {
-        std::fs::read_to_string(path).ok()
+        std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn matching(&self, dir: &Path, pattern: &str) -> Vec<PathBuf> {
-        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_name().to_str().is_some_and(|name| wildcard(pattern, name, false)))
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file())
-            .collect();
+    fn list(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> =
+            std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
         found.sort();
         found
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
     }
 }
 
@@ -86,7 +107,7 @@ pub(crate) fn wildcard(pattern: &str, text: &str, ignore_case: bool) -> bool {
 /// A pattern list (`a,b,!c` or `a b !c`): true when a positive pattern matches and no negated one does.
 fn pattern_list(patterns: &[String], host: &str) -> bool {
     let mut positive = false;
-    for pattern in patterns {
+    for pattern in patterns.iter().flat_map(|p| p.split(',')) {
         match pattern.strip_prefix('!') {
             Some(negated) if wildcard(negated, host, true) => return false,
             Some(_) => {}
@@ -96,27 +117,37 @@ fn pattern_list(patterns: &[String], host: &str) -> bool {
     positive
 }
 
-/// Splits a line into its keyword and arguments (blanks or `=` separate; double quotes group; `#` ends the line).
+/// Splits a line into its keyword and arguments as OpenSSH's `argv_split` does: blanks (and one `=` after the keyword)
+/// separate; single and double quotes group; a backslash escapes a quote, a blank or a backslash; `#` at the start of
+/// an argument ends the line.
 fn tokens(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
-    let mut quoted = false;
     let mut started = false;
-    for c in line.trim().chars() {
+    let mut quote: Option<char> = None;
+    let mut chars = line.trim().chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            '"' => {
-                quoted = !quoted;
+            '\\' if matches!(chars.peek(), Some('\'' | '"' | '\\'))
+                || (quote.is_none() && chars.peek() == Some(&' ')) =>
+            {
+                current.push(chars.next().unwrap_or('\\'));
                 started = true;
             }
-            '#' if !quoted && !started => break,
-            ' ' | '\t' if !quoted => {
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
+                started = true;
+            }
+            c if quote == Some(c) => quote = None,
+            '#' if quote.is_none() && !started => break,
+            ' ' | '\t' if quote.is_none() => {
                 if started {
                     out.push(std::mem::take(&mut current));
                     started = false;
                 }
             }
             // `Keyword=value` and `Keyword = value`: only the first `=` after the keyword separates.
-            '=' if !quoted && ((out.is_empty() && started) || (out.len() == 1 && !started)) => {
+            '=' if quote.is_none() && ((out.is_empty() && started) || (out.len() == 1 && !started)) => {
                 if started {
                     out.push(std::mem::take(&mut current));
                     started = false;
@@ -136,153 +167,303 @@ fn tokens(line: &str) -> Vec<String> {
 
 pub(crate) struct Context<'a> {
     pub home: Option<&'a Path>,
+    /// The host as typed in the address (`Host` blocks, `%n`, `Match originalhost`).
     pub host: &'a str,
+    /// The user typed in the address, if any (it counts as set before the first line).
     pub user: Option<&'a str>,
+    /// The signed-in user of this computer (`%u`, `Match localuser`, and `Match user` while no `User` is known).
+    pub local_user: &'a str,
+    /// The user's file (normally `home/.ssh/config`) and the system-wide one.
+    pub user_config: Option<PathBuf>,
+    pub system_config: Option<PathBuf>,
     pub files: &'a dyn FileSource,
 }
 
-fn expand_path(value: &str, context: &Context<'_>, host_name: &str, user: &str) -> PathBuf {
-    let mut text = String::new();
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
+/// The values the tokens stand for, known once the whole configuration was read.
+struct Tokens<'a> {
+    context: &'a Context<'a>,
+    host_name: String,
+    user: String,
+    port: u16,
+    key_name: String,
+}
+
+impl Tokens<'_> {
+    /// `value` with `%` tokens replaced; the error is the token that is not supported.
+    fn expand(&self, value: &str) -> std::result::Result<String, char> {
+        let mut text = String::new();
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                text.push(c);
+                continue;
+            }
             match chars.next() {
                 Some('%') => text.push('%'),
-                Some('d') => text.push_str(&context.home.map(|h| h.to_string_lossy().into_owned()).unwrap_or_default()),
-                Some('h') => text.push_str(host_name),
-                Some('r') => text.push_str(user),
-                Some(other) => {
-                    text.push('%');
-                    text.push(other);
+                Some('d') => {
+                    text.push_str(&self.context.home.map(|h| h.to_string_lossy().into_owned()).unwrap_or_default())
                 }
-                None => text.push('%'),
+                Some('h') => text.push_str(&self.host_name),
+                Some('n') => text.push_str(self.context.host),
+                Some('p') => text.push_str(&self.port.to_string()),
+                Some('r') => text.push_str(&self.user),
+                Some('u') => text.push_str(self.context.local_user),
+                Some('k') => text.push_str(&self.key_name),
+                Some('L') => text.push_str(&local_host_name().split('.').next().unwrap_or("").to_string()),
+                Some('l') => text.push_str(&local_host_name()),
+                Some('C') => {
+                    use sha1::{Digest, Sha1};
+                    let input = format!("{}{}{}{}", local_host_name(), self.host_name, self.port, self.user);
+                    text.push_str(
+                        &Sha1::digest(input.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    );
+                }
+                Some(other) => return Err(other),
+                None => return Err('%'),
             }
-        } else {
-            text.push(c);
         }
+        Ok(text)
     }
+
+    fn path(&self, keyword: &str, value: &str) -> Result<PathBuf> {
+        let text = self.expand(value).map_err(|token| unsupported_token(keyword, token, self.context.host))?;
+        Ok(expand_home(&text, self.context.home))
+    }
+}
+
+fn unsupported_token(keyword: &str, token: char, host: &str) -> anyhow::Error {
+    refused(
+        keyword.to_string(),
+        format!(
+            "The SSH setting {keyword} applies to {host} and uses the token %{token}, which Simple Git Desktop does not \
+             support. Write the value without it."
+        ),
+    )
+}
+
+fn local_host_name() -> String {
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default()
+}
+
+fn expand_home(text: &str, home: Option<&Path>) -> PathBuf {
     if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
-        if let Some(home) = context.home {
+        if let Some(home) = home {
             return home.join(rest);
         }
     } else if text == "~"
-        && let Some(home) = context.home
+        && let Some(home) = home
     {
         return home.to_path_buf();
     }
     PathBuf::from(text)
 }
 
-/// Resolves `ssh_config` (the user's file under `home/.ssh/config`) for `context.host`. An error is a refusal that
-/// names the keyword.
-pub(crate) fn resolve(context: &Context<'_>) -> Result<SshSettings> {
-    let mut settings = SshSettings::default();
-    let mut seen = Seen::default();
-    if let Some(home) = context.home {
-        let config = home.join(".ssh").join("config");
-        if let Some(text) = context.files.read(&config) {
-            apply_file(&text, context, &mut settings, &mut seen, true, 0)?;
+/// What the lines read so far set (`%` tokens still in them).
+#[derive(Default)]
+struct State {
+    host_name: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    identity: Vec<String>,
+    identity_configured: bool,
+    identities_only: Option<bool>,
+    user_known_hosts: Option<Vec<String>>,
+    global_known_hosts: Option<Vec<String>>,
+    host_key_alias: Option<String>,
+    strict: Option<Strict>,
+    proxy_jump: bool,
+    proxy_command: bool,
+    pkcs11: bool,
+    security_key_provider: bool,
+    canonicalize: bool,
+}
+
+impl State {
+    /// The host name `Match host` sees: the `HostName` so far, else the one typed.
+    fn current_host(&self, context: &Context<'_>) -> String {
+        match &self.host_name {
+            Some(name) => name.replace("%h", context.host).replace("%%", "%"),
+            None => context.host.to_string(),
         }
     }
-    // %r and %h in IdentityFile are expanded when the identity files are read, with the final host name and user.
-    let host_name = settings.host_name.clone().unwrap_or_else(|| context.host.to_string());
-    let user = settings.user.clone().or_else(|| context.user.map(str::to_string)).unwrap_or_default();
-    settings.identity_files = seen.identity.iter().map(|raw| expand_path(raw, context, &host_name, &user)).collect();
+
+    fn current_user(&self, context: &Context<'_>) -> String {
+        self.user.clone().or_else(|| context.user.map(str::to_string)).unwrap_or_else(|| context.local_user.to_string())
+    }
+}
+
+/// Resolves `ssh_config` for `context.host`. An error is a refusal that names the keyword.
+pub(crate) fn resolve(context: &Context<'_>) -> Result<SshSettings> {
+    // the user typed in the address is set before the first line is read: it beats every `User` line
+    let mut state = State { user: context.user.map(str::to_string), ..State::default() };
+    for config in [&context.user_config, &context.system_config].into_iter().flatten() {
+        if let Some(text) = context.files.read(config) {
+            let base = config.parent().map(Path::to_path_buf);
+            apply_file(&text, context, &mut state, true, 0, base.as_deref())?;
+        }
+    }
+    let host_name = state
+        .host_name
+        .as_deref()
+        .map_or_else(|| context.host.to_string(), |name| name.replace("%h", context.host).replace("%%", "%"));
+    let user = state
+        .user
+        .clone()
+        .or_else(|| context.user.map(str::to_string))
+        .unwrap_or_else(|| context.local_user.to_string());
+    let port = state.port.unwrap_or(22);
+    let tokens = Tokens {
+        context,
+        host_name: host_name.clone(),
+        user,
+        port,
+        key_name: state.host_key_alias.clone().unwrap_or_else(|| host_name.clone()),
+    };
+    let paths = |keyword: &str, values: &[String]| -> Result<Vec<PathBuf>> {
+        values.iter().map(|value| tokens.path(keyword, value)).collect()
+    };
+    let mut settings = SshSettings {
+        host_name: state.host_name.as_ref().map(|_| host_name.clone()),
+        user: state.user.clone(),
+        port: state.port,
+        identity_files: paths("IdentityFile", &state.identity)?,
+        identity_configured: state.identity_configured,
+        identities_only: state.identities_only.unwrap_or(false),
+        user_known_hosts_files: None,
+        global_known_hosts_files: None,
+        host_key_alias: state.host_key_alias.clone(),
+        strict: state.strict.unwrap_or_default(),
+    };
+    if let Some(values) = &state.user_known_hosts {
+        settings.user_known_hosts_files = Some(paths("UserKnownHostsFile", values)?);
+    }
+    if let Some(values) = &state.global_known_hosts {
+        settings.global_known_hosts_files = Some(paths("GlobalKnownHostsFile", values)?);
+    }
     Ok(settings)
 }
 
-#[derive(Default)]
-struct Seen {
-    host_name: bool,
-    user: bool,
-    port: bool,
-    identities_only: bool,
-    known_hosts: bool,
-    proxy_jump: bool,
-    proxy_command: bool,
-    identity: Vec<String>,
+fn refuse_keyword(keyword: &str, host: &str, hint: &str) -> anyhow::Error {
+    refused(
+        keyword.to_string(),
+        format!(
+            "The SSH setting {keyword} applies to {host} and needs OpenSSH or another program, which Simple Git Desktop \
+             does not start. {hint}"
+        ),
+    )
 }
 
 fn apply_file(
     text: &str,
     context: &Context<'_>,
-    settings: &mut SshSettings,
-    seen: &mut Seen,
+    state: &mut State,
     parent_active: bool,
     depth: usize,
+    base: Option<&Path>,
 ) -> Result<()> {
     let mut active = parent_active;
     for line in text.lines() {
         let parts = tokens(line);
         let Some(keyword) = parts.first() else { continue };
         let args = &parts[1..];
-        match keyword.to_ascii_lowercase().as_str() {
+        let key = keyword.to_ascii_lowercase();
+        match key.as_str() {
             "host" => active = parent_active && pattern_list(args, context.host),
-            "match" => active = parent_active && matches_block(args, context)?,
-            "include" if active && depth < 8 => {
+            "match" => active = parent_active && matches_block(args, context, state)?,
+            "include" if active && depth < 16 => {
                 for pattern in args {
-                    for path in include_files(pattern, context) {
+                    for path in include_files(pattern, context, base) {
                         if let Some(included) = context.files.read(&path) {
-                            apply_file(&included, context, settings, seen, active, depth + 1)?;
+                            let folder = path.parent().map(Path::to_path_buf);
+                            apply_file(&included, context, state, active, depth + 1, folder.as_deref().or(base))?;
                         }
                     }
                 }
             }
             _ if !active => {}
-            "hostname" if !seen.host_name => {
-                seen.host_name = true;
-                settings.host_name = args.first().cloned();
+            "hostname" if state.host_name.is_none() => state.host_name = args.first().cloned(),
+            "user" if state.user.is_none() => state.user = args.first().cloned(),
+            "port" if state.port.is_none() => state.port = args.first().and_then(|port| port.parse().ok()),
+            "identitiesonly" if state.identities_only.is_none() => {
+                state.identities_only =
+                    Some(args.first().is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "true")));
             }
-            "user" if !seen.user => {
-                seen.user = true;
-                settings.user = args.first().cloned();
+            "userknownhostsfile" if state.user_known_hosts.is_none() => {
+                state.user_known_hosts = Some(file_list(args));
             }
-            "port" if !seen.port => {
-                seen.port = true;
-                settings.port = args.first().and_then(|port| port.parse().ok());
+            "globalknownhostsfile" if state.global_known_hosts.is_none() => {
+                state.global_known_hosts = Some(file_list(args));
             }
-            "identitiesonly" if !seen.identities_only => {
-                seen.identities_only = true;
-                settings.identities_only = args.first().is_some_and(|v| v.eq_ignore_ascii_case("yes"));
-            }
-            "userknownhostsfile" if !seen.known_hosts => {
-                seen.known_hosts = true;
-                let host_name = settings.host_name.clone().unwrap_or_else(|| context.host.to_string());
-                settings.user_known_hosts_file = args
-                    .first()
-                    .filter(|value| !value.eq_ignore_ascii_case("none"))
-                    .map(|value| expand_path(value, context, &host_name, context.user.unwrap_or("")));
+            "hostkeyalias" if state.host_key_alias.is_none() => state.host_key_alias = args.first().cloned(),
+            "stricthostkeychecking" if state.strict.is_none() => {
+                state.strict = Some(match args.first().map(|v| v.to_ascii_lowercase()).as_deref() {
+                    Some("yes" | "true") => Strict::Yes,
+                    _ => Strict::Ask,
+                });
             }
             "identityfile" => {
+                state.identity_configured = true;
                 if let Some(value) = args.first()
                     && !value.eq_ignore_ascii_case("none")
                 {
-                    seen.identity.push(value.clone());
+                    state.identity.push(value.clone());
                 }
             }
-            "proxyjump" if !seen.proxy_jump => {
-                seen.proxy_jump = true;
+            "proxyjump" if !state.proxy_jump => {
+                state.proxy_jump = true;
                 if args.first().is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
-                    return Err(refused(
+                    return Err(refuse_keyword(
                         "ProxyJump",
-                        format!(
-                            "The SSH setting ProxyJump applies to {} and needs OpenSSH, which Simple Git Desktop does \
-                             not start. Remove it for this host or use an address that needs no jump host.",
-                            context.host
-                        ),
+                        context.host,
+                        "Remove it for this host or use an address that needs no jump host.",
                     ));
                 }
             }
-            "proxycommand" if !seen.proxy_command => {
-                seen.proxy_command = true;
+            "proxycommand" if !state.proxy_command => {
+                state.proxy_command = true;
                 if args.first().is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
-                    return Err(refused(
+                    return Err(refuse_keyword(
                         "ProxyCommand",
-                        format!(
-                            "The SSH setting ProxyCommand applies to {} and needs OpenSSH, which Simple Git Desktop \
-                             does not start. Remove it for this host to connect directly.",
-                            context.host
-                        ),
+                        context.host,
+                        "Remove it for this host to connect directly.",
+                    ));
+                }
+            }
+            "certificatefile" => {
+                if args.first().is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
+                    return Err(refuse_keyword(
+                        "CertificateFile",
+                        context.host,
+                        "Certificates are not offered by this engine; remove it, or use a plain key.",
+                    ));
+                }
+            }
+            "pkcs11provider" if !state.pkcs11 => {
+                state.pkcs11 = true;
+                if args.first().is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
+                    return Err(refuse_keyword("PKCS11Provider", context.host, "Smart cards are not supported here."));
+                }
+            }
+            "securitykeyprovider" if !state.security_key_provider => {
+                state.security_key_provider = true;
+                if args.first().is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
+                    return Err(refuse_keyword(
+                        "SecurityKeyProvider",
+                        context.host,
+                        "Security keys are not supported here.",
+                    ));
+                }
+            }
+            "canonicalizehostname" if !state.canonicalize => {
+                state.canonicalize = true;
+                if args
+                    .first()
+                    .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "yes" | "true" | "always"))
+                {
+                    return Err(refuse_keyword(
+                        "CanonicalizeHostname",
+                        context.host,
+                        "The host name is used as written; remove the setting for this host.",
                     ));
                 }
             }
@@ -309,25 +490,60 @@ fn apply_file(
     Ok(())
 }
 
-fn include_files(pattern: &str, context: &Context<'_>) -> Vec<PathBuf> {
-    let host_name = context.host;
-    let expanded = expand_path(pattern, context, host_name, context.user.unwrap_or(""));
+/// The arguments of `UserKnownHostsFile` / `GlobalKnownHostsFile`: `none` alone means no file.
+fn file_list(args: &[String]) -> Vec<String> {
+    if args.len() == 1 && args[0].eq_ignore_ascii_case("none") { Vec::new() } else { args.to_vec() }
+}
+
+/// The files an `Include` argument names: a path or a pattern in any part of it, relative paths from `base` (the folder
+/// of the file that includes: `~/.ssh` for the user's file, `/etc/ssh` for the system's).
+fn include_files(pattern: &str, context: &Context<'_>, base: Option<&Path>) -> Vec<PathBuf> {
+    let tokens = Tokens {
+        context,
+        host_name: context.host.to_string(),
+        user: context.user.unwrap_or(context.local_user).to_string(),
+        port: 22,
+        key_name: context.host.to_string(),
+    };
+    let Ok(text) = tokens.expand(pattern) else { return Vec::new() };
+    let expanded = expand_home(&text, context.home);
     let absolute = if expanded.is_absolute() {
         expanded
     } else {
-        match context.home {
-            Some(home) => home.join(".ssh").join(expanded),
+        match base {
+            Some(base) => base.join(expanded),
             None => return Vec::new(),
         }
     };
-    let (Some(dir), Some(name)) = (absolute.parent(), absolute.file_name().and_then(|n| n.to_str())) else {
-        return Vec::new();
-    };
-    if name.contains(['*', '?']) { context.files.matching(dir, name) } else { vec![absolute.clone()] }
+    // walk the components, expanding a pattern in any of them
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::new()];
+    let components: Vec<std::path::Component<'_>> = absolute.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        let part = component.as_os_str().to_string_lossy().into_owned();
+        let last = index + 1 == components.len();
+        let mut next = Vec::new();
+        for candidate in &candidates {
+            if matches!(component, std::path::Component::Normal(_)) && part.contains(['*', '?']) {
+                for entry in context.files.list(candidate) {
+                    let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if wildcard(&part, name, false) && (last || context.files.is_dir(&entry)) {
+                        next.push(entry);
+                    }
+                }
+            } else {
+                next.push(candidate.join(component.as_os_str()));
+            }
+        }
+        candidates = next;
+    }
+    candidates.sort();
+    candidates.retain(|path| !context.files.is_dir(path));
+    candidates
 }
 
-/// Whether a `Match` line applies. Criteria this parser cannot decide are refused by name.
-fn matches_block(criteria: &[String], context: &Context<'_>) -> Result<bool> {
+/// Whether a `Match` line applies. `exec` and the criteria that need a second pass or a command are refused by name,
+/// but only when everything before them matched (OpenSSH does not look at them otherwise).
+fn matches_block(criteria: &[String], context: &Context<'_>, state: &State) -> Result<bool> {
     let mut applies = true;
     let mut index = 0;
     while index < criteria.len() {
@@ -336,22 +552,43 @@ fn matches_block(criteria: &[String], context: &Context<'_>) -> Result<bool> {
             None => (false, criteria[index].to_ascii_lowercase()),
         };
         index += 1;
+        let mut take = || {
+            let value: Vec<String> = criteria.get(index).map(|v| vec![v.clone()]).unwrap_or_default();
+            index += 1;
+            value
+        };
         let result = match keyword.as_str() {
             "all" => true,
-            "host" | "originalhost" | "user" => {
-                let list: Vec<String> =
-                    criteria.get(index).map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-                index += 1;
-                let subject = if keyword == "user" { context.user.unwrap_or("") } else { context.host };
-                pattern_list(&list, subject)
+            "host" => pattern_list(&take(), &state.current_host(context)),
+            "originalhost" => pattern_list(&take(), context.host),
+            "user" => pattern_list(&take(), &state.current_user(context)),
+            "localuser" => pattern_list(&take(), context.local_user),
+            "exec" | "canonical" | "final" | "tagged" | "localnetwork" | "address" | "localaddress" | "localport"
+            | "rdomain" | "version" | "sessiontype" => {
+                if keyword != "canonical" && keyword != "final" {
+                    let _ = take();
+                }
+                if !applies {
+                    // an earlier criterion did not match: OpenSSH does not evaluate this one
+                    continue;
+                }
+                let name = if keyword == "exec" { "exec".to_string() } else { keyword.clone() };
+                return Err(refused(
+                    format!("Match {name}"),
+                    format!(
+                        "The SSH setting \"Match {name}\" in your ssh_config applies to {} and cannot be evaluated \
+                         here (Simple Git Desktop does not run OpenSSH or its commands). Remove it, or move the \
+                         settings for {} to a Host block.",
+                        context.host, context.host
+                    ),
+                ));
             }
             other => {
                 return Err(refused(
                     format!("Match {other}"),
                     format!(
-                        "The SSH setting \"Match {other}\" in your ssh_config cannot be evaluated here (Simple Git \
-                         Desktop does not run OpenSSH or its commands). Remove it, or move the settings for {} to a \
-                         Host block.",
+                        "The SSH setting \"Match {other}\" in your ssh_config cannot be understood here. Remove it, or \
+                         move the settings for {} to a Host block.",
                         context.host
                     ),
                 ));
@@ -360,6 +597,15 @@ fn matches_block(criteria: &[String], context: &Context<'_>) -> Result<bool> {
         applies &= result != negated;
     }
     Ok(applies)
+}
+
+/// The folder of the system-wide OpenSSH files: `%ProgramData%\ssh` on Windows, `/etc/ssh` elsewhere.
+pub(crate) fn system_ssh_directory(program_data: Option<&str>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        program_data.map(|base| PathBuf::from(base).join("ssh"))
+    } else {
+        Some(PathBuf::from("/etc/ssh"))
+    }
 }
 
 // ---- key files ------------------------------------------------------------------------------------------------
@@ -386,6 +632,53 @@ pub(crate) fn key_needs_passphrase(path: &Path) -> bool {
     bytes.get(at + 4..at + 4 + length).is_some_and(|cipher| cipher != b"none")
 }
 
+/// The key type written in a private key file or its `.pub` (`ssh-ed25519`, `sk-ssh-ed25519@openssh.com`, ...).
+pub(crate) fn key_type_of_file(path: &Path) -> Option<String> {
+    let mut public = path.as_os_str().to_os_string();
+    public.push(".pub");
+    if let Ok(text) = std::fs::read_to_string(PathBuf::from(public))
+        && let Some(kind) = text.split_whitespace().next()
+    {
+        return Some(kind.to_string());
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    if !text.contains("BEGIN OPENSSH PRIVATE KEY") {
+        return None;
+    }
+    let body: String = text.lines().map(str::trim).filter(|l| !l.starts_with("-----")).collect();
+    let bytes = STANDARD.decode(body.trim()).ok()?;
+    // "openssh-key-v1\0", cipher, kdf, kdf options (strings), the number of keys, then the first public key blob
+    let magic = b"openssh-key-v1\0";
+    let mut at = magic.len();
+    if !bytes.starts_with(magic) {
+        return None;
+    }
+    let string = |at: &mut usize| -> Option<Vec<u8>> {
+        let length = u32::from_be_bytes(bytes.get(*at..*at + 4)?.try_into().ok()?) as usize;
+        let value = bytes.get(*at + 4..*at + 4 + length)?.to_vec();
+        *at += 4 + length;
+        Some(value)
+    };
+    for _ in 0..3 {
+        string(&mut at)?;
+    }
+    at += 4; // the number of keys
+    key_type_of(&string(&mut at)?)
+}
+
+/// A security key (`sk-...`): its signing needs a provider this engine does not have.
+pub(crate) fn is_security_key(path: &Path) -> bool {
+    key_type_of_file(path).is_some_and(|kind| kind.starts_with("sk-"))
+}
+
+/// The certificate OpenSSH offers with a key without being told: `<key>-cert.pub` next to it.
+pub(crate) fn certificate_next_to(path: &Path) -> Option<PathBuf> {
+    let mut certificate = path.as_os_str().to_os_string();
+    certificate.push("-cert.pub");
+    let certificate = PathBuf::from(certificate);
+    certificate.is_file().then_some(certificate)
+}
+
 // ---- known_hosts ----------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +700,21 @@ pub(crate) struct KnownHost {
     hosts: HostField,
     pub key_type: String,
     pub key: Vec<u8>,
+}
+
+/// The entries of known_hosts files, in order. A file that does not exist is empty; one that exists and cannot be read is
+/// an error (never "unknown host": that would offer to trust a key that the file may well vouch against). Bytes that
+/// are not UTF-8 are read as they are (OpenSSH does not care about them in comments).
+pub(crate) fn read_known_hosts(files: &[PathBuf]) -> std::result::Result<Vec<KnownHost>, (PathBuf, std::io::Error)> {
+    let mut entries = Vec::new();
+    for file in files {
+        match std::fs::read(file) {
+            Ok(bytes) => entries.extend(parse_known_hosts(&String::from_utf8_lossy(&bytes))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err((file.clone(), error)),
+        }
+    }
+    Ok(entries)
 }
 
 /// The name known_hosts files use for a host and port.
@@ -529,9 +837,13 @@ pub(crate) fn append_known_host(file: &Path, host: &str, port: u16, key_type: &s
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let existing = std::fs::read_to_string(file).unwrap_or_default();
+    let existing = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
     let mut handle = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
-    if !existing.is_empty() && !existing.ends_with('\n') {
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
         handle.write_all(b"\n")?;
     }
     writeln!(handle, "{} {} {}", host_entry_name(host, port), key_type, STANDARD.encode(key))
@@ -549,18 +861,22 @@ mod tests {
             self.0.get(path).cloned()
         }
 
-        fn matching(&self, dir: &Path, pattern: &str) -> Vec<PathBuf> {
-            let mut found: Vec<PathBuf> = self
-                .0
-                .keys()
-                .filter(|path| {
-                    path.parent() == Some(dir)
-                        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| wildcard(pattern, n, false))
-                })
-                .cloned()
-                .collect();
+        fn list(&self, dir: &Path) -> Vec<PathBuf> {
+            let mut found: Vec<PathBuf> = Vec::new();
+            for path in self.0.keys() {
+                let mut ancestors = path.ancestors();
+                while let Some(candidate) = ancestors.next() {
+                    if candidate.parent() == Some(dir) && !found.contains(&candidate.to_path_buf()) {
+                        found.push(candidate.to_path_buf());
+                    }
+                }
+            }
             found.sort();
             found
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            self.0.keys().any(|file| file != path && file.starts_with(path))
         }
     }
 
@@ -577,7 +893,15 @@ mod tests {
     fn resolved(text: &str, extra: &[(&str, &str)], host: &str, user: Option<&str>) -> Result<SshSettings> {
         let files = config(text, extra);
         let home = PathBuf::from("/home/me");
-        resolve(&Context { home: Some(&home), host, user, files: &files })
+        resolve(&Context {
+            home: Some(&home),
+            host,
+            user,
+            local_user: "localuser",
+            user_config: Some(home.join(".ssh").join("config")),
+            system_config: Some(PathBuf::from("/etc/ssh/ssh_config")),
+            files: &files,
+        })
     }
 
     #[test]
@@ -589,12 +913,12 @@ mod tests {
         assert_eq!(found.host_name.as_deref(), Some("git.example.com"));
         assert_eq!(found.user.as_deref(), Some("deploy"));
         assert_eq!(found.port, Some(2222));
-        assert!(found.identities_only);
+        assert!(found.identities_only && found.identity_configured);
         assert_eq!(
             found.identity_files,
             vec![PathBuf::from("/home/me/.ssh/work"), PathBuf::from("/home/me/.ssh/other")]
         );
-        assert_eq!(found.user_known_hosts_file, Some(PathBuf::from("/home/me/.ssh/kh")));
+        assert_eq!(found.user_known_hosts_files, Some(vec![PathBuf::from("/home/me/.ssh/kh")]));
         let other = resolved(text, &[], "elsewhere", None).unwrap();
         assert_eq!(other.host_name, None);
         assert_eq!(other.user.as_deref(), Some("fallback"));
@@ -619,36 +943,299 @@ mod tests {
     }
 
     #[test]
-    fn include_reads_a_file_and_a_pattern_of_files() {
-        let text = "Include extra\nInclude conf.d/*.conf\nHost *\n  Port 22\n";
+    fn include_reads_a_file_and_patterns_in_any_part_of_the_path() {
+        let text = "Include extra\nInclude conf.d/*.conf\nInclude d?r/*/z.conf\nHost *\n  Port 22\n";
         let found = resolved(
             text,
-            &[("extra", "Host h\n  Port 2200\n"), ("conf.d/a.conf", "Host h\n  User from-a\n")],
+            &[
+                ("extra", "Host h\n  Port 2200\n"),
+                ("conf.d/a.conf", "Host h\n  User from-a\n"),
+                ("dir/sub/z.conf", "Host h\n  IdentityFile /keys/z\n"),
+            ],
             "h",
             None,
         )
         .unwrap();
         assert_eq!(found.port, Some(2200));
         assert_eq!(found.user.as_deref(), Some("from-a"));
+        assert_eq!(found.identity_files, vec![PathBuf::from("/keys/z")]);
     }
 
     #[test]
-    fn identity_file_tokens_and_quotes_are_expanded() {
-        let found = resolved("Host h\n  IdentityFile \"%d/keys/%h-%r\"\n", &[], "h", Some("me")).unwrap();
-        assert_eq!(found.identity_files, vec![PathBuf::from("/home/me/keys/h-me")]);
+    fn tokens_quotes_and_escapes_are_expanded_like_openssh() {
+        let found = resolved(
+            "Host h\n  HostName real-%h.test\n  Port 2200\n  IdentityFile \"%d/keys/%n-%h-%p-%r-%u\"\n  \
+             IdentityFile '/with space/%%x'\n  UserKnownHostsFile /a/known\\ hosts /b/%k\n  HostKeyAlias alias.test\n",
+            &[],
+            "h",
+            Some("me"),
+        )
+        .unwrap();
+        assert_eq!(found.host_name.as_deref(), Some("real-h.test"));
+        assert_eq!(
+            found.identity_files,
+            vec![PathBuf::from("/home/me/keys/h-real-h.test-2200-me-localuser"), PathBuf::from("/with space/%x")]
+        );
+        assert_eq!(
+            found.user_known_hosts_files,
+            Some(vec![PathBuf::from("/a/known hosts"), PathBuf::from("/b/alias.test")])
+        );
+        assert_eq!(found.host_key_alias.as_deref(), Some("alias.test"));
+        let bad = resolved("Host h\n  IdentityFile /k/%Z\n", &[], "h", None).unwrap_err();
+        assert_eq!(crate::network_refused(&bad).unwrap().setting, "IdentityFile");
     }
 
     #[test]
-    fn what_needs_openssh_is_refused_by_name() {
+    fn match_sees_the_host_name_and_user_known_at_its_line() {
+        let text = "Host alias\n  HostName real.example.com\n  User deploy\n\
+                    Match host real.example.com user deploy\n  Port 2201\n\
+                    Match host alias\n  Port 9999\n\
+                    Match originalhost alias\n  IdentityFile /keys/orig\n\
+                    Match user localuser\n  HostKeyAlias fell-back-to-the-local-user\n\
+                    Host plain\n  Port 1\n";
+        let found = resolved(text, &[], "alias", None).unwrap();
+        assert_eq!(found.port, Some(2201), "Match host uses HostName; the first value wins");
+        assert_eq!(found.identity_files, vec![PathBuf::from("/keys/orig")]);
+        assert_eq!(found.host_key_alias, None, "the user is deploy here, not the local one");
+        let plain = resolved("Match user localuser\n  Port 7\n", &[], "plain", None).unwrap();
+        assert_eq!(plain.port, Some(7), "without User the local user counts");
+        let typed = resolved("Match user localuser\n  Port 7\n", &[], "plain", Some("typed")).unwrap();
+        assert_eq!(typed.port, None, "the user typed in the address counts as set");
+    }
+
+    #[test]
+    fn what_needs_openssh_is_refused_by_name_and_only_when_it_applies() {
         let jump = resolved("Host h\n  ProxyJump bastion\n", &[], "h", None).unwrap_err();
         assert_eq!(crate::network_refused(&jump).unwrap().setting, "ProxyJump");
         let command = resolved("Host *\n  ProxyCommand ssh -W %h:%p x\n", &[], "h", None).unwrap_err();
         assert_eq!(crate::network_refused(&command).unwrap().setting, "ProxyCommand");
         let exec = resolved("Match exec \"true\"\n  User x\n", &[], "h", None).unwrap_err();
         assert_eq!(crate::network_refused(&exec).unwrap().setting, "Match exec");
-        // `none` and blocks for other hosts are fine
+        for (text, name) in [
+            ("Host h\n  CertificateFile ~/k-cert.pub\n", "CertificateFile"),
+            ("Host h\n  PKCS11Provider /lib/x.so\n", "PKCS11Provider"),
+            ("Host h\n  SecurityKeyProvider /lib/sk.so\n", "SecurityKeyProvider"),
+            ("Host h\n  CanonicalizeHostname yes\n", "CanonicalizeHostname"),
+            ("Match canonical\n  User x\n", "Match canonical"),
+            ("Match final host h\n  User x\n", "Match final"),
+        ] {
+            let error = resolved(text, &[], "h", None).unwrap_err();
+            assert_eq!(crate::network_refused(&error).unwrap().setting, name, "{text}");
+        }
+        // `none`, blocks for other hosts, and a criterion after one that did not match are fine
         assert!(resolved("Host h\n  ProxyJump none\nHost other\n  ProxyJump x\n", &[], "h", None).is_ok());
+        assert!(resolved("Host other\n  CertificateFile x\n  PKCS11Provider y\n", &[], "h", None).is_ok());
         assert!(resolved("Match host h\n  User x\nMatch all\n  Port 1\n", &[], "h", None).is_ok());
+        assert!(resolved("Match host other exec \"false\"\n  User x\n", &[], "h", None).is_ok());
+    }
+
+    #[test]
+    fn strict_host_key_checking_and_the_system_file() {
+        let found = resolved("Host h\n  StrictHostKeyChecking yes\n", &[], "h", None).unwrap();
+        assert_eq!(found.strict, Strict::Yes);
+        assert_eq!(
+            resolved("Host h\n  StrictHostKeyChecking accept-new\n", &[], "h", None).unwrap().strict,
+            Strict::Ask
+        );
+        let mut files = HashMap::new();
+        files.insert(PathBuf::from("/etc/ssh/ssh_config"), "Host *\n  Port 2022\n  User sys\n".to_string());
+        files.insert(PathBuf::from("/home/me/.ssh/config"), "Host h\n  User mine\n".to_string());
+        let files = Memory(files);
+        let home = PathBuf::from("/home/me");
+        let found = resolve(&Context {
+            home: Some(&home),
+            host: "h",
+            user: None,
+            local_user: "x",
+            user_config: Some(home.join(".ssh").join("config")),
+            system_config: Some(PathBuf::from("/etc/ssh/ssh_config")),
+            files: &files,
+        })
+        .unwrap();
+        assert_eq!((found.user.as_deref(), found.port), (Some("mine"), Some(2022)), "the user's file first");
+    }
+
+    fn temp_folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("simplegit-ssh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn known_hosts_files_are_read_as_bytes_and_a_failure_to_read_is_not_an_unknown_host() {
+        let folder = temp_folder("known");
+        let good = folder.join("one");
+        // a comment with bytes that are not UTF-8 must not hide the entries around it
+        let mut bytes = format!("h.example.com ssh-ed25519 {KEY_A}\n# ").into_bytes();
+        bytes.extend([0xff, 0xfe, b'\n']);
+        bytes.extend(format!("h.example.com ssh-ed25519 {KEY_B}\n").into_bytes());
+        std::fs::write(&good, bytes).unwrap();
+        let entries = read_known_hosts(&[folder.join("missing"), good.clone()]).unwrap();
+        assert_eq!(entries.len(), 2, "a missing file is empty, the rest is read");
+        // a folder where a file should be: reading fails, and that is an error, never "unknown"
+        let failure = read_known_hosts(&[good, folder.clone()]).unwrap_err();
+        assert_eq!(failure.0, folder);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_revoked_key_in_any_file_and_a_match_in_any_file_decide_together() {
+        let entries = parse_known_hosts(&format!(
+            "h.example.com ssh-ed25519 {KEY_A}\n@revoked h.example.com ssh-ed25519 {KEY_B}\nother ssh-ed25519 {KEY_B}\n"
+        ));
+        assert_eq!(check_host_key(&entries, "h.example.com", 22, "ssh-ed25519", &key(KEY_A)), HostKeyCheck::Trusted);
+        assert_eq!(check_host_key(&entries, "h.example.com", 22, "ssh-ed25519", &key(KEY_B)), HostKeyCheck::Revoked);
+    }
+
+    #[test]
+    fn security_keys_and_certificates_are_recognised() {
+        let folder = temp_folder("keys");
+        // the public file names the type
+        let sk = folder.join("id_sk");
+        std::fs::write(&sk, "private").unwrap();
+        std::fs::write(folder.join("id_sk.pub"), "sk-ssh-ed25519@openssh.com AAAA comment\n").unwrap();
+        assert!(is_security_key(&sk));
+        let plain = folder.join("id_plain");
+        std::fs::write(&plain, "private").unwrap();
+        std::fs::write(folder.join("id_plain.pub"), "ssh-ed25519 AAAA comment\n").unwrap();
+        assert!(!is_security_key(&plain));
+        // without a .pub file the type is read from the private file's own public part
+        let mut blob = Vec::new();
+        let mut put = |bytes: &[u8]| {
+            blob.extend((bytes.len() as u32).to_be_bytes());
+            blob.extend(bytes);
+        };
+        let mut public = Vec::new();
+        public.extend(("sk-ssh-ed25519@openssh.com".len() as u32).to_be_bytes());
+        public.extend(b"sk-ssh-ed25519@openssh.com");
+        let mut file = b"openssh-key-v1\0".to_vec();
+        put(b"none");
+        put(b"none");
+        put(b"");
+        file.extend(&blob);
+        file.extend(1u32.to_be_bytes());
+        file.extend((public.len() as u32).to_be_bytes());
+        file.extend(&public);
+        let text = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+            STANDARD.encode(&file)
+        );
+        let bare = folder.join("id_bare");
+        std::fs::write(&bare, text).unwrap();
+        assert_eq!(key_type_of_file(&bare).as_deref(), Some("sk-ssh-ed25519@openssh.com"));
+        assert!(is_security_key(&bare));
+        // a certificate next to a key
+        assert!(certificate_next_to(&plain).is_none());
+        std::fs::write(folder.join("id_plain-cert.pub"), "x").unwrap();
+        assert_eq!(certificate_next_to(&plain), Some(folder.join("id_plain-cert.pub")));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn ssh_program() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .flat_map(|dir| [dir.join("ssh.exe"), dir.join("ssh")])
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// `ssh -G -F <file> <host>` as a map from the lower-case keyword to its lines. Nothing but the given file is read
+    /// (`-F` skips the system file) and nothing is connected to.
+    fn ssh_g(ssh: &Path, file: &Path, destination: &str) -> HashMap<String, Vec<String>> {
+        let output =
+            std::process::Command::new(ssh).args(["-G", "-F"]).arg(file).arg(destination).output().expect("run ssh -G");
+        assert!(output.status.success(), "ssh -G: {}", String::from_utf8_lossy(&output.stderr));
+        let mut found: HashMap<String, Vec<String>> = HashMap::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some((key, value)) = line.split_once(' ') {
+                found.entry(key.to_string()).or_default().push(value.trim().to_string());
+            }
+        }
+        found
+    }
+
+    /// Compares what the parser resolves with what OpenSSH itself resolves for the same file (the oracle). Skipped where
+    /// there is no `ssh` program. Only values the file sets explicitly are compared (the defaults depend on the machine).
+    #[test]
+    fn the_resolution_matches_ssh_dash_g() {
+        let Some(ssh) = ssh_program() else {
+            println!("SKIPPED: no ssh program");
+            return;
+        };
+        let folder = std::env::temp_dir().join(format!("simplegit-sshg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let slash = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let base = slash(&folder);
+        // (Include is covered by the in-memory tests: Windows' OpenSSH refuses an included file whose ACL it does not
+        // like, and Git's ssh does not understand drive paths in Include.)
+        let text = "Host web1\n  User fromfirst\nHost web*\n  IdentityFile \"%BASE%/keys/web-%h\"\n\
+                    Host alias\n  HostName real-%h.example.com\n  User deploy\n  Port 2222\n  HostKeyAlias key-of-%n\n  \
+                    StrictHostKeyChecking yes\n  UserKnownHostsFile \"%BASE%/kh dir/known\" %BASE%/%h.hosts\n\
+                    Match host real-alias.example.com user deploy\n  IdentityFile '%BASE%/keys/m-%r'\n\
+                    Match originalhost alias\n  IdentitiesOnly yes\n\
+                    Host web?\n  Port 2201\nHost web*\n  Port 2200\n  User webuser\n\
+                    Host *.example.com !secret.example.com\n  User team\n  IdentityFile %BASE%/keys/team\n\
+                    Host *\n  IdentityFile %BASE%/keys/all-%p\n"
+            .replace("%BASE%", &base);
+        let config = folder.join("config");
+        std::fs::write(&config, &text).unwrap();
+        std::fs::write(folder.join("empty"), "").unwrap();
+        let local = ssh_g(&ssh, &folder.join("empty"), "anyhost").get("user").and_then(|v| v.first().cloned()).unwrap();
+
+        let files = DiskFiles;
+        for destination in ["alias", "me@alias", "web1", "web22", "plain", "a.example.com", "secret.example.com"] {
+            let (typed_user, host) = match destination.split_once('@') {
+                Some((user, host)) => (Some(user), host),
+                None => (None, destination),
+            };
+            let ours = resolve(&Context {
+                home: Some(&folder),
+                host,
+                user: typed_user,
+                local_user: &local,
+                user_config: Some(config.clone()),
+                system_config: None,
+                files: &files,
+            })
+            .unwrap();
+            let theirs = ssh_g(&ssh, &config, destination);
+            let one = |key: &str| theirs.get(key).and_then(|v| v.first()).cloned().unwrap_or_default();
+            let same = |text: &str| text.replace('\\', "/");
+            let who = format!("{destination}: ");
+            assert_eq!(ours.host_name.clone().unwrap_or_else(|| host.to_string()), one("hostname"), "{who}hostname");
+            assert_eq!(
+                ours.user.clone().or_else(|| typed_user.map(str::to_string)).unwrap_or_else(|| local.clone()),
+                one("user"),
+                "{who}user"
+            );
+            assert_eq!(ours.port.unwrap_or(22).to_string(), one("port"), "{who}port");
+            if ours.host_key_alias.is_some() {
+                assert_eq!(ours.host_key_alias.clone().unwrap(), one("hostkeyalias"), "{who}hostkeyalias");
+            }
+            assert_eq!(ours.identities_only, one("identitiesonly") == "yes", "{who}identitiesonly");
+            if ours.identity_configured {
+                let ours_files: Vec<String> = ours.identity_files.iter().map(|p| same(&p.to_string_lossy())).collect();
+                // `ssh -G` prints the tokens of IdentityFile as written: expand them as ssh does when it connects
+                let expand = |text: &str| {
+                    text.replace("%h", &one("hostname"))
+                        .replace("%r", &one("user"))
+                        .replace("%p", &one("port"))
+                        .replace("%n", host)
+                };
+                let their_files: Vec<String> =
+                    theirs.get("identityfile").cloned().unwrap_or_default().iter().map(|p| same(&expand(p))).collect();
+                assert_eq!(ours_files, their_files, "{who}identityfile");
+            }
+            if let Some(files) = &ours.user_known_hosts_files {
+                let joined: Vec<String> = files.iter().map(|p| same(&p.to_string_lossy())).collect();
+                assert_eq!(same(&joined.join(" ")), same(&one("userknownhostsfile")), "{who}userknownhostsfile");
+            }
+            if ours.strict == Strict::Yes {
+                assert_eq!(one("stricthostkeychecking"), "true", "{who}stricthostkeychecking");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     const KEY_A: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIGFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB";

@@ -739,3 +739,18 @@ fn a_panic_in_the_read_of_the_drafts_says_that_nothing_is_saved_and_typing_lifts
     let saved = std::fs::read_to_string(&file).unwrap();
     assert!(saved.contains("Typed after the failure"), "{saved}");
 }
+
+/// N1 of the recheck (the part that was never wired): the app's quit writes what was typed in the last moments, which
+/// the pause before a save would otherwise lose.
+#[gpui::test]
+fn the_app_quitting_writes_the_message_typed_a_moment_ago(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("drafts_quit");
+    let main = sandbox.repository("drafts-quit", &[("a.txt", "a\n")]);
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Typed just before the quit");
+    let file = app.settings_folder.path(&["settings.drafts.json"]);
+    assert!(!file.exists(), "the save pause has not passed yet");
+    cx.update(|cx| cx.shutdown());
+    let saved = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(saved.contains("Typed just before the quit"), "the quit did not write the message: {saved:?}");
+}

@@ -48,6 +48,15 @@ fn refuse<T>(reason: &'static str, detail: impl Into<String>) -> std::result::Re
     Err(Refusal { reason, detail: detail.into() })
 }
 
+/// Returns a refusal unless its rule is in `skip` (only the measurement of what a rule costs skips any).
+macro_rules! gate {
+    ($skip:expr, $reason:expr, $detail:expr) => {
+        if !$skip.contains(&$reason) {
+            return refuse($reason, $detail);
+        }
+    };
+}
+
 /// One line of the merged index.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MergedEntry {
@@ -77,29 +86,31 @@ fn config_flag(config: &git2::Config, key: &str) -> Option<String> {
     config.get_string(key).ok().map(|v| v.trim().to_ascii_lowercase())
 }
 
-fn refuse_settings(repo: &Repository) -> std::result::Result<(), Refusal> {
-    let Ok(config) = repo.config() else { return refuse("settings", "the configuration cannot be read") };
+fn refuse_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<(), Refusal> {
+    let Ok(config) = repo.config() else { return refuse("settings: unreadable", "the configuration cannot be read") };
     let is_yes = |value: &str| matches!(value, "true" | "yes" | "on" | "1" | "");
     if let Some(v) = config_flag(&config, "merge.renormalize")
         && !matches!(v.as_str(), "false" | "no" | "off" | "0")
     {
-        return refuse("settings", "merge.renormalize is on");
+        gate!(skip, "settings: merge.renormalize", "merge.renormalize is on");
     }
     if let Some(v) = config_flag(&config, "merge.directoryrenames")
         && v != "conflict"
     {
-        return refuse("settings", format!("merge.directoryRenames is {v}"));
+        gate!(skip, "settings: merge.directoryRenames", format!("merge.directoryRenames is {v}"));
     }
-    for key in ["merge.renames", "diff.renames"] {
+    for (key, reason) in [("merge.renames", "settings: merge.renames"), ("diff.renames", "settings: diff.renames")] {
         if let Some(v) = config_flag(&config, key)
             && !is_yes(&v)
         {
-            return refuse("settings", format!("{key} is {v}"));
+            gate!(skip, reason, format!("{key} is {v}"));
         }
     }
-    for key in ["merge.renamelimit", "diff.renamelimit"] {
+    for (key, reason) in
+        [("merge.renamelimit", "settings: merge.renameLimit"), ("diff.renamelimit", "settings: diff.renameLimit")]
+    {
         if config_flag(&config, key).is_some() {
-            return refuse("settings", format!("{key} is set"));
+            gate!(skip, reason, format!("{key} is set"));
         }
     }
     Ok(())
@@ -334,6 +345,7 @@ fn refuse_directory_renames(
     moved: &Side,
     moved_tree: &Tree<'_>,
     other: &Side,
+    skip: &[&str],
 ) -> std::result::Result<(), Refusal> {
     let mut old_folders: BTreeSet<Vec<u8>> = moved
         .renames
@@ -362,13 +374,14 @@ fn refuse_directory_renames(
         if let Some(added) =
             other.added.keys().find(|path| path.starts_with(&folder) && path.get(folder.len()) == Some(&b'/'))
         {
-            return refuse(
+            gate!(
+                skip,
                 "directory rename",
                 format!(
                     "the folder '{}' was moved on one side and '{}' was added to it on the other",
                     path_text(&folder),
                     path_text(added)
-                ),
+                )
             );
         }
     }
@@ -391,21 +404,23 @@ fn touched(side: &Side, path: &[u8]) -> bool {
 }
 
 /// The cases libgit2 and Git are known to merge differently, found from what each side did to the base.
-fn refuse_known_differences(mine: &Side, theirs: &Side) -> std::result::Result<(), Refusal> {
+fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::result::Result<(), Refusal> {
     if mine.ambiguous || theirs.ambiguous {
-        return refuse("similar files", "a file could be the rename of more than one other file");
+        gate!(skip, "similar files", "a file could be the rename of more than one other file");
     }
     for (a, b, who) in [(mine, theirs, "this branch"), (theirs, mine, "the other branch")] {
         // a rename (or a file that is a lot like the one it replaced) against anything done at either end of it
         for (src, dst) in &a.renames {
             if touched(b, src) || touched(b, dst) {
-                return refuse(
-                    "rename meets change",
+                let reason = rename_meets(b, src, dst);
+                gate!(
+                    skip,
+                    reason,
                     format!(
                         "{who} moved '{}' to '{}' and the other side changed one of them",
                         path_text(src),
                         path_text(dst)
-                    ),
+                    )
                 );
             }
         }
@@ -414,13 +429,14 @@ fn refuse_known_differences(mine: &Side, theirs: &Side) -> std::result::Result<(
             for (other, (other_mode, _)) in &b.added {
                 if (path == other && kind_of(*mode) != kind_of(*other_mode)) || (path != other && related(path, other))
                 {
-                    return refuse(
+                    gate!(
+                        skip,
                         "kind change",
                         format!(
                             "'{}' and '{}' were added on both sides as different kinds",
                             path_text(path),
                             path_text(other)
-                        ),
+                        )
                     );
                 }
             }
@@ -428,13 +444,11 @@ fn refuse_known_differences(mine: &Side, theirs: &Side) -> std::result::Result<(
         // a path that changes kind (file, link, folder, submodule)
         let mut kinds: BTreeSet<Vec<u8>> = a.typechanged.clone();
         for path in a.added.keys() {
-            if a.deleted.keys().any(|d| d.len() < path.len() && path.starts_with(d) && path[d.len()] == b'/') {
+            if let Some(file) =
+                a.deleted.keys().find(|d| d.len() < path.len() && path.starts_with(d) && path[d.len()] == b'/')
+            {
                 // a file became a folder: the file's path is the one that changed kind
-                if let Some(file) =
-                    a.deleted.keys().find(|d| d.len() < path.len() && path.starts_with(d) && path[d.len()] == b'/')
-                {
-                    kinds.insert(file.clone());
-                }
+                kinds.insert(file.clone());
             }
             if a.deleted.keys().any(|d| d.len() > path.len() && d.starts_with(path) && d[path.len()] == b'/') {
                 // a folder became a file
@@ -443,23 +457,40 @@ fn refuse_known_differences(mine: &Side, theirs: &Side) -> std::result::Result<(
         }
         for path in &kinds {
             if touched(b, path) {
-                return refuse(
+                gate!(
+                    skip,
                     "kind change",
-                    format!("'{}' changed from one kind to another and the other side changed it too", path_text(path)),
+                    format!("'{}' changed from one kind to another and the other side changed it too", path_text(path))
                 );
             }
         }
         // an executable bit changed on one side and anything else done to the file on the other
         for (path, (old, new)) in &a.modified {
             if old != new && touched(b, path) {
-                return refuse(
+                gate!(
+                    skip,
                     "mode change",
-                    format!("the mode of '{}' changed and the other side changed the file", path_text(path)),
+                    format!("the mode of '{}' changed and the other side changed the file", path_text(path))
                 );
             }
         }
     }
     Ok(())
+}
+
+/// Which kind of meeting a rename (`src` to `dst` on one side) has with what the other side `b` did.
+fn rename_meets(b: &Side, src: &[u8], dst: &[u8]) -> &'static str {
+    if b.renames.iter().any(|(old, _)| old == src) {
+        "rename meets change: renamed on both sides"
+    } else if b.deleted.contains_key(src) {
+        "rename meets change: source deleted"
+    } else if b.modified.contains_key(src) {
+        "rename meets change: source edited"
+    } else if b.added.keys().any(|p| related(p, dst)) {
+        "rename meets change: destination taken"
+    } else {
+        "rename meets change: other"
+    }
 }
 
 fn gitlink_paths(tree: &Tree<'_>) -> BTreeMap<Vec<u8>, Oid> {
@@ -529,13 +560,25 @@ fn entries_of(index: &Index) -> Vec<MergedEntry> {
 
 /// Merges `theirs` into `ours` in memory. The outer error is a failure of the repository; the inner one is a refusal.
 pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result::Result<Computed, Refusal>> {
+    compute_without(repo, ours, theirs, &[])
+}
+
+/// [`compute`] without the rules named in `skip`: for measuring, in the generated comparison, what each rule costs and
+/// whether lifting it would be safe. The product never skips a rule.
+#[doc(hidden)]
+pub fn compute_without(
+    repo: &Repository,
+    ours: Oid,
+    theirs: Oid,
+    skip: &[&str],
+) -> Result<std::result::Result<Computed, Refusal>> {
     let our_commit = repo.find_commit(ours)?;
     let their_commit = repo.find_commit(theirs)?;
     let bases: Vec<Oid> = repo.merge_bases(ours, theirs).map(|b| b.iter().copied().collect()).unwrap_or_default();
     if bases.is_empty() {
         return Ok(refuse("unrelated", "the two histories have no commit in common"));
     }
-    if let Err(refusal) = refuse_settings(repo) {
+    if let Err(refusal) = refuse_settings(repo, skip) {
         return Ok(Err(refusal));
     }
     let our_tree = our_commit.tree()?;
@@ -551,8 +594,8 @@ pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result:
             let mut options = MergeOptions::new();
             options.find_renames(true).rename_threshold(50);
             let inner = repo.merge_commits(&a, &b, Some(&options))?;
-            if inner.has_conflicts() {
-                return Ok(refuse("criss-cross", "the merge bases conflict with each other"));
+            if inner.has_conflicts() && !skip.contains(&"criss-cross: bases conflict") {
+                return Ok(refuse("criss-cross: bases conflict", "the merge bases conflict with each other"));
             }
         }
     }
@@ -561,14 +604,20 @@ pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result:
         all.push(repo.find_commit(*extra)?.tree()?);
     }
     let refs: Vec<&Tree<'_>> = all.iter().collect();
-    if let Err(refusal) = refuse_merge_attributes(repo, &refs) {
+    if let Err(refusal) = refuse_merge_attributes(repo, &refs)
+        && !skip.contains(&refusal.reason)
+    {
         return Ok(Err(refusal));
     }
-    if let Err(refusal) = refuse_case_collisions(repo, &refs) {
+    if let Err(refusal) = refuse_case_collisions(repo, &refs)
+        && !skip.contains(&refusal.reason)
+    {
         return Ok(Err(refusal));
     }
     if bases.len() == 1 {
-        if let Err(refusal) = refuse_submodule_changes(&base_tree, &our_tree, &their_tree) {
+        if let Err(refusal) = refuse_submodule_changes(&base_tree, &our_tree, &their_tree)
+            && !skip.contains(&refusal.reason)
+        {
             return Ok(Err(refusal));
         }
         let mine = match side(repo, &base_tree, &our_tree) {
@@ -579,13 +628,13 @@ pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result:
             Ok(side) => side,
             Err(error) => return Ok(refuse("many changes", error.to_string())),
         };
-        if let Err(refusal) = refuse_known_differences(&mine, &theirs_side) {
+        if let Err(refusal) = refuse_known_differences(&mine, &theirs_side, skip) {
             return Ok(Err(refusal));
         }
-        if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &mine, &our_tree, &theirs_side) {
+        if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &mine, &our_tree, &theirs_side, skip) {
             return Ok(Err(refusal));
         }
-        if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &theirs_side, &their_tree, &mine) {
+        if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &theirs_side, &their_tree, &mine, skip) {
             return Ok(Err(refusal));
         }
     } else {
@@ -599,9 +648,10 @@ pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result:
                             && side.typechanged.is_empty()
                             && (side.added.is_empty() || side.deleted.is_empty())
                             && side.modified.values().all(|(old, new)| old == new) => {}
+                    Ok(_) if skip.contains(&"criss-cross: moves") => {}
                     Ok(_) => {
                         return Ok(refuse(
-                            "criss-cross",
+                            "criss-cross: moves",
                             "the merge bases are several and a file was renamed, changed kind or changed mode",
                         ));
                     }
@@ -609,7 +659,9 @@ pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result:
                 }
             }
         }
-        if let Err(refusal) = refuse_submodule_changes(&base_tree, &our_tree, &their_tree) {
+        if let Err(refusal) = refuse_submodule_changes(&base_tree, &our_tree, &their_tree)
+            && !skip.contains(&refusal.reason)
+        {
             return Ok(Err(refusal));
         }
     }

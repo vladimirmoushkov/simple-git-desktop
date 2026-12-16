@@ -18,7 +18,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::native_write::merge_compute::{Computed, compute};
+use sgd_core::native_write::merge_compute::{Computed, compute, compute_without};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -535,61 +535,90 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
     let say = |what: String| format!("round {number} (seed {seed}): {what}\n    {}", description.join("\n    "));
     match engine {
         Err(error) => violations.push(say(format!("the engine failed: {error:#}"))),
-        Ok(Err(refusal)) => keys.push(format!("{git_kind}, engine refuses: {}", refusal.reason)),
-        Ok(Ok(computed)) => match oracle {
+        Ok(Err(refusal)) => {
+            keys.push(format!("{git_kind}, engine refuses: {}", refusal.reason));
+            // the measurement: what would lifting this one rule give, by Git's own answer
+            if std::env::var("SGD_GEN_EXPLORE").is_ok() && !matches!(oracle, Oracle::Failed(..)) {
+                let lifted = compute_without(
+                    &repo,
+                    git2::Oid::from_str(&ours).unwrap(),
+                    git2::Oid::from_str(&theirs).unwrap(),
+                    &[refusal.reason],
+                );
+                let key = match lifted {
+                    Err(error) => format!("lifting fails: {error:#}"),
+                    Ok(Err(still)) => format!("still refused by {}", still.reason),
+                    Ok(Ok(computed)) => match judge(&oracle, &dir, &repo, computed) {
+                        Ok(_) => "lifting agrees with git".to_string(),
+                        Err(message) => {
+                            let kind = message.lines().next().unwrap_or("").chars().take(60).collect::<String>();
+                            if verbose {
+                                println!("EXPLORE round {number}: {}\n  {message}", description.join(" | "));
+                            }
+                            format!("lifting differs: {kind}")
+                        }
+                    },
+                };
+                println!("EXPLORE round {number}: {} ({git_kind}): {key}", refusal.reason);
+                keys.push(format!("explore {} ({git_kind}): {key}", refusal.reason));
+            }
+        }
+        Ok(Ok(computed)) => match &oracle {
             Oracle::Failed(code, text) => {
                 // Git failed (for example an unrelated history); the engine must not have answered
                 violations.push(say(format!("git failed ({code}: {text}) and the engine answered")));
             }
-            Oracle::Clean(tree) => {
-                if !computed.is_clean() {
-                    violations.push(say(format!(
-                        "git merges cleanly, the engine reports conflicts in {:?}",
-                        computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
-                    )));
-                } else {
-                    let mut index = computed.index;
-                    let ours_tree = index.write_tree_to(&repo).unwrap().to_string();
-                    if ours_tree != tree {
-                        violations.push(say(format!(
-                            "both merge cleanly to different trees: git {tree}, engine {ours_tree}"
-                        )));
-                    } else {
-                        keys.push("both merge cleanly to the same tree".to_string());
-                    }
-                }
-            }
-            Oracle::Conflict { tree, stages } => {
-                let engine_stages = stage_lines(&computed);
-                if computed.is_clean() {
-                    violations.push(say("git reports conflicts, the engine merges cleanly".to_string()));
-                } else if engine_stages != stages {
-                    violations.push(say(format!(
-                        "conflict entries differ:\n  git    {stages:?}\n  engine {engine_stages:?}"
-                    )));
-                } else {
-                    // the clean part equals Git's tree without the conflicted paths
-                    let conflicted: BTreeSet<String> = stages.iter().map(|s| s.3.clone()).collect();
-                    let git_clean = tree_entries(&dir, &tree, &conflicted);
-                    let engine_clean: Vec<(String, String, String)> = computed
-                        .entries
-                        .iter()
-                        .filter(|e| e.stage == 0)
-                        .map(|e| (String::from_utf8_lossy(&e.path).into_owned(), mode_text(e.mode), e.id.to_string()))
-                        .filter(|(p, _, _)| !conflicted.contains(p))
-                        .collect();
-                    if git_clean != engine_clean {
-                        violations.push(say(format!(
-                            "the clean part differs:\n  git    {git_clean:?}\n  engine {engine_clean:?}"
-                        )));
-                    } else {
-                        keys.push("both report the same conflicts".to_string());
-                    }
-                }
-            }
+            _ => match judge(&oracle, &dir, &repo, computed) {
+                Ok(key) => keys.push(key.to_string()),
+                Err(message) => violations.push(say(message)),
+            },
         },
     }
     (keys, violations)
+}
+
+/// Compares an answer of the engine with Git's. `Ok` names the kind of agreement, `Err` the difference.
+fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Computed) -> Result<&'static str, String> {
+    match oracle {
+        Oracle::Failed(..) => Err("git failed and the engine answered".to_string()),
+        Oracle::Clean(tree) => {
+            if !computed.is_clean() {
+                return Err(format!(
+                    "git merges cleanly, the engine reports conflicts in {:?}",
+                    computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
+                ));
+            }
+            let mut index = computed.index;
+            let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            if &ours_tree != tree {
+                return Err(format!("both merge cleanly to different trees: git {tree}, engine {ours_tree}"));
+            }
+            Ok("both merge cleanly to the same tree")
+        }
+        Oracle::Conflict { tree, stages } => {
+            let engine_stages = stage_lines(&computed);
+            if computed.is_clean() {
+                return Err("git reports conflicts, the engine merges cleanly".to_string());
+            }
+            if &engine_stages != stages {
+                return Err(format!("conflict entries differ:\n  git    {stages:?}\n  engine {engine_stages:?}"));
+            }
+            // the clean part equals Git's tree without the conflicted paths
+            let conflicted: BTreeSet<String> = stages.iter().map(|s| s.3.clone()).collect();
+            let git_clean = tree_entries(dir, tree, &conflicted);
+            let engine_clean: Vec<(String, String, String)> = computed
+                .entries
+                .iter()
+                .filter(|e| e.stage == 0)
+                .map(|e| (String::from_utf8_lossy(&e.path).into_owned(), mode_text(e.mode), e.id.to_string()))
+                .filter(|(p, _, _)| !conflicted.contains(p))
+                .collect();
+            if git_clean != engine_clean {
+                return Err(format!("the clean part differs:\n  git    {git_clean:?}\n  engine {engine_clean:?}"));
+            }
+            Ok("both report the same conflicts")
+        }
+    }
 }
 
 fn stage_lines(computed: &Computed) -> Vec<(u16, String, String, String)> {

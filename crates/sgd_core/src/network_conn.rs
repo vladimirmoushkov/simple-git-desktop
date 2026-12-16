@@ -86,6 +86,9 @@ const MAXIMUM_SSH_TRIES: usize = 8;
 /// One ask and one retry for a password or token.
 const MAXIMUM_HTTP_TRIES: u32 = 2;
 
+/// libgit2's `GIT_TIMEOUT` (git2 maps its code to a generic one, so it is read raw).
+const GIT_TIMEOUT: i32 = -37;
+
 #[derive(Default)]
 struct LinkState {
     http_tries: Cell<u32>,
@@ -100,6 +103,8 @@ struct LinkState {
     pending_certificate: RefCell<Option<(String, Vec<u8>)>>,
     /// The first certificate this link accepted (DER). Any other one in the same operation is refused.
     accepted_certificate: RefCell<Option<Vec<u8>>>,
+    /// A push has sent its pack: from here every failure may have reached the remote.
+    pack_sent: Cell<bool>,
 }
 
 /// What one connection to a remote needs.
@@ -274,6 +279,16 @@ impl<'a> Link<'a> {
         *self.state.needs_passphrase.borrow_mut() = None;
         *self.state.last_key.borrow_mut() = None;
         *self.state.error.borrow_mut() = None;
+        self.state.pack_sent.set(false);
+    }
+
+    /// A push has sent (or is sending) its pack: what it has to say from here on is "may have reached the remote".
+    pub(crate) fn mark_pack_sent(&self) {
+        self.state.pack_sent.set(true);
+    }
+
+    pub(crate) fn is_pack_sent(&self) -> bool {
+        self.state.pack_sent.get()
     }
 
     pub(crate) fn is_ssh(&self) -> bool {
@@ -641,7 +656,12 @@ impl<'a> Link<'a> {
         }
         let message = error.message().to_string();
         let lower = message.to_ascii_lowercase();
-        if (lower.contains("timed out") || lower.contains("timeout")) && !self.cancel.is_cancelled() {
+        // libgit2 gives a code for a timeout of its own sockets and of WinHTTP (patched, see third_party); the words are
+        // for the transports that only say so in their message (libssh2).
+        if (error.raw_code() as i32 == GIT_TIMEOUT
+            || ((lower.contains("timed out") || lower.contains("timeout")) && self.is_ssh()))
+            && !self.cancel.is_cancelled()
+        {
             return TimedOut { host: self.host.clone(), port: self.port }.into();
         }
         if let Some(redirect) = redirect_refused_in(&message) {

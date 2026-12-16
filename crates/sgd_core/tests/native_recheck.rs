@@ -9,7 +9,7 @@
 mod harness;
 
 use harness::{PASSWORD, Scratch, USER, count_launches, init, run_git, serial};
-use sgd_core::{Cancel, CredentialStore, Git, StoredCredential, certificate_changed, redirect_refused};
+use sgd_core::{Cancel, CredentialStore, Git, StoredCredential, certificate_changed, redirect_refused, timed_out};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -193,4 +193,32 @@ fn a_header_is_not_sent_to_a_server_with_another_certificate_than_the_accepted_o
         "the fixture did not show the second certificate, so the case proved nothing: {:?}",
         server.log_lines()
     );
+}
+
+// ---- finding 7: the pack is out ----------------------------------------------------------------------------------
+
+/// Finding 7. A timeout after the pack was sent said "Nothing was changed" (a typed timeout); the push may well have
+/// reached the server. Now every failure after the pack says so, and to fetch.
+#[test]
+fn a_timeout_after_the_pack_was_sent_says_the_push_may_have_reached_the_server() {
+    gated!();
+    let scratch = Scratch::new("recheck_push_timeout");
+    let servers = &init().servers;
+    let bare = servers.http.bare("recheck-push-timeout");
+    let seed = scratch.work("seed-timeout");
+    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+    // the server holds the answer back: its hook runs after the pack arrived and before the report is sent
+    std::fs::write(bare.join("hooks").join("pre-receive"), "#!/bin/sh\nsleep 12\nexit 0\n").unwrap();
+    let git = engine();
+    let target = scratch.path("clone");
+    let address = format!("http://127.0.0.1:{}/recheck-push-timeout.git", servers.http.port);
+    let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap();
+    run_git(&target, &["commit", "--allow-empty", "-q", "-m", "to push"]);
+    run_git(&target, &["branch", "--set-upstream-to=origin/main"]);
+
+    git.set_network_timeouts(std::time::Duration::from_secs(5), std::time::Duration::from_secs(3));
+    let error = no_launch(|| git.push(&location, "main", None, None)).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("may or may not have reached the remote") && text.contains("Fetch"), "{text}");
+    assert!(timed_out(&error).is_none(), "a typed timeout says nothing was changed: {text}");
 }

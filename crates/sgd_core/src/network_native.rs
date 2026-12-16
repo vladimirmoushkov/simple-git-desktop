@@ -612,7 +612,8 @@ impl<'a> Engine<'a> {
                     *rejection.borrow_mut() = Some(error);
                     return Err(git2::Error::from_str(if cancelled { "cancelled" } else { "the pre-push hook failed" }));
                 }
-                // Past this point the push cannot be stopped.
+                // Past this point the push cannot be stopped, and whatever goes wrong now may have reached the remote.
+                link.mark_pack_sent();
                 self.report(Progress { phase: "Writing objects".into(), can_cancel: false, ..Progress::phase("", false) });
                 Ok(())
             });
@@ -643,7 +644,12 @@ impl<'a> Engine<'a> {
                 if let Some(reason) = rejection.borrow_mut().take() {
                     return Err(reason);
                 }
-                return Err(link.map_error(error));
+                let failure = link.map_error(error);
+                if link.is_pack_sent() {
+                    // A timeout, a lost connection, a cancel: the pack is out, so the remote may have taken it.
+                    return Err(push_unsure(&link.display_url, &dst, &failure.to_string()));
+                }
+                return Err(failure);
             }
         }
         let refused = refused_by_remote.into_inner();
@@ -657,14 +663,7 @@ impl<'a> Engine<'a> {
         }
         // Success is the remote saying so about the reference: a reply without a line for it is not a success.
         if let Some(reason) = push_outcome(&dst, &accepted_by_remote.into_inner()) {
-            return Err(git_error(
-                format!(
-                    "error: {reason}\nerror: failed to push some refs to '{}'\nhint: The push may or may not have \
-                     reached the remote. Fetch to see where {dst} is now.",
-                    link.display_url
-                ),
-                1,
-            ));
+            return Err(push_unsure(&link.display_url, &dst, &reason));
         }
         // The remote-tracking reference of what was pushed (Git: "update by push").
         if let Some(oid) = new_value.into_inner() {
@@ -681,6 +680,17 @@ impl<'a> Engine<'a> {
         // An old value this repository does not have cannot be an ancestor: Git rejects that push as well.
         self.repo.graph_descendant_of(new, old).unwrap_or(false)
     }
+}
+
+/// A push whose pack was sent and whose result is not known.
+fn push_unsure(url: &str, destination: &str, reason: &str) -> anyhow::Error {
+    git_error(
+        format!(
+            "error: {reason}\nerror: failed to push some refs to '{url}'\nhint: The push may or may not have reached \
+             the remote. Fetch to see where {destination} is now."
+        ),
+        1,
+    )
 }
 
 /// Whether the remote reported the update of `reference` as done: None when it did, else what to tell the person.

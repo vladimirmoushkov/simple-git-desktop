@@ -694,6 +694,22 @@ static int parse_unauthorized_response(
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: a WinHTTP operation that failed. A timeout (ERROR_WINHTTP_TIMEOUT) is GIT_TIMEOUT, so the caller
+ * tells it by the code and not by the words of a system message; anything else is the usual OS error.
+ */
+static int winhttp_failure(const char *what, DWORD code)
+{
+	if (code == ERROR_WINHTTP_TIMEOUT) {
+		git_error_set(GIT_ERROR_HTTP, "the request timed out (%s)", what);
+		return GIT_TIMEOUT;
+	}
+
+	SetLastError(code);
+	git_error_set(GIT_ERROR_OS, "%s", what);
+	return -1;
+}
+
 static int write_chunk(HINTERNET request, const char *buffer, size_t len)
 {
 	DWORD bytes_written;
@@ -709,8 +725,7 @@ static int write_chunk(HINTERNET request, const char *buffer, size_t len)
 		git_str_cstr(&buf),	(DWORD)git_str_len(&buf),
 		&bytes_written)) {
 		git_str_dispose(&buf);
-		git_error_set(GIT_ERROR_OS, "failed to write chunk header");
-		return -1;
+		return winhttp_failure("failed to write chunk header", GetLastError());
 	}
 
 	git_str_dispose(&buf);
@@ -719,16 +734,14 @@ static int write_chunk(HINTERNET request, const char *buffer, size_t len)
 	if (!WinHttpWriteData(request,
 		buffer, (DWORD)len,
 		&bytes_written)) {
-		git_error_set(GIT_ERROR_OS, "failed to write chunk");
-		return -1;
+		return winhttp_failure("failed to write chunk", GetLastError());
 	}
 
 	/* Chunk footer */
 	if (!WinHttpWriteData(request,
 		"\r\n", 2,
 		&bytes_written)) {
-		git_error_set(GIT_ERROR_OS, "failed to write chunk footer");
-		return -1;
+		return winhttp_failure("failed to write chunk footer", GetLastError());
 	}
 
 	return 0;
@@ -1039,8 +1052,7 @@ static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_st
 						return GIT_ECERTIFICATE;
 					}
 
-					git_error_set(GIT_ERROR_OS, "failed to send request");
-					return -1;
+					return winhttp_failure("failed to send request", send_request_error);
 			}
 		}
 
@@ -1234,8 +1246,7 @@ replay:
 			if (!WinHttpWriteData(s->request,
 				"0\r\n\r\n", 5,
 				&bytes_written)) {
-				git_error_set(GIT_ERROR_OS, "failed to write final chunk");
-				return -1;
+				return winhttp_failure("failed to write final chunk", GetLastError());
 			}
 		}
 		else if (s->post_body) {
@@ -1267,8 +1278,7 @@ replay:
 				if (!WinHttpWriteData(s->request, buffer,
 					bytes_read, &bytes_written)) {
 					git__free(buffer);
-					git_error_set(GIT_ERROR_OS, "failed to write data");
-					return -1;
+					return winhttp_failure("failed to write data", GetLastError());
 				}
 
 				len -= bytes_read;
@@ -1283,8 +1293,7 @@ replay:
 		}
 
 		if (!WinHttpReceiveResponse(s->request, 0)) {
-			git_error_set(GIT_ERROR_OS, "failed to receive response");
-			return -1;
+			return winhttp_failure("failed to receive response", GetLastError());
 		}
 
 		/* Verify that we got a 200 back */
@@ -1485,8 +1494,7 @@ replay:
 		(DWORD)buf_size,
 		&dw_bytes_read))
 	{
-		git_error_set(GIT_ERROR_OS, "failed to read data");
-		return -1;
+		return winhttp_failure("failed to read data", GetLastError());
 	}
 
 	*bytes_read = dw_bytes_read;
@@ -1521,8 +1529,7 @@ static int winhttp_stream_write_single(
 			(LPCVOID)buffer,
 			(DWORD)len,
 			&bytes_written)) {
-		git_error_set(GIT_ERROR_OS, "failed to write data");
-		return -1;
+		return winhttp_failure("failed to write data", GetLastError());
 	}
 
 	GIT_ASSERT((DWORD)len == bytes_written);

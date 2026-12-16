@@ -41,7 +41,9 @@ const LINKED: &str = "a folder in the path is a link, a junction or another repa
 const BYTES: &str = "a path that this system cannot hold exactly or that is not text";
 const IGNORED: &str = "an ignored file would be overwritten (Git overwrites it, this engine does not yet)";
 const SWAP: &str = "the move turns a folder into a file (or the reverse) at a name that an ignore rule matches, and libgit2 and Git decide differently there";
-const GONE_SWAP: &str = "a tracked file that is missing from the disk is replaced by a folder, which libgit2 cannot do";
+const GONE_SWAP: &str = "a tracked file that is missing from the disk is replaced by a folder or by another kind of file, which libgit2 cannot do";
+const STAGED_SWAP: &str =
+    "a staged change lies where a folder becomes a file (or a file a folder), which libgit2 does not handle like Git";
 const SHAPE: &str = "what is on the disk is not the kind of thing the repository has at that path";
 
 /// What the proof found out: the paths the caller must leave out of the checkout.
@@ -60,6 +62,7 @@ struct Found {
     shape: Vec<String>,
     swap: Vec<String>,
     gone_swap: Vec<String>,
+    staged_swap: Vec<String>,
     /// Tracked, changed on the disk: Git's "local changes ... would be overwritten".
     modified: Vec<String>,
     /// Untracked, in the way: Git's "untracked working tree files would be overwritten".
@@ -75,6 +78,7 @@ impl Found {
             && self.shape.is_empty()
             && self.swap.is_empty()
             && self.gone_swap.is_empty()
+            && self.staged_swap.is_empty()
             && self.modified.is_empty()
             && self.untracked.is_empty()
     }
@@ -262,6 +266,8 @@ pub fn prove(repo: &Repository, index: &Index, changes: &[Change], operation: &s
         }
         set
     };
+    let added_files: HashSet<&str> =
+        changes.iter().filter(|c| c.old.is_none() && c.new.is_some()).map(|c| c.path.as_str()).collect();
     let folders_leaving = folders(true);
     let folders_arriving = folders(false);
 
@@ -278,10 +284,27 @@ pub fn prove(repo: &Repository, index: &Index, changes: &[Change], operation: &s
             proof.skip.insert(path.to_string());
             continue;
         }
+        // a removal inside a folder that becomes a file, or of a file that becomes a folder, whose index entry is not
+        // what the branch being left has (a staged deletion): libgit2 leaves the new entry out
+        if change.old.is_some() && change.new.is_none() && staged != change.old {
+            let mut end = path.len();
+            let mut below_a_file = false;
+            while let Some(at) = path[..end].rfind('/') {
+                below_a_file |= added_files.contains(&path[..at]);
+                end = at;
+            }
+            if below_a_file || folders_arriving.contains(path) {
+                found.staged_swap.push(path.to_string());
+                continue;
+            }
+        }
         // a folder that becomes a file, or a file that becomes a folder, at a name an ignore rule matches
         let turns = (change.old.is_none() && change.new.is_some() && folders_leaving.contains(path))
             || (change.new.is_none() && change.old.is_some() && folders_arriving.contains(path));
-        if turns && (ignored(path) || ignored(&format!("{path}/"))) {
+        // Here libgit2's own answer is the one that counts (its checkout decides by the same rules), negated rules
+        // that it gets wrong included; an error counts as ignored, which refuses.
+        let libgit2_ignores = |name: &str| repo.is_path_ignored(name).unwrap_or(true);
+        if turns && (libgit2_ignores(path) || libgit2_ignores(&format!("{path}/"))) {
             found.swap.push(path.to_string());
             continue;
         }
@@ -313,6 +336,12 @@ pub fn prove(repo: &Repository, index: &Index, changes: &[Change], operation: &s
         };
         let Some(is_dir) = exact_dir else {
             if change.old.is_some() && change.new.is_none() && folders_arriving.contains(path) {
+                found.gone_swap.push(path.to_string());
+            }
+            // a file that is missing from the disk and changes kind (file, link): libgit2 writes the wrong entry
+            if let (Some((_, was)), Some((_, will))) = (change.old, change.new)
+                && was & 0o170000 != will & 0o170000
+            {
                 found.gone_swap.push(path.to_string());
             }
             continue;
@@ -418,6 +447,9 @@ fn refusal(operation: &str, found: Found) -> anyhow::Error {
     }
     if !found.swap.is_empty() {
         reasons.push(list(SWAP, &found.swap));
+    }
+    if !found.staged_swap.is_empty() {
+        reasons.push(list(STAGED_SWAP, &found.staged_swap));
     }
     if !found.gone_swap.is_empty() {
         reasons.push(list(GONE_SWAP, &found.gone_swap));

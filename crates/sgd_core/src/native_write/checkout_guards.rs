@@ -49,7 +49,19 @@ pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Res
         out.push(Change { path: path.to_string(), old, new });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    // a change of kind (a file that becomes a link, or the reverse) comes as a deletion and an addition of one path:
+    // it is one change, with both sides, or a staged deletion would pass as "already what the target has"
+    let mut merged: Vec<Change> = Vec::with_capacity(out.len());
+    for change in out {
+        match merged.last_mut() {
+            Some(last) if last.path == change.path => {
+                last.old = last.old.or(change.old);
+                last.new = last.new.or(change.new);
+            }
+            _ => merged.push(change),
+        }
+    }
+    Ok(merged)
 }
 
 /// Git's wording for a switch that would lose local changes.

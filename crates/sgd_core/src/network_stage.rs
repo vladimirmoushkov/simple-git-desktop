@@ -92,13 +92,23 @@ impl Drop for Stage {
 /// Removes the staging folders in `root` that a killed clone left (see the module's rules). Returns the lines of a notice
 /// for those that look like ours but are not certain (no valid marker): they are left where they are.
 pub(crate) fn sweep(root: &Path) -> Vec<String> {
-    let first_look = first_look();
+    sweep_with(root, first_look())
+}
+
+/// `.sgd-<lower-case hex>`: the exact name of a staging folder (and, with the suffix, of its marker).
+fn is_stage_name(name: &str) -> bool {
+    name.strip_prefix(PREFIX).is_some_and(|id| {
+        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// `sweep` for a first look at `first_look` (the tests choose it).
+fn sweep_with(root: &Path, first_look: SystemTime) -> Vec<String> {
     let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
     let mut unsure: Vec<String> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_prefix(PREFIX) else { continue };
-        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+        if !is_stage_name(&name) {
             continue;
         }
         let folder = entry.path();
@@ -123,7 +133,7 @@ pub(crate) fn sweep(root: &Path) -> Vec<String> {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(stem) = name.strip_suffix(OWNER_SUFFIX) else { continue };
-            if stem.starts_with(PREFIX) && !root.join(stem).exists() {
+            if is_stage_name(stem) && !root.join(stem).exists() {
                 let marker = entry.path();
                 if matches!(marker_state(&marker, first_look), Some(MarkerState::Dead)) {
                     let _ = fs::remove_file(&marker);
@@ -136,11 +146,11 @@ pub(crate) fn sweep(root: &Path) -> Vec<String> {
     }
     unsure.sort();
     vec![format!(
-        "{} in {} {} left by an earlier clone that was interrupted, by a version of the app that did not mark them, \
-         so {} not removed. They can be deleted.",
+        "{} in {} {} named like the temporary folder of a clone but {} no marker of this app, so {} left alone.",
         unsure.join(", "),
         root.display(),
-        if unsure.len() == 1 { "was" } else { "were" },
+        if unsure.len() == 1 { "is" } else { "are" },
+        if unsure.len() == 1 { "has" } else { "have" },
         if unsure.len() == 1 { "it was" } else { "they were" },
     )]
 }
@@ -220,29 +230,6 @@ mod tests {
         sweep_with(root, SystemTime::now())
     }
 
-    fn sweep_with(root: &Path, first_look: SystemTime) -> Vec<String> {
-        // the same walk as `sweep` with another first-look time
-        let entries: Vec<_> = fs::read_dir(root).unwrap().flatten().collect();
-        let mut unsure = Vec::new();
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(id) = name.strip_prefix(PREFIX) else { continue };
-            if name.ends_with(OWNER_SUFFIX) || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            let folder = entry.path();
-            match certain_leftover(&folder, first_look) {
-                Certainty::Dead => {
-                    crate::network::remove_clone(&folder);
-                    let _ = fs::remove_file(marker_of(&folder));
-                }
-                Certainty::Alive => {}
-                Certainty::Unsure => unsure.push(name),
-            }
-        }
-        unsure
-    }
-
     #[test]
     fn a_marked_dead_folder_is_removed_and_nothing_else_is() {
         let root = root("dead");
@@ -252,10 +239,13 @@ mod tests {
         fs::create_dir_all(&other_name).unwrap();
         let theirs = root.join("project");
         fs::create_dir_all(&theirs).unwrap();
-        let unsure = sweep_later(&root);
+        let notice = sweep_later(&root);
         assert!(!ours.exists() && !marker_of(&ours).exists());
         assert!(unmarked.exists(), "a folder without a marker is left");
-        assert_eq!(unsure, [".sgd-def456"]);
+        assert_eq!(notice.len(), 1, "{notice:?}");
+        assert!(notice[0].starts_with(".sgd-def456 in "), "{notice:?}");
+        assert!(!notice[0].contains("earlier clone"), "the notice claims what it cannot know: {notice:?}");
+        assert!(notice[0].contains("named like") && notice[0].contains("left alone"), "{notice:?}");
         assert!(other_name.exists() && theirs.exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -299,6 +289,54 @@ mod tests {
         sweep_later(&root);
         assert!(outside.join("precious").exists(), "the sweep went through a link");
         let _ = fs::remove_dir(&link).or_else(|_| fs::remove_file(&link));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What a sweep must not do: touch anything outside the folder it removes. A hard link inside a dead folder to a
+    /// read-only file elsewhere: the link goes, the file keeps its content and its read-only attribute.
+    #[test]
+    fn a_hard_link_in_a_dead_folder_does_not_change_the_file_it_leads_to() {
+        let root = root("hardlink");
+        let outside = root.join("outside.bin");
+        fs::write(&outside, "precious").unwrap();
+        let ours = leftover(&root, "abc123", true);
+        // read-only first: the link then carries the attribute in its own directory entry, which is what a listing shows
+        let mut permissions = fs::metadata(&outside).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&outside, permissions).unwrap();
+        if fs::hard_link(&outside, ours.join(".git").join("objects").join("linked")).is_err() {
+            println!("SKIPPED: no hard links here");
+            let mut permissions = fs::metadata(&outside).unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&outside, permissions).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        sweep_later(&root);
+        assert!(!ours.exists(), "the dead folder was not removed");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "precious");
+        assert!(
+            fs::metadata(&outside).unwrap().permissions().readonly(),
+            "the sweep cleared a file outside its folder"
+        );
+        let mut permissions = fs::metadata(&outside).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&outside, permissions).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A marker with the magic line and no folder is removed only when the whole name is a staging name.
+    #[test]
+    fn a_lone_marker_is_removed_only_when_the_name_is_a_staging_name() {
+        let root = root("lone-marker");
+        let (ours, theirs) =
+            (root.join(format!("{PREFIX}abc123{OWNER_SUFFIX}")), root.join(format!("{PREFIX}notours{OWNER_SUFFIX}")));
+        for marker in [&ours, &theirs] {
+            fs::write(marker, format!("{MAGIC}1\n")).unwrap();
+        }
+        sweep_later(&root);
+        assert!(!ours.exists(), "a marker of a staging name was kept");
+        assert!(theirs.exists(), "a file that is not a staging marker was removed");
         fs::remove_dir_all(&root).unwrap();
     }
 

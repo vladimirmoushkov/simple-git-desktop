@@ -23,19 +23,10 @@ pub(crate) struct Created {
     dirs: Vec<PathBuf>,
 }
 
+/// `remove_file` removes a read-only file by itself (Windows 10 and later). The attribute is never cleared first: the file
+/// may have another name, which that would change too.
 fn remove_file_anyway(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            if let Ok(metadata) = std::fs::symlink_metadata(path) {
-                let mut permissions = metadata.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                let _ = std::fs::set_permissions(path, permissions);
-            }
-            std::fs::remove_file(path)
-        }
-        other => other,
-    }
+    std::fs::remove_file(path)
 }
 
 impl Created {

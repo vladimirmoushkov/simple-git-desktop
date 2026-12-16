@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Removing a clone's leftover temporary folder never changes anything outside it: a file in it that is also linked from elsewhere keeps its read-only attribute, and only a folder or marker whose whole name is a temporary-folder name is removed. The notice about a folder that only looks like one no longer says an earlier clone left it.
 - A push that the server answers with an error (a 500, say) after you signed in shows that answer, not "failed to write final chunk: The parameter is incorrect".
 - A server that redirects a clone, fetch, push or connection check to an address that does not end with the one asked for (`.../info/refs?service=...`) is refused at once with Git's sentence ("unable to update url base from redirection"), instead of sending the next requests to wrong addresses.
 - An SSH agent that is running but cannot list its keys no longer stops the key file from being tried.

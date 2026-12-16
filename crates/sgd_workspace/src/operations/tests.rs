@@ -2,6 +2,7 @@
 //! headline test. GPUI's test executor plays the C# `ManualTime`: `advance_clock` then `run_until_parked`.
 
 use super::*;
+use futures::FutureExt as _;
 use gpui::TestAppContext;
 
 fn new_tracker(cx: &mut TestAppContext) -> Entity<OperationTracker> {
@@ -447,4 +448,28 @@ mod git_operation_progress {
         assert_eq!(text(&tracker, &operation, cx), GitOperationProgress::WAITING_TEXT);
         assert!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel()));
     }
+}
+
+/// A panic in the work (a mistake in the engine) is shown like a failure, ends the operation and leaves the next write
+/// free to start: it must neither end the app nor leave the repository "busy" for good.
+#[gpui::test]
+fn a_panic_in_a_write_is_a_failure_and_the_next_write_runs(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let run = cx.update(|cx| {
+        OperationTracker::run(&tracker, "Pushing…", OperationOptions::WRITE, None, cx, |_| async {
+            let name: Option<&str> = None;
+            anyhow::Ok(name.expect("a branch name that is not UTF-8").len())
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(run.now_or_never(), Some(None));
+    assert!(!read(&tracker, cx, |t| t.is_busy()));
+    let error = read(&tracker, cx, |t| t.error().cloned()).expect("the error is shown");
+    assert!(error.summary.starts_with("An internal error stopped this action."), "{}", error.summary);
+    assert!(error.details.contains("a branch name that is not UTF-8"), "{}", error.details);
+    let next = cx.update(|cx| {
+        OperationTracker::run(&tracker, "Pushing…", OperationOptions::WRITE, None, cx, |_| async { anyhow::Ok(1) })
+    });
+    cx.run_until_parked();
+    assert_eq!(next.now_or_never(), Some(Some(1)));
 }

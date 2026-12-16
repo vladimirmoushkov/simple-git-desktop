@@ -45,7 +45,7 @@ use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
 use crate::signin::{CheckoutChanged, SignInEngines, SignInFlow, adapter};
-use crate::threading::Clock;
+use crate::threading::{Clock, guarded};
 use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 
 pub const BLOCKED_BY_WRITE: &str = "Wait for the running Git operation to finish.";
@@ -553,7 +553,7 @@ impl HeaderActions {
             let result = flow
                 .run(&cancel, &still_valid, cx, async |cx| {
                     let (handle, attempt) = (handle.clone(), attempt.clone());
-                    cx.background_executor().spawn(async move { attempt(handle) }).await
+                    cx.background_executor().spawn(guarded(async move { attempt(handle) })).await
                 })
                 .await;
             let checkout_changed = matches!(&result, Err(error) if error.downcast_ref::<CheckoutChanged>().is_some());

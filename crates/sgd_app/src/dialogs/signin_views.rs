@@ -83,7 +83,6 @@ pub fn unknown_host(dialog: &UnknownHostDialog, window: &Window, cx: &App) -> An
         .child(paragraph("headline", dialog.headline(), &palette))
         .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), window, cx))
         .child(paragraph("advice", dialog.advice(), &palette))
-        .children(dialog.other_key_types().map(|text| muted("other-types", text, &palette)))
         .into_any_element()
 }
 
@@ -288,7 +287,7 @@ impl Render for CredentialsView {
             .children(github_note.map(|note| {
                 div().flex().flex_col().items_start().gap(px(4.)).child(muted("github", note, &palette)).child(
                     Button::new("signin-token-page", "Open GitHub's token page")
-                        .kind(ButtonKind::Quiet)
+                        .kind(ButtonKind::Secondary)
                         .compact()
                         .focus(&self.link)
                         .tooltip("Opens the personal access tokens page of GitHub in your browser")
@@ -306,9 +305,7 @@ impl Render for CredentialsView {
                 window,
                 cx,
             )))
-            .children((!can_save).then(|| {
-                muted("nosave", "This build cannot save a sign-in yet, so you are asked again next time.", &palette)
-            }))
+            .children((!can_save).then(|| muted("nosave", "Your sign-in is kept until the app closes.", &palette)))
             .children(can_save.then(|| {
                 CheckBox::new("signin-save", save_label, save)
                     .focus(&self.save)

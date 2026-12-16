@@ -37,6 +37,8 @@ pub struct GitHubAccountsDialog {
     accounts: Vec<String>,
     selected: Option<String>,
     is_available: bool,
+    /// The list was read at least once (before that it is not "empty", it is unknown).
+    is_loaded: bool,
     is_working: bool,
     can_save: bool,
     status: String,
@@ -61,6 +63,7 @@ impl GitHubAccountsDialog {
             accounts: Vec::new(),
             selected: None,
             is_available: false,
+            is_loaded: false,
             is_working: false,
             can_save: false,
             status: "Reading the saved sign-ins…".into(),
@@ -127,7 +130,7 @@ impl GitHubAccountsDialog {
         if self.can_save {
             "Sign in to github.com with a user name and a personal access token"
         } else {
-            "This build cannot save sign-ins yet. You are asked when a fetch or push needs one."
+            "Saving a sign-in is not possible here. Your sign-in is kept until the app closes."
         }
     }
 
@@ -136,7 +139,7 @@ impl GitHubAccountsDialog {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.is_available && self.accounts.is_empty()
+        self.is_loaded && self.accounts.is_empty()
     }
 
     /// Asks for a user name and a personal access token in the sign-in dialog (over this one), then saves them.
@@ -276,6 +279,7 @@ impl GitHubAccountsDialog {
         };
         self.status_is_error = false;
         self.accounts = accounts;
+        self.is_loaded = true;
         cx.notify();
     }
 }

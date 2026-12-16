@@ -47,7 +47,7 @@ impl UnknownHostDialog {
         state.subtitle = Some(server(&prompt.host, prompt.port).into());
         state.primary_text = "Trust and continue".into();
         state.initial_focus_cancel = true;
-        state.width = 520.0;
+        state.width = 560.0;
         Self { state, prompt }
     }
 
@@ -59,8 +59,23 @@ impl UnknownHostDialog {
         server(&self.prompt.host, self.prompt.port)
     }
 
+    /// One true sentence: a server never seen, or one known by a key of another type (then the key it offers now is
+    /// not the one that was trusted, and known_hosts' own types are named).
     pub fn headline(&self) -> String {
-        format!("{} has not been seen before. Its {} key has this fingerprint.", self.server(), self.prompt.key_type)
+        if self.prompt.known_key_types.is_empty() {
+            return format!(
+                "{} has not been seen before. Its {} key has this fingerprint.",
+                self.server(),
+                self.prompt.key_type
+            );
+        }
+        let known: Vec<String> = self.prompt.known_key_types.iter().map(|kind| format!("an {kind} key")).collect();
+        format!(
+            "The server offers a key of another type than the one you trusted: your known_hosts file holds {} for {}, and it now offers an {} key with this fingerprint.",
+            known.join(" and "),
+            self.server(),
+            self.prompt.key_type
+        )
     }
 
     pub fn fingerprint(&self) -> &str {
@@ -69,18 +84,6 @@ impl UnknownHostDialog {
 
     pub fn advice(&self) -> &'static str {
         "Compare it with the fingerprint the server's owner publishes, and trust it only if they are identical."
-    }
-
-    /// Said when known_hosts already holds another key type for this server.
-    pub fn other_key_types(&self) -> Option<String> {
-        if self.prompt.known_key_types.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "Your known_hosts file already holds a {} key for this server, but not this {} key.",
-            self.prompt.known_key_types.join(" and a "),
-            self.prompt.key_type
-        ))
     }
 }
 

@@ -150,6 +150,8 @@ struct FakeAccounts {
     /// What `sign_in` was given: the user name and the length of the secret (never its text).
     signed_in: Mutex<Vec<(String, usize)>>,
     forgotten: Mutex<Vec<String>>,
+    /// When set, `list` fails with this text.
+    list_error: Mutex<Option<String>>,
 }
 
 impl FakeAccounts {
@@ -159,12 +161,16 @@ impl FakeAccounts {
             can_save: Mutex::new(true),
             signed_in: Mutex::new(Vec::new()),
             forgotten: Mutex::new(Vec::new()),
+            list_error: Mutex::new(None),
         })
     }
 }
 
 impl GitHubAccounts for FakeAccounts {
     fn list(&self, _cancel: &Cancel) -> anyhow::Result<Vec<String>> {
+        if let Some(text) = self.list_error.lock().unwrap().clone() {
+            anyhow::bail!(text);
+        }
         Ok(self.accounts.lock().unwrap().clone())
     }
 
@@ -221,6 +227,34 @@ async fn the_accounts_dialog_lists_the_saved_accounts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn an_empty_list_is_said_only_after_it_was_read_and_a_failed_read_is_an_error_not_empty(cx: &mut TestAppContext) {
+    let host = TestHost::new(cx);
+    let fake = FakeAccounts::new(&[]);
+    let settings_host = host.host.clone();
+    let backend: Arc<dyn GitHubAccounts> = fake.clone();
+    let dialog = cx.new(|cx| GitHubAccountsDialog::new(settings_host, Some(backend), cx));
+    // Still being read: neither "no accounts" nor a list.
+    dialog.read_with(cx, |dialog, _| {
+        assert!(!dialog.is_empty(), "an unread list is not an empty one");
+        assert!(dialog.status().starts_with("Reading"));
+    });
+    cx.run_until_parked();
+    dialog.read_with(cx, |dialog, _| {
+        assert!(dialog.is_empty());
+        assert_eq!(dialog.status(), "No GitHub accounts saved");
+    });
+    // A read that fails is shown as the error and never as "No GitHub accounts saved".
+    let broken = FakeAccounts::new(&[]);
+    *broken.list_error.lock().unwrap() = Some("The credential store could not be read.".into());
+    let (dialog, _shown) = open_accounts(&host, &broken, cx);
+    dialog.read_with(cx, |dialog, _| {
+        assert!(!dialog.is_empty());
+        assert!(dialog.status_is_error());
+        assert_eq!(dialog.status(), "The credential store could not be read.");
+    });
+}
+
+#[gpui::test]
 async fn a_store_that_cannot_be_written_says_why_and_offers_no_sign_in(cx: &mut TestAppContext) {
     let host = TestHost::new(cx);
     let fake = FakeAccounts::new(&["alex"]);
@@ -229,7 +263,7 @@ async fn a_store_that_cannot_be_written_says_why_and_offers_no_sign_in(cx: &mut 
     dialog.read_with(cx, |dialog, _| {
         assert!(dialog.is_available());
         assert!(!dialog.can_sign_in());
-        assert!(dialog.sign_in_tooltip().starts_with("This build cannot save sign-ins yet."));
+        assert!(dialog.sign_in_tooltip().ends_with("Your sign-in is kept until the app closes."));
         assert!(dialog.can_forget());
     });
     cx.update(|cx| dialog.accept(cx));

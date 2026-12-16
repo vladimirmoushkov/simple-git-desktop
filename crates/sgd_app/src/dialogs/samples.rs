@@ -56,6 +56,9 @@ pub const NAMES: &[&str] = &[
     "signin-host-key-changed",
     "signin-windows-account",
     "signin-certificate",
+    "github-accounts-two",
+    "github-accounts-empty",
+    "github-accounts-error",
 ];
 
 fn commit(id: &str, subject: &str, author: &str, parents: &[&str]) -> Commit {
@@ -268,6 +271,9 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89".into(),
             token: EngineToken::none(),
         })),
+        "github-accounts-two" => show_accounts(shell, SampleAccounts::Listed(&["alex-example", "alex-work"]), cx),
+        "github-accounts-empty" => show_accounts(shell, SampleAccounts::Listed(&[]), cx),
+        "github-accounts-error" => show_accounts(shell, SampleAccounts::Broken, cx),
         "long-branch" => over!(NewBranchDialog::new(long_branch, Some("2b6e0c95d1f4a37b8c9e"), HashSet::new())),
         _ => return false,
     }
@@ -281,5 +287,42 @@ fn plan(commits: Vec<Commit>, target: &str) -> CherryPickPlan {
         source: "main".into(),
         target: target.into(),
         expected_head: "d4e5f60718293a4b5c6d7e8f9012345678901234".into(),
+    }
+}
+
+/// What the GitHub accounts samples read: a fixed list, or a store that cannot be read. Never a real store.
+enum SampleAccounts {
+    Listed(&'static [&'static str]),
+    Broken,
+}
+
+struct SampleStore(SampleAccounts);
+
+impl sgd_workspace::settings::GitHubAccounts for SampleStore {
+    fn list(&self, _: &sgd_core::Cancel) -> anyhow::Result<Vec<String>> {
+        match &self.0 {
+            SampleAccounts::Listed(names) => Ok(names.iter().map(ToString::to_string).collect()),
+            SampleAccounts::Broken => anyhow::bail!("The credential store could not be read. Try again later."),
+        }
+    }
+
+    fn forget(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn can_save(&self) -> bool {
+        false
+    }
+
+    fn sign_in(&self, _: &str, _: &sgd_workspace::secret::Secret) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn show_accounts(shell: &Entity<ShellViewModel>, store: SampleAccounts, cx: &mut App) {
+    if let Some(feature) = shell.read(cx).settings_feature().cloned() {
+        let store: std::sync::Arc<dyn sgd_workspace::settings::GitHubAccounts> =
+            std::sync::Arc::new(SampleStore(store));
+        let _shown = feature.show_github_accounts(Some(store), cx);
     }
 }

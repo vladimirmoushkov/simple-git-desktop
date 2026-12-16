@@ -192,14 +192,25 @@ fn profile_parts() {
 /// Unstage all of `count` added and `count` modified files (HEAD has the modified ones): both routes timed, interleaved,
 /// equal results. The review found the engine's unstaging quadratic (19.8 s against Git's 3.5 s for 5,000 + 5,000).
 fn measure_unstage(count: usize) {
-    measure_unstage_with(count, false);
+    measure_unstage_with(count, false, false);
 }
 
-/// `packed`: HEAD's blobs are in a pack (`git repack -a -d`) instead of loose files.
-fn measure_unstage_with(count: usize, packed: bool) {
-    let rig = Rig::empty(&format!("timing_unstage_{count}_{}", if packed { "packed" } else { "loose" }));
+/// `packed`: HEAD's blobs are in a pack (`git repack -a -d`) instead of loose files. `cold`: the objects are not read
+/// before the timing, so a route that looks every blob up pays for the first read of each (the review's 6.7 to 9 times
+/// Git's time came from `Index::add` validating the loose objects one by one); only the engine's pass is run first.
+fn measure_unstage_with(count: usize, packed: bool, cold: bool) {
+    let rig = Rig::empty(&format!(
+        "timing_unstage_{count}_{}{}",
+        if packed { "packed" } else { "loose" },
+        if cold { "_cold" } else { "" }
+    ));
     let old = files(count);
-    let fresh: Vec<String> = (0..count).map(|n| format!("new{:03}/sub{}/added{n}.txt", n % 400, n % 7)).collect();
+    // (the cold runs are the review's case: only modified files, whose HEAD copies are the restored entries)
+    let fresh: Vec<String> = if cold {
+        Vec::new()
+    } else {
+        (0..count).map(|n| format!("new{:03}/sub{}/added{n}.txt", n % 400, n % 7)).collect()
+    };
     rig.both(|d| fill(d, &old));
     rig.commit_all("old files", T0 + 10);
     if packed {
@@ -218,6 +229,9 @@ fn measure_unstage_with(count: usize, packed: bool) {
     // a file that Git wrote moments ago takes about 15 ms in a program like this one (a plain libgit2 loop over 2,000
     // tree lookups took 28 s the first time and 1.4 s the second), and the first route to read would pay for it.
     rig.both(|d| {
+        if cold {
+            return;
+        }
         let repo = git2::Repository::open(d).unwrap();
         let odb = repo.odb().unwrap();
         let mut ids = Vec::new();
@@ -236,7 +250,8 @@ fn measure_unstage_with(count: usize, packed: bool) {
     let git_location = location(&rig.pair.git);
     let native_location = location(&rig.pair.native);
     let mut rows = Vec::new();
-    for pass in ["native first", "git first"] {
+    let passes: &[&str] = if cold { &["native first"] } else { &["native first", "git first"] };
+    for pass in passes.iter().copied() {
         let (mut git_time, mut native_time) = (Duration::ZERO, Duration::ZERO);
         let run_git = |t: &mut Duration| {
             let started = Instant::now();
@@ -256,8 +271,10 @@ fn measure_unstage_with(count: usize, packed: bool) {
             run_native(&mut native_time);
         }
         rows.push(format!(
-            "unstage {count} added + {count} modified ({}), {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            "unstage {} added + {count} modified ({}{}), {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            fresh.len(),
             if packed { "packed" } else { "loose" },
+            if cold { ", cold" } else { "" },
             git_time.as_secs_f64(),
             native_time.as_secs_f64(),
             native_time.as_secs_f64() / git_time.as_secs_f64()
@@ -374,11 +391,27 @@ fn stage_one_file_with_6000_racy_entries() {
 
 #[test]
 fn unstage_all_with_2000_and_2000_files_from_a_pack() {
-    measure_unstage_with(2_000, true);
+    measure_unstage_with(2_000, true, false);
 }
 
 #[test]
 #[ignore = "the 5,000 + 5,000 timing is part of the evidence run"]
 fn unstage_all_with_5000_and_5000_files_from_a_pack() {
-    measure_unstage_with(5_000, true);
+    measure_unstage_with(5_000, true, false);
+}
+
+#[test]
+fn unstage_3000_modified_files_read_for_the_first_time() {
+    measure_unstage_with(3_000, false, true);
+}
+
+#[test]
+fn unstage_3000_modified_files_from_a_pack_read_for_the_first_time() {
+    measure_unstage_with(3_000, true, true);
+}
+
+#[test]
+#[ignore = "the 5,000 + 5,000 timing is part of the evidence run"]
+fn unstage_5000_modified_files_read_for_the_first_time() {
+    measure_unstage_with(5_000, false, true);
 }

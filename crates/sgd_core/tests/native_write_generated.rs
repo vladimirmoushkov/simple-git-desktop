@@ -269,7 +269,8 @@ fn mutate(tree: &Tree, rng: &mut Rng, counter: &mut Counter, gitlink: &str, allo
                 let at = rng.below(parts.len());
                 parts[at] = flip(&parts[at]);
                 let renamed = parts.join("/");
-                let node = tree.remove(&key).unwrap();
+                // an earlier change of this round may have taken the key away (the rules file)
+                let Some(node) = tree.remove(&key) else { continue };
                 if fits(&tree, &renamed) && renamed != key {
                     tree.insert(renamed, node);
                 } else {
@@ -278,7 +279,7 @@ fn mutate(tree: &Tree, rng: &mut Rng, counter: &mut Counter, gitlink: &str, allo
             }
             _ if !keys.is_empty() => {
                 let key = rng.pick(&keys).clone();
-                let node = tree.get(&key).cloned().unwrap();
+                let Some(node) = tree.get(&key).cloned() else { continue };
                 let swapped = match node {
                     Node::Blob { .. } => Node::Link(format!("to-{}", counter.text("s").trim())),
                     Node::Link(_) => Node::Blob { text: counter.text(&key), exec: false },

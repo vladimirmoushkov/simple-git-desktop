@@ -82,7 +82,8 @@ pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use network_auth::{
-    CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, StoredCredential, SystemCredentialStore,
+    CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
+    SystemCredentialStore,
 };
 pub use network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,

@@ -25,6 +25,9 @@ pub struct NeedsSignIn {
     /// The user name the address or the saved sign-in carries, if any.
     pub username: Option<String>,
     pub reason: SignInReason,
+    /// The refused sign-in is one saved in the system's store (so the person can replace it or forget it); false for
+    /// one typed in this session and for every reason but `Rejected`.
+    pub saved_refused: bool,
 }
 
 impl std::fmt::Display for NeedsSignIn {

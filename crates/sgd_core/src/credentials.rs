@@ -55,6 +55,10 @@ impl Git {
         if account.trim().is_empty() {
             return Err(invalid_argument("The value cannot be an empty string or composed entirely of whitespace."));
         }
+        if self.is_native() {
+            // Removed from the sign-in store itself (nothing is started); the person asked for this.
+            return self.forget_saved_sign_in("https://github.com/", account);
+        }
         let args: Vec<String> =
             ["credential-manager", "github", "logout", "--no-ui", "--", account].map(String::from).into();
         let options = RunOptions { write: true, ..Default::default() };

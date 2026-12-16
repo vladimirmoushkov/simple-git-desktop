@@ -348,6 +348,12 @@ impl<'a> Link<'a> {
         default_ssh_methods(self.ssh.as_ref(), self.home.as_deref())
     }
 
+    /// Whether the sign-in sent last (and refused) is one the system's store holds.
+    fn refused_one_is_saved(&self, url: &str) -> bool {
+        let last = self.state.tried_http.borrow().last().cloned();
+        last.is_some_and(|credential| self.network().is_saved(url, &credential))
+    }
+
     fn http_credentials(&self, url: &str, username: Option<&str>, allowed: CredentialType) -> Result<Cred, GitError> {
         let tries = self.state.http_tries.get();
         self.state.http_tries.set(tries + 1);
@@ -356,6 +362,7 @@ impl<'a> Link<'a> {
             host: self.host.clone(),
             username,
             reason,
+            saved_refused: reason == SignInReason::Rejected && self.refused_one_is_saved(url),
         };
         // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
         // session (it stays saved until the person decides what to do with it)
@@ -687,6 +694,7 @@ impl<'a> Link<'a> {
                     } else {
                         SignInReason::Rejected
                     },
+                    saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&self.display_url),
                 }
                 .into();
             }

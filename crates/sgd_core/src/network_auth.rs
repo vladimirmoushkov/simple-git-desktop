@@ -33,6 +33,17 @@ pub trait CredentialStore: Send + Sync + std::fmt::Debug {
     /// Every sign-in whose service starts with `prefix` (for the accounts list).
     fn list(&self, prefix: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String>;
 
+    /// Whether this store can be written at all on this system (the dialog offers "Save" only then).
+    fn writable(&self) -> bool {
+        false
+    }
+
+    /// Whether the store is there right now: a Linux desktop without a password store is not an error, the sign-in then
+    /// stays with this run only.
+    fn available(&self) -> bool {
+        true
+    }
+
     /// Saves a sign-in under `service` (the person asked for it). A store that cannot write says why.
     fn save(&self, _service: &str, _credential: &StoredCredential) -> std::result::Result<(), String> {
         Err(READ_ONLY.to_string())
@@ -58,6 +69,14 @@ impl CredentialStore for SystemCredentialStore {
 
     fn list(&self, prefix: &str) -> std::result::Result<Vec<(String, StoredCredential)>, String> {
         system::list(prefix)
+    }
+
+    fn writable(&self) -> bool {
+        cfg!(any(windows, target_os = "macos", target_os = "linux"))
+    }
+
+    fn available(&self) -> bool {
+        system::available()
     }
 
     fn save(&self, service: &str, credential: &StoredCredential) -> std::result::Result<(), String> {
@@ -195,6 +214,10 @@ mod system {
         Ok(())
     }
 
+    pub(super) fn available() -> bool {
+        true
+    }
+
     pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
         let filter = wide(&format!("git:{prefix}*"));
         let mut count = 0u32;
@@ -224,11 +247,23 @@ mod system {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "credentials_macos.rs"]
+mod system;
+
+#[cfg(target_os = "linux")]
+#[path = "credentials_linux.rs"]
+mod system;
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod system {
     use super::StoredCredential;
 
-    const WHY: &str = "saved sign-ins of Git Credential Manager cannot be read or written on this system yet";
+    const WHY: &str = "saved sign-ins cannot be read or written on this system";
+
+    pub(super) fn available() -> bool {
+        false
+    }
 
     pub(super) fn find(_service: &str) -> Result<Option<StoredCredential>, String> {
         Err(WHY.to_string())
@@ -259,6 +294,8 @@ pub(crate) struct NetworkSettings {
     passphrases: Mutex<HashMap<PathBuf, String>>,
     /// The server certificates the person decided to trust, each for one host and port only.
     trusted_certificates: Mutex<Vec<(String, u16, Vec<u8>)>>,
+    /// The same decision restored from the settings of an earlier run: host, port and the certificate's fingerprint.
+    trusted_fingerprints: Mutex<Vec<(String, u16, String)>>,
     /// (connect, read) in milliseconds; None is the default of [`DEFAULT_CONNECT_TIMEOUT`] and [`DEFAULT_READ_TIMEOUT`].
     timeouts: Mutex<Option<(u32, u32)>>,
 }
@@ -299,6 +336,25 @@ impl NetworkSettings {
             .unwrap()
             .iter()
             .any(|(h, p, trusted)| *h == host && *p == port && trusted == der)
+            || {
+                let fingerprint = crate::network_ssh::fingerprint(der);
+                self.trusted_fingerprints
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(h, p, known)| *h == host && *p == port && *known == fingerprint)
+            }
+    }
+
+    /// Whether the sign-in store holds exactly `credential` for `url`'s server (under either name it is saved by).
+    pub(crate) fn is_saved(&self, url: &str, credential: &StoredCredential) -> bool {
+        let Some((service, _)) = service_of(url) else { return false };
+        let store = self.store();
+        let mut names = vec![service.clone()];
+        if let Some((scheme, rest)) = service.split_once("://") {
+            names.push(format!("{scheme}://{}@{rest}", credential.username));
+        }
+        names.iter().any(|name| matches!(store.find(name), Ok(Some(found)) if found == *credential))
     }
 
     fn store(&self) -> Arc<dyn CredentialStore> {
@@ -392,6 +448,14 @@ impl NetworkSettings {
         names.dedup();
         Ok(names)
     }
+}
+
+/// What became of a sign-in the person asked to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    /// There is no password store at the moment (a Linux desktop without one): the sign-in stays until the app closes.
+    KeptForSession,
 }
 
 /// How long a connection may take to be made, and how long a silent server is waited for (per wait, not in total).
@@ -516,9 +580,16 @@ impl Git {
             Some((scheme, rest)) => format!("{scheme}://{username}@{rest}"),
             None => service.clone(),
         };
+        // An account saved under the plain name (as Git Credential Manager does) is replaced where it is; a new one is
+        // saved under the name with the account, which never overwrites another account's sign-in.
+        let store = self.network().store();
+        let target = match store.find(&service) {
+            Ok(Some(existing)) if existing.username == username => service.clone(),
+            _ => named,
+        };
         self.network()
             .store()
-            .save(&named, &StoredCredential { username: username.to_string(), secret: secret.to_string() })
+            .save(&target, &StoredCredential { username: username.to_string(), secret: secret.to_string() })
             .map_err(|reason| crate::process::git_error(format!("The sign-in could not be saved: {reason}."), -1))?;
         self.forget_rejection(url, username);
         Ok(())
@@ -541,6 +612,52 @@ impl Git {
         }
         self.forget_rejection(url, username);
         Ok(())
+    }
+
+    /// Trusts the certificate with this fingerprint (`SHA256:` and the unpadded base64 of its SHA-256, as
+    /// [`crate::UntrustedCertificate::fingerprint`] shows it) for `host` and `port`, as an earlier run's decision that
+    /// the settings kept. Returns false, and trusts nothing, when `fingerprint` or `port` is not well formed.
+    pub fn trust_certificate_fingerprint(&self, host: &str, port: u16, fingerprint: &str) -> bool {
+        let host = host.trim().to_ascii_lowercase();
+        let digest = fingerprint.strip_prefix("SHA256:").unwrap_or("");
+        let well_formed = digest.len() == 43 && digest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+        if host.is_empty() || port == 0 || !well_formed {
+            return false;
+        }
+        let mut all = self.network().trusted_fingerprints.lock().unwrap();
+        all.retain(|(h, p, _)| !(*h == host && *p == port));
+        all.push((host, port, fingerprint.to_string()));
+        true
+    }
+
+    /// Whether the sign-in store of this system can be written (the dialog offers "Save" only then).
+    pub fn can_save_sign_ins(&self) -> bool {
+        self.network().store().writable()
+    }
+
+    /// Saves the sign-in the person gave for this session (`set_session_credential`) in the sign-in store. The flow
+    /// calls it only after the server accepted that sign-in. A system with no password store at the moment keeps the
+    /// sign-in for this run only: that is [`SaveOutcome::KeptForSession`], not an error.
+    pub fn save_session_sign_in(&self, url: &str, username: &str) -> Result<SaveOutcome> {
+        let Some((service, _)) = service_of(url) else {
+            return Err(crate::cancel::invalid_argument("Only http and https addresses have saved sign-ins."));
+        };
+        let credential = self
+            .network()
+            .session
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(known, c)| *known == service && c.username == username)
+            .map(|(_, c)| c.clone());
+        let Some(credential) = credential else {
+            return Err(crate::cancel::invalid_argument("There is no sign-in of this session to save."));
+        };
+        if !self.network().store().available() {
+            return Ok(SaveOutcome::KeptForSession);
+        }
+        self.save_sign_in(url, &credential.username, &credential.secret)?;
+        Ok(SaveOutcome::Saved)
     }
 
     /// The names of the accounts saved for GitHub in the sign-in store (Git Credential Manager's `github list`).

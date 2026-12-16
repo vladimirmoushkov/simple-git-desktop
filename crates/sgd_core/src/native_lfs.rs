@@ -116,7 +116,10 @@ impl LfsCache {
             None => {
                 let digest = sha256(file, stop)?;
                 // The file may have been written while it was read: remember only what the stamps vouch for.
-                if std::fs::metadata(file).ok().is_some_and(|after| after.len() == size && after.modified().ok() == Some(modified)) {
+                if std::fs::metadata(file)
+                    .ok()
+                    .is_some_and(|after| after.len() == size && after.modified().ok() == Some(modified))
+                {
                     self.put(key, size, modified, digest.clone());
                 }
                 digest

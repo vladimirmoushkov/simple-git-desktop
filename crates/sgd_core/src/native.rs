@@ -213,6 +213,27 @@ impl Git {
         self.command_attribute_files()
     }
 
+    /// Where this Git reads attributes from outside the repository: the system file and `<xdg>/git/attributes` (which
+    /// Git reads only when `core.attributesFile` is not set). Declines what `standard_attribute_files_reason` declines,
+    /// and a legacy file next to the client that would make a third source.
+    pub(crate) fn standard_attribute_locations(&self) -> Result<AttributeLocations, Decline> {
+        let files = self.standard_attribute_files_reason()?;
+        let locations = if self.is_native() {
+            self.config_context().locations()
+        } else {
+            self.locations().current().or_decline("where this Git reads its configuration is not known yet")?
+        };
+        let found = AttributeLocations { system: locations.attributes_system, xdg: locations.attributes_global };
+        for file in &files {
+            let known = found.system.as_deref().is_some_and(|system| same_path(system, file))
+                || found.xdg.as_deref().is_some_and(|xdg| same_path(xdg, file));
+            if !known && file.is_file() {
+                return Err(Decline::new(format!("{} is an attributes file this Git may read", file.display())));
+            }
+        }
+        Ok(found)
+    }
+
     /// The built-in engine's: its configuration context names the files, or the variable that blocks the read.
     fn native_attribute_files(&self) -> Result<Vec<PathBuf>, Decline> {
         let context = self.config_context();
@@ -292,6 +313,12 @@ impl Git {
             None => vec![],
         }
     }
+}
+
+/// The attribute files outside the repository (see `Git::standard_attribute_locations`).
+pub(crate) struct AttributeLocations {
+    pub system: Option<PathBuf>,
+    pub xdg: Option<PathBuf>,
 }
 
 /// Keeps libgit2's process-wide configuration search paths equal to the selected Git's (C#: `LibGit2Search.TryAlign`):
@@ -497,7 +524,10 @@ pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { return declined() };
             let Ok(name) = entry.name() else { return declined() };
-            let Some(condition) = name.get("includeif.".len()..).and_then(|rest| rest.strip_suffix(".path").or_else(|| rest.strip_suffix(".Path"))) else {
+            let Some(condition) = name
+                .get("includeif.".len()..)
+                .and_then(|rest| rest.strip_suffix(".path").or_else(|| rest.strip_suffix(".Path")))
+            else {
                 return declined();
             };
             let Some(pattern) = condition.strip_prefix("hasconfig:remote.*.url:") else { return declined() };
@@ -573,47 +603,82 @@ enum Conversion {
 }
 
 /// What decides how the working files of a checkout are converted before Git compares them with the index.
+///
+/// The attributes are read by lane B's matcher, which follows Git's attr.c (quoted patterns, a line starting with `!`
+/// or ending in a `# note`, macros, the order of the files): one `Attributes` per status read keeps the parsed files
+/// for the next path.
 struct ConversionRules<'a> {
-    repo: &'a Repository,
     config: &'a git2::Config,
-    /// The attribute files outside the repository that libgit2 may not read (the selected Git's system file).
-    foreign: &'a [PathBuf],
+    /// Why the attributes cannot be read at all (`attr.tree`): said of each file whose content has to be compared.
+    attributes: Result<crate::native_patch::attributes::Attributes, String>,
+    index: ParsedIndex<'a>,
     /// Digests of LFS files, and whether the scan was superseded.
     lfs: &'a crate::native_lfs::LfsCache,
     stop: &'a dyn Fn() -> bool,
 }
 
-impl ConversionRules<'_> {
-    /// The conversion of `path` (relative to the checkout, with `/`), or why it cannot be told.
-    fn of(&self, path: &str) -> Result<Conversion, String> {
-        use crate::native_patch::attributes::{Setting, check_attribute_files_are_files, file_settings, foreign_files};
-        check_attribute_files_are_files(self.repo, path).map_err(|d| d.to_string())?;
-        let ignore_case = self.config.get_bool("core.ignorecase").unwrap_or(cfg!(windows));
-        // The files outside the repository, the lowest precedence first; a repository file (libgit2) wins over them.
-        let mut outside: HashMap<&'static str, Setting> = HashMap::new();
-        for file in foreign_files(self.config, self.foreign) {
-            for (name, setting) in file_settings(&file, path, ignore_case).map_err(|d| d.to_string())? {
-                for known in ["filter", "ident", "working-tree-encoding"] {
-                    if name == known {
-                        outside.insert(known, setting.clone());
-                    }
-                }
+/// The `.gitattributes` files the index holds, read from the index this scan already parsed (not from disk again).
+struct ParsedIndex<'a> {
+    repo: &'a Repository,
+    index: Option<&'a IndexFile>,
+}
+
+impl crate::native_patch::attributes::IndexBlobs for ParsedIndex<'_> {
+    fn attribute_blob(&self, path: &str) -> Result<crate::native_patch::attributes::IndexBlob, Decline> {
+        use crate::native_patch::attributes::IndexBlob;
+        let Some(index) = self.index else { return Ok(IndexBlob::Absent) };
+        let target = path.as_bytes();
+        let first = index.entries.partition_point(|entry| entry.path.as_bytes() < target);
+        let mut found = None;
+        for entry in index.entries[first..].iter().take_while(|entry| entry.path == path) {
+            if entry.stage == 0 || (entry.stage == 2 && found.is_none()) {
+                found = Some(entry);
             }
         }
-        let mut setting_of = |name: &'static str| -> Result<Setting, String> {
-            let value = self
-                .repo
-                .get_attr_bytes(Path::new(path), name, git2::AttrCheckFlags::FILE_THEN_INDEX)
-                .map_err(|error| format!("its attributes could not be read ({error})"))?;
-            Ok(match git2::AttrValue::from_bytes(value) {
-                git2::AttrValue::Unspecified => outside.remove(name).unwrap_or(Setting::Unspecified),
-                git2::AttrValue::True => Setting::Set,
-                git2::AttrValue::False => Setting::Unset,
-                git2::AttrValue::String(text) => Setting::Value(text.to_string()),
-                git2::AttrValue::Bytes(_) => return Err(format!("its {name} attribute is not text")),
-            })
-        };
-        if let Setting::Value(driver) = setting_of("filter")? {
+        let Some(entry) = found else { return Ok(IndexBlob::Absent) };
+        if !entry.is_regular_file() {
+            return Ok(IndexBlob::Other);
+        }
+        let id = Oid::from_bytes(&entry.id).or_decline("an index entry has no object id")?;
+        let small = self
+            .repo
+            .odb()
+            .and_then(|odb| odb.read_header(id))
+            .is_ok_and(|(size, kind)| kind == git2::ObjectType::Blob && (size as u64) <= SMALL_WORKING_FILE_LIMIT);
+        if !small {
+            return Err(Decline::new(format!("the index's {path} could not be read or is large")));
+        }
+        let blob = self.repo.find_blob(id).or_decline("the index's attribute file could not be read")?;
+        Ok(IndexBlob::Regular(blob.content().to_vec()))
+    }
+}
+
+impl<'a> ConversionRules<'a> {
+    fn new(
+        repo: &'a Repository,
+        config: &'a git2::Config,
+        locations: Result<AttributeLocations, Decline>,
+        index: Option<&'a IndexFile>,
+        lfs: &'a crate::native_lfs::LfsCache,
+        stop: &'a dyn Fn() -> bool,
+    ) -> ConversionRules<'a> {
+        use crate::native_patch::attributes::{Attributes, IndexFallback, Sources};
+        let attributes = locations.map_err(|decline| decline.to_string()).and_then(|locations| {
+            let worktree = repo.workdir().map(Path::to_path_buf).ok_or("the repository has no working folder")?;
+            let info = Some(repo.commondir().join("info").join("attributes"));
+            Sources::new(config, locations.system, locations.xdg, info, worktree, IndexFallback::Use)
+                .map(Attributes::new)
+                .map_err(|decline| decline.to_string())
+        });
+        ConversionRules { config, attributes, index: ParsedIndex { repo, index }, lfs, stop }
+    }
+
+    /// The conversion of `path` (relative to the checkout, with `/`), or why it cannot be told.
+    fn of(&self, path: &str) -> Result<Conversion, String> {
+        use crate::native_patch::attributes::Setting;
+        let attributes = self.attributes.as_ref().map_err(|reason| reason.clone())?;
+        let resolved = attributes.resolve(path, &self.index).map_err(|decline| decline.to_string())?;
+        if let Setting::Value(driver) = resolved.get("filter") {
             // Git runs a driver only when it has a command for the way in (or a process, or must have one).
             let configured = ["clean", "process", "required"]
                 .iter()
@@ -628,10 +693,10 @@ impl ConversionRules<'_> {
                 });
             }
         }
-        if setting_of("ident")? == Setting::Set {
+        if resolved.get("ident") == Setting::Set {
             return Ok(Conversion::Other("its ident attribute rewrites it, which only Git applies".to_string()));
         }
-        if matches!(setting_of("working-tree-encoding")?, Setting::Value(_)) {
+        if matches!(resolved.get("working-tree-encoding"), Setting::Value(_)) {
             return Ok(Conversion::Other("its working-tree-encoding converts it, which only Git applies".to_string()));
         }
         Ok(Conversion::None)
@@ -675,7 +740,7 @@ fn read_status_with(
     stop: &dyn Fn() -> bool,
 ) -> Result<RepositoryStatus, Decline> {
     checkpoint(stop)?;
-    let system_files = git.standard_attribute_files_reason()?;
+    git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
     let operation_before = operation(git_directory);
     let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
@@ -721,11 +786,20 @@ fn read_status_with(
     if location.common_directory.join("info").join("grafts").exists()
         || repo.references_glob("refs/replace/*").map(|mut found| found.next().is_some()).unwrap_or(true)
     {
-        return Err(Decline::new("the repository has replace refs or grafts, which libgit2 does not apply as Git does"));
+        return Err(Decline::new(
+            "the repository has replace refs or grafts, which libgit2 does not apply as Git does",
+        ));
     }
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
-    let rules = ConversionRules { repo, config: &config, foreign: &system_files, lfs: &git.engine().lfs, stop };
+    let rules = ConversionRules::new(
+        repo,
+        &config,
+        git.standard_attribute_locations(),
+        index.as_deref(),
+        &git.engine().lfs,
+        stop,
+    );
     match &index {
         Some(index) => {
             let sparse = config_bool(&config, "core.sparsecheckout") == Some(true)
@@ -746,7 +820,8 @@ fn read_status_with(
         }
     }
     let BranchState { tip, branch, upstream: upstream_name, ahead, behind } = branch_state(repo, &config, unborn_ok)?;
-    let mut changes = collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions, &rules)?;
+    let mut changes =
+        collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions, &rules)?;
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
         || operation(git_directory) != operation_before
@@ -1027,7 +1102,10 @@ fn collect_changes(
             let mut deleted = plain_change(path);
             deleted.index_code = 'D';
             if let Some(delta) = &head_to_index {
-                sources.push((changes.len(), Candidate { path: path.to_string(), id: delta.old_file().id(), mode: head_mode(&head_tree, path) }));
+                sources.push((
+                    changes.len(),
+                    Candidate { path: path.to_string(), id: delta.old_file().id(), mode: head_mode(&head_tree, path) },
+                ));
             }
             changes.push(deleted);
             let mut untracked = plain_change(path);
@@ -1047,7 +1125,8 @@ fn collect_changes(
                 // (`node_modules/`) to it; libgit2 treats it as a link.
                 exceptions.unread.push(UnreadPath {
                     path: path.to_string(),
-                    reason: "it is a link to a folder, which Git may read as a folder and libgit2 as a file".to_string(),
+                    reason: "it is a link to a folder, which Git may read as a folder and libgit2 as a file"
+                        .to_string(),
                 });
                 continue;
             }
@@ -1085,9 +1164,15 @@ fn collect_changes(
     if renames && !sources.is_empty() && !targets.is_empty() {
         sources.sort_by(|a, b| a.1.path.as_bytes().cmp(b.1.path.as_bytes()));
         targets.sort_by(|a, b| a.1.path.as_bytes().cmp(b.1.path.as_bytes()));
-        let from: Vec<Candidate> = sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
-        let to: Vec<Candidate> = targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
-        let limit = config.get_i64("diff.renamelimit").ok().filter(|limit| *limit > 0).map_or(STATUS_RENAME_LIMIT, |limit| limit as usize);
+        let from: Vec<Candidate> =
+            sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let to: Vec<Candidate> =
+            targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let limit = config
+            .get_i64("diff.renamelimit")
+            .ok()
+            .filter(|limit| *limit > 0)
+            .map_or(STATUS_RENAME_LIMIT, |limit| limit as usize);
         let mut read = blob_reader(repo);
         for pair in pair_renames(&from, &to, limit, &mut read)? {
             let (source_row, source) = &sources[pair.source];
@@ -1318,10 +1403,7 @@ fn status_settings_supported(config: &git2::Config) -> Result<(), Decline> {
     if config_bool(config, "core.splitindex") == Some(true) {
         return Err(Decline::new("core.splitIndex is on (a split index)"));
     }
-    for (key, reason) in [
-        ("extensions.objectformat", "the repository's object format is not SHA-1"),
-        ("attr.tree", "attr.tree names a tree Git reads attributes from, which libgit2 does not"),
-    ] {
+    for (key, reason) in [("extensions.objectformat", "the repository's object format is not SHA-1")] {
         if config_has(config, key) {
             return Err(Decline::new(reason));
         }
@@ -1558,7 +1640,9 @@ fn decode_text(charset: Charset, bytes: &[u8]) -> Option<String> {
         Charset::Windows1252 => bytes
             .iter()
             .map(|&byte| match byte {
-                0x80..=0x9F => char::from_u32(u32::from(WINDOWS_1252_HIGH[usize::from(byte - 0x80)])).filter(|c| *c != '\0'),
+                0x80..=0x9F => {
+                    char::from_u32(u32::from(WINDOWS_1252_HIGH[usize::from(byte - 0x80)])).filter(|c| *c != '\0')
+                }
                 _ => Some(char::from(byte)),
             })
             .collect(),
@@ -1861,11 +1945,25 @@ pub(crate) fn try_list_commit_files(
         match delta.status() {
             Delta::Deleted => {
                 let path = delta.old_file().path()?.to_str()?;
-                sources.push((index, Candidate { path: path.to_string(), id: delta.old_file().id(), mode: mode_in(before.as_ref(), path) }));
+                sources.push((
+                    index,
+                    Candidate {
+                        path: path.to_string(),
+                        id: delta.old_file().id(),
+                        mode: mode_in(before.as_ref(), path),
+                    },
+                ));
             }
             Delta::Added => {
                 let path = delta.new_file().path()?.to_str()?;
-                targets.push((index, Candidate { path: path.to_string(), id: delta.new_file().id(), mode: mode_in(Some(&after_tree), path) }));
+                targets.push((
+                    index,
+                    Candidate {
+                        path: path.to_string(),
+                        id: delta.new_file().id(),
+                        mode: mode_in(Some(&after_tree), path),
+                    },
+                ));
             }
             _ => {}
         }
@@ -1873,8 +1971,10 @@ pub(crate) fn try_list_commit_files(
     let mut renamed: HashMap<usize, usize> = HashMap::new(); // target delta -> source delta
     let mut paired_sources: HashSet<usize> = HashSet::new();
     if !sources.is_empty() && !targets.is_empty() {
-        let from: Vec<Candidate> = sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
-        let to: Vec<Candidate> = targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let from: Vec<Candidate> =
+            sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let to: Vec<Candidate> =
+            targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
         let mut read = blob_reader(repo);
         for pair in pair_renames(&from, &to, 500, &mut read).ok()? {
             renamed.insert(targets[pair.target].0, sources[pair.source].0);

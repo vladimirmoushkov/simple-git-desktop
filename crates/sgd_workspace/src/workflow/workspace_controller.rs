@@ -1058,10 +1058,8 @@ pub fn unread_notice(status: &RepositoryStatus) -> Option<String> {
         1 => " and 1 more file".to_string(),
         n => format!(" and {n} more files"),
     };
-    let unread = format!(
-        "Changes to {}{more} are not listed: {}. Git shows them (git status).",
-        first.path, first.reason
-    );
+    let unread =
+        format!("Changes to {}{more} are not listed: {}. Git shows them (git status).", first.path, first.reason);
     Some(match note {
         Some(note) => format!("{unread} {note}."),
         None => unread,

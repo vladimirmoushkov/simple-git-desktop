@@ -31,7 +31,9 @@ impl Outcome {
     fn of(result: Result<RepositoryStatus, Decline>) -> Outcome {
         match result {
             Ok(status) => Outcome::Status(Box::new(status)),
-            Err(decline) => Outcome::Declined { reason: decline.reason().to_string(), transient: decline.is_transient() },
+            Err(decline) => {
+                Outcome::Declined { reason: decline.reason().to_string(), transient: decline.is_transient() }
+            }
         }
     }
 

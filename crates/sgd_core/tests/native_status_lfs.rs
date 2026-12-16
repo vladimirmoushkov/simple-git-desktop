@@ -17,7 +17,10 @@ fn native() -> Git {
 fn describe(status: &RepositoryStatus) -> String {
     let mut text = format!("{:?}|{:?}|{}", status.head, status.branch, status.unread.len());
     for change in &status.changes {
-        text.push_str(&format!("\n{} {}{} {}", change.index_code, change.worktree_code, change.is_untracked, change.path));
+        text.push_str(&format!(
+            "\n{} {}{} {}",
+            change.index_code, change.worktree_code, change.is_untracked, change.path
+        ));
     }
     text
 }
@@ -28,7 +31,8 @@ fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     let want = oracle.status_recursive(&location).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
-    let got = built_in.status(&location).unwrap_or_else(|error| panic!("{what}: the built-in status failed: {error:#}"));
+    let got =
+        built_in.status(&location).unwrap_or_else(|error| panic!("{what}: the built-in status failed: {error:#}"));
     assert_eq!(describe(&want), describe(&got), "{what}");
     assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
     got
@@ -155,13 +159,83 @@ fn concurrent_status_reads_of_one_checkout_all_answer_as_git_does() {
     let built_in = native();
     let location = built_in.open(&path).expect("open");
     let answers: Vec<String> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..8)
-            .map(|_| scope.spawn(|| describe(&built_in.status(&location).expect("status"))))
-            .collect();
+        let threads: Vec<_> =
+            (0..8).map(|_| scope.spawn(|| describe(&built_in.status(&location).expect("status")))).collect();
         threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
     for answer in &answers {
         assert_eq!(&want, answer);
     }
+    assert!(built_in.cli_attempts().is_empty());
+}
+
+/// Attribute lines as Git's attr.c reads them: a quoted pattern is one, a line with a `# note` after the attributes and a
+/// line starting with `!` are ignored (with a warning). libgit2 reads the first differently from Git and the other two
+/// as lines, so the built-in status asks the attribute matcher that follows Git (`native_attributes`).
+#[test]
+fn quoted_patterns_notes_and_negations_in_attribute_files_are_read_as_git_reads_them() {
+    let sandbox = Sandbox::new("g2_lfs_attr_lines");
+    let version = std::process::Command::new(common::git_executable()).args(["lfs", "version"]).output();
+    assert!(version.is_ok_and(|out| out.status.success()), "git-lfs is needed on the PATH for these tests");
+    let path = sandbox.init("repo");
+    for (key, value) in [
+        ("filter.lfs.clean", "git-lfs clean -- %f"),
+        ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+        ("filter.lfs.process", "git-lfs filter-process"),
+        ("filter.lfs.required", "true"),
+    ] {
+        run(&path, &["config", key, value]);
+    }
+    sandbox.write(
+        &path,
+        ".gitattributes",
+        "\"my file.bin\" filter=lfs diff=lfs merge=lfs -text\n*.note filter=lfs # note\n!neg.dat filter=lfs\n",
+    );
+    sandbox.write_bytes(&path, "my file.bin", &big(1, 50_000));
+    sandbox.write_bytes(&path, "a.note", &big(2, 3_000));
+    sandbox.write_bytes(&path, "neg.dat", &big(3, 3_000));
+    run(&path, &["add", "-A"]);
+    run(&path, &["commit", "--quiet", "-m", "lines"]);
+    // Only the quoted pattern sent a file through the filter.
+    assert!(pointer_of(&path, "my file.bin").starts_with(b"version https://git-lfs.github.com/spec/v1"));
+    for plain in ["a.note", "neg.dat"] {
+        assert_eq!(run(&path, &["cat-file", "-s", &format!("HEAD:{plain}")]).trim(), "3000", "{plain} is stored as it is");
+    }
+    assert_same(&path, "a fresh commit");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    // The same bytes written again: nothing changed, for the pointer file and for the two plain ones.
+    sandbox.write_bytes(&path, "my file.bin", &big(1, 50_000));
+    sandbox.write_bytes(&path, "a.note", &big(2, 3_000));
+    sandbox.write_bytes(&path, "neg.dat", &big(3, 3_000));
+    let got = assert_same(&path, "the same bytes again");
+    assert!(got.changes.is_empty() && got.unread.is_empty(), "{got:?}");
+    // Each file changed.
+    sandbox.write_bytes(&path, "my file.bin", &big(9, 50_000));
+    sandbox.write_bytes(&path, "a.note", &big(8, 3_000));
+    sandbox.write_bytes(&path, "neg.dat", &big(7, 3_000));
+    let got = assert_same(&path, "all three changed");
+    assert_eq!(got.changes.len(), 3, "{got:?}");
+}
+
+/// `attr.tree` names a tree Git reads attributes from: the status keeps its rows, and the files that would have to be
+/// converted to be compared say why they are not read.
+#[test]
+fn attr_tree_refuses_the_files_that_need_conversion_only() {
+    let sandbox = Sandbox::new("g2_lfs_attr_tree");
+    let path = sandbox.init("repo");
+    sandbox.write(&path, "a.txt", "one\n");
+    sandbox.write(&path, "b.txt", "two\n");
+    sandbox.commit(&path, "base");
+    run(&path, &["config", "attr.tree", "HEAD"]);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    sandbox.write(&path, "a.txt", "changed\n");
+    sandbox.write(&path, "c.txt", "new\n");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("a status, not a refusal");
+    assert!(status.refused.is_none(), "{status:?}");
+    assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["a.txt"], "{status:?}");
+    assert!(status.unread[0].reason.contains("attr.tree"), "{status:?}");
+    assert!(status.changes.iter().any(|c| c.path == "c.txt" && c.is_untracked), "{status:?}");
     assert!(built_in.cli_attempts().is_empty());
 }

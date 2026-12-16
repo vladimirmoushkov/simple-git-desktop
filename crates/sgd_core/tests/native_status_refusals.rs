@@ -77,7 +77,12 @@ fn a_sparse_checkout_is_read_as_git_reads_it() {
         }
         let want = oracle_status(&path);
         let rows = |status: &RepositoryStatus| {
-            status.changes.iter().filter(|c| !named.contains(&c.path.as_str())).map(|c| format!("{c:?}")).collect::<Vec<_>>()
+            status
+                .changes
+                .iter()
+                .filter(|c| !named.contains(&c.path.as_str()))
+                .map(|c| format!("{c:?}"))
+                .collect::<Vec<_>>()
         };
         assert_eq!(rows(&want), rows(&got), "{mode}: a staged change as well, but for the named file");
     }
@@ -118,7 +123,10 @@ fn submodule_fixture(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
     sandbox.write(&library, "lib.txt", "library\n");
     sandbox.commit(&library, "lib");
     let path = repo(sandbox, &[("a.txt", "a\n")]);
-    run(&path, &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", library.to_str().unwrap(), "vendor/lib"]);
+    run(
+        &path,
+        &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", library.to_str().unwrap(), "vendor/lib"],
+    );
     run(&path, &["commit", "--quiet", "-m", "submodule"]);
     (path, library)
 }
@@ -137,7 +145,10 @@ fn a_submodule_ignore_rule_shows_the_row_with_a_note() {
         sandbox.write(&inner, "loose.txt", "untracked inside\n");
         let got = native_status(&path);
         assert!(got.notes.iter().any(|note| note.contains("vendor/lib")), "{rule}: {:?}", got.notes);
-        assert!(got.changes.iter().any(|c| c.path == "vendor/lib" && c.is_submodule && c.commit_moved), "{rule}: {got:?}");
+        assert!(
+            got.changes.iter().any(|c| c.path == "vendor/lib" && c.is_submodule && c.commit_moved),
+            "{rule}: {got:?}"
+        );
     }
 }
 
@@ -162,7 +173,17 @@ fn a_shallow_clone_is_read_and_so_is_its_stash_list() {
         sandbox.commit(&origin, &format!("commit {i}"));
     }
     let clone = sandbox.path(&["shallow"]);
-    run(&sandbox.root, &["clone", "--quiet", "--depth", "1", &format!("file:///{}", origin.display().to_string().replace('\\', "/").trim_start_matches('/')), clone.to_str().unwrap()]);
+    run(
+        &sandbox.root,
+        &[
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            &format!("file:///{}", origin.display().to_string().replace('\\', "/").trim_start_matches('/')),
+            clone.to_str().unwrap(),
+        ],
+    );
     assert!(clone.join(".git/shallow").exists(), "the fixture is shallow");
     sandbox.write(&clone, "a.txt", "stashed change\n");
     run(&clone, &["stash", "push", "--quiet", "-m", "saved work"]);

@@ -415,7 +415,8 @@ fn generate_case(random: &mut Random, root: &Path) -> Vec<(String, Option<String
             2..=5 => {
                 // Moved, kept or with a new name, maybe edited.
                 let basename = path.rsplit('/').next().unwrap().to_string();
-                let new_name = if random.chance(50) { basename } else { format!("n{}_{}", random.below(100), basename) };
+                let new_name =
+                    if random.chance(50) { basename } else { format!("n{}_{}", random.below(100), basename) };
                 let new_path = format!("{}{}", dirs[random.below(dirs.len())], new_name);
                 if occupied.contains(&new_path) {
                     continue;
@@ -569,9 +570,8 @@ fn d6_a_name_match_wins_from_75_percent_and_a_closer_copy_below() {
 fn d6_many_moved_files_and_empty_files_have_a_status() {
     let sandbox = Sandbox::new("g2_d6_many");
     let mut random = Random(7);
-    let mut files: Vec<(String, String)> = (0..60)
-        .map(|i| (format!("old/file{i}.txt"), join(&lines_of(&mut random, 12, i))))
-        .collect();
+    let mut files: Vec<(String, String)> =
+        (0..60).map(|i| (format!("old/file{i}.txt"), join(&lines_of(&mut random, 12, i)))).collect();
     files.push(("empty1".into(), String::new()));
     files.push(("empty2".into(), String::new()));
     let path = sandbox.init("repo");

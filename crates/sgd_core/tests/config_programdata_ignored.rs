@@ -35,7 +35,11 @@ fn a_program_data_config_file_is_not_read() {
     let git = Git::native(variables);
     let location = git.open(&repo).expect("open");
     let status = git.status(&location).expect("status");
-    let rows: Vec<_> = status.changes.iter().map(|c| format!("{}{} {} <- {:?}", c.index_code, c.worktree_code, c.path, c.old_path)).collect();
+    let rows: Vec<_> = status
+        .changes
+        .iter()
+        .map(|c| format!("{}{} {} <- {:?}", c.index_code, c.worktree_code, c.path, c.old_path))
+        .collect();
     assert!(rows.iter().any(|row| row.starts_with("R.") && row.contains("new.txt")), "{rows:?}");
     assert!(git.cli_attempts().is_empty());
 }

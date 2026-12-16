@@ -216,7 +216,8 @@ pub(crate) fn pair_renames(
             continue;
         }
         let name = name_of(&source.path);
-        let (Some(Some(only_source)), Some(Some(target_index))) = (source_names.get(name), target_names.get(name)) else {
+        let (Some(Some(only_source)), Some(Some(target_index))) = (source_names.get(name), target_names.get(name))
+        else {
             continue;
         };
         if *only_source != source_index || target_done[*target_index] {
@@ -234,7 +235,9 @@ pub(crate) fn pair_renames(
         return Ok(pairs);
     }
     let limit = if limit == 0 { 32_767 } else { limit };
-    if !((left_targets <= limit || left_sources <= limit) && (left_targets as u64) * (left_sources as u64) <= (limit as u64) * (limit as u64)) {
+    if !((left_targets <= limit || left_sources <= limit)
+        && (left_targets as u64) * (left_sources as u64) <= (limit as u64) * (limit as u64))
+    {
         return Ok(pairs);
     }
     if (left_targets as u64) * (left_sources as u64) > PAIR_BUDGET {
@@ -253,7 +256,10 @@ pub(crate) fn pair_renames(
             }
             let score = contents.score(source, target)? as i64;
             let name_score = i64::from(name_of(&source.path) == name_of(&target.path));
-            record_if_better(&mut slots, Scored { score, name_score, target: target_index as i64, source: source_index });
+            record_if_better(
+                &mut slots,
+                Scored { score, name_score, target: target_index as i64, source: source_index },
+            );
         }
         matrix.extend_from_slice(&slots);
     }

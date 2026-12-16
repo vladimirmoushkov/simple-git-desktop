@@ -149,8 +149,8 @@ fn a_patch_that_is_not_made_in_process_is_unsupported_with_its_reason() {
     full.full_context = true;
     assert!(!f.git.patch(&f.location, &full).expect("full context").is_empty());
     assert!(f.git.cli_attempts().is_empty());
-    // An untracked file over the size limit.
-    std::fs::write(f.path.join("big.txt"), "a line of text that repeats\n".repeat(30_000)).unwrap();
+    // An untracked text file over the size limit (4 MiB).
+    std::fs::write(f.path.join("big.txt"), "a line of text that repeats\n".repeat(160_000)).unwrap();
     let mut big = worktree_request(&f, DiffKind::Untracked);
     big.path = "big.txt".into();
     let found = assert_declined(f.git.patch(&f.location, &big), &f.git, "untracked, large");
@@ -252,7 +252,6 @@ fn the_startup_read_shares_the_apps_engine() {
     // The startup read's Git and the app's own instance are one engine, not two: the handles one opened are the other's.
     assert!(f.git.native_handles_opened() > 0, "the startup read opened a handle");
     assert_eq!(f.git.native_handles_opened(), result.git.native_handles_opened());
-    
 }
 
 #[test]

@@ -49,7 +49,10 @@ fn commit(mark: usize, seconds: i64, author: &[u8], message: &[u8], encoding: Op
     let mut out = Vec::new();
     out.extend_from_slice(format!("commit refs/heads/main\nmark :{mark}\nauthor ").as_bytes());
     out.extend_from_slice(author);
-    out.extend_from_slice(format!(" <a@example.com> {seconds} +0100\ncommitter Ada Example <ada@example.com> {seconds} +0100\n").as_bytes());
+    out.extend_from_slice(
+        format!(" <a@example.com> {seconds} +0100\ncommitter Ada Example <ada@example.com> {seconds} +0100\n")
+            .as_bytes(),
+    );
     if let Some(encoding) = encoding {
         out.extend_from_slice(format!("encoding {encoding}\n").as_bytes());
     }
@@ -81,7 +84,14 @@ fn d10_commits_in_other_encodings_are_listed_as_git_lists_them() {
     let sandbox = Sandbox::new("g2_d10");
     let path = sandbox.init("repo");
     let mut stream = Vec::new();
-    stream.extend(commit(1, 1_700_000_000, b"Jos\xe9 Example", b"Caf\xe9 au lait\n\nThe body", Some("ISO-8859-1"), false));
+    stream.extend(commit(
+        1,
+        1_700_000_000,
+        b"Jos\xe9 Example",
+        b"Caf\xe9 au lait\n\nThe body",
+        Some("ISO-8859-1"),
+        false,
+    ));
     stream.extend(commit(2, 1_700_000_100, b"Ada Example", b"A \x93quoted\x94 title", Some("windows-1252"), true));
     stream.extend(commit(3, 1_700_000_200, b"Ada Example", b"Plain UTF-8 \xc3\xa9", None, true));
     stream.extend(commit(4, 1_700_000_300, b"Ada Example", b"No header and a stray \xe9 byte", None, true));
@@ -110,7 +120,9 @@ fn d10_an_encoding_it_cannot_convert_is_refused_by_name() {
     run(&path, &["checkout", "--quiet", "-f", "main"]);
     let built_in = native();
     let location = built_in.open(&path).expect("open");
-    let error = built_in.history_page(&location, &run(&path, &["rev-parse", "main"]).trim().to_string(), 0, 50).expect_err("an unknown encoding is refused");
+    let error = built_in
+        .history_page(&location, &run(&path, &["rev-parse", "main"]).trim().to_string(), 0, 50)
+        .expect_err("an unknown encoding is refused");
     assert!(format!("{error:#}").contains("encoding"), "{error:#}");
 }
 

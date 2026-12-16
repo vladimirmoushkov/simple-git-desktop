@@ -47,6 +47,7 @@ fn repo(sandbox: &Sandbox, files: &[(&str, &str)]) -> PathBuf {
     path
 }
 
+//@@ D4
 /// D4: a new or cloned empty repository whose branch is not `init.defaultBranch` opens.
 #[test]
 fn d4_an_empty_repository_on_any_branch_name_has_a_status() {
@@ -59,6 +60,7 @@ fn d4_an_empty_repository_on_any_branch_name_has_a_status() {
     assert_same(&path, "an empty repository on trunk with an untracked file");
 }
 
+//@@ D5
 /// The rows of `status` without those of `except`, as `describe` writes them.
 fn describe_without(status: &RepositoryStatus, except: &[&str]) -> String {
     let mut copy = status.clone();
@@ -88,6 +90,7 @@ fn assert_same_but(checkout: &Path, unread: &[&str], what: &str) -> RepositorySt
     got
 }
 
+//@@ D3
 /// D3: `git rm --cached` of a file that is still there: a staged deletion and an untracked file, as Git lists them.
 #[test]
 fn d3_a_file_removed_from_the_index_and_still_there_is_two_rows() {
@@ -107,6 +110,7 @@ fn d3_a_file_removed_from_the_index_and_still_there_is_two_rows() {
     assert_same(&path, "the removed file ignored");
 }
 
+//@@ D5
 fn blob(path: &Path, text: &str) -> String {
     common::run_input(path, text, &["hash-object", "-w", "--stdin"]).trim().to_string()
 }
@@ -190,6 +194,7 @@ fn d5_an_index_path_that_is_not_text_is_refused_for_that_file_only() {
     assert!(built_in.cli_attempts().is_empty());
 }
 
+//@@ D2
 fn attributes_repo(sandbox: &Sandbox) -> PathBuf {
     let path = repo(
         sandbox,
@@ -203,6 +208,7 @@ fn attributes_repo(sandbox: &Sandbox) -> PathBuf {
     path
 }
 
+//@@ D2
 /// D2: a rule counts only for the files it matches: one that matches no file (or switches the filter off) changes
 /// nothing, and a file it does match is named, the others keep their rows.
 #[test]
@@ -223,6 +229,7 @@ fn d2_an_attribute_rule_concerns_the_files_it_matches() {
     assert_same(&path, "an attribute naming a filter that is not configured");
 }
 
+//@@ D8
 /// D8: replace refs change what Git's status counts and shows; libgit2 ignores them, so the status is refused (the
 /// checkout still opens, see D1).
 #[test]
@@ -242,6 +249,7 @@ fn d8_a_replace_ref_refuses_the_status() {
     assert!(built_in.cli_attempts().is_empty());
 }
 
+//@@ D7
 /// D7 (Windows): two tracked names that differ only in capitals are one file there; the status names both as unread
 /// instead of listing a deletion Git does not.
 #[cfg(windows)]
@@ -258,6 +266,7 @@ fn d7_names_that_differ_only_in_case_are_refused_for_those_files() {
     assert_same_but(&path, &["Readme.md", "readme.md"], "two names in two cases");
 }
 
+//@@ D9
 /// D9 (Windows): a junction named like an ignored folder is a folder to Git (ignored), a link to libgit2 (listed).
 #[cfg(windows)]
 #[test]
@@ -293,6 +302,7 @@ fn d9_a_negated_pattern_does_not_unignore_the_files_of_an_ignored_folder() {
     assert_same(&path, "an ignored folder with a tracked file and a negated pattern");
 }
 
+//@@ D1
 /// D1 (core part): a status the engine refuses still gives HEAD, the branch and the operation, with the reason.
 #[test]
 fn d1_a_refused_status_still_gives_head_and_the_branch() {
@@ -311,6 +321,7 @@ fn d1_a_refused_status_still_gives_head_and_the_branch() {
     assert!(built_in.cli_attempts().is_empty());
 }
 
+//@@ D6
 /// A small deterministic generator (SplitMix64), so a failing case is reproduced by its seed.
 struct Random(u64);
 
@@ -616,6 +627,7 @@ fn d6_a_commit_with_501_added_files_and_one_deleted_has_its_files() {
     assert!(built_in.cli_attempts().is_empty());
 }
 
+//@@ D14
 /// D14: `git mv` of a submodule is a rename, as Git lists it.
 #[test]
 fn d14_a_moved_submodule_is_a_rename() {

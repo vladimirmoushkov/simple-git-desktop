@@ -480,13 +480,81 @@ pub(crate) fn config_has(config: &git2::Config, key: &str) -> bool {
 }
 
 /// Why a configuration cannot be trusted: libgit2 1.9.7 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
-/// `onbranch:` only. A `hasconfig:` include is silently not followed, where Git follows it, so a value it brings (a work
-/// e-mail address, a filter) would silently differ. Any scope counts: the scan reads the merged configuration.
+/// `onbranch:` only. A `hasconfig:remote.*.url:` include is silently not followed, where Git follows it when one of
+/// the configured remote URLs matches its pattern, so a value it brings (a work e-mail address, a filter) would
+/// silently differ. An include whose pattern matches no remote URL brings nothing in Git either and is ignored here;
+/// one that matches, or that is not a form this evaluates, declines. Any scope counts: the scan reads the merged
+/// configuration.
 pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
-    let mut entries = config.entries(Some("^includeif\\.hasconfig:")).ok()?;
-    entries.next().is_some().then(|| {
-        Decline::new("a configuration file has includeIf \"hasconfig:\", which Simple Git Desktop does not follow yet")
-    })
+    let declined = || {
+        Some(Decline::new(
+            "a configuration file has includeIf \"hasconfig:\" that applies here, which Simple Git Desktop does not follow yet",
+        ))
+    };
+    let mut patterns: Vec<String> = Vec::new();
+    {
+        let mut entries = config.entries(Some("^includeif\\.hasconfig:")).ok()?;
+        while let Some(entry) = entries.next() {
+            let Ok(entry) = entry else { return declined() };
+            let Ok(name) = entry.name() else { return declined() };
+            let Some(condition) = name.get("includeif.".len()..).and_then(|rest| rest.strip_suffix(".path").or_else(|| rest.strip_suffix(".Path"))) else {
+                return declined();
+            };
+            let Some(pattern) = condition.strip_prefix("hasconfig:remote.*.url:") else { return declined() };
+            patterns.push(pattern.to_string());
+        }
+    }
+    if patterns.is_empty() {
+        return None;
+    }
+    let mut urls: Vec<String> = Vec::new();
+    {
+        let mut entries = config.entries(Some("^remote\\..*\\.url$")).ok()?;
+        while let Some(entry) = entries.next() {
+            let Ok(entry) = entry else { return declined() };
+            if entry.has_value() {
+                urls.push(String::from_utf8_lossy(entry.value_bytes()).into_owned());
+            }
+        }
+    }
+    for pattern in &patterns {
+        for url in &urls {
+            match wildmatch(pattern.as_bytes(), url.as_bytes()) {
+                Some(false) => {}
+                _ => return declined(),
+            }
+        }
+    }
+    None
+}
+
+/// Git's `wildmatch` without `WM_PATHNAME`: `*` and `**` match any text (slashes too), `?` any one character. None for a
+/// pattern with a bracket or a backslash, which this does not evaluate.
+fn wildmatch(pattern: &[u8], text: &[u8]) -> Option<bool> {
+    if pattern.iter().any(|byte| matches!(byte, b'[' | b'\\')) {
+        return None;
+    }
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) && pattern[p] != b'*' {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, t));
+            p += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return Some(false);
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    Some(p == pattern.len())
 }
 
 fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
@@ -660,7 +728,13 @@ fn read_status_with(
     let rules = ConversionRules { repo, config: &config, foreign: &system_files, lfs: &git.engine().lfs, stop };
     match &index {
         Some(index) => {
-            exceptions = index_exceptions(index, config_bool(&config, "core.ignorecase").unwrap_or(false));
+            let sparse = config_bool(&config, "core.sparsecheckout") == Some(true)
+                && config_bool(&config, "sparse.expectfilesoutsideofpatterns") != Some(true);
+            exceptions = index_exceptions(
+                index,
+                config_bool(&config, "core.ignorecase").unwrap_or(false),
+                sparse.then_some(directory.as_path()),
+            );
         }
         None => {
             // No index file is an empty index only while HEAD is unborn, whatever its branch is called (a repository
@@ -698,6 +772,7 @@ fn read_status_with(
         submodule_content: true,
         unread: unread_sorted(std::mem::take(&mut exceptions.unread)),
         refused: None,
+        notes: notes_sorted(std::mem::take(&mut exceptions.notes)),
     })
 }
 
@@ -783,6 +858,7 @@ pub(crate) fn read_status_basics(
         submodule_content: true,
         unread: Vec::new(),
         refused: Some(refusal),
+        notes: Vec::new(),
     })
 }
 
@@ -802,11 +878,16 @@ fn collect_changes(
     exceptions: &mut IndexExceptions,
     rules: &ConversionRules<'_>,
 ) -> Result<Vec<Change>, Decline> {
-    // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies (declined).
+    // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies, which are shown as
+    // renames only, and the status says so.
     let renames = !no_renames
         && match rename_setting(config, "status.renames").or_else(|| rename_setting(config, "diff.renames")) {
             Some(RenameSetting::Copies) => {
-                return Err(Decline::new("status.renames or diff.renames is \"copies\", which looks for copies too"));
+                exceptions.notes.push(
+                    "status.renames is \"copies\": copies of files are listed as new files, only renames are paired"
+                        .to_string(),
+                );
+                true
             }
             Some(RenameSetting::Off) => false,
             Some(RenameSetting::On) | None => true,
@@ -1026,7 +1107,7 @@ fn collect_changes(
         let path = changes[row].path.clone();
         let mut change = std::mem::replace(&mut changes[row], plain_change(&path));
         let old_path = change.old_path.take();
-        describe_submodule(repo, config, &path, state, &mut change, head_tree.as_ref(), index)?;
+        describe_submodule(repo, config, &path, state, &mut change, head_tree.as_ref(), index, &mut exceptions.notes)?;
         if moved_submodule.contains_key(&row) {
             // A renamed row has no object ids in Git's record (only an ordinary row has them).
             change.head_object = None;
@@ -1144,31 +1225,23 @@ fn describe_submodule(
     change: &mut Change,
     head_tree: Option<&git2::Tree<'_>>,
     index: Option<&IndexFile>,
+    notes: &mut Vec<String>,
 ) -> Result<(), Decline> {
-    if config_has(config, "diff.ignoresubmodules") {
-        return Err(Decline::new("diff.ignoreSubmodules is set, which changes what Git shows for a submodule"));
-    }
     let submodule = repo
         .find_submodule(path)
         .or_decline("a submodule is not declared in .gitmodules, so its state is Git's to read")?;
-    match submodule.ignore_rule() {
-        git2::SubmoduleIgnore::Unspecified | git2::SubmoduleIgnore::None => {}
-        _ => {
-            return Err(Decline::new(format!(
-                "{path} has a submodule ignore rule (ignore=...), which libgit2 does not apply as Git does"
-            )));
-        }
-    }
-    if config.entries(Some("^submodule\\..*\\.ignore$")).is_ok_and(|mut entries| entries.next().is_some()) {
-        return Err(Decline::new(
-            "a submodule.<name>.ignore setting is present, which libgit2 does not apply as Git does",
+    // An ignore rule (`diff.ignoreSubmodules`, `submodule.<name>.ignore`, `ignore=` in .gitmodules) is not applied here:
+    // the row is shown with everything that changed in or about the submodule, and the status says so.
+    let ruled = config_has(config, "diff.ignoresubmodules")
+        || !matches!(submodule.ignore_rule(), git2::SubmoduleIgnore::Unspecified | git2::SubmoduleIgnore::None)
+        || config.entries(Some("^submodule\\..*\\.ignore$")).is_ok_and(|mut entries| entries.next().is_some());
+    if ruled {
+        notes.push(format!(
+            "{path}: a submodule ignore setting is set; its row is listed in full, where Git may leave parts of it out"
         ));
     }
     let found = repo
-        .submodule_status(
-            submodule.name().or_decline("a submodule's name is not text")?,
-            git2::SubmoduleIgnore::Unspecified,
-        )
+        .submodule_status(submodule.name().or_decline("a submodule's name is not text")?, git2::SubmoduleIgnore::None)
         .or_decline("a submodule's state cannot be read")?;
     use git2::SubmoduleStatus as S;
     change.is_submodule = true;
@@ -1239,22 +1312,15 @@ fn workspace_change(path: &str, state: git2::Status) -> Option<Change> {
 
 /// Settings that change what Git's status shows and that libgit2 does not read the same way.
 fn status_settings_supported(config: &git2::Config) -> Result<(), Decline> {
-    if config_bool(config, "core.sparsecheckout") == Some(true) {
-        return Err(Decline::new("core.sparseCheckout is on (a sparse checkout)"));
-    }
+    // A sparse checkout reads as it is: the files outside it are skip-worktree entries, which the status leaves
+    // alone as Git does (a sparse index is refused where the index is read). `core.ignoreStat`, `core.trustCtime`
+    // and `core.checkStat` only change how Git trusts file times, never which files differ.
     if config_bool(config, "core.splitindex") == Some(true) {
         return Err(Decline::new("core.splitIndex is on (a split index)"));
-    }
-    if config_bool(config, "core.ignorestat") == Some(true) {
-        return Err(Decline::new("core.ignoreStat is on"));
-    }
-    if config_bool(config, "core.trustctime") == Some(false) {
-        return Err(Decline::new("core.trustCtime is off"));
     }
     for (key, reason) in [
         ("extensions.objectformat", "the repository's object format is not SHA-1"),
         ("attr.tree", "attr.tree names a tree Git reads attributes from, which libgit2 does not"),
-        ("core.checkstat", "core.checkStat changes how Git compares file times"),
     ] {
         if config_has(config, key) {
             return Err(Decline::new(reason));
@@ -1270,6 +1336,12 @@ fn status_settings_supported(config: &git2::Config) -> Result<(), Decline> {
         }
     }
     Ok(())
+}
+
+fn notes_sorted(mut notes: Vec<String>) -> Vec<String> {
+    notes.sort();
+    notes.dedup();
+    notes
 }
 
 fn unread_sorted(mut unread: Vec<UnreadPath>) -> Vec<UnreadPath> {
@@ -1288,12 +1360,17 @@ struct IndexExceptions {
     unread: Vec<UnreadPath>,
     /// Assume-unchanged and skip-worktree entries: Git trusts the index and does not compare their working files.
     unchecked: HashSet<String>,
+    /// Where the answer differs from Git's on purpose (see `RepositoryStatus::notes`).
+    notes: Vec<String>,
 }
 
 /// An index entry Git's status treats in a way only its own code reproduces, with the reason. A refusal covers the
 /// file it concerns, never the whole status (a refused status leaves the user no Changes list, and a wrong row is
 /// acted on by "Stage all").
-fn index_exceptions(index: &IndexFile, ignore_case: bool) -> IndexExceptions {
+///
+/// `sparse_present` is the folder to look in when a sparse checkout is on: Git clears the skip-worktree bit of an entry
+/// whose file is there (`clear_skip_worktree_from_present_files`) and then compares it like any other.
+fn index_exceptions(index: &IndexFile, ignore_case: bool, sparse_present: Option<&Path>) -> IndexExceptions {
     let mut found = IndexExceptions::default();
     if ignore_case {
         // Two tracked names that differ only in capitals are one file where the file system ignores case: Git's status
@@ -1331,6 +1408,14 @@ fn index_exceptions(index: &IndexFile, ignore_case: bool) -> IndexExceptions {
         };
         if let Some(reason) = reason {
             found.unread.push(UnreadPath { path: entry.path.clone(), reason });
+        } else if entry.skip_worktree
+            && sparse_present.is_some_and(|folder| std::fs::symlink_metadata(folder.join(&entry.path)).is_ok())
+        {
+            // Git compares a file that is there like any other; libgit2 does not look at skip-worktree entries.
+            found.unread.push(UnreadPath {
+                path: entry.path.clone(),
+                reason: "it is outside the sparse checkout but present in the working folder".to_string(),
+            });
         } else if entry.assume_valid || entry.skip_worktree {
             found.unchecked.insert(entry.path.clone());
         }

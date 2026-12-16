@@ -104,6 +104,9 @@ pub struct RepositoryStatus {
     /// Why the whole status could not be read (the checkout opens, History and the branches work, and Changes shows
     /// this); `changes` is then empty. None when the status was read.
     pub refused: Option<String>,
+    /// Things the read did differently from Git on purpose and says so (`status.renames=copies` pairs renames only, a
+    /// submodule's `ignore=` rule is not applied): shown beside the Changes list, never as a failure.
+    pub notes: Vec<String>,
 }
 
 /// A path the status could not read exactly, with the reason (see `RepositoryStatus::unread`).
@@ -127,6 +130,7 @@ impl Default for RepositoryStatus {
             submodule_content: true,
             unread: Vec::new(),
             refused: None,
+            notes: Vec::new(),
         }
     }
 }

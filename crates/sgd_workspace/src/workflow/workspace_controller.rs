@@ -1045,16 +1045,25 @@ mod open_retry_tests {
     }
 }
 
-/// What the status row says about files the status left out (D5, D2): the first one with its reason, and how many more.
+/// What the status row says about the status: the files it left out (D5, D2: the first one with its reason and how many
+/// more), and where it answered differently from Git on purpose (`status.renames=copies`, a submodule ignore rule).
 pub fn unread_notice(status: &RepositoryStatus) -> Option<String> {
-    let first = status.unread.first()?;
+    let note = status.notes.first().map(|note| match status.notes.len() - 1 {
+        0 => note.clone(),
+        more => format!("{note} (and {more} more notes)"),
+    });
+    let Some(first) = status.unread.first() else { return note };
     let more = match status.unread.len() - 1 {
         0 => String::new(),
         1 => " and 1 more file".to_string(),
         n => format!(" and {n} more files"),
     };
-    Some(format!(
+    let unread = format!(
         "Changes to {}{more} are not listed: {}. Git shows them (git status).",
         first.path, first.reason
-    ))
+    );
+    Some(match note {
+        Some(note) => format!("{unread} {note}."),
+        None => unread,
+    })
 }

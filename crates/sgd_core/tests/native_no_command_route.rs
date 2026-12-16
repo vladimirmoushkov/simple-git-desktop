@@ -195,6 +195,7 @@ fn an_inventory_the_engine_cannot_read_is_unsupported_with_its_reason() {
     assert_eq!(git.read_inventory(&location, None).expect("with includes").branches.len(), 1);
     assert!(git.cli_attempts().is_empty());
     // A `hasconfig:` include is not followed by the library the engine reads with: the open declines, with its reason.
+    run(&f.path, &["remote", "add", "origin", "https://git.example.com/team/work.git"]);
     run(&f.path, &["config", "includeIf.hasconfig:remote.*.url:*.example.com/*.path", "extra.cfg"]);
     let git = native();
     let error = git.open(&f.path).expect_err("hasconfig include");
@@ -248,9 +249,10 @@ fn the_startup_read_shares_the_apps_engine() {
     let result = sgd_core::start_read(f.path.clone(), f.git.clone()).wait().expect("not taken yet").expect("read");
     // Nothing the startup read did asked for a program (the remote list is native now).
     assert!(f.git.cli_attempts().is_empty(), "{:?}", f.git.cli_attempts());
-    // A refused read on the startup read's Git is recorded on the app's own instance: one engine, not two.
-    let _ = result.git.read_speed_up(&result.location, &Cancel::new());
-    assert_eq!(f.git.cli_attempts().len(), 1, "{:?}", f.git.cli_attempts());
+    // The startup read's Git and the app's own instance are one engine, not two: the handles one opened are the other's.
+    assert!(f.git.native_handles_opened() > 0, "the startup read opened a handle");
+    assert_eq!(f.git.native_handles_opened(), result.git.native_handles_opened());
+    
 }
 
 #[test]

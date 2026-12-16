@@ -108,7 +108,8 @@ fn rename_settings_are_followed() {
     let path = repo(&sandbox, &[("a.txt", TEXT)]);
     run(&path, &["config", "status.renames", "copies"]);
     run(&path, &["mv", "a.txt", "b.txt"]);
-    assert_declined(&path, "copies", "status.renames=copies");
+    let got = assert_same(&path, "status.renames=copies with only a rename");
+    assert!(got.notes.iter().any(|note| note.contains("copies")), "{:?}", got.notes);
 }
 
 fn conflict_repo(sandbox: &Sandbox) -> PathBuf {
@@ -287,13 +288,21 @@ fn submodule_ignore_rules_are_followed_or_declined() {
     let sandbox = Sandbox::new("w2_submodule_ignore");
     let (path, _origin) = submodule_fixture(&sandbox);
     sandbox.write(&path.join("sub"), "lib.txt", "modified inside\n");
+    // A rule is not applied: the row is listed in full and the status says so (`native_status_refusals.rs`).
+    let noted = |what: &str| {
+        let built_in = native();
+        let location = built_in.open(&path).expect("open");
+        let status = built_in.status(&location).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        assert!(status.notes.iter().any(|note| note.starts_with("sub:")), "{what}: {:?}", status.notes);
+        assert!(status.changes.iter().any(|c| c.path == "sub" && c.is_submodule), "{what}: {status:?}");
+    };
     run(&path, &["config", "submodule.sub.ignore", "dirty"]);
-    assert_declined(&path, "ignore", "submodule.sub.ignore=dirty");
+    noted("submodule.sub.ignore=dirty");
     run(&path, &["config", "submodule.sub.ignore", "all"]);
-    assert_declined(&path, "ignore", "submodule.sub.ignore=all");
+    noted("submodule.sub.ignore=all");
     run(&path, &["config", "--unset", "submodule.sub.ignore"]);
     run(&path, &["config", "diff.ignoreSubmodules", "all"]);
-    assert_same(&path, "diff.ignoreSubmodules=all");
+    assert_same(&path, "diff.ignoreSubmodules=all: both leave the row out");
 }
 
 #[test]
@@ -462,7 +471,7 @@ fn a_held_index_lock_does_not_stop_the_read() {
 }
 
 #[test]
-fn renames_that_could_pair_either_way_are_declined_and_unique_ones_match_git() {
+fn renames_that_could_pair_either_way_are_paired_as_git_pairs_them_and_unique_ones_match_git() {
     let sandbox = Sandbox::new("w2_rename_ties");
     // Two deleted files with the same content and one added file with it: Git picks by name, libgit2 may not.
     let path = sandbox.init("tie");
@@ -472,7 +481,7 @@ fn renames_that_could_pair_either_way_are_declined_and_unique_ones_match_git() {
     run(&path, &["rm", "--quiet", "a.txt", "b.txt"]);
     sandbox.write(&path, "c.txt", "same content\nsecond line\nthird line\n");
     run(&path, &["add", "c.txt"]);
-    assert_declined(&path, "same content", "a tie");
+    assert_same(&path, "a tie: Git pairs by file name, then by order");
     // Distinct contents pair without doubt, whatever the order of the names.
     let path = sandbox.init("untied");
     sandbox.write(&path, "a.txt", "alpha alpha alpha\nalpha two\nalpha three\n");

@@ -193,7 +193,7 @@ fn make(sandbox: &Sandbox, seed: u64) -> Case {
     }
     run(&work, &["commit", "--quiet", "--allow-empty", "-m", "attributes"]);
     run(&work, &["remote", "add", "origin", &text(&remote)]);
-    run(&work, &["push", "--quiet", "origin", "main"]);
+    run(&work, &["push", "--quiet", "--no-verify", "origin", "main"]);
     Case { remote, paths }
 }
 

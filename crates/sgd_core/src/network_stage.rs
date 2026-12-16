@@ -295,6 +295,7 @@ mod tests {
     /// What a sweep must not do: touch anything outside the folder it removes. A hard link inside a dead folder to a
     /// read-only file elsewhere: the link goes, the file keeps its content and its read-only attribute.
     #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
     fn a_hard_link_in_a_dead_folder_does_not_change_the_file_it_leads_to() {
         let root = root("hardlink");
         let outside = root.join("outside.bin");

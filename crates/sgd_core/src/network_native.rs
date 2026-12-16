@@ -32,6 +32,16 @@ use git2::{AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
+/// What a transfer into a staging folder needs besides the address and the folders (see [`Git::clone_to_stage`]).
+#[derive(Clone, Copy)]
+pub(crate) struct CloneOptions<'a> {
+    pub progress: Option<&'a dyn Fn(Progress)>,
+    pub cancel: &'a Cancel,
+    pub profile: Option<&'a GitAuthentication>,
+    /// The value of `GIT_PROTOCOL_FROM_USER` for the policy: a submodule clone is not the person's own request (`Some(false)`).
+    pub from_user: Option<bool>,
+}
+
 /// The working state of one network operation.
 struct Engine<'a> {
     git: &'a Git,
@@ -1029,7 +1039,12 @@ impl Git {
             .map_err(|error| git_error(format!("Could not prepare a clone in {}. {error}", root.display()), -1))?;
         let stage = guard.folder().to_path_buf();
         let outcome = (|| -> Result<()> {
-            match self.clone_to_stage(remote, parent, &stage, progress, cancel, profile, None) {
+            match self.clone_to_stage(
+                remote,
+                parent,
+                &stage,
+                &CloneOptions { progress, cancel, profile, from_user: None },
+            ) {
                 Ok(_) => {}
                 // A server with a reference whose name is not text: libgit2's clone cannot write it. The same transfer is
                 // made again with the engine's own fetch, which leaves such references out and says so (Git's own clone
@@ -1205,11 +1220,9 @@ impl Git {
         remote: &str,
         base: &Path,
         stage: &Path,
-        progress: Option<&dyn Fn(Progress)>,
-        cancel: &Cancel,
-        profile: Option<&GitAuthentication>,
-        from_user: Option<bool>,
+        options: &CloneOptions<'_>,
     ) -> Result<String> {
+        let CloneOptions { progress, cancel, profile, from_user } = *options;
         let parent = base;
         let global = Config::open_default().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         let address = clone_address(remote, parent);

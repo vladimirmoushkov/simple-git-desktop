@@ -132,7 +132,7 @@ fn a_saved_sign_in_clones_the_submodule_detached_at_the_recorded_commit() {
     let folder = work.join("libs").join("lib");
     assert_eq!(std::fs::read_to_string(folder.join(".git")).unwrap(), "gitdir: ../../.git/modules/libs/lib\n");
     assert_eq!(run_git(&folder, &["rev-parse", "HEAD"]), commit);
-    assert!(harness::try_git(&folder, &["symbolic-ref", "-q", "HEAD"]).0 == false, "HEAD is not detached");
+    assert!(!harness::try_git(&folder, &["symbolic-ref", "-q", "HEAD"]).0, "HEAD is not detached");
     assert_eq!(std::fs::read_to_string(folder.join("lib.txt")).unwrap().replace("\r\n", "\n"), "lib\n");
     let config = run_git(&folder, &["config", "--list", "--local"]);
     assert!(config.contains("core.worktree=../../../../libs/lib"), "{config}");

@@ -95,7 +95,9 @@ pub(crate) fn is_relative_url(value: &str) -> bool {
 }
 
 fn has_dos_drive_prefix(value: &str) -> bool {
-    cfg!(windows) && value.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && value.as_bytes().get(1) == Some(&b':')
+    cfg!(windows)
+        && value.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && value.as_bytes().get(1) == Some(&b':')
 }
 
 /// Git's `url_is_local_not_ssh`: a path, not `host:path` and not an address with a scheme.
@@ -190,8 +192,9 @@ impl Modules {
     pub(crate) fn read(file: &Path) -> Result<Modules> {
         let mut modules = Modules::default();
         let config = match std::fs::symlink_metadata(file) {
-            Ok(_) => Config::open(file)
-                .map_err(|error| git_error(format!("fatal: unable to read {}: {}", file.display(), error.message()), 128))?,
+            Ok(_) => Config::open(file).map_err(|error| {
+                git_error(format!("fatal: unable to read {}: {}", file.display(), error.message()), 128)
+            })?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(modules),
             Err(error) => return Err(git_error(format!("fatal: unable to read {}: {error}", file.display()), 128)),
         };

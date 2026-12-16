@@ -14,7 +14,7 @@
 //! `submodule.active` pathspecs, an `update` that rebases, merges or runs a command, and pathspecs with wildcards.
 
 use crate::Git;
-use crate::cancel::{Cancel, invalid_argument};
+use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
 use crate::native_write::config::{ConfigScope, set_config};
 use crate::process::{full_path, git_error};

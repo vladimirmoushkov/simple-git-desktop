@@ -7,6 +7,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
+use crate::network_native::CloneOptions;
 use crate::process::{full_path, git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::transport::GitAuthentication;
@@ -321,7 +322,12 @@ impl Git {
                 let stage = parent.join(format!(".sgd-{}", crate::revisions::unique_name()));
                 std::fs::create_dir(&stage).map_err(|error| io("could not prepare a clone", error))?;
                 stage_dir = Some(stage.clone());
-                self.clone_to_stage(place.url, worktree, &stage, progress, cancel, profile, Some(false))?;
+                self.clone_to_stage(
+                    place.url,
+                    worktree,
+                    &stage,
+                    &CloneOptions { progress, cancel, profile, from_user: Some(false) },
+                )?;
                 if let Some(recorded) = place.recorded {
                     let repo = Repository::open(&stage)
                         .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;

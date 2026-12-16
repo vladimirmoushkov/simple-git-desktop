@@ -604,9 +604,8 @@ fn a_host_key_alias_is_looked_up_without_the_port() {
     let again = scratch.path("clone-again");
     let error = no_launch(|| git.clone_repository(&address, &again, &Cancel::new(), Some(&profile))).unwrap_err();
     assert!(host_key_changed(&error).is_some(), "not a changed-key error: {error:#}");
-    if !reset_ssh() {
-        return;
-    }
+    // the test agent of a later test starts from the dead pipe again
+    let _ = reset_ssh();
 }
 
 #[test]

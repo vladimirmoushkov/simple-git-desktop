@@ -210,8 +210,9 @@ fn run_jobs(first: &Repository, jobs: &[&Job], converter: &Converter, git_dir: &
             if start >= jobs.len() {
                 return done;
             }
-            for at in start..(start + BLOCK).min(jobs.len()) {
-                done.push((at, work(repo, converter, disk, jobs[at])));
+            let end = (start + BLOCK).min(jobs.len());
+            for (offset, job) in jobs[start..end].iter().enumerate() {
+                done.push((start + offset, work(repo, converter, disk, job)));
             }
         }
     };

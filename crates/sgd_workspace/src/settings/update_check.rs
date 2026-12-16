@@ -291,9 +291,15 @@ impl UpdateCheck {
             store.update_in(cx, |settings| settings.last_update_check = Some(now.fixed_offset()))
         });
         let running = self.running.clone();
-        let fetch = cx.background_spawn(async move { fetch_release(&*http, running.as_ref()) });
+        let fetch =
+            cx.background_spawn(crate::threading::caught(async move { fetch_release(&*http, running.as_ref()) }));
         cx.spawn(async move |this, cx| {
-            let release = fetch.await;
+            // A check that panicked is a failed check: it never says "up to date" and offers nothing.
+            let release = fetch
+                .await
+                .inspect_err(|error| log::error!("the update check failed: {}", error.detail()))
+                .ok()
+                .flatten();
             this.update(cx, |check, cx| check.finish_check(release, cx)).unwrap_or(UpdateCheckOutcome::Failed)
         })
     }
@@ -428,7 +434,10 @@ impl UpdateCheck {
         let download = NoticeAction::new("Download", move |_, cx| {
             let (shell, page, tracker) = (shell.clone(), page.clone(), tracker.clone());
             cx.spawn(async move |cx| {
-                let result = cx.background_executor().spawn(async move { shell.open_uri(&page) }).await;
+                let result = cx
+                    .background_executor()
+                    .spawn(crate::threading::caught_into(async move { shell.open_uri(&page) }))
+                    .await;
                 if let Err(error) = result {
                     tracker
                         .update(cx, |tracker, cx| {

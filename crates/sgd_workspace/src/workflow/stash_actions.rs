@@ -17,7 +17,7 @@ use sgd_core::{Cancel, Git, RepositoryLocation, StashApplyResult, StashPushResul
 
 use super::{
     AfterWrite, ChangeSelection, ChangesEvent, ChangesWorkflow, StashEvent, StashItem, StashWorkflow,
-    WorkspaceController, WorkspaceSession,
+    WorkspaceController, WorkspaceSession, unknown_reason,
 };
 use crate::commands::{CommandHandler, CommandRegistry, stash_commands};
 use crate::dialogs::{
@@ -164,7 +164,11 @@ impl StashActions {
             if session.status.head.is_none() {
                 Some("Commit once before stashing".into())
             } else if session.status.changes.is_empty() {
-                Some("No changes to stash".into())
+                // "No changes" must not be said of files the status could not read.
+                Some(match unknown_reason(&session.status) {
+                    Some(unknown) => format!("No changes are listed, but {unknown}"),
+                    None => "No changes to stash".into(),
+                })
             } else if changes.has_conflicts() {
                 Some("Resolve the conflicts first".into())
             } else {

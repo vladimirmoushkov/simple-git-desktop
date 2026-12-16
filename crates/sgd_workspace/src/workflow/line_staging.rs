@@ -23,6 +23,8 @@ use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Subscri
 use sgd_core::{DiffKind, LinePick, PickedLine};
 use sgd_model::{Document, FILLER, Layout, RowKind, Status};
 
+use crate::operations::OperationError;
+
 use super::{ComparisonDocument, ComparisonEvent, ComparisonWorkflow, WorkspaceController};
 
 /// What the picked lines of the shown comparison can be given to.
@@ -377,25 +379,35 @@ impl LineStaging {
         let Some(path) = self.shown.as_ref().map(|shown| shown.request.path.clone()) else { return };
         let (git, location) = (session.git.clone(), session.location.clone());
         self.check = Some(cx.spawn(async move |this, cx| {
-            let reason =
-                cx.background_spawn(async move { git.line_staging_blocker(&location, &path).ok().flatten() }).await;
+            let reason = cx
+                .background_spawn(crate::threading::caught(async move {
+                    git.line_staging_blocker(&location, &path).ok().flatten()
+                }))
+                .await;
             this.update(cx, |this, cx| {
                 this.check = None;
+                // A check that panicked does not say "nothing blocks": lines cannot be picked, and the reason is the error.
+                let reason = reason.unwrap_or_else(|error| Some(OperationError::headline(&error.to_string())));
                 this.blocked = Some((key, reason.clone()));
                 if let Some(reason) = reason.filter(|_| this.document().is_some_and(|d| Arc::as_ptr(d) as usize == key))
                 {
-                    this.action = Err(reason.clone());
-                    this.picked.clear();
-                    this.count = 0;
-                    this.revision += 1;
-                    this.drag_base = None;
-                    this.announcement = reason.clone().into();
-                    cx.emit(LineStagingEvent::Blocked(reason));
-                    cx.notify();
+                    this.block(reason, cx);
                 }
             })
             .ok();
         }));
+    }
+
+    /// Lines of this document cannot be picked, and `reason` says why.
+    fn block(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.action = Err(reason.clone());
+        self.picked.clear();
+        self.count = 0;
+        self.revision += 1;
+        self.drag_base = None;
+        self.announcement = reason.clone().into();
+        cx.emit(LineStagingEvent::Blocked(reason));
+        cx.notify();
     }
 
     pub fn staged_lines(&self) -> &StagedLines {
@@ -432,7 +444,7 @@ impl LineStaging {
         self.staged_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
             let marks = cx
-                .background_spawn(async move {
+                .background_spawn(crate::threading::caught(async move {
                     use crate::comparison::ComparisonService;
                     let mut request = shown.request;
                     request.kind = DiffKind::Index;
@@ -458,13 +470,16 @@ impl LineStaging {
                         }
                     }
                     Some(Arc::<[u64]>::from(words))
-                })
+                }))
                 .await;
             this.update(cx, |this, cx| {
                 if generation == this.staged_generation {
                     this.staged_task = None;
-                    if let Some(words) = marks {
-                        this.staged = StagedLines::Partial(words);
+                    match marks {
+                        Ok(Some(words)) => this.staged = StagedLines::Partial(words),
+                        Ok(None) => {}
+                        // A read that panicked does not say that nothing of the file is staged: no line can be picked.
+                        Err(error) => this.block(OperationError::headline(&error.to_string()), cx),
                     }
                     cx.notify();
                 }

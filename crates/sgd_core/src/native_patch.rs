@@ -768,7 +768,7 @@ fn prepare<'a>(
     // A repository that never staged anything has no index file: that is an empty index, not an unknown one.
     let index = match std::fs::metadata(&index_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::sync::Arc::new(IndexFile { version: 2, entries: Vec::new(), extensions: Vec::new() })
+            std::sync::Arc::new(IndexFile { version: 2, entries: Vec::new(), extensions: Vec::new(), timestamp: 0 })
         }
         Err(error) => return Err(io_stop(&index_path, &error)),
         Ok(_) => match git.engine().indexes.read(&index_path) {

@@ -334,9 +334,9 @@ impl ComparisonWorkflow {
         self.request_timing = (id, requested);
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
+                .background_spawn(crate::threading::guarded_read(async move {
                     service.read_timed(&git, &checkout, &read_request, head.as_deref(), requested, id)
-                })
+                }))
                 .await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| this.finish(generation, request, result, cx)).ok();
@@ -435,17 +435,28 @@ impl ComparisonWorkflow {
             let git = last.git;
             let checkout = last.checkout;
             let tokens = cx
-                .background_spawn(async move {
+                .background_spawn(crate::threading::caught(async move {
                     // Both sides at once, as the C# app reads them.
                     let (old, new) = std::thread::scope(|scope| {
                         let old = (request.kind != DiffKind::Untracked)
                             .then(|| scope.spawn(|| git.side_text(&checkout, &request, false).ok().flatten()));
                         let new = git.side_text(&checkout, &request, true).ok().flatten();
-                        (old.and_then(|handle| handle.join().ok().flatten()), new)
+                        // A panic of the second thread is passed on: it is not "no text on the old side".
+                        let old = old.and_then(|handle| match handle.join() {
+                            Ok(text) => text,
+                            Err(panic) => std::panic::resume_unwind(panic),
+                        });
+                        (old, new)
                     });
                     syntax::colour(&parsed, &request.path, request.old_path.as_deref(), old.as_deref(), new.as_deref())
-                })
+                }))
                 .await;
+            // Colours that could not be made leave the text plain (the same as colours that do not exist); the error is
+            // logged: the comparison itself is not in doubt.
+            let tokens = tokens
+                .inspect_err(|error| log::error!("colouring the comparison failed: {}", error.detail()))
+                .ok()
+                .flatten();
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.syntax_busy = false;

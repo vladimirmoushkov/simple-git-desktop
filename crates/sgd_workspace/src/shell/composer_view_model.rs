@@ -134,11 +134,41 @@ impl ComposerViewModel {
         let drafts = Arc::new(DraftStore::new((!file.as_os_str().is_empty()).then(|| DraftStore::path_beside(&file))));
         let load = {
             let drafts = drafts.clone();
-            cx.background_spawn(async move { drafts.load() })
+            cx.background_spawn(crate::threading::caught(async move { drafts.load() }))
         };
+        let operations_for_drafts = operations.clone();
         let drafts_task = Some(cx.spawn(async move |this, cx| {
-            load.await;
-            this.update(cx, |this, cx| this.on_drafts_loaded(cx)).ok();
+            let loaded = load.await;
+            this.update(cx, |this, cx| match loaded {
+                Ok(Ok(())) => this.on_drafts_loaded(cx),
+                // A draft that was not read is not shown as empty: the error says so, and no draft is put in the box.
+                // Nothing is written to the drafts file until a later read succeeds (`read_drafts_again`): the
+                // messages of the other checkouts in it would be lost.
+                Ok(Err(reason)) => {
+                    this.drafts_task = None;
+                    this.drafts.block_saving();
+                    operations_for_drafts.update(cx, |tracker, cx| {
+                        tracker.report_error(
+                            crate::operations::OperationError::from_text(
+                                &format!(
+                                    "The saved commit messages could not be read ({reason}). Messages you type are not \
+                                     saved until they can be read again."
+                                ),
+                                Some("Reading the saved commit messages"),
+                            ),
+                            cx,
+                        )
+                    });
+                }
+                Err(error) => {
+                    this.drafts_task = None;
+                    this.drafts.block_saving();
+                    operations_for_drafts.update(cx, |tracker, cx| {
+                        tracker.report_error(error.operation_error(Some("Reading the saved commit messages")), cx)
+                    });
+                }
+            })
+            .ok();
         }));
         let subscriptions = vec![
             cx.subscribe(&changes, |this, _, event: &ChangesEvent, cx| {
@@ -154,6 +184,7 @@ impl ComposerViewModel {
                 WorkspaceEvent::Refreshed { .. } => {
                     this.read_author(false, cx);
                     this.update_pending(cx);
+                    this.read_drafts_again(cx);
                 }
                 _ => {}
             }),
@@ -307,6 +338,29 @@ impl ComposerViewModel {
         if open.is_some_and(|open| PathKeys::same(Some(&open), Some(common_directory))) {
             self.set_message_from_draft("", cx);
         }
+    }
+
+    /// After a read of the drafts file failed, the next refresh tries again (quietly): once it succeeds the saved drafts
+    /// are merged in and saving starts.
+    fn read_drafts_again(&mut self, cx: &mut Context<Self>) {
+        if !self.drafts.is_saving_blocked() || self.drafts_task.is_some() {
+            return;
+        }
+        let drafts = self.drafts.clone();
+        let load = cx.background_spawn(crate::threading::caught(async move { drafts.load() }));
+        self.drafts_task = Some(cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+            this.update(cx, |this, cx| {
+                this.drafts_task = None;
+                if matches!(loaded, Ok(Ok(()))) {
+                    this.on_drafts_loaded(cx);
+                    this.drafts.flush();
+                } else {
+                    this.drafts.block_saving();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn on_drafts_loaded(&mut self, cx: &mut Context<Self>) {
@@ -634,7 +688,8 @@ impl ComposerViewModel {
         self.author_generation += 1;
         let generation = self.author_generation;
         let git = session.git.clone();
-        let read = cx.background_spawn(async move { git.configured_author(Some(&checkout)) });
+        let read =
+            cx.background_spawn(crate::threading::guarded_read(async move { git.configured_author(Some(&checkout)) }));
         self.author_task = Some(cx.spawn(async move |this, cx| {
             let result: anyhow::Result<ConfiguredAuthor> = read.await;
             crate::latency::draw_main_soon();
@@ -812,7 +867,7 @@ impl ComposerViewModel {
         let (git, checkout) = (session.git.clone(), session.location.clone());
         let directory = checkout.git_directory.to_string_lossy().into_owned();
         let read_head = head.clone();
-        let read = cx.background_spawn(async move {
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
             if tracked {
                 let unpushed = git.list_unpushed_commits(&checkout, sgd_core::UNPUSHED_COMMIT_LIMIT)?;
                 if !unpushed.ids.iter().any(|id| id.eq_ignore_ascii_case(&read_head)) {
@@ -820,7 +875,7 @@ impl ComposerViewModel {
                 }
             }
             git.read_pending_tip(&checkout, &read_head, local_only, &Cancel::new())
-        });
+        }));
         self.pending_task = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
             crate::latency::draw_main_soon();

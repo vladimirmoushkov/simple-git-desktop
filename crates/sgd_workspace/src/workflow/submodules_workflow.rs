@@ -815,7 +815,9 @@ impl SubmodulesWorkflow {
             let Distance { key, directory, recorded, head } = job;
             let read = cx.background_spawn({
                 let cancel = cancel.clone();
-                async move { git.count_submodule_distance(&directory, &recorded, &head, &cancel) }
+                crate::threading::guarded_read(async move {
+                    git.count_submodule_distance(&directory, &recorded, &head, &cancel)
+                })
             });
             cx.spawn(async move |this, cx| {
                 let outcome = read.await;
@@ -865,7 +867,7 @@ impl SubmodulesWorkflow {
         let (git, location) = (session.git.clone(), session.location.clone());
         let read = cx.background_spawn({
             let cancel = cancel.clone();
-            async move {
+            crate::threading::guarded_read(async move {
                 let file = worktree.join(".gitmodules");
                 let stamp = match std::fs::metadata(&file) {
                     Ok(info) => format!(
@@ -887,7 +889,7 @@ impl SubmodulesWorkflow {
                 }
                 let declarations = git.read_submodule_declarations(&location, &cancel)?;
                 anyhow::Ok((file, stamp, Some(declarations)))
-            }
+            })
         });
         self.declarations_task = Some(cx.spawn(async move |this, cx| {
             let outcome = read.await;
@@ -1132,7 +1134,7 @@ impl SubmodulesWorkflow {
         let git = session.git.clone();
         let read = cx.background_spawn({
             let (entry, key, cancel) = (entry.clone(), key.clone(), cancel.clone());
-            async move {
+            crate::threading::guarded_read(async move {
                 let commits = match known {
                     Some(known) => known,
                     None => Arc::new(git.compare_submodule_commits(
@@ -1145,7 +1147,7 @@ impl SubmodulesWorkflow {
                 };
                 let loose = if unreferenced { git.count_unreferenced_commits(&entry, &cancel)? } else { Some(0) };
                 anyhow::Ok((commits, loose))
-            }
+            })
         });
         self.detail_task = Some(cx.spawn(async move |this, cx| {
             let outcome = read.await;

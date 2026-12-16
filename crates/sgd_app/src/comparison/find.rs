@@ -88,7 +88,16 @@ impl ComparisonPane {
         let cancel = bar.cancel.clone();
         bar.pending = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
-            let hits = cx.background_spawn(async move { find(&document, layout, &query, &cancel) }).await;
+            let hits = cx
+                .background_spawn(sgd_workspace::threading::caught(
+                    async move { find(&document, layout, &query, &cancel) },
+                ))
+                .await;
+            // A search that panicked does not say "No matches".
+            let hits = hits.unwrap_or_else(|error| {
+                log::error!("the search failed: {}", error.detail());
+                Matches::failed("The search failed: internal error")
+            });
             this.update(cx, |this, cx| {
                 if this.find_generation != generation {
                     return;

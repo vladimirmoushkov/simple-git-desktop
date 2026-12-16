@@ -242,7 +242,7 @@ pub trait DialogModel: EventEmitter<DialogEvent> + Sized + 'static {
                 }
             });
         });
-        let job = cx.background_spawn(read(cancel.clone()));
+        let job = cx.background_spawn(crate::threading::guarded_read(read(cancel.clone())));
         let load = cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |dialog, cx| {

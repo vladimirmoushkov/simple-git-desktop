@@ -196,7 +196,7 @@ fn an_inventory_the_engine_cannot_read_is_unsupported_with_its_reason() {
     assert!(git.cli_attempts().is_empty());
     // A `hasconfig:` include is not followed by the library the engine reads with: the open declines, with its reason.
     run(&f.path, &["remote", "add", "origin", "https://git.example.com/team/work.git"]);
-    run(&f.path, &["config", "includeIf.hasconfig:remote.*.url:*.example.com/*.path", "extra.cfg"]);
+    run(&f.path, &["config", "includeIf.hasconfig:remote.*.url:*://*.example.com/**.path", "extra.cfg"]);
     let git = native();
     let error = git.open(&f.path).expect_err("hasconfig include");
     assert!(format!("{error:#}").contains("hasconfig"), "{error:#}");

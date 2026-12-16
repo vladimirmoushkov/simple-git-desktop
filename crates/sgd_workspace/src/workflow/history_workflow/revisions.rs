@@ -34,7 +34,11 @@ impl HistoryWorkflow {
         let (git, location) = (session.git.clone(), session.location.clone());
         let read_cancel = cancel.clone();
         let task = cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { git.read_messages(&location, &ids, &read_cancel) }).await;
+            let result = cx
+                .background_spawn(crate::threading::guarded_read(async move {
+                    git.read_messages(&location, &ids, &read_cancel)
+                }))
+                .await;
             crate::latency::draw_main_soon();
             let outcome = this
                 .update(cx, |this, cx| {

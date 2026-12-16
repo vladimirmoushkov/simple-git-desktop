@@ -139,7 +139,8 @@ fn n1_every_source_of_rules_has_its_place() {
     sandbox.write(&path, ".git/info/exclude", "*.tmp\n!a/x.tmp\n");
     sandbox.write(&path, ".gitignore", "*.md\n");
     sandbox.write(&path, "a/.gitignore", "!*.md\nbuild/\n");
-    for file in ["x.log", "keep.log", "a/x.log", "a/x.tmp", "y.tmp", "r.md", "a/r.md", "a/build/f", "a/b/build/g", "z"] {
+    for file in ["x.log", "keep.log", "a/x.log", "a/x.tmp", "y.tmp", "r.md", "a/r.md", "a/build/f", "a/b/build/g", "z"]
+    {
         sandbox.write(&path, file, "new\n");
     }
     let got = assert_same(&path, "all sources of rules");
@@ -255,7 +256,8 @@ const RULES: &[&str] = &[
 ];
 
 const DIRECTORIES: &[&str] = &["", "a/", "a/b/", "logs/", "bin/", "build/", "c/", "c/d/", "a/b/logs/"];
-const NAMES: &[&str] = &["x.o", "c.txt", "d.log", "e.md", ".gitkeep", "tool.sh", "keep", "Q.LOG", "#x", "E.MD", "q.log"];
+const NAMES: &[&str] =
+    &["x.o", "c.txt", "d.log", "e.md", ".gitkeep", "tool.sh", "keep", "Q.LOG", "#x", "E.MD", "q.log"];
 
 fn rule_file(random: &mut Random) -> String {
     let mut text = String::new();
@@ -343,14 +345,28 @@ fn n1_the_entry_answers_as_check_ignore_does() {
     sandbox.write(&path, "out/new.txt", "n\n");
     sandbox.write(&path, "build/x/y.o", "o\n");
     sandbox.write(&path, "src/new.rs", "n\n");
-    let asked: Vec<String> =
-        ["out/", "out/new.txt", "out/kept.txt", "tracked.log", "other.log", "build/", "build/x/", "build/x/y.o", "src/", "src/new.rs", "missing/file.log"]
-            .map(String::from)
-            .to_vec();
+    let asked: Vec<String> = [
+        "out/",
+        "out/new.txt",
+        "out/kept.txt",
+        "tracked.log",
+        "other.log",
+        "build/",
+        "build/x/",
+        "build/x/y.o",
+        "src/",
+        "src/new.rs",
+        "missing/file.log",
+    ]
+    .map(String::from)
+    .to_vec();
     assert_ignored_same(&path, &asked, "the entry");
     let built_in = native();
     let location = built_in.open(&path).unwrap();
-    let got = built_in.paths_ignored(&location, &["out/new.txt", "tracked.log", "other.log", "src/new.rs", "../x", ".git/config", ""]);
+    let got = built_in.paths_ignored(
+        &location,
+        &["out/new.txt", "tracked.log", "other.log", "src/new.rs", "../x", ".git/config", ""],
+    );
     assert_eq!(got[0], IgnoreAnswer::Ignored);
     assert_eq!(got[1], IgnoreAnswer::NotIgnored);
     assert_eq!(got[2], IgnoreAnswer::Ignored);

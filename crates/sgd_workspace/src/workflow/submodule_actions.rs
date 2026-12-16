@@ -969,6 +969,12 @@ impl Handles {
             Some(entry) if entry.directory.as_os_str().is_empty() => {
                 Some(format!("{} is no longer in the index", entry.name()))
             }
+            // Removing deletes its files: "not read" must not pass for "nothing inside" (the scan reads each
+            // initialized submodule behind the status, and a read that failed leaves no count).
+            Some(entry) if entry.is_initialized() && self.inside_count(&entry, cx).is_none() => Some(format!(
+                "What changed inside {} is not read yet, and removing it discards that. Refresh (F5) and try again.",
+                entry.name()
+            )),
             Some(_) => None,
         })
     }

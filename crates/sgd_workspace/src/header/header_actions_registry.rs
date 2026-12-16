@@ -204,11 +204,12 @@ impl HeaderActions {
                 }
                 let git = actions.workspace.read(cx).git();
                 let clock = actions.clock(cx);
-                Ok((git, actions.operations.clone(), actions.settings.clone(), actions.hooks.clone(), clock))
+                let flow = actions.sign_in_flow(&git);
+                Ok((git, actions.operations.clone(), actions.settings.clone(), actions.hooks.clone(), clock, flow))
             }) else {
                 return Ok(false);
             };
-            let (git, operations, settings, hooks, clock) = prepared?;
+            let (git, operations, settings, hooks, clock, flow) = prepared?;
             let name = destination.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let text = format!("Cloning {name}…");
             let started = operations.update(cx, |tracker, cx| {
@@ -256,50 +257,69 @@ impl HeaderActions {
             };
             let may_prompt = hooks.may_prompt(authentication.as_ref(), Some(&url));
             let operation_cancel = started.cancel().clone();
-            let work = {
-                let (url, destination, authentication, phase, started) =
-                    (url.clone(), destination.clone(), authentication.clone(), phase.clone(), started.clone());
-                cx.background_spawn(async move {
-                    let mirror: crate::settings::Mirror = Arc::new(move |shown: &str| {
-                        *phase.lock().expect("the phase is not poisoned") = Some(shown.to_string())
-                    });
-                    let progress = GitOperationProgress::new(
-                        &*clock,
-                        started,
-                        &text_of(&destination),
-                        true,
-                        may_prompt,
-                        Some(mirror),
-                    );
-                    let location = git.clone_repository_with_progress(
-                        &url,
-                        &destination,
-                        Some(&|value| progress.report(value)),
-                        &operation_cancel,
-                        authentication.as_ref(),
-                    )?;
-                    // R32: a chosen authentication is saved for origin (or the first remote).
-                    let remote = match &authentication {
-                        Some(authentication) if authentication.kind != GitAuthenticationKind::GitDefaults => {
-                            let remotes = git.list_remotes(&location).unwrap_or_default();
-                            let remote = if remotes.iter().any(|remote| remote == "origin") {
-                                Some("origin".to_string())
-                            } else {
-                                remotes.first().cloned()
-                            };
-                            remote.map(|remote| {
-                                (
-                                    location.common_directory.to_string_lossy().into_owned(),
-                                    remote,
-                                    authentication.clone(),
-                                )
-                            })
-                        }
-                        _ => None,
-                    };
-                    anyhow::Ok(remote)
-                })
+            // A question of the network engine (an unknown server, a passphrase, a sign-in, the Windows account, an
+            // untrusted certificate) opens its dialog over the Clone dialog and the clone runs again with the answer.
+            // Cancel in that dialog ends the clone as cancelled.
+            let still_valid = {
+                let dialog = dialog.clone();
+                move |cx: &mut gpui::AsyncApp| {
+                    dialog.update(cx, |dialog, _| !dialog.dialog().is_closed()).unwrap_or(false)
+                }
             };
+            let work = flow.run(&operation_cancel, &still_valid, cx, async |cx| {
+                let (git, url, destination, authentication, phase, started, clock, operation_cancel) = (
+                    git.clone(),
+                    url.clone(),
+                    destination.clone(),
+                    authentication.clone(),
+                    phase.clone(),
+                    started.clone(),
+                    clock.clone(),
+                    operation_cancel.clone(),
+                );
+                cx.background_executor()
+                    .spawn(async move {
+                        let mirror: crate::settings::Mirror = Arc::new(move |shown: &str| {
+                            *phase.lock().expect("the phase is not poisoned") = Some(shown.to_string())
+                        });
+                        let progress = GitOperationProgress::new(
+                            &*clock,
+                            started,
+                            &text_of(&destination),
+                            true,
+                            may_prompt,
+                            Some(mirror),
+                        );
+                        let location = git.clone_repository_with_progress(
+                            &url,
+                            &destination,
+                            Some(&|value| progress.report(value)),
+                            &operation_cancel,
+                            authentication.as_ref(),
+                        )?;
+                        // R32: a chosen authentication is saved for origin (or the first remote).
+                        let remote = match &authentication {
+                            Some(authentication) if authentication.kind != GitAuthenticationKind::GitDefaults => {
+                                let remotes = git.list_remotes(&location).unwrap_or_default();
+                                let remote = if remotes.iter().any(|remote| remote == "origin") {
+                                    Some("origin".to_string())
+                                } else {
+                                    remotes.first().cloned()
+                                };
+                                remote.map(|remote| {
+                                    (
+                                        location.common_directory.to_string_lossy().into_owned(),
+                                        remote,
+                                        authentication.clone(),
+                                    )
+                                })
+                            }
+                            _ => None,
+                        };
+                        anyhow::Ok(remote)
+                    })
+                    .await
+            });
             let result = work.await;
             running.store(false, Ordering::SeqCst);
             drop(ticker);
@@ -319,6 +339,12 @@ impl HeaderActions {
                     operations.update(cx, |tracker, cx| {
                         tracker.complete(id, Some("Repository cloned".into()), Vec::new(), cx)
                     });
+                    // A sign-in that could not be saved is said once, beside the result.
+                    if let Some(warning) = flow.take_warnings().into_iter().next() {
+                        operations.update(cx, |tracker, cx| {
+                            tracker.show_notice(Some(format!("Repository cloned. {warning}").into()), Vec::new(), cx)
+                        });
+                    }
                     dialog.update(cx, |dialog, _| {
                         dialog.cloned_path = Some(destination.to_string_lossy().into_owned())
                     })?;

@@ -737,6 +737,42 @@ fn the_settings_commands_are_registered_with_their_labels(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_trust_removal_is_applied_on_save_and_dropped_on_cancel(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |settings| {
+        settings.approve_windows_sign_in("tfs.example.com");
+        settings.trust_server("git.example.com", 8443, "AB:CD");
+        settings.trust_server("other.example.com", 443, "EF:01");
+    });
+    rig.start(cx, None);
+    // Cancel keeps both removals unapplied.
+    assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
+    let settings = rig.dialog::<SettingsDialog>(cx);
+    let rows = settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx));
+    assert_eq!(
+        rows.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(),
+        ["tfs.example.com", "git.example.com:8443", "other.example.com"]
+    );
+    settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[0], cx));
+    settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[1], cx));
+    assert_eq!(settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx).len()), 1);
+    rig.cancel(cx, &settings);
+    let kept = rig.current_settings(cx);
+    assert_eq!(kept.windows_sign_in_hosts, ["tfs.example.com"]);
+    assert_eq!(kept.trusted_servers.len(), 2);
+    // Save applies them, and the one not removed stays.
+    assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
+    let settings = rig.dialog::<SettingsDialog>(cx);
+    let rows = settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx));
+    settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[0], cx));
+    settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[1], cx));
+    rig.accept(cx, &settings);
+    let saved = rig.current_settings(cx);
+    assert!(saved.windows_sign_in_hosts.is_empty());
+    assert_eq!(saved.trusted_servers.len(), 1);
+    assert_eq!(saved.trusted_servers[0].host, "other.example.com");
+}
+
+#[gpui::test]
 fn the_editor_chosen_in_settings_opens_files_else_the_default(cx: &mut TestAppContext) {
     let rig = Rig::new(cx, |_| {});
     let default = cx.update(|cx| rig.feature.open_in_editor("a.txt", cx));
@@ -923,7 +959,6 @@ fn the_clone_dialog_has_authentication_fields_and_refuses_a_mode_that_does_not_f
             "Repository URL",
             "Destination folder",
             "Authentication",
-            "SSH client",
             "Private key file",
             "Speed up Git for this repository"
         ]
@@ -935,7 +970,7 @@ fn the_clone_dialog_has_authentication_fields_and_refuses_a_mode_that_does_not_f
             .map(|(id, _)| id)
             .unwrap()
     });
-    // HTTPS · Git Credential Manager for a local path: refused before Git runs.
+    // HTTPS with an account name for a local path: refused before anything runs.
     dialog.update(cx, |dialog, cx| {
         sgd_workspace::dialogs::form::edit(dialog, cx, |form| form.select(mode, Some("1")));
     });
@@ -947,7 +982,7 @@ fn the_clone_dialog_has_authentication_fields_and_refuses_a_mode_that_does_not_f
     set_text(cx, &dialog, destination, &text_of(&parent.join("never")));
     rig.accept(cx, &dialog);
     let error = dialog.read_with(cx, |d, _| d.dialog().error.clone());
-    assert_eq!(error.as_deref(), Some("Choose an HTTPS URL for Git Credential Manager."));
+    assert_eq!(error.as_deref(), Some("Choose an HTTPS URL to sign in with an account name."));
     assert!(!parent.join("never").exists());
     rig.cancel(cx, &dialog);
 }

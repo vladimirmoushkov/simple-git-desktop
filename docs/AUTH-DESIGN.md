@@ -14,15 +14,18 @@ The repository pencil opens one dialog for the alias, repository commit identity
 
 ## Remote authentication
 
+The built-in engine runs no SSH client program, no Plink and no Git Credential Manager: it speaks HTTPS and SSH itself through libgit2 and reads and writes the system's credential store itself. A remote has one of four modes.
+
 | Choice | How it runs |
 |---|---|
-| Git defaults | Use the installed Git configuration and its configured credential or SSH helpers. |
-| HTTPS | Use the Git Credential Manager helper. The remote can have an account name. GCM handles browser sign-in and Windows credential storage. |
-| OpenSSH private key | Select the installed SSH client and an existing key file. Use that identity for the selected remote. An agent can provide an unlocked key. |
-| OpenSSH agent or security key | Use the selected OpenSSH client with its configured agent, host aliases and security-key identities. |
-| PuTTY Pageant or YubiKey | Use Plink with Pageant for authentication, including an already configured PIV-backed identity. |
+| Automatic | The engine reads the user's SSH configuration, tries the SSH agent and the default keys, and uses the sign-in saved for the server. It asks when it needs something. |
+| HTTPS, account name | The remote's account name is the user name of the URL. The password or token is asked for once and can be saved in the system's credential store. |
+| SSH, private key file | Uses this key only. A passphrase is asked for if the key has one and kept in memory for the session. |
+| SSH, agent | Uses the keys of the running agent: the OpenSSH agent, Pageant on Windows, or the agent `SSH_AUTH_SOCK` names. A saved Pageant choice reads as this mode. |
 
-Persist the authentication choice and local paths per repository and remote. Apply it only to the Git process for that remote. Keep keys, passphrases, PINs and tokens with Git Credential Manager, OpenSSH or Pageant. Keep normal host-key verification. Expose the choices for clone and remote checks as well as fetch, pull, push and a confirmed remote rewrite. [Git SSH environment](https://git-scm.com/docs/git#Documentation/git.txt-codeGITSSHCOMMANDcode) · [GCM credential stores](https://github.com/git-ecosystem/git-credential-manager/blob/main/docs/credstores.md) · [Windows OpenSSH key management](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement)
+Persist the mode and the key path per repository and remote. Keys, passphrases and tokens are never persisted by the app: a token goes only to the system's credential store, and only when the person ticks Save. Keep normal host-key verification: an unknown server asks first (Trust and continue, Cancel focused by default), a changed key has no way on, and a trusted certificate is remembered by host, port and fingerprint. The decisions that outlive a session (Windows account approvals, trusted certificates) are kept in the settings file and can be removed in Settings. Every question is a dialog over the operation that asked it (`docs/DESIGN.md`, Dialogs, "Sign-in dialogs"); Cancel ends the operation as cancelled and nothing is retried on its own.
+
+What this build cannot do yet, and says: save a sign-in where the engine cannot write the credential store (the Sign in button is off, with its reason), forget a saved sign-in (waits for the store's writer), and restore a trusted certificate to the engine after a restart (the engine takes it again from the settings once it has a way to name host and port).
 
 ## Initial comparison and verification
 

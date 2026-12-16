@@ -238,17 +238,7 @@ Not ported:
 
 ## AuthenticationSimulationTests (Workspace tests, `AuthenticationSimulationTests.cs`)
 
-| C# test | Rust test |
-| --- | --- |
-| `Git_defaults_adds_nothing` | `sgd_workspace/tests/authentication_simulation.rs::git_defaults_adds_nothing` |
-| `Gcm_mode_resets_helpers_and_uses_the_manager_only_for_that_command` | `sgd_workspace/tests/authentication_simulation.rs::gcm_mode_resets_helpers_and_uses_the_manager_only_for_that_command` |
-| `Key_mode_reaches_git_as_ssh_command_with_identities_only` | `sgd_workspace/tests/authentication_simulation.rs::key_mode_reaches_git_as_ssh_command_with_identities_only` |
-| `Agent_mode_passes_only_the_client` | `sgd_workspace/tests/authentication_simulation.rs::agent_mode_passes_only_the_client` |
-| `Pageant_mode_uses_plink_batch_on_windows` | `sgd_workspace/tests/authentication_simulation.rs::pageant_mode_uses_plink_batch_on_windows` |
-| `Real_git_runs_the_chosen_client_with_the_key_and_keeps_host_key_checks` | `sgd_workspace/tests/authentication_simulation.rs::real_git_runs_the_chosen_client_with_the_key_and_keeps_host_key_checks` |
-| `Real_git_agent_mode_keeps_the_inherited_agent_socket` | `sgd_workspace/tests/authentication_simulation.rs::real_git_agent_mode_keeps_the_inherited_agent_socket` |
-| `Real_git_runs_plink_with_pageant_flags_and_the_plink_port_option` | `sgd_workspace/tests/authentication_simulation.rs::real_git_runs_plink_with_pageant_flags_and_the_plink_port_option` |
-| `The_https_account_is_the_url_user_name_and_no_password_is_stored` | `sgd_workspace/tests/authentication_simulation.rs::the_https_account_is_the_url_user_name_and_no_password_is_stored` |
+Not ported any more: they drove a command Git with a fake `ssh` or `plink` and a `GIT_SSH_COMMAND`. The built-in engine runs no SSH client program; its modes are tested in `settings/authentication_tests.rs`, the sign-in flow in `signin/tests.rs`.
 
 ## AuthenticationTests (Workspace tests, `AuthenticationTests.cs`)
 

@@ -329,6 +329,7 @@ impl WindowsAccountDialog {
     pub fn new(prompt: WindowsAccountPrompt) -> Self {
         let mut state = DialogState::new(format!("Sign in to {} with your Windows account?", prompt.host));
         state.primary_text = "Sign in".into();
+        state.initial_focus_cancel = true;
         state.width = 480.0;
         Self { state, prompt }
     }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Remote operations ask when they need something instead of failing: an unknown SSH server (trust it or cancel), a key's passphrase, a user name and password or token, the Windows account for a server that asks for it, and an untrusted certificate. A dialog opens over the clone, fetch, pull, push or connection check, the operation runs again with your answer, and Cancel ends it as cancelled. A changed SSH host key is explained and cannot be accepted. Secrets are typed into a masked field that offers no copy, undo or reveal, is cleared when the dialog closes, and is never written to the settings, the logs or the accessibility tree.
+- Settings lists the servers you approved for your Windows account and the certificates you trusted, with Remove.
+
 ### Fixed
 
 - The comparison reads attributes exactly as Git does, for every attributes file: quoted patterns (`"my file.txt" -diff`) are understood, lines Git ignores (a leading `!`, a trailing `# note`) are ignored, `!diff` in a repository file stops the same attribute from your `core.attributesFile`, and the XDG attributes file is not read when `core.attributesFile` is set. A user attributes file with `* text=auto` no longer stops unstaged and untracked comparisons.
@@ -10,6 +15,7 @@
 
 ### Changed
 
+- Remote authentication has four modes everywhere: Automatic, HTTPS with an account name, SSH with a private key file, and SSH with an agent (OpenSSH or Pageant). There is no SSH client or Plink path any more; a saved Pageant choice shows as the agent mode. GitHub accounts signs in with a user name and a personal access token, saved in the system's credential store where the engine can write it.
 - The comparison of a file is read without a Git program wherever the built-in engine can show exactly what Git shows: staged, unstaged, untracked and conflicted files, commits (the root, either parent of a merge) and stashes, with renamed files (empty ones too) paired as Git pairs them, full context and ignoring white space. Line endings are converted as Git converts them (`core.autocrlf`, `text`, `eol`) before the comparison. Text up to 4 MiB per side, binary files of any size, a submodule's pointer, and text that is not UTF-8 (shown with replacement characters; Export patch writes Git's exact bytes) are all answered. Only the attributes that change a diff matter (`-diff`, `binary`, a `diff` driver, and for a working file the conversion ones), so an attribute such as `export-ignore` or `linguist-vendored` no longer stops a comparison. What the engine does not reproduce says why instead of showing an empty comparison: a text file over 4 MiB, a name Git writes in quotes, a lone carriage return, a type change, an intent-to-add file, a split or sparse index, an incremental multi-pack index, alternates, a filter such as Git LFS on a working file, and a diff driver or a `core.bigFileThreshold` that changes the output. A file that is locked or being written by another program is reported as busy, not as unsupported.
 - The app reads repositories with its own built-in Git engine. It no longer looks for a Git installation: the Settings "Git executable" field, the "Git is required" panel on the Welcome view, Get Git and Check again are gone, and Settings shows the engine instead. A Git path saved by an earlier version is kept in the settings file and not used.
 - What the app cannot do yet fails with a message that names the operation and the reason, for example "Simple Git Desktop can't read the status yet: …". It is never shown as a clean checkout.

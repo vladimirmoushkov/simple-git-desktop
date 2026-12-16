@@ -44,7 +44,7 @@ use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
-use crate::signin::{CheckoutChanged, SignInEngine, SignInFlow, adapter};
+use crate::signin::{CheckoutChanged, SignInEngines, SignInFlow, adapter};
 use crate::threading::Clock;
 use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 
@@ -117,9 +117,6 @@ pub struct HeaderActions {
     pub(super) sign_in_engine: SignInEngines,
     _subscription: gpui::Subscription,
 }
-
-/// Hands out the sign-in side of the engine of a `Git`.
-pub type SignInEngines = Rc<dyn Fn(&Git) -> Arc<dyn SignInEngine>>;
 
 /// The enable rules of the header's commands. It reads the workspace, the operation tracker and the sync state only, so
 /// a command's `when` closure can use it while the registry is leased.

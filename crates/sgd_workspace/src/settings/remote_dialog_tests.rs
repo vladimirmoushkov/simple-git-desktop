@@ -18,8 +18,9 @@ use crate::dialogs::{ConfirmationDialog, DialogActions as _, DialogDefault, Dial
 use crate::platform::OsFamily;
 use crate::platform::ToolDiscovery;
 use crate::platform::fake_probe::FakeProbe;
+use crate::secret::Secret;
+use crate::signin::CredentialsDialog;
 
-const WIN_SSH: &str = r"C:\Windows\System32\OpenSSH\ssh.exe";
 const WIN_KEY: &str = r"C:\Users\alex\.ssh\id_ed25519";
 
 fn fields_with(probe: FakeProbe, host: &TestHost, cx: &mut TestAppContext) -> Entity<AuthenticationFields> {
@@ -29,30 +30,26 @@ fn fields_with(probe: FakeProbe, host: &TestHost, cx: &mut TestAppContext) -> En
 }
 
 fn windows_probe() -> FakeProbe {
-    FakeProbe::new(OsFamily::Windows).with_files([WIN_SSH, WIN_KEY]).with_pipes(["openssh-ssh-agent"])
+    FakeProbe::new(OsFamily::Windows).with_files([WIN_KEY]).with_pipes(["openssh-ssh-agent"])
 }
 
 // ---------------------------------------------------------------------- authentication fields
 
 #[gpui::test]
-async fn choosing_the_agent_fills_the_client_and_describes_the_agent(cx: &mut TestAppContext) {
+async fn choosing_the_agent_needs_no_client_and_no_key(cx: &mut TestAppContext) {
     let host = TestHost::new(cx);
     let fields = fields_with(windows_probe(), &host, cx);
     fields.update(cx, |fields, cx| fields.set_mode(AuthenticationMode::OPEN_SSH_AGENT, cx));
     cx.run_until_parked();
     fields.read_with(cx, |fields, _| {
-        assert_eq!(fields.client_path(), WIN_SSH);
-        assert!(fields.show_client() && !fields.show_key());
-        assert_eq!(fields.client_label(), "SSH client");
+        assert!(!fields.show_key());
         assert!(fields.detection_ok());
-        assert_eq!(fields.detection_text(), Some("The Windows OpenSSH Authentication Agent service is running."));
+        assert!(
+            fields.detection_text().unwrap().contains("The Windows OpenSSH Authentication Agent service is running.")
+        );
         assert_eq!(
             fields.value(),
-            Some(GitAuthentication {
-                kind: GitAuthenticationKind::OpenSshAgent,
-                client_path: Some(WIN_SSH.into()),
-                key_path: None
-            })
+            Some(GitAuthentication { kind: GitAuthenticationKind::OpenSshAgent, client_path: None, key_path: None })
         );
     });
 }
@@ -84,14 +81,14 @@ async fn a_saved_mode_is_shown_without_changing_it_and_the_url_must_fit(cx: &mut
     let fields = fields_with(windows_probe(), &host, cx);
     let saved = GitAuthentication {
         kind: GitAuthenticationKind::OpenSshKey,
-        client_path: Some(r"C:\kept\ssh.exe".into()),
+        client_path: None,
         key_path: Some(r"C:\kept\id".into()),
     };
     fields.update(cx, |fields, cx| fields.set_value(Some(&saved), cx));
     cx.run_until_parked();
     fields.read_with(cx, |fields, _| {
         assert_eq!(fields.mode(), AuthenticationMode::OPEN_SSH_KEY);
-        assert_eq!(fields.client_path(), r"C:\kept\ssh.exe"); // nothing auto-filled over a saved value
+        assert_eq!(fields.key_path(), r"C:\kept\id"); // nothing auto-filled over a saved value
         assert_eq!(fields.value(), Some(saved.clone()));
     });
 
@@ -102,7 +99,7 @@ async fn a_saved_mode_is_shown_without_changing_it_and_the_url_must_fit(cx: &mut
     });
     assert_eq!(
         fields.read_with(cx, |fields, _| fields.validation_error()).as_deref(),
-        Some("Choose an HTTPS URL for Git Credential Manager.")
+        Some("Choose an HTTPS URL to sign in with an account name.")
     );
     fields.update(cx, |fields, cx| fields.set_url("https://github.com/a/b.git", cx));
     fields.read_with(cx, |fields, _| {
@@ -148,46 +145,40 @@ async fn check_resolves_to_the_first_problem_for_the_url(cx: &mut TestAppContext
 // ---------------------------------------------------------------------- GitHub accounts
 
 struct FakeAccounts {
-    version: Mutex<Result<String, String>>,
     accounts: Mutex<Vec<String>>,
-    signing_in: Mutex<Result<Option<String>, ()>>,
+    can_save: Mutex<bool>,
+    /// What `sign_in` was given: the user name and the length of the secret (never its text).
+    signed_in: Mutex<Vec<(String, usize)>>,
     forgotten: Mutex<Vec<String>>,
 }
 
 impl FakeAccounts {
     fn new(accounts: &[&str]) -> Arc<Self> {
         Arc::new(Self {
-            version: Mutex::new(Ok("2.6.1 (fake)".into())),
             accounts: Mutex::new(accounts.iter().map(ToString::to_string).collect()),
-            signing_in: Mutex::new(Ok(None)),
+            can_save: Mutex::new(true),
+            signed_in: Mutex::new(Vec::new()),
             forgotten: Mutex::new(Vec::new()),
         })
     }
 }
 
 impl GitHubAccounts for FakeAccounts {
-    fn version(&self, _cancel: &Cancel) -> anyhow::Result<String> {
-        self.version.lock().unwrap().clone().map_err(|message| anyhow::Error::new(GitError { message, exit_code: 1 }))
-    }
-
     fn list(&self, _cancel: &Cancel) -> anyhow::Result<Vec<String>> {
         Ok(self.accounts.lock().unwrap().clone())
     }
 
-    fn sign_in(&self, cancel: &Cancel) -> anyhow::Result<()> {
-        match self.signing_in.lock().unwrap().clone() {
-            Ok(added) => {
-                if let Some(added) = added {
-                    self.accounts.lock().unwrap().push(added);
-                }
-                Ok(())
-            }
-            // The user pressed Cancel while the browser was open.
-            Err(()) => {
-                cancel.cancel();
-                Err(anyhow::Error::new(sgd_core::Cancelled))
-            }
+    fn can_save(&self) -> bool {
+        *self.can_save.lock().unwrap()
+    }
+
+    fn sign_in(&self, username: &str, token: &Secret) -> anyhow::Result<()> {
+        if !self.can_save() {
+            return Err(anyhow::Error::new(GitError { message: "The store cannot be written.".into(), exit_code: 1 }));
         }
+        self.signed_in.lock().unwrap().push((username.to_string(), token.len()));
+        self.accounts.lock().unwrap().push(username.to_string());
+        Ok(())
     }
 
     fn forget(&self, account: &str) -> anyhow::Result<()> {
@@ -221,7 +212,6 @@ async fn the_accounts_dialog_lists_the_saved_accounts(cx: &mut TestAppContext) {
         assert_eq!(dialog.selected_account(), Some("alex"));
         assert_eq!(dialog.status(), "2 saved GitHub accounts");
         assert!(!dialog.status_is_error());
-        assert!(dialog.manager_path().unwrap().starts_with("Git Credential Manager 2.6.1"));
         assert!(dialog.can_sign_in() && dialog.can_forget());
         assert_eq!(dialog.dialog().title.to_string(), "GitHub accounts");
         assert!(!dialog.dialog().has_cancel());
@@ -231,41 +221,53 @@ async fn the_accounts_dialog_lists_the_saved_accounts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn a_missing_credential_manager_is_said_and_nothing_can_be_done(cx: &mut TestAppContext) {
+async fn a_store_that_cannot_be_written_says_why_and_offers_no_sign_in(cx: &mut TestAppContext) {
     let host = TestHost::new(cx);
-    let fake = FakeAccounts::new(&[]);
-    *fake.version.lock().unwrap() = Err("git: 'credential-manager' is not a git command.".into());
+    let fake = FakeAccounts::new(&["alex"]);
+    *fake.can_save.lock().unwrap() = false;
     let (dialog, shown) = open_accounts(&host, &fake, cx);
     dialog.read_with(cx, |dialog, _| {
-        assert!(!dialog.is_available());
-        assert!(dialog.status_is_error());
-        assert!(dialog.status().starts_with("Git Credential Manager was not found."), "{}", dialog.status());
-        assert!(!dialog.can_sign_in() && !dialog.can_forget());
+        assert!(dialog.is_available());
+        assert!(!dialog.can_sign_in());
+        assert!(dialog.sign_in_tooltip().starts_with("This build cannot save sign-ins yet."));
+        assert!(dialog.can_forget());
     });
     cx.update(|cx| dialog.accept(cx));
     assert!(shown.await);
 }
 
 #[gpui::test]
-async fn signing_in_is_a_tracked_operation_that_ends_with_a_notice_and_a_fresh_list(cx: &mut TestAppContext) {
+async fn signing_in_asks_in_the_sign_in_dialog_and_ends_with_a_notice_and_a_fresh_list(cx: &mut TestAppContext) {
     let host = TestHost::new(cx);
     let fake = FakeAccounts::new(&["alex"]);
     let (dialog, shown) = open_accounts(&host, &fake, cx);
-    *fake.signing_in.lock().unwrap() = Ok(Some("alex-new".into()));
-    dialog.update(cx, |dialog, cx| dialog.sign_in(cx));
+    let signing_in = cx.update(|cx| GitHubAccountsDialog::sign_in(&dialog, cx));
+    cx.run_until_parked();
+    let credentials = current_is::<CredentialsDialog>(&host, cx).expect("the sign-in dialog is shown over this one");
+    credentials.update(cx, |credentials, _| {
+        assert!(credentials.is_github() && credentials.can_save());
+        credentials.set_username("alex-new");
+        credentials.set_secret(Secret::from_text("ghp_not_a_real_token"));
+    });
+    cx.update(|cx| credentials.accept(cx));
+    signing_in.await;
     cx.run_until_parked();
     assert_eq!(host.notice(cx).as_deref(), Some("Signed in to GitHub"));
     dialog.read_with(cx, |dialog, _| {
         assert_eq!(dialog.accounts(), ["alex", "alex-new"]);
-        assert!(!dialog.is_working() && !dialog.is_signing_in());
+        assert!(!dialog.is_working());
     });
+    assert_eq!(*fake.signed_in.lock().unwrap(), [("alex-new".to_string(), "ghp_not_a_real_token".len())]);
     assert!(!host.host.operations.read_with(cx, |tracker, _| tracker.is_busy()));
 
-    // The user cancels the browser sign-in: the dialog says so and the tracker shows no error.
-    *fake.signing_in.lock().unwrap() = Err(());
-    dialog.update(cx, |dialog, cx| dialog.sign_in(cx));
+    // Cancel in the sign-in dialog signs nothing in and shows no error.
+    let signing_in = cx.update(|cx| GitHubAccountsDialog::sign_in(&dialog, cx));
     cx.run_until_parked();
-    assert_eq!(dialog.read_with(cx, |dialog, _| dialog.status().to_string()), "Cancelled");
+    let credentials = current_is::<CredentialsDialog>(&host, cx).expect("the sign-in dialog is shown again");
+    cx.update(|cx| credentials.cancel(cx));
+    signing_in.await;
+    cx.run_until_parked();
+    assert_eq!(fake.signed_in.lock().unwrap().len(), 1);
     assert!(!host.host.operations.read_with(cx, |tracker, _| tracker.has_error()));
     cx.update(|cx| dialog.accept(cx));
     assert!(shown.await);

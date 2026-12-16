@@ -252,6 +252,7 @@ async fn the_windows_account_and_a_certificate_are_asked_once_and_applied(cx: &m
     let model = account.downcast::<WindowsAccountDialog>().unwrap();
     model.read_with(cx, |dialog, _| {
         assert_eq!(dialog.dialog().title.as_ref(), "Sign in to tfs.example.com with your Windows account?");
+        assert!(dialog.dialog().initial_focus_cancel, "Cancel has the initial focus");
     });
     cx.update(|cx| account.accept(cx));
     let certificate = h.current(cx);

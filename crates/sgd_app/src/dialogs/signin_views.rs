@@ -11,7 +11,7 @@
 //! field is cleared. No secret is a `String` on the way.
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use sgd_workspace::dialogs::{DialogActions, DialogModel as _};
@@ -306,6 +306,9 @@ impl Render for CredentialsView {
                 window,
                 cx,
             )))
+            .children((!can_save).then(|| {
+                muted("nosave", "This build cannot save a sign-in yet, so you are asked again next time.", &palette)
+            }))
             .children(can_save.then(|| {
                 CheckBox::new("signin-save", save_label, save)
                     .focus(&self.save)

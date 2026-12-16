@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use gpui::{App, AsyncApp, Context, Entity, EventEmitter, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Task, WeakEntity};
 use sgd_core::{Cancel, is_cancelled};
 
 use super::SettingsHost;

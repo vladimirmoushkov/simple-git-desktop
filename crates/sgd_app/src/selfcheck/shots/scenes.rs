@@ -139,6 +139,14 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 "rewrite-remote",
                 "switch",
                 "stash",
+                "signin-credentials",
+                "signin-credentials-rejected",
+                "signin-credentials-long",
+                "signin-passphrase",
+                "signin-unknown-host",
+                "signin-host-key-changed",
+                "signin-windows-account",
+                "signin-certificate",
             ] {
                 scenes.push(dialog(name));
             }
@@ -216,6 +224,16 @@ pub fn of_area(area: &str) -> Vec<Scene> {
             command("settings", settings::OPEN_SETTINGS),
             scene(
                 "about",
+                vec![
+                    Step::Command(settings::OPEN_SETTINGS),
+                    Step::Wait(300),
+                    Step::Keys("tab tab tab tab tab tab tab tab tab tab"),
+                    Step::Shot(""),
+                ],
+            ),
+            // Seeded by `render` with two approvals and a trusted certificate (disposable settings).
+            scene(
+                "trust",
                 vec![
                     Step::Command(settings::OPEN_SETTINGS),
                     Step::Wait(300),

@@ -83,14 +83,12 @@ impl Render for AuthenticationView {
             .has_detection()
             .then(|| (fields.detection_ok(), fields.detection_text().unwrap_or_default().to_string()));
         self.mode.update(cx, |dropdown, cx| dropdown.sync(&items, Some(&mode_key), enabled, cx));
-        for (input, text) in [(&self.key, &key_text)] {
-            input.update(cx, |input, cx| {
-                input.sync_text(text, cx);
-                if input.is_disabled() == enabled {
-                    input.set_disabled(!enabled, cx);
-                }
-            });
-        }
+        self.key.update(cx, |input, cx| {
+            input.sync_text(&key_text, cx);
+            if input.is_disabled() == enabled {
+                input.set_disabled(!enabled, cx);
+            }
+        });
         let view = cx.entity().downgrade();
         let path_row = |label: &'static str,
                         input: &Entity<TextInput>,

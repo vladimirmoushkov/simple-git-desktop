@@ -29,6 +29,9 @@ pub use engine::SignInEngine;
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::{Applied, FakeEngine, FakeRequest};
 pub use flow::{CheckoutChanged, MAX_PROMPTS, SignInFlow};
+
+/// Hands out the sign-in side of the engine of a `Git` (tests and renders hand out a fake).
+pub type SignInEngines = std::rc::Rc<dyn Fn(&sgd_core::Git) -> std::sync::Arc<dyn SignInEngine>>;
 pub use request::{
     CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, PassphrasePrompt,
     SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,

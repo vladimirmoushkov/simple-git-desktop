@@ -187,6 +187,18 @@ async fn render(
     cx.update(|cx| cx.set_global(if dark { Palette::dark() } else { Palette::light() }));
     let mut settings = SettingsStore::new(SettingsLocation::resolve());
     settings.load();
+    if scene.name == "trust" {
+        // The Settings render of the trust section: approvals and a certificate, written to the disposable settings.
+        settings.update(|settings| {
+            settings.approve_windows_sign_in("tfs.internal.example.com");
+            settings.approve_windows_sign_in("git.corp.example.com");
+            settings.trust_server(
+                "git.internal.example.com",
+                8443,
+                "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89",
+            );
+        });
+    }
     let chrome = crate::views::title_bar::chrome::Chrome::current();
     let bounds = Bounds { origin: point(px(0.), px(0.)), size: size(px(width), px(height)) };
     let options = WindowOptions {

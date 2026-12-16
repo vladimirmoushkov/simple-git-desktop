@@ -800,4 +800,98 @@ mod tests {
         }
         assert_eq!(seen.len(), 3);
     }
+    // ------------------------------------------------------------------------------------ the sign-in dialogs
+
+    fn show_signin<M: sgd_workspace::dialogs::DialogModel + 'static>(
+        fixture: &mut Fixture,
+        make: impl FnOnce() -> M,
+    ) -> (Entity<M>, sgd_workspace::dialogs::Completion) {
+        let dialog = fixture.cx.new(|_| make());
+        let service = fixture.service.clone();
+        let shown = dialog.clone();
+        let completion = fixture.cx.update(move |_, cx| service.update(cx, |service, cx| service.show(shown, cx)));
+        fixture.cx.run_until_parked();
+        (dialog, completion)
+    }
+
+    fn github_credentials() -> sgd_workspace::signin::CredentialsDialog {
+        sgd_workspace::signin::CredentialsDialog::new(
+            sgd_workspace::signin::CredentialsPrompt {
+                url: "https://github.com/example/orchard.git".into(),
+                host: "github.com".into(),
+                username: None,
+                reason: sgd_workspace::signin::CredentialsReason::NothingStored,
+            },
+            true,
+            sgd_workspace::platform::OsInfo::current(),
+        )
+    }
+
+    /// The token a test types: if any node of the accessibility tree mentions it, the field leaks.
+    const TOKEN: &str = "ghp_not_a_real_token_0123456789";
+
+    #[sgd_selfcheck_macros::view_test]
+    fn the_sign_in_dialog_takes_the_secret_by_typing_and_no_text_of_it_reaches_the_tree(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let (dialog, completion) = show_signin(&mut f, github_credentials);
+        let result = done(f.cx, completion);
+        // Focus starts in the user name, then the secret field takes the token.
+        f.cx.simulate_input("alex-example");
+        f.cx.simulate_keystrokes("tab");
+        f.cx.simulate_input(TOKEN);
+        let tree = A11yTree::of(f.cx);
+        let secret = tree.expect(Role::PasswordInput, "Password or token");
+        assert!(secret.value.is_none(), "a screen reader gets no value of the secret field");
+        for node in tree.nodes() {
+            for text in
+                [node.label.as_deref(), node.value.as_deref(), node.description.as_deref()].into_iter().flatten()
+            {
+                assert!(!text.contains(TOKEN) && !text.contains("ghp_"), "{text:?} shows the secret");
+            }
+        }
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert_eq!(result.get(), Some(true));
+        let (username, secret, _) = dialog.update(f.cx, |dialog, _| dialog.take_answer());
+        assert_eq!((username.as_str(), secret.expose()), ("alex-example", TOKEN));
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn the_sign_in_dialog_cannot_be_accepted_without_a_secret_and_escape_cancels(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let (dialog, completion) = show_signin(&mut f, github_credentials);
+        let result = done(f.cx, completion);
+        f.cx.simulate_input("alex-example");
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert!(f.host.read_with(f.cx, |host, _| host.shown().is_some()), "Enter with no secret does nothing");
+        f.cx.simulate_keystrokes("escape");
+        f.cx.run_until_parked();
+        assert_eq!(result.get(), Some(false));
+        // Closing wipes what was typed: the dialog hands out nothing.
+        let (_, secret, _) = dialog.update(f.cx, |dialog, _| dialog.take_answer());
+        assert!(secret.is_empty());
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_question_about_trust_starts_on_cancel_so_enter_trusts_nothing(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let (_, completion) = show_signin(&mut f, || {
+            sgd_workspace::signin::UnknownHostDialog::new(sgd_workspace::signin::UnknownHostPrompt {
+                host: "git.example.com".into(),
+                port: 22,
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "SHA256:abc".into(),
+                known_key_types: Vec::new(),
+                known_hosts_file: std::path::PathBuf::from("known_hosts"),
+                token: sgd_workspace::signin::EngineToken::none(),
+            })
+        });
+        let result = done(f.cx, completion);
+        let cancel = f.host.read_with(f.cx, |host, _| host.cancel_button.clone());
+        assert!(f.cx.update(|window, _| cancel.is_focused(window)), "Cancel has the initial focus");
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert_eq!(result.get(), Some(false), "Enter on the initial focus does not trust the server");
+    }
 }

@@ -21,10 +21,11 @@ use futures::future::{LocalBoxFuture, Shared};
 use gpui::{App, AppContext as _, Entity, EventEmitter};
 use sgd_core::{Cancel, Git, GitSpeedUpState, RepositoryLocation};
 
-use super::{AuthenticationFields, GitIdentity, SettingsStore, UpdateCheck, remote_authentication::*};
+use super::{AuthenticationFields, GitIdentity, SettingsStore, UpdateCheck};
 use crate::dialogs::DialogService;
 use crate::operations::OperationTracker;
 use crate::platform::{OsFamily, PlatformServices, ToolCatalog, ToolDiscovery};
+use crate::signin::{SignInEngines, SignInFlow, adapter};
 use crate::threading::Clock;
 
 /// A read several parties wait for (C#: a `Task` field awaited twice).
@@ -103,6 +104,7 @@ pub struct SettingsHost {
     pub speed_up_read: Arc<dyn SpeedUpRead>,
     pub diagnostics: Entity<DiagnosticsSignal>,
     tools: Rc<RefCell<Option<SharedFuture<ToolCatalog>>>>,
+    sign_in_engines: Rc<RefCell<SignInEngines>>,
     global_identity: CachedRead<Option<GitIdentity>>,
 }
 
@@ -136,8 +138,20 @@ impl SettingsHost {
             speed_up_read: Arc::new(CoreSpeedUpRead),
             diagnostics: cx.new(|_| DiagnosticsSignal),
             tools: Rc::new(RefCell::new(None)),
+            sign_in_engines: Rc::new(RefCell::new(Rc::new(adapter::engine_for))),
             global_identity: Rc::new(RefCell::new(None)),
         }
+    }
+
+    /// Replaces the engine the sign-in dialogs answer to (tests and renders use a fake: no network, no store).
+    pub fn set_sign_in_engine(&self, engines: SignInEngines) {
+        *self.sign_in_engines.borrow_mut() = engines;
+    }
+
+    /// The sign-in flow of one remote operation on `git` (a connection check): the dialogs open over the open dialog.
+    pub fn sign_in_flow(&self, git: &Git) -> Rc<SignInFlow> {
+        let engine = (self.sign_in_engines.borrow())(git);
+        Rc::new(SignInFlow::new(engine, self.dialogs.clone(), Some(self.settings.clone()), self.os()))
     }
 
     pub fn os(&self) -> OsFamily {

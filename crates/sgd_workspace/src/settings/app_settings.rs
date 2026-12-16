@@ -667,7 +667,7 @@ mod tests {
         let expected = concat!(
             r#"{"GitPath":"git","EditorPath":null,"DefaultAuthorName":null,"DefaultAuthorEmail":null,"#,
             r#""AuthorProfiles":[{"Name":"Robin Example","Email":"robin@example.invalid","IsComplete":true}],"#,
-            r#""AuthorByRepository":{},"RemoteAuthentications":[],"#,
+            r#""AuthorByRepository":{},"RemoteAuthentications":[],"WindowsSignInHosts":[],"TrustedServers":[],"#,
             r#""Recent":[{"CommonDirectory":"c/.git","MainPath":"c","CheckoutPath":"c","Alias":"orchard","Caption":"orchard"}],"#,
             r#""FollowDefaultIdentity":[],"Theme":"System","#,
             r#""Window":{"X":10,"Y":20.5,"Width":1270,"Height":810,"Maximized":true},"SidebarWidth":400,"#,

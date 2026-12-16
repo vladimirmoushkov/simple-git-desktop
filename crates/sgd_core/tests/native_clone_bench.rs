@@ -16,6 +16,11 @@ use std::process::Stdio;
 use std::time::Instant;
 
 fn build(bare: &std::path::Path, files: usize, attributes: Option<&str>) {
+    build_with(bare, files, attributes, false);
+}
+
+/// `keywords`: every file holds an `$Id$` line and some of its line ends are CRLF, so rules that convert have work on all of them.
+fn build_with(bare: &std::path::Path, files: usize, attributes: Option<&str>, keywords: bool) {
     let mut child =
         oracle_command(bare).args(["fast-import", "--quiet"]).stdin(Stdio::piped()).spawn().expect("start fast-import");
     let mut input = Vec::new();
@@ -30,7 +35,12 @@ fn build(bare: &std::path::Path, files: usize, attributes: Option<&str>) {
         write!(input, "M 100644 inline .gitattributes\ndata {}\n{text}\n", text.len()).unwrap();
     }
     for number in 0..files {
-        let body = format!("file number {number}\n{}\n", "x".repeat(60 + number % 90));
+        let body = if keywords {
+            let ending = if number % 3 == 0 { "\r\n" } else { "\n" };
+            format!("file number {number}{ending}$Id$\n{}{ending}", "x".repeat(60 + number % 90))
+        } else {
+            format!("file number {number}\n{}\n", "x".repeat(60 + number % 90))
+        };
         write!(
             input,
             "M 100644 inline d{:03}/s{:02}/f{number}.txt\ndata {}\n{body}\n",
@@ -431,6 +441,76 @@ fn clone_with_attributes() {
             assert!(status.success());
             println!("PIECE attrs={label} round {round}: git clone total {:.2}s", seconds(started));
             let _ = std::fs::remove_dir_all(&target);
+        }
+    }
+}
+
+/// The numbers of the clone-speed table: the engine's clone against `git clone`, interleaved, `SGD_BENCH_ROUNDS` rounds
+/// (default 3) at 6,000 and 20,000 files, with no attributes, with `* text=auto` and with rules that convert every file
+/// (`* text eol=crlf`, `ident` below the folders `s00` to `s02`, `$Id$` lines and mixed line ends in the files).
+#[test]
+#[ignore]
+fn clone_matrix() {
+    if !harness::enabled() {
+        return;
+    }
+    let _serial = serial();
+    init();
+    let scratch = Scratch::new("clone_matrix");
+    let engine = Git::native(harness::engine_variables());
+    let rounds: usize = std::env::var("SGD_BENCH_ROUNDS").ok().and_then(|text| text.parse().ok()).unwrap_or(3);
+    let sizes: Vec<usize> = std::env::var("SGD_BENCH_SIZES")
+        .ok()
+        .map(|text| text.split(',').filter_map(|part| part.parse().ok()).collect())
+        .unwrap_or_else(|| vec![6000, 20000]);
+    let fixtures: [(&str, Option<&str>, bool); 3] = [
+        ("none", None, false),
+        ("text=auto", Some("* text=auto\n"), false),
+        ("convert-all", Some("* text eol=crlf\nd*/s00/* ident\nd*/s01/* ident\nd*/s02/* ident\n"), true),
+    ];
+    for files in sizes {
+        for (label, attributes, keywords) in fixtures {
+            let name = format!("matrix{files}-{}", label.replace('=', "-"));
+            let server = harness::backend(&name, &[]);
+            let bare = server.bare(&name);
+            build_with(&bare, files, attributes, keywords);
+            run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+            run_git(&bare, &["repack", "-a", "-d", "-q"]);
+            let address = format!("http://127.0.0.1:{}/{name}.git", server.port);
+            let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+            for round in 0..rounds {
+                let target = scratch.path(&format!("e{files}-{round}-{}", label.replace('=', "-")));
+                let started = Instant::now();
+                engine.clone_repository_noticing(&address, &target, None, &Cancel::new(), None).unwrap();
+                ours.push(seconds(started));
+                let _ = std::fs::remove_dir_all(&target);
+                let target = scratch.path(&format!("g{files}-{round}-{}", label.replace('=', "-")));
+                let started = Instant::now();
+                let status = oracle_command(&scratch.path(""))
+                    .args(["clone", "--quiet", &address, target.to_str().unwrap()])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                theirs.push(seconds(started));
+                let _ = std::fs::remove_dir_all(&target);
+                println!(
+                    "MATRIX files={files} attrs={label} round {round}: engine {:.2}s, git {:.2}s, ratio {:.2}",
+                    ours[round],
+                    theirs[round],
+                    ours[round] / theirs[round]
+                );
+            }
+            let median = |values: &[f64]| {
+                let mut sorted = values.to_vec();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                sorted[sorted.len() / 2]
+            };
+            println!(
+                "MATRIX-SUMMARY files={files} attrs={label}: median engine {:.2}s, git {:.2}s, ratio {:.2}",
+                median(&ours),
+                median(&theirs),
+                median(&ours) / median(&theirs)
+            );
         }
     }
 }

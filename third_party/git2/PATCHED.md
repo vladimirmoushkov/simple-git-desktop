@@ -1,6 +1,6 @@
 # git2, patched
 
-This folder is the published crate **git2 0.21.0** with changes in four source files, so that text from a server that is not
+This folder is the published crate **git2 0.21.0** with changes in five source files, so that text from a server (or a file name in a checkout) that is not
 UTF-8 cannot panic, and so that the SSH agent can be asked for one key. git2 turns the bytes a server sends (reference names, push refusal reasons, the host name of a
 certificate) into `&str` with `from_utf8(..).unwrap()` inside callbacks that libgit2 calls from its own threads (the
 Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
@@ -10,6 +10,12 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
 - `src/remote_callbacks.rs`: the update-tips, certificate-check and push-update-reference callbacks read their text with
   `String::from_utf8_lossy` (replacement characters), so a push refusal reason is always passed on.
 - `src/repo.rs`: the fetch-head iteration reads the reference name the same way.
+- `src/util.rs`: `bytes2path` (Windows) returns `"\u{fffd}"` for a path that is not UTF-8 instead of panicking. The checkout
+  callbacks (`CheckoutBuilder::progress` and `notify`) get their paths through it, and a panic in a callback ends the process.
+  Defence only: with a tree that has such a file name, libgit2 stats the file first and refuses ("failed to stat ... No
+  mapping for the Unicode character exists in the target multi-byte code page"), before any callback sees the name, so the
+  tests cannot reach the panic; they check that the clone ends with an error that names the file
+  (`native_nonutf8.rs`).
 - `src/cred.rs`: `Cred::ssh_key_from_agent_matching(username, publickey)` (new) is the agent credential that offers only the
   agent's key whose public half is the base64 text `publickey`; it calls `git_credential_ssh_key_from_agent_matching`, which the
   patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 5).
@@ -23,5 +29,6 @@ that reason. `diff -ru` of this folder against the published crate shows exactly
 diff -ru ~/.cargo/registry/src/<index>/git2-0.21.0 third_party/git2
 ```
 
-Not changed: the other `unwrap`s of `from_utf8` in git2 (reference, tag and worktree names, `bytes2path` on Windows) read the
-person's own repository, not a server's text.
+Not changed: the other `unwrap`s of `from_utf8` in git2 (reference, tag and worktree names) read the person's own
+repository, not a server's text. (`bytes2path` was in this list; a clone's checkout reads the file names of the server's
+tree, so it is not any more.)

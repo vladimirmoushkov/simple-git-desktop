@@ -104,7 +104,9 @@ pub fn bytes2path(b: &[u8]) -> &Path {
 #[cfg(windows)]
 pub fn bytes2path(b: &[u8]) -> &Path {
     use std::str;
-    Path::new(str::from_utf8(b).unwrap())
+    // Simple Git Desktop: a path that is not UTF-8 (a file name in a repository's tree, in a callback libgit2 runs while
+    // it checks files out) must not panic: a panic in such a callback ends the process. It is shown as U+FFFD.
+    Path::new(str::from_utf8(b).unwrap_or("\u{fffd}"))
 }
 
 /// A class of types that can be converted to C strings.

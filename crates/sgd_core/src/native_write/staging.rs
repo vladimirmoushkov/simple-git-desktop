@@ -331,12 +331,6 @@ fn ancestor_folders(path: &str) -> Vec<String> {
     path.match_indices('/').map(|(at, _)| path[..=at].to_string()).collect()
 }
 
-/// Whether the index holds an entry below `folder` (written with its trailing slash).
-fn has_entries_under(index: &Index, folder: &str) -> bool {
-    let at = lower_bound(index, folder.as_bytes());
-    index.get(at).is_some_and(|entry| entry.path.starts_with(folder.as_bytes()))
-}
-
 fn plan_stage(
     git: &Git,
     location: &RepositoryLocation,
@@ -355,14 +349,22 @@ fn plan_stage(
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
         }
-        let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else {
+            // A path that is gone: Git still walks the folders above it that exist.
+            for folder in ancestor_folders(path) {
+                if !workdir.join(&folder).is_dir() {
+                    break;
+                }
+                asked.insert(folder);
+            }
+            continue;
+        };
         if meta.is_dir() {
             asked.insert(format!("{path}/"));
         } else if entries_named(&txn.index, path).is_empty() && !folded_tracked(txn, path, &mut folded) {
             asked.insert(path.clone());
-        } else {
-            continue;
         }
+        // (a tracked file asks only about the folders above it: Git names an ignored one even then)
         for folder in ancestor_folders(path) {
             asked.insert(folder);
         }
@@ -371,21 +373,19 @@ fn plan_stage(
     let asked_refs: Vec<&str> = asked.iter().map(String::as_str).collect();
     let answers: std::collections::HashMap<&str, bool> =
         asked_refs.iter().copied().zip(ignored_by_git(git, location, STAGE, &asked_refs)?).collect();
-    // The name Git reports for an ignored path: the topmost folder above it that its rules exclude and in which the
-    // index holds nothing, else the path itself.
+    // The name Git reports for a named path: the topmost folder above it (or the folder itself) that its rules
+    // exclude, even when the index holds files in it; else, for an untracked file the rules ignore, the file itself.
     let reported = |path: &str, folder: bool| -> Option<String> {
         let own = if folder { format!("{path}/") } else { path.to_string() };
-        if !answers.get(own.as_str()).copied().unwrap_or(false) {
-            return None;
-        }
         let top = ancestor_folders(path)
             .into_iter()
             .chain(folder.then(|| own.clone()))
-            .find(|dir| answers.get(dir.as_str()).copied().unwrap_or(false) && !has_entries_under(&txn.index, dir));
-        Some(match top {
-            Some(dir) => dir.trim_end_matches('/').to_string(),
-            None => path.to_string(),
-        })
+            .find(|dir| answers.get(dir.as_str()).copied().unwrap_or(false));
+        match top {
+            Some(dir) => Some(dir.trim_end_matches('/').to_string()),
+            None if !folder && answers.get(own.as_str()).copied().unwrap_or(false) => Some(path.to_string()),
+            None => None,
+        }
     };
     for (position, path) in paths.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
@@ -399,18 +399,20 @@ fn plan_stage(
             ));
         }
         match std::fs::symlink_metadata(workdir.join(path)) {
-            Ok(meta) if meta.is_dir() => match reported(path, true) {
-                Some(top) => plan.ignored.push(top),
-                None => plan_folder(&rules, txn, workdir, path, &named, &mut plan, cancel)?,
-            },
+            Ok(meta) if meta.is_dir() => {
+                // An ignored folder is named in Git's hint, and what is tracked in it is still staged.
+                plan.ignored.extend(reported(path, true));
+                plan_folder(&rules, txn, workdir, path, &named, &mut plan, cancel)?
+            }
             Ok(_) => {
                 // Git matches the path as it was spelled, so a tracked file asked for in another case is left alone.
                 if named.is_empty() && folded_tracked(txn, path, &mut folded) {
                     continue;
                 }
-                if let Some(top) = named.is_empty().then(|| reported(path, false)).flatten() {
-                    plan.ignored.push(top);
-                } else {
+                let hint = reported(path, false);
+                let own_ignored = named.is_empty() && answers.get(path.as_str()).copied().unwrap_or(false);
+                plan.ignored.extend(hint);
+                if !own_ignored {
                     plan.adds.push(path.clone());
                 }
             }
@@ -419,6 +421,7 @@ fn plan_stage(
                 if named.is_empty() && below.is_empty() {
                     return Err(no_match(path));
                 }
+                plan.ignored.extend(reported(path, false));
                 if !named.is_empty() {
                     plan.deletes.push(path.clone());
                 }

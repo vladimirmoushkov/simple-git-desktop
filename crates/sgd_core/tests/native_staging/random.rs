@@ -180,9 +180,12 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
     let attributes = random_attributes(&mut rng);
     // a rule that is changed in the working folder after the commit and not staged: `git add` reads the file
     let working_attributes = if rng.chance(20) { Some(random_attributes(&mut rng)) } else { None };
+    // Lines are not staged in a file whose rules include `ident`, or when the attributes file is only in the index
+    // (deleted, not staged): the comparison that cuts the lines declines both, by name.
     let uses_ident = [&attributes, working_attributes.as_ref().unwrap_or(&None)]
         .iter()
-        .any(|a| a.as_ref().is_some_and(|text| text.contains("ident")));
+        .any(|a| a.as_ref().is_some_and(|text| text.contains("ident")))
+        || (attributes.is_some() && matches!(working_attributes, Some(None)));
     log.push(format!("autocrlf={auto} attributes={attributes:?} unstaged attributes={working_attributes:?}"));
     rig.both(|d| {
         reset(d);

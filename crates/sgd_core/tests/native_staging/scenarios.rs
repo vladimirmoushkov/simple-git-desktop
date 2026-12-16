@@ -328,6 +328,33 @@ fn an_ignored_folder_is_the_name_git_reports() {
     }
 }
 
+/// A tracked file in a folder the rules ignore is staged, and Git still names the folder in its hint.
+#[test]
+fn a_tracked_file_in_an_ignored_folder_is_staged_and_the_folder_named() {
+    let rig = Rig::based("sc_ignored_folder_tracked");
+    rig.both(|d| {
+        write(d, "trk/y/a.txt", "a\n");
+        write(d, "trk/b.txt", "b\n");
+        git_ok(d, &["add", "trk"]);
+        git_dated_ok(d, 1_700_000_500, &["commit", "-q", "-m", "trk"]);
+        write(d, ".gitignore", "*/\n");
+        write(d, "trk/y/a.txt", "a edited\n");
+        write(d, "trk/new.txt", "n\n");
+        write(d, "top.txt", "t\n");
+    });
+    for (what, paths) in [
+        ("a tracked file below an ignored folder", vec!["trk/y/a.txt"]),
+        ("with a normal file", vec!["trk/y/a.txt", "top.txt"]),
+        ("the folder", vec!["trk"]),
+        ("a new file in it", vec!["trk/new.txt"]),
+    ] {
+        rig.stage(what, &paths);
+        rig.both(|d| {
+            git_ok(d, &["reset", "-q"]);
+        });
+    }
+}
+
 #[test]
 fn a_tracked_file_that_is_now_ignored_is_still_staged() {
     let rig = Rig::based("sc_ignored_tracked");

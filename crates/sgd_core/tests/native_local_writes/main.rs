@@ -29,5 +29,7 @@ mod g2_f11_state;
 mod g2_f13_commit;
 mod g2_gaps;
 mod g2_part2;
+mod g2fix2_failures;
+mod g2fix2_worktree;
 mod hooks;
 mod init;

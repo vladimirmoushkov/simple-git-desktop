@@ -46,7 +46,10 @@ fn is_header(line: &str) -> bool {
 
 fn matches_branch(line: &str, name: &str) -> Option<String> {
     let (section, subsection, rest) = parse_header(line)?;
-    (section == "branch" && subsection.as_deref() == Some(name)).then_some(rest)
+    // `[branch "x"]`, and the old spelling `[branch.x]`: Git compares the header with `branch.x` as written
+    let quoted_form = section == "branch" && subsection.as_deref() == Some(name);
+    let dotted_form = subsection.is_none() && section == format!("branch.{name}");
+    (quoted_form || dotted_form).then_some(rest)
 }
 
 fn quoted(name: &str) -> String {
@@ -90,66 +93,110 @@ pub fn remove_branch_sections(text: &str, name: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// `<common>/config` under its `config.lock`: the text is read while the lock is ours, and what replaces it is
+/// written into the lock and renamed over the file, keeping the file's mode. Dropped without [`ConfigEdit::commit`]
+/// the lock is removed and the file is as it was. A lock somebody else holds is reported, never removed.
+pub struct ConfigEdit {
+    path: std::path::PathBuf,
+    lock: std::path::PathBuf,
+    text: Option<String>,
+    done: bool,
+}
+
+impl Drop for ConfigEdit {
+    fn drop(&mut self) {
+        // after the rename the lock file is gone (and a later writer's lock of the same name is not ours to remove);
+        // on any other way out it is ours
+        if !self.done {
+            let _ = std::fs::remove_file(&self.lock);
+        }
+    }
+}
+
+impl ConfigEdit {
+    /// Takes `config.lock` and reads the config. A file that is not UTF-8 is refused (nothing changed).
+    pub fn begin(common_directory: &Path, operation: &str) -> Result<ConfigEdit> {
+        let path = common_directory.join("config");
+        let lock = common_directory.join("config.lock");
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(file) => drop(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(super::lock_error(operation, "config.lock"));
+            }
+            Err(e) => {
+                return Err(crate::process::git_error(format!("fatal: unable to create config.lock: {e}"), 128));
+            }
+        }
+        let mut edit = ConfigEdit { path, lock, text: None, done: false };
+        match std::fs::read(&edit.path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => edit.text = Some(text),
+                Err(_) => {
+                    return Err(unsupported_error(
+                        operation.to_string(),
+                        "the repository's config file is not UTF-8, so its branch settings cannot be moved safely; \
+                         nothing was changed"
+                            .to_string(),
+                    ));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(crate::process::git_error(
+                    format!("fatal: cannot read config: {e}; nothing was changed"),
+                    128,
+                ));
+            }
+        }
+        Ok(edit)
+    }
+
+    /// The text of the config as it is now (empty when there is no file).
+    pub fn text(&self) -> &str {
+        self.text.as_deref().unwrap_or("")
+    }
+
+    /// Replaces the config with `text`. The lock is released either way.
+    pub fn commit(mut self, text: &str) -> Result<()> {
+        let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
+        let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&self.lock).map_err(io)?;
+        std::io::Write::write_all(&mut file, text.as_bytes()).and_then(|()| file.sync_all()).map_err(io)?;
+        drop(file);
+        // the new file keeps the mode of the old one (a config made private stays private)
+        if let Ok(meta) = std::fs::metadata(&self.path) {
+            let _ = std::fs::set_permissions(&self.lock, meta.permissions());
+        }
+        super::index_txn::rename_with_retry(&self.lock, &self.path, Duration::from_millis(300))
+            .map_err(|e| super::fatal(&e))?;
+        self.done = true;
+        Ok(())
+    }
+}
+
 /// Replaces `<common>/config` with what `edit` makes of its text, under `config.lock`. True when the file changed.
 pub fn edit_config(
     common_directory: &Path,
     operation: &str,
     edit: impl FnOnce(&str) -> Option<String>,
 ) -> Result<bool> {
-    let path = common_directory.join("config");
-    let lock = common_directory.join("config.lock");
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-        Ok(file) => drop(file),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(super::lock_error(operation, "config.lock"));
-        }
-        Err(e) => return Err(crate::process::git_error(format!("fatal: unable to create config.lock: {e}"), 128)),
-    }
-    let result = (|| -> Result<bool> {
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(crate::process::git_error(format!("fatal: cannot read config: {e}"), 128)),
-        };
-        let Ok(text) = String::from_utf8(bytes) else {
-            return Err(unsupported_error(
-                operation.to_string(),
-                "the repository's config file is not UTF-8, so its branch settings cannot be moved safely".to_string(),
-            ));
-        };
-        let Some(edited) = edit(&text) else { return Ok(false) };
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&lock)
-            .map_err(|e| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128))?;
-        std::io::Write::write_all(&mut file, edited.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128))?;
-        drop(file);
-        super::index_txn::rename_with_retry(&lock, &path, Duration::from_millis(300)).map_err(|e| super::fatal(&e))?;
-        Ok(true)
-    })();
-    // after the rename the lock file is gone (and a later writer's lock of the same name is not ours to remove); on any
-    // other way out it is ours
-    if !matches!(result, Ok(true)) {
-        let _ = std::fs::remove_file(&lock);
-    }
-    result
+    let held = ConfigEdit::begin(common_directory, operation)?;
+    let Some(edited) = edit(held.text()) else { return Ok(false) };
+    held.commit(&edited)?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TEXT: &str = "# top\n[branch \"x\"] rebase\n[branch \"x\"]\n\tremote = origin ; c\n  # inner\n\tmerge = refs/heads/x\n[Branch \"x\"]\n\textra=1\n[core]\n\tbare = false\n";
+    const TEXT: &str = "# top\n[branch.x]\n\tdotted = 1\n[branch \"x\"] rebase\n[branch \"x\"]\n\tremote = origin ; c\n  # inner\n\tmerge = refs/heads/x\n[Branch \"x\"]\n\textra=1\n[core]\n\tbare = false\n";
 
     #[test]
     fn rename_keeps_everything_else_and_moves_text_after_the_header() {
         let renamed = rename_branch_sections(TEXT, "x", "z").unwrap();
         assert_eq!(
             renamed,
-            "# top\n[branch \"z\"]\n\trebase\n[branch \"z\"]\n\tremote = origin ; c\n  # inner\n\tmerge = refs/heads/x\n[Branch \"x\"]\n\textra=1\n[core]\n\tbare = false\n"
+            "# top\n[branch \"z\"]\n\tdotted = 1\n[branch \"z\"]\n\trebase\n[branch \"z\"]\n\tremote = origin ; c\n  # inner\n\tmerge = refs/heads/x\n[Branch \"x\"]\n\textra=1\n[core]\n\tbare = false\n"
         );
         assert_eq!(rename_branch_sections(TEXT, "nope", "z"), None);
     }

@@ -354,30 +354,6 @@ fn import(dir: &Path, base: &Tree, main: &Tree, topic: &Tree) -> Result<(), Stri
     git_input(dir, &["fast-import", "--quiet", "--done"], &out).map(|_| ())
 }
 
-fn batch_blobs(dir: &Path, ids: &[String]) -> HashMap<String, Vec<u8>> {
-    let mut input = String::new();
-    for id in ids {
-        input.push_str(id);
-        input.push('\n');
-    }
-    let Ok(raw) = git_input(dir, &["cat-file", "--batch"], input.as_bytes()) else { return HashMap::new() };
-    let mut found = HashMap::new();
-    let mut at = 0;
-    while at < raw.len() {
-        let Some(end) = raw[at..].iter().position(|b| *b == b'\n') else { break };
-        let header = String::from_utf8_lossy(&raw[at..at + end]).to_string();
-        at += end + 1;
-        let fields: Vec<&str> = header.split(' ').collect();
-        if fields.len() != 3 {
-            continue;
-        }
-        let size: usize = fields[2].parse().unwrap_or(0);
-        found.insert(fields[0].to_string(), raw[at..at + size].to_vec());
-        at += size + 1;
-    }
-    found
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // The working folder
 
@@ -703,6 +679,9 @@ enum Outcome {
     Other(String),
 }
 
+/// A round's index, whether Git succeeded, how ours ended, the violations, and the note of the round.
+type RoundResult = (u64, bool, Outcome, Vec<String>, String);
+
 fn classify(result: Result<(), anyhow::Error>) -> Outcome {
     let Err(error) = result else { return Outcome::Done };
     if let Some(u) = sgd_core::unsupported(&error) {
@@ -879,10 +858,22 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
             }
         }
     }
+    let show = |tree: &Tree| -> String {
+        tree.iter()
+            .map(|(path, node)| match node {
+                Node::Blob { .. } => path.clone(),
+                Node::Link(_) => format!("{path}@link"),
+                Node::Gitlink(_) => format!("{path}@sub"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let description = format!(
-        "ignorecase={} autocrlf={} | {} | git: {} | ours: {:?}",
+        "ignorecase={} autocrlf={} | main[{}] topic[{}] | {} | git: {} | ours: {:?}",
         round.ignorecase,
         round.autocrlf,
+        show(&main),
+        show(&topic),
         round.notes.join("; "),
         oracle.text().trim(),
         ours
@@ -912,7 +903,7 @@ fn a_generated_switch_loses_nothing_and_matches_git() {
     let expect_failures = std::env::var("SGD_GEN_EXPECT_FAILURES").is_ok();
     println!("seed {seed}, rounds {rounds}, threads {threads}");
     let next = std::sync::atomic::AtomicU64::new(0);
-    let results: std::sync::Mutex<Vec<(u64, bool, Outcome, Vec<String>, String)>> = std::sync::Mutex::new(Vec::new());
+    let results: std::sync::Mutex<Vec<RoundResult>> = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {

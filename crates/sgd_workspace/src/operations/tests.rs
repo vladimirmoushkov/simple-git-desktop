@@ -457,8 +457,10 @@ fn a_panic_in_a_write_is_a_failure_and_the_next_write_runs(cx: &mut TestAppConte
     let tracker = new_tracker(cx);
     let run = cx.update(|cx| {
         OperationTracker::run(&tracker, "Pushing…", OperationOptions::WRITE, None, cx, |_| async {
-            let name: Option<&str> = None;
-            anyhow::Ok(name.expect("a branch name that is not UTF-8").len())
+            // what `unwrap` on such a name does
+            let bytes = std::hint::black_box(b"caf\xe9".to_vec());
+            let name = std::str::from_utf8(&bytes).expect("a branch name that is not UTF-8");
+            anyhow::Ok(name.len())
         })
     });
     cx.run_until_parked();

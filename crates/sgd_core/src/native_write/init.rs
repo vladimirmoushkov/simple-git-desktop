@@ -19,6 +19,20 @@ pub fn init(git: &Git, directory: &Path, initial_branch: &str) -> Result<Reposit
     init_with(git, directory, initial_branch, &mut |_| Ok(()))
 }
 
+/// `init` with a step run once the repository exists and before it is opened. For tests only: a step that fails
+/// proves that everything the call made is removed (the tests live in `tests/native_local_writes/init.rs`, a process
+/// of their own: the engine's configuration paths are process-wide, and a unit test that sets them would change what
+/// the other unit tests of this crate see).
+#[doc(hidden)]
+pub fn init_with_step(
+    git: &Git,
+    directory: &Path,
+    initial_branch: &str,
+    after_create: &mut dyn FnMut(&Path) -> Result<()>,
+) -> Result<RepositoryLocation> {
+    init_with(git, directory, initial_branch, after_create)
+}
+
 /// The folders of `path` (the deepest first) that do not exist yet, so a failure removes exactly those and no more.
 fn missing_folders(path: &Path) -> Vec<std::path::PathBuf> {
     let mut missing = Vec::new();
@@ -77,59 +91,4 @@ fn init_with(
         }
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An engine that reads no configuration of the machine's user.
-    fn isolated(root: &Path) -> Git {
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let global = home.join("global.gitconfig");
-        std::fs::write(&global, "").unwrap();
-        let (home, global) = (home.display().to_string(), global.display().to_string());
-        Git::native(vec![
-            ("HOME".to_string(), home.clone()),
-            ("USERPROFILE".to_string(), home.clone()),
-            ("XDG_CONFIG_HOME".to_string(), format!("{home}/xdg")),
-            ("GIT_CONFIG_GLOBAL".to_string(), global),
-            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-        ])
-    }
-
-    fn temporary(name: &str) -> std::path::PathBuf {
-        let folder = std::env::temp_dir().join(format!("simplegit-init-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        folder
-    }
-
-    #[test]
-    fn a_failure_after_the_creation_removes_everything_the_call_made() {
-        let root = temporary("fresh");
-        let git = isolated(&root);
-        let target = root.join("one").join("two");
-        let error = init_with(&git, &target, "main", &mut |path| {
-            assert!(path.join(".git").exists(), "the repository exists when the step runs");
-            Err(git_error("fatal: injected failure", 128))
-        })
-        .expect_err("the step fails");
-        assert!(error.to_string().contains("injected failure"));
-        assert!(!root.join("one").exists(), "the folders the call made are gone");
-        assert!(root.exists(), "a folder that was there before stays");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_failure_keeps_a_folder_that_held_files_and_the_files() {
-        let root = temporary("existing");
-        let git = isolated(&root);
-        std::fs::write(root.join("keep.txt"), "mine").unwrap();
-        init_with(&git, &root, "main", &mut |_| Err(git_error("fatal: injected failure", 128))).expect_err("fails");
-        assert_eq!(std::fs::read_to_string(root.join("keep.txt")).unwrap(), "mine");
-        assert!(!root.join(".git").exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

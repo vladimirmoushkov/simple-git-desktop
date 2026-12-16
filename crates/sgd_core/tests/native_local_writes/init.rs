@@ -1,7 +1,7 @@
 //! Initialise and configure.
 
 use super::support::*;
-use sgd_core::native_write::{ConfigScope, get_config, init, set_config};
+use sgd_core::native_write::{ConfigScope, get_config, init, init_with_step, set_config};
 
 fn config_list(dir: &std::path::Path) -> Vec<String> {
     let mut lines: Vec<String> = git_ok(dir, &["config", "--local", "--list"]).lines().map(str::to_string).collect();
@@ -74,6 +74,30 @@ fn a_failed_init_removes_only_what_it_made() {
     std::fs::write(&file, "x").unwrap();
     init(&native(), &file, "main").expect_err("a file is not a folder");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+}
+
+#[test]
+fn a_failure_after_the_creation_removes_everything_the_call_made() {
+    let sb = Sandbox::new("init_after_create");
+    let target = sb.path("one/two");
+    let error = init_with_step(&native(), &target, "main", &mut |path| {
+        assert!(path.join(".git").exists(), "the repository exists when the step runs");
+        Err(anyhow::anyhow!("injected failure"))
+    })
+    .expect_err("the step fails");
+    assert!(error.to_string().contains("injected failure"));
+    assert!(!sb.path("one").exists(), "the folders the call made are gone");
+    assert!(sb.root.exists(), "a folder that was there before stays");
+}
+
+#[test]
+fn a_failure_after_the_creation_keeps_a_folder_that_held_files() {
+    let sb = Sandbox::new("init_after_create_existing");
+    let existing = sb.path("existing");
+    write(&existing, "keep.txt", "mine\n");
+    init_with_step(&native(), &existing, "main", &mut |_| Err(anyhow::anyhow!("injected failure"))).expect_err("fails");
+    assert_eq!(read(&existing, "keep.txt"), "mine\n");
+    assert!(!existing.join(".git").exists());
 }
 
 #[test]

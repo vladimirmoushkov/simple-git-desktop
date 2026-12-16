@@ -40,7 +40,7 @@ pub use branches::{BranchDeleted, create_branch, delete_branch, rename_branch, s
 pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
-pub use init::init;
+pub use init::{init, init_with_step};
 
 use crate::Git;
 use crate::model::RepositoryLocation;

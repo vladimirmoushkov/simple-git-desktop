@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in nine files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in ten files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (686 files,
 9.8 MB), plus this README; the `.crate` file's SHA-256 (`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`)
 is the checksum `Cargo.lock` had before the patch. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
@@ -1431,6 +1431,47 @@ app tells from a refused key.
      pub fn git_cred_ssh_key_new(
          out: *mut *mut git_cred,
          username: *const c_char,
+```
+
+### 6. attr.c (an attribute lookup does not resolve the folder again)
+
+`collect_attr_files` (the one function behind `git_attr_get`, `git_attr_get_many` and `git_attr_foreach`) called
+`git_fs_path_find_dir` on the folder of every lookup, and that called `p_realpath`, which on Windows is
+`GetFullPathNameW` and `GetLongPathNameW`: about 1.4 ms for each call, twice for each file, so most of the time of a
+checkout (16.6 s of 27 s at 6,000 files, found by lane A of the migration; at 20,000 files the clone took 2.6 times as long as
+`git clone`). The folder is now the working folder (resolved once, when the repository was opened) plus the relative path
+of the lookup, and its parent is taken lexically, which is what `git_fs_path_find_dir` ended with in any case: the test that
+would keep a path that is itself a folder is commented out in libgit2, so it always dropped the last part. What the call did
+beyond that was the canonical spelling (the capitals on the disk, short names), and on Unix it followed symbolic links. Git
+does not resolve the path either: it takes the folders of the path as it is given (and does not read an attributes file
+beyond a symbolic link). The attribute cache is keyed by the path of each `.gitattributes`, so the same file under another
+spelling is read twice at worst, with the same content.
+
+Test: `cargo test -p sgd_core --test native_attr_lookup` compares the answers for 14 paths and 6 attributes with
+`git check-attr`, with the repository opened plainly, in capitals, with `..` in the path and through a junction; it passes
+without and with the patch. Measured at 20,000 files with no attributes, the checkout went from 56-65 s to 24-26 s
+(`git checkout`: 23-29 s).
+
+```diff
+--- a/libgit2/src/libgit2/attr.c
++++ b/libgit2/src/libgit2/attr.c
+@@ -648,8 +648,14 @@
+ 
+ 	/* Resolve path in a non-bare repo */
+ 	if (workdir != NULL) {
+-		if (!(error = git_repository_workdir_path(&dir, repo, path)))
+-			error = git_fs_path_find_dir(&dir);
++		if (!(error = git_repository_workdir_path(&dir, repo, path))) {
++			/* sgd patch: the directory of an attribute lookup is the working folder (resolved when the repository
++			 * was opened) plus a relative path of the tree, so it is not resolved again: p_realpath() asks
++			 * GetLongPathNameW on Windows, which lists every folder of the path, about 1.4 ms per lookup and two
++			 * lookups for every file of a checkout. Git does not resolve it either. */
++			if (!(error = git_fs_path_dirname_r(&dir, dir.ptr)))
++				error = git_fs_path_to_dir(&dir);
++		}
+ 	}
+ 	else {
+ 		error = git_fs_path_dirname_r(&dir, path);
 ```
 
 ## Licence

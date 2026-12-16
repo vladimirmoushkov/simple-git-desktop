@@ -24,8 +24,6 @@
 ^sgd_core/src/locations\.rs$|^attributes_global:\ Some\(xdg\.join\("git"\)\.join\("attributes"\)\),$
 ^sgd_core/src/locations\.rs$|^config_global:\ vec!\[xdg\.join\("git"\)\.join\("config"\),\ home\.join\("\.gitconfig"\)],$
 ^sgd_core/src/native\.rs$|^&&\ path\.parent\(\)\.and_then\(\|parent\|\ parent\.file_name\(\)\)\.is_some_and\(\|folder\|\ folder\ ==\ "git"\)$
-^sgd_core/src/native\.rs$|^files\.push\(config_home\.join\("git"\)\.join\("attributes"\)\);$
-^sgd_core/src/native\.rs$|^files\.push\(user\.join\("\.config"\)\.join\("git"\)\.join\("attributes"\)\);$
 ^sgd_core/src/process\.rs$|^command\.args\(\["--no-pager",\ "-c",\ "color\.ui=false",\ "-c",\ "core\.quotepath=false"]\);$
 ^sgd_core/src/process\.rs$|^command\.arg\("--literal-pathspecs"\);$
 ^sgd_core/src/process\.rs$|^let\ is_git_exe\ =\ path\.file_name\(\)\?\.to_string_lossy\(\)\.eq_ignore_ascii_case\("git\.exe"\);$

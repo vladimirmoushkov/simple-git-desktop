@@ -631,7 +631,13 @@ async fn a_launch_that_panics_is_an_error_in_the_status_row_and_the_next_one_wor
     test.press("Download", cx);
     cx.run_until_parked();
     let error = test.operations.read_with(cx, |tracker, _| tracker.error().cloned()).expect("the panic is shown");
-    assert!(error.summary.starts_with("An internal error stopped this read."), "{}", error.summary);
+    // a launch has its own wording (L6 of the review of the guards), not the read text
+    assert!(
+        error.summary.starts_with("An internal error stopped this before it was known whether"),
+        "{}",
+        error.summary
+    );
+    assert!(!error.summary.contains("would have shown"), "{}", error.summary);
     assert_eq!(error.operation.as_deref(), Some("Download"));
     assert!(test.launcher.calls().is_empty());
 

@@ -60,6 +60,8 @@ struct Writer {
 struct WriterState {
     pending: Option<String>,
     writing: bool,
+    /// The snapshot the writer is writing now, so that a panic can put it back into `pending`.
+    in_flight: Option<String>,
 }
 
 impl SettingsStore {
@@ -383,15 +385,22 @@ impl Writer {
             let snapshot = {
                 let mut state = self.gate.lock().unwrap();
                 match state.pending.take() {
-                    Some(snapshot) => snapshot,
+                    Some(snapshot) => {
+                        state.in_flight = Some(snapshot.clone());
+                        snapshot
+                    }
                     None => {
+                        state.in_flight = None;
                         state.writing = false;
                         self.idle.notify_all();
                         return;
                     }
                 }
             };
-            let Err(error) = write_atomic(&self.file, &snapshot) else { continue };
+            let Err(error) = write_atomic(&self.file, &snapshot) else {
+                self.gate.lock().unwrap().in_flight = None;
+                continue;
+            };
             let problem = SettingsProblem {
                 message: format!("Settings could not be saved to {}: {error}", self.file.display()),
                 preserved_path: None,
@@ -402,6 +411,7 @@ impl Writer {
                 handler(&problem);
             }
             let mut state = self.gate.lock().unwrap();
+            state.in_flight = None;
             // A save is never lost: a newer snapshot already waiting is the retry; otherwise this one is kept and
             // written by the next save (or flush).
             if state.pending.is_some() {
@@ -434,6 +444,13 @@ impl Writer {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&problem)));
         }
         let mut state = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        // The snapshot that was being written is kept, as after an error of the file system: a newer one already
+        // waiting is the retry, otherwise the next save (or the flush when the app closes) writes this one.
+        if let Some(snapshot) = state.in_flight.take()
+            && state.pending.is_none()
+        {
+            state.pending = Some(snapshot);
+        }
         state.writing = false;
         self.idle.notify_all();
     }
@@ -888,6 +905,25 @@ mod tests {
         store.flush();
         assert_eq!(loaded(SettingsLocation::new(&file)).1.git_path.as_deref(), Some("after"));
         assert!(!heard.lock().unwrap().is_empty());
+    }
+
+    /// L4 of the review of the guards: after a panic in the writer the snapshot is put back into `pending`, as after an
+    /// error of the file system, so that the flush at close writes it.
+    #[test]
+    fn a_save_that_the_writer_panicked_on_is_written_by_the_next_flush() {
+        let root = root();
+        let file = at(&root, "settings.json");
+        let mut store = SettingsStore::new(SettingsLocation::new(&file));
+        store.load();
+        store.on_write_failed(|_| panic!("a handler that fails"));
+        fs::create_dir(&file).unwrap();
+        store.update(|s| s.git_path = Some("kept".into()));
+        store.flush();
+        assert!(store.problem().is_some());
+        fs::remove_dir(&file).unwrap();
+        // no newer save: the flush itself writes what the panicked writer had
+        store.flush();
+        assert_eq!(loaded(SettingsLocation::new(&file)).1.git_path.as_deref(), Some("kept"));
     }
 
     // ------------------------------------------------------------------ damaged and unreadable files

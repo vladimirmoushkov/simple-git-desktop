@@ -14,7 +14,6 @@
 //! test pass when it finds violations.
 
 #[path = "common/mod.rs"]
-#[allow(dead_code)]
 mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
@@ -181,11 +180,8 @@ fn mutate(rng: &mut Rng, tree: &mut Tree, log: &mut Vec<String>) {
             let key = rng.pick(&keys).clone();
             match tree.get(&key).cloned() {
                 Some(Node::Blob { bytes, exec }) => {
-                    let new = if bytes.contains(&0) {
-                        vec![0, 3, rng.below(250) as u8, 0]
-                    } else {
-                        edit_text(rng, &bytes)
-                    };
+                    let new =
+                        if bytes.contains(&0) { vec![0, 3, rng.below(250) as u8, 0] } else { edit_text(rng, &bytes) };
                     tree.insert(key.clone(), Node::Blob { bytes: new, exec });
                     log.push(format!("edit {key}"));
                 }
@@ -238,11 +234,10 @@ fn mutate(rng: &mut Rng, tree: &mut Tree, log: &mut Vec<String>) {
             if let Some(folder) = (!all.is_empty()).then(|| rng.pick(&all).clone()) {
                 let target = rng.pick(&["e", "n", "moved", "d2"]).to_string();
                 let members = files_in(tree, &folder);
-                let moved: Vec<(String, String)> = members
-                    .iter()
-                    .map(|old| (old.clone(), format!("{target}{}", &old[folder.len()..])))
-                    .collect();
-                let removed: Vec<(String, Node)> = moved.iter().map(|(old, _)| (old.clone(), tree.remove(old).unwrap())).collect();
+                let moved: Vec<(String, String)> =
+                    members.iter().map(|old| (old.clone(), format!("{target}{}", &old[folder.len()..]))).collect();
+                let removed: Vec<(String, Node)> =
+                    moved.iter().map(|(old, _)| (old.clone(), tree.remove(old).unwrap())).collect();
                 if moved.iter().all(|(_, new)| fits(tree, new)) {
                     for ((_, new), (_, node)) in moved.iter().zip(removed) {
                         tree.insert(new.clone(), node);
@@ -339,7 +334,10 @@ fn fast_import(dir: &Path, specs: &[Spec]) -> Vec<String> {
         for (path, node) in &spec.tree {
             match node {
                 Node::Blob { bytes, exec } => {
-                    stream.extend(format!("M {} inline {path}\ndata {}\n", if *exec { "100755" } else { "100644" }, bytes.len()).bytes());
+                    stream.extend(
+                        format!("M {} inline {path}\ndata {}\n", if *exec { "100755" } else { "100644" }, bytes.len())
+                            .bytes(),
+                    );
                     stream.extend(bytes);
                     stream.push(b'\n');
                 }
@@ -410,7 +408,12 @@ fn run_oracle(dir: &Path, ours: &str, theirs: &str) -> Oracle {
                 let Some((head, path)) = record.split_once('\t') else { continue };
                 let fields: Vec<&str> = head.split(' ').collect();
                 if fields.len() == 3 {
-                    stages.push((fields[2].parse().unwrap_or(9), fields[0].to_string(), fields[1].to_string(), path.to_string()));
+                    stages.push((
+                        fields[2].parse().unwrap_or(9),
+                        fields[0].to_string(),
+                        fields[1].to_string(),
+                        path.to_string(),
+                    ));
                 }
             }
             stages.sort_by(|a, b| (&a.3, a.0).cmp(&(&b.3, b.0)));
@@ -548,7 +551,9 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
                     let mut index = computed.index;
                     let ours_tree = index.write_tree_to(&repo).unwrap().to_string();
                     if ours_tree != tree {
-                        violations.push(say(format!("both merge cleanly to different trees: git {tree}, engine {ours_tree}")));
+                        violations.push(say(format!(
+                            "both merge cleanly to different trees: git {tree}, engine {ours_tree}"
+                        )));
                     } else {
                         keys.push("both merge cleanly to the same tree".to_string());
                     }
@@ -559,7 +564,9 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
                 if computed.is_clean() {
                     violations.push(say("git reports conflicts, the engine merges cleanly".to_string()));
                 } else if engine_stages != stages {
-                    violations.push(say(format!("conflict entries differ:\n  git    {stages:?}\n  engine {engine_stages:?}")));
+                    violations.push(say(format!(
+                        "conflict entries differ:\n  git    {stages:?}\n  engine {engine_stages:?}"
+                    )));
                 } else {
                     // the clean part equals Git's tree without the conflicted paths
                     let conflicted: BTreeSet<String> = stages.iter().map(|s| s.3.clone()).collect();
@@ -572,7 +579,9 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
                         .filter(|(p, _, _)| !conflicted.contains(p))
                         .collect();
                     if git_clean != engine_clean {
-                        violations.push(say(format!("the clean part differs:\n  git    {git_clean:?}\n  engine {engine_clean:?}")));
+                        violations.push(say(format!(
+                            "the clean part differs:\n  git    {git_clean:?}\n  engine {engine_clean:?}"
+                        )));
                     } else {
                         keys.push("both report the same conflicts".to_string());
                     }
@@ -620,7 +629,12 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
     // libgit2 reads no configuration of the person running the test
     {
         let home = environment().home.clone();
-        for level in [git2::ConfigLevel::Global, git2::ConfigLevel::XDG, git2::ConfigLevel::System, git2::ConfigLevel::ProgramData] {
+        for level in [
+            git2::ConfigLevel::Global,
+            git2::ConfigLevel::XDG,
+            git2::ConfigLevel::System,
+            git2::ConfigLevel::ProgramData,
+        ] {
             // SAFETY: called before any repository is opened by this test process
             unsafe {
                 let _ = git2::opts::set_search_path(level, &home);

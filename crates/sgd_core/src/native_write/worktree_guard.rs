@@ -504,10 +504,11 @@ fn expected_bytes(repo: &Repository, converter: &Converter, plan: Plan, id: Oid,
 
 fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode: u32) -> bool {
     let full = workdir.join(path);
-    if mode == SYMLINK {
-        if symlinks && let Ok(target) = std::fs::read_link(&full) {
-            return target.to_string_lossy().replace('\\', "/").as_bytes() == expected;
-        }
+    if mode == SYMLINK
+        && symlinks
+        && let Ok(target) = std::fs::read_link(&full)
+    {
+        return target.to_string_lossy().replace('\\', "/").as_bytes() == expected;
     }
     std::fs::read(&full).is_ok_and(|content| content == expected)
 }

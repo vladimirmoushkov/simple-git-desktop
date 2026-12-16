@@ -257,14 +257,8 @@ fn squash_pair(
     time: i64,
 ) -> (anyhow::Result<()>, anyhow::Result<String>) {
     let (git_head, native_head) = (head_id(&pair.git), head_id(&pair.native));
-    let oracle_result = oracle(time).squash_commits(
-        &location(&pair.git),
-        branch,
-        &git_head,
-        &selection(&pair.git),
-        message,
-        identity,
-    );
+    let oracle_result =
+        oracle(time).squash_commits(&location(&pair.git), branch, &git_head, &selection(&pair.git), message, identity);
     let native_result = squash_commits(
         &native_dated(time),
         &pair.location(),
@@ -337,7 +331,9 @@ fn squash_replays_authors_and_zones_of_the_later_commits() {
     let sb = Sandbox::new("t5d_squash_authors");
     let pair = Pair::new(&sb);
     pair.both(|d| {
-        for (i, (name, zone)) in [("Ann Author", "+0530"), ("Bo Builder", "-0800"), ("Cy Coder", "+0000")].iter().enumerate() {
+        for (i, (name, zone)) in
+            [("Ann Author", "+0530"), ("Bo Builder", "-0800"), ("Cy Coder", "+0000")].iter().enumerate()
+        {
             write(d, &format!("g{i}.txt"), "g\n");
             git_ok(d, &["add", &format!("g{i}.txt")]);
             let date = format!("{} {zone}", T0 + 300 + i as i64 * 7);
@@ -370,7 +366,8 @@ fn squash_refusals_match_git() {
         git_dated_ok(d, T0 + 410, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
         more_commits_named(d, 1);
     });
-    let cases: Vec<(&str, Box<dyn Fn(&Path) -> Vec<String>>, &str)> = vec![
+    type Case = (&'static str, Box<dyn Fn(&Path) -> Vec<String>>, &'static str);
+    let cases: Vec<Case> = vec![
         ("one commit", Box::new(|d| ids(d, "HEAD~1..HEAD")), "x"),
         ("not consecutive", Box::new(|d| vec![rev(d, "HEAD"), rev(d, "HEAD~2")]), "x"),
         ("duplicate", Box::new(|d| vec![rev(d, "HEAD"), rev(d, "HEAD")]), "x"),
@@ -389,12 +386,22 @@ fn squash_refusals_match_git() {
     // stale tip and wrong branch
     let stale = rev(&pair.native, "HEAD~1");
     let selection = ids(&pair.native, "HEAD~4..HEAD~2");
-    let error = squash_commits(&native_dated(T0), &pair.location(), "main", &stale, &selection, "x", None, &Cancel::new())
-        .unwrap_err();
+    let error =
+        squash_commits(&native_dated(T0), &pair.location(), "main", &stale, &selection, "x", None, &Cancel::new())
+            .unwrap_err();
     assert!(error.to_string().contains("changed"), "{error}");
     assert!(
-        squash_commits(&native_dated(T0), &pair.location(), "side", &head_id(&pair.native), &selection, "x", None, &Cancel::new())
-            .is_err()
+        squash_commits(
+            &native_dated(T0),
+            &pair.location(),
+            "side",
+            &head_id(&pair.native),
+            &selection,
+            "x",
+            None,
+            &Cancel::new()
+        )
+        .is_err()
     );
 }
 
@@ -494,7 +501,10 @@ fn undo_that_fails_or_dies_at_any_step_loses_nothing() {
                 // a death leaves its lock files; the data is whole
                 let now = branch_id(d, "main").unwrap();
                 let parent = rev(d, &format!("{tip}^"));
-                assert!(now == tip || now == parent, "{label}: the branch names a commit that is not its old or new tip");
+                assert!(
+                    now == tip || now == parent,
+                    "{label}: the branch names a commit that is not its old or new tip"
+                );
                 assert!(git_try(d, &["fsck", "--no-dangling"]).ok(), "{label}: fsck");
                 let parsed = git_try(d, &["ls-files", "-s"]);
                 assert!(parsed.ok(), "{label}: the index must still read");

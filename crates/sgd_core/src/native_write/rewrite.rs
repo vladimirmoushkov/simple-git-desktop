@@ -86,7 +86,8 @@ fn move_branch(
     let result = match new {
         Some(new) => {
             step(failpoint, "cannot update the branch")?;
-            identity::update_ref(repo, &full, new, Some(old), who, message).map_err(|e| ref_error("rewrite", repo, &full, e))
+            identity::update_ref(repo, &full, new, Some(old), who, message)
+                .map_err(|e| ref_error("rewrite", repo, &full, e))
         }
         None => step(failpoint, "cannot delete the branch").and_then(|()| {
             refs::delete_ref(repo, &full, old, "undo the last commit")?;
@@ -204,8 +205,8 @@ pub fn undo_commit(
     drop(head_lock);
 
     if replaced {
-        let installed = step("undo:index", "cannot write the index")
-            .and_then(|()| txn.commit().map_err(|e| super::fatal(&e)));
+        let installed =
+            step("undo:index", "cannot write the index").and_then(|()| txn.commit().map_err(|e| super::fatal(&e)));
         if let Err(error) = installed {
             // the branch goes back to where it was
             let restored = match &parent {
@@ -280,6 +281,7 @@ fn plain_message(commit: &git2::Commit<'_>, what: &str) -> Result<String> {
 
 /// Replaces consecutive commits of the checked-out branch with one commit that has their combined tree, and replays
 /// the commits after them. Returns the branch's new tip.
+#[allow(clippy::too_many_arguments)]
 pub fn squash_commits(
     git: &Git,
     location: &RepositoryLocation,
@@ -391,9 +393,8 @@ pub fn squash_commits(
     };
     let newest_tree = repo.find_tree(newest.tree_id()).map_err(|e| super::fatal(&e))?;
     let parent_refs: Vec<&git2::Commit> = parent_commit.iter().collect();
-    let mut created = repo
-        .commit(None, &author, &committer, message, &newest_tree, &parent_refs)
-        .map_err(|e| super::fatal(&e))?;
+    let mut created =
+        repo.commit(None, &author, &committer, message, &newest_tree, &parent_refs).map_err(|e| super::fatal(&e))?;
     for entry in replay.iter().rev() {
         let tree = repo.find_tree(entry.tree).map_err(|e| super::fatal(&e))?;
         let previous = repo.find_commit(created).map_err(|e| super::fatal(&e))?;
@@ -402,6 +403,17 @@ pub fn squash_commits(
             .map_err(|e| super::fatal(&e))?;
     }
     cancel.check()?;
-    move_branch(&repo, &mut hooks, &head_lock, branch, expected, Some(created), &who, "squash selected commits", "squash:ref", cancel)?;
+    move_branch(
+        &repo,
+        &mut hooks,
+        &head_lock,
+        branch,
+        expected,
+        Some(created),
+        &who,
+        "squash selected commits",
+        "squash:ref",
+        cancel,
+    )?;
     Ok(created.to_string())
 }

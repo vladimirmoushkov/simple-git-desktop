@@ -31,12 +31,21 @@ pub fn refuse_unreproduced_settings(repo: &Repository, operation: &str, current_
     guards::refuse_valueless(
         &config,
         operation,
-        &["merge.log", "merge.suppressdest", "merge.branchdesc", "merge.conflictstyle", "rerere.enabled", "core.commentchar"],
+        &[
+            "merge.log",
+            "merge.suppressdest",
+            "merge.branchdesc",
+            "merge.conflictstyle",
+            "rerere.enabled",
+            "core.commentchar",
+        ],
     )?;
     let refused = |what: String| Err(unsupported_error(operation.to_string(), what));
     // rerere: on when asked for, or when its folder is there and nothing says otherwise
     match setting(&config, "rerere.enabled") {
-        Some(value) if is_true(&value) => return refused("rerere.enabled is on, and Git would reuse recorded resolutions".into()),
+        Some(value) if is_true(&value) => {
+            return refused("rerere.enabled is on, and Git would reuse recorded resolutions".into());
+        }
         Some(_) => {}
         None => {
             if repo.commondir().join("rr-cache").is_dir() {
@@ -44,10 +53,8 @@ pub fn refuse_unreproduced_settings(repo: &Repository, operation: &str, current_
             }
         }
     }
-    for key in ["rerere.autoupdate"] {
-        if setting(&config, key).is_some_and(|v| is_true(&v)) {
-            return refused(format!("{key} is on"));
-        }
+    if setting(&config, "rerere.autoupdate").is_some_and(|v| is_true(&v)) {
+        return refused("rerere.autoupdate is on".to_string());
     }
     if let Some(value) = setting(&config, "merge.log")
         && value != "false"
@@ -231,7 +238,29 @@ pub fn cherry_pick_message(original: &str, id: &str, record_origin: bool, commen
         }
         text.push_str(&format!("(cherry picked from commit {id})\n"));
     }
-    text
+    // the commit that is made cleans the message up as `git stripspace` does: no trailing white space on a line, no
+    // run of empty lines, none at the start or the end
+    whitespace_cleanup(&text)
+}
+
+/// `git stripspace` without removing comments (`--cleanup=whitespace`).
+pub fn whitespace_cleanup(message: &str) -> String {
+    let mut out = String::new();
+    let mut blank_run = false;
+    for line in message.split('\n') {
+        let line = line.trim_end();
+        if line.is_empty() {
+            blank_run = !out.is_empty();
+            continue;
+        }
+        if blank_run {
+            out.push('\n');
+            blank_run = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 // ------------------------------------------------------------------------------------------------------- markers
@@ -275,7 +304,8 @@ impl Labels {
 
     /// `git cherry-pick`: `HEAD`, and `<abbreviated id> (<subject>)` for the picked commit and for its parent.
     pub fn for_pick(picked: &git2::Commit<'_>, short: usize) -> Labels {
-        let theirs = format!("{} ({})", &picked.id().to_string()[..short], picked.summary().ok().flatten().unwrap_or(""));
+        let theirs =
+            format!("{} ({})", &picked.id().to_string()[..short], picked.summary().ok().flatten().unwrap_or(""));
         let base = if picked.parent_count() == 0 { "empty tree".to_string() } else { format!("parent of {theirs}") };
         Labels { ours: "HEAD".into(), theirs, base }
     }

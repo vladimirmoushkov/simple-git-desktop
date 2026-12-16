@@ -22,10 +22,10 @@ fn setup(sb: &Sandbox, name: &str, base: &str, ours: &str, theirs: &str) -> std:
     git_dated_ok(&d, T0, &["commit", "-q", "-m", "base"]);
     git_ok(&d, &["switch", "-q", "-c", "feature"]);
     write(&d, "f", theirs);
-    git_dated_ok(&d, T0 + 10, &["commit", "-q", "-am", "feature change\n\nwith a body"]);
+    git_dated_ok(&d, T0 + 10, &["commit", "-q", "-a", "--allow-empty", "-m", "feature change\n\nwith a body"]);
     git_ok(&d, &["switch", "-q", "main"]);
     write(&d, "f", ours);
-    git_dated_ok(&d, T0 + 20, &["commit", "-q", "-am", "main change"]);
+    git_dated_ok(&d, T0 + 20, &["commit", "-q", "-a", "--allow-empty", "-m", "main change"]);
     d
 }
 
@@ -68,7 +68,9 @@ fn merge_messages_match_git_for_every_kind_of_branch() {
         assert_eq!(message.trim_end(), ours.trim_end(), "branch {branch}");
         // the reflog line of the merge
         let log = reflogs(&d);
-        assert!(log["logs/HEAD"].last().unwrap().ends_with("merge refs/heads/topic: Merge made by the 'ort' strategy."));
+        assert!(
+            log["logs/HEAD"].last().unwrap().ends_with("merge refs/heads/topic: Merge made by the 'ort' strategy.")
+        );
     }
     // a detached HEAD
     let sb = Sandbox::new("t5d_msg_detached");
@@ -115,7 +117,8 @@ fn the_files_of_a_stopped_merge_match_git() {
 
 #[test]
 fn conflict_markers_and_labels_match_git() {
-    let cases: Vec<(&str, &str, &str, &str, &[(&str, &str)])> = vec![
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let cases: Vec<Case> = vec![
         ("one hunk", "a\nb\nc\n", "a\nM\nc\n", "a\nX\nc\n", &[]),
         ("two hunks", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "1\nA\n3\n4\n5\n6\n7\nB\n9\n", "1\nX\n3\n4\n5\n6\n7\nY\n9\n", &[]),
         ("no final newline", "a\nb", "a\nM", "a\nX", &[]),
@@ -140,15 +143,18 @@ fn conflict_markers_and_labels_match_git() {
         let base_commit = git_ok(&d, &["merge-base", "main", "feature"]).trim().to_string();
         let labels = Labels::for_merge("refs/heads/feature", git2::Oid::from_str(&base_commit).ok(), false, 7);
         let style = sgd_core::native_write::merge_state::conflict_style(&repo);
-        let rendered = render_conflict(&repo, conflict.ancestor.as_ref(), conflict.our.as_ref(), conflict.their.as_ref(), &labels, style)
-            .unwrap()
-            .expect("a text conflict is rendered");
+        let rendered = render_conflict(
+            &repo,
+            conflict.ancestor.as_ref(),
+            conflict.our.as_ref(),
+            conflict.their.as_ref(),
+            &labels,
+            style,
+        )
+        .unwrap()
+        .expect("a text conflict is rendered");
         let on_disk = std::fs::read(d.join("f")).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&rendered),
-            String::from_utf8_lossy(&on_disk),
-            "{name}: the conflict file"
-        );
+        assert_eq!(String::from_utf8_lossy(&rendered), String::from_utf8_lossy(&on_disk), "{name}: the conflict file");
     }
 }
 
@@ -196,11 +202,7 @@ fn pick_labels_and_the_origin_line_match_git() {
         assert!(out.ok(), "{}", out.text());
         let result = git_ok(&d, &["cat-file", "commit", "HEAD"]);
         let result = result.split_once("\n\n").unwrap().1.to_string();
-        assert_eq!(
-            cherry_pick_message(&original, &picked, true, b'#'),
-            result,
-            "message {i}: {message:?}"
-        );
+        assert_eq!(cherry_pick_message(&original, &picked, true, b'#'), result, "message {i}: {message:?}");
     }
 }
 
@@ -215,13 +217,21 @@ fn pick_conflict_files_and_state_match_git() {
     let conflict = index.conflicts().unwrap().next().unwrap().unwrap();
     let picked = repo.find_commit(repo.refname_to_id("refs/heads/feature").unwrap()).unwrap();
     let labels = Labels::for_pick(&picked, 7);
-    let rendered = render_conflict(&repo, conflict.ancestor.as_ref(), conflict.our.as_ref(), conflict.their.as_ref(), &labels, Style::Merge)
-        .unwrap()
-        .unwrap();
+    let rendered = render_conflict(
+        &repo,
+        conflict.ancestor.as_ref(),
+        conflict.our.as_ref(),
+        conflict.their.as_ref(),
+        &labels,
+        Style::Merge,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(String::from_utf8_lossy(&rendered), String::from_utf8_lossy(&std::fs::read(oracle.join("f")).unwrap()));
     // the message file
     let original = String::from_utf8_lossy(picked.message_bytes()).into_owned();
-    let message = conflicts_hint(&cherry_pick_message(&original, &picked.id().to_string(), true, b'#'), &["f".to_string()], b'#');
+    let message =
+        conflicts_hint(&cherry_pick_message(&original, &picked.id().to_string(), true, b'#'), &["f".to_string()], b'#');
     assert_eq!(file(&oracle, "MERGE_MSG").unwrap(), message);
     assert_eq!(file(&oracle, "CHERRY_PICK_HEAD").unwrap(), format!("{}\n", picked.id()));
     // diff3: the base label
@@ -232,9 +242,16 @@ fn pick_conflict_files_and_state_match_git() {
     let repo = Repository::open(&oracle).unwrap();
     let index = repo.index().unwrap();
     let conflict = index.conflicts().unwrap().next().unwrap().unwrap();
-    let rendered = render_conflict(&repo, conflict.ancestor.as_ref(), conflict.our.as_ref(), conflict.their.as_ref(), &labels, Style::Diff3)
-        .unwrap()
-        .unwrap();
+    let rendered = render_conflict(
+        &repo,
+        conflict.ancestor.as_ref(),
+        conflict.our.as_ref(),
+        conflict.their.as_ref(),
+        &labels,
+        Style::Diff3,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(String::from_utf8_lossy(&rendered), String::from_utf8_lossy(&std::fs::read(oracle.join("f")).unwrap()));
 }
 

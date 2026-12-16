@@ -1045,13 +1045,13 @@ mod tests {
             true
         };
         let base = Path::new("base");
-        assert_eq!(link_kind("sub/dir", base, &folder), LinkAs::Folder);
+        assert_eq!(link_kind("sub/dir", base, folder), LinkAs::Folder);
         assert_eq!(asked.borrow().len(), 1);
         for never_looked_at in
             ["\\\\server\\share\\x", "//server/share/x", "/rooted/x", "\\rooted\\x", "C:\\x", "c:/x", "D:rel"]
         {
             asked.borrow_mut().clear();
-            assert_eq!(link_kind(never_looked_at, base, &folder), LinkAs::File, "{never_looked_at}");
+            assert_eq!(link_kind(never_looked_at, base, folder), LinkAs::File, "{never_looked_at}");
             assert!(asked.borrow().is_empty(), "{never_looked_at} must not be looked at");
         }
         assert_eq!(link_kind("sub/file", base, |_| false), LinkAs::File);

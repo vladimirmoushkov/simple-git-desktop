@@ -258,6 +258,27 @@ fn take_back_branch(
     });
 }
 
+/// Git's refusal of a branch name whose folder is a branch (`old/y` while `old` exists) or that is a folder of branches
+/// (`old` while `old/y` exists), in Git's words.
+fn refuse_name_conflict(repo: &Repository, name: &str) -> Result<()> {
+    let target = branch_ref(name);
+    let refuse = |held: &str| {
+        git_error(format!("fatal: cannot lock ref '{target}': '{held}' exists; cannot create '{target}'"), 128)
+    };
+    for (at, _) in name.match_indices('/') {
+        let parent = branch_ref(&name[..at]);
+        if repo.find_reference(&parent).is_ok() {
+            return Err(refuse(&parent));
+        }
+    }
+    if let Ok(mut inside) = repo.references_glob(&format!("{target}/*"))
+        && let Some(Ok(first)) = inside.next()
+    {
+        return Err(refuse(&String::from_utf8_lossy(first.name_bytes())));
+    }
+    Ok(())
+}
+
 /// `git switch --create <name>`: a branch at HEAD, then HEAD on it. The files do not change.
 pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cancel: &Cancel) -> Result<()> {
     const OP: &str = "create a branch";
@@ -269,6 +290,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     if exists(&repo, name) {
         return Err(git_error(format!("fatal: a branch named '{name}' already exists"), 128));
     }
+    refuse_name_conflict(&repo, name)?;
     let head = HeadState::read(&repo)?;
     let who = committer(git, &repo)?;
     let mut hooks = HookSet::locate(git, &repo);
@@ -311,7 +333,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         return Err(error);
     }
     ended(&mut hooks, "committed", &line);
-    let _ = hooks.run(
+    let hook = hooks.run(
         "post-checkout",
         &[tip.to_string(), tip.to_string(), "1".into()],
         None,
@@ -319,6 +341,13 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         Strength::Reports,
         &Cancel::new(),
     );
+    // The branch exists; a `post-checkout` that fails makes the call fail with the hook's exit code and its output, as
+    // `git switch --create` does.
+    if let Ok(Some(run)) = hook
+        && run.code != 0
+    {
+        return Err(git_error(run.output.trim_end().to_string(), run.code));
+    }
     Ok(())
 }
 

@@ -222,7 +222,14 @@ pub fn commit(
             HeadState::Branch { name, .. } => format!("On branch {name}\n"),
             HeadState::Detached(_) => "HEAD detached\n".to_string(),
         };
-        return Err(git_error(format!("{place}nothing to commit"), 1));
+        // Git's own sentence when the working tree is clean too.
+        let clean = {
+            let mut options = git2::StatusOptions::new();
+            options.include_untracked(true).include_ignored(false).exclude_submodules(false);
+            repo.statuses(Some(&mut options)).is_ok_and(|statuses| statuses.is_empty())
+        };
+        let ending = if clean { ", working tree clean" } else { "" };
+        return Err(git_error(format!("{place}nothing to commit{ending}"), 1));
     }
 
     // 4. the message file and its hooks

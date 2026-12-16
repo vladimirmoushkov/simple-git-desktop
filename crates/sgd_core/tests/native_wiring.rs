@@ -147,6 +147,59 @@ fn create_branch_matches_switch_create() {
 }
 
 #[test]
+fn nothing_to_commit_in_a_clean_working_tree_says_what_git_says() {
+    let sb = Sandbox::new("wiring_clean");
+    let pair = Pair::new(&sb);
+    let oracle = git_try(&pair.git, &["commit", "-m", "nothing"]);
+    assert_eq!(oracle.code, 1, "{}", oracle.text());
+    let git = native();
+    let error = git.commit(&pair.location(), "nothing", None, None, &Cancel::new()).expect_err("nothing to commit");
+    let failed = error.downcast_ref::<sgd_core::GitError>().expect("a Git error");
+    assert_eq!(failed.exit_code, 1);
+    assert_eq!(failed.message.trim(), oracle.stdout.trim(), "the sentence is Git's");
+    no_program(&git);
+}
+
+#[test]
+fn a_branch_name_that_clashes_with_a_branch_folder_is_refused_in_gits_words() {
+    let sb = Sandbox::new("wiring_name_clash");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        git_ok(d, &["branch", "old"]);
+        git_ok(d, &["branch", "dir/inner"]);
+    });
+    let git = native();
+    for name in ["old/y", "dir"] {
+        let oracle = git_try(&pair.git, &["switch", "--create", name]);
+        assert_eq!(oracle.code, 128, "{}", oracle.text());
+        let error = git.create_branch(&pair.location(), name).expect_err("a name that clashes");
+        let failed = error.downcast_ref::<sgd_core::GitError>().expect("a Git error");
+        assert_eq!(failed.exit_code, 128);
+        let wanted = oracle.stderr.lines().find(|l| l.contains("cannot lock ref")).expect("Git's sentence").trim();
+        assert_eq!(failed.message.trim(), wanted, "{name}");
+    }
+    assert_same("clashing names", &pair);
+    no_program(&git);
+}
+
+#[test]
+fn a_failing_post_checkout_hook_still_leaves_the_new_branch_and_fails_the_call_like_git() {
+    let sb = Sandbox::new("wiring_create_hook");
+    let pair = Pair::new(&sb);
+    pair.both(|d| write(d, ".git/hooks/post-checkout", "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 1\n"));
+    let oracle = git_dated_try(&pair.git, T0 + 500, &["switch", "-q", "--create", "topic"]);
+    assert_eq!(oracle.code, 1, "{}", oracle.text());
+    let git = native_dated(T0 + 500);
+    let error = git.create_branch(&pair.location(), "topic").expect_err("the hook fails the call");
+    let failed = error.downcast_ref::<sgd_core::GitError>().expect("a Git error");
+    assert_eq!(failed.exit_code, 1, "{error:#}");
+    assert!(failed.message.contains("post-checkout says no"), "the hook's output is in the details: {error:#}");
+    assert!(oracle.stderr.contains("post-checkout says no"));
+    assert_same("create with a failing post-checkout", &pair);
+    no_program(&git);
+}
+
+#[test]
 fn create_branch_before_the_first_commit_moves_only_head() {
     let sb = Sandbox::new("wiring_create_unborn");
     let pair = Pair::empty(&sb);

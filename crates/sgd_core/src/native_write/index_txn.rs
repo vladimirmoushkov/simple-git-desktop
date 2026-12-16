@@ -307,6 +307,45 @@ impl IndexTxn {
         Ok(())
     }
 
+    /// `stage`, for a file whose blob `id` the caller has already stored (read, converted, written): `stat` is the
+    /// file's own `symlink_metadata` (a regular file). The entry gets the file's stat data and the mode, the case
+    /// spelling and the symbolic-link rules of `stage`, but libgit2 does not look at the file again: its per-file
+    /// attribute and ignore lookups cost about 4 ms each on Windows, ten times the time of reading and hashing it.
+    /// A conflicted path is resolved by it.
+    pub fn stage_stored(&mut self, relative: &str, id: git2::Oid, stat: &std::fs::Metadata) -> Result<(), Error> {
+        let existing = self.existing(relative);
+        if let Some(entry) = &existing
+            && entry.flags & ASSUME_VALID != 0
+        {
+            return Ok(());
+        }
+        let path = match &existing {
+            Some(entry) => entry.path.clone(),
+            None if self.settings.ignorecase => self.adjust_dirname_case(relative).into_bytes(),
+            None => relative.as_bytes().to_vec(),
+        };
+        if existing.is_none() {
+            // `git add` of a conflicted path resolves it: the stages go to the resolve-undo extension, as libgit2's
+            // `add_bypath` (and `remove_bypath`) do.
+            let name = String::from_utf8_lossy(&path).into_owned();
+            if (1..=3).any(|stage| self.index.get_path(Path::new(&name), stage).is_some()) {
+                self.index.remove_path(Path::new(&name))?;
+            }
+        }
+        let from_stat = if file_is_executable(stat) { MODE_EXEC } else { MODE_FILE };
+        let mut entry = stat_entry(stat);
+        entry.mode = self.mode_like_git(existing.as_ref().map(|e| e.mode), from_stat);
+        entry.path = path;
+        entry.id = id;
+        self.index.add(&entry)?;
+        if self.settings.ignorecase
+            && let Some(entry) = self.index.get_path(Path::new(&String::from_utf8_lossy(&entry.path).into_owned()), 0)
+        {
+            self.fold().add(&entry);
+        }
+        Ok(())
+    }
+
     /// Only `Index::add_path`: what an index with no settings does by itself (the negative control of the tests).
     pub fn stage_raw(&mut self, relative: &str) -> Result<(), Error> {
         self.index.add_path(Path::new(relative))
@@ -470,4 +509,59 @@ fn sharing_violation(error: &std::io::Error) -> bool {
 #[cfg(not(windows))]
 fn sharing_violation(_: &std::io::Error) -> bool {
     false
+}
+
+fn file_is_executable(stat: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        stat.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stat;
+        false
+    }
+}
+
+/// An index entry with the stat fields libgit2 itself would take from `stat` (the id, mode and path are the caller's).
+fn stat_entry(stat: &std::fs::Metadata) -> IndexEntry {
+    let time = |t: std::io::Result<std::time::SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(IndexTime::new(0, 0), |d| IndexTime::new(d.as_secs() as i32, d.subsec_nanos()))
+    };
+    #[allow(unused_mut)]
+    let (mut dev, mut ino, mut uid, mut gid) = (0u32, 0u32, 0u32, 0u32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (dev, ino, uid, gid) = (stat.dev() as u32, stat.ino() as u32, stat.uid(), stat.gid());
+    }
+    #[cfg(unix)]
+    let (ctime, mtime) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            IndexTime::new(stat.ctime() as i32, stat.ctime_nsec() as u32),
+            IndexTime::new(stat.mtime() as i32, stat.mtime_nsec() as u32),
+        )
+    };
+    #[cfg(not(unix))]
+    let (ctime, mtime) = (time(stat.created()), time(stat.modified()));
+    #[cfg(unix)]
+    let _ = time;
+    IndexEntry {
+        ctime,
+        mtime,
+        dev,
+        ino,
+        mode: 0,
+        uid,
+        gid,
+        file_size: stat.len() as u32,
+        id: git2::Oid::ZERO_SHA1,
+        flags: 0,
+        flags_extended: 0,
+        path: Vec::new(),
+    }
 }

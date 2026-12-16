@@ -36,3 +36,5 @@ mod g2fix2_failures;
 mod g2fix2_worktree;
 mod hooks;
 mod init;
+mod t5d_rewrite;
+mod t5d_state;

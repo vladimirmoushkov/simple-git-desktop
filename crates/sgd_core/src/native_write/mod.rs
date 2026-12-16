@@ -34,7 +34,10 @@ pub mod hooks;
 pub mod identity;
 pub mod index_txn;
 pub mod init;
+pub mod merge_compute;
+pub mod merge_state;
 pub mod refs;
+pub mod rewrite;
 pub mod worktree_guard;
 
 pub use branches::{BranchDeleted, create_branch, delete_branch, rename_branch, switch_branch};
@@ -42,6 +45,7 @@ pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
 pub use init::{init, init_with_step};
+pub use rewrite::{squash_commits, undo_commit};
 
 use crate::Git;
 use crate::model::RepositoryLocation;

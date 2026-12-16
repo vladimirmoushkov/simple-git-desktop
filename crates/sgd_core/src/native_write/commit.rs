@@ -375,7 +375,7 @@ fn has_intent_to_add(index: &git2::Index) -> bool {
 
 /// The tree of the index as `git commit` commits it: a path added with `git add -N` is not part of it (the index
 /// holds it as the empty blob, which `write_tree` would commit as an empty file).
-fn tree_without_intent_to_add(repo: &Repository, index: &mut git2::Index) -> Result<Oid> {
+pub(crate) fn tree_without_intent_to_add(repo: &Repository, index: &mut git2::Index) -> Result<Oid> {
     if !has_intent_to_add(index) {
         return index.write_tree().map_err(|e| super::fatal(&e));
     }

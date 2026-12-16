@@ -88,7 +88,7 @@ fn symbolic_line(new_branch: &str) -> Vec<u8> {
 // ------------------------------------------------------------------------------------------ reference-transaction
 
 /// `prepared` for one ref update. A hook that refuses stops the operation (and gets `aborted`).
-fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
+pub(super) fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
     if let Err(error) =
         hooks.run("reference-transaction", &["prepared".into()], Some(line), &[], Strength::Aborts, cancel)
     {
@@ -99,7 +99,7 @@ fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
 }
 
 /// `committed` or `aborted`; these only report.
-fn ended(hooks: &mut HookSet, state: &str, line: &[u8]) {
+pub(super) fn ended(hooks: &mut HookSet, state: &str, line: &[u8]) {
     let _ = hooks.run("reference-transaction", &[state.into()], Some(line), &[], Strength::Reports, &Cancel::new());
 }
 

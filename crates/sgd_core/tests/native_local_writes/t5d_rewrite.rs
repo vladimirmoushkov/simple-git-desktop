@@ -1,0 +1,538 @@
+//! T5d item 1: undo the last commit and squash commits without a Git program, against the Git command line
+//! version of the same two actions (`Git::undo_commit_with_placement`, `Git::squash_commits`).
+
+use super::support::*;
+use sgd_core::native_write::{set_failpoint, squash_commits, undo_commit};
+use sgd_core::{Cancel, Git, Identity};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+
+/// The Git command line engine of the oracle copy, with the same dates the native engine gets.
+fn oracle(time: i64) -> Git {
+    let mut variables = base_variables();
+    variables.extend(dated(time));
+    let git = Git::with_environment(super::common::git_executable(), variables);
+    git.locations().confirmed();
+    git
+}
+
+fn more_commits(d: &Path, count: usize) {
+    for i in 0..count {
+        write(d, &format!("f{i}.txt"), &format!("file {i}\n"));
+        git_ok(d, &["add", &format!("f{i}.txt")]);
+        git_dated_ok(d, T0 + 200 + 10 * i as i64, &["commit", "-q", "-m", &format!("commit {i}\n\nbody {i}")]);
+    }
+}
+
+fn ids(d: &Path, range: &str) -> Vec<String> {
+    git_ok(d, &["rev-list", "--reverse", range]).lines().map(str::to_string).collect()
+}
+
+fn install_hooks(d: &Path) {
+    let folder = git_dir(d).join("hooks");
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["reference-transaction", "post-index-change", "post-checkout", "post-rewrite"] {
+        let body = format!(
+            "#!/bin/sh\n{{\necho \"== {name} $*\"\nif [ {name} = reference-transaction ]; then while read -r line; do echo \"stdin: $line\"; done; fi\n}} >> .git/hooklog\n"
+        );
+        std::fs::write(folder.join(name), body).unwrap();
+    }
+}
+
+fn hook_log(d: &Path) -> String {
+    let mut lines: Vec<String> = read(&git_dir(d), "hooklog").lines().map(str::to_string).collect();
+    // the order of post-index-change against the ref announcements is Git's own; what must match is what ran
+    lines.sort();
+    lines.join("\n")
+}
+
+fn orig_head(d: &Path) -> String {
+    read(&git_dir(d), "ORIG_HEAD").trim().to_string()
+}
+
+fn no_residue(d: &Path) {
+    let leftovers = lock_files(d);
+    assert!(leftovers.is_empty(), "lock or temporary files left: {leftovers:?}");
+}
+
+struct Done {
+    oracle: anyhow::Result<sgd_core::UndoCommitResult>,
+    native: anyhow::Result<sgd_core::UndoCommitResult>,
+}
+
+fn undo_pair(pair: &Pair, branch: &str, time: i64) -> Done {
+    let expected = head_id(&pair.git);
+    let oracle_result = oracle(time).undo_commit_with_placement(&location(&pair.git), branch, &expected);
+    let native_expected = head_id(&pair.native);
+    let native_result = undo_commit(&native_dated(time), &pair.location(), branch, &native_expected, &Cancel::new());
+    Done { oracle: oracle_result, native: native_result }
+}
+
+fn assert_equal_after(what: &str, pair: &Pair) {
+    assert_same(what, pair);
+    assert_eq!(orig_head(&pair.git), orig_head(&pair.native), "{what}: ORIG_HEAD");
+    assert_eq!(hook_log(&pair.git), hook_log(&pair.native), "{what}: hooks");
+    no_residue(&pair.native);
+    assert!(git_try(&pair.native, &["fsck", "--no-dangling"]).ok(), "{what}: fsck");
+}
+
+fn assert_undo(what: &str, pair: &Pair, branch: &str, time: i64) {
+    let done = undo_pair(pair, branch, time);
+    let oracle = done.oracle.unwrap_or_else(|e| panic!("{what}: Git's undo failed: {e}"));
+    let native = done.native.unwrap_or_else(|e| panic!("{what}: native undo failed: {e}"));
+    assert_eq!(oracle, native, "{what}: the result");
+    assert_equal_after(what, pair);
+}
+
+#[test]
+fn undo_matches_git_with_a_clean_index() {
+    let sb = Sandbox::new("t5d_undo_clean");
+    let pair = Pair::new(&sb);
+    pair.both(install_hooks);
+    pair.both(|d| more_commits(d, 3));
+    assert_undo("undo", &pair, "main", T0 + 900);
+    // the commit's file is now untracked, and the index holds the parent's tree
+    assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]).trim(), "?? f2.txt");
+}
+
+#[test]
+fn undo_keeps_what_is_already_staged() {
+    let sb = Sandbox::new("t5d_undo_staged");
+    let pair = Pair::new(&sb);
+    pair.both(|d| more_commits(d, 2));
+    pair.both(|d| {
+        write(d, "staged.txt", "s\n");
+        git_ok(d, &["add", "staged.txt"]);
+        write(d, "f0.txt", "edited\n");
+    });
+    let done = undo_pair(&pair, "main", T0 + 900);
+    let (oracle, native) = (done.oracle.unwrap(), done.native.unwrap());
+    assert!(native.staged && oracle.staged, "an index that differs is kept");
+    assert_equal_after("undo with staged changes", &pair);
+}
+
+#[test]
+fn undo_with_unstaged_untracked_and_ignored_files_around() {
+    let sb = Sandbox::new("t5d_undo_around");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        write(d, ".gitignore", "ign/\n*.log\n");
+        git_ok(d, &["add", ".gitignore"]);
+        git_dated_ok(d, T0 + 100, &["commit", "-q", "-m", "ignore"]);
+        more_commits(d, 2);
+        write(d, "f0.txt", "edited but not staged\n");
+        write(d, "new.txt", "untracked\n");
+        write(d, "ign/x", "ignored\n");
+        write(d, "a.log", "ignored\n");
+    });
+    assert_undo("undo around", &pair, "main", T0 + 901);
+}
+
+#[test]
+fn undo_a_root_commit_leaves_the_branch_unborn() {
+    let sb = Sandbox::new("t5d_undo_root");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        install_hooks(d);
+        write(d, "a.txt", "a\n");
+        git_ok(d, &["add", "a.txt"]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "root"]);
+    });
+    assert_undo("undo root", &pair, "main", T0 + 5);
+    assert_eq!(branch_id(&pair.native, "main"), None);
+    assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]).trim(), "?? a.txt");
+}
+
+#[test]
+fn undo_a_merge_commit_goes_to_the_first_parent() {
+    let sb = Sandbox::new("t5d_undo_merge");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        git_dated_ok(d, T0 + 300, &["merge", "-q", "--no-ff", "-m", "merge other", "other"]);
+    });
+    assert_undo("undo merge", &pair, "main", T0 + 901);
+}
+
+#[test]
+fn undo_with_an_intent_to_add_entry_matches_git() {
+    let sb = Sandbox::new("t5d_undo_ita");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        more_commits(d, 1);
+        write(d, "ita.txt", "i\n");
+        git_ok(d, &["add", "-N", "ita.txt"]);
+    });
+    assert_undo("undo ita", &pair, "main", T0 + 902);
+}
+
+#[test]
+fn undo_with_an_unmerged_index_keeps_it() {
+    let sb = Sandbox::new("t5d_undo_unmerged");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        write(d, "u.txt", "base\n");
+        git_ok(d, &["add", "u.txt"]);
+        git_dated_ok(d, T0 + 130, &["commit", "-q", "-m", "u base"]);
+        git_ok(d, &["switch", "-q", "-c", "other2"]);
+        write(d, "u.txt", "other\n");
+        git_dated_ok(d, T0 + 140, &["commit", "-q", "-am", "u other"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        write(d, "u.txt", "main\n");
+        git_dated_ok(d, T0 + 150, &["commit", "-q", "-am", "u main"]);
+        // an unmerged index without a merge in progress: what `git stash pop` leaves after a conflict
+        let _ = git_try(d, &["merge", "other2"]);
+        git_ok(d, &["merge", "--quit"]);
+    });
+    assert_undo("undo unmerged", &pair, "main", T0 + 903);
+}
+
+#[test]
+fn undo_refuses_like_the_git_version() {
+    let sb = Sandbox::new("t5d_undo_refuse");
+    let pair = Pair::new(&sb);
+    pair.both(|d| more_commits(d, 1));
+    let stale = head_id(&pair.native);
+    let before = snapshot(&pair.native);
+    let native = native_dated(T0 + 910);
+    let location = pair.location();
+    // another branch
+    assert!(undo_commit(&native, &location, "other", &stale, &Cancel::new()).is_err());
+    // not the tip
+    let parent = git_ok(&pair.native, &["rev-parse", "HEAD^"]).trim().to_string();
+    assert!(undo_commit(&native, &location, "main", &parent, &Cancel::new()).is_err());
+    // not an id
+    assert!(undo_commit(&native, &location, "main", "main", &Cancel::new()).is_err());
+    // an operation in progress
+    for state in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        std::fs::write(git_dir(&pair.native).join(state), format!("{stale}\n")).unwrap();
+        let error = undo_commit(&native, &location, "main", &stale, &Cancel::new()).unwrap_err();
+        assert!(error.to_string().contains("operation in progress"), "{state}: {error}");
+        std::fs::remove_file(git_dir(&pair.native).join(state)).unwrap();
+    }
+    std::fs::create_dir_all(git_dir(&pair.native).join("rebase-merge")).unwrap();
+    assert!(undo_commit(&native, &location, "main", &stale, &Cancel::new()).is_err());
+    std::fs::remove_dir_all(git_dir(&pair.native).join("rebase-merge")).unwrap();
+    // a lock held by somebody else: nothing changes, their lock stays
+    for lock in ["index.lock", "HEAD.lock"] {
+        std::fs::write(git_dir(&pair.native).join(lock), "").unwrap();
+        let error = undo_commit(&native, &location, "main", &stale, &Cancel::new()).unwrap_err();
+        assert!(sgd_core::native_write::lock_held(&error).is_some(), "{lock}: {error}");
+        assert!(git_dir(&pair.native).join(lock).exists());
+        std::fs::remove_file(git_dir(&pair.native).join(lock)).unwrap();
+    }
+    assert_eq!(before, snapshot(&pair.native), "refusals change nothing");
+    assert_eq!(orig_head(&pair.native), "");
+}
+
+#[test]
+fn undo_stops_at_a_hook_that_refuses_and_changes_nothing_but_orig_head_like_git() {
+    let sb = Sandbox::new("t5d_undo_hook");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        more_commits(d, 1);
+        let folder = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        // refuse the move of the branch, not the write of ORIG_HEAD
+        std::fs::write(
+            folder.join("reference-transaction"),
+            "#!/bin/sh\nif [ \"$1\" = prepared ]; then if grep -q refs/heads/main; then exit 1; fi; fi\n",
+        )
+        .unwrap();
+    });
+    let done = undo_pair(&pair, "main", T0 + 911);
+    assert!(done.oracle.is_err() && done.native.is_err());
+    assert_same("a refused undo", &pair);
+    assert_eq!(orig_head(&pair.git), orig_head(&pair.native));
+    no_residue(&pair.native);
+}
+
+// ---------------------------------------------------------------------------------------------------------- squash
+
+fn squash_pair(
+    pair: &Pair,
+    branch: &str,
+    selection: &dyn Fn(&Path) -> Vec<String>,
+    message: &str,
+    identity: Option<&Identity>,
+    time: i64,
+) -> (anyhow::Result<()>, anyhow::Result<String>) {
+    let (git_head, native_head) = (head_id(&pair.git), head_id(&pair.native));
+    let oracle_result = oracle(time).squash_commits(
+        &location(&pair.git),
+        branch,
+        &git_head,
+        &selection(&pair.git),
+        message,
+        identity,
+    );
+    let native_result = squash_commits(
+        &native_dated(time),
+        &pair.location(),
+        branch,
+        &native_head,
+        &selection(&pair.native),
+        message,
+        identity,
+        &Cancel::new(),
+    );
+    (oracle_result, native_result)
+}
+
+fn assert_squash(
+    what: &str,
+    pair: &Pair,
+    selection: &dyn Fn(&Path) -> Vec<String>,
+    message: &str,
+    identity: Option<&Identity>,
+) {
+    let (oracle, native) = squash_pair(pair, "main", selection, message, identity, T0 + 950);
+    oracle.unwrap_or_else(|e| panic!("{what}: Git's squash failed: {e}"));
+    let tip = native.unwrap_or_else(|e| panic!("{what}: native squash failed: {e}"));
+    assert_eq!(tip, head_id(&pair.native));
+    assert_eq!(head_id(&pair.git), head_id(&pair.native), "{what}: the commit objects must be identical");
+    for rev in ["HEAD", "HEAD~1", "HEAD~2"] {
+        let g = git_try(&pair.git, &["cat-file", "-p", rev]);
+        let n = git_try(&pair.native, &["cat-file", "-p", rev]);
+        assert_eq!((g.ok(), g.stdout), (n.ok(), n.stdout), "{what}: {rev}");
+    }
+    assert_equal_after(what, pair);
+}
+
+#[test]
+fn squash_the_newest_commits_matches_git() {
+    let sb = Sandbox::new("t5d_squash_newest");
+    let pair = Pair::new(&sb);
+    pair.both(install_hooks);
+    pair.both(|d| more_commits(d, 4));
+    assert_squash("squash newest", &pair, &|d| ids(d, "HEAD~2..HEAD"), "squashed\n\nbody", None);
+}
+
+#[test]
+fn squash_in_the_middle_replays_what_comes_after() {
+    let sb = Sandbox::new("t5d_squash_middle");
+    let pair = Pair::new(&sb);
+    pair.both(|d| more_commits(d, 5));
+    assert_squash("squash middle", &pair, &|d| ids(d, "HEAD~4..HEAD~2"), "middle", None);
+}
+
+#[test]
+fn squash_including_the_root_commit() {
+    let sb = Sandbox::new("t5d_squash_root");
+    let pair = Pair::new(&sb);
+    pair.both(|d| more_commits(d, 2));
+    assert_squash("squash root", &pair, &|d| ids(d, "HEAD~1"), "with root", None);
+}
+
+#[test]
+fn squash_with_the_identity_of_the_app() {
+    let sb = Sandbox::new("t5d_squash_identity");
+    let pair = Pair::new(&sb);
+    pair.both(|d| more_commits(d, 3));
+    let identity = Identity { name: "App Person".into(), email: "app@example.com".into() };
+    assert_squash("squash identity", &pair, &|d| ids(d, "HEAD~2..HEAD"), "by the app", Some(&identity));
+}
+
+#[test]
+fn squash_replays_authors_and_zones_of_the_later_commits() {
+    let sb = Sandbox::new("t5d_squash_authors");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        for (i, (name, zone)) in [("Ann Author", "+0530"), ("Bo Builder", "-0800"), ("Cy Coder", "+0000")].iter().enumerate() {
+            write(d, &format!("g{i}.txt"), "g\n");
+            git_ok(d, &["add", &format!("g{i}.txt")]);
+            let date = format!("{} {zone}", T0 + 300 + i as i64 * 7);
+            let env = [
+                ("GIT_AUTHOR_NAME".to_string(), name.to_string()),
+                ("GIT_AUTHOR_EMAIL".to_string(), "who@example.com".to_string()),
+                ("GIT_AUTHOR_DATE".to_string(), date.clone()),
+                ("GIT_COMMITTER_NAME".to_string(), "Committer".to_string()),
+                ("GIT_COMMITTER_EMAIL".to_string(), "c@example.com".to_string()),
+                ("GIT_COMMITTER_DATE".to_string(), date),
+            ];
+            let out = git_try_env(d, &env, &["commit", "-q", "-m", &format!("by {name}\n\nTrailer: {i}")]);
+            assert!(out.ok(), "{}", out.text());
+        }
+    });
+    assert_squash("squash authors", &pair, &|d| ids(d, "HEAD~4..HEAD~2"), "two with a tail", None);
+}
+
+#[test]
+fn squash_refusals_match_git() {
+    let sb = Sandbox::new("t5d_squash_refuse");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        more_commits(d, 3);
+        git_ok(d, &["switch", "-q", "-c", "side", "HEAD~2"]);
+        write(d, "side.txt", "s\n");
+        git_ok(d, &["add", "side.txt"]);
+        git_dated_ok(d, T0 + 400, &["commit", "-q", "-m", "side"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        git_dated_ok(d, T0 + 410, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+        more_commits_named(d, 1);
+    });
+    let cases: Vec<(&str, Box<dyn Fn(&Path) -> Vec<String>>, &str)> = vec![
+        ("one commit", Box::new(|d| ids(d, "HEAD~1..HEAD")), "x"),
+        ("not consecutive", Box::new(|d| vec![rev(d, "HEAD"), rev(d, "HEAD~2")]), "x"),
+        ("duplicate", Box::new(|d| vec![rev(d, "HEAD"), rev(d, "HEAD")]), "x"),
+        ("a merge in the selection", Box::new(|d| vec![rev(d, "HEAD~1"), rev(d, "HEAD~2")]), "x"),
+        ("a merge in the tail", Box::new(|d| vec![rev(d, "HEAD~3"), rev(d, "HEAD~4")]), "x"),
+        ("not an id", Box::new(|d| vec![rev(d, "HEAD"), "abc".to_string()]), "x"),
+        ("another branch", Box::new(|d| vec![rev(d, "side"), rev(d, "side~1")]), "x"),
+        ("blank message", Box::new(|d| ids(d, "HEAD~2..HEAD")), "  "),
+    ];
+    for (what, selection, message) in cases {
+        let (oracle, native) = squash_pair(&pair, "main", &*selection, message, None, T0 + 960);
+        assert!(oracle.is_err(), "{what}: Git's version must refuse");
+        assert!(native.is_err(), "{what}: the native one must refuse");
+        assert_same(&format!("refused: {what}"), &pair);
+    }
+    // stale tip and wrong branch
+    let stale = rev(&pair.native, "HEAD~1");
+    let selection = ids(&pair.native, "HEAD~4..HEAD~2");
+    let error = squash_commits(&native_dated(T0), &pair.location(), "main", &stale, &selection, "x", None, &Cancel::new())
+        .unwrap_err();
+    assert!(error.to_string().contains("changed"), "{error}");
+    assert!(
+        squash_commits(&native_dated(T0), &pair.location(), "side", &head_id(&pair.native), &selection, "x", None, &Cancel::new())
+            .is_err()
+    );
+}
+
+fn more_commits_named(d: &Path, count: usize) {
+    for i in 0..count {
+        write(d, &format!("after{i}.txt"), "after\n");
+        git_ok(d, &["add", &format!("after{i}.txt")]);
+        git_dated_ok(d, T0 + 500 + 10 * i as i64, &["commit", "-q", "-m", &format!("after {i}")]);
+    }
+}
+
+fn rev(d: &Path, name: &str) -> String {
+    git_ok(d, &["rev-parse", name]).trim().to_string()
+}
+
+#[test]
+fn squash_refuses_signing_by_name_and_changes_nothing() {
+    let sb = Sandbox::new("t5d_squash_sign");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        more_commits(d, 3);
+        git_ok(d, &["config", "commit.gpgsign", "true"]);
+    });
+    let before = snapshot(&pair.native);
+    let selection = ids(&pair.native, "HEAD~2..HEAD");
+    let error = squash_commits(
+        &native_dated(T0),
+        &pair.location(),
+        "main",
+        &head_id(&pair.native),
+        &selection,
+        "x",
+        None,
+        &Cancel::new(),
+    )
+    .unwrap_err();
+    assert!(sgd_core::unsupported(&error).is_some() || error.to_string().contains("gpgSign"), "{error}");
+    assert_eq!(before, snapshot(&pair.native));
+}
+
+// ------------------------------------------------------------------------------------------------ failure injection
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Fail,
+    Die,
+}
+
+fn inject<R>(step: &'static str, mode: Mode, call: impl FnOnce() -> R) -> (Option<R>, bool) {
+    let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = hit.clone();
+    set_failpoint(Some(Box::new(move |name| {
+        (name == step).then(|| {
+            seen.set(true);
+            mode == Mode::Die
+        })
+    })));
+    let outcome = catch_unwind(AssertUnwindSafe(call));
+    set_failpoint(None);
+    (outcome.ok(), hit.get())
+}
+
+fn remove_stale_locks(d: &Path) {
+    for lock in ["HEAD.lock", "index.lock", "ORIG_HEAD.lock", "refs/heads/main.lock"] {
+        let _ = std::fs::remove_file(git_dir(d).join(lock));
+    }
+}
+
+/// After a failure or a death at `step`: the branch is at the old tip or at the new one and every object is there, the
+/// index file is whole (the old one or the new one), and a second run after the clean-up succeeds.
+#[test]
+fn undo_that_fails_or_dies_at_any_step_loses_nothing() {
+    for step in ["undo:orig-head", "undo:branch", "undo:index"] {
+        for mode in [Mode::Fail, Mode::Die] {
+            let sb = Sandbox::new("t5d_undo_inject");
+            let pair = Pair::new(&sb);
+            pair.both(|d| more_commits(d, 2));
+            let d = &pair.native;
+            let tip = head_id(d);
+            let before_index = staged(d);
+            let git = native_dated(T0 + 970);
+            let location = pair.location();
+            let (outcome, hit) = inject(step, mode, || undo_commit(&git, &location, "main", &tip, &Cancel::new()));
+            assert!(hit, "{step}: the step must run");
+            let label = format!("undo {step} {mode:?}");
+            match (&outcome, mode) {
+                (Some(Err(_)), Mode::Fail) => {}
+                (None, Mode::Die) => {}
+                other => panic!("{label}: unexpected outcome {other:?}"),
+            }
+            if mode == Mode::Fail {
+                no_residue(d);
+                // a failed undo changed nothing the person can see: the branch and the index are as they were
+                assert_eq!(head_id(d), tip, "{label}: branch");
+                assert_eq!(staged(d), before_index, "{label}: index");
+            } else {
+                // a death leaves its lock files; the data is whole
+                let now = branch_id(d, "main").unwrap();
+                let parent = rev(d, &format!("{tip}^"));
+                assert!(now == tip || now == parent, "{label}: the branch names a commit that is not its old or new tip");
+                assert!(git_try(d, &["fsck", "--no-dangling"]).ok(), "{label}: fsck");
+                let parsed = git_try(d, &["ls-files", "-s"]);
+                assert!(parsed.ok(), "{label}: the index must still read");
+                remove_stale_locks(d);
+            }
+            // the repository is usable and a new undo does what the first one meant to do
+            let tip_now = head_id(d);
+            let again = undo_commit(&native_dated(T0 + 971), &location, "main", &tip_now, &Cancel::new());
+            assert!(again.is_ok(), "{label}: a second undo must work: {:?}", again.err());
+        }
+    }
+}
+
+#[test]
+fn squash_that_fails_or_dies_leaves_the_branch_alone() {
+    for mode in [Mode::Fail, Mode::Die] {
+        let sb = Sandbox::new("t5d_squash_inject");
+        let pair = Pair::new(&sb);
+        pair.both(|d| more_commits(d, 3));
+        let d = &pair.native;
+        let tip = head_id(d);
+        let selection = ids(d, "HEAD~2..HEAD");
+        let git = native_dated(T0 + 980);
+        let location = pair.location();
+        let (outcome, hit) = inject("squash:ref", mode, || {
+            squash_commits(&git, &location, "main", &tip, &selection, "x", None, &Cancel::new())
+        });
+        assert!(hit);
+        match (&outcome, mode) {
+            (Some(Err(_)), Mode::Fail) | (None, Mode::Die) => {}
+            other => panic!("{mode:?}: unexpected {other:?}"),
+        }
+        assert_eq!(head_id(d), tip, "{mode:?}: the branch did not move");
+        assert!(git_try(d, &["fsck", "--no-dangling"]).ok());
+        remove_stale_locks(d);
+        assert!(
+            squash_commits(&git, &location, "main", &tip, &selection, "x", None, &Cancel::new()).is_ok(),
+            "{mode:?}: a second squash works"
+        );
+    }
+}

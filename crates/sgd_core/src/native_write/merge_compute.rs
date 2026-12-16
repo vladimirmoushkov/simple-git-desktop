@@ -86,34 +86,83 @@ fn config_flag(config: &git2::Config, key: &str) -> Option<String> {
     config.get_string(key).ok().map(|v| v.trim().to_ascii_lowercase())
 }
 
-fn refuse_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<(), Refusal> {
+/// The settings that change how Git merges, read once.
+struct Settings {
+    /// rename detection is on (`merge.renames`, else `diff.renames`)
+    renames: bool,
+    /// folders that moved are followed (`merge.directoryRenames` is `true` or `conflict`; the default is `conflict`)
+    directory_renames: bool,
+    /// `merge.renormalize`
+    renormalize: bool,
+    /// the most files Git pairs by content (`merge.renameLimit`, else `diff.renameLimit`)
+    rename_limit: Option<(i64, &'static str)>,
+}
+
+/// A Git boolean: `Some` for the spellings Git knows, `None` for anything else.
+fn git_bool(value: &str) -> Option<bool> {
+    match value {
+        "true" | "yes" | "on" | "1" | "" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settings, Refusal> {
     let Ok(config) = repo.config() else { return refuse("settings: unreadable", "the configuration cannot be read") };
-    let is_yes = |value: &str| matches!(value, "true" | "yes" | "on" | "1" | "");
-    if let Some(v) = config_flag(&config, "merge.renormalize")
-        && !matches!(v.as_str(), "false" | "no" | "off" | "0")
-    {
-        gate!(skip, "settings: merge.renormalize", "merge.renormalize is on");
+    let mut settings = Settings { renames: true, directory_renames: true, renormalize: false, rename_limit: None };
+    // an entry without a value is a true boolean for Git
+    let valueless = |key: &str| config.get_entry(key).is_ok_and(|entry| !entry.has_value());
+    let read = |key: &str| config_flag(&config, key).or_else(|| valueless(key).then(String::new));
+    if let Some(v) = read("merge.renormalize") {
+        match git_bool(&v) {
+            Some(on) => settings.renormalize = on,
+            None => gate!(skip, "settings: merge.renormalize", format!("merge.renormalize is {v}")),
+        }
     }
-    if let Some(v) = config_flag(&config, "merge.directoryrenames")
-        && v != "conflict"
-    {
-        gate!(skip, "settings: merge.directoryRenames", format!("merge.directoryRenames is {v}"));
+    if let Some(v) = read("merge.directoryrenames") {
+        match v.as_str() {
+            "conflict" | "true" | "yes" | "on" | "1" | "" => {}
+            "false" | "no" | "off" | "0" => settings.directory_renames = false,
+            _ => gate!(skip, "settings: merge.directoryRenames", format!("merge.directoryRenames is {v}")),
+        }
     }
-    for (key, reason) in [("merge.renames", "settings: merge.renames"), ("diff.renames", "settings: diff.renames")] {
-        if let Some(v) = config_flag(&config, key)
-            && !is_yes(&v)
-        {
-            gate!(skip, reason, format!("{key} is {v}"));
+    // `merge.renames` is the setting of a merge; `diff.renames` is its default for `git merge` but not for every Git
+    // command that merges (`merge-tree` does not read it), so a merge that depends on it alone is not computed
+    let mut merge_renames_set = false;
+    if let Some(v) = read("merge.renames") {
+        match git_bool(&v) {
+            Some(on) => {
+                settings.renames = on;
+                merge_renames_set = true;
+            }
+            None => gate!(skip, "settings: merge.renames", format!("merge.renames is {v}")),
+        }
+    }
+    if !merge_renames_set && let Some(v) = read("diff.renames") {
+        match git_bool(&v) {
+            Some(true) => {}
+            _ => gate!(skip, "settings: diff.renames", format!("diff.renames is {v}")),
         }
     }
     for (key, reason) in
-        [("merge.renamelimit", "settings: merge.renameLimit"), ("diff.renamelimit", "settings: diff.renameLimit")]
+        [("diff.renamelimit", "settings: diff.renameLimit"), ("merge.renamelimit", "settings: merge.renameLimit")]
     {
-        if config_flag(&config, key).is_some() {
-            gate!(skip, reason, format!("{key} is set"));
+        if let Some(v) = config_flag(&config, key) {
+            match v.parse::<i64>() {
+                Ok(limit) if limit > 0 => settings.rename_limit = Some((limit, reason)),
+                _ => gate!(skip, reason, format!("{key} is {v}")),
+            }
         }
     }
-    Ok(())
+    Ok(settings)
+}
+
+/// Whether Git, with `limit` set, would stop pairing renames by content for this side (it then pairs only exact
+/// copies): the counts it compares are those left after the exact pairs, so the counts of all added and deleted files
+/// are an upper bound; when even they are within the limit, the limit changes nothing.
+fn within_rename_limit(side: &Side, limit: i64) -> bool {
+    let (adds, dels) = (side.added.len() as i64, side.deleted.len() as i64);
+    (adds <= limit || dels <= limit) && adds.saturating_mul(dels) <= limit.saturating_mul(limit)
 }
 
 fn blob_text(repo: &Repository, id: Oid) -> Option<String> {
@@ -131,44 +180,64 @@ fn mentions_merge(text: &str) -> bool {
     })
 }
 
-/// A `merge` attribute in any `.gitattributes` of the three trees, in `info/attributes` or in the user's attributes
-/// file.
-fn refuse_merge_attributes(repo: &Repository, trees: &[&Tree<'_>]) -> std::result::Result<(), Refusal> {
-    let found = |what: String| refuse("attributes", format!("{what} sets a merge attribute"));
+/// The first attributes file (any `.gitattributes` of the trees, `info/attributes`, the user's attributes file) whose
+/// text `mentions` something of interest.
+fn scan_attributes(repo: &Repository, trees: &[&Tree<'_>], mentions: fn(&str) -> bool) -> Option<String> {
     for tree in trees {
         let mut hit: Option<String> = None;
         let _ = tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
             if entry.name().ok() == Some(".gitattributes")
                 && entry.kind() == Some(git2::ObjectType::Blob)
                 && let Some(text) = blob_text(repo, entry.id())
-                && mentions_merge(&text)
+                && mentions(&text)
             {
                 hit = Some(format!("{root}.gitattributes"));
                 return git2::TreeWalkResult::Abort;
             }
             git2::TreeWalkResult::Ok
         });
-        if let Some(name) = hit {
-            return found(name);
+        if hit.is_some() {
+            return hit;
         }
     }
     let info = repo.path().join("info").join("attributes");
     let common = repo.commondir().join("info").join("attributes");
     for path in [info, common] {
         if let Ok(text) = std::fs::read_to_string(&path)
-            && mentions_merge(&text)
+            && mentions(&text)
         {
-            return found("info/attributes".to_string());
+            return Some("info/attributes".to_string());
         }
     }
     if let Ok(config) = repo.config()
         && let Ok(file) = config.get_path("core.attributesfile")
         && let Ok(text) = std::fs::read_to_string(file)
-        && mentions_merge(&text)
+        && mentions(&text)
     {
-        return found("the attributes file".to_string());
+        return Some("the attributes file".to_string());
     }
-    Ok(())
+    None
+}
+
+/// An `ident` or `filter` attribute (set, unset or given a value).
+fn mentions_conversion(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with('#')
+            && line.split_whitespace().skip(1).any(|word| {
+                let word = word.trim_start_matches(['-', '!']);
+                word == "ident" || word == "filter" || word.starts_with("filter=")
+            })
+    })
+}
+
+/// A `merge` attribute in any `.gitattributes` of the three trees, in `info/attributes` or in the user's attributes
+/// file.
+fn refuse_merge_attributes(repo: &Repository, trees: &[&Tree<'_>]) -> std::result::Result<(), Refusal> {
+    match scan_attributes(repo, trees, mentions_merge) {
+        Some(what) => refuse("attributes", format!("{what} sets a merge attribute")),
+        None => Ok(()),
+    }
 }
 
 /// What one side did to the paths of the base, and the renames it may have made.
@@ -246,7 +315,7 @@ fn git_score(src: &[u8], dst: &[u8]) -> u32 {
     ((copied * 100) / larger) as u32
 }
 
-fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>) -> Result<Side> {
+fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Result<Side> {
     let mut options = DiffOptions::new();
     options.include_typechange(true);
     let diff = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
@@ -279,6 +348,9 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>) -> Result<Side> {
         }
     }
     // the pairs that may be renames
+    if !detect {
+        return Ok(out);
+    }
     if out.added.len() * out.deleted.len() > 3000 {
         return Ok(out);
     }
@@ -443,12 +515,63 @@ fn touched(side: &Side, path: &[u8]) -> bool {
         .any(|p| related(p, path))
 }
 
+/// `merge.renormalize` makes Git convert the three versions of a file it has to merge to the repository's line endings
+/// (and run `ident` and clean filters) before it merges them; libgit2 does not. Both give the same answer when no file
+/// that both sides changed has a carriage return in any of its versions and no attribute asks for `ident` or a filter.
+fn refuse_renormalized_changes(
+    repo: &Repository,
+    trees: &[&Tree<'_>],
+    mine: &Side,
+    theirs: &Side,
+) -> std::result::Result<(), Refusal> {
+    if let Some(name) = scan_attributes(repo, trees, mentions_conversion) {
+        return refuse(
+            "settings: merge.renormalize",
+            format!("merge.renormalize is on and {name} sets ident or a filter"),
+        );
+    }
+    let mut paths: BTreeSet<Vec<u8>> =
+        mine.modified.keys().filter(|k| theirs.modified.contains_key(*k)).cloned().collect();
+    paths.extend(mine.added.keys().filter(|k| theirs.added.contains_key(*k)).cloned());
+    // a moved file and the edit of its source
+    for (a, b) in [(mine, theirs), (theirs, mine)] {
+        for (src, dst) in &a.renames {
+            if touched(b, src) || touched(b, dst) {
+                paths.insert(src.clone());
+                paths.insert(dst.clone());
+            }
+        }
+    }
+    for path in paths {
+        let Ok(text) = std::str::from_utf8(&path) else {
+            return refuse("settings: merge.renormalize", "a name that is not text");
+        };
+        for tree in trees {
+            if let Ok(entry) = tree.get_path(std::path::Path::new(text))
+                && entry.kind() == Some(git2::ObjectType::Blob)
+                && let Ok(blob) = repo.find_blob(entry.id())
+                && blob.content().contains(&b'\r')
+            {
+                return refuse(
+                    "settings: merge.renormalize",
+                    format!("merge.renormalize is on and '{text}' has carriage returns"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The cases libgit2 and Git are known to merge differently, found from what each side did to the base.
 ///
-/// Answers whether the merge may be used only when it comes out clean (a rename met an edit of its source: a clean
-/// result is the same in both, the layout of a conflict is not yet).
-fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::result::Result<bool, Refusal> {
-    let mut only_if_clean = false;
+/// Answers the renames that met an edit of their source (`(source, destination)`), which are merged, but whose conflicts
+/// are laid out by Git at the destination: [`relocate_conflicts`] does that after the merge.
+fn refuse_known_differences(
+    mine: &Side,
+    theirs: &Side,
+    skip: &[&str],
+) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, Refusal> {
+    let mut lifted: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     if mine.ambiguous || theirs.ambiguous {
         gate!(skip, "similar files", "a file could be the rename of more than one other file");
     }
@@ -459,7 +582,7 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
                 let reason = rename_meets(b, src, dst);
                 if reason == SOURCE_EDITED && a.firm.contains(&(src.clone(), dst.clone())) && !touched(b, dst) {
                     // one side edited the file the other moved: the edit follows the file
-                    only_if_clean = true;
+                    lifted.push((src.clone(), dst.clone()));
                     continue;
                 }
                 gate!(
@@ -524,7 +647,7 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
             }
         }
     }
-    Ok(only_if_clean)
+    Ok(lifted)
 }
 
 const SOURCE_EDITED: &str = "rename meets change: source edited";
@@ -600,6 +723,50 @@ fn refuse_case_collisions(repo: &Repository, trees: &[&Tree<'_>]) -> std::result
     Ok(())
 }
 
+/// libgit2 lists a conflict of a moved and edited file at both names (the base and the edit that stayed at the old name,
+/// the moved file at the new one); Git lists all three versions at the new name. Moves the entries. Answers `false`
+/// when the conflict does not have the plain shape (then nothing is trusted).
+fn relocate_conflicts(index: &mut Index, lifted: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    use std::path::Path;
+    for (src, dst) in lifted {
+        let (Ok(src_text), Ok(dst_text)) = (std::str::from_utf8(src), std::str::from_utf8(dst)) else {
+            return false;
+        };
+        let (src_path, dst_path) = (Path::new(src_text), Path::new(dst_text));
+        let at_src: Vec<Option<git2::IndexEntry>> = (0..4).map(|stage| index.get_path(src_path, stage)).collect();
+        let at_dst: Vec<Option<git2::IndexEntry>> = (0..4).map(|stage| index.get_path(dst_path, stage)).collect();
+        if at_src.iter().all(Option::is_none) && at_dst[1].is_none() && at_dst[2].is_none() && at_dst[3].is_none() {
+            continue;
+        }
+        // the conflicted file: the base and the edit that did not move are at the old name, the moved one at the new
+        let edit_stage = if at_src[3].is_some() { 3 } else { 2 };
+        let moved_stage = 5 - edit_stage;
+        let plain = at_src[0].is_none()
+            && at_src[1].is_some()
+            && at_src[edit_stage].is_some()
+            && at_src[moved_stage].is_none()
+            && at_dst[0].is_none()
+            && at_dst[1].is_none()
+            && at_dst[edit_stage].is_none()
+            && at_dst[moved_stage].is_some();
+        if !plain {
+            return false;
+        }
+        for stage in [1, edit_stage] {
+            let Some(mut entry) = index.get_path(src_path, stage as i32) else { return false };
+            if index.remove(src_path, stage as i32).is_err() {
+                return false;
+            }
+            entry.path = dst.clone();
+            entry.flags = (entry.flags & !0x0fff) | (dst.len().min(0x0fff) as u16);
+            if index.add(&entry).is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn entries_of(index: &Index) -> Vec<MergedEntry> {
     let mut out: Vec<MergedEntry> = index
         .iter()
@@ -629,9 +796,10 @@ pub fn compute_without(
     if bases.is_empty() {
         return Ok(refuse("unrelated", "the two histories have no commit in common"));
     }
-    if let Err(refusal) = refuse_settings(repo, skip) {
-        return Ok(Err(refusal));
-    }
+    let settings = match read_settings(repo, skip) {
+        Ok(settings) => settings,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let our_tree = our_commit.tree()?;
     let their_tree = their_commit.tree()?;
     let base_commit = repo.find_commit(bases[0])?;
@@ -643,14 +811,14 @@ pub fn compute_without(
         for pair in bases.windows(2) {
             let (a, b) = (repo.find_commit(pair[0])?, repo.find_commit(pair[1])?);
             let mut options = MergeOptions::new();
-            options.find_renames(true).rename_threshold(50);
+            options.find_renames(settings.renames).rename_threshold(50);
             let inner = repo.merge_commits(&a, &b, Some(&options))?;
             if inner.has_conflicts() && !skip.contains(&"criss-cross: bases conflict") {
                 return Ok(refuse("criss-cross: bases conflict", "the merge bases conflict with each other"));
             }
         }
     }
-    let mut only_if_clean = false;
+    let mut lifted: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut all: Vec<Tree<'_>> = vec![base_tree.clone(), our_tree.clone(), their_tree.clone()];
     for extra in &bases[1..] {
         all.push(repo.find_commit(*extra)?.tree()?);
@@ -672,30 +840,51 @@ pub fn compute_without(
         {
             return Ok(Err(refusal));
         }
-        let mine = match side(repo, &base_tree, &our_tree) {
+        let mine = match side(repo, &base_tree, &our_tree, settings.renames) {
             Ok(side) => side,
             Err(error) => return Ok(refuse("many changes", error.to_string())),
         };
-        let theirs_side = match side(repo, &base_tree, &their_tree) {
+        let theirs_side = match side(repo, &base_tree, &their_tree, settings.renames) {
             Ok(side) => side,
             Err(error) => return Ok(refuse("many changes", error.to_string())),
         };
+        if let Some((limit, reason)) = settings.rename_limit
+            && !(within_rename_limit(&mine, limit) && within_rename_limit(&theirs_side, limit))
+        {
+            if !skip.contains(&reason) {
+                return Ok(refuse(reason, format!("more files changed than {limit}, the limit of rename detection")));
+            }
+        }
+        if settings.renormalize
+            && let Err(refusal) = refuse_renormalized_changes(repo, &refs, &mine, &theirs_side)
+            && !skip.contains(&refusal.reason)
+        {
+            return Ok(Err(refusal));
+        }
         match refuse_known_differences(&mine, &theirs_side, skip) {
-            Ok(clean_only) => only_if_clean = clean_only,
+            Ok(found) => lifted = found,
             Err(refusal) => return Ok(Err(refusal)),
         }
-        if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &mine, &our_tree, &theirs_side, skip) {
-            return Ok(Err(refusal));
-        }
-        if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &theirs_side, &their_tree, &mine, skip) {
-            return Ok(Err(refusal));
+        if settings.renames && settings.directory_renames {
+            if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &mine, &our_tree, &theirs_side, skip) {
+                return Ok(Err(refusal));
+            }
+            if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &theirs_side, &their_tree, &mine, skip) {
+                return Ok(Err(refusal));
+            }
         }
     } else {
+        if settings.renormalize && !skip.contains(&"settings: merge.renormalize") {
+            return Ok(refuse(
+                "settings: merge.renormalize",
+                "merge.renormalize is on and the merge bases are several",
+            ));
+        }
         // with several bases the base trees of the merge are virtual; the checks above are made against the first
         // base only, which is not enough to speak for the merge: refuse what moves
         for base in all.iter().skip(3).chain(std::iter::once(&base_tree)) {
             for tip in [&our_tree, &their_tree] {
-                match side(repo, base, tip) {
+                match side(repo, base, tip, settings.renames) {
                     Ok(side)
                         if side.renames.is_empty()
                             && side.typechanged.is_empty()
@@ -720,15 +909,15 @@ pub fn compute_without(
     }
 
     let mut options = MergeOptions::new();
-    options.find_renames(true).rename_threshold(50);
-    let index = repo.merge_commits(&our_commit, &their_commit, Some(&options))?;
-    let entries = entries_of(&index);
-    if only_if_clean && index.has_conflicts() && !skip.contains(&"rename meets change: source edited, conflicting") {
+    options.find_renames(settings.renames).rename_threshold(50);
+    let mut index = repo.merge_commits(&our_commit, &their_commit, Some(&options))?;
+    if !lifted.is_empty() && index.has_conflicts() && !relocate_conflicts(&mut index, &lifted) {
         return Ok(refuse(
             "rename meets change: source edited, conflicting",
-            "a file was moved on one side and edited on the other, and the two edits conflict",
+            "a file was moved on one side and edited on the other, and the result is laid out in a way that is not reproduced",
         ));
     }
+    let entries = entries_of(&index);
     let mut conflicts: Vec<Vec<u8>> = entries.iter().filter(|e| e.stage != 0).map(|e| e.path.clone()).collect();
     conflicts.dedup();
     Ok(Ok(Computed { index, bases, entries, conflicts }))

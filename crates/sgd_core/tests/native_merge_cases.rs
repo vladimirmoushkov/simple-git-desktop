@@ -221,18 +221,19 @@ fn a_file_moved_on_one_side_and_edited_on_the_other_merges_like_git() {
     }
 }
 
-/// The two edits of the same lines conflict: the engine either gives Git's conflict or refuses; it never differs.
+/// The two edits of the same lines conflict: Git lists the three versions at the new name, and so does the engine.
 #[test]
-fn a_moved_file_whose_two_edits_conflict_is_never_answered_differently() {
+fn a_moved_file_whose_two_edits_conflict_is_laid_out_like_gits() {
     let ours_edit = LINES.replace("zeta six", "zeta OURS");
     let theirs_edit = LINES.replace("zeta six", "zeta THEIRS");
-    let (_s, dir, o, t) = history(
-        "mv_conflict",
-        &[("a.txt", LINES), ("k.txt", "keep\n")],
-        &[("a.txt", None), ("b.txt", Some(ours_edit.as_str()))],
-        &[("a.txt", Some(theirs_edit.as_str()))],
-    );
-    let _ = answer(&dir, &o, &t);
+    let moved = [("a.txt", None), ("b.txt", Some(ours_edit.as_str()))];
+    let edited = [("a.txt", Some(theirs_edit.as_str()))];
+    for flip in [false, true] {
+        let (o, t) = if flip { (&edited[..], &moved[..]) } else { (&moved[..], &edited[..]) };
+        let (_s, dir, o_id, t_id) = history("mv_conflict", &[("a.txt", LINES), ("k.txt", "keep\n")], o, t);
+        let kind = answer(&dir, &o_id, &t_id).unwrap_or_else(|reason| panic!("(flipped {flip}) refused: {reason}"));
+        assert_eq!(kind, "both report the same conflicts", "flipped {flip}");
+    }
 }
 
 /// A rename that is close to the threshold, an edit on the other side, is refused (the two measures may differ there).
@@ -248,5 +249,184 @@ fn a_rename_near_the_similarity_threshold_is_refused() {
     );
     if let Err(reason) = answer(&dir, &o, &t) {
         assert!(reason.starts_with("rename meets change"), "{reason}");
+    }
+}
+
+fn set_config(dir: &Path, key: &str, value: &str) {
+    git_ok(dir, &["config", key, value]);
+}
+
+fn lines_of(tag: &str) -> String {
+    (1..=8).map(|n| format!("{tag} line {n}\n")).collect()
+}
+
+/// `merge.renames=false`: a move is a delete and an add, for Git and for the engine, and the answers are the same.
+#[test]
+fn with_rename_detection_off_a_moved_and_edited_file_merges_like_git() {
+    let edited = LINES.replace("zeta six", "zeta SIX");
+    let (_s, dir, o, t) = history(
+        "set_renames",
+        &[("a.txt", LINES), ("k.txt", "keep\n")],
+        &[("a.txt", None), ("b.txt", Some(LINES))],
+        &[("a.txt", Some(edited.as_str()))],
+    );
+    set_config(&dir, "merge.renames", "false");
+    let kind = answer(&dir, &o, &t).unwrap_or_else(|reason| panic!("merge.renames=false refused: {reason}"));
+    assert_eq!(kind, "both report the same conflicts");
+    // diff.renames alone is what only some Git commands read: not computed
+    let (_s, dir, o, t) = history(
+        "set_renames_diff",
+        &[("a.txt", LINES), ("k.txt", "keep\n")],
+        &[("a.txt", None), ("b.txt", Some(LINES))],
+        &[("a.txt", Some(edited.as_str()))],
+    );
+    set_config(&dir, "diff.renames", "false");
+    assert_eq!(answer(&dir, &o, &t), Err("settings: diff.renames".to_string()));
+    // merge.renames wins over diff.renames
+    let (_s, dir, o, t) = history(
+        "set_renames_both",
+        &[("a.txt", LINES), ("k.txt", "keep\n")],
+        &[("a.txt", None), ("b.txt", Some(LINES))],
+        &[("a.txt", Some(edited.as_str()))],
+    );
+    set_config(&dir, "diff.renames", "false");
+    set_config(&dir, "merge.renames", "true");
+    assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
+}
+
+/// `merge.directoryRenames=false`: a file added to a folder that moved stays where it was added.
+#[test]
+fn with_directory_renames_off_a_file_added_to_a_moved_folder_merges_like_git() {
+    let moved = [("d/a.txt", None), ("d/b.txt", None), ("e/a.txt", Some("one\n")), ("e/b.txt", Some("two\n"))];
+    let added = [("d/c.txt", Some("three\n"))];
+    let (_s, dir, o, t) =
+        history("set_dirren", &[("d/a.txt", "one\n"), ("d/b.txt", "two\n"), ("k.txt", "keep\n")], &moved, &added);
+    assert_eq!(answer(&dir, &o, &t), Err("directory rename".to_string()), "the default is refused");
+    for value in ["false", "true", "conflict"] {
+        set_config(&dir, "merge.directoryRenames", value);
+        match (value, answer(&dir, &o, &t)) {
+            ("false", Ok(kind)) => assert_eq!(kind, "both merge cleanly to the same tree"),
+            ("true" | "conflict", Err(reason)) => assert_eq!(reason, "directory rename"),
+            (value, other) => panic!("directoryRenames={value}: {other:?}"),
+        }
+    }
+}
+
+/// A rename limit that the changes stay within changes nothing; one they exceed is refused.
+#[test]
+fn a_rename_limit_is_honoured_only_when_it_could_matter() {
+    let (_s, dir, o, t) = history(
+        "set_limit",
+        &[("a.txt", LINES), ("k.txt", "keep\n")],
+        &[("a.txt", None), ("b.txt", Some(LINES))],
+        &[("k.txt", Some("kept\n"))],
+    );
+    set_config(&dir, "diff.renameLimit", "3");
+    assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
+    // five files moved at once: more than a limit of two can pair
+    let base: Vec<(String, String)> = (0..5).map(|n| (format!("f{n}.txt"), lines_of(&format!("file{n}")))).collect();
+    let base_ref: Vec<(&str, &str)> = base.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let mut moves: Vec<(String, Option<String>)> = Vec::new();
+    for (path, text) in &base {
+        moves.push((path.clone(), None));
+        moves.push((format!("m/{path}"), Some(text.clone())));
+    }
+    let moves_ref: Vec<(&str, Option<&str>)> = moves.iter().map(|(p, c)| (p.as_str(), c.as_deref())).collect();
+    let (_s, dir, o, t) = history("set_limit_over", &base_ref, &moves_ref, &[("z.txt", Some("new\n"))]);
+    set_config(&dir, "merge.renameLimit", "2");
+    assert_eq!(answer(&dir, &o, &t), Err("settings: merge.renameLimit".to_string()));
+}
+
+/// `merge.renormalize`: no carriage return anywhere in what both sides changed is the same merge; one is refused.
+#[test]
+fn renormalizing_is_refused_only_when_line_endings_could_matter() {
+    let ours = LINES.replace("alpha one", "alpha ONE");
+    let theirs = LINES.replace("theta eight", "theta EIGHT");
+    let (_s, dir, o, t) = history(
+        "set_renorm",
+        &[("a.txt", LINES), ("k.txt", "keep\n")],
+        &[("a.txt", Some(ours.as_str()))],
+        &[("a.txt", Some(theirs.as_str()))],
+    );
+    set_config(&dir, "merge.renormalize", "true");
+    assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
+    // with a carriage return in the base, the two edits are not the same merge for Git
+    let crlf = LINES.replace('\n', "\r\n");
+    let ours = crlf.replace("alpha one", "alpha ONE");
+    let theirs = LINES.replace("theta eight", "theta EIGHT");
+    let (_s, dir, o, t) = history(
+        "set_renorm_cr",
+        &[("a.txt", crlf.as_str())],
+        &[("a.txt", Some(ours.as_str()))],
+        &[("a.txt", Some(theirs.as_str()))],
+    );
+    set_config(&dir, "merge.renormalize", "true");
+    assert_eq!(answer(&dir, &o, &t), Err("settings: merge.renormalize".to_string()));
+    // an ident or filter attribute is refused too
+    let (_s, dir, o, t) = history(
+        "set_renorm_attr",
+        &[("a.txt", LINES), (".gitattributes", "*.txt ident\n")],
+        &[("a.txt", Some(LINES.replace("alpha one", "alpha ONE").as_str()))],
+        &[("a.txt", Some(LINES.replace("theta eight", "theta EIGHT").as_str()))],
+    );
+    set_config(&dir, "merge.renormalize", "true");
+    assert_eq!(answer(&dir, &o, &t), Err("settings: merge.renormalize".to_string()));
+}
+
+/// Prints, for the conflicts that involve a rename, what Git lists and what the engine would list with the rules
+/// lifted: `--ignored --nocapture` (a way to see the differences, not a check).
+#[test]
+#[ignore = "shows the stage layouts of conflicts that involve a rename"]
+fn show_the_stage_layouts_of_rename_conflicts() {
+    use sgd_core::native_write::merge_compute::compute_without;
+    let ours_edit = LINES.replace("zeta six", "zeta OURS");
+    let theirs_edit = LINES.replace("zeta six", "zeta THEIRS");
+    let cases: Vec<(&str, Vec<(&str, Option<&str>)>, Vec<(&str, Option<&str>)>)> = vec![
+        (
+            "rename + conflicting edit",
+            vec![("a.txt", None), ("b.txt", Some(ours_edit.as_str()))],
+            vec![("a.txt", Some(theirs_edit.as_str()))],
+        ),
+        ("rename / delete", vec![("a.txt", None), ("b.txt", Some(LINES))], vec![("a.txt", None)]),
+        (
+            "rename / rename",
+            vec![("a.txt", None), ("b.txt", Some(LINES))],
+            vec![("a.txt", None), ("c.txt", Some(LINES))],
+        ),
+        (
+            "rename / edit, destination taken",
+            vec![("a.txt", None), ("b.txt", Some(LINES))],
+            vec![("a.txt", Some(theirs_edit.as_str())), ("b.txt", Some("other\n"))],
+        ),
+    ];
+    for (name, ours, theirs) in cases {
+        let (_s, dir, o, t) = history("show", &[("a.txt", LINES), ("k.txt", "keep\n")], &ours, &theirs);
+        let repo = git2::Repository::open(&dir).unwrap();
+        let oracle = run_oracle(&dir, &o, &t);
+        let all = [
+            "rename meets change: renamed on both sides",
+            "rename meets change: source deleted",
+            "rename meets change: source edited",
+            "rename meets change: source edited, conflicting",
+            "rename meets change: destination taken",
+            "rename meets change: other",
+        ];
+        let computed = compute_without(
+            &repo,
+            repo.revparse_single(&o).unwrap().id(),
+            repo.revparse_single(&t).unwrap().id(),
+            &all,
+        )
+        .unwrap();
+        println!("=== {name}");
+        if let Oracle::Conflict { stages, .. } = &oracle {
+            println!("git    {stages:?}");
+        } else {
+            println!("git    not a conflict");
+        }
+        match computed {
+            Ok(computed) => println!("engine {:?}", stage_lines(&computed)),
+            Err(refusal) => println!("engine refused {}", refusal.reason),
+        }
     }
 }

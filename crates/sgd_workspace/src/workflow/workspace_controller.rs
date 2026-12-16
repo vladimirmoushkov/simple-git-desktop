@@ -990,8 +990,14 @@ fn retry_when_busy<T>(
 /// out ("unread"). Anything that deletes or overwrites on the strength of "no changes" asks this first, because a file
 /// the status could not read may be the one that would be lost.
 pub fn unknown_state(status: &RepositoryStatus) -> Option<String> {
+    unknown_reason(status).map(|reason| format!("{reason}. Check it with Git first."))
+}
+
+/// `unknown_state` without its advice: "its changes could not be read (...)" or "a.bin and 2 more files could not be read
+/// (...), so it may hold changes".
+pub fn unknown_reason(status: &RepositoryStatus) -> Option<String> {
     if let Some(refused) = &status.refused {
-        return Some(format!("its changes could not be read ({refused}). Check it with Git first."));
+        return Some(format!("its changes could not be read ({refused})"));
     }
     let first = status.unread.first()?;
     let more = match status.unread.len() - 1 {
@@ -999,7 +1005,7 @@ pub fn unknown_state(status: &RepositoryStatus) -> Option<String> {
         1 => " and 1 more file".to_string(),
         n => format!(" and {n} more files"),
     };
-    Some(format!("{}{more} could not be read ({}), so it may hold changes. Check it with Git first.", first.path, first.reason))
+    Some(format!("{}{more} could not be read ({}), so it may hold changes", first.path, first.reason))
 }
 
 /// What the status row says about the status: the files it left out (D5, D2: the first one with its reason and how many
@@ -1101,5 +1107,9 @@ mod unknown_state_tests {
         unread.unread.push(UnreadPath { path: "other.bin".into(), reason: "a filter converts it".into() });
         let text = unknown_state(&unread).expect("unread files are unknown state");
         assert!(text.contains("big.bin") && text.contains("and 1 more file") && text.contains("a filter"), "{text}");
+        // The stash button's sentence: how many files could not be read, and why.
+        let reason = super::unknown_reason(&unread).expect("unread files are unknown state");
+        assert!(reason.starts_with("big.bin and 1 more file could not be read (a filter converts it)"), "{reason}");
+        assert!(!reason.contains("Check it with Git"), "{reason}");
     }
 }

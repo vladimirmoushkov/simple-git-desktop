@@ -67,5 +67,5 @@ pub use submodules_workflow::{
 };
 pub use undo_commit_dialog::UndoCommitDialog;
 pub use workspace_controller::{
-    WorkspaceController, WorkspaceEvent, WorkspaceSession, WorkspaceView, display, unknown_state,
+    WorkspaceController, WorkspaceEvent, WorkspaceSession, WorkspaceView, display, unknown_reason, unknown_state,
 };

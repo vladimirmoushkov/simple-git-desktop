@@ -115,6 +115,7 @@ pub(super) fn action_for(
 struct Stats {
     crlf: usize,
     lonecr: usize,
+    lonelf: usize,
     nul: usize,
     printable: usize,
     nonprintable: usize,
@@ -122,6 +123,10 @@ struct Stats {
 
 /// convert.c `gather_stats`.
 fn gather_stats(bytes: &[u8]) -> Stats {
+    gather(bytes)
+}
+
+fn gather(bytes: &[u8]) -> Stats {
     let mut stats = Stats::default();
     let mut i = 0;
     while i < bytes.len() {
@@ -134,7 +139,7 @@ fn gather_stats(bytes: &[u8]) -> Stats {
                 stats.lonecr += 1;
             }
         } else if c == b'\n' {
-            // A lone line feed: counted by Git, not needed here.
+            stats.lonelf += 1;
         } else if c == 127 {
             stats.nonprintable += 1;
         } else if c < 32 {
@@ -220,6 +225,371 @@ pub(super) fn index_blob_has_cr(index: &IndexFile, repo: &Repository, path: &str
     Some(stats.crlf > 0 && !is_binary(&stats))
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The shared converter, in both directions
+//
+// `Converter` is convert.c for the callers that write: staging (the working file into the index), and status, the switch
+// and the clone (a blob out to the working folder). It is told nothing about libgit2: libgit2's own reading of
+// `.gitattributes` is never asked. The caller resolves the attributes with `Attributes` in the direction of its command
+// (`ReadOrder::FileThenIndex` to add and compare, `IndexThenFile` to check out) and hands the result to `plan`.
+
+/// convert.c `enum convert_crlf_action`, after `convert_attrs` has settled it (`text` has become `TextCrlf` or
+/// `TextInput`, an undefined action has become `Binary` or one of the `Auto` kinds by `core.autocrlf`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Crlf {
+    Binary,
+    TextInput,
+    TextCrlf,
+    Auto,
+    AutoInput,
+    AutoCrlf,
+}
+
+/// What Git does to the content of one path: line ends, and the `ident` keyword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub crlf: Crlf,
+    pub ident: bool,
+}
+
+/// A `filter` or a `working-tree-encoding` that applies: something this converter does not do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unconverted {
+    pub attribute: &'static str,
+    pub value: String,
+}
+
+/// `core.safecrlf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SafeCrlf {
+    /// `false`.
+    Off,
+    /// `warn`, Git's default: a warning on stderr, no change to what is stored.
+    Warn,
+    /// `true`: Git stops when a round trip would change the file.
+    Die,
+}
+
+/// Why a conversion did not give bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// `core.safecrlf=true` and the file would not come back as it was: Git's sentence (without `fatal: `).
+    Safecrlf(String),
+    /// The index's copy could not be read to decide, or a similar reading failed: the reason.
+    Cannot(String),
+}
+
+/// The settings that decide the conversions of a checkout.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Converter {
+    autocrlf: AutoCrlf,
+    /// `text_eol_is_crlf()`: what `text` and `text=auto` write on checkout.
+    eol_is_crlf: bool,
+    pub safecrlf: SafeCrlf,
+}
+
+/// What `text` or `crlf` says (convert.c `git_path_check_crlf`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Said {
+    Undefined,
+    Binary,
+    Text,
+    TextInput,
+    Auto,
+}
+
+fn said(setting: &super::attributes::Setting) -> Said {
+    use super::attributes::Setting;
+    match setting {
+        Setting::Set => Said::Text,
+        Setting::Unset => Said::Binary,
+        Setting::Value(value) if value == "input" => Said::TextInput,
+        Setting::Value(value) if value == "auto" => Said::Auto,
+        _ => Said::Undefined,
+    }
+}
+
+impl Converter {
+    /// The settings of `config`. Err (a reason) for a value Git would reject or one this converter does not read.
+    pub(crate) fn from_config(config: &git2::Config) -> Result<Converter, String> {
+        let autocrlf = autocrlf(config).ok_or("core.autocrlf has a value Git would reject")?;
+        let core_eol = match config.get_entry("core.eol") {
+            Err(_) => None,
+            Ok(entry) if !entry.has_value() => return Err("core.eol has no value".to_string()),
+            Ok(entry) => match std::str::from_utf8(entry.value_bytes()).ok() {
+                Some(value) if value.eq_ignore_ascii_case("lf") => Some(false),
+                Some(value) if value.eq_ignore_ascii_case("crlf") => Some(true),
+                Some(value) if value.eq_ignore_ascii_case("native") => None,
+                _ => return Err("core.eol has a value Git would reject".to_string()),
+            },
+        };
+        let eol_is_crlf = match autocrlf {
+            AutoCrlf::True => true,
+            AutoCrlf::Input => false,
+            AutoCrlf::False => core_eol.unwrap_or(cfg!(windows)),
+        };
+        if !safecrlf_is_valid(config) {
+            return Err("core.safecrlf has a value Git would reject".to_string());
+        }
+        let safecrlf = match config.get_entry("core.safecrlf") {
+            Err(_) => SafeCrlf::Warn,
+            Ok(entry) if !entry.has_value() => SafeCrlf::Die,
+            Ok(entry) if std::str::from_utf8(entry.value_bytes()).is_ok_and(|v| v.eq_ignore_ascii_case("warn")) => {
+                SafeCrlf::Warn
+            }
+            Ok(_) => {
+                if config.get_bool("core.safecrlf") == Ok(true) {
+                    SafeCrlf::Die
+                } else {
+                    SafeCrlf::Off
+                }
+            }
+        };
+        Ok(Converter { autocrlf, eol_is_crlf, safecrlf })
+    }
+
+    /// convert.c `convert_attrs`, for attributes already resolved. Err when a `filter` or a
+    /// `working-tree-encoding` applies (named, so the caller can say which).
+    pub(crate) fn plan(&self, resolved: &super::attributes::Resolved) -> Result<Plan, Unconverted> {
+        use super::attributes::Setting;
+        for attribute in ["filter", "working-tree-encoding"] {
+            if let Setting::Value(value) = resolved.get(attribute) {
+                return Err(Unconverted { attribute, value });
+            }
+        }
+        // `text` settles it; the historical `crlf` counts only where `text` says nothing.
+        let mut state = said(&resolved.get("text"));
+        if state == Said::Undefined {
+            state = said(&resolved.get("crlf"));
+        }
+        let eol = match resolved.get("eol") {
+            Setting::Value(value) if value == "lf" => Some(false),
+            Setting::Value(value) if value == "crlf" => Some(true),
+            _ => None,
+        };
+        let crlf = match (state, eol) {
+            (Said::Binary, _) => Crlf::Binary,
+            (Said::Auto, Some(false)) => Crlf::AutoInput,
+            (Said::Auto, Some(true)) => Crlf::AutoCrlf,
+            (Said::Auto, None) => Crlf::Auto,
+            (_, Some(false)) => Crlf::TextInput,
+            (_, Some(true)) => Crlf::TextCrlf,
+            (Said::TextInput, None) => Crlf::TextInput,
+            (Said::Text, None) => {
+                if self.eol_is_crlf {
+                    Crlf::TextCrlf
+                } else {
+                    Crlf::TextInput
+                }
+            }
+            (Said::Undefined, None) => match self.autocrlf {
+                AutoCrlf::False => Crlf::Binary,
+                AutoCrlf::True => Crlf::AutoCrlf,
+                AutoCrlf::Input => Crlf::AutoInput,
+            },
+        };
+        Ok(Plan { crlf, ident: matches!(resolved.get("ident"), Setting::Set) })
+    }
+
+    /// Content of `path` on its way into the repository (`convert_to_git`: line ends, then `ident`). The bytes are
+    /// converted in place, so a large file is not held twice. `index_blob` is asked for the index's copy of the file
+    /// only when the answer decides (`text=auto`, with a CRLF in the content): `Some(content)`, or None when the path
+    /// has no regular entry; Err when it could not be read.
+    pub(crate) fn to_git(
+        &self,
+        plan: Plan,
+        path: &str,
+        mut bytes: Vec<u8>,
+        index_blob: &mut dyn FnMut() -> Result<Option<Vec<u8>>, String>,
+    ) -> Result<Vec<u8>, Stopped> {
+        if plan.crlf != Crlf::Binary && !bytes.is_empty() {
+            let stats = gather(&bytes);
+            let automatic = matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf);
+            let mut drop_cr = stats.crlf > 0;
+            let mut stop = false;
+            if automatic {
+                if is_binary(&stats) {
+                    stop = true;
+                } else if drop_cr {
+                    // `has_crlf_in_index`: the index's copy has a CRLF and does not look binary.
+                    let copy = index_blob().map_err(Stopped::Cannot)?;
+                    if copy.is_some_and(|content| index_text_has_crlf(&content)) {
+                        drop_cr = false;
+                    }
+                }
+            }
+            if !stop {
+                if self.safecrlf == SafeCrlf::Die {
+                    self.check_round_trip(plan.crlf, path, &stats, drop_cr)?;
+                }
+                if drop_cr {
+                    drop_cr_before_lf_in_place(&mut bytes);
+                }
+            }
+        }
+        if plan.ident {
+            bytes = ident_to_git(bytes);
+        }
+        Ok(bytes)
+    }
+
+    /// convert.c `check_global_conv_flags_eol` for `core.safecrlf=true`: "git add" and then "git checkout" must give
+    /// the file back.
+    fn check_round_trip(&self, crlf: Crlf, path: &str, stats: &Stats, drop_cr: bool) -> Result<(), Stopped> {
+        let automatic = matches!(crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf);
+        let (mut new_crlf, mut new_lonelf) = (stats.crlf, stats.lonelf);
+        if drop_cr {
+            new_lonelf += new_crlf;
+            new_crlf = 0;
+        }
+        let output_crlf = match crlf {
+            Crlf::TextCrlf | Crlf::AutoCrlf => true,
+            Crlf::Auto => self.eol_is_crlf,
+            _ => false,
+        };
+        if output_crlf && new_lonelf > 0 && !(automatic && (stats.lonecr > 0 || new_crlf > 0)) {
+            new_crlf += new_lonelf;
+            new_lonelf = 0;
+        }
+        if stats.crlf > 0 && new_crlf == 0 {
+            return Err(Stopped::Safecrlf(format!("CRLF would be replaced by LF in {path}")));
+        }
+        if stats.lonelf > 0 && new_lonelf == 0 {
+            return Err(Stopped::Safecrlf(format!("LF would be replaced by CRLF in {path}")));
+        }
+        Ok(())
+    }
+
+    /// Blob content on its way out to the working folder (`convert_to_working_tree`: `ident`, then line ends).
+    /// `id` is the blob's object id, which `ident` writes into the file.
+    pub(crate) fn to_worktree<'a>(&self, plan: Plan, content: &'a [u8], id: Oid) -> Cow<'a, [u8]> {
+        let mut out = Cow::Borrowed(content);
+        if plan.ident
+            && let Some(expanded) = ident_to_worktree(&out, id)
+        {
+            out = Cow::Owned(expanded);
+        }
+        let output_crlf = match plan.crlf {
+            Crlf::Binary | Crlf::TextInput | Crlf::AutoInput => false,
+            Crlf::TextCrlf | Crlf::AutoCrlf => true,
+            Crlf::Auto => self.eol_is_crlf,
+        };
+        if !output_crlf || out.is_empty() {
+            return out;
+        }
+        let stats = gather(&out);
+        if stats.lonelf == 0 {
+            return out;
+        }
+        if matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf)
+            && (stats.lonecr > 0 || stats.crlf > 0 || is_binary(&stats))
+        {
+            return out;
+        }
+        // Every LF that does not follow a CR gets one.
+        let mut converted = Vec::with_capacity(out.len() + stats.lonelf);
+        let mut previous = 0u8;
+        for byte in out.iter() {
+            if *byte == b'\n' && previous != b'\r' {
+                converted.push(b'\r');
+            }
+            converted.push(*byte);
+            previous = *byte;
+        }
+        Cow::Owned(converted)
+    }
+}
+
+/// convert.c `has_crlf_in_index` for the index's content: it has a CRLF and does not look binary.
+fn index_text_has_crlf(content: &[u8]) -> bool {
+    if !content.contains(&b'\r') {
+        return false;
+    }
+    let stats = gather(content);
+    stats.crlf > 0 && !is_binary(&stats)
+}
+
+/// The CR of every CRLF dropped, in place (a CR alone stays).
+pub(crate) fn drop_cr_before_lf_in_place(bytes: &mut Vec<u8>) {
+    let mut write = 0;
+    let mut read = 0;
+    let len = bytes.len();
+    while read < len {
+        let byte = bytes[read];
+        if byte == b'\r' && bytes.get(read + 1) == Some(&b'\n') {
+            read += 1;
+            continue;
+        }
+        bytes[write] = byte;
+        write += 1;
+        read += 1;
+    }
+    bytes.truncate(write);
+}
+
+/// convert.c `ident_to_git`: `$Id: ... $` on one line becomes `$Id$`.
+fn ident_to_git(bytes: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(found) = bytes[at..].iter().position(|b| *b == b'$') {
+        let dollar = at + found;
+        out.extend_from_slice(&bytes[at..=dollar]);
+        at = dollar + 1;
+        let rest = &bytes[at..];
+        if rest.len() > 3 && rest.starts_with(b"Id:") {
+            let Some(close) = rest[3..].iter().position(|b| *b == b'$') else { break };
+            if rest[3..3 + close].contains(&b'\n') {
+                continue;
+            }
+            out.extend_from_slice(b"Id");
+            at += 3 + close;
+        }
+    }
+    out.extend_from_slice(&bytes[at..]);
+    out
+}
+
+/// convert.c `ident_to_worktree`: `$Id$` and `$Id: ... $` on one line become `$Id: <blob id> $`. None when there is
+/// nothing to expand.
+fn ident_to_worktree(bytes: &[u8], id: Oid) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let mut expanded = false;
+    while let Some(found) = bytes[at..].iter().position(|b| *b == b'$') {
+        let dollar = at + found;
+        out.extend_from_slice(&bytes[at..=dollar]);
+        at = dollar + 1;
+        let rest = &bytes[at..];
+        if rest.len() < 3 || !rest.starts_with(b"Id") {
+            continue;
+        }
+        let end = match rest[2] {
+            b'$' => 2,
+            b':' => {
+                let Some(close) = rest[3..].iter().position(|b| *b == b'$') else { break };
+                let inner = &rest[3..3 + close];
+                // The old text must be one word (`$Id: <word> $`, one space allowed on each side): anything else is
+                // somebody's text and stays.
+                let word = inner.strip_prefix(b" ").unwrap_or(inner);
+                let word = word.strip_suffix(b" ").unwrap_or(word);
+                if inner.contains(&b'\n') || word.contains(&b' ') {
+                    continue;
+                }
+                3 + close
+            }
+            _ => continue,
+        };
+        out.extend_from_slice(format!("Id: {id} $").as_bytes());
+        at += end + 1;
+        expanded = true;
+    }
+    if !expanded {
+        return None;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,3 +610,7 @@ mod tests {
         assert_eq!(to_git(Action::Auto, b"a\r\nb\r\n", false).as_ref(), b"a\nb\n");
     }
 }
+
+#[cfg(test)]
+#[path = "native_convert_tests.rs"]
+mod converter_tests;

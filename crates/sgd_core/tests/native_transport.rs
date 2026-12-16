@@ -193,6 +193,37 @@ fn http_follows_a_relative_redirect_of_the_first_request() {
 }
 
 #[test]
+fn a_rejected_saved_password_is_not_sent_again_in_the_session_and_stays_saved() {
+    gated!();
+    let scratch = Scratch::new("http_rejected");
+    let servers = &init().servers;
+    let (_bare, _) = seeded(&servers.http_auth, &scratch, "a");
+    let address = url(&servers.http_auth, "http", "127.0.0.1", "a");
+    let service = format!("http://127.0.0.1:{}", servers.http_auth.port);
+    let store = FakeStore::with(&service, USER, "not-the-password");
+    let git = engine();
+    git.set_credential_store(store.clone());
+    let target = scratch.path("clone");
+    let before = authorised_requests(&servers.http_auth);
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    assert_eq!(needs_sign_in(&error).map(|n| n.reason), Some(SignInReason::Rejected), "{error:#}");
+    let first = authorised_requests(&servers.http_auth) - before;
+    assert!((1..=2).contains(&first), "{first} requests carried the wrong password");
+
+    // the same session again: the password the server refused is not sent again, and it is still saved
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    assert!(needs_sign_in(&error).is_some(), "{error:#}");
+    assert_eq!(authorised_requests(&servers.http_auth) - before, first, "the rejected password was sent again");
+    assert_eq!(store.entries.lock().unwrap().len(), 1, "a rejected password is removed only when the person says so");
+    assert_eq!(git.rejected_sign_ins(), vec![(service.clone(), USER.to_string())]);
+
+    // the person lets the engine try it again: it is sent again
+    git.forget_rejection(&address, USER);
+    let _ = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None));
+    assert!(authorised_requests(&servers.http_auth) - before > first, "the password was not tried after forgetting");
+}
+
+#[test]
 fn http_basic_authentication_uses_the_saved_sign_in_and_asks_at_most_twice() {
     gated!();
     let scratch = Scratch::new("http_auth");

@@ -357,6 +357,11 @@ impl<'a> Link<'a> {
             username,
             reason,
         };
+        // libgit2 asks again only after the server refused what was sent last: that sign-in is not offered again in this
+        // session (it stays saved until the person decides what to do with it)
+        if let Some(last) = self.state.tried_http.borrow().last() {
+            self.network().mark_rejected(url, last);
+        }
         let last_user = self.state.tried_http.borrow().last().map(|tried| tried.username.clone());
         let refused_before = !self.state.tried_http.borrow().is_empty();
         let refusal = |reason: SignInReason| {

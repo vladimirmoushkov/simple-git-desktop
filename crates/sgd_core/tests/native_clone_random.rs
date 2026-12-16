@@ -232,6 +232,7 @@ fn try_git(directory: &Path, args: &[&str]) -> Option<String> {
         .current_dir(directory)
         .args(args)
         .env("LC_ALL", "C")
+        .env_remove("GIT_CONFIG_GLOBAL")
         .env("GIT_CEILING_DIRECTORIES", temp.parent().unwrap_or(&temp))
         .stdin(std::process::Stdio::null())
         .output()

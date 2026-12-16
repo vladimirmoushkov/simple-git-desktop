@@ -165,17 +165,62 @@ pub fn run_input(directory: &Path, input: &str, args: &[&str]) -> String {
     run_process(directory, Some(input), &[], args)
 }
 
+/// The commands a test may run on a scale fixture: they only read.
+const READ_ONLY_COMMANDS: [&str; 10] = [
+    "log",
+    "rev-parse",
+    "rev-list",
+    "diff-tree",
+    "show",
+    "cat-file",
+    "ls-tree",
+    "ls-files",
+    "show-ref",
+    "for-each-ref",
+];
+
+/// Folders that tests added with `allow_scale_fixture_for_the_guard_test` (the guard's own test makes a small fixture).
+static EXTRA_FIXTURES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers a folder as a scale fixture root. Only the test of this guard needs it: the real fixtures are named by
+/// `SIMPLE_GIT_DESKTOP_SCALE_FIXTURES` or are `artifacts/fixtures` of the checkout.
+pub fn allow_scale_fixture_for_the_guard_test(root: &Path) {
+    EXTRA_FIXTURES.lock().unwrap().push(root.to_path_buf());
+}
+
+fn plain(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_ascii_lowercase()
+}
+
+/// Whether the helpers may run Git with `args` in `directory`: inside `temp` (the temporary folder), or, for a command
+/// that reads, on exactly a scale fixture root. Everything else is refused before Git is started.
+pub fn guard_allows(directory: &Path, args: &[&str], temp: &Path) -> bool {
+    let inside =
+        std::fs::canonicalize(directory).is_ok_and(|real| plain(&real).starts_with(&format!("{}/", plain(temp))));
+    let reads = args.first().is_some_and(|name| READ_ONLY_COMMANDS.contains(name));
+    directory.is_absolute() && (inside || (reads && is_scale_fixture(directory)))
+}
+
+/// Whether `directory` is exactly `<fixtures>/medium/repo` or `<fixtures>/large/repo`.
+fn is_scale_fixture(directory: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(directory) else { return false };
+    let base = std::env::var_os("SIMPLE_GIT_DESKTOP_SCALE_FIXTURES")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/fixtures"));
+    let mut roots: Vec<PathBuf> = ["medium", "large"].iter().map(|tier| base.join(tier).join("repo")).collect();
+    roots.extend(EXTRA_FIXTURES.lock().unwrap().iter().cloned());
+    roots.iter().filter_map(|root| std::fs::canonicalize(root).ok()).any(|root| plain(&root) == plain(&real))
+}
+
 fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)], args: &[&str]) -> String {
     use std::io::Write;
     // Lane rules, "Git commands in scripts": the folder is named, absolute and inside the test's temporary folder, and
     // `GIT_CEILING_DIRECTORIES` keeps Git from finding a repository above it (a folder that is not there would otherwise
     // run Git in whatever repository the current folder lies in).
     let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-    let plain = |path: &Path| path.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_ascii_lowercase();
-    let inside =
-        std::fs::canonicalize(directory).is_ok_and(|real| plain(&real).starts_with(&format!("{}/", plain(&temp))));
     assert!(
-        directory.is_absolute() && inside,
+        guard_allows(directory, args, &temp),
         "refusing to run Git outside the temporary folder: {}",
         directory.display()
     );
@@ -186,7 +231,10 @@ fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)]
         .current_dir(directory)
         .args(args)
         .env("LC_ALL", "C")
-        .env("GIT_OPTIONAL_LOCKS", "0");
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // the test's own global configuration is `HOME/.gitconfig`; a variable of the person who runs the tests must not
+        // point Git at another file (and hide the one the tests write)
+        .env_remove("GIT_CONFIG_GLOBAL");
     if let Some(above) = temp.parent() {
         command.env("GIT_CEILING_DIRECTORIES", above);
     }

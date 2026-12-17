@@ -502,8 +502,13 @@ fn applying_a_stash_matches_the_command_route() {
             let before = dump::dump(&s.native, &s.native_root);
             let expected =
                 oracle(T0 + 700).apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new());
-            let actual =
-                native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
+            let engine = native_dated(T0 + 700);
+            let actual = engine.apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
+            assert!(
+                engine.cli_attempts().is_empty(),
+                "{label}: a Git program was asked for: {:?}",
+                engine.cli_attempts()
+            );
             match (expected, actual, ends) {
                 (Ok(e), Ok(a), Ends::Applied) => assert_eq!(a, e, "{label}: the result"),
                 (Err(e), Err(a), Ends::Refused) => {
@@ -669,4 +674,34 @@ fn a_path_without_a_conflict_is_refused_as_the_command_route_refuses() {
         native_dated(T0 + 800).take_conflict_side(&location(&s.native), "b.txt", ConflictSide::Ours, &Cancel::new());
     assert_eq!(format!("{:#}", actual.unwrap_err()), format!("{:#}", expected.unwrap_err()));
     same_state(&s, "after the refusal");
+}
+
+/// A stop at each step: before the files nothing changed and the stash is kept; at the index the files are in place,
+/// the message says so, and the stash is kept (even for a pop).
+#[test]
+fn a_stop_during_an_apply_leaves_what_it_says_and_keeps_the_stash() {
+    for (step, files_in_place) in [
+        ("stash-apply:checked", false),
+        ("stash-apply:proved", false),
+        ("stash-apply:files", false),
+        ("stash-apply:auto-merge", true),
+        ("stash-apply:index", true),
+    ] {
+        let s = sides("stash_apply_stop", &|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false));
+        let before = dump::dump(&s.native, &s.native_root);
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |at| (at == step).then_some(false))));
+        let result = native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), true, &Cancel::new());
+        sgd_core::native_write::set_failpoint(None);
+        let error = result.expect_err(step);
+        let text = format!("{error:#}");
+        let now = std::fs::read_to_string(s.native.join("a.txt")).unwrap();
+        if files_in_place {
+            assert_eq!(now, "one\nTWO\nthree\n", "{step}: the files are in place: {text}");
+            assert!(text.contains("stopped halfway") || text.contains("in the working folder"), "{step}: {text}");
+        } else {
+            assert_eq!(now, "one\ntwo\nthree\n", "{step}: {text}");
+            assert_eq!(dump::dump(&s.native, &s.native_root), before, "{step}: something changed: {text}");
+        }
+        assert_eq!(native().stashes(&location(&s.native)).unwrap().len(), 1, "{step}: the stash was dropped");
+    }
 }

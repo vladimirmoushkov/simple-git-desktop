@@ -466,19 +466,23 @@ fn a_file_held_open_by_another_program_stops_the_push_before_anything_changes() 
     assert!(native_dated(T0 + 700).stash(&location(&dir), None, true, &Cancel::new()).is_ok());
 }
 
-/// Applying and popping a stash is not done without Git yet (it needs the merge writer, which is not connected): the
-/// built-in engine refuses by name, nothing changes, and no Git program is started.
+/// Applying a stash keeps it on the list and pop drops it, both in process: no Git program is started. (What the
+/// result must equal, and the refusals, are in `native_stash_conflict_parity`.)
 #[test]
-fn applying_a_stash_is_refused_by_name_and_changes_nothing() {
-    let (_sb, dir) = native_only("sp_apply_refused", &|d| write(d, "a.txt", "changed\n"));
+fn applying_and_popping_a_stash_is_done_in_process() {
+    let (_sb, dir) = native_only("sp_apply_done", &|d| write(d, "a.txt", "changed\n"));
     let git = native_dated(T0 + 600);
     assert!(git.stash(&location(&dir), None, false, &Cancel::new()).unwrap().created);
     let entry = git.stashes(&location(&dir)).unwrap().remove(0);
-    let before = tree_of(&dir);
-    for drop in [false, true] {
-        let error = git.apply_stash(&location(&dir), &entry, drop, &Cancel::new()).unwrap_err();
-        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
-        assert_same_tree(&before, &tree_of(&dir), "an apply that was refused changed something");
-    }
-    assert_eq!(git.stashes(&location(&dir)).unwrap().len(), 1, "the stash is still on the list");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\nthree\n", "the push put the file back");
+    git.apply_stash(&location(&dir), &entry, false, &Cancel::new()).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "changed\n");
+    assert_eq!(git.stashes(&location(&dir)).unwrap().len(), 1, "an apply keeps the stash");
+    // put the file back, then pop
+    write(&dir, "a.txt", "one\ntwo\nthree\n");
+    let entry = git.stashes(&location(&dir)).unwrap().remove(0);
+    git.apply_stash(&location(&dir), &entry, true, &Cancel::new()).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "changed\n");
+    assert!(git.stashes(&location(&dir)).unwrap().is_empty(), "a pop drops the stash");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }

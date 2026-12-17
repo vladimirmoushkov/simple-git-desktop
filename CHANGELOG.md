@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
+
 ### Fixed
 
 - The repository, worktree and branch lists of the title bar keep a row's buttons while the pointer goes to them. The row under the pointer is highlighted, as in a menu, and keeps its buttons until the pointer enters another row, the arrows move on or the list closes; a click on a button never chooses the row.

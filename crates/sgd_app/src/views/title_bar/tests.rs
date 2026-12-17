@@ -575,6 +575,36 @@ fn the_buttons_move_to_the_row_the_pointer_enters_and_the_keyboard_continues_fro
     view.press("escape");
 }
 
+// Issue: "the branch list needs type-to-search". The flyout has it; this checks the mouse route to it: a click on the
+// chip leaves the focus in the filter field, so typing filters at once.
+#[sgd_selfcheck_macros::view_test]
+fn clicking_the_branch_chip_then_typing_filters_the_branches(cx: &mut TestAppContext) {
+    let header = Header::new("branch_filter_click");
+    let mut view = header.open(cx, &header.main);
+    view.click("chip:branch");
+    assert_eq!(flyout(&mut view), Some(FlyoutKind::Branch));
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).branch_selector().clone());
+    assert!(view.wait_until(|_, cx| selector.read(cx).items().len() >= 5 && !selector.read(cx).is_loading()));
+    view.settle();
+    view.cx.simulate_input("clean");
+    view.draw();
+    let (names, highlighted) = selector.read_with(&view.cx, |selector, _| {
+        let names: Vec<String> = selector.visible().iter().map(|row| row.branch.name.clone()).collect();
+        (names, selector.highlighted().map(|row| row.branch.name.clone()))
+    });
+    assert_eq!(names, ["docs/cleanup"]);
+    assert_eq!(highlighted.as_deref(), Some("docs/cleanup"), "the first match is highlighted");
+    // A word inside a name finds it too ("redirect" is the second word of feature/redirect-table).
+    view.press("backspace backspace backspace backspace backspace");
+    view.cx.simulate_input("redirect");
+    view.draw();
+    let names: Vec<String> =
+        selector.read_with(&view.cx, |s, _| s.visible().iter().map(|row| row.branch.name.clone()).collect());
+    assert_eq!(names.first().map(String::as_str), Some("feature/redirect-table"), "{names:?}");
+    view.press("escape");
+    assert_eq!(flyout(&mut view), None);
+}
+
 #[sgd_selfcheck_macros::view_test]
 fn a_click_on_a_branch_rows_delete_never_chooses_the_row(cx: &mut TestAppContext) {
     let header = Header::new("row_action_click");

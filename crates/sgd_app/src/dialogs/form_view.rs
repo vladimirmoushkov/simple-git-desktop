@@ -86,7 +86,9 @@ impl<D: FormModel> FormView<D> {
                     browse: cx.focus_handle().tab_stop(true),
                 },
                 WidgetPlan::Choice(label) => {
-                    let dropdown = cx.new(|cx| Dropdown::new(("choice", id_index(id)), label, cx));
+                    // A long list (New worktree's "Start from") gets a filter field.
+                    let dropdown =
+                        cx.new(|cx| Dropdown::new(("choice", id_index(id)), label, cx).searchable("Type to filter"));
                     subscriptions.push(cx.subscribe(&dropdown, move |this, _, event: &DropdownEvent, cx| {
                         let DropdownEvent::Selected(key) = event;
                         let key = key.clone();

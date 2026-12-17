@@ -66,6 +66,28 @@ fn title_prefix_ranks_before_word_start_before_other_fields() {
     assert_eq!(filtered(&rows(), "orchard"), ["orchard", "orchard-hotfix", "docs-orchard", "review"]);
 }
 
+#[test]
+fn a_word_after_a_slash_or_dash_ranks_before_a_match_elsewhere_at_any_occurrence() {
+    // Branch names: typing "cleanup" finds the branch that starts with it, then docs/cleanup (a word of its title),
+    // then precleanup/cleanup (its second occurrence starts a word), then a branch that only mentions it in its detail.
+    let rows = vec![
+        Row::new("spike/old-idea", "cleanup notes", ""),
+        Row::new("docs/cleanup", "", ""),
+        Row::new("precleanup/cleanup", "", ""),
+        Row::new("cleanup-old-tests", "", ""),
+    ];
+    assert_eq!(
+        filtered(&rows, "cleanup"),
+        ["cleanup-old-tests", "docs/cleanup", "precleanup/cleanup", "spike/old-idea"]
+    );
+    // Any rows can use the same rules through their title and searched text.
+    let pairs =
+        vec![("origin/main", "origin/main remote"), ("main", "main"), ("feature/main-menu", "feature/main-menu")];
+    let found = SelectorFilter::apply_by(&pairs, Some("main"), |(title, search)| (*title, *search));
+    assert_eq!(found.iter().map(|(title, _)| *title).collect::<Vec<_>>(), ["main", "origin/main", "feature/main-menu"]);
+    assert!(SelectorFilter::apply_by(&pairs, Some("main zzz"), |(title, search)| (*title, *search)).is_empty());
+}
+
 #[gpui::test]
 fn keyboard_highlight_moves_within_the_filtered_rows_and_enter_accepts(cx: &mut TestAppContext) {
     let accepted: Rc<RefCell<Option<String>>> = Rc::default();

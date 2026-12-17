@@ -512,6 +512,55 @@ fn the_commit_menu_chooses_an_item_by_its_access_key(cx: &mut TestAppContext) {
     );
 }
 
+// The picker lists local and remote branches; from 9 on it has a filter field, so a branch is found by typing.
+#[sgd_selfcheck_macros::view_test]
+fn the_branch_picker_finds_a_remote_branch_by_typing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_find_branch");
+    let dir = fixture(&sandbox);
+    let origin = sandbox.path(&["remotes", "orchard.git"]);
+    std::fs::create_dir_all(origin.parent().unwrap()).unwrap();
+    let origin = origin.display().to_string();
+    common::run(&sandbox.root, &["init", "--bare", "--quiet", "--initial-branch=main", &origin]);
+    common::run(&dir, &["remote", "add", "origin", &origin]);
+    common::run(&dir, &["push", "--quiet", "origin", "main", "side/work"]);
+    for name in ["docs/cleanup", "release/1.0", "spike/old-idea", "chore/deps", "fix/typo", "feature/search"] {
+        common::run(&dir, &["branch", name, "HEAD~6"]);
+    }
+    let mut view = open_history(cx, &dir);
+    let history = history(&mut view);
+    assert!(common::pump(&mut view.cx, {
+        let history = history.clone();
+        move |cx| history.read_with(cx, |history, _| history.branches().iter().any(|b| b.name == "origin/side/work"))
+    }));
+    view.settle();
+
+    view.click("history:branch-picker");
+    view.draw();
+    A11yTree::of(&mut view.cx).expect(Role::TextInput, "Find a branch");
+    view.cx.simulate_input("origin side");
+    view.draw();
+    let tree = A11yTree::of(&mut view.cx);
+    let list = tree.expect(Role::ListBox, "History of");
+    let options: Vec<String> = tree
+        .descendants(list)
+        .into_iter()
+        .filter(|node| node.is(Role::ListBoxOption))
+        .map(|node| node.name().to_string())
+        .collect();
+    assert_eq!(options.len(), 1, "{options:?}");
+    assert!(options[0].starts_with("origin/side/work"), "{options:?}");
+    view.press("enter");
+    assert!(common::pump(&mut view.cx, {
+        let history = history.clone();
+        move |cx| {
+            history.read_with(cx, |history, _| {
+                history.is_other_branch() && history.shown_branch().is_some_and(|b| b.name == "origin/side/work")
+            })
+        }
+    }));
+    wait_history_idle(&mut view);
+}
+
 // C#: the picker is as wide as its chosen item (auto width), so "not checked out here" keeps the rest of the row.
 // (The test window's fallback font is wider than Inter, so the widths are compared with the measured name.)
 #[sgd_selfcheck_macros::view_test]

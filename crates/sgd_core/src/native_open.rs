@@ -45,8 +45,8 @@ pub(crate) fn ownership_message(top_level: &Path) -> String {
 /// What the repository's own configuration says about `core.worktree`, for a repository found in `folder`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WorktreeSetting {
-    /// Nothing that matters: no entry, or a linked worktree (Git, like libgit2, takes its working folder from the
-    /// `gitdir` file there and ignores the entry).
+    /// Nothing that matters: no entry, or a linked worktree with no entry of its own (Git, like libgit2, takes its
+    /// working folder from the `gitdir` file there and ignores the shared configuration's entry).
     Ignored,
     /// The repository's own entry names exactly `folder`.
     NamesTheFolder,
@@ -54,12 +54,13 @@ pub(crate) enum WorktreeSetting {
     NamesAnotherFolder,
     /// The entry has no value (`[core] worktree` alone): Git fails on it.
     NoValue,
-    /// The entry is in a user or system configuration file only. Git reads the repository's own file for this setting
-    /// and ignores it there; libgit2 follows it, so the working folder it reports would be another one.
+    /// The entry is in a user or system configuration file only, not in the repository's `config` or `config.worktree`.
+    /// Git reads the repository's own files for this setting and ignores it there; libgit2 follows it, so the working
+    /// folder it reports would be another one.
     OnlyOutsideTheRepository,
 }
 
-/// Reads `core.worktree` the way Git does (the repository's own configuration file only) and compares it with `folder`,
+/// Reads `core.worktree` the way Git does (the repository's own configuration files only) and compares it with `folder`,
 /// the folder the search found the repository in. Every submodule Git makes names its folder (its own configuration
 /// says `worktree = ../../../<path>`, relative to its Git directory, and the `.git` file in `folder` leads to it); an
 /// absolute path is the same.
@@ -69,18 +70,34 @@ pub(crate) fn core_worktree_setting(
     common_directory: &Path,
     folder: &Path,
 ) -> WorktreeSetting {
-    if !same_path(git_directory, common_directory) || !config_has(config, "core.worktree") {
-        return WorktreeSetting::Ignored;
-    }
-    let local = config.open_level(git2::ConfigLevel::Local).ok();
-    let Some(entry) = local.as_ref().and_then(|local| local.get_entry("core.worktree").ok()) else {
-        return WorktreeSetting::OnlyOutsideTheRepository;
+    // The repository's own files: `config.worktree` (read with `extensions.worktreeConfig`) comes after `config` and
+    // wins. In a linked worktree only that file counts: the shared `config`'s entry is ignored there (as for libgit2,
+    // whose working folder is the one the `gitdir` file leads to), but the worktree's own file is read and may name
+    // another folder.
+    let linked = !same_path(git_directory, common_directory);
+    let worktree_file = config
+        .get_bool("extensions.worktreeconfig")
+        .unwrap_or(false)
+        .then(|| git2::Config::open(&git_directory.join("config.worktree")).ok())
+        .flatten();
+    // (what an entry says: Some(None) is an entry without a value)
+    let read = |entry: git2::ConfigEntry<'_>| {
+        Some(entry.has_value().then(|| entry.value().ok().map(str::to_string)).flatten())
     };
-    if !entry.has_value() {
-        return WorktreeSetting::NoValue;
-    }
-    let Ok(value) = entry.value() else { return WorktreeSetting::NoValue };
-    let named = Path::new(value);
+    let own_worktree = worktree_file.as_ref().and_then(|file| file.get_entry("core.worktree").ok()).and_then(read);
+    let value = if let Some(value) = own_worktree {
+        value
+    } else if linked || !config_has(config, "core.worktree") {
+        return WorktreeSetting::Ignored;
+    } else {
+        let local = config.open_level(git2::ConfigLevel::Local).ok();
+        match local.as_ref().and_then(|local| local.get_entry("core.worktree").ok()).and_then(read) {
+            Some(value) => value,
+            None => return WorktreeSetting::OnlyOutsideTheRepository,
+        }
+    };
+    let Some(value) = value else { return WorktreeSetting::NoValue };
+    let named = Path::new(&value);
     let resolved = if named.is_absolute() { named.to_path_buf() } else { git_directory.join(named) };
     if same_path(&resolved, folder) { WorktreeSetting::NamesTheFolder } else { WorktreeSetting::NamesAnotherFolder }
 }
@@ -136,7 +153,7 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     // A bare repository (`core.bare=true`) has no working folder whatever `core.worktree` says (Git warns that the two
     // "do not make sense" and opens it bare).
     let mut named_folder = false;
-    if !repository.is_bare() && config_has(&config, "core.worktree") {
+    if !repository.is_bare() {
         let found = top_level_of(&directory, &context.ceilings().iter().map(PathBuf::as_path).collect::<Vec<_>>());
         let decline = |reason: &str| Err(unsupported_error("open this repository", reason.to_string()));
         match core_worktree_setting(&config, &git_directory, &common_directory, &found) {

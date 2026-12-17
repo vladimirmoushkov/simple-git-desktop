@@ -420,6 +420,22 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
   update that opens it (`dialogs::host`). Anything that needs real input (a drag, the screen reader's tree) stays with
   `tools/gpui/capture.cs`.
 
+### Running the no-Git self-checks and the suites
+
+On the no-Git branches (`nogit/*`) `--selfcheck` opens only built-in engines. After `Package identity: ...` it prints
+`Git: none needed (the built-in engine; the checks start no Git program)` and the runner fails a check during which the
+engine was asked for a Git program (`Git::cli_attempts_total`, 0 per check). The checks build their repositories with
+`views::minigit`, so the run needs no Git installation. Run one area on its own:
+`simple-git-desktop --selfcheck --area changes` (on Windows through `Start-Process -Wait -PassThru -NoNewWindow
+-RedirectStandardOutput <file>`, because the executable is a GUI-subsystem program), with a temporary `HOME`,
+`GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM=1`.
+
+Tests that measure time are named for it (`speed`, `timing`, `perf`, `bench`) or marked `#[ignore]` (run those with
+`--ignored`). To run the functional tests only, for example on a busy workstation:
+`cargo test -p sgd_core -p sgd_workspace --profile dev-opt --locked --no-fail-fast -- --skip speed --skip timing --skip perf --skip bench`.
+Measurements run only in the agreed window (19:00 to 07:00 local time), one at a time. Random generators take their
+round count from `SGD_GEN_ROUNDS` (100 or fewer per run).
+
 ### Ownership for the view agents
 
 Each agent owns its files and touches `workspace.rs` and `views/mod.rs` for at most a line or two (a field and its

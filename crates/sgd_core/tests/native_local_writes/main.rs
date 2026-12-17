@@ -49,5 +49,6 @@ mod init;
 mod r2_findings;
 mod t5d_commit_pick;
 mod t5d_merge;
+mod t5d_pick;
 mod t5d_rewrite;
 mod t5d_state;

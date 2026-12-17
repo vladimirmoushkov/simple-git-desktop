@@ -259,7 +259,7 @@ fn consecutive() -> anyhow::Error {
     git_error("Select consecutive commits without merge commits.", 1)
 }
 
-fn plain_message(commit: &git2::Commit<'_>, what: &str) -> Result<String> {
+pub(super) fn plain_message(commit: &git2::Commit<'_>, what: &str) -> Result<String> {
     if let Some(encoding) = commit.message_encoding().ok().flatten()
         && !encoding.eq_ignore_ascii_case("utf-8")
         && !encoding.eq_ignore_ascii_case("utf8")

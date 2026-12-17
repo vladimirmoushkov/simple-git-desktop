@@ -149,6 +149,8 @@ pub fn refuse_state_for_commit(repo: &Repository) -> Result<()> {
         RepositoryState::Clean | RepositoryState::Merge | RepositoryState::Bisect | RepositoryState::CherryPick => {
             return Ok(());
         }
+        // a pick of several commits that stopped on one: the pick being committed is the one CHERRY_PICK_HEAD names
+        RepositoryState::CherryPickSequence if repo.path().join("CHERRY_PICK_HEAD").is_file() => return Ok(()),
         RepositoryState::Revert | RepositoryState::RevertSequence => "a revert is in progress",
         RepositoryState::CherryPickSequence => "a cherry-pick of several commits is in progress",
         RepositoryState::Rebase | RepositoryState::RebaseInteractive | RepositoryState::RebaseMerge => {

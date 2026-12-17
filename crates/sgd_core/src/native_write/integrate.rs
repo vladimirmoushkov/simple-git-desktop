@@ -199,7 +199,25 @@ pub(super) fn land(
     let to = repo.find_tree(worked).map_err(|e| super::fatal(&e))?;
     let changes: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &to, operation)?;
     drop((from, to));
-    let request = MoveRequest { git, location, operation, wording, changes: &changes };
+    land_changes(git, location, repo, &changes, &[], stages, auto_merge, operation, wording, progress, cancel)
+}
+
+/// [`land`] for the changes given, and with the index entries of `forgotten` (paths that were unmerged) taken out.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn land_changes(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    changes: &[Change],
+    forgotten: &[String],
+    stages: &[&MergedEntry],
+    auto_merge: Option<Oid>,
+    operation: &str,
+    wording: Wording,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<Landed> {
+    let request = MoveRequest { git, location, operation, wording, changes };
     let first = worktree_guard::prove_move(&request, repo, &repo.index().map_err(|e| super::fatal(&e))?)?;
     cancel.check()?;
     let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), operation)?;
@@ -242,6 +260,10 @@ pub(super) fn land(
             });
         }
     };
+    for path in forgotten {
+        let _ = txn.index.conflict_remove(std::path::Path::new(path));
+        let _ = txn.index.remove(std::path::Path::new(path), 0);
+    }
     set_stages(&mut txn.index, stages)?;
     let git_dir = repo.path().to_path_buf();
     // `AUTO_MERGE` is there before the index is saved, as Git has it (a move that was refused leaves none)
@@ -276,7 +298,7 @@ fn set_stages(index: &mut Index, stages: &[&MergedEntry]) -> Result<()> {
     Ok(())
 }
 
-fn write_state_file(git_dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_state_file(git_dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<()> {
     std::fs::write(git_dir.join(name), bytes).map_err(|e| io_failure(&format!("cannot write {name}"), &e))
 }
 
@@ -428,7 +450,7 @@ pub fn merge_branch(
 }
 
 /// The paths where the index differs from `head_tree`.
-fn staged_paths(repo: &Repository, head_tree: Oid) -> Result<Vec<String>> {
+pub(super) fn staged_paths(repo: &Repository, head_tree: Oid) -> Result<Vec<String>> {
     let tree = repo.find_tree(head_tree).map_err(|e| super::fatal(&e))?;
     let mut index = repo.index().map_err(|e| super::fatal(&e))?;
     index.read(true).map_err(|e| super::fatal(&e))?;
@@ -458,23 +480,8 @@ fn fast_forward(
     const OP: &str = "merge";
     let head_tree = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?.tree_id();
     let target_tree = repo.find_commit(theirs).map_err(|e| super::fatal(&e))?.tree_id();
-    let landed = land(git, location, repo, head_tree, target_tree, &[], None, OP, MERGE_WORDING, progress, cancel)
-        .map_err(|error| {
-            // Git's own words for what stops a fast-forward, which `Updating a..b` introduces
-            if error.downcast_ref::<crate::Unsupported>().is_some() || super::partial_write(&error).is_some() {
-                error
-            } else {
-                git_error(
-                    format!(
-                        "Updating {}..{}\n{}",
-                        &head_id.to_string()[..7],
-                        &theirs.to_string()[..7],
-                        error.to_string().trim_end()
-                    ),
-                    1,
-                )
-            }
-        })?;
+    // "Updating a..b" is Git's standard output; what a refusal says is its standard error alone
+    let landed = land(git, location, repo, head_tree, target_tree, &[], None, OP, MERGE_WORDING, progress, cancel)?;
     let git_dir = repo.path().to_path_buf();
     write_state_file(&git_dir, "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
     if landed.rewritten {

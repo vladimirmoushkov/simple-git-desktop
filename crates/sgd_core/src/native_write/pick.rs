@@ -1,0 +1,725 @@
+//! `git cherry-pick` without a Git program: the start (one commit or several, `-x`, `-m`, `--no-commit`), `--continue`,
+//! `--skip` and `--abort`, leaving the repository as the command leaves it.
+//!
+//! Each commit is merged in memory with its parent as the base ([`compute_with_base`], what it cannot answer exactly
+//! like Git is refused by name before anything is written); the working folder and the index change through the one
+//! writer ([`land`]), so local changes in the way are refused in Git's words and a file saved during the move is kept.
+//! A clean pick is committed with the picked commit's author, its message (with the `(cherry picked from commit ...)`
+//! line for `-x`) and the reflog line `cherry-pick: <subject>`; a pick that conflicts stops with `CHERRY_PICK_HEAD`,
+//! `MERGE_MSG` (the message and the `# Conflicts:` block), `AUTO_MERGE` and, for several commits, the `sequencer/` folder.
+//!
+//! **Continue** commits the stopped pick through the engine's commit (the author of the picked commit, `MERGE_MSG`, the
+//! reflog line `commit (cherry-pick): <subject>`, every hook `git commit` runs), then picks the rest. **Skip** and
+//! **abort** are `git reset --merge`: the files of the stopped pick go back to what HEAD has (a conflicted file whatever
+//! its content, a staged file only when the working file is still what the index has), unstaged work stays.
+//!
+//! What is not reproduced is refused by name before anything is written: a root commit, a detached HEAD or an unborn
+//! branch, several commits with `--no-commit`, a conflict with `--no-commit`, a merge commit among several, staged
+//! changes with `--no-commit`, a `reference-transaction` hook, and the abort of a sequence after HEAD was moved.
+
+use super::checkout_guards::{self, Change};
+use super::commit::{CommitRequest, Cleanup, cleaned, complete_line, git_path};
+use super::guards;
+use super::head::LogEntry;
+use super::hooks::{HookSet, Strength};
+use super::identity::{self, Ident, Role};
+use super::integrate::{
+    MERGE_WORDING, land, land_changes, move_branch, refuse_unreproduced_hooks, staged_paths, worked_tree,
+    write_state_file,
+};
+use super::merge_compute::{MergedEntry, compute_with_base};
+use super::merge_state::{self, Labels};
+use super::refs::{HeadState, subject};
+use crate::cherry_pick::read_sequencer_files;
+use crate::model::{CherryPickOptions, CherryPickResult, CherryPickStop, RepositoryLocation};
+use crate::process::{git_error, unsupported_error};
+use crate::progress::Progress;
+use crate::{Cancel, Git};
+use anyhow::Result;
+use git2::{Oid, Repository};
+use std::path::Path;
+
+const OP: &str = "cherry-pick";
+
+/// What happened to one commit.
+enum Step {
+    Committed,
+    /// `--no-commit`: the changes are staged, nothing is committed.
+    Applied,
+    Stopped {
+        kind: CherryPickStop,
+        paths: Vec<String>,
+        message: String,
+    },
+}
+
+/// What a run of picks came to.
+enum Outcome {
+    Done,
+    Stopped { kind: CherryPickStop, paths: Vec<String>, message: String },
+}
+
+struct Run<'a> {
+    git: &'a Git,
+    location: &'a RepositoryLocation,
+    repo: Repository,
+    hooks: HookSet,
+    branch: String,
+    head: Oid,
+    who: Ident,
+    record_origin: bool,
+    mainline: Option<u32>,
+    no_commit: bool,
+    comment: u8,
+    advice: bool,
+    created: Vec<Oid>,
+    progress: Option<&'a dyn Fn(Progress)>,
+    cancel: &'a Cancel,
+}
+
+impl<'a> Run<'a> {
+    fn open(
+        git: &'a Git,
+        location: &'a RepositoryLocation,
+        options: &CherryPickOptions,
+        progress: Option<&'a dyn Fn(Progress)>,
+        cancel: &'a Cancel,
+    ) -> Result<Run<'a>> {
+        let repo = super::open_for_write(git, location, OP)?;
+        guards::refuse_sparse_checkout(&repo, OP)?;
+        let (branch, head) = match HeadState::read(&repo)? {
+            HeadState::Branch { name, target: Some(tip) } => (name, tip),
+            _ => {
+                return Err(unsupported_error(
+                    OP.to_string(),
+                    "HEAD is detached or the branch has no commit yet, which is not done here yet; nothing was changed"
+                        .to_string(),
+                ));
+            }
+        };
+        merge_state::refuse_unreproduced_settings(&repo, OP, Some(&branch))?;
+        let config = repo.config()?;
+        guards::refuse_valueless(&config, OP, &["commit.cleanup", "advice.mergeconflict"])?;
+        let advice = config.get_bool("advice.mergeConflict").unwrap_or(true);
+        let who = identity::reflog_committer(git, &config, None);
+        drop(config);
+        let mut hooks = HookSet::locate(git, &repo);
+        refuse_unreproduced_hooks(&mut hooks, OP)?;
+        let comment = merge_state::comment_character(&repo);
+        Ok(Run {
+            git,
+            location,
+            repo,
+            hooks,
+            branch,
+            head,
+            who,
+            record_origin: options.record_origin,
+            mainline: options.mainline,
+            no_commit: options.no_commit,
+            comment,
+            advice,
+            created: Vec::new(),
+            progress,
+            cancel,
+        })
+    }
+
+    fn head_tree(&self) -> Result<Oid> {
+        Ok(self.repo.find_commit(self.head).map_err(|e| super::fatal(&e))?.tree_id())
+    }
+
+    /// Picks one commit onto HEAD.
+    fn pick_step(&mut self, picked: Oid) -> Result<Step> {
+        self.cancel.check()?;
+        let commit = self.repo.find_commit(picked).map_err(|e| super::fatal(&e))?;
+        let failed = |text: String| git_error(format!("{text}\nfatal: cherry-pick failed"), 128);
+        let parent = match (commit.parent_count(), self.mainline) {
+            (0, _) => {
+                return Err(unsupported_error(
+                    OP.to_string(),
+                    format!("{picked} is a root commit, which is not picked here yet; nothing was changed"),
+                ));
+            }
+            (1, None) => commit.parent_id(0).map_err(|e| super::fatal(&e))?,
+            (1, Some(_)) => {
+                return Err(failed(format!("error: mainline was specified but commit {picked} is not a merge.")));
+            }
+            (_, None) => return Err(failed(format!("error: commit {picked} is a merge but no -m option was given."))),
+            (count, Some(number)) if number as usize > count => {
+                return Err(failed(format!("error: commit {picked} does not have parent {number}")));
+            }
+            (_, Some(number)) => commit.parent_id(number as usize - 1).map_err(|e| super::fatal(&e))?,
+        };
+        let original = super::rewrite::plain_message(&commit, "the picked commit")?;
+        let head_tree = self.head_tree()?;
+        let staged = staged_paths(&self.repo, head_tree)?;
+        if !staged.is_empty() {
+            if self.no_commit {
+                return Err(unsupported_error(
+                    OP.to_string(),
+                    "--no-commit over staged changes is not done here yet; nothing was changed".to_string(),
+                ));
+            }
+            return Err(failed(
+                "error: your local changes would be overwritten by cherry-pick.\nhint: commit your changes or stash \
+                 them to proceed."
+                    .to_string(),
+            ));
+        }
+        let computed = match compute_with_base(&self.repo, parent, self.head, picked)? {
+            Ok(computed) => computed,
+            Err(refusal) => return Err(unsupported_error(OP.to_string(), refusal.to_string())),
+        };
+        let short = short_id(&self.repo, picked);
+        let labels = Labels::for_pick(&commit, 7);
+        let style = merge_state::conflict_style(&self.repo);
+        let worked = worked_tree(&self.repo, &computed, &labels, style, OP)?;
+        if !computed.is_clean() && self.no_commit {
+            return Err(unsupported_error(
+                OP.to_string(),
+                "a conflict with --no-commit is not done here yet; nothing was changed".to_string(),
+            ));
+        }
+        let stages: Vec<&MergedEntry> = computed.entries.iter().filter(|e| e.stage != 0).collect();
+        let message = merge_state::cherry_pick_message(&original, &picked.to_string(), self.record_origin, self.comment);
+        let landed = land(
+            self.git,
+            self.location,
+            &self.repo,
+            head_tree,
+            worked.tree,
+            &stages,
+            Some(worked.tree),
+            OP,
+            MERGE_WORDING,
+            self.progress,
+            self.cancel,
+        )
+        .map_err(pick_failed)?;
+        if landed.rewritten {
+            let _ = self.hooks.run(
+                "post-index-change",
+                &["1".into(), "0".into()],
+                None,
+                &[],
+                Strength::Reports,
+                self.cancel,
+            );
+        }
+        let git_dir = self.repo.path().to_path_buf();
+        let subject_line = summary_of(&commit);
+        if !computed.is_clean() {
+            let with_hint = merge_state::conflicts_hint(&message, &worked.conflicted, self.comment);
+            merge_state::write_pick_stop(&self.repo, picked, &with_hint, Some(worked.tree))?;
+            // Git's standard error (the error line and the hints), then its standard output (what the merge reported)
+            let mut text = format!("error: could not apply {short}... {subject_line}");
+            if self.advice {
+                text.push_str(
+                    "\nhint: After resolving the conflicts, mark them with\nhint: \"git add/rm <pathspec>\", then run\n\
+                     hint: \"git cherry-pick --continue\".\nhint: You can instead skip this commit with \"git cherry-pick --skip\".\n\
+                     hint: To abort and get back to the state before \"git cherry-pick\",\nhint: run \"git cherry-pick --abort\".\n\
+                     hint: Disable this message with \"git config advice.mergeConflict false\"",
+                );
+            }
+            if !worked.report.is_empty() {
+                text.push('\n');
+                text.push_str(&worked.report.join("\n"));
+            }
+            return Ok(Step::Stopped { kind: CherryPickStop::Conflicts, paths: worked.conflicted, message: text });
+        }
+        if self.no_commit {
+            write_state_file(&git_dir, "MERGE_MSG", message.as_bytes())?;
+            return Ok(Step::Applied);
+        }
+        if worked.tree == head_tree {
+            // nothing left to commit: Git stops, as it does after a resolution that leaves nothing
+            write_state_file(&git_dir, "CHERRY_PICK_HEAD", format!("{picked}\n").as_bytes())?;
+            write_state_file(&git_dir, "MERGE_MSG", message.as_bytes())?;
+            write_state_file(&git_dir, "AUTO_MERGE", format!("{}\n", worked.tree).as_bytes())?;
+            // Git's attempt to commit it showed the message in COMMIT_EDITMSG
+            write_state_file(&git_dir, "COMMIT_EDITMSG", message.as_bytes())?;
+            let text = format!(
+                "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it \
+                 anyway, use:\n    git commit --allow-empty\nOtherwise, please use 'git cherry-pick --skip'\n\
+                 On branch {}\nYou are currently cherry-picking commit {short}.\n  (all conflicts fixed: run \"git \
+                 cherry-pick --continue\")\n  (use \"git cherry-pick --skip\" to skip this patch)\n  (use \"git \
+                 cherry-pick --abort\" to cancel the cherry-pick operation)\n\nnothing to commit, working tree clean",
+                self.branch
+            );
+            return Ok(Step::Stopped { kind: CherryPickStop::Empty, paths: Vec::new(), message: text });
+        }
+        let author = commit.author().to_owned();
+        drop(commit);
+        self.commit_pick(&author, &message, worked.tree)?;
+        Ok(Step::Committed)
+    }
+
+    /// The commit of a clean pick: the message, `prepare-commit-msg`, the commit, the branch and `post-commit`.
+    fn commit_pick(&mut self, author: &git2::Signature<'static>, message: &str, tree_id: Oid) -> Result<()> {
+        let git_dir = self.repo.path().to_path_buf();
+        let environment = super::commit::commit_environment(&self.repo);
+        // Git writes COMMIT_EDITMSG only to show a message to `prepare-commit-msg`; without that hook the message goes
+        // straight into the commit, as picked
+        let text = if self.hooks.is_active("prepare-commit-msg") {
+            let shown = git_path(&self.repo, "COMMIT_EDITMSG");
+            write_state_file(&git_dir, "COMMIT_EDITMSG", message.as_bytes())?;
+            self.hooks.run(
+                "prepare-commit-msg",
+                &[shown, "message".into()],
+                None,
+                &environment,
+                Strength::Aborts,
+                self.cancel,
+            )?;
+            let raw = std::fs::read(git_dir.join("COMMIT_EDITMSG"))
+                .map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
+            let Ok(raw) = String::from_utf8(raw) else {
+                return Err(unsupported_error(
+                    OP.to_string(),
+                    "a hook wrote a commit message that is not UTF-8, which cannot be committed here".to_string(),
+                ));
+            };
+            cleaned(&self.repo, &complete_line(&raw), Cleanup::Whitespace)?
+        } else {
+            message.to_string()
+        };
+        if text.trim().is_empty() {
+            return Err(git_error("Aborting commit due to empty commit message.", 1));
+        }
+        let config = self.repo.config()?;
+        let committer = identity::signature(
+            self.git,
+            Role::Committer,
+            &identity::resolve(self.git, &config, None, Role::Committer)?,
+        )?;
+        drop(config);
+        let tree = self.repo.find_tree(tree_id).map_err(|e| super::fatal(&e))?;
+        let parent = self.repo.find_commit(self.head).map_err(|e| super::fatal(&e))?;
+        let new_id = self
+            .repo
+            .commit(None, author, &committer, &text, &tree, &[&parent])
+            .map_err(|e| super::fatal(&e))?;
+        let reflog = format!("cherry-pick: {}", subject(&text));
+        move_branch(&self.repo, &self.branch, self.head, new_id, &self.who, &reflog)?;
+        self.head = new_id;
+        self.created.push(new_id);
+        let _ = self.hooks.run("post-commit", &[], None, &environment, Strength::Reports, &Cancel::new());
+        Ok(())
+    }
+
+    /// Picks `todo` in order. `sequenced`: a `sequencer/` folder is kept for a stop (several commits).
+    fn run_picks(&mut self, original_head: Oid, todo: &[Oid], sequenced: bool) -> Result<Outcome> {
+        for (at, id) in todo.iter().enumerate() {
+            let step = match self.pick_step(*id) {
+                Ok(step) => step,
+                Err(error) => {
+                    if sequenced && at > 0 {
+                        let _ = write_sequencer(&self.repo, original_head, &todo[at..], self.record_origin, self.head);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Step::Stopped { kind, paths, message } = step {
+                if sequenced {
+                    write_sequencer(&self.repo, original_head, &todo[at..], self.record_origin, self.head)?;
+                }
+                return Ok(Outcome::Stopped { kind, paths, message });
+            }
+        }
+        Ok(Outcome::Done)
+    }
+
+    fn result(&self, outcome: Outcome, created: Vec<String>, summary: String) -> Result<CherryPickResult> {
+        match outcome {
+            Outcome::Done => Ok(CherryPickResult::done(summary, created)),
+            Outcome::Stopped { kind, paths, message } => {
+                let state = self.git.read_cherry_pick_state(self.location)?;
+                Ok(CherryPickResult { state, stop: Some(kind), conflicted_paths: paths, message, created: Vec::new() })
+            }
+        }
+    }
+
+    /// What `git cherry-pick` prints for the commits it made.
+    fn summary(&self) -> String {
+        let mut lines = Vec::new();
+        for id in &self.created {
+            if let Ok(commit) = self.repo.find_commit(*id) {
+                lines.push(format!("[{} {}] {}", self.branch, short_id(&self.repo, *id), summary_of(&commit)));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn created_texts(&self) -> Vec<String> {
+        self.created.iter().map(|id| id.to_string()).collect()
+    }
+}
+
+fn summary_of(commit: &git2::Commit<'_>) -> String {
+    commit.summary().ok().flatten().unwrap_or("").to_string()
+}
+
+fn short_id(repo: &Repository, id: Oid) -> String {
+    repo.find_object(id, None)
+        .ok()
+        .and_then(|object| object.short_id().ok())
+        .and_then(|buf| buf.as_str().ok().map(str::to_string))
+        .unwrap_or_else(|| id.to_string()[..7].to_string())
+}
+
+/// Git's words for a pick that was refused, with its last line.
+fn pick_failed(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<crate::Unsupported>().is_some()
+        || super::partial_write(&error).is_some()
+        || super::lock_held(&error).is_some()
+    {
+        return error;
+    }
+    git_error(format!("{}\nfatal: cherry-pick failed", error.to_string().trim_end()), 128)
+}
+
+/// `sequencer/head`, `todo`, `opts` and `abort-safety` for the commits still to pick (the one that stopped first).
+fn write_sequencer(repo: &Repository, original: Oid, todo: &[Oid], record_origin: bool, current: Oid) -> Result<()> {
+    let folder = repo.path().join("sequencer");
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| git_error(format!("fatal: could not create the sequencer folder: {e}"), 128))?;
+    let mut lines = String::new();
+    for id in todo {
+        let commit = repo.find_commit(*id).map_err(|e| super::fatal(&e))?;
+        lines.push_str(&format!("pick {} {}\n", short_id(repo, *id), summary_of(&commit)));
+    }
+    let write = |name: &str, text: &str| {
+        std::fs::write(folder.join(name), text)
+            .map_err(|e| git_error(format!("fatal: could not write sequencer/{name}: {e}"), 128))
+    };
+    write("head", &format!("{original}\n"))?;
+    write("todo", &lines)?;
+    write("abort-safety", &format!("{current}\n"))?;
+    if record_origin {
+        write("opts", "[options]\n\trecord-origin = true\n")?;
+    }
+    Ok(())
+}
+
+fn clear_pick_state(git_dir: &Path) {
+    for name in ["CHERRY_PICK_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD", "AUTO_MERGE"] {
+        let _ = std::fs::remove_file(git_dir.join(name));
+    }
+    let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
+}
+
+/// The commits of HEAD that `since` does not have, oldest first.
+fn created_since(repo: &Repository, since: Option<Oid>, head: Oid) -> Vec<String> {
+    let Ok(mut walk) = repo.revwalk() else { return Vec::new() };
+    let _ = walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE);
+    if walk.push(head).is_err() {
+        return Vec::new();
+    }
+    if let Some(since) = since {
+        let _ = walk.hide(since);
+    }
+    walk.flatten().map(|id| id.to_string()).collect()
+}
+
+// ------------------------------------------------------------------------------------------------------- start
+
+/// `git cherry-pick [-x] [-m n] [--no-commit] <commits...>` with HEAD on a branch.
+pub fn cherry_pick(
+    git: &Git,
+    location: &RepositoryLocation,
+    commits: &[String],
+    options: &CherryPickOptions,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<CherryPickResult> {
+    cancel.check()?;
+    let mut run = Run::open(git, location, options, progress, cancel)?;
+    let mut picked: Vec<Oid> = Vec::new();
+    for text in commits {
+        let id = Oid::from_str(text).map_err(|e| super::fatal(&e))?;
+        let commit = run.repo.find_commit(id).map_err(|_| git_error(format!("fatal: bad object {text}"), 128))?;
+        picked.push(commit.id());
+    }
+    if run.no_commit && picked.len() > 1 {
+        return Err(unsupported_error(
+            OP.to_string(),
+            "--no-commit with several commits is not done here yet; nothing was changed".to_string(),
+        ));
+    }
+    if picked.len() > 1 && picked.iter().any(|id| run.repo.find_commit(*id).is_ok_and(|c| c.parent_count() > 1)) {
+        return Err(unsupported_error(
+            OP.to_string(),
+            "a merge commit among several is not done here yet; nothing was changed".to_string(),
+        ));
+    }
+    let original = run.head;
+    let outcome = run.run_picks(original, &picked, picked.len() > 1)?;
+    let summary = run.summary();
+    let created = run.created_texts();
+    run.result(outcome, created, summary)
+}
+
+// -------------------------------------------------------------------------------------------- continue and skip
+
+/// `git cherry-pick --continue`.
+pub fn continue_cherry_pick(
+    git: &Git,
+    location: &RepositoryLocation,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<CherryPickResult> {
+    step(git, location, false, progress, cancel)
+}
+
+/// `git cherry-pick --skip`.
+pub fn skip_cherry_pick(
+    git: &Git,
+    location: &RepositoryLocation,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<CherryPickResult> {
+    step(git, location, true, progress, cancel)
+}
+
+fn step(
+    git: &Git,
+    location: &RepositoryLocation,
+    skip: bool,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<CherryPickResult> {
+    cancel.check()?;
+    let git_dir = location.git_directory.clone();
+    let Some(files) = read_sequencer_files(&git_dir) else {
+        return Err(git_error("No cherry-pick is in progress.", -1));
+    };
+    let record_origin = files
+        .options
+        .get("record-origin")
+        .is_some_and(|value| matches!(value.trim().to_lowercase().as_str(), "true" | "yes" | "on" | "1"));
+    let options = CherryPickOptions { record_origin, no_commit: false, mainline: None };
+    let mut run = Run::open(git, location, &options, progress, cancel)?;
+    let sequenced = git_dir.join("sequencer").join("todo").is_file();
+    let before = run.head;
+    let original = files.head.as_deref().and_then(|h| Oid::from_str(h).ok());
+    let stopped_on_pick = git_dir.join("CHERRY_PICK_HEAD").is_file();
+    let mut remaining: Vec<Oid> = files
+        .todo
+        .iter()
+        .filter_map(|step| run.repo.revparse_single(&step.id).ok().map(|object| object.id()))
+        .collect();
+    if stopped_on_pick {
+        if skip {
+            reset_merge(&mut run, before)?;
+            clear_pick_files(&git_dir);
+            let _ = std::fs::remove_file(git_dir.join("AUTO_MERGE"));
+        } else {
+            // the commit of the resolved pick: Git runs `git commit`, so the engine's own commit is the answer
+            let committed = super::commit::commit(git, location, &CommitRequest::default(), cancel);
+            // Git drops AUTO_MERGE when it refuses to continue over unmerged paths
+            if committed.is_err() && run.repo.index().is_ok_and(|index| index.has_conflicts()) {
+                let _ = std::fs::remove_file(git_dir.join("AUTO_MERGE"));
+            }
+            let outcome = committed?;
+            if let Ok(id) = Oid::from_str(&outcome.id) {
+                run.head = id;
+                run.created.push(id);
+            }
+            clear_pick_files(&git_dir);
+        }
+    } else if skip {
+        return Err(unsupported_error(
+            OP.to_string(),
+            "--skip without a pick that stopped is not done here yet; nothing was changed".to_string(),
+        ));
+    } else {
+        // the person committed the pick themselves; what is staged now must be nothing
+        let head_tree = run.head_tree()?;
+        if !staged_paths(&run.repo, head_tree)?.is_empty() {
+            return Err(git_error(
+                "error: your local changes would be overwritten by cherry-pick.\nhint: commit your changes or stash \
+                 them to proceed.\nfatal: cherry-pick failed",
+                128,
+            ));
+        }
+    }
+    // the item that stopped is the first of the todo; it is done (committed or skipped)
+    if sequenced && !remaining.is_empty() {
+        remaining.remove(0);
+    }
+    let start = original.unwrap_or(before);
+    let outcome = if remaining.is_empty() {
+        Outcome::Done
+    } else {
+        run.run_picks(start, &remaining, true)?
+    };
+    if matches!(outcome, Outcome::Done) {
+        let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
+    }
+    let created = created_since(&run.repo, Some(start), run.head);
+    let summary = run.summary();
+    run.result(outcome, created, summary)
+}
+
+fn clear_pick_files(git_dir: &Path) {
+    for name in ["CHERRY_PICK_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD"] {
+        let _ = std::fs::remove_file(git_dir.join(name));
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------- abort
+
+/// `git cherry-pick --abort`: back to where the sequence began (several commits) or to HEAD (one commit).
+pub fn abort_cherry_pick(
+    git: &Git,
+    location: &RepositoryLocation,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<()> {
+    cancel.check()?;
+    let git_dir = location.git_directory.clone();
+    let Some(files) = read_sequencer_files(&git_dir) else {
+        return Err(git_error("No cherry-pick is in progress.", -1));
+    };
+    let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
+    let mut run = Run::open(git, location, &options, progress, cancel)?;
+    let sequenced = git_dir.join("sequencer").join("todo").is_file();
+    let target = if sequenced {
+        let Some(original) = files.head.as_deref().and_then(|h| Oid::from_str(h).ok()) else {
+            return Err(unsupported_error(
+                OP.to_string(),
+                "sequencer/head does not name a commit, which is not handled here; nothing was changed".to_string(),
+            ));
+        };
+        let safe = std::fs::read_to_string(git_dir.join("sequencer").join("abort-safety"))
+            .ok()
+            .and_then(|text| Oid::from_str(text.trim()).ok());
+        if safe != Some(run.head) {
+            return Err(unsupported_error(
+                OP.to_string(),
+                "HEAD is not where the sequence left it, and Git's answer to that is not worded here; nothing was \
+                 changed"
+                    .to_string(),
+            ));
+        }
+        original
+    } else {
+        run.head
+    };
+    reset_merge(&mut run, target)?;
+    clear_pick_state(&git_dir);
+    Ok(())
+}
+
+/// `git reset --merge <target>`: HEAD's branch moves to `target`, the index is `target`'s, and the files of the paths the
+/// index differed on go back to `target`'s: an unmerged path whatever its working file holds, a staged one only if the
+/// working file is still what the index has (otherwise Git refuses before it writes anything, and so does this).
+/// Unstaged changes stay. The reflog names `target` as Git's `reset --merge <id>` does, and ORIG_HEAD is the old HEAD.
+fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
+    let repo = &run.repo;
+    let label = target.to_string();
+    let target_commit = repo.find_commit(target).map_err(|e| super::fatal(&e))?;
+    let target_tree = target_commit.tree().map_err(|e| super::fatal(&e))?;
+    let mut index = repo.index().map_err(|e| super::fatal(&e))?;
+    index.read(true).map_err(|e| super::fatal(&e))?;
+    let mut unmerged: Vec<String> = index
+        .iter()
+        .filter(|entry| (entry.flags >> 12) & 3 != 0)
+        .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
+        .collect();
+    unmerged.sort();
+    unmerged.dedup();
+    // the index as it would be without the unmerged paths, against the target
+    let mut settled = repo.index().map_err(|e| super::fatal(&e))?;
+    settled.read(true).map_err(|e| super::fatal(&e))?;
+    for path in &unmerged {
+        let _ = settled.conflict_remove(Path::new(path));
+        let _ = settled.remove(Path::new(path), 0);
+    }
+    let settled_tree = settled.write_tree_to(repo).map_err(|e| super::fatal(&e))?;
+    let from = repo.find_tree(settled_tree).map_err(|e| super::fatal(&e))?;
+    let all: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &target_tree, OP)?;
+    drop(from);
+    // what Git refuses first: a staged path whose working file is not what the index has
+    let ordinary: Vec<&str> =
+        all.iter().filter(|change| !unmerged.contains(&change.path)).map(|change| change.path.as_str()).collect();
+    if !ordinary.is_empty() {
+        let mut options = git2::DiffOptions::new();
+        options.disable_pathspec_match(true);
+        for path in &ordinary {
+            options.pathspec(path);
+        }
+        let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
+        let dirty = diff.deltas().find_map(|d| d.new_file().path().map(|p| p.to_string_lossy().into_owned()));
+        if let Some(path) = dirty {
+            return Err(git_error(
+                format!(
+                    "error: Entry '{path}' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision '{label}'."
+                ),
+                128,
+            ));
+        }
+    }
+    // the unmerged working files go, whatever they hold, and their entries with them; the target's versions come back
+    // through the one writer together with the other paths
+    let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
+    if !unmerged.is_empty() {
+        let gone = super::path_removal::remove_untracked(&workdir, &unmerged);
+        if let Some(note) = gone.notices.first() {
+            return Err(super::partial_error(OP, format!("{note}. Run it again.")));
+        }
+        let mut txn = super::index_txn::IndexTxn::begin(&super::resolved_folder(repo.path()), OP)?;
+        for path in &unmerged {
+            let _ = txn.index.conflict_remove(Path::new(path));
+            let _ = txn.index.remove(Path::new(path), 0);
+        }
+        txn.commit_if_changed().map_err(|e| super::fatal(&e))?;
+    }
+    let landed = land_changes(
+        run.git,
+        run.location,
+        repo,
+        &all,
+        &[],
+        &[],
+        None,
+        OP,
+        MERGE_WORDING,
+        run.progress,
+        run.cancel,
+    )
+    .map_err(|error| {
+        if error.downcast_ref::<crate::Unsupported>().is_some()
+            || super::partial_write(&error).is_some()
+            || super::lock_held(&error).is_some()
+        {
+            return error;
+        }
+        let text = error.to_string();
+        let path = text.lines().find_map(|line| line.strip_prefix('\t')).unwrap_or("");
+        if path.is_empty() {
+            return error;
+        }
+        git_error(
+            format!(
+                "error: Entry '{path}' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision '{label}'."
+            ),
+            128,
+        )
+    })?;
+    if landed.rewritten || !unmerged.is_empty() {
+        let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);
+    }
+    // ORIG_HEAD is where HEAD was, whether or not the branch moves
+    write_state_file(repo.path(), "ORIG_HEAD", format!("{}\n", run.head).as_bytes())?;
+    let message = format!("reset: moving to {label}");
+    if target != run.head {
+        move_branch(repo, &run.branch, run.head, target, &run.who, &message)?;
+        run.head = target;
+    } else {
+        let lock = super::head::HeadLock::take(repo, OP)?;
+        lock.append_log(&LogEntry { old: target, new: target, who: &run.who, message: &message });
+    }
+    Ok(())
+}

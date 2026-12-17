@@ -15,6 +15,10 @@ enum Later {
     Unstage,
     Lines,
     Commit,
+    /// A checkout of another branch, which touches no file of the edited one (the shape of a pull or a switch that
+    /// comes right after a save: the review of the network lane found a file lost this way when the seconds rule was
+    /// missing).
+    Switch,
 }
 
 fn seconds_of(time: SystemTime) -> u64 {
@@ -75,6 +79,7 @@ fn attempt(first_native: bool, later: Later, edit: bool) -> Option<()> {
             write(&dir, "g.txt", "g staged\n");
             git(&["add", "g.txt"]);
         }
+        Later::Switch => {}
     }
     early_in_a_second();
     write(&dir, "f", "bbbb");
@@ -119,6 +124,11 @@ fn attempt(first_native: bool, later: Later, edit: bool) -> Option<()> {
         }
         Later::Commit => {
             native_dated(T0 + 900).commit(&location(&dir), "g", None, None, &Cancel::new()).expect("commit");
+        }
+        Later::Switch => {
+            sgd_core::native_write::switch_branch(&rig.native, &location(&dir), "other", &Cancel::new())
+                .expect("switch to other");
+            assert_eq!(git(&["branch", "--show-current"]).trim(), "other");
         }
     }
     let context =
@@ -172,7 +182,56 @@ fn an_edit_in_the_same_second_survives_a_later_commit() {
 }
 
 #[test]
+fn an_edit_in_the_same_second_survives_a_later_switch() {
+    run(true, Later::Switch, true);
+    run(false, Later::Switch, true);
+}
+
+#[test]
 fn an_unchanged_file_keeps_its_size() {
     run(true, Later::Stage, false);
     run(false, Later::Unstage, false);
+}
+
+/// One copy made racy without the clock: `f` staged and marked assume-unchanged, saved again with the same size, and
+/// the file and the index file both dated to the whole second the entry recorded, so the entry is racily clean however
+/// slowly the steps ran (a loaded machine cannot keep them inside one real second).
+fn make_racy_assume_unchanged(dir: &Path) {
+    write(dir, "f", "bbbb");
+    git_ok(dir, &["add", "f"]);
+    git_ok(dir, &["update-index", "--assume-unchanged", "f"]);
+    let second = index_mtime_second(dir, "f");
+    write(dir, "f", "cccc");
+    let when = UNIX_EPOCH + Duration::from_secs(second);
+    for path in [dir.join("f"), dir.join(".git").join("index")] {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+    }
+}
+
+/// A racy entry that is marked assume-unchanged is smudged too when its file changed: Git's
+/// `ce_smudge_racily_clean_entry` compares the stat data with `ce_match_stat_basic`, which does not look at the flag.
+/// With the entry skipped, `git update-index --no-assume-unchanged` showed no edit where Git shows ` M f`.
+#[test]
+fn a_racy_assume_unchanged_entry_is_smudged_like_git_does() {
+    let rig = Rig::based("racy-assume");
+    let (git_dir, native_dir) = (rig.pair.git.clone(), rig.pair.native.clone());
+    for dir in [&git_dir, &native_dir] {
+        make_racy_assume_unchanged(dir);
+        write(dir, "g.txt", "g new\n");
+    }
+    git_ok(&git_dir, &["add", "g.txt"]);
+    rig.native
+        .stage_cancellable(&location(&native_dir), &[plain("g.txt")], &Cancel::new())
+        .expect("the engine stages g");
+    for dir in [&git_dir, &native_dir] {
+        git_ok(dir, &["update-index", "--no-assume-unchanged", "f"]);
+    }
+    let (git_size, native_size) = (index_size(&git_dir, "f"), index_size(&native_dir, "f"));
+    assert_eq!(native_size, git_size, "the size of f in the index: Git {git_size}, the engine {native_size}");
+    assert_eq!(
+        git_ok(&native_dir, &["status", "--porcelain"]),
+        git_ok(&git_dir, &["status", "--porcelain"]),
+        "the status after the flag is cleared"
+    );
+    assert_eq!(git_size, 0, "Git smudges the racy entry");
 }

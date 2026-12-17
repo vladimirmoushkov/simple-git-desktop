@@ -474,3 +474,185 @@ fn a_failed_add_takes_back_exactly_what_it_made() {
     git.add_submodule(&location(&git, &ours), &inner, "libs/extra", None, None, &Cancel::new()).unwrap();
     assert!(ours.join("libs/extra/inner.txt").is_file());
 }
+
+// ---- update: a populated submodule moves to another commit ---------------------------------------------------------
+
+/// Both copies are cloned, and their submodules populated by Git (the old commits); then the libraries get a second
+/// commit and the superproject records it, in both copies by the same `git pull` (the part that is not under test).
+struct Moved {
+    fixture: Fixture,
+    oracle: PathBuf,
+    ours: PathBuf,
+}
+
+fn moved(name: &str, advance_inner: bool, prepare: impl Fn(&Path)) -> Moved {
+    let fixture = fixture(name);
+    let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+    for copy in [&oracle, &ours] {
+        run_with(
+            &NO_SYSTEM,
+            copy,
+            &["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "--quiet"],
+        );
+    }
+    let sandbox = &fixture.sandbox;
+    let inner = sandbox.path(&["inner"]);
+    let lib = sandbox.path(&["lib"]);
+    if advance_inner {
+        sandbox.write(&inner, "inner.txt", "inner changed\n");
+        sandbox.write(&inner, "more/inner2.txt", "more\n");
+        sandbox.commit(&inner, "inner two");
+        // the library's own checkout of it
+        let nested = lib.join("deep/inner");
+        run(&nested, &["pull", "--quiet"]);
+    }
+    sandbox.write(&lib, "lib.txt", "lib\nsecond line\nthird line\n");
+    sandbox.write(&lib, "docs/new.txt", "new\n");
+    sandbox.commit(&lib, "lib three");
+    let library = fixture.superproject.join("libs/lib");
+    // made with the system configuration, as the fixture was, so that its files are not seen as changed
+    run(&library, &["pull", "--quiet"]);
+    run(&fixture.superproject, &["add", "libs/lib"]);
+    run(&fixture.superproject, &["commit", "--quiet", "-m", "super three"]);
+    for copy in [&oracle, &ours] {
+        run_with(&NO_SYSTEM, copy, &["pull", "--quiet", "--ff-only"]);
+        prepare(copy);
+    }
+    Moved { fixture, oracle, ours }
+}
+
+/// Git, run in `copy` (which must be under the temporary folder): whether it worked, and what it said on standard error.
+fn try_git(copy: &Path, args: &[&str]) -> (bool, String) {
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let inside = std::fs::canonicalize(copy).is_ok_and(|path| path.starts_with(&temp));
+    assert!(inside, "{} is outside the temporary folder", copy.display());
+    let output = std::process::Command::new(common::git_executable())
+        .arg("-C")
+        .arg(copy)
+        .current_dir(copy)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CEILING_DIRECTORIES", temp.parent().unwrap_or(&temp))
+        .output()
+        .expect("run git");
+    (output.status.success(), String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n").trim().to_string())
+}
+
+fn git_update(copy: &Path, extra: &[&str]) -> (bool, String) {
+    let mut args = vec!["-c", "protocol.file.allow=always", "submodule", "update", "--recursive"];
+    args.extend_from_slice(extra);
+    try_git(copy, &args)
+}
+
+#[test]
+fn update_moves_a_populated_submodule_and_the_one_inside_it_as_git_does() {
+    let m = moved("sm_update_moves", true, |_| {});
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native();
+    git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the engine updates the submodule");
+    assert_twins(&m.oracle, &m.ours);
+    assert_eq!(
+        std::fs::read_to_string(m.ours.join("libs/lib/deep/inner/more/inner2.txt")).unwrap().trim(),
+        "more",
+        "the nested submodule moved too"
+    );
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/docs/new.txt")).unwrap().trim(), "new");
+    // HEAD's bytes and the reflog line are compared in `dump`; say what they are, so the check cannot pass on nothing
+    let head = std::fs::read(m.ours.join(".git/modules/libs/lib/HEAD")).unwrap();
+    assert_eq!(head.len(), 41, "a detached HEAD is a 40-digit id and a line end");
+    let log = std::fs::read_to_string(m.ours.join(".git/modules/libs/lib/logs/HEAD")).unwrap();
+    assert!(log.lines().last().unwrap().contains("\tcheckout: moving from "), "{log}");
+    drop(m.fixture);
+}
+
+#[test]
+fn update_with_a_dirty_file_the_move_would_replace_is_refused_as_git_refuses() {
+    let dirty = |copy: &Path| std::fs::write(copy.join("libs/lib/lib.txt"), "mine\n").unwrap();
+    let m = moved("sm_update_dirty", false, dirty);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(!worked);
+    let before = (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"]));
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .unwrap_err();
+    let ours = format!("{error:#}");
+    assert!(
+        ours.contains("Your local changes to the following files would be overwritten by checkout:\n\tlib.txt\n"),
+        "{ours}"
+    );
+    for line in ours.lines().filter(|line| !line.is_empty()) {
+        assert!(said.contains(line), "Git did not say `{line}`:\n{said}\nthe engine said\n{ours}");
+    }
+    assert_eq!(before, (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"])));
+    assert_twins(&m.oracle, &m.ours);
+    drop(m.fixture);
+}
+
+#[test]
+fn update_with_an_untracked_file_in_the_way_is_refused_as_git_refuses() {
+    let in_the_way = |copy: &Path| {
+        std::fs::create_dir_all(copy.join("libs/lib/docs")).unwrap();
+        std::fs::write(copy.join("libs/lib/docs/new.txt"), "mine\n").unwrap();
+    };
+    let m = moved("sm_update_untracked", false, in_the_way);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(!worked);
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .unwrap_err();
+    let ours = format!("{error:#}");
+    assert!(
+        ours.contains("untracked working tree files would be overwritten by checkout:\n\tdocs/new.txt\n"),
+        "{ours}"
+    );
+    for line in ours.lines().filter(|line| !line.is_empty()) {
+        assert!(said.contains(line), "Git did not say `{line}`:\n{said}\nthe engine said\n{ours}");
+    }
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/docs/new.txt")).unwrap(), "mine\n");
+    assert_twins(&m.oracle, &m.ours);
+    drop(m.fixture);
+}
+
+#[test]
+fn update_leaves_the_local_work_it_does_not_touch_and_moves_a_submodule_that_is_on_a_branch() {
+    let work = |copy: &Path| {
+        let library = copy.join("libs/lib");
+        run(&library, &["checkout", "--quiet", "-b", "local"]);
+        std::fs::write(library.join("loose.txt"), "untracked\n").unwrap();
+    };
+    let m = moved("sm_update_branch", false, work);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native();
+    git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the engine updates the submodule");
+    assert_twins(&m.oracle, &m.ours);
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/loose.txt")).unwrap(), "untracked\n");
+    assert_eq!(std::fs::read(m.ours.join(".git/modules/libs/lib/HEAD")).unwrap().len(), 41, "HEAD is detached");
+    drop(m.fixture);
+}
+
+#[test]
+fn update_remote_moves_a_submodule_to_the_tip_of_the_remote_branch_as_git_does() {
+    let m = moved("sm_update_remote", false, |_| {});
+    // the library gets a fourth commit that the superproject does not record
+    let lib = m.fixture.sandbox.path(&["lib"]);
+    m.fixture.sandbox.write(&lib, "lib.txt", "lib\nfourth\n");
+    m.fixture.sandbox.commit(&lib, "lib four");
+    let (worked, said) =
+        try_git(&m.oracle, &["-c", "protocol.file.allow=always", "submodule", "update", "--remote", "--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native();
+    git.check_out_latest_submodule(&location(&git, &m.ours), "libs/lib", None, &Cancel::new())
+        .expect("the engine updates the submodule to the latest commit");
+    assert_twins(&m.oracle, &m.ours);
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/lib.txt")).unwrap().trim(), "lib\nfourth");
+    drop(m.fixture);
+}

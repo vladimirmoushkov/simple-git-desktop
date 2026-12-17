@@ -12,8 +12,7 @@ use crate::process::{full_path, git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::transport::GitAuthentication;
 use anyhow::Result;
-use git2::build::CheckoutBuilder;
-use git2::{CheckoutNotificationType, Oid, Repository};
+use git2::{Oid, Repository};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -414,7 +413,7 @@ impl Git {
                 config.set_str(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")).map_err(fatal)?;
                 repo.set_head(&format!("refs/heads/{branch}")).map_err(fatal)?;
             }
-            self.check_out_new_files(&repo, progress, created)
+            self.check_out_new_files(&folder, &repo, cancel, created)
         })();
         if let Some(stage) = stage_dir {
             crate::network::remove_clone(&stage.join(".git"));
@@ -423,48 +422,24 @@ impl Git {
         outcome.map(|()| (folder, gitdir))
     }
 
-    /// The files of HEAD into the folder, which is empty: new files only (`safe`), none overwritten, and the ones the
-    /// attributes change are written as Git writes them.
+    /// The files of HEAD into the folder, which is empty: new files only, written by the same guard and writer as a switch
+    /// (Git's initial checkout), with the conversions the attributes ask for.
     pub(crate) fn check_out_new_files(
         &self,
+        folder: &Path,
         repo: &Repository,
-        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
         created: &mut Created,
     ) -> Result<()> {
-        if repo.head().is_err() {
-            return Ok(());
-        }
-        let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
-        let written = std::cell::RefCell::new(Vec::<PathBuf>::new());
-        let mut options = CheckoutBuilder::new();
-        options.safe().recreate_missing(true);
-        options.notify_on(CheckoutNotificationType::UPDATED);
-        options.notify(|_, path, _, _, _| {
-            if let Some(path) = path {
-                written.borrow_mut().push(workdir.join(path));
-            }
-            true
-        });
-        options.progress(|_, current, total| {
-            if let Some(report) = progress {
-                report(Progress {
-                    phase: "Updating files".to_string(),
-                    percent: (total > 0).then(|| (current * 100 / total) as i32),
-                    completed: Some(current as i64),
-                    total: Some(total as i64),
-                    can_cancel: false,
-                    is_remote: false,
-                    detail: None,
-                });
-            }
-        });
-        let result = repo.checkout_head(Some(&mut options));
-        drop(options);
-        for path in written.into_inner() {
-            // the folders above a file are in `created` through `created_parents`, as they are made
+        let Some(commit) = repo.head().ok().and_then(|head| head.target()) else { return Ok(()) };
+        let location = self.open_submodule(folder)?;
+        let mut written = crate::submodule_checkout::Written::default();
+        let result = crate::submodule_checkout::write_new_files(self, &location, commit, &mut written, cancel);
+        // recorded before the result is looked at: a move that stopped halfway has written some of them
+        for path in written.files {
             let mut at = path.parent();
             while let Some(parent) = at {
-                if parent == workdir || created.dirs.iter().any(|d| d == parent) {
+                if parent == folder || created.dirs.iter().any(|d| d == parent) {
                     break;
                 }
                 created.dirs.push(parent.to_path_buf());
@@ -472,9 +447,7 @@ impl Git {
             }
             created.files.push(path);
         }
-        result.map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
-        crate::network_clone_files::after_checkout(self, repo);
-        Ok(())
+        result.map(|_| ())
     }
 
     /// A submodule repository that was left behind by `deinit` may have a staged change in its index; checking out
@@ -507,7 +480,12 @@ impl Git {
         Ok(())
     }
 
-    fn fetch_into_submodule(&self, folder: &Path, progress: Option<&dyn Fn(Progress)>, cancel: &Cancel) -> Result<()> {
+    pub(crate) fn fetch_into_submodule(
+        &self,
+        folder: &Path,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         let location = self.open_submodule(folder)?;
         self.native_fetch(&location, cancel, progress, None).map(|_| ())
     }

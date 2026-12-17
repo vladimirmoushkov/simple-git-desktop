@@ -101,6 +101,87 @@ impl Git {
         self.update_in(location, paths, &call)
     }
 
+    /// `update --remote -- <path>`: fetches in the submodule and checks out the tip of the branch `.gitmodules` names for it
+    /// (the remote's HEAD without one), detached. Not recursive, as in Git.
+    pub(crate) fn native_update_remote(
+        &self,
+        location: &RepositoryLocation,
+        path: &str,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        cancel.check()?;
+        let call = Call { progress, cancel, init: false };
+        let path = submodule_path(path)?;
+        let repo = self.open_for_submodules(location)?;
+        let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+        Self::refuse_active_pathspecs(&config)?;
+        let modules = Self::modules_of(location)?;
+        let (links, all) = Self::index_links(&repo)?;
+        let worktree = location.worktree_path.clone().unwrap_or_default();
+        for link in Self::select(links, &all, std::slice::from_ref(&path))? {
+            let Some(entry) = modules.by_path(&link.path) else { continue };
+            if !Self::is_active(&config, &entry.name) {
+                continue;
+            }
+            let strategy = Self::strategy_of(&config, entry)?;
+            if strategy == Some(Strategy::None) {
+                continue;
+            }
+            if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge)) {
+                return Err(unsupported(
+                    "check out the latest commit",
+                    format!(
+                        "the update setting of the submodule '{}' rebases or merges, which this engine does not do",
+                        link.path
+                    ),
+                ));
+            }
+            let folder = worktree.join(&link.path);
+            if !Self::is_populated(&folder) {
+                return Err(unsupported(
+                    "check out the latest commit",
+                    format!("the submodule '{}' is not checked out yet; initialize it first", link.path),
+                ));
+            }
+            let nested = self.open_submodule(&folder)?;
+            // `git fetch` in the submodule, then the tip of `<remote>/<branch>`
+            self.fetch_into_submodule(&folder, call.progress, call.cancel)?;
+            let nested_repo = self.open_for_submodules(&nested)?;
+            let nested_config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+            let remote = Self::default_remote_of(&nested_repo, &nested_config);
+            let branch = match config.get_string(&format!("submodule.{}.branch", entry.name)).ok().or_else(|| entry.branch.clone()) {
+                None => "HEAD".to_string(),
+                Some(name) if name == "." => repo
+                    .find_reference("HEAD")
+                    .ok()
+                    .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
+                    .and_then(|target| target.strip_prefix("refs/heads/").map(str::to_string))
+                    .ok_or_else(|| {
+                        git_error(
+                            "fatal: Unable to find current revision in submodule path: the superproject is not on a branch",
+                            128,
+                        )
+                    })?,
+                Some(name) => name,
+            };
+            let spec = format!("{remote}/{branch}");
+            let tip = nested_repo
+                .revparse_single(&spec)
+                .and_then(|object| object.peel_to_commit())
+                .map(|commit| commit.id())
+                .map_err(|_| {
+                    git_error(
+                        format!("fatal: Unable to find current {spec} revision in submodule path '{}'", link.path),
+                        1,
+                    )
+                })?;
+            drop(nested_repo);
+            self.bring_to(&nested, &link.path, tip, &call)?;
+        }
+        Ok(())
+    }
+
     /// `sync --recursive -- <path>`.
     pub(crate) fn native_sync_submodule(&self, location: &RepositoryLocation, path: &str) -> Result<()> {
         let path = submodule_path(path)?;
@@ -270,19 +351,19 @@ impl Git {
             if !Self::is_populated(&folder) {
                 continue;
             }
-            // populated: it must already be at the recorded commit
-            if Self::head_of(&folder)? != Some(link.recorded) {
+            // populated: at another commit it is checked out there, which is `git checkout`; the other strategies would
+            // rebase or merge, which this engine does not do
+            if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge))
+                && Self::head_of(&folder)? != Some(link.recorded)
+            {
                 return Err(unsupported(
-                    "check out the recorded commit",
+                    "update submodules",
                     format!(
-                        "the submodule '{}' already has files and is at another commit; changing them is not done \
-                         by this engine yet",
+                        "the submodule '{}' is not at the recorded commit and its update setting rebases or merges, \
+                         which this engine does not do",
                         link.path
                     ),
                 ));
-            }
-            if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge)) {
-                // at the recorded commit nothing is done, whatever the strategy
             }
             let nested = self.open_submodule(&folder)?;
             self.refuse_what_needs_files(&nested, &[], call)?;
@@ -326,8 +407,9 @@ impl Git {
             let worktree = location.worktree_path.clone().unwrap_or_default();
             let folder = worktree.join(&link.path);
             let nested_location = if Self::is_populated(&folder) {
-                // the walk before the first write proved it is at the recorded commit
-                self.open_submodule(&folder)?
+                let nested = self.open_submodule(&folder)?;
+                self.bring_to(&nested, &link.path, link.recorded, call)?;
+                nested
             } else {
                 let mut notes = Vec::new();
                 let address = if is_relative_url(&url) {
@@ -351,6 +433,32 @@ impl Git {
             self.update_in(&nested_location, &[], call)?;
         }
         Ok(())
+    }
+
+    /// `git checkout -q <commit>` in the populated submodule, after a fetch when it does not have the commit (Git's
+    /// `update_submodule`). Nothing is done when HEAD is there already.
+    fn bring_to(&self, nested: &RepositoryLocation, path: &str, commit: Oid, call: &Call<'_>) -> Result<()> {
+        let repo = self.open_for_submodules(nested)?;
+        let at = repo.head().ok().and_then(|head| head.target());
+        if at == Some(commit) {
+            return Ok(());
+        }
+        let has_it = repo.find_commit(commit).is_ok();
+        drop(repo);
+        if !has_it {
+            let folder = nested.worktree_path.clone().unwrap_or_default();
+            self.fetch_into_submodule(&folder, call.progress, call.cancel)?;
+            let repo = self.open_for_submodules(nested)?;
+            if repo.find_commit(commit).is_err() {
+                return Err(crate::submodule_clone::missing_commit(path, commit));
+            }
+        }
+        crate::submodule_checkout::check_out_detached(self, nested, commit, call.cancel).map(|_| ()).map_err(|error| {
+            if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
+                return error;
+            }
+            git_error(format!("{error:#}\nfatal: Unable to checkout '{commit}' in submodule path '{path}'"), 1)
+        })
     }
 
     /// Git's `init_submodule` for one path.

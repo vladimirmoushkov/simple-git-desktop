@@ -102,6 +102,9 @@ impl Git {
         self.refuse_unreviewed_submodule_write("check out the latest commit of a submodule")?;
         let args = strings(&["submodule", "update", "--remote", "--progress", "--", path]);
         self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+            if self.is_native() {
+                return self.native_update_remote(checkout, path, progress, cancel);
+            }
             self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
         })
     }

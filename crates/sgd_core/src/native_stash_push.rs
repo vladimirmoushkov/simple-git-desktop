@@ -413,6 +413,9 @@ pub(crate) fn push(
         }
     };
     // `reset --hard` leaves the index with its cache tree primed (HEAD's tree), which Git's own next read uses
+    if include_untracked && applied.notices.is_empty() {
+        remove_empty_untracked_folders(&txn.repo, &workdir);
+    }
     for path in &kept_missing {
         // the index becomes HEAD's, which does not have the path
         let _ = txn.stage_delete(path);
@@ -449,9 +452,6 @@ pub(crate) fn push(
                 applied.notices.join("; ")
             ),
         ));
-    }
-    if include_untracked {
-        remove_empty_untracked_folders(&txn.repo, &workdir);
     }
     Ok(StashPushResult { created: true, id: Some(work_commit.to_string()) })
 }

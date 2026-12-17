@@ -66,6 +66,10 @@ pub(crate) fn take(
         Ok(conflict) => conflict,
         Err(_) => return Err(git_error(format!("{path} has no conflict to resolve."), -1)),
     };
+    // Git's `git add` leaves the line endings of an automatically converted file as they are when the index already
+    // holds a CRLF copy of it, and in a conflict that copy is stage 2 (ours): the staged content is then the file's own
+    // bytes (libgit2 would still normalize them, as it reads stage 0 only)
+    let keeps_crlf = ours_copy_has_crlf(&txn.repo, conflict.our.as_ref()) && converts_automatically(&txn.repo, path);
     // the side's entry: stage 2 for ours, 3 for theirs; None when that side deleted the path
     let chosen: Option<IndexEntry> = if side == ConflictSide::Ours { conflict.our } else { conflict.their };
     if let Some(entry) = &chosen
@@ -164,6 +168,16 @@ pub(crate) fn take(
             // `git add` of the file `git checkout` wrote: the cleaned bytes (line endings, attributes) and the mode the
             // configuration keeps, not the side's blob and mode as they are
             txn.stage_paths(git, OP, &[path]).map_err(|e| format!("{e:#}"))?;
+            if keeps_crlf {
+                let bytes = std::fs::read(workdir.join(path)).map_err(|e| e.to_string())?;
+                let id = txn.repo.blob(&bytes).map_err(|e| e.message().to_string())?;
+                if let Some(mut entry) = txn.index.get_path(Path::new(path), 0)
+                    && entry.id != id
+                {
+                    entry.id = id;
+                    txn.index.add(&entry).map_err(|e| e.message().to_string())?;
+                }
+            }
             if txn.index.get_path(Path::new(path), 0).is_none() {
                 return Err("the file was written but the index has no entry for it".to_string());
             }
@@ -181,6 +195,29 @@ pub(crate) fn take(
     }
     worktree_writer::forget_record(location.git_directory.as_path());
     Ok(())
+}
+
+/// convert.c `has_crlf_in_index` for the "ours" copy: it has a CRLF and does not look binary.
+fn ours_copy_has_crlf(repo: &git2::Repository, ours: Option<&IndexEntry>) -> bool {
+    let Some(blob) = ours.and_then(|entry| repo.find_blob(entry.id).ok()) else { return false };
+    let content = blob.content();
+    let lone_cr = content.iter().enumerate().any(|(at, b)| *b == b'\r' && content.get(at + 1) != Some(&b'\n'));
+    content.windows(2).any(|pair| pair == b"\r\n") && !content.contains(&0) && !lone_cr
+}
+
+/// Whether a file is converted only "automatically" (`text=auto`, or no `text` attribute with `core.autocrlf` true or
+/// input), the case in which an index copy with a CRLF stops the conversion on its way in.
+fn converts_automatically(repo: &git2::Repository, path: &str) -> bool {
+    let value = repo.get_attr(Path::new(path), "text", git2::AttrCheckFlags::FILE_THEN_INDEX).ok().flatten();
+    match git2::AttrValue::from_string(value) {
+        git2::AttrValue::String(text) => text.eq_ignore_ascii_case("auto"),
+        git2::AttrValue::Unspecified => repo
+            .config()
+            .ok()
+            .and_then(|config| config.get_string("core.autocrlf").ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("input")),
+        _ => false,
+    }
 }
 
 /// Any entry of a conflicted path (ours, else theirs, else the base), as a plain stage-0 entry.

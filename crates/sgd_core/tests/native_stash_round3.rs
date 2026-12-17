@@ -228,10 +228,12 @@ fn s1_a_file_removed_from_the_index_but_on_disk_is_stashed_as_git_does() {
 /// ends are trimmed), so a pasted line break never reaches the stash list.
 #[test]
 fn s2_a_message_is_cleaned_for_the_reflog_as_git_does() {
-    for message in
+    for (at, message) in
         ["fix  two  spaces", "tab\there", "pasted\r\nline two", "first line\nsecond line", "inner \r\n\t mix  of   all"]
+            .into_iter()
+            .enumerate()
     {
-        let s = push_pair(&format!("message {message:?}"), &|d| write(d, "a.txt", "changed\n"), Some(message), false);
+        let s = push_pair(&format!("message {at}"), &|d| write(d, "a.txt", "changed\n"), Some(message), false);
         // the list reads, and a second push and a drop work on top of it
         let ours = native_dated(T0 + 700);
         let listed = ours.stashes(&location(&s.native)).unwrap();

@@ -353,3 +353,73 @@ fn nothing_staged_lists_what_git_lists() {
     pair.both(|d| std::fs::remove_file(d.join("tracked.txt")).unwrap());
     check("a deleted file");
 }
+
+/// Git writes the message to `COMMIT_EDITMSG` after its whitespace cleanup (and before the hooks), not as it was given;
+/// with `verbatim` it is as given.
+#[test]
+fn the_message_file_holds_the_cleaned_message_like_git_does() {
+    let messages = [
+        "subject   \n\n\n\nbody with trailing space   \n\n\n",
+        "\n\n  leading blank lines\n",
+        "# a comment line stays in the file\nbody  ",
+        "one\ntwo\nthree",
+        "tab\tseparated  \t\n",
+    ];
+    for cleanup in ["default", "strip", "verbatim"] {
+        for (i, message) in messages.iter().enumerate() {
+            let sb = Sandbox::new(&format!("commit_editmsg_{cleanup}_{i}"));
+            let pair = Pair::new(&sb);
+            pair.both(|d| {
+                git_ok(d, &["config", "commit.cleanup", cleanup]);
+            });
+            stage_both(&pair, "m.txt", "m\n");
+            let (oracle, native) = commit_pair(&pair, message, T0 + 500 + i as i64);
+            assert!(oracle.ok(), "{cleanup} {i}: {}", oracle.text());
+            native.unwrap_or_else(|e| panic!("{cleanup} {i}: {e}"));
+            assert_eq!(
+                read(&git_dir(&pair.native), "COMMIT_EDITMSG"),
+                read(&git_dir(&pair.git), "COMMIT_EDITMSG"),
+                "cleanup {cleanup}, message {i}: the file Git leaves"
+            );
+        }
+    }
+}
+
+/// The refusal of a commit that changes nothing names where HEAD is as Git does: "HEAD detached at <name>" while it is
+/// where the last checkout put it (an abbreviated id, a tag, a branch), "HEAD detached from <name>" once it moved.
+#[test]
+fn a_refusal_on_a_detached_head_names_it_like_git_does() {
+    let cases: [(&str, &[&str]); 5] = [
+        ("id", &["switch", "-q", "--detach", "HEAD"]),
+        ("tag", &["checkout", "-q", "v1"]),
+        ("branch", &["checkout", "-q", "--detach", "side"]),
+        ("remote", &["checkout", "-q", "--detach", "origin/main"]),
+        ("moved", &["checkout", "-q", "v1"]),
+    ];
+    for (name, checkout) in cases {
+        let sb = Sandbox::new(&format!("commit_detached_{name}"));
+        let pair = Pair::new(&sb);
+        pair.both(|d| {
+            git_ok(d, &["tag", "v1"]);
+            git_ok(d, &["branch", "side"]);
+            git_ok(d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            git_ok(d, checkout);
+            if name == "moved" {
+                git_dated_ok(d, T0 + 700, &["commit", "-q", "--allow-empty", "-m", "moved on"]);
+            }
+        });
+        let oracle = git_dated_try(&pair.git, T0 + 800, &["commit", "-q", "-m", "nothing"]);
+        let native = commit(
+            &native_dated(T0 + 800),
+            &pair.location(),
+            &CommitRequest { message: "nothing".into(), default_identity: None },
+            &Cancel::new(),
+        )
+        .expect_err("nothing to commit");
+        let git_first = oracle.text().lines().find(|l| l.contains("HEAD detached")).unwrap_or_default().to_string();
+        let native_text = format!("{native}");
+        let native_first = native_text.lines().find(|l| l.contains("HEAD detached")).unwrap_or_default();
+        assert!(!git_first.is_empty(), "{name}: Git says {}", oracle.text());
+        assert_eq!(native_first.trim(), git_first.trim().trim_start_matches("exit 1:").trim(), "{name}");
+    }
+}

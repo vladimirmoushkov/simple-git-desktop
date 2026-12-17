@@ -151,6 +151,10 @@ pub struct Stopped {
 pub struct Applied {
     /// Files that could not be handled and were left as they are or as the old branch had them.
     pub notices: Vec<String>,
+    /// The paths of the files this move wrote and stat-ed itself, whose entries carry that stat: Git marks each of them
+    /// up to date when it writes the index (`checkout_entry` -> `update_ce_after_write`), so the write never reads them
+    /// again. Give them to [`IndexTxn::mark_fresh`](super::index_txn::IndexTxn::mark_fresh) before the commit.
+    pub written: Vec<Vec<u8>>,
 }
 
 // ----------------------------------------------------------------------------------------------- small helpers
@@ -1182,9 +1186,13 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
         }
     }
     let mut entries: Vec<IndexEntry> = Vec::new();
+    let mut written: Vec<Vec<u8>> = Vec::new();
     for (job, answer) in done {
         match answer {
-            Some(Outcome::Wrote(entry)) => entries.push(entry),
+            Some(Outcome::Wrote(entry)) => {
+                written.push(entry.path.clone());
+                entries.push(entry);
+            }
             Some(Outcome::WroteUntrusted(entry)) => {
                 notices.push(format!(
                     "{} was saved by another program while it was written; it shows as changed",
@@ -1260,7 +1268,7 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
             });
         }
     }
-    Ok(Applied { notices })
+    Ok(Applied { notices, written })
 }
 
 #[cfg(test)]

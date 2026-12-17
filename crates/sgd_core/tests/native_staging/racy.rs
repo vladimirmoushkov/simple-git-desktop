@@ -235,3 +235,141 @@ fn a_racy_assume_unchanged_entry_is_smudged_like_git_does() {
     );
     assert_eq!(git_size, 0, "Git smudges the racy entry");
 }
+
+/// The sizes `ls-files --debug` shows for every entry, in the index's order.
+fn index_sizes(dir: &Path) -> Vec<(String, u64)> {
+    let text = git_ok(dir, &["ls-files", "--debug"]);
+    let mut path = String::new();
+    let mut sizes = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            path = line.to_string();
+        } else if let Some(rest) = line.trim_start().strip_prefix("size: ") {
+            sizes.push((path.clone(), rest.split('\t').next().unwrap().trim().parse().unwrap()));
+        }
+    }
+    sizes
+}
+
+/// Git marks every file a checkout writes as up to date, with the stat of the file as written
+/// (`checkout_entry` -> `update_ce_after_write`), so its index write never looks at it again. Under line-end conversion
+/// the file is longer than the content the entry names: an index write that reads such a file back and hashes it as it
+/// is finds another blob and smudges the entry (size 0), which Git's index does not show, and every later status then
+/// reads the file again.
+#[test]
+fn the_files_a_switch_wrote_keep_their_size_in_the_index_like_git_does() {
+    for case in ["core.autocrlf=true", "*.txt text eol=crlf"] {
+        let rig = Rig::based("switch-conversion");
+        if !case.starts_with("core.") {
+            rig.both(|dir| write(dir, ".gitattributes", "*.txt text eol=crlf\n"));
+            rig.commit_all("attributes", T0 + 50);
+        }
+        rig.both(|dir| {
+            git_ok(dir, &["switch", "-q", "-c", "conv"]);
+            write(dir, "a.txt", "a changed\non two lines\n");
+            write(dir, "new1.txt", "one\ntwo\n");
+            write(dir, "new2.txt", "three\nfour\nfive\n");
+        });
+        rig.commit_all("conv", T0 + 100);
+        rig.both(|dir| {
+            git_ok(dir, &["switch", "-q", "main"]);
+        });
+        if case.starts_with("core.") {
+            rig.config("core.autocrlf", "true");
+        }
+        // an index file older than every file the switch writes: all of them are racy, whatever the clock does
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        for dir in [&rig.pair.git, &rig.pair.native] {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(".git").join("index"))
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        git_ok(&rig.pair.git, &["switch", "-q", "conv"]);
+        sgd_core::native_write::switch_branch(&rig.native, &location(&rig.pair.native), "conv", &Cancel::new())
+            .expect("the engine switches to conv");
+        let (git_sizes, native_sizes) = (index_sizes(&rig.pair.git), index_sizes(&rig.pair.native));
+        assert_eq!(native_sizes, git_sizes, "{case}: the sizes the index records");
+        for written in ["a.txt", "new1.txt", "new2.txt"] {
+            let size = native_sizes.iter().find(|(path, _)| path == written).map(|(_, size)| *size);
+            assert!(size.is_some_and(|size| size > 0), "{case}: {written} has size {size:?} in {native_sizes:?}");
+        }
+        assert_eq!(
+            git_ok(&rig.pair.native, &["status", "--porcelain"]),
+            git_ok(&rig.pair.git, &["status", "--porcelain"]),
+            "{case}: the status"
+        );
+    }
+}
+
+/// An edit hidden behind a clean-looking entry is a lost change. Git smudges a racy entry whether or not the blob it
+/// names is in the object store (it compares the file's content with the entry's id, and then writes size 0). An index
+/// that belongs to a repository refuses to add an entry whose blob is missing, so a smudge that went through it left
+/// the entry as it was and the edit showed as nothing (Git ` M`, the engine clean).
+#[test]
+fn a_racy_entry_whose_blob_is_missing_is_smudged_like_git_does() {
+    let rig = Rig::based("racy-missing-blob");
+    let (git_dir, native_dir) = (rig.pair.git.clone(), rig.pair.native.clone());
+    for dir in [&git_dir, &native_dir] {
+        write(dir, "f", "bbbb");
+        git_ok(dir, &["add", "f"]);
+        let id = git_ok(dir, &["rev-parse", ":f"]).trim().to_string();
+        let second = index_mtime_second(dir, "f");
+        write(dir, "f", "cccc");
+        let when = UNIX_EPOCH + Duration::from_secs(second);
+        for path in [dir.join("f"), dir.join(".git").join("index")] {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+        }
+        let loose = dir.join(".git").join("objects").join(&id[..2]).join(&id[2..]);
+        let mut permissions = std::fs::metadata(&loose).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&loose, permissions).unwrap();
+        std::fs::remove_file(&loose).unwrap();
+        write(dir, "g.txt", "g new\n");
+    }
+    git_ok(&git_dir, &["add", "g.txt"]);
+    rig.native
+        .stage_cancellable(&location(&native_dir), &[plain("g.txt")], &Cancel::new())
+        .expect("the engine stages g");
+    let (git_status, native_status) = (
+        git_ok(&git_dir, &["status", "--porcelain", "--", "f"]),
+        git_ok(&native_dir, &["status", "--porcelain", "--", "f"]),
+    );
+    assert_eq!(
+        native_status, git_status,
+        "the status of f after the write: Git {git_status:?}, the engine {native_status:?}"
+    );
+    assert_eq!(index_size(&native_dir, "f"), index_size(&git_dir, "f"));
+}
+
+/// A racy entry of a file that line-end conversion makes longer than its blob is clean when the file is read as `git add`
+/// reads it, so Git's index write leaves its size. A commit that compared the raw bytes found another blob and smudged
+/// it (size 0), and every later status read the file again.
+#[test]
+fn a_commit_keeps_the_size_of_a_converted_racy_file_like_git_does() {
+    let rig = Rig::based("racy-converted-commit");
+    rig.config("core.autocrlf", "true");
+    for dir in [&rig.pair.git, &rig.pair.native] {
+        write(dir, "conv.txt", "one\r\ntwo\r\n");
+        git_ok(dir, &["add", "conv.txt"]);
+        write(dir, "g.txt", "g new\n");
+        git_ok(dir, &["add", "g.txt"]);
+        // the file and the index file are dated to the whole second the entry recorded: the entry is racy
+        let when = UNIX_EPOCH + Duration::from_secs(index_mtime_second(dir, "conv.txt"));
+        for path in [dir.join("conv.txt"), dir.join(".git").join("index")] {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+        }
+    }
+    let (oracle, native) = commit_pair(&rig.pair, "commit with a racy converted file", T0 + 900);
+    assert!(oracle.ok(), "{}", oracle.text());
+    native.expect("the engine commits");
+    let (git_size, native_size) = (index_size(&rig.pair.git, "conv.txt"), index_size(&rig.pair.native, "conv.txt"));
+    assert_eq!(git_size, 10, "Git leaves the size of the converted file");
+    assert_eq!(
+        native_size, git_size,
+        "the size of conv.txt after the commit: Git {git_size}, the engine {native_size}"
+    );
+}

@@ -436,6 +436,13 @@ impl IndexTxn {
         Ok(())
     }
 
+    /// Marks `paths` up to date: entries the caller has just filled from the files it wrote and stat-ed itself (a switch's
+    /// writer), as Git marks the entries of a checkout (`update_ce_after_write`). The write does not look at them again,
+    /// so a file whose content Git converts on its way in (line ends, filters) keeps the size the file has.
+    pub fn mark_fresh(&mut self, paths: impl IntoIterator<Item = Vec<u8>>) {
+        self.fresh.extend(paths);
+    }
+
     /// Only `Index::add_path`: what an index with no settings does by itself (the negative control of the tests).
     pub fn stage_raw(&mut self, relative: &str) -> Result<(), Error> {
         self.index.add_path(Path::new(relative))
@@ -557,10 +564,10 @@ impl IndexTxn {
     /// this one itself before it commits, with the conversion, so that its entries keep their size when the converted
     /// content equals the entry's. An entry marked assume-unchanged is smudged too: Git compares the stat data
     /// (`ce_match_stat_basic`), which does not look at the flag.
-    pub fn smudge_racy(&mut self, blob_id: &mut BlobIdOf<'_>) {
+    pub fn smudge_racy(&mut self, blob_id: &mut BlobIdOf<'_>) -> Result<(), Error> {
         self.smudged = true;
         let (Some(seconds), Some(workdir)) = (self.index_seconds, self.repo.workdir().map(Path::to_path_buf)) else {
-            return;
+            return Ok(());
         };
         let mut candidates: Vec<IndexEntry> = Vec::new();
         for entry in self.index.iter() {
@@ -569,7 +576,7 @@ impl IndexTxn {
             if stage != 0
                 || entry.file_size == 0
                 || i64::from(entry.mtime.seconds()) < seconds
-                || entry.flags_extended & (INTENT_TO_ADD | SKIP_WORKTREE) != 0
+                || entry.flags_extended & INTENT_TO_ADD != 0
                 || mode == 0o160000
             {
                 continue;
@@ -588,7 +595,7 @@ impl IndexTxn {
             // every later status) sees at once, so its content is not read; the entry keeps its stat data. The file
             // is opened once for both, as Git opens it once.
             let same = match read_racy_file(&workdir.join(&name), &entry) {
-                RacyRead::StatDiffers => continue,
+                RacyRead::StatDiffers | RacyRead::Gone => continue,
                 RacyRead::Bytes(bytes) => blob_id(&self.repo, &self.index, &name, bytes, &entry) == Some(entry.id),
                 RacyRead::Unreadable => false,
             };
@@ -596,11 +603,32 @@ impl IndexTxn {
                 smudge.push(entry);
             }
         }
-        for mut entry in smudge {
-            entry.file_size = 0;
-            // (the entry exists and keeps its path, so adding it only replaces it)
-            let _ = self.index.add(&entry);
+        if smudge.is_empty() {
+            return Ok(());
         }
+        // Git only writes `sd_size = 0`. An index that belongs to a repository looks the entry's blob up in the object
+        // store when it is added and refuses it when the blob is not there, which would leave the entry "clean" with an
+        // edit behind it: the entries are replaced in an index with no repository (the same one the write uses), and a
+        // failure is the write's failure, never a clean entry.
+        self.without_repository(|index| {
+            for mut entry in smudge {
+                entry.file_size = 0;
+                // (the entry exists and keeps its path, so adding it only replaces it)
+                index.add(&entry)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `edit` on the transaction's index while no repository owns it, then gives the repository its index back.
+    /// (`Repository::set_index` takes the old index's owner away; an index with no owner does not look objects up and
+    /// does not compare racily clean entries with their files when it is written.)
+    fn without_repository<T>(&mut self, edit: impl FnOnce(&mut Index) -> Result<T, Error>) -> Result<T, Error> {
+        let mut detached = Index::new()?;
+        self.repo.set_index(&mut detached)?;
+        let done = edit(&mut self.index);
+        self.repo.set_index(&mut self.index)?;
+        done
     }
 
     /// Writes the transaction's index into its copy as the file it is, with no repository behind it. An index that
@@ -609,18 +637,15 @@ impl IndexTxn {
     /// 24 times what Git took, and it is the work [`IndexTxn::smudge_racy`] does already, the way Git does it. The
     /// repository is given back, as the callers go on adding by path.
     fn write_unscanned(&mut self) -> Result<(), Error> {
-        let mut detached = Index::new()?;
-        self.repo.set_index(&mut detached)?;
-        let written = self.index.write();
-        self.repo.set_index(&mut self.index)?;
-        written
+        self.without_repository(|index| index.write())
     }
 
     /// [`IndexTxn::smudge_racy`] with the bytes of a file taken as they are, unless it was done already.
-    fn smudge_racy_raw(&mut self) {
-        if !self.smudged {
-            self.smudge_racy(&mut |_, _, _, bytes, _| git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok());
+    fn smudge_racy_raw(&mut self) -> Result<(), Error> {
+        if self.smudged {
+            return Ok(());
         }
+        self.smudge_racy(&mut |_, _, _, bytes, _| git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok())
     }
 
     /// Writes the edited index and moves it into place, unless its bytes equal what was there (then the lock is
@@ -629,7 +654,7 @@ impl IndexTxn {
         if self.before.is_none() && self.index.is_empty() {
             return Ok(false);
         }
-        self.smudge_racy_raw();
+        self.smudge_racy_raw()?;
         self.write_unscanned()?;
         let after = std::fs::read(&self.guard.work).map_err(|e| io_error(&e))?;
         if self.before.as_deref() == Some(after.as_slice()) {
@@ -645,7 +670,7 @@ impl IndexTxn {
     /// Writes the edited index into the copy and moves the copy over the lock and the lock over `index`. The lock is
     /// removed on failure (the index is then unchanged).
     pub fn commit(mut self) -> Result<(), Error> {
-        self.smudge_racy_raw();
+        self.smudge_racy_raw()?;
         self.write_unscanned()?;
         let budget = Duration::from_millis(300);
         rename_with_retry(&self.guard.work, &self.guard.lock, budget)?;
@@ -700,40 +725,69 @@ fn warm_up(workdir: &Path, entries: &[IndexEntry]) {
 
 /// What one look at a racy entry's file found.
 enum RacyRead {
-    /// The file is no longer what the entry's stat data describe (`ce_match_stat_basic`): the kind, the size or the
-    /// modification second differ. Fewer fields than Git's (the creation time and the inode are left out) only mean
-    /// that fewer entries are skipped.
+    /// The file is no longer what the entry's stat data describe (`ce_match_stat_basic`): the kind, the size, the
+    /// modification second or the creation second differ. Git leaves such an entry as it is (every later status sees
+    /// the change at once).
     StatDiffers,
+    /// There is no file (`lstat` fails): Git leaves the entry as it is.
+    Gone,
     /// The content as an index entry would hold it: the bytes of a regular file, the target of a link (or, where links
     /// are files, the file).
     Bytes(Vec<u8>),
-    /// The file cannot be looked at, is neither a file nor a link, or is too big: the entry is smudged.
+    /// The stat data match but the content cannot be looked at (another program holds the file, it is neither a file
+    /// nor a link, or it is too big): the entry is smudged (`ce_modified_check_fs` answers "changed").
     Unreadable,
 }
 
 /// A file bigger than this is not read to compare it: its entry is smudged.
 const COMPARE_LIMIT: u64 = 256 * 1024 * 1024;
 
+/// Whether `meta` is no longer what `entry` describes, as far as `ce_match_stat_basic` looks (with `trust_ctime`, the
+/// default): the kind, the size, and the whole seconds of the modification and of the creation (change) time. The
+/// inode and the device are left out, which only means that fewer entries are left alone.
+fn stat_differs(meta: &std::fs::Metadata, entry: &IndexEntry) -> bool {
+    let link_entry = entry.mode & 0o170000 == 0o120000;
+    let kind_differs = if link_entry { !(meta.file_type().is_symlink() || meta.is_file()) } else { !meta.is_file() };
+    if kind_differs || entry.file_size != meta.len() as u32 {
+        return true;
+    }
+    let seconds = |time: Option<std::time::SystemTime>| {
+        time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64)
+    };
+    if let Some(modified) = seconds(meta.modified().ok())
+        && i64::from(entry.mtime.seconds()) != modified
+    {
+        return true;
+    }
+    matches!(change_seconds(meta), Some(changed) if i64::from(entry.ctime.seconds()) != changed)
+}
+
+/// The "ctime" Git records: the creation time on Windows, the inode change time elsewhere.
+#[cfg(not(unix))]
+fn change_seconds(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64)
+}
+
+#[cfg(unix)]
+fn change_seconds(meta: &std::fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.ctime())
+}
+
 /// Opens the file at `path` once, as itself (a link is not followed), and answers from that handle: the stat fields
-/// first, then, when they match, the content.
+/// first, then, when they match, the content. A file that cannot be opened (held by another program, which only
+/// `lstat` can look at) is compared by its stat data alone, as Git does.
 fn read_racy_file(path: &Path, entry: &IndexEntry) -> RacyRead {
     let link_entry = entry.mode & 0o170000 == 0o120000;
-    let kind_differs = |meta: &std::fs::Metadata| {
-        if link_entry { !(meta.file_type().is_symlink() || meta.is_file()) } else { !meta.is_file() }
-    };
     let Some((file, meta)) = open_itself(path) else {
-        // a folder cannot be opened as a file, but it is a change of kind, which the stat data show
+        // a folder cannot be opened as a file, a held file cannot be opened at all: the stat data tell
         return match std::fs::symlink_metadata(path) {
-            Ok(meta) if kind_differs(&meta) => RacyRead::StatDiffers,
-            _ => RacyRead::Unreadable,
+            Ok(meta) if stat_differs(&meta, entry) => RacyRead::StatDiffers,
+            Ok(_) => RacyRead::Unreadable,
+            Err(_) => RacyRead::Gone,
         };
     };
-    if kind_differs(&meta) || entry.file_size != meta.len() as u32 {
-        return RacyRead::StatDiffers;
-    }
-    if let Some(seconds) = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        && i64::from(entry.mtime.seconds()) != seconds.as_secs() as i64
-    {
+    if stat_differs(&meta, entry) {
         return RacyRead::StatDiffers;
     }
     if link_entry && meta.file_type().is_symlink() {
@@ -764,12 +818,17 @@ fn open_itself(path: &Path) -> Option<(Option<std::fs::File>, std::fs::Metadata)
     Some((Some(file), meta))
 }
 
-/// Everywhere else the link check is a `lstat` (no content is touched), then the open.
+/// Everywhere else the type check is an `lstat` (no content is touched), and only a regular file is opened: opening a
+/// named pipe would wait for a writer, with `index.lock` held.
 #[cfg(not(windows))]
 fn open_itself(path: &Path) -> Option<(Option<std::fs::File>, std::fs::Metadata)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         // nothing to read from a handle: the caller reads the link
+        return Some((None, meta));
+    }
+    if !meta.is_file() {
+        // a folder, a pipe, a device: the caller compares the kind and, if it is not a difference, smudges
         return Some((None, meta));
     }
     Some((Some(std::fs::File::open(path).ok()?), meta))
@@ -992,7 +1051,8 @@ mod smudge_tests {
         txn.smudge_racy(&mut |_, _, _, bytes, _| {
             asked += 1;
             git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok()
-        });
+        })
+        .unwrap();
         asked
     }
 
@@ -1020,6 +1080,91 @@ mod smudge_tests {
         let mut txn = IndexTxn::begin(&top, "test").unwrap();
         assert_eq!(smudge(&mut txn), 1);
         assert_eq!(size_of(&txn, "a.txt"), 0);
+        drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A racy entry whose file was deleted is left as it is: Git's `lstat` fails and it returns before it compares.
+    #[test]
+    fn a_racy_entry_whose_file_is_gone_is_not_smudged() {
+        let (top, _) = racy_repository("smudge-gone", &[("a.txt", "aaaa"), ("b.txt", "bbbb")]);
+        std::fs::remove_file(top.join("a.txt")).unwrap();
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        smudge(&mut txn);
+        assert_eq!(size_of(&txn, "a.txt"), 4, "a deleted file's entry keeps its stat data");
+        assert_eq!(size_of(&txn, "b.txt"), 4);
+        drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// Git's `ce_smudge_racily_clean_entry` looks at no flag: a skip-worktree entry whose file was edited in the same
+    /// second is smudged like any other (the edit shows once the bit is cleared).
+    #[test]
+    fn a_racy_skip_worktree_entry_is_smudged() {
+        let (top, ahead) = racy_repository("smudge-skip", &[("a.txt", "aaaa")]);
+        std::fs::write(top.join("a.txt"), "bbbb").unwrap();
+        set_time(&top.join("a.txt"), ahead);
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        let mut entry = txn.index.get_path(Path::new("a.txt"), 0).unwrap();
+        entry.flags |= 0x4000;
+        entry.flags_extended |= SKIP_WORKTREE;
+        txn.index.add(&entry).unwrap();
+        assert_eq!(smudge(&mut txn), 1);
+        assert_eq!(size_of(&txn, "a.txt"), 0);
+        drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// An edit must never turn into "clean": an entry whose blob is not in the object store is smudged all the same
+    /// (Git only writes `sd_size = 0`), not left with its size because the index refused the replacement.
+    #[test]
+    fn a_racy_entry_whose_blob_is_missing_is_still_smudged() {
+        let (top, ahead) = racy_repository("smudge-missing", &[("a.txt", "aaaa")]);
+        let id =
+            Repository::open(&top).unwrap().index().unwrap().get_path(Path::new("a.txt"), 0).unwrap().id.to_string();
+        let loose = top.join(".git").join("objects").join(&id[..2]).join(&id[2..]);
+        let mut permissions = std::fs::metadata(&loose).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&loose, permissions).unwrap();
+        std::fs::remove_file(&loose).unwrap();
+        std::fs::write(top.join("a.txt"), "bbbb").unwrap();
+        set_time(&top.join("a.txt"), ahead);
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        assert_eq!(smudge(&mut txn), 1);
+        assert_eq!(size_of(&txn, "a.txt"), 0, "the edit must not stay hidden behind a clean entry");
+        drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A file another program holds open exclusively cannot be read, but `lstat` still tells its size: when that
+    /// differs from the entry's, Git leaves the entry as it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_racy_file_held_by_another_program_with_another_size_is_left_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (top, ahead) = racy_repository("smudge-held", &[("a.txt", "aaaa")]);
+        std::fs::write(top.join("a.txt"), "aaaaaa").unwrap();
+        set_time(&top.join("a.txt"), ahead);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(top.join("a.txt")).unwrap();
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        smudge(&mut txn);
+        assert_eq!(size_of(&txn, "a.txt"), 4, "another size: Git leaves the entry");
+        drop(held);
+        drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A named pipe in the place of a racy file is not opened (that would wait for a writer with `index.lock` held).
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_the_place_of_a_racy_file_is_not_opened() {
+        let (top, _) = racy_repository("smudge-fifo", &[("a.txt", "aaaa")]);
+        std::fs::remove_file(top.join("a.txt")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(top.join("a.txt")).status().unwrap().success());
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        smudge(&mut txn);
+        assert_eq!(size_of(&txn, "a.txt"), 4, "a changed kind is a change Git sees at once");
         drop(txn);
         let _ = std::fs::remove_dir_all(&top);
     }

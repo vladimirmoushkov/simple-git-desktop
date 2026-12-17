@@ -169,8 +169,8 @@ fn an_absolute_and_a_relative_core_worktree_that_name_the_folder_open_as_git_ope
         match (expected, opened) {
             (Some(expected), Ok(location)) => assert_same_as_git(&location, &expected, &case),
             (None, Err(error)) => assert!(unsupported(&error).is_none(), "{case}: {error:#}"),
-            // A form this reads as another folder than Git does is declined, never opened differently.
-            (Some(_), Err(error)) => assert!(unsupported(&error).is_some(), "{case}: {error:#}"),
+            // Every form Git opens is opened, in the same folder: a supported form that is declined is a failure.
+            (Some(_), Err(error)) => panic!("{case}: Git opens it and the engine does not: {error:#}"),
             (None, Ok(location)) => panic!("{case}: Git refuses and the engine opened {location:?}"),
         }
     }
@@ -221,11 +221,10 @@ fn a_core_worktree_that_names_another_folder_is_declined_and_nothing_else_is() {
     let linked = sandbox.path(&["linked"]);
     run(&main, &["worktree", "add", "--quiet", "-b", "side", linked.to_str().unwrap()]);
     run_with(&[], &main, &["config", "core.worktree", main.to_str().unwrap()]);
-    if let Ok(location) = git.open(&linked) {
-        // If the engine opens it, it must be exactly what Git says.
-        let expected = oracle(&[], &linked).expect("Git opens the linked worktree");
-        assert_same_as_git(&location, &expected, "a linked worktree");
-    }
+    // Git opens it (it ignores the setting there), and so does the engine, in the same folder.
+    let expected = oracle(&[], &linked).expect("Git opens the linked worktree");
+    let location = git.open(&linked).unwrap_or_else(|error| panic!("a linked worktree is declined: {error:#}"));
+    assert_same_as_git(&location, &expected, "a linked worktree");
     assert!(git.cli_attempts().is_empty());
 }
 
@@ -254,4 +253,80 @@ fn the_changes_inside_a_submodule_are_counted_as_git_lists_them() {
     assert_eq!(built_in.count_changes_inside(&checkout, 100, &cancel).unwrap(), expected);
     assert!(built_in.has_changes_inside(&checkout, &cancel).unwrap());
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}
+
+/// The reason an `Unsupported` carries.
+fn reason(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+#[test]
+fn a_bare_repository_with_a_core_worktree_opens_bare_as_git_does() {
+    let sandbox = Sandbox::new("cwt_bare");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    let elsewhere = sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    run(&repo, &["config", "core.bare", "true"]);
+    run_with(&[], &repo, &["config", "core.worktree", elsewhere.to_str().unwrap()]);
+    // Git warns that the two "do not make sense" and takes the repository as bare, with no working folder
+    assert_eq!(run(&repo, &["rev-parse", "--is-bare-repository"]).trim(), "true");
+    let git = native();
+    let location = git.open(&repo).unwrap_or_else(|error| panic!("a bare repository is declined: {error:#}"));
+    assert!(location.is_bare && location.worktree_path.is_none(), "{location:?}");
+    assert!(git.cli_attempts().is_empty());
+}
+
+#[test]
+fn a_setting_that_cannot_be_read_is_declined_with_its_own_words() {
+    let sandbox = Sandbox::new("cwt_wording");
+    let git = native();
+    // another folder
+    let repo = sandbox.init("elsewhere-repo");
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    let elsewhere = sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    run_with(&[], &repo, &["config", "core.worktree", elsewhere.to_str().unwrap()]);
+    let error = git.open(&repo).unwrap_err();
+    assert!(unsupported(&error).is_some() && reason(&error).contains("another folder"), "{error:#}");
+    // `worktree = .`: the Git directory itself (Git takes it as the working folder and shows `.git` as its top level)
+    let odd = sandbox.init("dot-repo");
+    sandbox.write(&odd, "a.txt", "one\n");
+    sandbox.commit(&odd, "first");
+    run_with(&[], &odd, &["config", "core.worktree", "."]);
+    let error = git.open(&odd).unwrap_err();
+    assert!(unsupported(&error).is_some(), "a named decline, not a generic failure: {error:#}");
+    // an entry with no value (Git stops with "bad config line")
+    let empty = sandbox.init("valueless-repo");
+    sandbox.write(&empty, "a.txt", "one\n");
+    sandbox.commit(&empty, "first");
+    let config = empty.join(".git").join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("[core]\n\tworktree\n");
+    std::fs::write(&config, text).unwrap();
+    let error = git.open(&empty).unwrap_err();
+    assert!(unsupported(&error).is_some() && reason(&error).contains("without a value"), "{error:#}");
+    assert!(!reason(&error).contains("another folder"), "{error:#}");
+    assert!(git.cli_attempts().is_empty());
+}
+
+/// An absolute `core.worktree` spelled in another case than the folder has names that folder (the disk ignores the case on
+/// Windows and macOS); Git's working folder is the one the disk spells.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_core_worktree_in_another_case_gives_the_working_folder_as_the_disk_spells_it() {
+    let sandbox = Sandbox::new("cwt_case");
+    let (_root, module) = superproject(&sandbox);
+    let spelled = module.to_str().unwrap().to_uppercase();
+    let file = git_directory_of(&module).join("config");
+    run_with(&[], &sandbox.root, &["config", "--file", file.to_str().unwrap(), "core.worktree", &spelled]);
+    let expected = oracle(&[], &module).expect("Git opens it");
+    let location = native().open(&module).unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(
+        location.worktree_path.as_deref().map(|path| path.to_string_lossy().replace('\\', "/")),
+        Some(expected[4].clone()),
+        "the working folder as Git reports it"
+    );
 }

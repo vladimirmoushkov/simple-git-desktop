@@ -1061,6 +1061,7 @@ pub fn switch_branch_with_notices(
             return Err(stop(&mut hooks, error));
         }
     };
+    txn.mark_fresh(applied.written.iter().cloned());
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {

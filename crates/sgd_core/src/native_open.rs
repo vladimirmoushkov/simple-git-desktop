@@ -42,24 +42,57 @@ pub(crate) fn ownership_message(top_level: &Path) -> String {
     )
 }
 
-/// Whether `core.worktree` of a repository names exactly `folder`, the folder the search found it in. Every submodule
-/// Git makes is that case (its own configuration says `worktree = ../../../<path>`, relative to its Git directory,
-/// and the `.git` file in `folder` leads to it); an absolute path is the same. A value that names another folder is
-/// not read (Git takes that folder as the working tree, wherever the search began), and neither is a linked
-/// worktree's (Git ignores the setting there).
+/// What the repository's own configuration says about `core.worktree`, for a repository found in `folder`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeSetting {
+    /// Nothing that matters: no entry, or a linked worktree (Git, like libgit2, takes its working folder from the
+    /// `gitdir` file there and ignores the entry).
+    Ignored,
+    /// The repository's own entry names exactly `folder`.
+    NamesTheFolder,
+    /// The repository's own entry names another folder.
+    NamesAnotherFolder,
+    /// The entry has no value (`[core] worktree` alone): Git fails on it.
+    NoValue,
+    /// The entry is in a user or system configuration file only. Git reads the repository's own file for this setting
+    /// and ignores it there; libgit2 follows it, so the working folder it reports would be another one.
+    OnlyOutsideTheRepository,
+}
+
+/// Reads `core.worktree` the way Git does (the repository's own configuration file only) and compares it with `folder`,
+/// the folder the search found the repository in. Every submodule Git makes names its folder (its own configuration
+/// says `worktree = ../../../<path>`, relative to its Git directory, and the `.git` file in `folder` leads to it); an
+/// absolute path is the same.
+pub(crate) fn core_worktree_setting(
+    config: &git2::Config,
+    git_directory: &Path,
+    common_directory: &Path,
+    folder: &Path,
+) -> WorktreeSetting {
+    if !same_path(git_directory, common_directory) || !config_has(config, "core.worktree") {
+        return WorktreeSetting::Ignored;
+    }
+    let local = config.open_level(git2::ConfigLevel::Local).ok();
+    let Some(entry) = local.as_ref().and_then(|local| local.get_entry("core.worktree").ok()) else {
+        return WorktreeSetting::OnlyOutsideTheRepository;
+    };
+    if !entry.has_value() {
+        return WorktreeSetting::NoValue;
+    }
+    let Ok(value) = entry.value() else { return WorktreeSetting::NoValue };
+    let named = Path::new(value);
+    let resolved = if named.is_absolute() { named.to_path_buf() } else { git_directory.join(named) };
+    if same_path(&resolved, folder) { WorktreeSetting::NamesTheFolder } else { WorktreeSetting::NamesAnotherFolder }
+}
+
+/// Whether `core.worktree` of a repository names exactly `folder` (see [`core_worktree_setting`]).
 pub(crate) fn core_worktree_is(
     config: &git2::Config,
     git_directory: &Path,
     common_directory: &Path,
     folder: &Path,
 ) -> bool {
-    if !same_path(git_directory, common_directory) {
-        return false;
-    }
-    let Ok(value) = config.get_string("core.worktree") else { return false };
-    let named = Path::new(&value);
-    let resolved = if named.is_absolute() { named.to_path_buf() } else { git_directory.join(named) };
-    same_path(&resolved, folder)
+    core_worktree_setting(config, git_directory, common_directory, folder) == WorktreeSetting::NamesTheFolder
 }
 
 fn trimmed(path: &Path) -> PathBuf {
@@ -100,13 +133,27 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     if let Some(decline) = crate::native::unreadable_include(&config) {
         return Err(unsupported_error("open this repository", decline.reason().to_string()));
     }
-    if config_has(&config, "core.worktree") {
+    // A bare repository (`core.bare=true`) has no working folder whatever `core.worktree` says (Git warns that the two
+    // "do not make sense" and opens it bare).
+    let mut named_folder = false;
+    if !repository.is_bare() && config_has(&config, "core.worktree") {
         let found = top_level_of(&directory, &context.ceilings().iter().map(PathBuf::as_path).collect::<Vec<_>>());
-        if !core_worktree_is(&config, &git_directory, &common_directory, &found) {
-            return Err(unsupported_error(
-                "open this repository",
-                "core.worktree names another folder than the one the repository was found in, which is not read yet",
-            ));
+        let decline = |reason: &str| Err(unsupported_error("open this repository", reason.to_string()));
+        match core_worktree_setting(&config, &git_directory, &common_directory, &found) {
+            WorktreeSetting::Ignored => {}
+            WorktreeSetting::NamesTheFolder => named_folder = true,
+            WorktreeSetting::NamesAnotherFolder => {
+                return decline(
+                    "core.worktree names another folder than the one the repository was found in, which is not read yet",
+                );
+            }
+            WorktreeSetting::NoValue => return decline("core.worktree is in the configuration without a value"),
+            WorktreeSetting::OnlyOutsideTheRepository => {
+                return decline(
+                    "core.worktree is set in a user or system configuration file, which Git ignores for this setting \
+                     and libgit2 does not, so the working folder is not read yet",
+                );
+            }
         }
     }
     if repository.is_bare() {
@@ -119,7 +166,10 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     if same_path(&directory, &git_directory) || directory.starts_with(&git_directory) {
         return Err(git_error("Open a checkout directory or a bare repository.", -1));
     }
-    Ok(RepositoryLocation { common_directory, git_directory, worktree_path: Some(trimmed(workdir)), is_bare: false })
+    // Git reports a `core.worktree` it follows as the folder itself, in the spelling the disk has (its `real_path`)
+    let worktree =
+        if named_folder { trimmed(&crate::native_write::resolved_folder(workdir)) } else { trimmed(workdir) };
+    Ok(RepositoryLocation { common_directory, git_directory, worktree_path: Some(worktree), is_bare: false })
 }
 
 /// Git's message and exit code for what libgit2 reports (`fatal: ...`, 128), or `Unsupported`.

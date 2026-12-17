@@ -764,15 +764,8 @@ impl<'a> Engine<'a> {
         let url = url.trim_end_matches('/');
         let url = if url.len() > 5 { url.strip_suffix(".git").unwrap_or(url) } else { url };
         let mut lines: Vec<(bool, String)> = Vec::new();
-        let mut marked: Vec<&str> = Vec::new();
         for fetched in &plan.fetched {
-            // a reference asked for twice (the upstream is a tag, and the tag was followed too) is marked for merge once:
-            // Git writes the merge line, and the followed tag after it as `not-for-merge`
-            let merges =
-                merges.iter().any(|merge| merge == &fetched.source) && !marked.contains(&fetched.source.as_str());
-            if merges {
-                marked.push(&fetched.source);
-            }
+            let merges = merges.iter().any(|merge| merge == &fetched.source);
             let what = match fetched.source.as_str() {
                 name if name.starts_with("refs/heads/") => {
                     format!("branch '{}' of {url}", &name["refs/heads/".len()..])

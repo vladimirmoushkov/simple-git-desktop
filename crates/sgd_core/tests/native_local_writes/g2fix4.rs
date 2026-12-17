@@ -35,9 +35,8 @@ pub(super) fn link_branch(pair: &Pair, name: &str, link: &str, target: &str) {
 }
 
 /// H1: a file saved in the same second as the switch, with the same size, must not look clean after a second switch
-/// rewrote the index. The fix is in the index writer (lane B, `f3019c7` on `nogit/proof`).
+/// rewrote the index. The fix is in the index writer (`IndexTxn::smudge_racy`).
 #[test]
-#[ignore = "needs f3019c7 from nogit/proof"]
 fn h1_a_same_second_same_size_save_still_shows_as_changed_after_a_second_switch() {
     let sb = Sandbox::new("g2fix4_h1");
     let pair = Pair::new(&sb);

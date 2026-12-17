@@ -24,6 +24,8 @@ pub mod welcome;
 
 #[cfg(any(test, feature = "selfcheck"))]
 pub mod minigit;
+#[cfg(test)]
+mod minigit_parity;
 #[cfg(any(test, feature = "selfcheck"))]
 pub mod test_support;
 #[cfg(any(test, feature = "selfcheck"))]

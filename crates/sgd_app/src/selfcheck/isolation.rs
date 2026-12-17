@@ -43,7 +43,7 @@ impl Drop for Isolation {
     fn drop(&mut self) {
         // Only the folder `minigit` made for this process (`simplegit-app-checks-<process id>`).
         let ours = self.root.file_name().is_some_and(|name| name.to_string_lossy().starts_with("simplegit-app-checks-"));
-        if ours {
+        if ours && std::env::var_os("SGD_KEEP_FIXTURES").is_none() {
             common::try_delete(&self.root);
         }
     }

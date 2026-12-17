@@ -38,7 +38,7 @@ use crate::workspace::Workspace;
 
 #[allow(clippy::all, unused_imports, dead_code)]
 #[path = "../../../sgd_workspace/tests/common/mod.rs"]
-mod shared;
+pub(crate) mod shared;
 
 /// What the view tests and the self-checks take from the harness. Only the Git-free parts of sgd_workspace's harness
 /// (the pump and the folder cleanup) come from it; the repositories are made and read by `minigit`, which never starts

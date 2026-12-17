@@ -189,6 +189,10 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        // `SGD_KEEP_FIXTURES=1` keeps the folders of a run, to look at a failed check's repositories.
+        if std::env::var_os("SGD_KEEP_FIXTURES").is_some() {
+            return;
+        }
         try_delete(&self.root);
     }
 }
@@ -774,8 +778,29 @@ fn clone(directory: &Path, args: &[&str]) -> Result<String> {
     if let Some(branch) = branch {
         builder.branch(branch);
     }
-    builder.clone(url, &absolute(directory, destination))?;
+    let cloned = builder.clone(url, &absolute(directory, destination))?;
+    write_the_files_again(&cloned)?;
     Ok(String::new())
+}
+
+/// A clone checks out with the configuration libgit2 finds on this machine, which on Windows includes Git for
+/// Windows' own system file (`core.autocrlf = true`): the files would carry CRLF, and Git (whose configuration here is
+/// the private one, `autocrlf = false`) would see every one of them modified. The files are written again as that
+/// private configuration says, and the setting that was only there for the writing is removed.
+fn write_the_files_again(repo: &Repository) -> Result<()> {
+    let config_file = repo.path().join("config");
+    let mut local = Config::open(&config_file)?;
+    local.set_str("core.autocrlf", "false")?;
+    let fresh = Repository::open(repo.path())?;
+    // A checkout leaves a file that looks as it should; the files go first.
+    if let Some(workdir) = fresh.workdir() {
+        for entry in fresh.index()?.iter() {
+            let _ = std::fs::remove_file(workdir.join(String::from_utf8_lossy(&entry.path).as_ref()));
+        }
+    }
+    fresh.checkout_head(Some(git2::build::CheckoutBuilder::new().force().recreate_missing(true)))?;
+    local.remove("core.autocrlf")?;
+    Ok(())
 }
 
 fn worktree(directory: &Path, args: &[&str]) -> Result<String> {
@@ -900,8 +925,9 @@ fn submodule(directory: &Path, args: &[&str]) -> Result<String> {
     match rest.as_slice() {
         ["add", url, path] => {
             let mut module = repo.submodule(url, Path::new(path), true)?;
-            let cloned = module.clone(None)?;
             // The submodule's own branch: a clone checks out the remote's default branch, which is what Git leaves.
+            let cloned = module.clone(None)?;
+            write_the_files_again(&cloned)?;
             drop(cloned);
             module.add_finalize()?;
             Ok(String::new())

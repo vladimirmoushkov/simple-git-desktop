@@ -32,14 +32,17 @@
   repository with the settings and caches the first one left, then close; the driver must honour the option idleSeconds,
   see README "Trace contract the gate needs"), refresh | history | select-file (the longer trace scenarios: they first do
   the cold launch, then keep the app up longer; they need the Windows input injector), selfcheck:<area> (the headless
-  --selfcheck --area <area> of the executable), version (--version). settings: not available, see README; it exits 2.
+  --selfcheck --area <area> of the executable, `all` included: allow its child processes with -AllowChild), shots:<area> (the
+  headless --shots <folder> --area <area>, on the private desktop; the renders are written to <logs>\\shots-<lane>), version (--version). settings: not available, see README; it exits 2.
 
 .EXAMPLE
   pwsh -NoProfile -File tools/nogit/run-gate.ps1 -App C:\x\simple-git-desktop.exe -Fixture C:\x\fixtures\marker -Scenario startup
 #>
 param(
     [Parameter(Mandatory)] [string] $App,
-    [Parameter(Mandatory)] [string] $Fixture,
+    # The checkout of a trace scenario. The scenarios that open none (selfcheck:<area>, shots:<area>, version) need no
+    # fixture and run in an empty folder.
+    [string] $Fixture = '',
     [string] $Scenario = 'startup',
     [ValidateSet('all', 'both', 'absent', 'tripwire', 'seeded')] [string] $Lane = 'all',
     [string] $ProbeTools = (Join-Path $PSScriptRoot '..\..\artifacts\nogit\proof\probe-tools'),
@@ -60,6 +63,10 @@ if ($Scenario -eq 'settings') {
     exit 2
 }
 $App = (Resolve-Path -LiteralPath $App).Path
+if (-not $Fixture) {
+    if ($Scenario -match '^(startup|idle|refresh|history|select-file)$') { throw "-Fixture is required for the scenario '$Scenario'." }
+    $Fixture = (New-Item -ItemType Directory -Force (Join-Path $OutDir '.no-fixture')).FullName
+}
 $Fixture = (Resolve-Path -LiteralPath $Fixture).Path
 $expectation = Read-FixtureExpectation $Fixture
 
@@ -74,6 +81,7 @@ switch -Regex ($Scenario) {
     }
     '^(?<name>refresh|history|select-file)$' { $arguments = '"' + $Fixture + '"'; $trace = $true; $desktop = $true; $traceScenario = $Matches['name'] }
     '^selfcheck:(?<area>[a-z]+)$' { $arguments = '--selfcheck --area ' + $Matches['area']; $trace = $false; $desktop = $false; $traceScenario = '' }
+    '^shots:(?<area>[a-z]+)$' { $arguments = '--shots "{root}\shots-{lane}" --area ' + $Matches['area']; $trace = $false; $desktop = $true; $traceScenario = '' }
     '^version$' { $arguments = '--version'; $trace = $false; $desktop = $false; $traceScenario = '' }
     default { throw "Unknown scenario '$Scenario'." }
 }
@@ -88,7 +96,7 @@ $complete = $Lane -in 'all', 'both'
 $registry = Get-GitForWindowsRegistry
 $lines = [System.Collections.Generic.List[string]]::new()
 function Say([string] $Text) { Write-Host $Text; $lines.Add($Text) }
-Say "gate: app=$(Split-Path $App -Leaf)  scenario=$Scenario  fixture=$(Split-Path $Fixture -Leaf) ($(if ($expectation) { $expectation.kind } else { 'NO EXPECTATION FILE' }))  logs=$root"
+Say "gate: app=$(Split-Path $App -Leaf)  scenario=$Scenario  fixture=$(if ($trace) { "$(Split-Path $Fixture -Leaf) ($(if ($expectation) { $expectation.kind } else { 'NO EXPECTATION FILE' }))" } else { 'none' })  logs=$root"
 $present = @($registry | Where-Object { $_.InstallLocation })
 Say ("libgit2 registry probe on this machine: " + $(if ($present) { ($present | ForEach-Object { "$($_.Key.Substring(0, 4)) -> $($_.InstallLocation)" }) -join '; ' } else { 'no Git_is1 key' }) + ' (cannot be removed from the launched process; only its USE is checked)')
 
@@ -96,13 +104,13 @@ $overall = $true
 $summaries = @()
 foreach ($name in $lanes) {
     $laneReasons = [System.Collections.Generic.List[string]]::new()
-    if (-not $expectation) {
+    if ($trace -and -not $expectation) {
         $laneReasons.Add("no <fixture>.sgd-fixture.json beside $(Split-Path $Fixture -Leaf): the trace result cannot be checked against an expectation (make the fixture with new-fixture.ps1)")
     }
     $launches = @(@{ Phase = 1; Options = $traceOptions; Idle = $minIdle })
     if ($reopen) { $launches += @{ Phase = 2; Options = @{}; Idle = 0 } }
     foreach ($launch in $launches) {
-        $result = Invoke-GateLane -Lane $name -Exe $App -Arguments $arguments -RunDir (Join-Path $root $name) -ProbeTools $ProbeTools `
+        $result = Invoke-GateLane -Lane $name -Exe $App -Arguments $arguments.Replace('{root}', $root).Replace('{lane}', $name) -RunDir (Join-Path $root $name) -ProbeTools $ProbeTools `
             -Trace:$trace -Scenario $traceScenario -TraceOptions $launch.Options -Phase $launch.Phase -Repo $Fixture -PrivateDesktop:$desktop `
             -TimeoutSec $TimeoutSec -AllowChild $AllowChild -WorkingDirectory $Fixture
         $reasons = [System.Collections.Generic.List[string]]::new()

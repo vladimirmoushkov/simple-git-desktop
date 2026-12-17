@@ -1,7 +1,8 @@
 //! `--selfcheck` and `--shots`: the headless modes of the binary (C#: `Desktop/Shots`, `AreaRunner`). CI and the
 //! package smoke tests run them on the real executable, which is how a broken package is caught before a release.
-//! Nothing is ever shown: the window and its shell run on GPUI's test platform (no native window), with real Git on
-//! disposable repositories, temporary settings, a private Git configuration and no network.
+//! Nothing is ever shown: the window and its shell run on GPUI's test platform (no native window), over the built-in
+//! engine only (`Git::native`), on disposable repositories that `views::minigit` makes with libgit2 (the checks start no
+//! Git program and need none on the machine), temporary settings, a private Git configuration and no network.
 //!
 //! - **`--selfcheck --area <name>`** runs the area's checks and exits with 0 when they all pass. The checks are the
 //!   view tests themselves: a test written `#[sgd_selfcheck_macros::view_test]` is a `#[gpui::test]` under

@@ -546,3 +546,48 @@ fn squash_that_fails_or_dies_leaves_the_branch_alone() {
         );
     }
 }
+
+// -------------------------------------------------------------------------- the public calls of the History view
+
+/// `Git::squash_commits` and `Git::undo_commit_with_placement` in native mode (the calls the view makes, with the
+/// write lock around them) against the same calls with the command line: the same commits, files and refs, and the
+/// built-in engine asked for no Git program.
+#[test]
+fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines() {
+    let sb = Sandbox::new("t5d_public_squash");
+    let pair = Pair::new(&sb);
+    pair.both(|d| more_commits(d, 5));
+    let git_head = head_id(&pair.git);
+    let native_head = head_id(&pair.native);
+    let native = native_dated(T0 + 960);
+    let identity = Identity { name: "App Person".into(), email: "app@example.com".into() };
+    for (what, range, message) in [("squash", "HEAD~3..HEAD~1", "public squash\n\nbody"), ("squash again", "HEAD~1..HEAD", "again")] {
+        let _ = (&git_head, &native_head);
+        let g = head_id(&pair.git);
+        let n = head_id(&pair.native);
+        let o = oracle(T0 + 960).squash_commits(
+            &location(&pair.git),
+            "main",
+            &g,
+            &ids(&pair.git, range),
+            message,
+            Some(&identity),
+        );
+        let r = native.squash_commits(&pair.location(), "main", &n, &ids(&pair.native, range), message, Some(&identity));
+        assert_eq!(o.is_ok(), r.is_ok(), "{what}: {o:?} / {r:?}");
+        assert_eq!(head_id(&pair.git), head_id(&pair.native), "{what}: the commits must be identical");
+        assert_equal_after(what, &pair);
+    }
+    // a refusal is the same words: the expected head is not the branch's
+    let stale = "0123456789012345678901234567890123456789";
+    let o = oracle(T0 + 970).squash_commits(&location(&pair.git), "main", stale, &ids(&pair.git, "HEAD~1..HEAD"), "x", None);
+    let r = native.squash_commits(&pair.location(), "main", stale, &ids(&pair.native, "HEAD~1..HEAD"), "x", None);
+    assert_eq!(o.unwrap_err().to_string(), r.unwrap_err().to_string());
+    assert_equal_after("stale squash", &pair);
+    // and undo through the public call
+    let o = oracle(T0 + 980).undo_commit_with_placement(&location(&pair.git), "main", &head_id(&pair.git)).unwrap();
+    let r = native.undo_commit_with_placement(&pair.location(), "main", &head_id(&pair.native)).unwrap();
+    assert_eq!(o, r);
+    assert_equal_after("undo", &pair);
+    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
+}

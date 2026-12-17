@@ -674,7 +674,10 @@ mod safety_tests {
         let base = root("plain");
         let clone = base.join("clone");
         let repo = clone_like(&clone, &["a/victim.txt", "top.txt"]);
-        after_checkout(&engine(), &repo);
+        // a refusal of the pass (another engine's search paths, an unreadable setting) is a notice, not a failure: the test
+        // says it first, so a clash shows its reason instead of LF where CRLF is expected
+        let notice = after_checkout(&engine(), &repo);
+        assert!(notice.is_empty(), "the pass said: {notice:?}");
         assert_eq!(std::fs::read(clone.join("a/victim.txt")).unwrap(), b"one\r\ntwo\r\n");
         assert_eq!(std::fs::read(clone.join("top.txt")).unwrap(), b"one\r\ntwo\r\n");
         std::fs::remove_dir_all(&base).unwrap();

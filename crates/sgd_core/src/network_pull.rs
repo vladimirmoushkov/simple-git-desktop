@@ -7,11 +7,11 @@
 //! reference or log changes: a refusal leaves the repository exactly as the fetch left it (the fetch's own references
 //! stay updated, as in Git).
 //!
-//! **Order** (Git's, with one difference): `ORIG_HEAD`, the files and the index (`post-index-change`), `HEAD` and the
-//! branch with their reflogs, `post-merge`. Where Git announces the update of `HEAD` and the branch to
-//! `reference-transaction` after the files have changed, this engine announces `prepared` before the first file, so that a
-//! hook that refuses (or a cancel) leaves the repository as it was. `ORIG_HEAD` is written after the proof, before the
-//! files, as Git writes it (Git also writes it when the merge is then refused; this engine does not).
+//! **Order** (Git's, with one difference): `ORIG_HEAD` (before anything is looked at, so a refusal for local changes,
+//! untracked files or a locked index leaves it behind, as in Git), the files and the index (`post-index-change`), `HEAD`
+//! and the branch with their reflogs, `post-merge`. Where Git announces the update of `HEAD` and the branch to
+//! `reference-transaction` after the files have changed, this engine announces `prepared` before the first file, so that
+//! a hook that refuses (or a cancel) leaves the files and the branch as they were.
 
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::{ref_error, transaction_line};
@@ -165,6 +165,24 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable(OP, &HOOKS)?;
 
+    // Git writes ORIG_HEAD when it has decided to fast-forward, before it looks at the files: a refusal for local changes,
+    // untracked files or a locked index leaves it behind, and so does this engine
+    {
+        let before = repo.refname_to_id("ORIG_HEAD").ok();
+        let line = line_of(before, m.head, "ORIG_HEAD");
+        prepare(&mut hooks, std::slice::from_ref(&line), cancel)?;
+        let wrote = native_write::failpoint("pull:orig-head")
+            .map_err(|e| git_error(format!("fatal: cannot write ORIG_HEAD: {e}"), 128))
+            .and_then(|()| {
+                identity::update_ref(&repo, "ORIG_HEAD", m.head, before, &who, "updating ORIG_HEAD")
+                    .map_err(|e| ref_error(OP, &repo, "ORIG_HEAD", e))
+            });
+        if let Err(error) = wrote {
+            finish(&mut hooks, "aborted", std::slice::from_ref(&line));
+            return Err(error);
+        }
+        finish(&mut hooks, "committed", std::slice::from_ref(&line));
+    }
     let changes: Vec<Change> = {
         let old_tree = repo.find_commit(m.head).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
         let new_tree = repo.find_commit(m.target).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
@@ -200,21 +218,14 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     if repo.refname_to_id(&branch_ref).ok() != Some(m.head) {
         return Err(moved(&branch_ref));
     }
-    let orig_before = repo.refname_to_id("ORIG_HEAD").ok();
-    let orig_line = line_of(orig_before, m.head, "ORIG_HEAD");
     // HEAD and the branch are one transaction, and Git shows the old value of HEAD (a symbolic reference's log) as zeros
     let update_lines = vec![{
         let mut lines = line_of(None, m.target, "HEAD");
         lines.extend(line_of(Some(m.head), m.target, &branch_ref));
         lines
     }];
-    prepare(&mut hooks, std::slice::from_ref(&orig_line), cancel)?;
-    if let Err(error) = prepare(&mut hooks, &update_lines, cancel) {
-        finish(&mut hooks, "aborted", std::slice::from_ref(&orig_line));
-        return Err(error);
-    }
+    prepare(&mut hooks, &update_lines, cancel)?;
     let stop = |hooks: &mut HookSet, error: anyhow::Error| -> anyhow::Error {
-        finish(hooks, "aborted", std::slice::from_ref(&orig_line));
         finish(hooks, "aborted", &update_lines);
         error
     };
@@ -241,17 +252,6 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             Err(error) => return Err(stop(&mut hooks, error)),
         }
     };
-    // ORIG_HEAD is what the pull leaves behind first, as in Git; written only now, when nothing can refuse any more
-    let wrote_orig = native_write::failpoint("pull:orig-head")
-        .map_err(|e| git_error(format!("fatal: cannot write ORIG_HEAD: {e}"), 128))
-        .and_then(|()| {
-            identity::update_ref(&repo, "ORIG_HEAD", m.head, orig_before, &who, "updating ORIG_HEAD")
-                .map_err(|e| ref_error(OP, &repo, "ORIG_HEAD", e))
-        });
-    if let Err(error) = wrote_orig {
-        return Err(stop(&mut hooks, error));
-    }
-    finish(&mut hooks, "committed", std::slice::from_ref(&orig_line));
     let git_dir = repo.path().to_path_buf();
     let halfway = |cause: String| -> anyhow::Error {
         native_write::partial_error(

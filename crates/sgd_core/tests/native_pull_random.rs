@@ -15,7 +15,7 @@
 //!   `post-index-change`, `post-merge`, their arguments and what they were told) are the same, and no lock or owner file
 //!   is left;
 //! - on a refusal that Git makes as well, the words are Git's, and the repository is exactly as it was before the pull
-//!   (apart from the fetch: Git leaves `ORIG_HEAD` behind when it refuses, the engine does not write it).
+//!   (apart from the fetch and `ORIG_HEAD`, which Git leaves behind when it refuses and the engine leaves the same).
 //!
 //! `SGD_RANDOM_SEEDS` (default 9) is the number of seeds, three local states each. A violation is printed with its seed.
 
@@ -483,13 +483,13 @@ fn hook_events(clone: &Path) -> Vec<String> {
 }
 
 /// The repository as a pull may change it: HEAD, the branches, ORIG_HEAD, the index, the files, the logs of HEAD and the branch.
-fn repository_state(clone: &Path) -> String {
+fn repository_state(clone: &Path, with_orig_head: bool) -> String {
     format!(
         "{}\n{}\n{}\n{}\n{:?}\n{:?}",
         try_git(clone, &["rev-parse", "HEAD"]),
         try_git(clone, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"]),
         try_git(clone, &["ls-files", "--stage"]),
-        try_git(clone, &["rev-parse", "--verify", "-q", "ORIG_HEAD"]),
+        if with_orig_head { try_git(clone, &["rev-parse", "--verify", "-q", "ORIG_HEAD"]) } else { String::new() },
         snapshot(clone),
         [reflog(clone, "HEAD"), reflog(clone, "refs/heads/main")]
     )
@@ -522,7 +522,8 @@ fn one(
         install_hooks(clone);
     }
     // the state before the pull, for the engine's refusals (the fetch changes only references of the remote)
-    let before = repository_state(&ours);
+    let before = repository_state(&ours, true);
+    let before_without_orig_head = repository_state(&ours, false);
     let (worked, said) = git_pull(&oracle);
     let location = git.open(&ours).unwrap();
     let attempts = Git::cli_attempts_total();
@@ -606,9 +607,17 @@ fn one(
         }
         (false, Err(_)) => {
             tally.both_refused += 1;
-            let after = repository_state(&ours);
-            if after != before {
+            // Git leaves ORIG_HEAD behind when it refuses for local changes or untracked files: the engine does too
+            if repository_state(&ours, false) != before_without_orig_head {
                 violations.push(format!("{label}: the engine's refusal changed the repository"));
+            }
+            let orig = |clone: &Path| try_git(clone, &["rev-parse", "--verify", "-q", "ORIG_HEAD"]);
+            if orig(&ours) != orig(&oracle) {
+                violations.push(format!(
+                    "{label}: ORIG_HEAD after the refusal: Git {:?}, the engine {:?}",
+                    orig(&oracle),
+                    orig(&ours)
+                ));
             }
             let tail = said.rsplit_once("\nerror: ").map(|(_, rest)| format!("error: {rest}")).unwrap_or(said.clone());
             let blocks = said.matches("\nerror: ").count() + usize::from(said.starts_with("error: "));
@@ -626,7 +635,7 @@ fn one(
         }
         (true, Err(error)) => {
             // the engine declines by name what it does not do; it must leave the repository as it was
-            let after = repository_state(&ours);
+            let after = repository_state(&ours, true);
             if sgd_core::unsupported(error).is_none() {
                 violations.push(format!("{label}: Git pulled, the engine failed: {engine_said}"));
             } else {

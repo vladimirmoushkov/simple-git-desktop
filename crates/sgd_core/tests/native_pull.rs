@@ -362,8 +362,8 @@ fn a_fast_forward_moves_the_branch_the_index_and_the_files_as_git_does() {
     drop(pair.sandbox);
 }
 
-/// A file with local changes that the pull would replace: Git's words, nothing changed (Git leaves ORIG_HEAD behind when
-/// it refuses; the engine writes it only when the pull goes ahead).
+/// A file with local changes that the pull would replace: Git's words, nothing changed but ORIG_HEAD, which Git leaves
+/// behind when it refuses for local changes or untracked files, and so does the engine.
 #[test]
 fn a_dirty_file_the_pull_would_overwrite_is_refused_in_git_s_words_and_nothing_changes() {
     let dirty = |clone: &Path| std::fs::write(clone.join("a.txt"), "local\n").unwrap();
@@ -384,7 +384,9 @@ fn a_dirty_file_the_pull_would_overwrite_is_refused_in_git_s_words_and_nothing_c
         (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))
     );
     assert_eq!(std::fs::read_to_string(pair.ours.join("a.txt")).unwrap(), "local\n");
-    assert!(orig_head(&pair.ours).is_none(), "a refused pull wrote ORIG_HEAD");
+    assert!(orig_head(&pair.oracle).is_some(), "Git did not leave ORIG_HEAD");
+    assert_eq!(orig_head(&pair.ours), orig_head(&pair.oracle), "ORIG_HEAD after the refusal");
+    assert_eq!(reflog(&pair.ours, "refs/heads/main"), reflog(&pair.oracle, "refs/heads/main"));
     // the fetch happened, as in Git
     assert_eq!(run(&pair.ours, &["rev-parse", "origin/main"]), run(&pair.server, &["rev-parse", "main"]));
     no_leftovers("dirty", &pair.ours);
@@ -411,6 +413,8 @@ fn an_untracked_file_in_the_way_is_refused_in_git_s_words_and_kept() {
         "a file was changed by a refused pull"
     );
     assert!(pair.ours.join("gone.txt").exists());
+    assert_eq!(orig_head(&pair.ours), orig_head(&pair.oracle), "ORIG_HEAD after the refusal");
+    assert!(orig_head(&pair.ours).is_some());
     drop(pair.sandbox);
 }
 
@@ -428,7 +432,48 @@ fn a_staged_change_to_a_file_the_pull_changes_is_refused_in_git_s_words() {
     let ours = format!("{:#}", outcome.unwrap_err());
     assert!(said.contains(ours.trim()), "Git said\n{said}\nthe engine said\n{ours}");
     assert_eq!(run(&pair.ours, &["ls-files", "--stage"]), index);
+    assert_eq!(orig_head(&pair.ours), orig_head(&pair.oracle), "ORIG_HEAD after the refusal");
+    assert!(orig_head(&pair.ours).is_some());
     drop(pair.sandbox);
+}
+
+/// Blobs with CRLF under `* text eol=crlf` do not come back to the same blob, so Git itself shows the files as modified
+/// right after a clone and refuses to pull over one the pull changes. The engine refuses in the same words, whether the
+/// pull comes seconds after the clone or later.
+#[test]
+fn crlf_blobs_under_a_crlf_rule_are_refused_by_both_when_the_pull_changes_one() {
+    let sandbox = Sandbox::new("pull_ff_crlf_blob");
+    let server = sandbox.init("server");
+    let raw = |name: &str, text: &str| {
+        let path = server.join("raw.tmp");
+        std::fs::write(&path, text).unwrap();
+        let blob = run(&server, &["hash-object", "-w", "--no-filters", "raw.tmp"]).trim().to_string();
+        std::fs::remove_file(path).unwrap();
+        run(&server, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{name}")]);
+    };
+    sandbox.write(&server, ".gitattributes", "* text eol=crlf\n");
+    run(&server, &["add", ".gitattributes"]);
+    raw("f1.txt", "a\r\nb\r\n");
+    raw("f2.txt", "c\r\nd\r\n");
+    run(&server, &["commit", "--quiet", "-m", "one"]);
+    let oracle = sandbox.path(&["oracle"]);
+    let ours = sandbox.path(&["ours"]);
+    for clone in [&oracle, &ours] {
+        run_with(&NO_SYSTEM, &sandbox.root, &["clone", "--quiet", "--no-hardlinks", &text(&server), &text(clone)]);
+    }
+    raw("f1.txt", "a\r\nb\r\nmore\r\n");
+    run(&server, &["commit", "--quiet", "-m", "two"]);
+    let (worked, said) = git_pull_stderr(&oracle);
+    assert!(!worked, "Git pulled over files it shows as modified: {said}");
+    let before = (run(&ours, &["rev-parse", "HEAD"]), files_of(&ours), run(&ours, &["ls-files", "--stage"]));
+    let (_, outcome) = engine_pull(&ours);
+    let refusal = format!("{:#}", outcome.unwrap_err());
+    assert!(said.contains(refusal.trim()), "Git said\n{said}\nthe engine said\n{refusal}");
+    assert!(refusal.contains("would be overwritten by merge:\n\tf1.txt\n"), "{refusal}");
+    assert_eq!(before, (run(&ours, &["rev-parse", "HEAD"]), files_of(&ours), run(&ours, &["ls-files", "--stage"])));
+    assert_eq!(orig_head(&ours), orig_head(&oracle));
+    assert_eq!(run(&ours, &["status", "--porcelain"]), run(&oracle, &["status", "--porcelain"]));
+    drop(sandbox);
 }
 
 /// What the pull does not touch is carried over: a dirty file, a staged change, untracked and ignored files, as Git does.
@@ -634,7 +679,8 @@ fn a_hook_that_refuses_the_update_leaves_the_files_and_the_branch_as_they_were()
         before,
         (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))
     );
-    assert!(orig_head(&pair.ours).is_none(), "ORIG_HEAD was written before the hook's refusal");
+    // ORIG_HEAD is written first, as Git writes it, and stays; the hook refused the update of the branch
+    assert_eq!(orig_head(&pair.ours), Some(run(&pair.ours, &["rev-parse", "HEAD"]).trim().to_string()));
     no_leftovers("hook", &pair.ours);
     drop(pair.sandbox);
 }
@@ -666,13 +712,15 @@ fn a_branch_that_cannot_be_moved_says_what_was_done_and_a_second_pull_finishes()
 #[test]
 fn an_index_lock_held_by_another_program_stops_the_pull_by_name() {
     let pair = pair("pull_ff_lock", move_ahead, |clone| std::fs::write(clone.join(".git/index.lock"), "").unwrap());
+    let (worked, _) = git_pull_stderr(&pair.oracle);
+    assert!(!worked);
     let before = (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours));
     let (_, outcome) = engine_pull(&pair.ours);
     let said = format!("{:#}", outcome.unwrap_err());
     assert!(said.contains("index.lock"), "{said}");
     assert_eq!((run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours)), before);
     assert!(pair.ours.join(".git/index.lock").exists(), "another program's lock was removed");
-    assert!(orig_head(&pair.ours).is_none());
+    assert_eq!(orig_head(&pair.ours), orig_head(&pair.oracle), "ORIG_HEAD after the refusal");
     drop(pair.sandbox);
 }
 
@@ -696,7 +744,8 @@ fn a_changed_attribute_file_that_names_a_filter_is_refused_by_name_and_changes_n
         before,
         (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))
     );
-    assert!(orig_head(&pair.ours).is_none());
+    // the files, the index and the branch are as they were; ORIG_HEAD is what Git leaves first
+    assert_eq!(orig_head(&pair.ours), Some(run(&pair.ours, &["rev-parse", "HEAD"]).trim().to_string()));
     drop(pair.sandbox);
 }
 

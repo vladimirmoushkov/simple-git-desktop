@@ -1194,3 +1194,51 @@ fn a_marker_copied_into_another_registration_is_not_trusted() {
     );
     assert!(s.native_root.join("wts/two/sub/deep/b.txt").exists());
 }
+
+/// Reviewer C's H1 for `remove_untracked`: on Windows a name that only looks different (`a.txt.`, made through a `\\?\`
+/// path) is the file `a.txt` for every ordinary call. Unignored it is an untracked file: the removal ends as Git's does
+/// (refused, `a.txt` untouched). Ignored (by its name, or by a pattern that also takes `a.txt`, which is tracked and so
+/// never listed), Git itself cannot finish (it fails with "Directory not empty"), so the oracle gives no result to
+/// copy; what must hold is that the tracked file is not deleted through the alias while the removal is refused, that a
+/// finished removal leaves nothing, and that the answer is not a lie.
+#[cfg(windows)]
+#[test]
+fn a_name_that_windows_reads_as_a_tracked_file_is_not_a_way_to_delete_it() {
+    let verbatim = |root: &Path, relative: &str| -> PathBuf {
+        PathBuf::from(format!(r"\\?\{}", root.join(relative).display().to_string().replace('/', "\\")))
+    };
+    for (n, rule) in [None, Some("a.txt.\n"), Some("a.txt*\n")].into_iter().enumerate() {
+        let s = sides(&format!("rm_alias_{n}"), &["wts/one"]);
+        both(&s, |root| std::fs::write(verbatim(root, "wts/one/a.txt."), "alias\n").unwrap());
+        if let Some(rule) = rule {
+            for repo in [&s.git, &s.native] {
+                append(repo, ".git/info/exclude", rule);
+            }
+        }
+        // the alias really is a second name (else the test proves nothing)
+        for root in [&s.git_root, &s.native_root] {
+            assert!(verbatim(root, "wts/one/a.txt.").exists());
+        }
+        if rule.is_none() {
+            let outcome = remove_both(&s, "wts/one", 0, "alias, not ignored");
+            let Outcome::Failed(128, text) = &outcome else { panic!("{outcome:?}") };
+            assert!(text.contains("contains modified or untracked files"), "{text}");
+            assert_eq!(std::fs::read_to_string(s.native_root.join("wts/one/a.txt")).unwrap(), "a\n");
+            continue;
+        }
+        let outcome = native_side(&s, "wts/one", 0);
+        let folder = s.native_root.join("wts/one");
+        match &outcome {
+            Outcome::Done => assert!(!folder.exists(), "rule {rule:?}: reported removed, the folder is there"),
+            other => {
+                assert!(s.native.join(".git/worktrees/one").exists(), "rule {rule:?}: {other:?}");
+                assert_eq!(
+                    std::fs::read_to_string(folder.join("a.txt")).ok().as_deref(),
+                    Some("a\n"),
+                    "rule {rule:?}: the tracked file was deleted through the alias; {other:?}"
+                );
+                assert!(verbatim(&s.native_root, "wts/one/a.txt.").exists(), "rule {rule:?}: {other:?}");
+            }
+        }
+    }
+}

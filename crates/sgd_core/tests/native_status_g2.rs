@@ -270,6 +270,46 @@ fn d7_names_that_differ_only_in_case_are_refused_for_those_files() {
     assert_same_but(&path, &["Readme.md", "readme.md"], "two names in two cases");
 }
 
+/// A junction in the place of a tracked folder (Windows): Git reads through it, so the tracked files that are there
+/// are compared, the missing ones are deleted and a new one is untracked. libgit2 does not read through it and
+/// called every tracked file below it deleted.
+#[cfg(windows)]
+#[test]
+fn a_junction_in_the_place_of_a_tracked_folder_is_read_through_as_git_reads_it() {
+    let sandbox = Sandbox::new("g2_junction_tracked");
+    let path = repo(
+        &sandbox,
+        &[
+            ("dir/a.txt", "one\n"),
+            ("dir/b.txt", "two\n"),
+            ("dir/d.txt", "same\n"),
+            ("dir/sub/e.txt", "deeper\n"),
+            ("top.txt", "t\n"),
+        ],
+    );
+    let target = sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(target.join("sub")).unwrap();
+    std::fs::write(target.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(target.join("d.txt"), "same\n").unwrap();
+    std::fs::write(target.join("c.txt"), "new\n").unwrap();
+    std::fs::write(target.join("sub/e.txt"), "deeper, changed\n").unwrap();
+    std::fs::remove_dir_all(path.join("dir")).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(path.join("dir"))
+        .arg(&target)
+        .output()
+        .expect("mklink");
+    assert!(made.status.success(), "{made:?}");
+    let got = assert_same(&path, "a junction where a tracked folder was");
+    let rows: Vec<String> =
+        got.changes.iter().map(|c| format!("{}{} {}", c.index_code, c.worktree_code, c.path)).collect();
+    assert!(
+        rows.iter().any(|r| r.ends_with("M dir/a.txt")) && rows.iter().any(|r| r.ends_with("D dir/b.txt")),
+        "{rows:?}"
+    );
+}
+
 //@@ D9
 /// D9 (Windows): a junction named like an ignored folder is a folder to Git (ignored), a link to libgit2 (listed).
 #[cfg(windows)]

@@ -40,6 +40,7 @@ mod g2fix5;
 mod g2fix6;
 mod g2fix7;
 mod g2fix8_removal;
+mod g2fix9_speed;
 mod g2fix10_detach;
 mod g2fix11_case;
 mod hooks;

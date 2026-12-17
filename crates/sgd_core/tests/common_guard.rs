@@ -31,6 +31,30 @@ fn the_guard_allows_reads_on_exactly_the_fixture_roots_and_refuses_everything_el
         assert!(!guard_allows(&repo, &[write, "x"], &elsewhere), "{write} writes");
     }
     assert!(!guard_allows(&repo, &[], &elsewhere));
+    // Git's own options before the command are looked through, and `-C` moves the folder that is checked
+    assert!(guard_allows(&repo, &["-c", "core.quotepath=false", "log", "-1"], &elsewhere));
+    assert!(guard_allows(
+        &repo,
+        &["--no-optional-locks", "-c", "a.b=c", "-c", "d.e=f", "rev-parse", "HEAD"],
+        &elsewhere
+    ));
+    assert!(guard_allows(&repo, &["-C", ".", "log"], &elsewhere));
+    assert!(
+        !guard_allows(&repo, &["-c", "core.quotepath=false", "commit", "-m", "x"], &elsewhere),
+        "a write stays refused"
+    );
+    assert!(!guard_allows(&repo, &["-c", "a.b=c"], &elsewhere), "no command");
+    assert!(!guard_allows(&repo, &["-c"], &elsewhere));
+    assert!(!guard_allows(&repo, &["--paginate", "log"], &elsewhere), "an option that is not looked through");
+    assert!(!guard_allows(&repo, &["-C", "sub", "log"], &elsewhere), "a folder below the root");
+    assert!(!guard_allows(&repo, &["-C", "..", "log"], &elsewhere), "the folder above");
+    assert!(!guard_allows(&repo, &["-C", &elsewhere.to_string_lossy(), "log"], &elsewhere), "another absolute folder");
+    let owner_checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    assert!(!guard_allows(&repo, &["-C", &owner_checkout.to_string_lossy(), "-c", "a.b=c", "log"], &elsewhere));
+    // inside the temporary folder everything stays allowed, `-C` to a folder outside it is not
+    let temp = sandbox.root.parent().unwrap();
+    assert!(guard_allows(&repo, &["-c", "a.b=c", "commit", "-m", "x"], temp));
+    assert!(!guard_allows(&repo, &["-C", &owner_checkout.to_string_lossy(), "commit", "-m", "x"], temp));
     assert!(!guard_allows(&repo.join("sub"), &["log"], &elsewhere), "only the root itself");
     assert!(!guard_allows(&fixtures, &["log"], &elsewhere), "not the folder above it");
     assert!(!guard_allows(&fixtures.join("medium"), &["log"], &elsewhere));

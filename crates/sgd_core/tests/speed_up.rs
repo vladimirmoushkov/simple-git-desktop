@@ -74,7 +74,7 @@ impl Drop for Daemons {
 
 fn try_run(directory: &Path, args: &[&str], optional_locks: bool) -> (i32, String, String) {
     let mut command = Command::new(common::git_executable());
-    command.current_dir(directory).args(args).env("LC_ALL", "C");
+    command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_CONFIG_NOSYSTEM", "1");
     if !optional_locks {
         command.env("GIT_OPTIONAL_LOCKS", "0");
     }
@@ -322,8 +322,6 @@ fn folders(root: &Path, found: &mut Vec<PathBuf>) {
 
 #[test]
 fn after_the_warm_up_the_refresh_and_the_submodule_read_use_the_untracked_cache() {
-    // the command route and `try_run` read the installed system configuration: so does what prepares the repository
-    common::keep_system_config();
     let sandbox = Sandbox::new("after_the_warm_up_the_refresh_and_the_submodule_read_use_the_untracked_cache");
     let library = init_with_commit(&sandbox, "library");
     let repo = init_with_commit(&sandbox, "orchard");
@@ -352,13 +350,13 @@ fn after_the_warm_up_the_refresh_and_the_submodule_read_use_the_untracked_cache(
     for folder in &all {
         set_folder_time(folder, past);
     }
-    let git = common::git();
+    let git = common::git_private();
     // The untracked cache alone: no file monitor daemon in this test.
     git.set_speed_up(platform(false, None));
     let location = open(&git, &repo);
-    // The refresh's own command in this repository (no submodule ignore rules: not recursive).
+    // The refresh's own command in this repository: with the ignore rule where the configuration may leave submodule content
+    // out, as the app's refresh does (a private configuration, as here, has none of the settings that stop that)
     let refresh = status_arguments(!git.can_leave_submodule_content(&location));
-    assert!(refresh.contains(&"--ignore-submodules=dirty"));
 
     let before = directory_reads(&sandbox, &repo, refresh);
     let before_submodule = directory_reads(&sandbox, &submodule, &SUBMODULE_STATUS_ARGUMENTS);

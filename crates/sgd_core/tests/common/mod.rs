@@ -109,15 +109,6 @@ pub fn git() -> Git {
     git
 }
 
-static SYSTEM_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// From now on the helpers' Git reads the installed system configuration, as the command route does. For a test that
-/// compares the command route's own Git with what the helpers prepare or read (its clone, its untracked cache): both
-/// must see one configuration. A switch of this test binary, never an environment variable.
-pub fn keep_system_config() {
-    SYSTEM_CONFIG.store(true, Ordering::Relaxed);
-}
-
 /// An engine with the test's private configuration: the process's variables are the test home's (`HOME`, `USERPROFILE`,
 /// `XDG_CONFIG_HOME`, no `GIT_CONFIG_GLOBAL`), and the system file is off (`GIT_CONFIG_NOSYSTEM=1`), as for every Git the
 /// helpers start. A test that names a system file or a fake install root (`GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
@@ -134,6 +125,15 @@ pub fn native(variables: impl IntoIterator<Item = (String, String)>) -> Git {
         variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
     }
     Git::native(variables)
+}
+
+/// A command-route instance whose Git processes run without the system file, as the helpers' do: for a test that compares
+/// the command route's own Git (its clone, its untracked cache) with what the helpers prepare or read. The attribute and
+/// configuration reads of the in-process routes decline when `GIT_CONFIG_NOSYSTEM` is set, so this is not for tests of those.
+pub fn git_private() -> Git {
+    let git = Git::with_environment(environment().git.clone(), [("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())]);
+    git.locations().confirmed();
+    git
 }
 
 /// A temporary folder for one test, deleted when dropped (C#: `Sandbox`).
@@ -235,13 +235,39 @@ fn plain(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_ascii_lowercase()
 }
 
+/// Where Git runs and which command it runs, for `args` started in `directory`: the options that come before the command
+/// are `-c <name=value>`, `-C <path>` (it moves the folder, as Git does: an absolute path replaces it) and
+/// `--no-optional-locks`. Any other option before the command, or no command, gives no name (and is refused).
+fn effective<'a>(directory: &Path, args: &[&'a str]) -> (PathBuf, Option<&'a str>) {
+    let mut folder = directory.to_path_buf();
+    let mut rest = args.iter().copied();
+    while let Some(arg) = rest.next() {
+        match arg {
+            "-c" => {
+                rest.next();
+            }
+            "-C" => match rest.next() {
+                Some(path) => folder = folder.join(path),
+                None => return (folder, None),
+            },
+            "--no-optional-locks" => {}
+            other if other.starts_with('-') => return (folder, None),
+            command => return (folder, Some(command)),
+        }
+    }
+    (folder, None)
+}
+
 /// Whether the helpers may run Git with `args` in `directory`: inside `temp` (the temporary folder), or, for a command
-/// that reads, on exactly a scale fixture root. Everything else is refused before Git is started.
+/// that reads, on exactly a scale fixture root. Everything else is refused before Git is started. Leading options of Git
+/// (`-c k=v`, `-C path`, `--no-optional-locks`) are looked through: the command after them decides whether it reads, and
+/// `-C` moves the folder that is checked.
 pub fn guard_allows(directory: &Path, args: &[&str], temp: &Path) -> bool {
+    let (folder, command) = effective(directory, args);
     let inside =
-        std::fs::canonicalize(directory).is_ok_and(|real| plain(&real).starts_with(&format!("{}/", plain(temp))));
-    let reads = args.first().is_some_and(|name| READ_ONLY_COMMANDS.contains(name));
-    directory.is_absolute() && (inside || (reads && is_scale_fixture(directory)))
+        std::fs::canonicalize(&folder).is_ok_and(|real| plain(&real).starts_with(&format!("{}/", plain(temp))));
+    let reads = command.is_some_and(|name| READ_ONLY_COMMANDS.contains(&name));
+    directory.is_absolute() && (inside || (reads && is_scale_fixture(&folder)))
 }
 
 /// Whether `directory` is exactly `<fixtures>/medium/repo` or `<fixtures>/large/repo`.
@@ -277,7 +303,7 @@ fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)]
         .env("GIT_OPTIONAL_LOCKS", "0")
         // no system file (Git for Windows' `etc\gitconfig` brings `filter.lfs`, `core.autocrlf=true` and the hooks of Git LFS):
         // the same private configuration as the engines of [`native`]; a test may name a system file in `variables`
-        .env("GIT_CONFIG_NOSYSTEM", if SYSTEM_CONFIG.load(Ordering::Relaxed) { "0" } else { "1" })
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         // the test's own global configuration is `HOME/.gitconfig`; a variable of the person who runs the tests must not
         // point Git at another file (and hide the one the tests write)
         .env_remove("GIT_CONFIG_GLOBAL");
@@ -304,8 +330,9 @@ fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)]
     let output = child.wait_with_output().expect("wait for git");
     if !output.status.success() {
         panic!(
-            "git {} failed ({:?}): {}",
+            "git {} failed in {} ({:?}): {}",
             args.join(" "),
+            directory.display(),
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
         );

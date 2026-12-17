@@ -178,7 +178,7 @@ impl std::fmt::Display for LockHeld {
         let (verb, what) = if self.lock.contains(" and ") { ("exist", "those files") } else { ("exists", "that file") };
         write!(
             f,
-            "Another program is using this repository, so the {} was not done and nothing was changed ({} {verb}). \
+            "Another program is using this repository, so the attempt to {} did not go ahead and nothing was changed ({} {verb}). \
              Try again in a moment. If no Git program is running, remove {what}.",
             self.operation, self.lock
         )
@@ -204,7 +204,7 @@ pub struct PartialWrite {
 
 impl std::fmt::Display for PartialWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "The {} stopped halfway. {}", self.operation, self.detail)
+        write!(f, "The attempt to {} stopped halfway. {}", self.operation, self.detail)
     }
 }
 

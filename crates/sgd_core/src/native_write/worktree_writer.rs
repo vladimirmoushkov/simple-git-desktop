@@ -114,6 +114,8 @@ pub(super) struct Prepared {
     /// What an earlier stopped move may have left (see [`record_temps`]): hidden from the comparison, swept when the move
     /// goes ahead.
     pub stale_temps: Vec<String>,
+    /// What the caller was doing, as [`Wording::during`](super::worktree_guard::Wording::during) words it.
+    pub during: &'static str,
 }
 
 /// The proof of a move: only [`worktree_guard::prove_move`](super::worktree_guard::prove_move) makes one.
@@ -225,7 +227,7 @@ fn entry_from(path: &str, mode: u32, id: Oid, stat: Option<&Stat>) -> IndexEntry
 }
 
 #[cfg(windows)]
-fn clear_readonly(path: &Path) {
+pub(super) fn clear_readonly(path: &Path) {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         let mut permissions = meta.permissions();
         if permissions.readonly() {
@@ -237,7 +239,7 @@ fn clear_readonly(path: &Path) {
 }
 
 #[cfg(not(windows))]
-fn clear_readonly(_: &Path) {}
+pub(super) fn clear_readonly(_: &Path) {}
 
 /// What `can_replace` says when another program holds the file open: the one answer that is not a refusal of rights.
 pub(super) const HELD_OPEN: &str = "another program holds it open";
@@ -627,10 +629,7 @@ impl Worker<'_> {
             return Outcome::Removed;
         }
         if now != job.seen {
-            return Outcome::Kept(format!(
-                "{} changed while the branch was being switched and was left as it is",
-                job.path
-            ));
+            return Outcome::Kept(format!("{} changed while {} and was left as it is", job.path, self.prepared.during));
         }
         clear_readonly(&path);
         let removed = match now.kind {
@@ -655,8 +654,8 @@ impl Worker<'_> {
             // would be recorded as unchanged
             if see(&path) != job.seen {
                 return Outcome::Kept(format!(
-                    "{} changed while the branch was being switched and was left as it is; it shows as changed",
-                    job.path
+                    "{} changed while {} and was left as it is; it shows as changed",
+                    job.path, self.prepared.during
                 ));
             }
             return match std::fs::symlink_metadata(&path) {
@@ -705,8 +704,8 @@ impl Worker<'_> {
                     ));
                 }
                 return Outcome::Kept(format!(
-                    "{} changed while the branch was being switched and was left as it is; it shows as changed",
-                    job.path
+                    "{} changed while {} and was left as it is; it shows as changed",
+                    job.path, self.prepared.during
                 ));
             }
         }
@@ -1086,10 +1085,18 @@ fn order_links<'a>(repo: Option<&Repository>, links: &[&'a Job]) -> Vec<&'a Job>
 
 /// Carries out the move of `token` in the working folder and in `index` (the locked copy), without saving the index.
 /// Removals come first (then the folders they leave empty), then the writes.
-///
-/// With `progress` the counts `(finished, total)` of the jobs are reported from the calling thread each time more of
-/// them are finished, and once at the start; nothing waits for a timer longer than 50 ms.
-pub fn apply(token: Token, index: &mut Index, progress: Option<&dyn Fn(usize, usize)>) -> Result<Applied, Stopped> {
+pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
+    apply_with_progress(token, index, None)
+}
+
+/// [`apply`] that reports how far it is: with `progress` the counts `(finished, total)` of the jobs are reported from
+/// the calling thread each time more of them are finished, and once at the start; nothing waits for a timer longer
+/// than 50 ms.
+pub fn apply_with_progress(
+    token: Token,
+    index: &mut Index,
+    progress: Option<&dyn Fn(usize, usize)>,
+) -> Result<Applied, Stopped> {
     let finished = AtomicUsize::new(0);
     let total = token.0.jobs.len();
     let last = AtomicUsize::new(usize::MAX);

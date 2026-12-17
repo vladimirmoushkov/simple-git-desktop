@@ -1087,19 +1087,22 @@ pub fn switch_branch_with_progress(
             });
         }
     };
-    let applied =
-        match worktree_writer::apply(token, &mut txn.index, progress.map(|_| &files_done as &dyn Fn(usize, usize))) {
-            Ok(applied) => applied,
-            Err(stopped) => {
-                take_back();
-                let error = if stopped.changed {
-                    halfway(stopped.cause)
-                } else {
-                    git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
-                };
-                return Err(stop(&mut hooks, error));
-            }
-        };
+    let applied = match worktree_writer::apply_with_progress(
+        token,
+        &mut txn.index,
+        progress.map(|_| &files_done as &dyn Fn(usize, usize)),
+    ) {
+        Ok(applied) => applied,
+        Err(stopped) => {
+            take_back();
+            let error = if stopped.changed {
+                halfway(stopped.cause)
+            } else {
+                git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
+            };
+            return Err(stop(&mut hooks, error));
+        }
+    };
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {

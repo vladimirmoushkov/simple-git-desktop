@@ -131,8 +131,27 @@ impl HeadLock {
         Ok(())
     }
 
+    /// HEAD becomes the commit `id` (detached): its 40 hex digits and a newline, as Git writes them; the reflog line is
+    /// appended when given. The same lock, the same rename and the same failures as [`HeadLock::write_symref`]; `HEAD`
+    /// is left as it was when any of them fails.
+    pub fn write_detached(mut self, id: Oid, entry: Option<LogEntry<'_>>) -> Result<()> {
+        self.replace(&format!("{id}\n"))?;
+        if let Some(entry) = entry {
+            self.log(&entry);
+        }
+        Ok(())
+    }
+
     /// Appends a reflog line without changing HEAD (the worktree Git runs in also logs the removal of a renamed branch).
     pub fn append_log(&self, entry: &LogEntry<'_>) {
         self.log(entry);
     }
+}
+
+/// For tests outside the crate: detaches the HEAD of the Git folder `admin` (a worktree's own folder, or the common
+/// one) at `new` with one reflog line, as `git checkout --detach` does.
+#[doc(hidden)]
+pub fn detach_head_for_tests(admin: &Path, old: Oid, new: Oid, who: &Ident, message: &str) -> Result<()> {
+    let lock = HeadLock::take_in(admin, "detach HEAD", true)?;
+    lock.write_detached(new, Some(LogEntry { old, new, who, message }))
 }

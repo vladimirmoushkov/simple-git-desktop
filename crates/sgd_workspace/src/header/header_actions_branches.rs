@@ -37,18 +37,35 @@ impl HeaderActions {
         let (git, location) = parts(&session);
         let subject = format!("Switching to {name}");
         let clock = self.clock(cx);
-        self.run_write(
+        // Files the built-in engine could not write as the branch has them are said beside the result: they show as
+        // changed. (Git prints such warnings itself and the status row keeps only its first line.)
+        let notes: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let (sink, switched) = (notes.clone(), name.clone());
+        let task = self.run_write(
             format!("Switching to {name}…"),
             Some(format!("Switched to {name}")),
             OperationOptions::UNCANCELLABLE_WRITE,
             move |handle| {
                 Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
-                    git.switch(&location, &name, Some(progress), cancel)
+                    *sink.lock().expect("the notes are not poisoned") =
+                        git.switch_noticing(&location, &name, Some(progress), cancel)?;
+                    Ok(())
                 })
             },
             None,
             cx,
-        )
+        );
+        cx.spawn(async move |this, cx| {
+            if task.await {
+                let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
+                if !notes.is_empty() {
+                    this.update(cx, |this, cx| {
+                        this.show_notice(&format!("Switched to {switched}. {}", notes.join(" ")), cx)
+                    })
+                    .ok();
+                }
+            }
+        })
         .detach();
     }
 

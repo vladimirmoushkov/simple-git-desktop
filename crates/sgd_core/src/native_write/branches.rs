@@ -87,6 +87,15 @@ fn symbolic_line(new_branch: &str) -> Vec<u8> {
     format!("{} ref:refs/heads/{new_branch} HEAD\n", super::commit::zero()).into_bytes()
 }
 
+/// What Git clears after it moves HEAD (`remove_branch_state`): the message and mode of a merge that was never
+/// committed, a squash message, the recorded resolutions' pointer and the `AUTO_MERGE` tree. `ORIG_HEAD`, `FETCH_HEAD`
+/// and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the move.
+pub(super) fn clear_branch_state(git_dir: &Path) {
+    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG", "AUTO_MERGE"] {
+        let _ = std::fs::remove_file(git_dir.join(name));
+    }
+}
+
 // ------------------------------------------------------------------------------------------ reference-transaction
 
 /// `prepared` for one ref update. A hook that refuses stops the operation (and gets `aborted`).
@@ -313,6 +322,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         return Err(error);
     }
     ended(&mut hooks, "committed", &line);
+    clear_branch_state(repo.path());
     let _ = hooks.run(
         "post-checkout",
         &[tip.to_string(), tip.to_string(), "1".into()],
@@ -884,12 +894,57 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     switch_branch_with_notices(git, location, name, cancel).map(|_| ())
 }
 
+/// A switch to the branch HEAD is on: nothing moves, but Git writes `checkout: moving from <name> to <name>` to the
+/// reflog of HEAD, announces the update, runs `post-checkout` and clears the merge state.
+fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, cancel: &Cancel) -> Result<()> {
+    const OP: &str = "switch branches";
+    let Some(tip) = head.commit() else {
+        clear_branch_state(repo.path());
+        return Ok(());
+    };
+    let who = committer(git, repo)?;
+    let mut hooks = HookSet::locate(git, repo);
+    hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
+    let lock = HeadLock::take(repo, OP)?;
+    lock.verify(head)?;
+    let line = symbolic_line(name);
+    prepared(&mut hooks, &line, cancel)?;
+    let message = format!("checkout: moving from {name} to {name}");
+    if let Err(error) = lock.write_symref(name, Some(LogEntry { old: tip, new: tip, who: &who, message: &message })) {
+        ended(&mut hooks, "aborted", &line);
+        return Err(error);
+    }
+    ended(&mut hooks, "committed", &line);
+    clear_branch_state(repo.path());
+    let _ = hooks.run(
+        "post-checkout",
+        &[tip.to_string(), tip.to_string(), "1".into()],
+        None,
+        &[],
+        Strength::Reports,
+        &Cancel::new(),
+    );
+    Ok(())
+}
+
 /// `git switch -- <name>`, returning the notices of files that could not be handled (as Git prints warnings and goes
 /// on): each names a file that was left as it is or as the old branch had it, and that shows as changed.
 pub fn switch_branch_with_notices(
     git: &Git,
     location: &RepositoryLocation,
     name: &str,
+    cancel: &Cancel,
+) -> Result<Vec<String>> {
+    switch_branch_with_progress(git, location, name, None, cancel)
+}
+
+/// As [`switch_branch_with_notices`]; with `progress` the files being written are reported as Git reports them
+/// ("Updating files", a percentage and counts, never cancellable: the move runs to its end once it has begun).
+pub fn switch_branch_with_progress(
+    git: &Git,
+    location: &RepositoryLocation,
+    name: &str,
+    progress: Option<&dyn Fn(crate::progress::Progress)>,
     cancel: &Cancel,
 ) -> Result<Vec<String>> {
     const OP: &str = "switch branches";
@@ -907,6 +962,9 @@ pub fn switch_branch_with_notices(
     let head = HeadState::read(&repo)?;
     if matches!(target, Target::Local { .. }) {
         if matches!(&head, HeadState::Branch { name: current, .. } if current == name) {
+            // Git says "Already on", and still writes the reflog entry, tells the hooks and clears what a finished
+            // switch clears
+            stay_on_branch(git, &repo, &head, name, cancel)?;
             return Ok(Vec::new());
         }
         let uses = branch_uses(&repo, name, false);
@@ -953,10 +1011,7 @@ pub fn switch_branch_with_notices(
     }
 
     // the move happens under the index lock, which is taken now, with the index read after it
-    let txn = match IndexTxn::begin(
-        &super::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write")),
-        OP,
-    ) {
+    let txn = match IndexTxn::begin(&super::resolved_folder(repo.path()), OP) {
         Ok(txn) => txn,
         Err(error) => return Err(stop(&mut hooks, error)),
     };
@@ -1019,7 +1074,24 @@ pub fn switch_branch_with_notices(
             ),
         )
     };
-    let applied = match worktree_writer::apply(token, &mut txn.index) {
+    let files_done = |done: usize, total: usize| {
+        if let Some(report) = progress {
+            report(crate::progress::Progress {
+                phase: "Updating files".to_string(),
+                percent: (total > 0).then(|| (done * 100 / total) as i32),
+                completed: Some(done as i64),
+                total: Some(total as i64),
+                can_cancel: false,
+                is_remote: false,
+                detail: None,
+            });
+        }
+    };
+    let applied = match worktree_writer::apply_with_progress(
+        token,
+        &mut txn.index,
+        progress.map(|_| &files_done as &dyn Fn(usize, usize)),
+    ) {
         Ok(applied) => applied,
         Err(stopped) => {
             take_back();
@@ -1065,6 +1137,7 @@ pub fn switch_branch_with_notices(
         return Err(stop(&mut hooks, moved_to(error.to_string())));
     }
     ended(&mut hooks, "committed", lines.last().expect("the HEAD line"));
+    clear_branch_state(&git_dir);
     let _ = hooks.run(
         "post-checkout",
         &[head.commit().unwrap_or(Oid::ZERO_SHA1).to_string(), target_id.to_string(), "1".into()],

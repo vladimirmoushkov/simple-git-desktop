@@ -78,6 +78,9 @@ pub struct Wording {
     pub keep_advice: &'static str,
     /// The last line after untracked files in the way.
     pub move_advice: &'static str,
+    /// What was going on, for the notice about a file that changed under the writer: "<file> changed while <this> and
+    /// was left as it is" ("the branch was being switched").
+    pub during: &'static str,
 }
 
 impl Wording {
@@ -85,6 +88,15 @@ impl Wording {
         verb: "checkout",
         keep_advice: "Please commit your changes or stash them before you switch branches.",
         move_advice: "Please move or remove them before you switch branches.",
+        during: "the branch was being switched",
+    };
+
+    /// Removing a worktree (`git worktree remove`).
+    pub const REMOVE_WORKTREE: Wording = Wording {
+        verb: "removal",
+        keep_advice: "Please commit your changes or stash them before you remove the worktree.",
+        move_advice: "Please move or remove them before you remove the worktree.",
+        during: "the worktree was being removed",
     };
 }
 
@@ -112,6 +124,8 @@ struct Found {
     staged_swap: Vec<String>,
     unreadable: Vec<String>,
     undecided: Vec<String>,
+    /// Staged changes the move would overwrite (Git lists them apart from `modified`).
+    staged: Vec<String>,
     /// Untracked folders (embedded repositories) the move would replace by a file: Git's "directories would lose
     /// untracked files in them".
     untracked_dirs: Vec<String>,
@@ -136,6 +150,7 @@ impl Found {
             && self.undecided.is_empty()
             && self.untracked_dirs.is_empty()
             && self.modified.is_empty()
+            && self.staged.is_empty()
             && self.untracked.is_empty()
     }
 
@@ -640,7 +655,6 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         .map_err(|reason| unsupported_error(operation.to_string(), format!("{reason}; nothing was changed")))?;
     // the checks that need no look at the disk
     checkout_guards::refuse_unmerged(index)?;
-    checkout_guards::refuse_staged_changes(index, changes)?;
     guards::refuse_attribute_files_naming_filters(repo, operation, changes)?;
     checkout_guards::refuse_submodule_removal(workdir, operation, changes)?;
 
@@ -656,6 +670,10 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         stale: &stale,
     };
     let mut found = Found::default();
+    // staged changes the move would overwrite: they are found here but refused together with the files changed in the
+    // working folder, as Git does (the loop below leaves these paths alone)
+    found.staged = checkout_guards::staged_conflicts(index, changes);
+    let staged_conflicts: HashSet<String> = found.staged.iter().cloned().collect();
     let removed: HashSet<&str> = changes
         .iter()
         .filter(|c| matches!(c.old, Some((_, mode)) if mode != GITLINK))
@@ -691,6 +709,9 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
 
     for change in changes {
         let path = change.path.as_str();
+        if staged_conflicts.contains(path) {
+            continue;
+        }
         // rule 3, first half: the index already has the target's entry
         let staged = checkout_guards::exact_entry(index, path).map(|entry| (entry.id, entry.mode));
         if change.new.is_some() && staged == change.new {
@@ -1131,6 +1152,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         jobs,
         prints,
         stale_temps: stale.into_iter().collect(),
+        during: request.wording.during,
     }))
 }
 
@@ -1198,8 +1220,14 @@ fn refusal(operation: &str, wording: &Wording, found: Found) -> anyhow::Error {
     if !reasons.is_empty() {
         return unsupported_error(operation.to_string(), format!("{}; nothing was changed", reasons.join("; ")));
     }
-    if !found.modified.is_empty() {
-        return checkout_guards::would_be_overwritten_with(&found.modified, wording.verb, wording.keep_advice);
+    if !found.modified.is_empty() || !found.staged.is_empty() {
+        // a list for the staged files and one for the changed ones, each in path order as Git's are
+        let (mut staged, mut modified) = (found.staged, found.modified);
+        for list in [&mut staged, &mut modified] {
+            list.sort();
+            list.dedup();
+        }
+        return checkout_guards::would_be_overwritten_lists(&[&staged, &modified], wording.verb, wording.keep_advice);
     }
     let mut untracked = found.untracked;
     untracked.sort();

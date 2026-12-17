@@ -520,6 +520,26 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
     let (ours, theirs) = (ids[ours].clone(), ids[theirs].clone());
     if verbose {
         println!("round {number}: {}", description.join(" | "));
+        for (label, at) in [
+            ("base", 0usize),
+            ("ours", if ours == ids[side_tip[0]] { side_tip[0] } else { side_tip[1] }),
+            ("theirs", if theirs == ids[side_tip[0]] { side_tip[0] } else { side_tip[1] }),
+        ] {
+            println!("  {label}:");
+            for (path, node) in &specs[at].tree {
+                match node {
+                    Node::Blob { bytes, exec } => {
+                        println!(
+                            "    {path}{} {:?}",
+                            if *exec { " (exec)" } else { "" },
+                            String::from_utf8_lossy(bytes)
+                        )
+                    }
+                    Node::Link(target) => println!("    {path} -> {target}"),
+                    Node::Gitlink(id) => println!("    {path} submodule {id}"),
+                }
+            }
+        }
     }
 
     let oracle = run_oracle(&dir, &ours, &theirs);
@@ -588,8 +608,12 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                     computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
                 ));
             }
+            let written = computed.write_tree(repo).unwrap().to_string();
             let mut index = computed.index;
             let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            if written != ours_tree {
+                return Err(format!("the engine's two tree writers differ: {written} and {ours_tree}"));
+            }
             if &ours_tree != tree {
                 return Err(format!("both merge cleanly to different trees: git {tree}, engine {ours_tree}"));
             }

@@ -16,29 +16,19 @@
       "owner": "lane C, T5d",
       "closedBy": null
     },
-    "views::submodules::a_moved_submodule_in_changes_shows_its_commits_and_stages_the_new_pointer": {
-      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
-      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
-      "closedBy": null
-    },
-    "views::submodules::f6_reaches_a_submodules_detail_on_its_primary_action": {
-      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
-      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
-      "closedBy": null
-    },
     "views::submodules::initialize_works_from_the_detail_the_row_and_the_keyboard": {
-      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
-      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
+      "gap": "native submodule writes are switched off until reviewed (UNREVIEWED_SUBMODULE_WRITES in sgd_core/src/submodule_update.rs): Initialize and Update all refuse with 'not built into Simple Git Desktop yet'",
+      "owner": "owner's review of the submodule writes (lane D's submodule_clone/submodule_native); core.worktree no longer blocks it",
       "closedBy": null
     },
     "views::submodules::the_list_shows_rows_by_attention_and_the_detail_follows_the_selection": {
-      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
-      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
+      "gap": "the native status answers with submodule_content=true, so the submodule scan is skipped (sgd_workspace submodule_scan.rs:151) and the list row shows '1 changed inside' (the flag) where the count is 2; a core.worktree repository counts 2 correctly (checked: Git::count_changes_inside, 8 threads). Fix options: scan the submodules the status flags even when submodule_content is true, or let the native status leave submodule content out as the command route does",
+      "owner": "lane B follow-up, needs a decision (sgd_workspace scan or native status)",
       "closedBy": null
     },
     "views::submodules::update_all_asks_first_and_the_menu_lists_the_submodule_commands": {
-      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
-      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
+      "gap": "native submodule writes are switched off until reviewed (UNREVIEWED_SUBMODULE_WRITES in sgd_core/src/submodule_update.rs): Initialize and Update all refuse with 'not built into Simple Git Desktop yet'",
+      "owner": "owner's review of the submodule writes (lane D's submodule_clone/submodule_native); core.worktree no longer blocks it",
       "closedBy": null
     },
     "views::changes::primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message": {

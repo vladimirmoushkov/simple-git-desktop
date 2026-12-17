@@ -134,6 +134,10 @@ impl Git {
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before stashing."), 1));
             }
+            if self.is_native() {
+                let message = message.map(str::trim).filter(|m| !m.is_empty());
+                return crate::native_stash_push::push(self, location, message, include_untracked, cancel);
+            }
             let before = self.stash_tip(&directory)?;
             let mut args: Vec<String> = vec!["stash".into(), "push".into()];
             if include_untracked {

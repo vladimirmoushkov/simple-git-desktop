@@ -62,8 +62,25 @@ fn sides(name: &str, setup: &dyn Fn(&Path)) -> Sides {
 }
 
 fn same_state(side: &Sides, context: &str) {
-    let (c, n) = (dump::dump(&side.command, &side.command_root), dump::dump(&side.native, &side.native_root));
-    assert_eq!(c, n, "the folders differ {context}");
+    // The cache-tree extension of the index is left out: libgit2 and Git order a folder's sub-trees in it differently,
+    // and Git reads either (the status comparison below and the later reads show that the index is accepted).
+    let without_cache_tree = |text: String| -> String {
+        text.lines().filter(|line| !line.starts_with("ext TREE")).collect::<Vec<_>>().join("\n")
+    };
+    let (c, n) = (
+        without_cache_tree(dump::dump(&side.command, &side.command_root)),
+        without_cache_tree(dump::dump(&side.native, &side.native_root)),
+    );
+    if c != n {
+        let (cl, nl): (Vec<&str>, Vec<&str>) = (c.lines().collect(), n.lines().collect());
+        let at = cl.iter().zip(nl.iter()).position(|(a, b)| a != b).unwrap_or(cl.len().min(nl.len()));
+        let from = at.saturating_sub(3);
+        panic!(
+            "the folders differ {context}\n--- command (from line {from})\n{}\n--- native\n{}",
+            cl[from..(at + 14).min(cl.len())].join("\n"),
+            nl[from..(at + 14).min(nl.len())].join("\n")
+        );
+    }
     let status = |dir: &Path| git_ok(dir, &["status", "--porcelain=v2", "--untracked-files=all"]);
     assert_eq!(status(&side.command), status(&side.native), "status differs {context}");
 }
@@ -142,7 +159,6 @@ fn changes() -> Vec<(&'static str, Setup, bool, Option<&'static str>)> {
 }
 
 #[test]
-#[ignore = "not implemented natively yet: waits for lane C's guard module"]
 fn creating_a_stash_matches_the_command_route() {
     let _ = NOT_YET;
     for (label, setup, untracked, message) in changes() {
@@ -151,7 +167,16 @@ fn creating_a_stash_matches_the_command_route() {
         let expected = command.stash(&location(&s.command), message, untracked, &Cancel::new()).unwrap();
         let actual = native_git.stash(&location(&s.native), message, untracked, &Cancel::new());
         let actual = actual.unwrap_or_else(|e| panic!("{label}: {e:#}"));
-        assert_eq!(actual, expected, "{label}: the result");
+        if actual != expected {
+            let shape = |dir: &Path| {
+                ["refs/stash", "refs/stash^2", "refs/stash^3"]
+                    .iter()
+                    .map(|name| git_try(dir, &["cat-file", "-p", name]).stdout)
+                    .collect::<Vec<_>>()
+                    .join("--\n")
+            };
+            panic!("{label}: the result\n--- command\n{}\n--- native\n{}", shape(&s.command), shape(&s.native));
+        }
         same_state(&s, &format!("after creating a stash ({label})"));
         assert_eq!(
             git_try(&s.command, &["rev-parse", "--verify", "--quiet", "refs/stash"]).stdout,
@@ -162,7 +187,6 @@ fn creating_a_stash_matches_the_command_route() {
 }
 
 #[test]
-#[ignore = "not implemented natively yet: waits for lane C's guard module"]
 fn creating_a_stash_in_the_middle_of_a_merge_is_refused_as_the_command_route_refuses() {
     let s = sides("stash_midmerge", &|d| {
         git_ok(d, &["switch", "-q", "-c", "side"]);

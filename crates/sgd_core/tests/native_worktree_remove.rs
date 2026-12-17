@@ -407,14 +407,12 @@ fn a_junction_inside_a_worktree_is_removed_as_a_link_and_what_it_points_to_is_ke
     std::fs::create_dir_all(outside.join("deep")).unwrap();
     std::fs::write(outside.join("keep.txt"), "keep\n").unwrap();
     std::fs::write(outside.join("deep/keep2.txt"), "keep\n").unwrap();
-    // an ignored junction: the status of this engine does not read through it, so a removal without force is refused
-    // (nothing changed); forced, the junction goes as a link
+    // an ignored junction (`ign/` in the rules): the status of this engine does not read through it, and a removal
+    // without force takes it out as a link, never followed. A junction that holds `node_modules` must not block the
+    // removal for ever.
     junction(&s.native_root.join("wts/ignored/ign"), &outside);
     junction(&s.native_root.join("wts/forced/jn"), &outside);
-    let outcome = native_side(&s, "wts/ignored", 0);
-    assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
-    assert!(s.native_root.join("wts/ignored/ign").exists() && outside.join("keep.txt").exists());
-    assert_eq!(native_side(&s, "wts/ignored", 1), Outcome::Done);
+    assert_eq!(native_side(&s, "wts/ignored", 0), Outcome::Done);
     assert_eq!(std::fs::read_to_string(outside.join("keep.txt")).unwrap(), "keep\n");
     assert!(outside.join("deep/keep2.txt").exists());
     assert!(!s.native_root.join("wts/ignored").exists());
@@ -468,6 +466,7 @@ fn steps(force: u8) -> Vec<&'static str> {
         vec![
             "worktree-remove:checked",
             "worktree-remove:proved",
+            "worktree-remove:ignored-gone",
             "worktree:removals",
             "worktree:writes",
             "worktree-remove:files-gone",
@@ -611,17 +610,24 @@ fn what_the_person_writes_during_the_removal_is_never_deleted() {
     assert!(!wt.exists());
 }
 
-/// Git does not look for untracked files when `status.showUntrackedFiles` is `no`, and deletes them. This engine
-/// refuses instead (nothing changed), because it cannot tell what the person would lose.
+/// Git does not look for untracked files when `status.showUntrackedFiles` is `no`, and deletes them. This engine looks
+/// at every file of the folder itself: it refuses when there is one that no rule ignores (nothing changed), and
+/// removes a worktree that has none, whatever the setting.
 #[test]
-fn hidden_untracked_files_are_not_deleted_silently() {
-    let s = sides("rm_show_no", &["wts/one"]);
+fn hidden_untracked_files_are_not_deleted_silently_and_a_clean_worktree_is_still_removed() {
+    let s = sides("rm_show_no", &["wts/one", "wts/clean"]);
     both(&s, |root| append(root, "wts/one/u.txt", "untracked\n"));
     git_ok(&s.native, &["config", "status.showUntrackedFiles", "no"]);
     let outcome = native_side(&s, "wts/one", 0);
-    assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+    let Outcome::Failed(128, text) = &outcome else { panic!("{outcome:?}") };
+    assert!(text.contains("contains modified or untracked files"), "{text}");
     assert_eq!(std::fs::read_to_string(s.native_root.join("wts/one/u.txt")).unwrap(), "untracked\n");
     assert!(s.native.join(".git/worktrees/one").exists());
+    assert!(s.native_root.join("wts/one/a.txt").exists(), "nothing was changed");
+    // a clean worktree, and one with only ignored files, go
+    both(&s, |root| append(root, "wts/clean/ign/f.txt", "ignored\n"));
+    assert_eq!(native_side(&s, "wts/clean", 0), Outcome::Done);
+    assert!(!s.native_root.join("wts/clean").exists());
 }
 
 #[cfg(windows)]
@@ -661,4 +667,275 @@ fn a_read_only_file_goes_with_the_worktree() {
     });
     assert_eq!(remove_both(&s, "wts/one", 0, "read-only tracked files"), Outcome::Done);
     assert_eq!(remove_both(&s, "wts/ignoredro", 0, "read-only ignored file"), Outcome::Done);
+}
+
+// ------------------------------------------------------------------------------- after a stop (review R1)
+
+/// What Git says about `folder` of the git side, and what this engine says about `folder` of the native side, for the
+/// two worktrees in the same state; and that nothing the person made is gone.
+fn same_refusal(s: &Sides, folder: &str, label: &str, kept: &[&str]) {
+    let expected = git_side(s, folder, 0);
+    let actual = native_side(s, folder, 0);
+    let Outcome::Failed(128, git_text) = &expected else { panic!("{label}: Git did not refuse: {expected:?}") };
+    let Outcome::Failed(128, our_text) = &actual else { panic!("{label}: this engine did not refuse: {actual:?}") };
+    assert!(
+        git_text.contains("contains modified or untracked files")
+            && our_text.contains("contains modified or untracked files"),
+        "{label}: {git_text} | {our_text}"
+    );
+    for path in kept {
+        assert!(s.native_root.join(folder).join(path).exists(), "{label}: {path} of the person was deleted");
+    }
+    assert!(
+        s.native.join(".git/worktrees").join(Path::new(folder).file_name().unwrap()).exists(),
+        "{label}: registration gone"
+    );
+}
+
+/// An ignored build file held open by another program stops the removal in its first part (the ignored files). The
+/// committed files are all still there, so nothing is left behind that would excuse a later removal from its checks.
+#[cfg(windows)]
+fn stop_on_a_held_ignored_file(s: &Sides, folder: &str) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(s.native_root.join(folder).join("ign/out.bin"))
+        .unwrap();
+    let outcome = native_side(s, folder, 0);
+    assert!(matches!(outcome, Outcome::Partial(_)), "the first removal must stop on the held file: {outcome:?}");
+    held
+}
+
+/// R1 of the review, the three cases it ran: a removal that stopped for an ordinary reason must not excuse the next
+/// one from Git's checks. After the stop the person restores their files and goes on working in the worktree.
+#[cfg(windows)]
+#[test]
+fn a_removal_that_stopped_on_a_held_file_does_not_make_the_next_one_delete_what_git_refuses_to_delete() {
+    // (1) a file that an exclude rule hid is no longer hidden
+    let s = sides("rm_r1_exclude", &["wts/one"]);
+    for repo in [&s.git, &s.native] {
+        append(repo, ".git/info/exclude", "notes.local\n");
+    }
+    both(&s, |root| {
+        append(root, "wts/one/notes.local", "my notes\n");
+        append(root, "wts/one/ign/out.bin", "built\n");
+    });
+    let held = stop_on_a_held_ignored_file(&s, "wts/one");
+    drop(held);
+    git_ok(&s.native_root.join("wts/one"), &["checkout", "--", "."]);
+    for repo in [&s.git, &s.native] {
+        std::fs::write(repo.join(".git/info/exclude"), "").unwrap();
+    }
+    same_refusal(&s, "wts/one", "an exclude rule that is gone", &["notes.local"]);
+
+    // (2) a file of the ignored folder that the person staged with `git add -f`
+    let s = sides("rm_r1_add_f", &["wts/one"]);
+    both(&s, |root| append(root, "wts/one/ign/out.bin", "built\n"));
+    let held = stop_on_a_held_ignored_file(&s, "wts/one");
+    drop(held);
+    both(&s, |root| append(root, "wts/one/ign/new.txt", "staged work\n"));
+    for root in [&s.git_root, &s.native_root] {
+        git_ok(&root.join("wts/one"), &["add", "-f", "ign/new.txt"]);
+    }
+    same_refusal(&s, "wts/one", "git add -f", &["ign/new.txt"]);
+
+    // (3) `build/` leaves `.gitignore` and the person keeps notes there
+    let s = sides("rm_r1_gitignore", &["wts/one"]);
+    for root in [&s.git_root, &s.native_root] {
+        let wt = root.join("wts/one");
+        append(&wt, ".gitignore", "build/\n");
+        git_dated_ok(&wt, T0 + 3, &["commit", "-qam", "ignore build"]);
+        append(&wt, "build/out.bin", "built\n");
+    }
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(s.native_root.join("wts/one/build/out.bin"))
+            .unwrap();
+        let outcome = native_side(&s, "wts/one", 0);
+        assert!(matches!(outcome, Outcome::Partial(_)), "{outcome:?}");
+        drop(held);
+    }
+    git_ok(&s.native_root.join("wts/one"), &["checkout", "--", "."]);
+    for root in [&s.git_root, &s.native_root] {
+        let wt = root.join("wts/one");
+        let text = std::fs::read_to_string(wt.join(".gitignore")).unwrap().replace("build/\n", "");
+        std::fs::write(wt.join(".gitignore"), text).unwrap();
+        git_dated_ok(&wt, T0 + 4, &["commit", "-qam", "build is not ignored any more"]);
+        append(&wt, "build/notes.txt", "a week of notes\n");
+    }
+    same_refusal(&s, "wts/one", "build/ left .gitignore", &["build/notes.txt"]);
+}
+
+/// The same three, after a stop in the second part (the committed files started to go). The marker is there then; it
+/// holds only while HEAD and the index are what they were.
+#[test]
+fn a_marker_does_not_excuse_a_worktree_that_was_changed_after_the_stop() {
+    for variant in ["restored-and-untracked", "git-add-f", "committed-and-untracked", "restored-then-staged-change"] {
+        let s = sides(&format!("rm_r1_marker_{variant}"), &["wts/one"]);
+        let wt = s.native_root.join("wts/one");
+        sgd_core::native_write::set_failpoint(Some(Box::new(|at| {
+            (at == "worktree-remove:files-gone").then_some(false)
+        })));
+        let first = native_side(&s, "wts/one", 0);
+        sgd_core::native_write::set_failpoint(None);
+        assert!(matches!(first, Outcome::Partial(_)), "{variant}: {first:?}");
+        assert!(s.native.join(".git/worktrees/one/sgd-removing").exists(), "{variant}: the marker");
+        assert!(!wt.join("a.txt").exists(), "{variant}: the committed files are gone");
+        // the person restores the files and goes on; Git's side is in the same state
+        git_ok(&wt, &["checkout", "--", "."]);
+        git_ok(&wt, &["status", "--short"]);
+        let kept: &[&str] = match variant {
+            "restored-and-untracked" => {
+                both(&s, |root| append(root, "wts/one/notes.local", "my notes\n"));
+                &["notes.local"]
+            }
+            "git-add-f" => {
+                for root in [&s.git_root, &s.native_root] {
+                    append(root, "wts/one/ign/new.txt", "staged work\n");
+                    git_ok(&root.join("wts/one"), &["add", "-f", "ign/new.txt"]);
+                }
+                &["ign/new.txt"]
+            }
+            "committed-and-untracked" => {
+                for root in [&s.git_root, &s.native_root] {
+                    let wt = root.join("wts/one");
+                    append(&wt, "a.txt", "more\n");
+                    git_dated_ok(&wt, T0 + 5, &["commit", "-qam", "more"]);
+                    append(&wt, "notes.local", "my notes\n");
+                }
+                &["notes.local"]
+            }
+            _ => {
+                for root in [&s.git_root, &s.native_root] {
+                    let wt = root.join("wts/one");
+                    append(&wt, "a.txt", "an edit\n");
+                    git_ok(&wt, &["add", "a.txt"]);
+                }
+                &["a.txt"]
+            }
+        };
+        let git_outcome = git_side(&s, "wts/one", 0);
+        let ours = native_side(&s, "wts/one", 0);
+        assert!(matches!(git_outcome, Outcome::Failed(128, _)), "{variant}: Git: {git_outcome:?}");
+        assert!(matches!(ours, Outcome::Failed(128, _) | Outcome::Partial(_)), "{variant}: ours: {ours:?}");
+        for path in kept {
+            assert!(wt.join(path).exists(), "{variant}: {path} of the person was deleted");
+        }
+        assert!(s.native.join(".git/worktrees/one").exists(), "{variant}: the registration is gone");
+    }
+}
+
+/// With the marker still current (HEAD and the index as the stop left them), the second removal finishes without the
+/// whole check, and still never deletes a file that no rule ignores.
+#[test]
+fn a_current_marker_lets_the_second_removal_finish_but_not_delete_a_new_file() {
+    let s = sides("rm_r1_marker_current", &["wts/one"]);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:files-gone").then_some(false))));
+    assert!(matches!(native_side(&s, "wts/one", 0), Outcome::Partial(_)));
+    sgd_core::native_write::set_failpoint(None);
+    both(&s, |root| append(root, "wts/one/late.txt", "late\n"));
+    let outcome = native_side(&s, "wts/one", 0);
+    let Outcome::Failed(128, text) = &outcome else { panic!("{outcome:?}") };
+    assert!(text.contains("late.txt"), "{text}");
+    assert_eq!(std::fs::read_to_string(s.native_root.join("wts/one/late.txt")).unwrap(), "late\n");
+    std::fs::remove_file(s.native_root.join("wts/one/late.txt")).unwrap();
+    assert_eq!(native_side(&s, "wts/one", 0), Outcome::Done);
+    assert!(!s.native_root.join("wts/one").exists());
+}
+
+// ------------------------------------------------------------------------------------ the smaller findings
+
+/// R3: a `locked` file that cannot be read is not "not locked": Git dies, so does this engine, and nothing changes.
+#[test]
+fn a_lock_file_that_cannot_be_read_stops_remove_move_lock_and_unlock() {
+    let s = sides("rm_r3_locked", &["wts/one"]);
+    let git = native();
+    let location = location(&s.native);
+    let worktree = worktree_of(&git, &s.native, &s.native_root.join("wts/one"));
+    std::fs::create_dir_all(s.native.join(".git/worktrees/one/locked")).unwrap();
+    let before = dump(&s.native, &s.native_root);
+    let moved = s.native_root.join("wts/moved");
+    let errors = [
+        ("remove", git.remove_worktree_with(&location, &worktree, 0)),
+        ("move", git.move_worktree(&location, &worktree, &moved)),
+        ("lock", git.lock_worktree(&location, &worktree, None)),
+        ("unlock", git.unlock_worktree(&location, &worktree)),
+    ];
+    for (what, result) in errors {
+        let error = result.expect_err(what);
+        let text = format!("{error:#}");
+        assert!(text.contains("failed to read '.git/worktrees/one/locked'"), "{what}: {text}");
+    }
+    assert_eq!(dump(&s.native, &s.native_root), before, "something changed");
+    assert!(s.native_root.join("wts/one/a.txt").exists());
+}
+
+/// R5: a listing of the folder that fails at the end is a partial error, and `.git` stays, so that the folder still
+/// points to its registration.
+#[cfg(windows)]
+#[test]
+fn a_folder_that_cannot_be_listed_at_the_end_keeps_its_git_file() {
+    let s = sides("rm_r5_listing", &["wts/one"]);
+    let wt = s.native_root.join("wts/one");
+    let folder = wt.display().to_string().replace('/', "\\");
+    let deny = {
+        let folder = folder.clone();
+        move |on: bool| {
+            let args: Vec<String> = if on {
+                vec![folder.clone(), "/deny".into(), "*S-1-1-0:(RD)".into()]
+            } else {
+                vec![folder.clone(), "/remove:d".into(), "*S-1-1-0".into()]
+            };
+            let status =
+                std::process::Command::new("icacls").args(args).stdout(std::process::Stdio::null()).status().unwrap();
+            assert!(status.success());
+        }
+    };
+    let on = deny.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree-remove:leftovers-gone" {
+            on(true);
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    deny(false);
+    let Outcome::Partial(text) = &outcome else { panic!("{outcome:?}") };
+    assert!(text.contains("could not be listed"), "{text}");
+    assert!(wt.join(".git").exists(), "the .git file went although the folder could not be listed");
+    assert!(s.native.join(".git/worktrees/one").exists());
+    assert_eq!(native_side(&s, "wts/one", 0), Outcome::Done);
+}
+
+/// Difference 5: a worktree asked for under another spelling of the same folder (case only) is found and removed.
+#[cfg(windows)]
+#[test]
+fn a_worktree_asked_for_with_other_letter_case_in_its_folder_name_is_removed() {
+    let s = sides("rm_case_folder", &["wts/One"]);
+    let git = native();
+    let location = location(&s.native);
+    let mut worktree = worktree_of(&git, &s.native, &s.native_root.join("wts/One"));
+    worktree.path = PathBuf::from(
+        worktree.path.display().to_string().replace("wts/One", "wts/oNE").replace("wts\\One", "wts\\oNE"),
+    );
+    git.remove_worktree_with(&location, &worktree, 0).expect("removed under another spelling");
+    assert!(!s.native_root.join("wts/One").exists());
+    assert!(!s.native.join(".git/worktrees/One").exists());
+}
+
+/// R7: what the person reads for a removal names the removal.
+#[test]
+fn the_messages_of_a_removal_that_stopped_name_the_removal() {
+    let s = sides("rm_r7_words", &["wts/one"]);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:files-gone").then_some(false))));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    let Outcome::Partial(text) = &outcome else { panic!("{outcome:?}") };
+    assert!(!text.contains("remove a worktree stopped"), "{text}");
+    assert!(text.starts_with("The removal of the worktree stopped halfway."), "{text}");
 }

@@ -127,9 +127,20 @@ pub(crate) fn find<'a>(ctx: &Context, all: &'a [Registered], arg: &str) -> Optio
     all.iter().find(|r| same_place(&real_text(Path::new(&r.path)), &wanted, ctx.ignorecase))
 }
 
-pub(crate) fn lock_reason(admin: &Path) -> Option<String> {
-    let bytes = std::fs::read(admin.join("locked")).ok()?;
-    Some(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string())
+/// Why the worktree is locked: `None` when it is not (the `locked` file is not there). A file that is there and cannot
+/// be read is not "not locked": Git dies there (`failed to read '…/locked'`), and so does this.
+pub(crate) fn lock_reason(admin: &Path) -> Result<Option<String>> {
+    let file = admin.join("locked");
+    match std::fs::read(&file) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            let id = admin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let in_git = admin.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == ".git");
+            let shown = if in_git { format!(".git/worktrees/{id}/locked") } else { real_text(&file) };
+            Err(git_error(format!("fatal: failed to read '{shown}': {}", clean_os(&error)), 128))
+        }
+    }
 }
 
 /// Git's `check_candidate_path`, after "already exists": `path` is the folder of a registered worktree (whose folder is
@@ -139,7 +150,7 @@ fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command
     if known.main {
         return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
     }
-    Err(match lock_reason(&known.admin) {
+    Err(match lock_reason(&known.admin)? {
         Some(_) => git_error(
             format!(
                 "fatal: '{path_text}' is a missing but locked worktree;\nuse '{command} -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear"
@@ -176,7 +187,7 @@ pub(crate) fn lock(git: &Git, location: &RepositoryLocation, worktree: &Worktree
     if found.main {
         return Err(git_error("fatal: The main working tree cannot be locked or unlocked", 128));
     }
-    if let Some(existing) = lock_reason(&found.admin) {
+    if let Some(existing) = lock_reason(&found.admin)? {
         return Err(lock_error_text("is already locked", &arg, &existing));
     }
     let content = reason.map(|r| format!("{r}\n")).unwrap_or_default();
@@ -193,7 +204,7 @@ pub(crate) fn unlock(git: &Git, location: &RepositoryLocation, worktree: &Worktr
     if found.main {
         return Err(git_error("fatal: The main working tree cannot be locked or unlocked", 128));
     }
-    if lock_reason(&found.admin).is_none() {
+    if lock_reason(&found.admin)?.is_none() {
         return Err(git_error(format!("fatal: '{arg}' is not locked"), 128));
     }
     std::fs::remove_file(found.admin.join("locked")).map_err(|e| io_fatal(&e))
@@ -247,7 +258,7 @@ pub(crate) fn relocate(
             128,
         ));
     }
-    if let Some(reason) = lock_reason(&found.admin) {
+    if let Some(reason) = lock_reason(&found.admin)? {
         let tail = if reason.is_empty() {
             "cannot move a locked working tree;\nuse 'move -f -f' to override or unlock first".to_string()
         } else {

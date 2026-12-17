@@ -104,6 +104,7 @@ fn worktree_of(git: &sgd_core::Git, repo: &Path, path: &Path) -> Worktree {
         lock_reason: None,
         is_prunable: false,
         prune_reason: None,
+        removal_pending: false,
     })
 }
 
@@ -1137,8 +1138,15 @@ fn a_file_edited_after_a_stop_is_refused_in_gits_words_when_the_marker_is_truste
 #[cfg(windows)]
 #[test]
 fn the_worktree_folder_swapped_for_a_junction_near_the_end_is_not_deleted_through() {
-    for at in ["worktree-remove:files-gone", "worktree-remove:leftovers-gone"] {
-        let s = sides(&format!("rm_f1_{}", at.replace(':', "_")), &["wts/one"]);
+    // a junction, and a plain folder made under the name (it could carry the times of the first one: the identity the
+    // system gives a file is what tells them apart)
+    for (at, as_junction) in [
+        ("worktree-remove:files-gone", true),
+        ("worktree-remove:leftovers-gone", true),
+        ("worktree-remove:files-gone", false),
+        ("worktree-remove:leftovers-gone", false),
+    ] {
+        let s = sides(&format!("rm_f1_{}_{as_junction}", at.replace(':', "_")), &["wts/one"]);
         let wt = s.native_root.join("wts/one");
         let outside = s.native_root.join("elsewhere");
         std::fs::create_dir_all(outside.join("sub/deep")).unwrap();
@@ -1149,15 +1157,21 @@ fn the_worktree_folder_swapped_for_a_junction_near_the_end_is_not_deleted_throug
             if name == at {
                 // the worktree folder is moved away and a junction to another folder takes its name
                 std::fs::rename(&wt2, &aside2).unwrap();
-                junction(&wt2, &outside2);
+                if as_junction {
+                    junction(&wt2, &outside2);
+                } else {
+                    std::fs::create_dir_all(wt2.join("sub/deep")).unwrap();
+                    std::fs::write(wt2.join(".git"), "gitdir: somewhere else\n").unwrap();
+                }
             }
             None
         })));
         let outcome = native_side(&s, "wts/one", 0);
         sgd_core::native_write::set_failpoint(None);
         assert!(matches!(outcome, Outcome::Partial(_)), "{at}: {outcome:?}");
-        assert_eq!(std::fs::read_to_string(outside.join(".git")).unwrap(), "gitdir: somewhere else\n", "{at}");
-        assert!(outside.join("sub/deep").is_dir(), "{at}: an empty folder outside the worktree was removed");
+        let other = if as_junction { &outside } else { &wt };
+        assert_eq!(std::fs::read_to_string(other.join(".git")).unwrap(), "gitdir: somewhere else\n", "{at}");
+        assert!(other.join("sub/deep").is_dir(), "{at}: an empty folder outside the worktree was removed");
         assert!(s.native.join(".git/worktrees/one").exists(), "{at}: the registration is gone");
     }
 }

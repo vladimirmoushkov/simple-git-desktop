@@ -266,6 +266,7 @@ fn tree(path: &str, main: bool, bare: bool, locked: bool, prunable: bool) -> Wor
         lock_reason: locked.then(|| "why".to_string()),
         is_prunable: prunable,
         prune_reason: prunable.then(|| "gone".to_string()),
+        removal_pending: false,
     }
 }
 

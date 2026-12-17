@@ -615,6 +615,7 @@ mod tests {
             lock_reason: None,
             is_prunable: false,
             prune_reason: None,
+            removal_pending: false,
         };
         let dialog = f.cx.new(|_| sgd_workspace::header::MoveWorktreeDialog::new(tree));
         let service = f.service.clone();

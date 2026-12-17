@@ -579,6 +579,10 @@ fn the_post_index_change_hook_runs_as_after_git_add() {
         std::fs::create_dir_all(&hooks).unwrap();
         std::fs::write(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
         write(d, "a.txt", "a edited\n");
+        // Ten seconds old, so that the entry is never racily clean, whatever the load: Git re-adds a racy entry (and
+        // runs the hook again) where the engine finds nothing to do (see the test below).
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(d.join("a.txt")).unwrap().set_modified(old).unwrap();
     });
     let ran = |d: &Path| std::fs::read_to_string(git_dir(d).join("hook-ran")).unwrap_or_default();
     let (changes, before) = (rig.changes(&["a.txt"]), ran(&rig.pair.native));
@@ -595,4 +599,32 @@ fn the_post_index_change_hook_runs_as_after_git_add() {
         format!("after the second: git {:?} native {:?}", ran(&rig.pair.git), ran(&rig.pair.native)),
     );
     assert_eq!(ran(&rig.pair.git), ran(&rig.pair.native), "the hook ran differently");
+}
+
+/// A known difference, kept in view: staging a file again whose entry is racily clean (the file is not older than the
+/// index) makes `git add` treat the entry as modified (`CE_MATCH_RACY_IS_DIRTY`), so Git rewrites the index and runs
+/// `post-index-change` once more, where the engine finds nothing to do. What is staged and the index's content stay
+/// equal (the stage below compares them). The file is dated in the future, so that the entry is racy whatever the load.
+#[test]
+fn staging_a_racily_clean_entry_again_runs_gits_hook_once_more() {
+    let rig = Rig::based("sc_hook_racy");
+    rig.both(|d| {
+        let hooks = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
+        write(d, "a.txt", "a edited\n");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(d.join("a.txt")).unwrap().set_modified(later).unwrap();
+    });
+    let ran = |d: &Path| std::fs::read_to_string(git_dir(d).join("hook-ran")).unwrap_or_default();
+    let changes = rig.changes(&["a.txt"]);
+    let (_, native) = rig.run_stage(&changes);
+    assert_eq!(native, Outcome::Done);
+    assert_eq!((ran(&rig.pair.git), ran(&rig.pair.native)), ("0 0\n".to_string(), "0 0\n".to_string()));
+    // Counted before `assert_same_state`, whose `update-index` runs the hook in both copies.
+    let (git, native) = rig.run_stage(&changes);
+    assert_eq!((git, native), (Outcome::Done, Outcome::Done));
+    assert_eq!(ran(&rig.pair.git), "0 0\n0 0\n", "Git rewrites a racy entry's index again");
+    assert_eq!(ran(&rig.pair.native), "0 0\n", "the engine has nothing to do");
+    assert_same_state(&rig.pair, "the second time");
 }

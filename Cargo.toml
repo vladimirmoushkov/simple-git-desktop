@@ -1,10 +1,9 @@
-# Simple Git Desktop on GPUI: proof of concept (read-only), measured against the Avalonia app.
+# Simple Git Desktop 1.0, the Rust and GPUI edition (docs/RUST.md).
 #
-# Pins: GPUI and Zed's crates move together. ZED_REV is a Zed commit whose own Cargo.toml pins GPUI at GPUI_REV, so
-# the build holds exactly one GPUI (`cargo tree -i gpui` shows one source). Zed's `[patch.crates-io]` is copied below
-# because Cargo applies only the root workspace's patches. Cargo.lock was seeded from Zed's lockfile at ZED_REV.
+# GPUI is the only UI dependency: the app draws its own controls (crates/sgd_app/src/controls) and no longer uses Zed's
+# `ui`, `theme`, `icons` or `menu` crates. Cargo.lock was seeded from Zed's lockfile at 1ca4abb3 (2026-12-09), the Zed
+# commit that pinned this GPUI.
 #   GPUI_REV = 72729192efec27c9f1072f5fba3c272dc38ee2fa
-#   ZED_REV  = 1ca4abb38f24eff690db1e896ed4df6d9ffd041d (2026-12-09)
 
 [workspace]
 resolver = "3"
@@ -24,11 +23,6 @@ sgd_workspace = { path = "crates/sgd_workspace" }
 
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", features = ["font-kit", "wayland", "x11"] }
-
-ui = { git = "https://github.com/zed-industries/zed", rev = "1ca4abb38f24eff690db1e896ed4df6d9ffd041d" }
-theme = { git = "https://github.com/zed-industries/zed", rev = "1ca4abb38f24eff690db1e896ed4df6d9ffd041d" }
-icons = { git = "https://github.com/zed-industries/zed", rev = "1ca4abb38f24eff690db1e896ed4df6d9ffd041d" }
-menu = { git = "https://github.com/zed-industries/zed", rev = "1ca4abb38f24eff690db1e896ed4df6d9ffd041d" }
 
 tree-sitter = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
 tree-sitter-c = "0.24"
@@ -116,7 +110,6 @@ tree-sitter-embedded-template = "0.25"
 tree-sitter-elisp = "1.7"
 
 anyhow = "1"
-# Zed's `ui` uses `chrono::Local`, which needs `clock`; Zed's workspace enables it elsewhere.
 chrono = { version = "0.4", features = ["clock"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -126,7 +119,7 @@ tempfile = "3"
 git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
 
 [patch.crates-io]
-# Copied from Zed's Cargo.toml at ZED_REV (livekit, libwebrtc, webrtc-sys, notify and crash-context left out: not used here).
+# Copied from Zed's Cargo.toml at 1ca4abb3 (livekit, libwebrtc, webrtc-sys, notify and crash-context left out: not used here).
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
 windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
@@ -143,7 +136,6 @@ debug = "limited"
 [profile.dev.package]
 gpui_macros = { opt-level = 3 }
 derive_refineable = { opt-level = 3 }
-ui_macros = { opt-level = 3 }
 quote = { opt-level = 3 }
 syn = { opt-level = 3 }
 proc-macro2 = { opt-level = 3 }

@@ -236,15 +236,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "approx"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "arbitrary"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -743,12 +734,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
-name = "by_address"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
-
-[[package]]
 name = "bytemuck"
 version = "1.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -893,7 +878,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -995,16 +979,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "collections"
-version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=1ca4abb38f24eff690db1e896ed4df6d9ffd041d#1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
-dependencies = [
- "gpui_util",
- "indexmap",
- "rustc-hash 2.1.3",
-]
-
-[[package]]
 name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1024,19 +998,6 @@ checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "component"
-version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=1ca4abb38f24eff690db1e896ed4df6d9ffd041d#1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
-dependencies = [
- "collections",
- "gpui",
- "inventory",
- "parking_lot",
- "strum",
- "theme",
 ]
 
 [[package]]
@@ -1467,32 +1428,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "documented"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c278cf01d971a2ce2e4a97f2af1c13706e111c2c05636a88f93520b61c75b3cb"
-dependencies = [
- "documented-macros",
- "phf",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "documented-macros"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3605d4f0b4326a3a1909b6d258b47478c0d47bb668ad2cb7d4a6e2d22e852f5c"
-dependencies = [
- "convert_case 0.11.0",
- "itertools 0.15.0",
- "optfield",
- "proc-macro2",
- "quote",
- "strum",
- "syn 2.0.117",
-]
-
-[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1678,12 +1613,6 @@ dependencies = [
  "smallvec",
  "zune-inflate",
 ]
-
-[[package]]
-name = "fast-srgb8"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd2e7510819d6fbf51a5545c8f922716ecfb14df168a3242f7d33e0239efe6a1"
 
 [[package]]
 name = "fastrand"
@@ -2708,15 +2637,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "icons"
-version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=1ca4abb38f24eff690db1e896ed4df6d9ffd041d#1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
-dependencies = [
- "serde",
- "strum",
-]
-
-[[package]]
 name = "icu_collections"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3017,15 +2937,6 @@ name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
@@ -3449,14 +3360,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "menu"
-version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=1ca4abb38f24eff690db1e896ed4df6d9ffd041d#1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
-dependencies = [
- "gpui",
 ]
 
 [[package]]
@@ -4104,17 +4007,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
-name = "optfield"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "969ccca8ffc4fb105bd131a228107d5c9dd89d9d627edf3295cbe979156f9712"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4147,29 +4039,6 @@ checksum = "30d5b2194ed13191c1999ae0704b7839fb18384fa22e49b57eeaa97d79ce40da"
 dependencies = [
  "libc",
  "winapi",
-]
-
-[[package]]
-name = "palette"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cbf71184cc5ecc2e4e1baccdb21026c20e5fc3dcf63028a086131b3ab00b6e6"
-dependencies = [
- "approx",
- "fast-srgb8",
- "palette_derive",
-]
-
-[[package]]
-name = "palette_derive"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5030daf005bface118c096f510ffb781fc28f9ab6a32ab224d8631be6851d30"
-dependencies = [
- "by_address",
- "proc-macro2",
- "quote",
- "syn 2.0.117",
 ]
 
 [[package]]
@@ -5340,19 +5209,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_json_lenient"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e033097bf0d2b59a62b42c18ebbb797503839b26afdda2c4e1415cb6c813540"
-dependencies = [
- "indexmap",
- "itoa",
- "memchr",
- "ryu",
- "serde",
-]
-
-[[package]]
 name = "serde_repr"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5404,11 +5260,9 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
- "icons",
  "image",
  "inventory",
  "log",
- "menu",
  "notify",
  "raw-window-handle",
  "rustix",
@@ -5420,8 +5274,6 @@ dependencies = [
  "sgd_trace",
  "sgd_workspace",
  "tempfile",
- "theme",
- "ui",
  "unicode-segmentation",
  "ureq",
  "url",
@@ -5879,14 +5731,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "syntax_theme"
-version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=1ca4abb38f24eff690db1e896ed4df6d9ffd041d#1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
-dependencies = [
- "gpui",
-]
-
-[[package]]
 name = "sys-locale"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5952,27 +5796,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
-]
-
-[[package]]
-name = "theme"
-version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=1ca4abb38f24eff690db1e896ed4df6d9ffd041d#1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
-dependencies = [
- "anyhow",
- "collections",
- "gpui",
- "palette",
- "parking_lot",
- "refineable",
- "schemars",
- "serde",
- "serde_json",
- "serde_json_lenient",
- "strum",
- "syntax_theme",
- "thiserror 2.0.21",
- "uuid",
 ]
 
 [[package]]
@@ -7129,39 +6952,6 @@ dependencies = [
  "memoffset",
  "tempfile",
  "winapi",
-]
-
-[[package]]
-name = "ui"
-version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=1ca4abb38f24eff690db1e896ed4df6d9ffd041d#1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
-dependencies = [
- "chrono",
- "component",
- "documented",
- "gpui",
- "gpui_macros",
- "gpui_util",
- "icons",
- "itertools 0.14.0",
- "log",
- "menu",
- "schemars",
- "serde",
- "smallvec",
- "strum",
- "theme",
- "ui_macros",
- "web-time",
-]
-
-[[package]]
-name = "ui_macros"
-version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=1ca4abb38f24eff690db1e896ed4df6d9ffd041d#1ca4abb38f24eff690db1e896ed4df6d9ffd041d"
-dependencies = [
- "quote",
- "syn 2.0.117",
 ]
 
 [[package]]

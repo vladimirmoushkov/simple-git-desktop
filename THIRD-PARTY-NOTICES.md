@@ -42,8 +42,7 @@ The GPUI edition in `crates/` is not in a release yet. The **complete list** is 
 
 | Component | Used for | License | Source | Edition |
 | --- | --- | --- | --- | --- |
-| GPUI (`gpui`, `gpui_platform` and its Windows, macOS and Linux platform crates, `collections`, `refineable`, `sum_tree`) | User interface framework | Apache-2.0 | [zed-industries/gpui](https://github.com/zed-industries/gpui) | Rust |
-| Zed's `ui`, `theme`, `icons`, `menu`, `component` and `syntax_theme` crates | Interface components | GPL-3.0-or-later | [zed-industries/zed](https://github.com/zed-industries/zed) | Rust |
+| GPUI (`gpui`, `gpui_platform` and its Windows, macOS and Linux platform crates, `refineable`, `sum_tree`) | User interface framework | Apache-2.0 | [zed-industries/gpui](https://github.com/zed-industries/gpui) | Rust |
 | taffy | Layout | MIT | [DioxusLabs/taffy](https://github.com/DioxusLabs/taffy) | Rust |
 | resvg, usvg, tiny-skia | Drawing the SVG icons | Apache-2.0 or MIT (resvg, usvg), BSD-3-Clause (tiny-skia) | [linebender/resvg](https://github.com/linebender/resvg) | Rust |
 | wgpu, naga, cosmic-text, swash, skrifa and read-fonts, harfrust, fontdb, Zed's font-kit fork | Rendering and text on Linux; text on macOS | MIT or Apache-2.0 (harfrust, fontdb, font-kit: MIT) | [gfx-rs/wgpu](https://github.com/gfx-rs/wgpu), [pop-os/cosmic-text](https://github.com/pop-os/cosmic-text), [googlefonts/fontations](https://github.com/googlefonts/fontations) | Rust |

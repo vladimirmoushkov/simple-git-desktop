@@ -380,7 +380,8 @@ pub(crate) fn push(
     // `git reset --hard` leaves the commit it moved from in ORIG_HEAD
     let _ = std::fs::write(location.git_directory.join("ORIG_HEAD"), format!("{head_id}\n"));
     // ... and a line in HEAD's reflog (the checkout's own: a linked worktree has its own HEAD log)
-    if logs_head(&repo_config_flag) {
+    // (a detached HEAD that does not move gets no line: Git skips an update that changes nothing there)
+    if matches!(head, HeadState::Branch { .. }) && logs_head(&repo_config_flag) {
         use std::io::Write;
         let log = location.git_directory.join("logs").join("HEAD");
         let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
@@ -388,7 +389,16 @@ pub(crate) fn push(
             let _ = writeln!(file, "{head_id} {head_id} {}\treset: moving to HEAD", log_identity(&committer));
         }
     }
-    let _ = applied;
+    if !applied.notices.is_empty() {
+        return Err(partial_error(
+            OP,
+            format!(
+                "The stash was made (it is the newest one), but these files could not be reverted and were left as they \
+                 are: {}. If they were changed while the stash was made, the stash holds the earlier version.",
+                applied.notices.join("; ")
+            ),
+        ));
+    }
     Ok(StashPushResult { created: true, id: Some(work_commit.to_string()) })
 }
 

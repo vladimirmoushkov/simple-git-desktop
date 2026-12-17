@@ -226,6 +226,12 @@ pub fn commit(
         }
         tree_without_intent_to_add(&repo, &mut index)?
     };
+    // the text Git starts the message from: the caller's, or the one it kept (`MERGE_MSG`)
+    let start_text = if from_merge_msg {
+        String::from_utf8_lossy(&std::fs::read(repo.path().join("MERGE_MSG")).unwrap_or_default()).into_owned()
+    } else {
+        request.message.clone()
+    };
     let empty_tree = Oid::from_str("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
     let head_tree = head_commit.as_ref().map(|c| c.tree_id()).unwrap_or(empty_tree);
     if tree_id == head_tree && merge_heads.is_empty() {
@@ -233,16 +239,19 @@ pub fn commit(
             HeadState::Branch { name, .. } => format!("On branch {name}\n"),
             HeadState::Detached(_) => "HEAD detached\n".to_string(),
         };
+        // Git has written the message file by the time it finds that there is nothing to commit
+        let _ = std::fs::write(repo.path().join("COMMIT_EDITMSG"), complete_line(&start_text));
         if let Some(picked) = &pick {
             return Err(git_error(
                 format!(
                     "{place}You are currently cherry-picking commit {}.\n  (all conflicts fixed: run \"git cherry-pick --continue\")\n  \
                      (use \"git cherry-pick --skip\" to skip this patch)\n  \
-                     (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)\n\nnothing to commit\n\
+                     (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)\n\n{}\n\
                      The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
                      If you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n\
                      Otherwise, please use 'git cherry-pick --skip'",
-                    &picked.id.to_string()[..7]
+                    &picked.id.to_string()[..7],
+                    nothing_staged(&repo)
                 ),
                 1,
             ));
@@ -252,11 +261,6 @@ pub fn commit(
 
     // 4. the message file and its hooks
     let message_path = repo.path().join("COMMIT_EDITMSG");
-    let start_text = if from_merge_msg {
-        String::from_utf8_lossy(&std::fs::read(repo.path().join("MERGE_MSG")).unwrap_or_default()).into_owned()
-    } else {
-        request.message.clone()
-    };
     std::fs::write(&message_path, complete_line(&start_text))
         .map_err(|e| git_error(format!("fatal: could not write COMMIT_EDITMSG: {e}"), 128))?;
     let shown = git_path(&repo, "COMMIT_EDITMSG");

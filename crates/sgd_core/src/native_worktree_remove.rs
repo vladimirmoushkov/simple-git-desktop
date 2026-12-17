@@ -286,6 +286,18 @@ fn marker_state(repo: &Repository, index: &git2::Index) -> Option<String> {
         Err(error) if matches!(error.code(), git2::ErrorCode::UnbornBranch) => "unborn".to_string(),
         Err(_) => return None,
     };
+    let entries = entries_hash(index)?;
+    // whose registration and folder: a marker copied into another worktree's registration is not trusted there
+    let admin = repo.path().file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let folder = repo
+        .workdir()
+        .map(|dir| dir.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase())
+        .unwrap_or_default();
+    Some(format!("sgd-removing 3\nregistration {admin}\nfolder {folder}\nhead {head}\nentries {entries}\n"))
+}
+
+/// A hash of what the index means: for each entry its path, stage, mode, id and flags, never stat data or extensions.
+fn entries_hash(index: &git2::Index) -> Option<Oid> {
     let mut bytes: Vec<u8> = Vec::new();
     for entry in index.iter() {
         bytes.extend_from_slice(&entry.path);
@@ -297,8 +309,35 @@ fn marker_state(repo: &Repository, index: &git2::Index) -> Option<String> {
         bytes.extend_from_slice(entry.id.as_bytes());
         bytes.push(b'\n');
     }
-    let entries = Oid::hash_object(ObjectType::Blob, &bytes).ok()?;
-    Some(format!("sgd-removing 2\nhead {head}\nentries {entries}\n"))
+    Oid::hash_object(ObjectType::Blob, &bytes).ok()
+}
+
+/// The marker of a registration whose folder is gone (a removal that stopped after the folder was deleted): the
+/// registration's own name, HEAD and index must still be what the marker says. The folder's name is not compared.
+fn marker_matches_missing_folder(ctx: &crate::native_worktrees::Context, admin: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(admin.join(MARKER)) else { return false };
+    let name = admin.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let head = match std::fs::read_to_string(admin.join("HEAD")) {
+        Ok(head) => match head.trim().strip_prefix("ref: ") {
+            Some(reference) => match ctx.repo.find_reference(reference).ok().and_then(|r| r.target()) {
+                Some(id) => id.to_string(),
+                None => "unborn".to_string(),
+            },
+            None => head.trim().to_string(),
+        },
+        Err(_) => return false,
+    };
+    let index = match git2::Index::open(&admin.join("index")) {
+        Ok(index) => index,
+        Err(_) if !admin.join("index").exists() => match git2::Index::new() {
+            Ok(index) => index,
+            Err(_) => return false,
+        },
+        Err(_) => return false,
+    };
+    let Some(entries) = entries_hash(&index) else { return false };
+    let wanted = [format!("registration {name}"), format!("head {head}"), format!("entries {entries}")];
+    wanted.iter().all(|line| text.lines().any(|have| have == line))
 }
 
 /// The marker as the registration's index file says it now (the file is read; the repository's cached index is not
@@ -336,9 +375,14 @@ pub(crate) fn removal_pending(git: &Git, location: &RepositoryLocation, worktree
     let all = crate::native_worktrees::registered(&ctx);
     let arg = worktree.path.to_string_lossy().into_owned();
     let Some(found) = find(&ctx, &all, &arg) else { return false };
-    !found.main
-        && see(Path::new(&found.path)) == Kind::Dir
-        && marker_is_current(&found.admin, Path::new(&found.path), false)
+    if found.main {
+        return false;
+    }
+    match see(Path::new(&found.path)) {
+        Kind::Dir => marker_is_current(&found.admin, Path::new(&found.path), false),
+        Kind::Missing => marker_matches_missing_folder(&ctx, &found.admin),
+        _ => false,
+    }
 }
 
 /// Whether `path` is a link or junction that the rules ignore, as a file or as a folder: it is removed as a link,
@@ -379,6 +423,7 @@ fn is_overwrite_refusal(error: &anyhow::Error) -> bool {
 
 fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool) -> Result<()> {
     let resolved = native_write::resolved_folder(folder);
+    let identity = identity_of(&resolved);
     // The worktree's own handle and index. No `index.lock` is taken: the worktree goes away, a lock left by a crash
     // would block the next removal, and the writer looks at every file once more before it removes it.
     let repo = Repository::open(&resolved).map_err(|e| native_write::fatal(&e))?;
@@ -494,13 +539,38 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     let mut visited = plan.visited;
     visited.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
     for dir in visited.iter().filter(|dir| !dir.is_empty()) {
+        // the folder of the worktree is still the one the removal began with: nothing is deleted through a link that
+        // took its place
+        if !is_same_folder(&resolved, &identity) {
+            return Err(replaced_folder());
+        }
         let at = resolved.join(dir);
         if see(&at) == Kind::Dir {
             let _ = std::fs::remove_dir(&at);
         }
     }
     step("worktree-remove:leftovers-gone", true)?;
-    finish_folder(&resolved)
+    finish_folder(&resolved, &identity)
+}
+
+/// What a folder is, without following a link: its kind and the time it was made, so that another folder (a junction
+/// or a folder that took its place) is told from it.
+struct Identity(Option<std::time::SystemTime>);
+
+fn identity_of(folder: &Path) -> Identity {
+    Identity(std::fs::symlink_metadata(folder).ok().and_then(|meta| meta.created().ok()))
+}
+
+fn is_same_folder(folder: &Path, identity: &Identity) -> bool {
+    see(folder) == Kind::Dir && identity_of(folder).0 == identity.0
+}
+
+fn replaced_folder() -> anyhow::Error {
+    partial_error(
+        REMOVAL,
+        "The folder of the worktree was replaced by another one while it was being removed, so nothing more was \
+         deleted in it. The worktree stays registered; look at the folder, then delete the worktree again.",
+    )
 }
 
 fn list(paths: &[String]) -> String {
@@ -621,7 +691,10 @@ fn plan_leftovers(
 
 /// The `.git` file last, then the folder, which must be empty by now. A listing that fails, or an entry of it that
 /// does, is not "empty": the `.git` file stays, so that the folder still points to its registration.
-fn finish_folder(folder: &Path) -> Result<()> {
+fn finish_folder(folder: &Path, identity: &Identity) -> Result<()> {
+    if !is_same_folder(folder, identity) {
+        return Err(replaced_folder());
+    }
     let cannot_list = |error: &std::io::Error| {
         partial_error(
             REMOVAL,
@@ -652,6 +725,9 @@ fn finish_folder(folder: &Path) -> Result<()> {
     // The `.git` file is the one raw delete left on the person's side of the folder, because the writer's call refuses
     // Git's own names. It is a plain file that was checked when the removal began (a link or a folder in its place is
     // refused here, never followed), in the worktree's own folder, and it holds only the path of the registration.
+    if !is_same_folder(folder, identity) {
+        return Err(replaced_folder());
+    }
     let git_file = folder.join(".git");
     match see(&git_file) {
         Kind::Missing => {}
@@ -677,6 +753,9 @@ fn finish_folder(folder: &Path) -> Result<()> {
     }
     // `remove_dir` takes away an empty folder and nothing else (a junction swapped in meanwhile goes as a link, its
     // target is not opened), so this one call needs no check of its own
+    if !is_same_folder(folder, identity) {
+        return Err(replaced_folder());
+    }
     std::fs::remove_dir(folder).map_err(|e| {
         partial_error(
             REMOVAL,
@@ -691,6 +770,7 @@ fn finish_folder(folder: &Path) -> Result<()> {
 /// the last file to go, so that a stop leaves a worktree that is still registered and can be removed again.
 fn remove_everything(folder: &Path) -> Result<()> {
     let resolved = native_write::resolved_folder(folder);
+    let identity = identity_of(&resolved);
     let entries = std::fs::read_dir(&resolved)
         .map_err(|e| nothing_changed(format!("failed to delete '{}': {}", folder.display(), clean_os(&e))))?;
     step("worktree-remove:contents", false)?;
@@ -730,7 +810,7 @@ fn remove_everything(folder: &Path) -> Result<()> {
         ));
     }
     step("worktree-remove:contents-gone", true)?;
-    finish_folder(&resolved)
+    finish_folder(&resolved, &identity)
 }
 
 // ------------------------------------------------------------------------------------------- the registration

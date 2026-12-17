@@ -1129,3 +1129,54 @@ fn a_file_edited_after_a_stop_is_refused_in_gits_words_when_the_marker_is_truste
     assert!(!text.contains("overwritten"), "{text}");
     assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "edited by the person\n");
 }
+
+// ------------------------------------------------------------------------------------------- F1 and F4 of the recheck
+
+/// F1: the folder of the worktree is swapped for a junction after its files are gone. Nothing outside it is deleted:
+/// not the `.git` file of the junction's target, not its empty folders.
+#[cfg(windows)]
+#[test]
+fn the_worktree_folder_swapped_for_a_junction_near_the_end_is_not_deleted_through() {
+    for at in ["worktree-remove:files-gone", "worktree-remove:leftovers-gone"] {
+        let s = sides(&format!("rm_f1_{}", at.replace(':', "_")), &["wts/one"]);
+        let wt = s.native_root.join("wts/one");
+        let outside = s.native_root.join("elsewhere");
+        std::fs::create_dir_all(outside.join("sub/deep")).unwrap();
+        std::fs::write(outside.join(".git"), "gitdir: somewhere else\n").unwrap();
+        let aside = s.native_root.join("wts/one-aside");
+        let (wt2, outside2, aside2) = (wt.clone(), outside.clone(), aside.clone());
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+            if name == at {
+                // the worktree folder is moved away and a junction to another folder takes its name
+                std::fs::rename(&wt2, &aside2).unwrap();
+                junction(&wt2, &outside2);
+            }
+            None
+        })));
+        let outcome = native_side(&s, "wts/one", 0);
+        sgd_core::native_write::set_failpoint(None);
+        assert!(matches!(outcome, Outcome::Partial(_)), "{at}: {outcome:?}");
+        assert_eq!(std::fs::read_to_string(outside.join(".git")).unwrap(), "gitdir: somewhere else\n", "{at}");
+        assert!(outside.join("sub/deep").is_dir(), "{at}: an empty folder outside the worktree was removed");
+        assert!(s.native.join(".git/worktrees/one").exists(), "{at}: the registration is gone");
+    }
+}
+
+/// F4: a marker copied into another worktree's registration is not trusted there: the worktree whose file the person
+/// deleted is refused as Git refuses it.
+#[test]
+fn a_marker_copied_into_another_registration_is_not_trusted() {
+    let s = sides("rm_f4_copied", &["wts/one", "wts/two"]);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:files-gone").then_some(false))));
+    assert!(matches!(native_side(&s, "wts/one", 0), Outcome::Partial(_)));
+    sgd_core::native_write::set_failpoint(None);
+    let marker = std::fs::read(s.native.join(".git/worktrees/one/sgd-removing")).unwrap();
+    std::fs::write(s.native.join(".git/worktrees/two/sgd-removing"), marker).unwrap();
+    std::fs::remove_file(s.native_root.join("wts/two/a.txt")).unwrap();
+    let outcome = native_side(&s, "wts/two", 0);
+    assert!(
+        matches!(&outcome, Outcome::Failed(128, text) if text.contains("contains modified or untracked files")),
+        "{outcome:?}"
+    );
+    assert!(s.native_root.join("wts/two/sub/deep/b.txt").exists());
+}

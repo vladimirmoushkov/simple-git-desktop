@@ -1298,6 +1298,47 @@ fn deleting_a_worktree_whose_removal_stopped_halfway_is_offered_and_finishes(cx:
     assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
+/// F3: a removal that stopped after the folder was gone leaves the registration (the worktree reads as prunable). The
+/// Delete dialog, asked from the row it was opened on, does not call it "no longer a worktree Git can delete": it
+/// passes, and "Delete" finishes the removal.
+#[gpui::test]
+fn deleting_a_worktree_whose_removal_stopped_after_its_folder_went_is_offered_and_finishes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("folder_gone");
+    let main = init(&sandbox, "folder_gone");
+    let linked = sibling(&main, "folder_gone-linked");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "side", &text_of(&linked)]);
+    let git = sgd_core::Git::native(Vec::new());
+    let location = git.open(&main).unwrap();
+    let tree = git
+        .worktrees(&location)
+        .unwrap()
+        .into_iter()
+        .find(|tree| name_of(&tree.path) == "folder_gone-linked")
+        .expect("the worktree");
+    // the window is open on the worktree list as it was; the stop happens behind its back
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+    let row = header.worktree_row(cx, &linked);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:folder-gone").then_some(false))));
+    let stopped = git.remove_worktree_with(&location, &tree, 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(stopped.is_err());
+    assert!(!linked.exists(), "the folder is gone");
+
+    // the dialog is opened from the row read before the stop: the worktree is not prunable there
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.shown_at_once::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.is_checked())));
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().error.clone()), None);
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    header.settle(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+    let remaining = git.worktrees(&git.open(&main).unwrap()).unwrap();
+    assert!(remaining.iter().all(|tree| name_of(&tree.path) != "folder_gone-linked"), "{remaining:?}");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
 #[gpui::test]
 fn confirming_a_delete_before_its_check_ends_waits_for_the_check(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("instant-clean");

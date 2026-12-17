@@ -706,7 +706,10 @@ fn renamed_alike(a: &Side, b: &Side, src: &[u8], dst: &[u8]) -> bool {
         return false;
     }
     if dst == other.as_slice() {
-        return true;
+        // one place: libgit2 does not merge the content when both sides edited the file as they moved it
+        let id = |side: &Side| side.added.get(dst).map(|(_, id)| *id);
+        let was = a.deleted.get(src).map(|(_, id)| *id);
+        return id(a) == id(b) || id(a) == was || id(b) == was;
     }
     let exact = |side: &Side, to: &[u8]| matches!((side.deleted.get(src), side.added.get(to)), (Some((_, was)), Some((_, now))) if was == now);
     exact(a, dst) && exact(b, other) && !touched(b, dst) && !touched(a, other)

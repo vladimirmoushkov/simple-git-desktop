@@ -327,9 +327,11 @@ fn a_file_moved_on_both_sides_merges_like_git_unless_one_side_also_edited_it() {
         vec![("a.txt", None), (path, Some(text))]
     };
     let edited: &'static str = Box::leak(edited.into_boxed_str());
+    let other: &'static str = Box::leak(LINES.replace("alpha one", "alpha ONE").into_boxed_str());
     for (name, ours, theirs, expected) in [
         ("same place", to("b.txt", LINES), to("b.txt", LINES), Ok("both merge cleanly to the same tree")),
         ("same place, one edit", to("b.txt", LINES), to("b.txt", edited), Ok("both merge cleanly to the same tree")),
+        ("same place, two edits", to("b.txt", edited), to("b.txt", other), Err(both)),
         ("own places", to("b.txt", LINES), to("c.txt", LINES), Ok("both report the same conflicts")),
         ("own places, one edit", to("b.txt", LINES), to("c.txt", edited), Err(both)),
     ] {

@@ -579,8 +579,9 @@ fn a_commit_after_line_staging_takes_the_staged_lines_and_undo_changes_nothing(c
 }
 
 /// Rapid selection of three files ends on the third one's document, and F5 pressed in the middle of it and after it
-/// changes neither the file shown nor the line staging that follows it.
-#[gpui::test]
+/// changes neither the file shown nor the line staging that follows it. It runs under 20 scheduler seeds (`SEED` and
+/// `ITERATIONS` in the environment change that), because one seed orders the reads one way only.
+#[gpui::test(iterations = 20)]
 fn rapid_selection_and_f5_end_on_the_latest_document(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lines_native_rapid");
     let big: String = (0..3000).map(|n| format!("row {n}\n")).collect();

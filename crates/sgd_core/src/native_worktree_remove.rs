@@ -370,6 +370,13 @@ fn tracked_files_are_whole(index: &git2::Index, changes: &[Change], folder: &Pat
     in_order && changes.iter().all(|change| matches!(see(&folder.join(&change.path)), Kind::File | Kind::Link))
 }
 
+/// The guard's refusal of a file that holds something else than the index says (as opposed to a failure to read).
+fn is_overwrite_refusal(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::process::GitError>()
+        .is_some_and(|e| e.exit_code == 1 && e.message.contains("would be overwritten"))
+}
+
 fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool) -> Result<()> {
     let resolved = native_write::resolved_folder(folder);
     // The worktree's own handle and index. No `index.lock` is taken: the worktree goes away, a lock left by a crash
@@ -386,7 +393,18 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     if !trusted && !(proof.is_ok() && tracked_files_are_whole(&index, &changes, &resolved)) {
         refuse_unclean(git, folder, arg)?;
     }
-    let token = proof?;
+    let token = match proof {
+        Ok(token) => token,
+        // With the marker the status was not asked: a file the proof refuses is what Git's status would have named,
+        // so the person reads Git's words for it, and Git's exit code
+        Err(error) if trusted && is_overwrite_refusal(&error) => {
+            return Err(git_error(
+                format!("fatal: '{arg}' contains modified or untracked files, use --force to delete it"),
+                128,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     step("worktree-remove:guarded", false)?;
     // what is in the folder besides the tracked files, told apart before any file goes (the rules to ignore it are
     // tracked files themselves): ignored things are deleted first, anything else is not ours to delete

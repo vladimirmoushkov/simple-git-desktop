@@ -1104,3 +1104,28 @@ fn a_file_whose_capitals_changed_on_the_disk_is_removed_as_git_removes_it() {
     assert_eq!(remove_both(&s, "wts/one", 0, "a.txt on the disk as A.txt"), Outcome::Done);
     assert!(!s.native_root.join("wts/one").exists());
 }
+
+/// I1: with the marker the status is not asked, and a file the person edited after the stop is refused in Git's words
+/// and with Git's exit code, not in the writer's.
+#[test]
+fn a_file_edited_after_a_stop_is_refused_in_gits_words_when_the_marker_is_trusted() {
+    let s = sides("rm_i1_words", &["wts/one"]);
+    let wt = s.native_root.join("wts/one");
+    let restored = wt.join("a.txt");
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree-remove:files-gone" {
+            std::fs::write(&restored, "edited by the person\n").unwrap();
+            return Some(false);
+        }
+        None
+    })));
+    let first = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(matches!(first, Outcome::Partial(_)), "{first:?}");
+    assert!(s.native.join(".git/worktrees/one/sgd-removing").exists(), "the marker");
+    let second = native_side(&s, "wts/one", 0);
+    let Outcome::Failed(128, text) = &second else { panic!("{second:?}") };
+    assert!(text.contains("contains modified or untracked files, use --force to delete it"), "{text}");
+    assert!(!text.contains("overwritten"), "{text}");
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "edited by the person\n");
+}

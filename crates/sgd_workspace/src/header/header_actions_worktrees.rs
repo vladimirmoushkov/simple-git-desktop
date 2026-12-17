@@ -306,15 +306,18 @@ impl HeaderActions {
                                 PathKeys::same(Some(&display(&candidate.path)), Some(&display(&read_tree.path)))
                             })
                             .cloned();
-                        let Some(listed) = listed else { return Ok((trees, None, None)) };
+                        let Some(listed) = listed else { return Ok((trees, None, None, false)) };
                         if !WorktreeRules::can_delete(&listed) {
-                            return Ok((trees, Some(listed), None));
+                            return Ok((trees, Some(listed), None, false));
                         }
                         let opened = git.open(&read_tree.path)?;
                         let status = git.status(&opened)?;
-                        Ok((trees, Some(listed), Some(status)))
+                        // An earlier removal that stopped halfway deleted committed files: they show as changes, but
+                        // they are the removal's own. The removal itself proves every file that is still there.
+                        let pending = git.worktree_removal_pending(&location, &listed);
+                        Ok((trees, Some(listed), Some(status), pending))
                     },
-                    move |dialog: &mut DeleteWorktreeDialog, (trees, listed, status), cx| {
+                    move |dialog: &mut DeleteWorktreeDialog, (trees, listed, status, pending), cx| {
                         let name = apply_tree.name();
                         let changed = status.as_ref().map(|status| status.changes.len()).unwrap_or(0);
                         let fallback = WorktreeRules::delete_fallback(&trees, &apply_tree).cloned();
@@ -328,7 +331,7 @@ impl HeaderActions {
                                 },
                                 cx,
                             );
-                        } else if changed > 0 {
+                        } else if changed > 0 && !pending {
                             dialog.refuse(
                                 format!(
                                     "{name} has uncommitted changes. Git deletes only clean worktrees: commit, stash or discard the {} changed {} first.",

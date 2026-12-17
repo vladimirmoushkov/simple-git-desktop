@@ -171,20 +171,25 @@ impl Ignore {
     /// system, so a checkout of 10,000 folders is walked in a fraction of the time (and beside libgit2's own walk).
     pub(crate) fn walk(&self, tracked: &Tracked<'_>, threads: usize) -> Result<Walked, Decline> {
         struct Work {
-            /// A folder, and whether only its tracked files are looked at (an ignored folder that holds some).
-            queue: Vec<(String, bool)>,
+            /// A folder, whether only its tracked files are looked at (an ignored folder that holds some), and whether
+            /// a junction lies on the way to it (Git reads through it as through a folder).
+            queue: Vec<(String, bool, bool)>,
             busy: usize,
             found: Walked,
             failed: Option<Decline>,
         }
-        let work =
-            Mutex::new(Work { queue: vec![(String::new(), false)], busy: 0, found: Walked::default(), failed: None });
+        let work = Mutex::new(Work {
+            queue: vec![(String::new(), false, false)],
+            busy: 0,
+            found: Walked::default(),
+            failed: None,
+        });
         let wake = Condvar::new();
         std::thread::scope(|scope| {
             for _ in 0..threads.max(1) {
                 scope.spawn(|| {
                     loop {
-                        let (directory, only_tracked) = {
+                        let (directory, only_tracked, through) = {
                             let mut state = work.lock().expect("the walk state is not poisoned");
                             loop {
                                 if state.failed.is_some() || (state.queue.is_empty() && state.busy == 0) {
@@ -203,7 +208,7 @@ impl Ignore {
                         // A panic in one folder must not leave `busy` raised: the other workers would wait for it for
                         // ever (and `thread::scope` with them). It ends the walk as a refusal, like any other failure.
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.list(&directory, only_tracked, tracked, &mut local, &mut below)
+                            self.list(&directory, only_tracked, through, tracked, &mut local, &mut below)
                         }))
                         .unwrap_or_else(|_| {
                             Err(Decline::new("a folder of the working tree could not be listed (an internal error)"))
@@ -217,6 +222,7 @@ impl Ignore {
                                 state.found.nested.extend(local.nested);
                                 state.found.unread.extend(local.unread);
                                 state.found.stale.extend(local.stale);
+                                state.found.through_links.extend(local.through_links);
                             }
                             Err(decline) => {
                                 state.failed.get_or_insert(decline);
@@ -241,9 +247,10 @@ impl Ignore {
         &self,
         directory: &str,
         only_tracked: bool,
+        through: bool,
         tracked: &Tracked<'_>,
         found: &mut Walked,
-        below: &mut Vec<(String, bool)>,
+        below: &mut Vec<(String, bool, bool)>,
     ) -> Result<(), Decline> {
         #[cfg(test)]
         if tests::PANIC_IN_FOLDER.lock().unwrap().as_deref() == Some(directory) {
@@ -273,20 +280,26 @@ impl Ignore {
             if only_tracked && kind.is_symlink() {
                 continue;
             }
-            if cfg!(windows) && kind.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
-                // A junction (or a link to a folder) is a folder to Git, which then applies the folder patterns to it.
+            // A junction (or a link to a folder) is a folder to Git, which reads through it and applies the folder
+            // patterns to it. Where it stands in the place of a tracked folder it is read as a folder here too.
+            let link_folder = cfg!(windows)
+                && kind.is_symlink()
+                && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir())
+                && !tracked.has_file(&path);
+            let replaces_tracked = link_folder && tracked.holds_files_below(&path);
+            if link_folder && !replaces_tracked {
                 found.unread.push((
                     path,
                     "it is a link to a folder, which Git may read as a folder and libgit2 as a file".to_string(),
                 ));
-            } else if kind.is_dir() {
+            } else if kind.is_dir() || replaces_tracked {
                 if tracked.is_gitlink(&path) {
                     continue;
                 }
                 if only_tracked || self.is_ignored(&path, true)? {
                     // Not listed, but a tracked file below it can still have changed.
-                    if tracked.stat_wanted() && tracked.holds_files_below(&path) {
-                        below.push((path, true));
+                    if (tracked.stat_wanted() || replaces_tracked) && tracked.holds_files_below(&path) {
+                        below.push((path, true, through || replaces_tracked));
                     }
                     continue;
                 }
@@ -294,8 +307,11 @@ impl Ignore {
                     found.nested.push(format!("{path}/"));
                     continue;
                 }
-                below.push((path, false));
+                below.push((path, false, through || replaces_tracked));
             } else if tracked.has_file(&path) {
+                if through {
+                    found.through_links.push(path.clone());
+                }
                 if let Some(stale) = tracked.stale(&path, &entry) {
                     found.stale.push(stale);
                 }
@@ -413,6 +429,9 @@ pub(crate) struct Walked {
     pub unread: Vec<(String, String)>,
     /// Tracked files that look other than their index entry says (only when the walk was asked for them).
     pub stale: Vec<Stale>,
+    /// Tracked files found below a junction that stands where a tracked folder was: Git reads through the junction, so
+    /// they are there, whatever libgit2 (which does not) says.
+    pub through_links: Vec<String>,
 }
 
 /// A file Git reads for patterns: None when it is missing. `no_follow` is a `.gitignore` of the checkout, which Git

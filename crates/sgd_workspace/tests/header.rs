@@ -1258,6 +1258,46 @@ fn delete_worktree_confirms_at_once_and_its_check_refuses_a_dirty_worktree_insid
     assert!(linked.is_dir());
 }
 
+/// A removal of the built-in engine that stopped after it deleted committed files leaves a worktree that shows those
+/// files as changes. The dialog must not take them for the person's: it passes, and "Delete" finishes the removal.
+#[gpui::test]
+fn deleting_a_worktree_whose_removal_stopped_halfway_is_offered_and_finishes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("halfway");
+    let main = init(&sandbox, "halfway");
+    let linked = sibling(&main, "halfway-linked");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "side", &text_of(&linked)]);
+    let git = sgd_core::Git::native(Vec::new());
+    let location = git.open(&main).unwrap();
+    let tree = git
+        .worktrees(&location)
+        .unwrap()
+        .into_iter()
+        .find(|tree| name_of(&tree.path) == "halfway-linked")
+        .expect("the worktree");
+    // the first removal stops right after the committed files went
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:files-gone").then_some(false))));
+    let stopped = git.remove_worktree_with(&location, &tree, 0);
+    sgd_core::native_write::set_failpoint(None);
+    let error = stopped.expect_err("the removal stops");
+    assert!(format!("{error:#}").contains("Delete the worktree again to finish"), "{error:#}");
+    assert!(linked.is_dir() && !linked.join("README.md").exists(), "the committed files are gone");
+
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+    let row = header.worktree_row(cx, &linked);
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.shown_at_once::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.is_checked())));
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().error.clone()), None);
+    assert!(dialog.read_with(cx, |d, cx| d.can_accept(cx)));
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    header.settle(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+    assert!(!linked.exists(), "the removal was finished");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
 #[gpui::test]
 fn confirming_a_delete_before_its_check_ends_waits_for_the_check(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("instant-clean");

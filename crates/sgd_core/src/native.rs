@@ -1062,6 +1062,8 @@ fn collect_changes(
     let mut submodules: Vec<(usize, git2::Status)> = Vec::new();
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
+    // tracked files that are there, below a junction in the place of a tracked folder (Git reads through it, libgit2 does not)
+    let through: HashSet<String> = std::mem::take(&mut walked.through_links).into_iter().collect();
     for (position, entry) in statuses.iter().enumerate() {
         if position % 256 == 255 {
             checkpoint(rules.stop)?;
@@ -1081,6 +1083,19 @@ fn collect_changes(
             seen.insert(path.to_string());
         }
         let mut state = entry.status();
+        if through.contains(path) && state.intersects(git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE) {
+            state &= !(git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE);
+            if state.is_empty() {
+                match verdicts.get(path) {
+                    Some(Verdict::Modified) => state = git2::Status::WT_MODIFIED,
+                    Some(Verdict::Unread(reason)) => {
+                        exceptions.unread.push(UnreadPath { path: path.to_string(), reason: reason.clone() });
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+        }
         if exceptions.unchecked.contains(path) {
             // Git does not look at the working file of an assume-unchanged or skip-worktree entry.
             state &= !(git2::Status::WT_MODIFIED | git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE);

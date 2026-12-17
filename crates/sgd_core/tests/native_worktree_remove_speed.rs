@@ -104,5 +104,70 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
             o.as_millis()
         );
     }
-    assert!(worst <= limit, "ours is {worst:.2} times Git's, the limit is {limit}");
+    // The limit holds for the optimised build only: a debug build reports its numbers and does not fail on them.
+    if cfg!(debug_assertions) {
+        println!("EVIDENCE|speed worktree-remove (debug build: worst ratio {worst:.2}, limit {limit} not applied)");
+    } else {
+        assert!(worst <= limit, "ours is {worst:.2} times Git's, the limit is {limit}");
+    }
+}
+
+/// Where a clean removal spends its time: the failpoints of the removal are the marks, so the product has no timing
+/// code. Prints one `EVIDENCE|phase ...` line per phase (median of the turns).
+#[test]
+#[ignore = "a measurement, not a check: run it with --ignored"]
+fn where_a_clean_removal_spends_its_time() {
+    let files = env_usize("SGD_SPEED_FILES", 1_000);
+    let reps = env_usize("SGD_SPEED_REPS", 3);
+    let sb = Sandbox::new("rm_phases");
+    let repo = sb.path("ours/repo");
+    let root = sb.path("ours");
+    build(&repo, files);
+    const MARKS: [&str; 10] = [
+        "start",
+        "worktree-remove:checked",
+        "worktree-remove:guarded",
+        "worktree-remove:proved",
+        "worktree-remove:ignored-gone",
+        "worktree:removals",
+        "worktree-remove:files-gone",
+        "worktree-remove:leftovers-gone",
+        "worktree-remove:folder-gone",
+        "end",
+    ];
+    let mut spans: Vec<Vec<f64>> = vec![Vec::new(); MARKS.len() - 1];
+    for turn in 0..reps {
+        let path = add_worktree(&repo, &root, &format!("wtp{turn}"), files, false);
+        let git = native();
+        let location = location(&repo);
+        let tree = git
+            .worktrees(&location)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.path.file_name() == path.file_name())
+            .expect("the worktree");
+        let marks = std::rc::Rc::new(std::cell::RefCell::new(vec![(MARKS[0], Instant::now())]));
+        let hook = marks.clone();
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+            if let Some(mark) = MARKS.iter().find(|m| **m == at) {
+                hook.borrow_mut().push((mark, Instant::now()));
+            }
+            None
+        })));
+        git.remove_worktree_with(&location, &tree, 0).expect("the removal");
+        sgd_core::native_write::set_failpoint(None);
+        marks.borrow_mut().push((MARKS[MARKS.len() - 1], Instant::now()));
+        let marks = marks.borrow();
+        for (n, pair) in marks.windows(2).enumerate() {
+            let at = MARKS.iter().position(|m| *m == pair[1].0).unwrap();
+            spans[at - 1].push((pair[1].1 - pair[0].1).as_secs_f64() * 1000.0);
+            let _ = n;
+        }
+    }
+    for (n, span) in spans.iter_mut().enumerate() {
+        span.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if let Some(middle) = span.get(span.len() / 2) {
+            println!("EVIDENCE|phase files={files} to={} ms={middle:.0}", MARKS[n + 1]);
+        }
+    }
 }

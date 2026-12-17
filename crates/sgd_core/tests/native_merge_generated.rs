@@ -12,6 +12,11 @@
 //! what a person merges. The seed is printed and set with `SGD_GEN_SEED`; `SGD_GEN_ROUNDS` sets the number of rounds, `SGD_GEN_THREADS` the
 //! threads, `SGD_GEN_ONLY=<round>` runs one round again with its description. `SGD_GEN_EXPECT_FAILURES=1` makes the
 //! test pass when it finds violations.
+//!
+//! `SGD_GEN_MERGE=1` adds the whole merge to each round: `Git::merge_branch` in native mode on one copy of the history
+//! and `git merge --ff --no-edit` (the command-line engine) on another, then the commit, refs, index with its stages,
+//! working files (conflict markers included) and the state files (ORIG_HEAD, MERGE_HEAD, MERGE_MODE, MERGE_MSG,
+//! AUTO_MERGE) are compared. Where the engine refuses it must have changed nothing; refusals are counted by their rule.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -626,6 +631,159 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
                     Err(message) => violations.push(say(message)),
                 },
             }
+        }
+    }
+    // SGD_GEN_MERGE=1: the whole merge, `Git::merge_branch` in native mode against `git merge --ff --no-edit`
+    if std::env::var("SGD_GEN_MERGE").is_ok() {
+        let (more_keys, more_violations) = end_to_end(&sandbox, &dir, &ours, &theirs, number, seed, &description);
+        keys.extend(more_keys);
+        violations.extend(more_violations);
+    }
+    (keys, violations)
+}
+
+const STATE: [&str; 8] = [
+    "ORIG_HEAD",
+    "MERGE_HEAD",
+    "MERGE_MODE",
+    "MERGE_MSG",
+    "AUTO_MERGE",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "SQUASH_MSG",
+];
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+fn state_text(dir: &Path) -> String {
+    let mut out = String::new();
+    for name in STATE {
+        if let Ok(text) = std::fs::read(git_dir(dir).join(name)) {
+            out.push_str(&format!("[{name}] {}\n", String::from_utf8_lossy(&text)));
+        }
+    }
+    out
+}
+
+fn gen_oracle(time: i64) -> sgd_core::Git {
+    let mut variables = base_variables();
+    variables.extend(dated(time));
+    let git = sgd_core::Git::with_environment(common::git_executable(), variables);
+    git.locations().confirmed();
+    git
+}
+
+/// The merge of `theirs` into `ours` as the app does it, with Git's command line in one copy of the history and the
+/// engine in another: the same answer, refs, index with its stages, files (markers included), state files and commit.
+/// Where the engine refuses it must have changed nothing; the refusal is counted by its rule.
+fn end_to_end(
+    sandbox: &Sandbox,
+    dir: &Path,
+    ours: &str,
+    theirs: &str,
+    number: usize,
+    seed: u64,
+    description: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let (git_copy, native_copy) = (sandbox.path("copy-git"), sandbox.path("copy-native"));
+    copy_tree(dir, &git_copy);
+    copy_tree(dir, &native_copy);
+    let say = |what: String| {
+        format!("round {number} (seed {seed}) the whole merge: {what}\n    {}", description.join("\n    "))
+    };
+    for copy in [&git_copy, &native_copy] {
+        let out = git_try(copy, &["checkout", "-q", "-f", "-B", "main", ours]);
+        if !out.ok() {
+            return (vec!["merge: the fixture does not check out".to_string()], Vec::new());
+        }
+        git_ok(copy, &["branch", "-q", "-f", "side", theirs]);
+    }
+    let time = T0 + 5_000;
+    let cancel = sgd_core::Cancel::new();
+    let git_result = gen_oracle(time).merge_branch(&location(&git_copy), "main", ours, "side", None, &cancel);
+    let before = snapshot(&native_copy);
+    let native_result = native_dated(time).merge_branch(
+        &Pair { git: git_copy.clone(), native: native_copy.clone() }.location(),
+        "main",
+        ours,
+        "side",
+        None,
+        &cancel,
+    );
+    let mut keys = Vec::new();
+    let mut violations = Vec::new();
+    let kind = match &git_result {
+        Ok(()) => "git merges".to_string(),
+        Err(e) if e.to_string().contains("Automatic merge failed") => "git stops on conflicts".to_string(),
+        Err(_) => "git refuses".to_string(),
+    };
+    if let Err(error) = &native_result
+        && sgd_core::unsupported(error).is_some()
+    {
+        let text = error.to_string();
+        let reason = text
+            .split_once("not done here yet (")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(reason, _)| reason.to_string())
+            .unwrap_or_else(|| text.chars().take(70).collect());
+        keys.push(format!("merge: {kind}, engine refuses: {reason}"));
+        // a refusal changes nothing but the ORIG_HEAD the merge leaves first
+        if snapshot(&native_copy) != before {
+            violations.push(say(format!("the engine refused ({reason}) and changed the checkout")));
+        }
+        return (keys, violations);
+    }
+    match (&git_result, &native_result) {
+        (Ok(()), Ok(())) => {}
+        (Err(a), Err(b)) if a.to_string() == b.to_string() => {}
+        (a, b) => {
+            violations.push(say(format!("the answers differ:\n  git: {a:?}\n  native: {b:?}")));
+            keys.push(format!("merge: {kind}, answer differs"));
+            return (keys, violations);
+        }
+    }
+    if matches!(&git_result, Err(error) if !error.to_string().contains("Automatic merge failed")) {
+        let _ = std::fs::remove_file(git_dir(&git_copy).join("AUTO_MERGE"));
+        let _ = std::fs::remove_file(git_dir(&native_copy).join("AUTO_MERGE"));
+    }
+    let commit = |d: &Path| git_ok(d, &["cat-file", "-p", "HEAD"]);
+    let mut failures: Vec<&str> = Vec::new();
+    if commit(&git_copy) != commit(&native_copy) {
+        failures.push("the commit");
+    }
+    let (g, n) = (snapshot(&git_copy), snapshot(&native_copy));
+    if g != n {
+        failures.push("refs, index or files");
+        let diff: Vec<String> =
+            g.lines().zip(n.lines()).filter(|(a, b)| a != b).take(6).map(|(a, b)| format!("git: {a}\n  native: {b}")).collect();
+        violations.push(say(format!("{kind}: refs, index or files differ:\n{}", diff.join("\n"))));
+    }
+    if state_text(&git_copy) != state_text(&native_copy) {
+        failures.push("the state files");
+        violations.push(say(format!(
+            "{kind}: the state files differ:\n  git: {}\n  native: {}",
+            state_text(&git_copy),
+            state_text(&native_copy)
+        )));
+    }
+    if failures.is_empty() {
+        keys.push(format!("merge: {kind}, same as git"));
+    } else {
+        for f in failures {
+            keys.push(format!("merge: {kind}, differs in {f}"));
+        }
+        if violations.is_empty() {
+            violations.push(say(format!("{kind}: the merge commits differ")));
         }
     }
     (keys, violations)

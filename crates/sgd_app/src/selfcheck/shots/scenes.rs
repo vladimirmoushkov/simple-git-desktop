@@ -13,6 +13,8 @@ pub enum FixtureKind {
     Submodule,
     Sync,
     Orchard,
+    /// The Changes fixture with enough branches for the drop-down lists' filter field.
+    Branches,
 }
 
 pub fn make_fixture(kind: FixtureKind) -> Fixture {
@@ -27,6 +29,23 @@ pub fn make_fixture(kind: FixtureKind) -> Fixture {
             run(dir, &["remote", "add", "origin", "."]);
             run(dir, &["update-ref", "refs/remotes/origin/main", "HEAD^"]);
             run(dir, &["branch", "--set-upstream-to=origin/main", "main"]);
+            fixture
+        }
+        FixtureKind::Branches => {
+            let fixture = fixture::changes("shots-branches", false, false);
+            use crate::views::test_support::common::run;
+            for name in [
+                "docs/cleanup",
+                "docs/install-guide",
+                "feature/redirect-table",
+                "feature/weather-station",
+                "fix/watering-limit",
+                "release/2.4",
+                "spike/old-idea",
+                "precleanup/cleanup",
+            ] {
+                run(&fixture.checkout, &["branch", name]);
+            }
             fixture
         }
         FixtureKind::Stash => fixture::changes("shots-stash", true, false),
@@ -126,6 +145,21 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 command("repositories", repo::SHOW_REPOSITORIES),
                 command("worktrees", repo::SHOW_WORKTREES),
                 command("branches", repo::SHOW_BRANCHES),
+                // The pointer on a row moves the highlight there, and its buttons stay while it goes to them.
+                Scene {
+                    name: "branches-pointer",
+                    fixture: Some(FixtureKind::Branches),
+                    steps: vec![
+                        Step::Command(repo::SHOW_BRANCHES),
+                        Step::Wait(300),
+                        Step::Shot("open"),
+                        Step::Hover("selector:branch:row:3"),
+                        Step::Shot("row"),
+                        Step::Hover("selector:branch:action:3:0"),
+                        Step::Shot("button"),
+                        Step::Keys("escape"),
+                    ],
+                },
                 sync_menu(),
                 scene("settings-hover", vec![Step::Hover("settings"), Step::Shot("")]),
                 scene("settings-press", vec![Step::Press("settings"), Step::Shot("")]),
@@ -212,6 +246,22 @@ pub fn of_area(area: &str) -> Vec<Scene> {
         "history" => vec![
             scene("history", vec![Step::Tab(Tab::History), Step::Shot("")]),
             scene("history-selected", vec![Step::Tab(Tab::History), Step::Click("commit:0"), Step::Shot("")]),
+            // "History of" with more than 8 branches: the filter field, a filtered list and no match.
+            Scene {
+                name: "branch-picker",
+                fixture: Some(FixtureKind::Branches),
+                steps: vec![
+                    Step::Tab(Tab::History),
+                    Step::Click("history:branch-picker"),
+                    Step::Expect("dropdown:filter"),
+                    Step::Shot("open"),
+                    Step::Keys("c l e a n"),
+                    Step::Shot("filtered"),
+                    Step::Keys("q q"),
+                    Step::Shot("none"),
+                    Step::Keys("escape"),
+                ],
+            },
             dialog("squash"),
             dialog("undo"),
         ],

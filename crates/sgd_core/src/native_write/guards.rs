@@ -196,16 +196,21 @@ pub enum Sequenced {
     Revert,
 }
 
-/// The kind of the steps left in `sequencer/todo`, read as Git's `sequencer_get_last_command` reads it: the first line
-/// that is not a comment starts with the step's word (`pick`, `revert`, or their short letters). `None` when there is
-/// no todo file or it names no step.
+/// The kind of the steps left in `sequencer/todo`, read as Git reads it (measured with Git 2.46): leading white space
+/// (blank lines too) is skipped, and the first word decides, if a space or a tab follows it: `pick` or `p` is a
+/// cherry-pick, `revert` a revert. Nothing else counts: a comment line first, `r` (reword), a word followed by the end
+/// of the line, a word with something more on it (`pickx`). `None` when there is no todo file or it names no such step.
 pub fn sequencer_action(repo: &Repository) -> Option<Sequenced> {
-    let todo = std::fs::read_to_string(repo.path().join("sequencer").join("todo")).ok()?;
-    let line = todo.lines().map(str::trim_start).find(|line| !line.is_empty() && !line.starts_with('#'))?;
-    let word = line.split_whitespace().next()?;
-    match word {
-        "pick" | "p" => Some(Sequenced::Pick),
-        "revert" | "r" => Some(Sequenced::Revert),
+    let todo = std::fs::read(repo.path().join("sequencer").join("todo")).ok()?;
+    let is_space = |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
+    let rest = &todo[todo.iter().position(|b| !is_space(b))?..];
+    let end = rest.iter().position(is_space)?;
+    if !matches!(rest[end], b' ' | b'\t') {
+        return None;
+    }
+    match &rest[..end] {
+        b"pick" | b"p" => Some(Sequenced::Pick),
+        b"revert" => Some(Sequenced::Revert),
         _ => None,
     }
 }

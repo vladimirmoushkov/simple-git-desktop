@@ -277,9 +277,9 @@ pub(super) fn can_replace(path: &Path) -> Result<(), String> {
             Err(error) if error.raw_os_error() == Some(5) => match open_for_delete_only(path) {
                 Some(Ok(())) => Ok(()),
                 Some(Err(HELD)) => Err(HELD_OPEN.to_string()),
-                Some(Err(_)) | None => Err(error.to_string()),
+                Some(Err(_)) | None => Err(reason(&error)),
             },
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(reason(&error)),
         }
     }
     #[cfg(not(windows))]
@@ -770,7 +770,7 @@ impl Worker<'_> {
             Err(error) => {
                 let _ = std::fs::remove_file(&temporary);
                 return if disk_full(&error) {
-                    Outcome::Full(error.to_string())
+                    Outcome::Full(reason(&error))
                 } else {
                     Outcome::Failed(format!("{} was not written ({})", job.path, reason(&error)))
                 };

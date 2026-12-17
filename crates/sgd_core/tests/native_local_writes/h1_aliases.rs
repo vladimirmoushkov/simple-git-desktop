@@ -145,3 +145,40 @@ fn the_writer_never_writes_by_a_short_name_of_gits_folder_even_with_protect_ntfs
     assert!(pair.native.join(".git/HEAD").is_file(), "Git's folder is whole");
     assert!(!pair.native.join("GIT~1").is_file());
 }
+
+/// N1: the writer's lock is reached by calling the writer itself. With `core.protectNTFS` off the proof lets `GIT~2`
+/// through (Git would write it), and the writer must still not act on a name this system may read as Git's own folder.
+/// Without the writer's check this test fails: the file is written.
+#[cfg(windows)]
+#[test]
+fn the_writer_refuses_a_name_the_proof_let_through_with_protect_ntfs_off() {
+    use sgd_core::native_write::checkout_guards::Change;
+    use sgd_core::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
+    use sgd_core::native_write::worktree_writer;
+    let sb = Sandbox::new("h1_writer_direct");
+    let pair = Pair::new(&sb);
+    let d = pair.native.clone();
+    git_ok(&d, &["config", "core.protectNTFS", "false"]);
+    let repo = git2::Repository::open(&d).unwrap();
+    let blob = repo.blob(b"x\n").unwrap();
+    let changes = vec![Change { path: "GIT~2".to_string(), old: None, new: Some((blob, 0o100644)) }];
+    let git = native();
+    let location = pair.location();
+    let request = MoveRequest {
+        git: &git,
+        location: &location,
+        operation: "switch branches",
+        wording: Wording::SWITCH,
+        changes: &changes,
+    };
+    let mut index = repo.index().unwrap();
+    index.read(true).unwrap();
+    let token = prove_move(&request, &repo, &index).expect("the proof lets the name through with protectNTFS off");
+    let stopped = match worktree_writer::apply(token, &mut index) {
+        Ok(_) => panic!("the writer wrote a name this system reads as another"),
+        Err(stopped) => stopped,
+    };
+    assert!(stopped.cause.contains("is not a plain name inside the working folder"), "{}", stopped.cause);
+    assert!(!stopped.changed);
+    assert!(!d.join("GIT~2").exists());
+}

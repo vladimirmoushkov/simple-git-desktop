@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The repository, worktree and branch lists of the title bar keep a row's buttons while the pointer goes to them. The row under the pointer is highlighted, as in a menu, and keeps its buttons until the pointer enters another row, the arrows move on or the list closes; a click on a button never chooses the row.
+
 ### Changed
 
 - The comparison's layout buttons, view options and its More button show the same tooltips as every other button. The app no longer uses Zed's `ui`, `theme`, `icons` and `menu` crates, so their licences leave the packages.

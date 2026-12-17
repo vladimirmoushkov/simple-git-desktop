@@ -115,6 +115,46 @@ fn keyboard_highlight_moves_within_the_filtered_rows_and_enter_accepts(cx: &mut 
     assert_eq!(selector.read_with(cx, |s, _| s.message()).as_deref(), Some("Nothing matches “zzz”"));
 }
 
+#[gpui::test]
+fn a_row_the_pointer_entered_stays_highlighted_when_the_rows_are_read_again(cx: &mut TestAppContext) {
+    let selector = cx.new(|_| {
+        SelectorViewModel::new(
+            "Worktrees",
+            "Find a worktree",
+            "None",
+            &[],
+            SelectorSource {
+                prepare_stamp: None,
+                prepare_read: None,
+                accept: Rc::new(|_: Arc<Row>, _| {}),
+                before_open: None,
+            },
+        )
+    });
+    let highlighted =
+        |cx: &mut TestAppContext| selector.read_with(cx, |s, _| s.highlighted().map(|row| row.0.title.clone()));
+    selector.update(cx, |s, cx| s.set_items(rows(), None, cx));
+    cx.update(|cx| SelectorViewModel::opened(&selector, cx));
+    // The pointer enters "review": it is the highlighted row, and entering it again changes nothing.
+    let review = selector.read_with(cx, |s, _| s.visible()[2].clone());
+    selector.update(cx, |s, cx| s.set_highlighted(Some(&review), cx));
+    assert_eq!(highlighted(cx).as_deref(), Some("review"));
+    let notified = Rc::new(Cell::new(0));
+    let counter = notified.clone();
+    let _observer = cx.update(|cx| cx.observe(&selector, move |_, _| counter.set(counter.get() + 1)));
+    selector.update(cx, |s, cx| s.set_highlighted(Some(&review), cx));
+    assert_eq!(notified.get(), 0, "entering the highlighted row again does not redraw");
+    // The read behind the cached rows brings new rows in another order: the highlight stays on review's row (its
+    // key), not on its old position.
+    let mut again = rows();
+    again.reverse();
+    selector.update(cx, |s, cx| s.set_items(again, None, cx));
+    assert_eq!(highlighted(cx).as_deref(), Some("review"));
+    // A new filter starts from its first match again.
+    selector.update(cx, |s, cx| s.set_filter("hot", cx));
+    assert_eq!(highlighted(cx).as_deref(), Some("orchard-hotfix"));
+}
+
 fn worktree(path: &str, head: &str, branch: Option<&str>) -> Worktree {
     Worktree {
         path: PathBuf::from(path),

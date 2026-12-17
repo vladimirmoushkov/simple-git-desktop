@@ -336,3 +336,21 @@ fn a_folder_with_untracked_files_where_the_branch_has_a_file_is_named_as_the_fol
         assert_eq!(snapshot(&pair.native), before, "{name}: nothing changed");
     }
 }
+
+/// N3: a switch whose HEAD cannot be replaced says what Git says for a symbolic reference (`create_symref`), not the
+/// words of a detach.
+#[cfg(windows)]
+#[test]
+fn n3_a_head_that_cannot_be_pointed_at_the_branch_is_named_in_gits_words() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let sb = Sandbox::new("r2_n3");
+    let pair = Pair::new(&sb);
+    let admin = git_dir(&pair.native);
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(admin.join("HEAD")).unwrap();
+    let error = switch_branch(&native(), &pair.location(), "other", &Cancel::new()).expect_err("HEAD is held");
+    drop(held);
+    let text = format!("{error:#}");
+    assert!(text.contains("error: couldn't set 'HEAD'"), "{text}");
+    assert!(text.contains("fatal: unable to update HEAD"), "{text}");
+    assert!(!text.contains("update_ref failed") && !text.contains("os error"), "{text}");
+}

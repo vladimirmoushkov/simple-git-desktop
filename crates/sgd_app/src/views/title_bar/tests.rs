@@ -22,7 +22,7 @@ use sgd_workspace::commands::{repository_commands as ids, workspace_commands};
 use sgd_workspace::operations::OperationOptions;
 use sgd_workspace::settings::RecentRepository;
 
-use super::{FlyoutKind, TitleBar, layout, request_close};
+use super::{FlyoutKind, FlyoutView, TitleBar, layout, request_close};
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::test_support::{Sandbox, ViewHarness, common, primary};
 
@@ -603,6 +603,71 @@ fn clicking_the_branch_chip_then_typing_filters_the_branches(cx: &mut TestAppCon
     assert_eq!(names.first().map(String::as_str), Some("feature/redirect-table"), "{names:?}");
     view.press("escape");
     assert_eq!(flyout(&mut view), None);
+}
+
+// The rows arrive behind the cached ones (none on a first open), so the list is taller than in the frame before: a
+// reveal measured with that frame once scrolled the current branch of a long list out of view, or the list to its end.
+#[sgd_selfcheck_macros::view_test]
+fn a_long_branch_list_opens_on_the_current_branch_and_the_arrows_keep_the_highlighted_row_whole(
+    cx: &mut TestAppContext,
+) {
+    let header = Header::new("flyout_long");
+    for n in 1..=4 {
+        run(&header.main, &["branch", &format!("aa/branch-{n}")]);
+        run(&header.main, &["branch", &format!("zz/branch-{n}")]);
+    }
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    assert!(view.wait_until(|_, _| true));
+    view.settle();
+    // The branch rows, in order, from the screen reader's view: (position, name, count).
+    let options = |view: &mut ViewHarness| -> Vec<(u64, String, u64)> {
+        tree(view)
+            .nodes()
+            .iter()
+            .filter(|node| node.role.contains("Option") && node.size.is_some_and(|size| size >= 14))
+            .map(|node| (node.position.unwrap(), node.name().to_string(), node.size.unwrap()))
+            .collect()
+    };
+    // A row is whole when its probe is not cut by the list's edges (35 px, or 46 with a second line).
+    let whole = |view: &mut ViewHarness, position: u64| -> bool {
+        view.bounds(&format!("selector:branch:row:{position}"))
+            .is_some_and(|bounds| [35., 46.].contains(&f32::from(bounds.size.height)))
+    };
+    let rows = options(&mut view);
+    let count = rows[0].2;
+    let current = rows.iter().find(|(_, name, _)| name.starts_with("main,")).expect("main is listed").0;
+    assert!(current >= 6 && current + 4 < count, "main is in the middle of the list: {rows:?}");
+    let opened_at_the_top = |view: &mut ViewHarness, when: &str| {
+        assert!(whole(view, 0), "{when}: the list is at its top: {:?}", probe_ids(view, "selector:branch:row:"));
+        assert!(whole(view, current), "{when}: the current branch is whole");
+        assert!(!whole(view, count - 1), "{when}: the list is longer than the flyout, its last row not shown yet");
+    };
+    opened_at_the_top(&mut view, "opened");
+
+    // A first open: a frame of the empty list, then the rows.
+    let bar = title_bar(&mut view);
+    let model = view.cx.update(|_, cx| match &bar.read(cx).flyout.as_ref().expect("the flyout is open").view {
+        FlyoutView::Branch(panel) => panel.read(cx).model().clone(),
+        _ => panic!("the branch flyout is open"),
+    });
+    let items = view.cx.update(|_, cx| model.read(cx).items().to_vec());
+    view.cx.update(|_, cx| model.update(cx, |model, cx| model.set_items(Vec::new(), None, cx)));
+    view.settle();
+    view.cx.update(|_, cx| model.update(cx, |model, cx| model.set_items(items, None, cx)));
+    view.settle();
+    opened_at_the_top(&mut view, "the rows arrived after a frame of the empty list");
+
+    for _ in current..count - 1 {
+        view.press("down");
+    }
+    assert!(whole(&mut view, count - 1), "the arrows scroll the last row into view, whole");
+    assert!(!whole(&mut view, 0), "and the top rows out of it");
+    for _ in 0..count - 1 {
+        view.press("up");
+    }
+    assert!(whole(&mut view, 0), "back at the top, the first row is whole again");
+    view.press("escape");
 }
 
 #[sgd_selfcheck_macros::view_test]

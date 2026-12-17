@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- A long repository, worktree or branch list in the title bar opens on the current one, whole and only as far down as needed. It could open scrolled with the current branch cut off at the top and the first branches hidden.
 - The repository, worktree and branch lists of the title bar keep a row's buttons while the pointer goes to them. The row under the pointer is highlighted, as in a menu, and keeps its buttons until the pointer enters another row, the arrows move on or the list closes; a click on a button never chooses the row.
 
 ### Changed

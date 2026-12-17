@@ -104,6 +104,8 @@ pub struct SelectorPanel<T: FlyoutRow> {
     focus: FocusHandle,
     /// The key of the row the list last scrolled to.
     revealed: Option<String>,
+    /// The highlight moved to another row: the next frame scrolls it into view.
+    reveal_pending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -157,6 +159,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             scroll: ScrollHandle::new(),
             focus,
             revealed: None,
+            reveal_pending: false,
             _subscriptions: subscriptions,
         };
         this.reveal_highlight(cx);
@@ -172,35 +175,16 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         &self.model
     }
 
-    /// Scrolls the highlighted row into view when the highlight moved to another row.
+    /// Asks the next frame to scroll the highlighted row into view when the highlight moved to another row. Only a
+    /// frame knows the list's height: it grows when the rows arrive behind the cached ones, and the last frame's
+    /// height once scrolled the current branch out of view at the top of a long list.
     fn reveal_highlight(&mut self, cx: &mut Context<Self>) {
-        let model = self.model.read(cx);
-        let key = model.highlighted().map(|item| base(item).key.clone());
+        let key = self.model.read(cx).highlighted().map(|item| base(item).key.clone());
         if key == self.revealed {
             return;
         }
         self.revealed = key;
-        let Some(index) = model.highlighted_index() else { return };
-        let (top, bottom) = {
-            let mut top = 0.;
-            for item in &model.visible()[..index] {
-                top += row_height(base(item));
-            }
-            (top, top + row_height(base(&model.visible()[index])))
-        };
-        let viewport = {
-            let height: f32 = self.scroll.bounds().size.height.into();
-            if height > 0. { height } else { MAX_HEIGHT - 80. }
-        };
-        let current = -f32::from(self.scroll.offset().y);
-        let target = if top < current {
-            top
-        } else if bottom > current + viewport {
-            bottom - viewport
-        } else {
-            return;
-        };
-        self.scroll.set_offset(point(px(0.), px(-target)));
+        self.reveal_pending = true;
     }
 
     fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
@@ -417,10 +401,21 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
         // The rows near the viewport; the others are one spacer above and one below.
         let heights: Vec<f32> = visible.iter().map(|item| row_height(base(item))).collect();
         let total: f32 = heights.iter().sum();
-        let viewport = {
-            let height: f32 = self.scroll.bounds().size.height.into();
-            if height > 0. { height } else { MAX_HEIGHT }
-        };
+        // The list is never taller than the flyout. The last frame's height is no guide: the list grows when the rows
+        // arrive behind the cached ones, and an empty list's few pixels once made the current branch look far away.
+        let viewport = MAX_HEIGHT;
+        // A highlighted row far outside the rows drawn below: jump near it first, so that it is drawn.
+        if self.reveal_pending
+            && let Some(index) = highlighted.filter(|index| *index < count)
+        {
+            let top: f32 = heights[..index].iter().sum();
+            let bottom = top + heights[index];
+            let scrolled = -f32::from(self.scroll.offset().y);
+            if bottom < scrolled - OVERDRAW || top > scrolled + viewport + OVERDRAW {
+                let target = if top < scrolled { top } else { (bottom - viewport).max(0.) };
+                self.scroll.set_offset(point(px(0.), px(-target)));
+            }
+        }
         let scrolled = -f32::from(self.scroll.offset().y);
         let (mut first, mut last, mut above) = (0, count, 0.);
         if total > viewport + 2. * OVERDRAW {
@@ -438,6 +433,14 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
             (first, above) = start.unwrap_or((0, 0.));
         }
         let below = total - above - heights[first.min(count)..last.min(count)].iter().sum::<f32>();
+        // GPUI scrolls the least that shows the whole row, with this frame's heights (the list's first child is the
+        // spacer above the rows).
+        if self.reveal_pending {
+            self.reveal_pending = false;
+            if let Some(index) = highlighted.filter(|index| (first..last.min(count)).contains(index)) {
+                self.scroll.scroll_to_item(index - first + 1);
+            }
+        }
         let rows: Vec<AnyElement> = (first..last.min(count))
             .map(|position| {
                 self.row(

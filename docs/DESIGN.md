@@ -172,7 +172,7 @@ Shown when nothing is open: the app's icon, "Open a repository", one line on wha
 
 ## Flyout for repository, worktree and branch
 
-Opens under the chip, left edges aligned, at least 320 px and at most 480 px wide, up to 420 px high. Focus starts in the filter field and the highlight on the current repository, worktree or branch, scrolled into view. Typing filters and moves the highlight to the first match, arrows move, Enter selects, Escape closes and returns focus to the chip.
+Opens under the chip, left edges aligned, at least 320 px and at most 480 px wide, up to 420 px high. Focus starts in the filter field and the highlight on the current repository, worktree or branch. The list scrolls only as far as it must to show that row whole, measured once the rows read behind the cached ones are laid out, so a long list whose current branch fits opens at its top; the arrows likewise scroll the least that shows the highlighted row whole. Typing filters and moves the highlight to the first match, arrows move, Enter selects, Escape closes and returns focus to the chip.
 
 - Repository rows: alias or folder name, then the path. Row actions: settings, remove from list. Footer: Add existing, Clone, Initialize.
 - Worktree rows: folder name and branch or detached commit, then the path, with Main, Locked and Missing badges. Row actions: lock or unlock, move, delete. Footer: New worktree.

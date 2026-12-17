@@ -61,8 +61,9 @@ fn step(name: &str) -> Result<()> {
 fn subject_of(message: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for line in message.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+        // Git trims the end of each line only (the start keeps its spaces), and a line of white space is blank
+        let line = line.trim_end();
+        if line.trim_start().is_empty() {
             if parts.is_empty() {
                 continue;
             }
@@ -95,10 +96,33 @@ pub(crate) fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Ident
     }
 }
 
-/// Whether HEAD's reflog is written: Git does so unless `core.logAllRefUpdates` says false/never (a log that exists
-/// is written to even then, which this does not do: it then writes nothing).
+/// Whether Git makes HEAD's reflog when there is none: unless `core.logAllRefUpdates` says false/never (a log that
+/// exists is appended to even then: see [`record_reset_to_head`]).
 pub(crate) fn logs_head(setting: &Option<String>) -> bool {
     !matches!(setting.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("false" | "no" | "off" | "0" | "never"))
+}
+
+/// What `git reset` leaves of a move to HEAD: ORIG_HEAD at HEAD, and a line "reset: moving to HEAD" in HEAD's log. A
+/// log that exists is appended to whatever `core.logAllRefUpdates` says; one that does not exist is made only where the
+/// setting lets Git make it. A detached HEAD that does not move gets no line (Git skips an update that changes
+/// nothing there).
+pub(crate) fn record_reset_to_head(
+    git_directory: &Path,
+    head_id: Oid,
+    on_branch: bool,
+    setting: &Option<String>,
+    committer: &Signature<'_>,
+) {
+    let _ = std::fs::write(git_directory.join("ORIG_HEAD"), format!("{head_id}\n"));
+    let log = git_directory.join("logs").join("HEAD");
+    if !on_branch || !(log.is_file() || logs_head(setting)) {
+        return;
+    }
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
+        let _ = writeln!(file, "{head_id} {head_id} {}\treset: moving to HEAD", log_identity(committer));
+    }
 }
 
 /// A line of a reflog's identity: "name <email> seconds +hhmm".
@@ -269,15 +293,28 @@ pub(crate) fn push(
         }
     }
     let index_tree = txn.index.write_tree_to(&txn.repo).map_err(|e| native_write::fatal(&e))?;
+    // what Git's `diff-index HEAD` names: the paths where HEAD and the working folder differ. A path taken out of the
+    // index (`git rm --cached`) and still on the disk is one of them, and its bytes go into the stash. A path that is
+    // in the index but not in HEAD and is gone from the disk is not (HEAD and the folder agree), so the stash keeps it
+    // at its staged content.
+    let on_disk = |path: &str| std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| !meta.is_dir());
+    let head_has = |path: &str| head_tree.get_path(Path::new(path)).is_ok();
     let changed: Vec<&str> = tracked
         .iter()
-        .filter(|c| c.worktree_code != '.' && c.worktree_code != ' ')
-        .filter(|c| c.worktree_code != 'D')
+        .filter(|c| {
+            (c.worktree_code != '.' && c.worktree_code != ' ' && c.worktree_code != 'D')
+                || (c.index_code == 'D' && c.worktree_code == '.' && on_disk(&c.path))
+        })
         .map(|c| c.path.as_str())
         .collect();
     txn.stage_paths(git, OP, &changed)?;
+    let mut kept_missing: Vec<String> = Vec::new();
     for change in tracked.iter().filter(|c| c.worktree_code == 'D') {
-        txn.stage_delete(&change.path).map_err(|e| native_write::fatal(&e))?;
+        if head_has(&change.path) {
+            txn.stage_delete(&change.path).map_err(|e| native_write::fatal(&e))?;
+        } else {
+            kept_missing.push(change.path.clone());
+        }
     }
     let work_tree = txn.index.write_tree_to(&txn.repo).map_err(|e| native_write::fatal(&e))?;
     // the untracked files: staged into the same copy, so that the proof sees them as tracked, and then taken out of
@@ -292,7 +329,10 @@ pub(crate) fn push(
             let Some(entry) = txn.index.get_path(Path::new(path), 0) else {
                 return Err(nothing_changed(format!("{path} could not be read")));
             };
-            taken.push(Change { path: (*path).to_string(), old: Some((entry.id, entry.mode)), new: None });
+            // a path HEAD has is put back by the reset (and the untracked-file clean finds nothing to remove)
+            if !head_has(path) {
+                taken.push(Change { path: (*path).to_string(), old: Some((entry.id, entry.mode)), new: None });
+            }
             only.add(&entry_of(path, entry.id, entry.mode)).map_err(|e| native_write::fatal(&e))?;
         }
         untracked_tree = Some(only.write_tree_to(&txn.repo).map_err(|e| native_write::fatal(&e))?);
@@ -303,7 +343,16 @@ pub(crate) fn push(
     let head_tree_in_txn = txn.repo.find_tree(head_tree.id()).map_err(|e| native_write::fatal(&e))?;
     let mut moves: Vec<Change> = checkout_guards::changes(&txn.repo, Some(&work_tree_object), &head_tree_in_txn)?;
     moves.extend(taken);
+    // a path that is in the stash but gone from the disk has nothing to remove there; the index loses it afterwards
+    moves.retain(|change| !kept_missing.contains(&change.path));
     drop((work_tree_object, head_tree_in_txn));
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(twice) = moves.iter().find(|change| !seen.insert(change.path.as_str())) {
+        return Err(unsupported_error(
+            OP,
+            format!("{} would be changed twice by the same stash; nothing was changed", twice.path),
+        ));
+    }
     let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves };
     let token = prove_move(&request, &txn.repo, &txn.index)?;
     step("stash:proved")?;
@@ -364,6 +413,10 @@ pub(crate) fn push(
         }
     };
     // `reset --hard` leaves the index with its cache tree primed (HEAD's tree), which Git's own next read uses
+    for path in &kept_missing {
+        // the index becomes HEAD's, which does not have the path
+        let _ = txn.stage_delete(path);
+    }
     let saved = failpoint("stash:index").map_err(|e| e.to_string()).and_then(|()| {
         txn.index.write_tree_to(&txn.repo).map_err(|e| e.message().to_string())?;
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
@@ -378,18 +431,15 @@ pub(crate) fn push(
         ));
     }
     worktree_writer::forget_record(location.git_directory.as_path());
-    // `git reset --hard` leaves the commit it moved from in ORIG_HEAD
-    let _ = std::fs::write(location.git_directory.join("ORIG_HEAD"), format!("{head_id}\n"));
-    // ... and a line in HEAD's reflog (the checkout's own: a linked worktree has its own HEAD log)
-    // (a detached HEAD that does not move gets no line: Git skips an update that changes nothing there)
-    if matches!(head, HeadState::Branch { .. }) && logs_head(&repo_config_flag) {
-        use std::io::Write;
-        let log = location.git_directory.join("logs").join("HEAD");
-        let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
-            let _ = writeln!(file, "{head_id} {head_id} {}\treset: moving to HEAD", log_identity(&committer));
-        }
-    }
+    // `git reset --hard` leaves the commit it moved from in ORIG_HEAD, and a line in HEAD's reflog (the checkout's own:
+    // a linked worktree has its own HEAD log)
+    record_reset_to_head(
+        &location.git_directory,
+        head_id,
+        matches!(head, HeadState::Branch { .. }),
+        &repo_config_flag,
+        &committer,
+    );
     if !applied.notices.is_empty() {
         return Err(partial_error(
             OP,
@@ -400,7 +450,42 @@ pub(crate) fn push(
             ),
         ));
     }
+    if include_untracked {
+        remove_empty_untracked_folders(&txn.repo, &workdir);
+    }
     Ok(StashPushResult { created: true, id: Some(work_commit.to_string()) })
+}
+
+/// `git clean -d` after the reset: the untracked folders that hold nothing (the ones an untracked file left empty, and
+/// the ones that were empty) are removed, the deepest first. Ignored folders, links and other repositories stay, and
+/// a folder that is not empty is never touched (`remove_dir` fails on it).
+fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path) {
+    fn walk(repo: &Repository, base: &Path, relative: &str) {
+        let at = if relative.is_empty() { base.to_path_buf() } else { base.join(relative) };
+        let Ok(entries) = std::fs::read_dir(&at) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if relative.is_empty() && name == ".git" {
+                continue;
+            }
+            let child = if relative.is_empty() { name.to_string() } else { format!("{relative}/{name}") };
+            let path = base.join(&child);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if !meta.is_dir() || meta.file_type().is_symlink() || crate::native::is_reparse_point(&path) {
+                continue;
+            }
+            if path.join(".git").exists() {
+                continue;
+            }
+            walk(repo, base, &child);
+            let empty = std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none());
+            if empty && !repo.status_should_ignore(Path::new(&format!("{child}/"))).unwrap_or(true) {
+                let _ = std::fs::remove_dir(&path);
+            }
+        }
+    }
+    walk(repo, workdir, "");
 }
 
 /// The Git folder `forget_record` takes, for a caller that has a repository.

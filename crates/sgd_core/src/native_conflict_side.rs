@@ -77,6 +77,8 @@ pub(crate) fn take(
         ));
     }
 
+    // a path with a clean filter is refused by name before anything changes: `git add` would run the filter
+    native_write::guards::refuse_filtered_staging(git, &txn.repo, &txn.index, OP, &[path])?;
     // a private copy of the index in which the path holds what is on the disk now (and no other path is conflicted),
     // so that the proof sees a path whose file is what the index says and the move is the choice of a side
     let mut scratch = Index::open(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
@@ -159,10 +161,12 @@ pub(crate) fn take(
         txn.index.conflict_remove(Path::new(path)).map_err(|e| e.message().to_string())?;
         let _ = txn.index.remove_path(Path::new(path));
         if chosen.is_some() {
-            let entry = scratch
-                .get_path(Path::new(path), 0)
-                .ok_or_else(|| "the file was written but the index has no entry for it".to_string())?;
-            txn.index.add(&entry).map_err(|e| e.message().to_string())?;
+            // `git add` of the file `git checkout` wrote: the cleaned bytes (line endings, attributes) and the mode the
+            // configuration keeps, not the side's blob and mode as they are
+            txn.stage_paths(git, OP, &[path]).map_err(|e| format!("{e:#}"))?;
+            if txn.index.get_path(Path::new(path), 0).is_none() {
+                return Err("the file was written but the index has no entry for it".to_string());
+            }
         }
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
     });

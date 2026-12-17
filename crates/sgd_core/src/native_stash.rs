@@ -72,6 +72,25 @@ impl Drop for Held {
     }
 }
 
+/// Git's `copy_reflog_msg`: runs of white space (space, tab, line breaks) become one space, and the ends are trimmed. A
+/// message pasted with a line break never reaches the list as one.
+pub(crate) fn reflog_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut was_space = true;
+    for c in message.chars() {
+        let space = matches!(c, ' ' | '\t' | '\n' | '\r');
+        if was_space && space {
+            continue;
+        }
+        was_space = space;
+        out.push(if space { ' ' } else { c });
+    }
+    while out.ends_with([' ', '\t', '\n', '\r']) {
+        out.pop();
+    }
+    out
+}
+
 /// The reflog's lines, oldest first, each `(old, new, whole line without its end)`.
 fn read_log(log: &Path) -> Result<Vec<(String, String, String)>> {
     let bytes = match std::fs::read(log) {
@@ -89,7 +108,7 @@ fn read_log(log: &Path) -> Result<Vec<(String, String, String)>> {
             return Err(unsupported_error(OP, "a line of the stash list has a form this code does not rewrite"));
         };
         let valid = |id: &str| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit());
-        if !valid(old) || !valid(new) || line.as_bytes().get(40) != Some(&b' ') || line.contains('\r') {
+        if !valid(old) || !valid(new) || line.as_bytes().get(40) != Some(&b' ') {
             return Err(unsupported_error(OP, "a line of the stash list has a form this code does not rewrite"));
         }
         lines.push((old.to_string(), new.to_string(), line.to_string()));
@@ -134,7 +153,7 @@ pub(crate) fn push_entry(
     }
     let old = current.unwrap_or_else(|| ZERO.to_string());
     let mut text: String = lines.iter().map(|(_, _, line)| format!("{line}\n")).collect();
-    text.push_str(&format!("{old} {new} {who}\t{message}\n"));
+    text.push_str(&format!("{old} {new} {who}\t{}\n", reflog_message(message)));
     log_lock.replace(&log, &text)?;
     ref_lock.replace(&reference, &format!("{new}\n"))?;
     Ok(())

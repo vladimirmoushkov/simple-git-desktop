@@ -78,30 +78,25 @@ fn entry_of(path: &str, id: Oid, mode: u32) -> IndexEntry {
     }
 }
 
-/// Bringing the staged state back makes Git reset the index first: a line in HEAD's reflog, as `git reset` writes it
-/// (written before the merge is tried, so a refusal leaves it too).
+/// Bringing the staged state back makes Git reset the index first (`git reset`): ORIG_HEAD at HEAD and a line in HEAD's
+/// reflog, as `git reset` writes them (before the merge is tried, so a refusal leaves them too).
 fn log_index_reset(git: &Git, location: &RepositoryLocation, repo: &Repository, head: Option<Oid>) -> Result<()> {
     let head_state = HeadState::read(repo)?;
     let logging = repo.config().ok().and_then(|c| c.get_string("core.logallrefupdates").ok());
-    if let (HeadState::Branch { .. }, Some(head_id)) = (&head_state, head)
-        && crate::native_stash_push::logs_head(&logging)
-    {
-        use std::io::Write;
+    if let Some(head_id) = head {
         let config = repo.config().map_err(|e| native_write::fatal(&e))?;
         let committer = identity::signature(
             git,
             Role::Committer,
             &crate::native_stash_push::stash_ident(git, &config, Role::Committer),
         )?;
-        let log = location.git_directory.join("logs").join("HEAD");
-        let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
-            let _ = writeln!(
-                file,
-                "{head_id} {head_id} {}\treset: moving to HEAD",
-                crate::native_stash_push::log_identity(&committer)
-            );
-        }
+        crate::native_stash_push::record_reset_to_head(
+            &location.git_directory,
+            head_id,
+            matches!(head_state, HeadState::Branch { .. }),
+            &logging,
+            &committer,
+        );
     }
     Ok(())
 }
@@ -453,9 +448,27 @@ pub(crate) fn apply(
         ));
     }
     worktree_writer::forget_record(location.git_directory.as_path());
+    // everything is in place: a failure to take the entry out of the list is not "nothing was changed"
     let dropped = if drop {
-        let current = git.open(&workdir)?;
-        crate::native_stash::drop_entry(git, &current, stash.index, &stash.id)?
+        match git
+            .open(&workdir)
+            .and_then(|current| crate::native_stash::drop_entry(git, &current, stash.index, &stash.id))
+        {
+            Ok(dropped) => dropped,
+            Err(error) => {
+                return Err(partial_error(
+                    OP,
+                    format!(
+                        "The stash was applied (the files and the index are in place), and it was kept because it \
+                         could not be deleted ({}). Delete it from the list yourself.",
+                        match error.downcast_ref::<native_write::LockHeld>() {
+                            Some(held) => format!("{} exists", held.lock),
+                            None => format!("{error:#}").trim().trim_start_matches("fatal: ").replace('\n', " "),
+                        }
+                    ),
+                ));
+            }
+        }
     } else {
         false
     };

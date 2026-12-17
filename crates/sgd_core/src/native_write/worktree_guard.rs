@@ -150,6 +150,7 @@ impl Found {
             && self.undecided.is_empty()
             && self.untracked_dirs.is_empty()
             && self.modified.is_empty()
+            && self.staged.is_empty()
             && self.untracked.is_empty()
     }
 

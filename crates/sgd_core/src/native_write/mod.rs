@@ -38,6 +38,7 @@ pub mod lock_file;
 pub mod lock_owner;
 pub mod merge_compute;
 pub mod merge_state;
+pub mod path_removal;
 pub mod path_rules;
 pub mod refs;
 pub mod rewrite;
@@ -52,6 +53,7 @@ pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
 pub use init::{init, init_with_step};
+pub use path_removal::{Removal, remove_untracked};
 pub use rewrite::{squash_commits, undo_commit};
 
 use crate::Git;

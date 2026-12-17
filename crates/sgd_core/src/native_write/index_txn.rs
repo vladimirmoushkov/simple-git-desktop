@@ -420,7 +420,7 @@ impl IndexTxn {
             if entries.len() >= 64 && same_spelling { direct.push(entry) } else { asked.push(entry) }
         }
         if !direct.is_empty() {
-            self.index.write()?;
+            self.write_unscanned()?;
             let mut plain = Index::open(&self.guard.work)?;
             for entry in direct {
                 plain.add(entry)?;
@@ -551,19 +551,24 @@ impl IndexTxn {
     /// `blob_id` answers which blob Git would store for `bytes` read from `path` (None: it cannot be told here); the
     /// default, [`IndexTxn::smudge_racy_raw`], hashes the bytes as they are, which smudges a file that Git converts
     /// on its way in (line ends) even when its converted content equals the entry's: harmless, only slower.
+    ///
+    /// Every write applies the seconds rule: `commit` and `commit_if_changed` call the raw variant when this one has
+    /// not run, so no caller can skip it. A writer that works on files Git converts (line ends, filters) should call
+    /// this one itself before it commits, with the conversion, so that its entries keep their size when the converted
+    /// content equals the entry's. An entry marked assume-unchanged is smudged too: Git compares the stat data
+    /// (`ce_match_stat_basic`), which does not look at the flag.
     pub fn smudge_racy(&mut self, blob_id: &mut BlobIdOf<'_>) {
         self.smudged = true;
         let (Some(seconds), Some(workdir)) = (self.index_seconds, self.repo.workdir().map(Path::to_path_buf)) else {
             return;
         };
-        let mut smudge: Vec<IndexEntry> = Vec::new();
+        let mut candidates: Vec<IndexEntry> = Vec::new();
         for entry in self.index.iter() {
             let stage = (entry.flags >> 12) & 3;
             let mode = entry.mode & 0o170000;
             if stage != 0
                 || entry.file_size == 0
                 || i64::from(entry.mtime.seconds()) < seconds
-                || entry.flags & ASSUME_VALID != 0
                 || entry.flags_extended & (INTENT_TO_ADD | SKIP_WORKTREE) != 0
                 || mode == 0o160000
             {
@@ -573,15 +578,20 @@ impl IndexTxn {
             if self.fresh.contains(&entry.path) {
                 continue;
             }
+            candidates.push(entry);
+        }
+        warm_up(&workdir, &candidates);
+        let mut smudge: Vec<IndexEntry> = Vec::new();
+        for entry in candidates {
             let name = String::from_utf8_lossy(&entry.path).into_owned();
             // `ce_match_stat_basic` first: a file whose size or time is no longer the entry's is a change Git (and
-            // every later status) sees at once, so its content is not read; the entry keeps its stat data
-            if stat_differs(&workdir.join(&name), &entry) {
-                continue;
-            }
-            let same = read_for_comparison(&workdir.join(&name), mode == 0o120000)
-                .and_then(|bytes| blob_id(&self.repo, &self.index, &name, bytes, &entry))
-                .is_some_and(|id| id == entry.id);
+            // every later status) sees at once, so its content is not read; the entry keeps its stat data. The file
+            // is opened once for both, as Git opens it once.
+            let same = match read_racy_file(&workdir.join(&name), &entry) {
+                RacyRead::StatDiffers => continue,
+                RacyRead::Bytes(bytes) => blob_id(&self.repo, &self.index, &name, bytes, &entry) == Some(entry.id),
+                RacyRead::Unreadable => false,
+            };
             if !same {
                 smudge.push(entry);
             }
@@ -591,6 +601,19 @@ impl IndexTxn {
             // (the entry exists and keeps its path, so adding it only replaces it)
             let _ = self.index.add(&entry);
         }
+    }
+
+    /// Writes the transaction's index into its copy as the file it is, with no repository behind it. An index that
+    /// belongs to a repository smudges its racily clean entries on every write by comparing each of them with its
+    /// file through the diff machinery (`truncate_racily_clean`): for 6,000 files dated after the index that was
+    /// 24 times what Git took, and it is the work [`IndexTxn::smudge_racy`] does already, the way Git does it. The
+    /// repository is given back, as the callers go on adding by path.
+    fn write_unscanned(&mut self) -> Result<(), Error> {
+        let mut detached = Index::new()?;
+        self.repo.set_index(&mut detached)?;
+        let written = self.index.write();
+        self.repo.set_index(&mut self.index)?;
+        written
     }
 
     /// [`IndexTxn::smudge_racy`] with the bytes of a file taken as they are, unless it was done already.
@@ -607,7 +630,7 @@ impl IndexTxn {
             return Ok(false);
         }
         self.smudge_racy_raw();
-        self.index.write()?;
+        self.write_unscanned()?;
         let after = std::fs::read(&self.guard.work).map_err(|e| io_error(&e))?;
         if self.before.as_deref() == Some(after.as_slice()) {
             return Ok(false);
@@ -623,7 +646,7 @@ impl IndexTxn {
     /// removed on failure (the index is then unchanged).
     pub fn commit(mut self) -> Result<(), Error> {
         self.smudge_racy_raw();
-        self.index.write()?;
+        self.write_unscanned()?;
         let budget = Duration::from_millis(300);
         rename_with_retry(&self.guard.work, &self.guard.lock, budget)?;
         rename_with_retry(&self.guard.lock, &self.target, budget)?;
@@ -635,35 +658,121 @@ impl IndexTxn {
 const INTENT_TO_ADD: u16 = 0x2000;
 const SKIP_WORKTREE: u16 = 0x4000;
 
-/// Whether the file at `path` is no longer what `entry`'s stat data describes, by the fields Git compares first
-/// (`ce_match_stat_basic`): the kind, the size and the modification second. A file that cannot be looked at is not
-/// "different": it is read (and smudged when that fails), as before. Fewer fields than Git's (the creation time and the
-/// inode are left out) only mean that fewer entries are skipped.
-fn stat_differs(path: &Path, entry: &IndexEntry) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
-    let link_entry = entry.mode & 0o170000 == 0o120000;
-    let kind_differs = if link_entry { !(meta.file_type().is_symlink() || meta.is_file()) } else { !meta.is_file() };
-    if kind_differs || entry.file_size != meta.len() as u32 {
-        return true;
+/// More racy files than this are read once by several threads before the one-by-one comparison.
+const WARM_FROM: usize = 32;
+
+/// A file bigger than this is not read ahead.
+const WARM_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Reads the files of `entries` (up to sixty-four threads) and drops what it read, so that the comparison
+/// that follows finds each of them in the system's cache. The first read of a file that another program has just
+/// written waits for a virus scanner on many Windows systems (11 to 20 ms a file here, for the files a `git clone` had
+/// just written, against 1 ms for Git's own programs): 6,000 files made the one-by-one read 20 to 40 times what Git
+/// took, and the same files read by sixty-four threads took as long as Git's program did. Reading is all it does, so nothing
+/// depends on it: a file that cannot be read here is looked at again by the comparison.
+fn warm_up(workdir: &Path, entries: &[IndexEntry]) {
+    if entries.len() < WARM_FROM {
+        return;
     }
-    let Some(seconds) = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) else {
-        return false;
-    };
-    i64::from(entry.mtime.seconds()) != seconds.as_secs() as i64
+    // (the threads wait for the scanner, not for a core: sixty-four read 2,000 files in the time Git's own program took)
+    let threads = entries.len().div_ceil(4).clamp(4, 64);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let mut buffer = vec![0u8; 64 * 1024];
+                loop {
+                    let Some(entry) = entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
+                        break;
+                    };
+                    let path = workdir.join(String::from_utf8_lossy(&entry.path).as_ref());
+                    if let Some((Some(mut file), meta)) = open_itself(&path)
+                        && meta.is_file()
+                        && meta.len() <= WARM_LIMIT
+                    {
+                        while matches!(std::io::Read::read(&mut file, &mut buffer), Ok(read) if read > 0) {}
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// What one look at a racy entry's file found.
+enum RacyRead {
+    /// The file is no longer what the entry's stat data describe (`ce_match_stat_basic`): the kind, the size or the
+    /// modification second differ. Fewer fields than Git's (the creation time and the inode are left out) only mean
+    /// that fewer entries are skipped.
+    StatDiffers,
+    /// The content as an index entry would hold it: the bytes of a regular file, the target of a link (or, where links
+    /// are files, the file).
+    Bytes(Vec<u8>),
+    /// The file cannot be looked at, is neither a file nor a link, or is too big: the entry is smudged.
+    Unreadable,
 }
 
 /// A file bigger than this is not read to compare it: its entry is smudged.
 const COMPARE_LIMIT: u64 = 256 * 1024 * 1024;
 
-/// What a file holds as an index entry would hold it: the bytes of a regular file, the target of a link (or, where
-/// links are files, the file). None when the path is neither (or is too big): the entry is then smudged.
-fn read_for_comparison(path: &Path, link: bool) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if link && meta.file_type().is_symlink() {
-        let target = std::fs::read_link(path).ok()?;
-        return Some(target.to_string_lossy().into_owned().into_bytes());
+/// Opens the file at `path` once, as itself (a link is not followed), and answers from that handle: the stat fields
+/// first, then, when they match, the content.
+fn read_racy_file(path: &Path, entry: &IndexEntry) -> RacyRead {
+    let link_entry = entry.mode & 0o170000 == 0o120000;
+    let kind_differs = |meta: &std::fs::Metadata| {
+        if link_entry { !(meta.file_type().is_symlink() || meta.is_file()) } else { !meta.is_file() }
+    };
+    let Some((file, meta)) = open_itself(path) else {
+        // a folder cannot be opened as a file, but it is a change of kind, which the stat data show
+        return match std::fs::symlink_metadata(path) {
+            Ok(meta) if kind_differs(&meta) => RacyRead::StatDiffers,
+            _ => RacyRead::Unreadable,
+        };
+    };
+    if kind_differs(&meta) || entry.file_size != meta.len() as u32 {
+        return RacyRead::StatDiffers;
     }
-    if meta.is_file() && meta.len() <= COMPARE_LIMIT { std::fs::read(path).ok() } else { None }
+    if let Some(seconds) = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        && i64::from(entry.mtime.seconds()) != seconds.as_secs() as i64
+    {
+        return RacyRead::StatDiffers;
+    }
+    if link_entry && meta.file_type().is_symlink() {
+        return match std::fs::read_link(path) {
+            Ok(target) => RacyRead::Bytes(target.to_string_lossy().into_owned().into_bytes()),
+            Err(_) => RacyRead::Unreadable,
+        };
+    }
+    let Some(mut file) = file else { return RacyRead::Unreadable };
+    if !meta.is_file() || meta.len() > COMPARE_LIMIT {
+        return RacyRead::Unreadable;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    match std::io::Read::read_to_end(&mut file, &mut bytes) {
+        Ok(_) => RacyRead::Bytes(bytes),
+        Err(_) => RacyRead::Unreadable,
+    }
+}
+
+/// The file at `path` opened for reading without following a link, with its metadata (read from the handle on
+/// Windows, where this is the only look at the file).
+#[cfg(windows)]
+fn open_itself(path: &Path) -> Option<(Option<std::fs::File>, std::fs::Metadata)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened itself, as `symlink_metadata` looks at it
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(0x0020_0000).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    Some((Some(file), meta))
+}
+
+/// Everywhere else the link check is a `lstat` (no content is touched), then the open.
+#[cfg(not(windows))]
+fn open_itself(path: &Path) -> Option<(Option<std::fs::File>, std::fs::Metadata)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        // nothing to read from a handle: the caller reads the link
+        return Some((None, meta));
+    }
+    Some((Some(std::fs::File::open(path).ok()?), meta))
 }
 
 fn io_anyhow(error: &std::io::Error) -> anyhow::Error {

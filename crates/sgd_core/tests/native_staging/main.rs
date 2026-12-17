@@ -17,8 +17,8 @@ mod support;
 
 mod compare;
 mod g2fix;
-mod linked;
 mod lines;
+mod linked;
 mod racy;
 mod random;
 mod scenarios;

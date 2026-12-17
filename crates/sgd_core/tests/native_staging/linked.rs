@@ -64,11 +64,24 @@ fn each_link(name: &str, body: impl Fn(&Rig)) {
     }
 }
 
+/// The folder a link leads to, as the engine opens it (`\\?\` taken off). Win32 `CreateDirectoryW` and an exclusive
+/// create below a link fail on some Windows systems (error 183 and 80 here, under the profile's temporary folder) where
+/// Git's own tools succeed, so a test that makes a folder below a link makes it through this path.
+fn real_folder(link: &Path) -> std::path::PathBuf {
+    let resolved = std::fs::canonicalize(link).unwrap();
+    let text = resolved.to_string_lossy();
+    std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text).to_string())
+}
+
+fn write_below_link(link: &Path, name: &str, text: &str) {
+    write(&real_folder(link), name, text);
+}
+
 fn stage_and_unstage(rig: &Rig) {
     rig.both(|d| {
         write(d, "a.txt", "a changed\n");
         write(d, "new.txt", "new\n");
-        write(d, "dir/inner.txt", "inner\n");
+        write_below_link(d, "dir/inner.txt", "inner\n");
     });
     assert_eq!(rig.stage("stage through the link", &["a.txt", "new.txt", "dir/inner.txt"]), Outcome::Done);
     assert!(git_ok(&rig.pair.native, &["diff", "--cached", "--name-only"]).contains("dir/inner.txt"));
@@ -129,6 +142,29 @@ fn commit_and_branch(rig: &Rig) {
 #[test]
 fn a_commit_and_a_new_branch_through_a_link_match_git() {
     each_link("link_commit", commit_and_branch);
+}
+
+/// A switch through a link creates the folders of the branch it moves to, as Git does (the folders are made through the
+/// folder the link leads to; made through the link they failed here with error 183 while Git's own mkdir did not).
+fn switch_with_new_folders(rig: &Rig) {
+    rig.both(|d| {
+        git_ok(d, &["switch", "-q", "-c", "deep"]);
+        write_below_link(d, "dir/sub/new.txt", "new\n");
+        write_below_link(d, "other/deeper/still/x.txt", "x\n");
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0 + 500, &["commit", "-q", "-m", "folders"]);
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    git_ok(&rig.pair.git, &["switch", "-q", "deep"]);
+    sgd_core::native_write::switch_branch(&native(), &location(&rig.pair.native), "deep", &Cancel::new())
+        .expect("the switch through the link");
+    assert_same_state(&rig.pair, "a switch that creates folders, through a link");
+    assert_eq!(read(&real_folder(&rig.pair.native), "dir/sub/new.txt"), "new\n");
+}
+
+#[test]
+fn a_switch_through_a_link_creates_its_folders_like_git() {
+    each_link("link_switch", switch_with_new_folders);
 }
 
 /// A junction named as a folder is a folder to Git for Windows: the files inside are staged, not a link of mode 120000.

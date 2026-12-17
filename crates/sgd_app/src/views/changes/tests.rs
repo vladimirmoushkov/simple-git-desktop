@@ -717,8 +717,10 @@ fn a_submodule_changed_only_inside_has_a_disabled_stage_button_with_its_reason(c
 }
 
 /// T2.6, built-in engine, no Git program: three rows clicked in quick succession end on the last one's document
-/// (the earlier reads never replace it), and F5 after an edit re-reads that file and keeps the scrolled viewport.
-#[sgd_selfcheck_macros::view_test]
+/// (the earlier reads never replace it), and F5 after an edit re-reads that file and keeps the scrolled viewport. It runs
+/// under 20 scheduler seeds (`SEED` and `ITERATIONS` in the environment change that), because one seed orders the reads
+/// one way only.
+#[sgd_selfcheck_macros::view_test(iterations = 20)]
 fn native_rapid_selection_ends_on_the_latest_document_and_f5_keeps_the_viewport(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_native_rapid");
     let lines: String = (0..600).map(|n| format!("    var line{n} = {n};\n")).collect();

@@ -327,6 +327,48 @@ fn measure_racy(count: usize) {
     let names = files(count);
     rig.both(|d| fill(d, &names));
     rig.commit_all("many files", T0 + 10);
+    racy_rounds(&rig, &names, count, "files written by the test", Some(-30));
+}
+
+/// The same with files dated after the index file (a clock that was ahead, a file restored from a backup): every entry
+/// is racy for libgit2 too, which compared each of them with its file on every write (12x Git for 1,000 files, 24x for
+/// 6,000, in the review).
+fn measure_racy_future_dated(count: usize) {
+    let rig = Rig::empty(&format!("timing_racy_future_{count}"));
+    let names = files(count);
+    rig.both(|d| fill(d, &names));
+    rig.commit_all("many files", T0 + 10);
+    racy_rounds(&rig, &names, count, "files dated an hour ahead", Some(3600));
+}
+
+/// The same, in two checkouts that `git clone` made (Git's own checkout wrote their files and its index). The review
+/// measured 2.2-5.9x Git here against 0.6-0.7x for files the test wrote.
+fn measure_racy_after_clone(count: usize) {
+    let sb = Sandbox::new(&format!("timing_racy_clone_{count}"));
+    let names = files(count);
+    let upstream = sb.path("upstream");
+    std::fs::create_dir_all(&upstream).unwrap();
+    git_ok(&upstream, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&upstream, &["config", "user.name", COMMITTER.0]);
+    git_ok(&upstream, &["config", "user.email", COMMITTER.1]);
+    git_ok(&upstream, &["config", "core.autocrlf", "false"]);
+    fill(&upstream, &names);
+    git_ok(&upstream, &["add", "-A"]);
+    git_dated_ok(&upstream, T0 + 10, &["commit", "-q", "-m", "many files"]);
+    let pair = Pair { git: sb.path("git"), native: sb.path("native") };
+    for copy in [&pair.git, &pair.native] {
+        git_ok(&sb.root, &["clone", "-q", "--no-hardlinks", upstream.to_str().unwrap(), copy.to_str().unwrap()]);
+        git_ok(copy, &["config", "user.name", COMMITTER.0]);
+        git_ok(copy, &["config", "user.email", COMMITTER.1]);
+    }
+    let rig = Rig { sb, pair, oracle: oracle(), native: native() };
+    racy_rounds(&rig, &names, count, "files checked out by git clone", None);
+}
+
+/// `file_time` is where the files' modification time is set, in seconds from now (a negative one is in the past); None
+/// leaves the files as the checkout wrote them, a few seconds old, and only the index file is made older than they are
+/// (nothing then opens a file before the engine and Git do, as after a checkout by another Git).
+fn racy_rounds(rig: &Rig, names: &[String], count: usize, made_by: &str, file_time: Option<i64>) {
     let git_location = location(&rig.pair.git);
     let native_location = location(&rig.pair.native);
     let mut rows = Vec::new();
@@ -334,20 +376,30 @@ fn measure_racy(count: usize) {
         let extra = format!("extra-{}.txt", pass.replace(' ', "-"));
         rig.both(|d| write(d, &extra, "one more file\n"));
         // the files are as new as the index, and then the index looks old: every entry is racy
-        rig.both(|d| {
-            let index = d.join(".git").join("index");
-            age(&index, 120);
-            for name in &names {
-                let file = d.join(name);
-                let when = std::time::SystemTime::now() - Duration::from_secs(30);
-                std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        match file_time {
+            Some(file_time) => {
+                rig.both(|d| {
+                    let index = d.join(".git").join("index");
+                    age(&index, 120);
+                    for name in names {
+                        let file = d.join(name);
+                        let now = std::time::SystemTime::now();
+                        let when = if file_time < 0 {
+                            now - Duration::from_secs(file_time.unsigned_abs())
+                        } else {
+                            now + Duration::from_secs(file_time as u64)
+                        };
+                        std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+                    }
+                });
+                // (the entries record the old times of the files: a status brings them up to date, as it would in the app)
+                rig.both(|d| {
+                    git_ok(d, &["update-index", "--really-refresh"]);
+                    age(&d.join(".git").join("index"), 120);
+                });
             }
-        });
-        // (the entries record the old times of the files: a status brings them up to date, as it would in the app)
-        rig.both(|d| {
-            git_ok(d, &["update-index", "--really-refresh"]);
-            age(&d.join(".git").join("index"), 120);
-        });
+            None => rig.both(|d| age(&d.join(".git").join("index"), 3600)),
+        }
         let change = rig.changes(&[extra.as_str()]);
         let (mut git_time, mut native_time) = (Duration::ZERO, Duration::ZERO);
         let run_git = |t: &mut Duration| {
@@ -368,7 +420,7 @@ fn measure_racy(count: usize) {
             run_git(&mut git_time);
         }
         rows.push(format!(
-            "{count} tracked files all racy, stage one more, {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            "{count} tracked files all racy ({made_by}), stage one more, {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
             git_time.as_secs_f64(),
             native_time.as_secs_f64(),
             native_time.as_secs_f64() / git_time.as_secs_f64()
@@ -394,6 +446,28 @@ fn stage_one_file_with_2000_racy_entries() {
 #[ignore = "the 6,000-file timing is part of the evidence run"]
 fn stage_one_file_with_6000_racy_entries() {
     measure_racy(6_000);
+}
+
+#[test]
+fn stage_one_file_with_1000_future_dated_entries() {
+    measure_racy_future_dated(1_000);
+}
+
+#[test]
+#[ignore = "the 6,000-file timing is part of the evidence run"]
+fn stage_one_file_with_6000_future_dated_entries() {
+    measure_racy_future_dated(6_000);
+}
+
+#[test]
+fn stage_one_file_with_2000_racy_entries_after_a_clone() {
+    measure_racy_after_clone(2_000);
+}
+
+#[test]
+#[ignore = "the 6,000-file timing is part of the evidence run"]
+fn stage_one_file_with_6000_racy_entries_after_a_clone() {
+    measure_racy_after_clone(6_000);
 }
 
 #[test]

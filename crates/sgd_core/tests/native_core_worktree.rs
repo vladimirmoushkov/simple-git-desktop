@@ -1,0 +1,230 @@
+//! A repository with `core.worktree` (every submodule Git makes has one: `worktree = ../../../<path>` in its Git
+//! directory, and a `.git` file in its folder) opens without a Git program and reads what Git reads. Each case is
+//! compared with the `git rev-parse` of the installed Git and, for what is read under that working folder (status,
+//! ignored files, attributes, the branches), with Git's own answer. A `core.worktree` that names another folder than the
+//! one the search found the repository in is the one case that is declined (`Unsupported`), never guessed.
+
+mod common;
+
+use common::{Sandbox, run, run_with};
+use sgd_core::{Git, RepositoryLocation, unsupported};
+use std::path::{Path, PathBuf};
+
+fn native() -> Git {
+    common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
+    Git::native(Vec::new())
+}
+
+fn same(left: &Path, right: &Path) -> bool {
+    let key = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    key(left) == key(right)
+}
+
+/// `git rev-parse` from `directory`: common dir, git dir, bare, inside the working tree, top level.
+fn oracle(environment: &[(&str, &str)], directory: &Path) -> Option<Vec<String>> {
+    let output = std::process::Command::new(common::git_executable())
+        .current_dir(directory)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--absolute-git-dir",
+            "--is-bare-repository",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+        ])
+        .envs(environment.iter().copied())
+        .output()
+        .expect("run git");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    (output.status.success() && lines.len() == 5).then_some(lines)
+}
+
+fn assert_same_as_git(location: &RepositoryLocation, expected: &[String], case: &str) {
+    assert!(same(&location.common_directory, Path::new(&expected[0])), "{case}: common dir {location:?}");
+    assert!(same(&location.git_directory, Path::new(&expected[1])), "{case}: git dir {location:?}");
+    assert_eq!(location.is_bare, expected[2] == "true", "{case}: bare");
+    assert_eq!(expected[3], "true", "{case}: Git says the folder is inside the working tree");
+    let ours = location.worktree_path.as_deref().unwrap_or_else(|| panic!("{case}: no working folder"));
+    assert!(same(ours, Path::new(&expected[4])), "{case}: working folder {ours:?} vs {}", expected[4]);
+}
+
+fn compare(git: &Git, path: &Path, case: &str) -> RepositoryLocation {
+    let expected = oracle(&[], path).unwrap_or_else(|| panic!("{case}: Git itself failed here"));
+    let location = git.open(path).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+    assert_same_as_git(&location, &expected, case);
+    location
+}
+
+fn summary(status: &sgd_core::RepositoryStatus) -> Vec<String> {
+    let mut lines: Vec<String> =
+        status.changes.iter().map(|c| format!("{}{} {}", c.index_code, c.worktree_code, c.path)).collect();
+    lines.sort();
+    lines
+}
+
+/// The Git directory a submodule folder's `.git` file leads to.
+fn git_directory_of(module: &Path) -> PathBuf {
+    let line = std::fs::read_to_string(module.join(".git")).unwrap();
+    module.join(line.trim().trim_start_matches("gitdir:").trim())
+}
+
+/// A superproject with one submodule made by Git's own `submodule add`.
+fn superproject(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
+    let upstream = sandbox.init("upstream");
+    sandbox.write(&upstream, "lib.txt", "one\n");
+    sandbox.write(&upstream, "src/deep/a.txt", "deep\n");
+    sandbox.commit(&upstream, "Start the library");
+    let root = sandbox.init("super");
+    sandbox.write(&root, "README.md", "# Super\n");
+    sandbox.commit(&root, "Start the superproject");
+    run(
+        &root,
+        &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", upstream.to_str().unwrap(), "libs/lib"],
+    );
+    run(&root, &["commit", "--quiet", "-m", "Add the submodule"]);
+    let module = root.join("libs").join("lib");
+    (root, module)
+}
+
+#[test]
+fn a_submodule_made_by_git_opens_from_its_folder_and_from_below_it() {
+    let sandbox = Sandbox::new("cwt_submodule");
+    let (_root, module) = superproject(&sandbox);
+    // (the Git directory's configuration really has the setting this test is about)
+    let config = std::fs::read_to_string(git_directory_of(&module).join("config")).unwrap();
+    assert!(config.contains("worktree ="), "Git did not write core.worktree: {config}");
+    let git = native();
+    compare(&git, &module, "the submodule's folder");
+    compare(&git, &module.join("src"), "a folder below it");
+    compare(&git, &module.join("src").join("deep"), "two folders below it");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+#[test]
+fn what_is_read_under_the_working_folder_is_what_git_reads() {
+    let sandbox = Sandbox::new("cwt_reads");
+    let (root, module) = superproject(&sandbox);
+    let git_directory = git_directory_of(&module);
+    // Ignore rules: the working folder's .gitignore, the Git directory's info/exclude.
+    sandbox.write(&module, ".gitignore", "ignored-by-file.txt\n");
+    std::fs::create_dir_all(git_directory.join("info")).unwrap();
+    std::fs::write(git_directory.join("info").join("exclude"), "ignored-by-info.txt\n").unwrap();
+    // Attributes: the working folder's .gitattributes, the Git directory's info/attributes.
+    sandbox.write(&module, ".gitattributes", "*.crlf text eol=crlf\n");
+    std::fs::write(git_directory.join("info").join("attributes"), "*.bin -text\n").unwrap();
+    sandbox.write_bytes(&module, "a.crlf", b"line\r\nline\r\n");
+    run(&module, &["add", ".gitattributes", "a.crlf", ".gitignore"]);
+    run(&module, &["commit", "--quiet", "-m", "Rules"]);
+    // Changes of every kind.
+    sandbox.write(&module, "lib.txt", "edited\n");
+    sandbox.write(&module, "untracked.txt", "new\n");
+    sandbox.write(&module, "ignored-by-file.txt", "x\n");
+    sandbox.write(&module, "ignored-by-info.txt", "x\n");
+    sandbox.write_bytes(&module, "a.crlf", b"line\r\nline\r\nmore\r\n");
+    sandbox.write_bytes(&module, "b.bin", b"x\r\ny\r\n");
+    sandbox.write(&module, "src/deep/a.txt", "deep edited\n");
+    sandbox.write(&module, "staged.txt", "staged\n");
+    run(&module, &["add", "staged.txt"]);
+
+    let built_in = native();
+    let location = compare(&built_in, &module, "the submodule with changes");
+    let ours = built_in.status(&location).expect("status under core.worktree");
+    let oracle_git = common::git();
+    let expected = oracle_git.status_command(&oracle_git.open(&module).expect("Git opens it")).expect("Git's status");
+    assert_eq!(summary(&ours), summary(&expected));
+    assert!(summary(&ours).iter().any(|line| line.ends_with("untracked.txt")), "{:?}", summary(&ours));
+    assert!(!summary(&ours).iter().any(|line| line.contains("ignored-by")), "{:?}", summary(&ours));
+    // The branches and the tips of the repository (they live in the Git directory, whatever the working folder is).
+    let tips = built_in.list_branch_tips(&location).expect("branch tips under core.worktree");
+    let expected_tips = oracle_git.list_branch_tips(&oracle_git.open(&module).unwrap()).expect("Git's tips");
+    assert_eq!(format!("{tips:?}"), format!("{expected_tips:?}"));
+    // The superproject sees the submodule as a changed entry, as it did before.
+    let super_status = built_in.status(&built_in.open(&root).unwrap()).expect("the superproject's status");
+    let super_expected = oracle_git.status_command(&oracle_git.open(&root).unwrap()).unwrap();
+    assert_eq!(summary(&super_status), summary(&super_expected));
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}
+
+#[test]
+fn an_absolute_and_a_relative_core_worktree_that_name_the_folder_open_as_git_opens_them() {
+    let sandbox = Sandbox::new("cwt_forms");
+    let (_root, module) = superproject(&sandbox);
+    let git = native();
+    // The relative form Git wrote is already covered; rewrite it absolute, then relative with extra `..` and `.`.
+    let forms = [
+        module.to_str().unwrap().to_string(),
+        module.to_str().unwrap().replace('\\', "/"),
+        "../../../../libs/lib/".to_string(),
+        "../../../../libs/./lib".to_string(),
+        "../../../../libs/../libs/lib".to_string(),
+    ];
+    for form in forms {
+        let file = git_directory_of(&module).join("config");
+        run_with(&[], &sandbox.root, &["config", "--file", file.to_str().unwrap(), "core.worktree", &form]);
+        let case = format!("core.worktree = {form}");
+        let expected = oracle(&[], &module);
+        let opened = git.open(&module);
+        match (expected, opened) {
+            (Some(expected), Ok(location)) => assert_same_as_git(&location, &expected, &case),
+            (None, Err(error)) => assert!(unsupported(&error).is_none(), "{case}: {error:#}"),
+            // A form this reads as another folder than Git does is declined, never opened differently.
+            (Some(_), Err(error)) => assert!(unsupported(&error).is_some(), "{case}: {error:#}"),
+            (None, Ok(location)) => panic!("{case}: Git refuses and the engine opened {location:?}"),
+        }
+    }
+    assert!(git.cli_attempts().is_empty());
+}
+
+#[test]
+fn a_ceiling_folder_stops_the_search_for_a_submodule_as_it_does_for_git() {
+    let sandbox = Sandbox::new("cwt_ceiling");
+    let (_root, module) = superproject(&sandbox);
+    let below = module.join("src");
+    let ceiling = module.to_str().unwrap().to_string();
+    let git = Git::native([("GIT_CEILING_DIRECTORIES".to_string(), ceiling.clone())]);
+    // Git must not climb into the ceiling folder itself: from below it nothing is found.
+    assert!(oracle(&[("GIT_CEILING_DIRECTORIES", &ceiling)], &below).is_none());
+    let error = git.open(&below).unwrap_err();
+    assert!(unsupported(&error).is_none(), "{error:#}");
+    // The folder itself is still opened, and a ceiling above it changes nothing.
+    let expected = oracle(&[("GIT_CEILING_DIRECTORIES", &ceiling)], &module).expect("Git opens the folder");
+    assert_same_as_git(&git.open(&module).unwrap(), &expected, "the folder at its ceiling");
+    let above = sandbox.root.to_str().unwrap().to_string();
+    let git = Git::native([("GIT_CEILING_DIRECTORIES".to_string(), above.clone())]);
+    let expected = oracle(&[("GIT_CEILING_DIRECTORIES", &above)], &below).expect("Git finds it");
+    assert_same_as_git(&git.open(&below).unwrap(), &expected, "a ceiling above");
+}
+
+#[test]
+fn a_core_worktree_that_names_another_folder_is_declined_and_nothing_else_is() {
+    let sandbox = Sandbox::new("cwt_elsewhere");
+    let (_root, module) = superproject(&sandbox);
+    let elsewhere = sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    run_with(&[], &module, &["config", "core.worktree", elsewhere.to_str().unwrap()]);
+    let git = native();
+    let error = git.open(&module).unwrap_err();
+    assert!(unsupported(&error).is_some(), "{error:#}");
+    // The same for an ordinary checkout whose configuration points at another folder.
+    let repo = sandbox.init("plain");
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    run_with(&[], &repo, &["config", "core.worktree", elsewhere.to_str().unwrap()]);
+    let error = git.open(&repo).unwrap_err();
+    assert!(unsupported(&error).is_some(), "{error:#}");
+    // A linked worktree of a repository with core.worktree is declined as well (Git ignores the setting there).
+    let main = sandbox.init("main");
+    sandbox.write(&main, "a.txt", "one\n");
+    sandbox.commit(&main, "first");
+    let linked = sandbox.path(&["linked"]);
+    run(&main, &["worktree", "add", "--quiet", "-b", "side", linked.to_str().unwrap()]);
+    run_with(&[], &main, &["config", "core.worktree", main.to_str().unwrap()]);
+    if let Ok(location) = git.open(&linked) {
+        // If the engine opens it, it must be exactly what Git says.
+        let expected = oracle(&[], &linked).expect("Git opens the linked worktree");
+        assert_same_as_git(&location, &expected, "a linked worktree");
+    }
+    assert!(git.cli_attempts().is_empty());
+}

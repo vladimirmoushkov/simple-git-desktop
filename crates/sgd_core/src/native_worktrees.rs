@@ -780,30 +780,7 @@ fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change]) -> Resul
         }
     }
     let index = git2::Index::new().map_err(|e| crate::native_write::fatal(&e))?;
-    refuse_filtered_add(git, repo, &index, changes)
-}
-
-/// The files a new worktree writes are converted by the rules of the target (read the way checkout reads them: the
-/// index being built first, then the working file); any naming a conversion, or any attribute that cannot be read,
-/// refuses the add. (Formerly `guards::refuse_filtered_switch`, which the switch no longer uses.)
-fn refuse_filtered_add(git: &Git, repo: &Repository, index: &git2::Index, changes: &[Change]) -> Result<()> {
-    use crate::native_patch::attributes::ReadOrder;
-    use crate::native_write::guards::{FilterCheck, IndexView, refuse_named};
-    let regular = |entry: Option<(Oid, u32)>| entry.is_some_and(|(_, mode)| mode & 0o170000 == 0o100000);
-    let written = FilterCheck::new(git, repo, ADD, ReadOrder::IndexThenFile)?;
-    let after = IndexView::after_switch(repo, index, changes);
-    let mut found = Vec::new();
-    for change in changes.iter().filter(|change| regular(change.new)) {
-        let resolved =
-            written.resolve(&change.path, &after).map_err(|d| crate::native_write::guards::undecided(ADD, &d))?;
-        if ["filter", "working-tree-encoding"]
-            .iter()
-            .any(|name| matches!(resolved.get(name), crate::native_patch::attributes::Setting::Value(_)))
-        {
-            found.push(change.path.clone());
-        }
-    }
-    refuse_named(ADD, &found)
+    crate::native_write::guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
 }
 
 /// `branch.autoSetupMerge`: what the new branch follows when it starts at a remote-tracking branch.

@@ -162,11 +162,10 @@ pub fn undo_commit(
     let who = committer(git, &repo)?;
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable(OP, &HOOKS)?;
-    let workdir = location.worktree_path.clone().expect("checked by open_for_write");
 
     let head_lock = HeadLock::take(&repo, OP)?;
     head_lock.verify(&HeadState::Branch { name: branch.to_string(), target: Some(expected) })?;
-    let mut txn = IndexTxn::begin(&super::resolved_folder(&workdir), OP)?;
+    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), OP)?;
     // Again under the locks: nobody moved the branch or started an operation since the first look
     verify_checkout(&repo, branch, expected)?;
 

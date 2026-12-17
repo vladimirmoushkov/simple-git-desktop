@@ -8,7 +8,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::native_write::merge_compute::{Computed, compute};
+use sgd_core::native_write::merge_compute::{Computed, compute, compute_with_base};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -16,16 +16,25 @@ use support::*;
 
 enum Oracle {
     Clean(String),
-    Conflict { tree: String, stages: Vec<(u16, String, String, String)> },
+    Conflict {
+        tree: String,
+        stages: Vec<(u16, String, String, String)>,
+    },
+    #[allow(dead_code)]
     Failed(i32, String),
 }
 
 fn run_oracle(dir: &Path, ours: &str, theirs: &str) -> Oracle {
+    run_oracle_with_base(dir, None, ours, theirs)
+}
+
+fn run_oracle_with_base(dir: &Path, base: Option<&str>, ours: &str, theirs: &str) -> Oracle {
     let mut command = Command::new(common::git_executable());
-    command
-        .current_dir(dir)
-        .args(["merge-tree", "--write-tree", "-z", "--no-messages", ours, theirs])
-        .env("LC_ALL", "C");
+    command.current_dir(dir).args(["merge-tree", "--write-tree", "-z", "--no-messages"]).env("LC_ALL", "C");
+    if let Some(base) = base {
+        command.arg(format!("--merge-base={base}"));
+    }
+    command.args([ours, theirs]);
     for (k, v) in base_variables() {
         command.env(k, v);
     }
@@ -81,8 +90,7 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                     computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
                 ));
             }
-            let mut index = computed.index;
-            let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            let ours_tree = computed.write_tree(repo).unwrap().to_string();
             if &ours_tree != tree {
                 return Err(format!("both merge cleanly to different trees: git {tree}, engine {ours_tree}"));
             }
@@ -148,6 +156,18 @@ fn history(
     ours: &[(&str, Option<&str>)],
     theirs: &[(&str, Option<&str>)],
 ) -> (Sandbox, std::path::PathBuf, String, String) {
+    history_modes(name, base, ours, theirs, &[], &[])
+}
+
+/// As [`history`]; each side also makes the files it lists executable.
+fn history_modes(
+    name: &str,
+    base: &[(&str, &str)],
+    ours: &[(&str, Option<&str>)],
+    theirs: &[(&str, Option<&str>)],
+    ours_executable: &[&str],
+    theirs_executable: &[&str],
+) -> (Sandbox, std::path::PathBuf, String, String) {
     let sandbox = Sandbox::new(name);
     let dir = sandbox.path("r");
     std::fs::create_dir_all(&dir).unwrap();
@@ -158,7 +178,7 @@ fn history(
     }
     git_ok(&dir, &["add", "-A"]);
     git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
-    let apply = |dir: &Path, changes: &[(&str, Option<&str>)], when: i64| {
+    let apply = |dir: &Path, changes: &[(&str, Option<&str>)], executable: &[&str], when: i64| {
         for (path, text) in changes {
             match text {
                 Some(text) => write(dir, path, text),
@@ -168,12 +188,15 @@ fn history(
             }
         }
         git_ok(dir, &["add", "-A"]);
+        for path in executable {
+            git_ok(dir, &["update-index", "--chmod=+x", "--", path]);
+        }
         git_dated_ok(dir, when, &["commit", "-q", "-m", "change"]);
     };
     git_ok(&dir, &["switch", "-q", "-c", "theirs"]);
-    apply(&dir, theirs, T0 + 100);
+    apply(&dir, theirs, theirs_executable, T0 + 100);
     git_ok(&dir, &["switch", "-q", "main"]);
-    apply(&dir, ours, T0 + 200);
+    apply(&dir, ours, ours_executable, T0 + 200);
     let o = git_ok(&dir, &["rev-parse", "main"]).trim().to_string();
     let t = git_ok(&dir, &["rev-parse", "theirs"]).trim().to_string();
     (sandbox, dir, o, t)
@@ -236,6 +259,187 @@ fn a_moved_file_whose_two_edits_conflict_is_laid_out_like_gits() {
     }
 }
 
+/// One side moves a file, the other deletes it: a conflict, with the base and the moved file listed at the new name.
+#[test]
+fn a_moved_file_deleted_on_the_other_side_is_laid_out_like_gits() {
+    let moved = [("a.txt", None), ("b.txt", Some(LINES))];
+    let deleted = [("a.txt", None)];
+    for flip in [false, true] {
+        let (o, t) = if flip { (&deleted[..], &moved[..]) } else { (&moved[..], &deleted[..]) };
+        let (_s, dir, o_id, t_id) = history("mv_delete", &[("a.txt", LINES), ("k.txt", "keep\n")], o, t);
+        let kind = answer(&dir, &o_id, &t_id).unwrap_or_else(|reason| panic!("(flipped {flip}) refused: {reason}"));
+        assert_eq!(kind, "both report the same conflicts", "flipped {flip}");
+    }
+}
+
+/// A folder moved on one side with a file in it edited, a file in it deleted on the other: a conflict, laid out at the
+/// new name; also with `merge.directoryRenames` on, where Git may carry the other side's additions along.
+#[test]
+fn a_moved_folder_with_a_file_deleted_on_the_other_side_is_never_answered_wrongly() {
+    let edited = LINES.replace("zeta six", "zeta SIX");
+    let sibling = lines_of("sibling");
+    for directory_renames in ["true", "false"] {
+        for (case, base, moved_edit, theirs) in [
+            (
+                "only file",
+                vec![("x/y/z.txt", LINES), ("run.sh", "run\n")],
+                vec![("x/y/z.txt", None), ("d2/y/z.txt", Some(edited.as_str()))],
+                vec![("x/y/z.txt", None), ("run.sh", Some("run 2\n"))],
+            ),
+            (
+                // the generator's round 367 of seed 8412: libgit2 does not see this small file as moved, Git does
+                "small file",
+                vec![("x/y/z.txt", "beta 0\niota\ntheta 2\nzeta 3\n"), ("run.sh", "run\n")],
+                vec![("x/y/z.txt", None), ("d2/y/z.txt", Some("beta 0\niota\nzeta 3\n"))],
+                vec![("x/y/z.txt", None), ("run.sh", Some("run 2\n"))],
+            ),
+            (
+                "with a sibling",
+                vec![("x/y/z.txt", LINES), ("x/y/w.txt", sibling.as_str()), ("run.sh", "run\n")],
+                vec![
+                    ("x/y/z.txt", None),
+                    ("x/y/w.txt", None),
+                    ("d2/y/z.txt", Some(edited.as_str())),
+                    ("d2/y/w.txt", Some(sibling.as_str())),
+                ],
+                vec![("x/y/z.txt", None), ("run.sh", Some("run 2\n"))],
+            ),
+        ] {
+            for flip in [false, true] {
+                let (o, t) = if flip { (&theirs, &moved_edit) } else { (&moved_edit, &theirs) };
+                let (_s, dir, o_id, t_id) = history(&format!("movedir_{case}_{flip}"), &base, o, t);
+                set_config(&dir, "merge.directoryRenames", directory_renames);
+                // the answer is Git's, or a refusal: never a different merge
+                let outcome = answer(&dir, &o_id, &t_id);
+                eprintln!("{case} (flipped {flip}, directoryRenames={directory_renames}): {outcome:?}");
+                if case == "small file" {
+                    assert!(outcome.is_err(), "libgit2 merged this cleanly; Git reports a conflict");
+                }
+            }
+        }
+    }
+}
+
+/// A file moved on both sides: to one place, or each to a place of its own. Git carries an edit to both names and
+/// libgit2 does not, so a move with an edit is still refused.
+#[test]
+fn a_file_moved_on_both_sides_merges_like_git_unless_one_side_also_edited_it() {
+    let edited = LINES.replace("zeta six", "zeta SIX");
+    let both = "rename meets change: renamed on both sides";
+    let base = [("a.txt", LINES), ("k.txt", "keep\n")];
+    let to = |path: &'static str, text: &'static str| -> Vec<(&str, Option<&str>)> {
+        vec![("a.txt", None), (path, Some(text))]
+    };
+    let edited: &'static str = Box::leak(edited.into_boxed_str());
+    let other: &'static str = Box::leak(LINES.replace("alpha one", "alpha ONE").into_boxed_str());
+    for (name, ours, theirs, expected) in [
+        ("same place", to("b.txt", LINES), to("b.txt", LINES), Ok("both merge cleanly to the same tree")),
+        ("same place, one edit", to("b.txt", LINES), to("b.txt", edited), Ok("both merge cleanly to the same tree")),
+        ("same place, two edits", to("b.txt", edited), to("b.txt", other), Err(both)),
+        ("own places", to("b.txt", LINES), to("c.txt", LINES), Ok("both report the same conflicts")),
+        ("own places, one edit", to("b.txt", LINES), to("c.txt", edited), Err(both)),
+    ] {
+        for flip in [false, true] {
+            let (o, t) = if flip { (&theirs, &ours) } else { (&ours, &theirs) };
+            let (_s, dir, o_id, t_id) = history(&format!("both_{}", name.replace([' ', ','], "_")), &base, o, t);
+            let got = answer(&dir, &o_id, &t_id);
+            assert_eq!(got, expected.map_err(str::to_string), "{name} (flipped {flip})");
+        }
+    }
+}
+
+/// The mode of a file changed on one side, and the other side changed the file: both are kept, as Git keeps them.
+#[test]
+fn a_mode_change_met_by_an_edit_a_delete_or_the_same_mode_change_merges_like_git() {
+    let edited = LINES.replace("zeta six", "zeta SIX");
+    let base = [("a.txt", LINES), ("k.txt", "keep\n")];
+    type Changes<'a> = Vec<(&'a str, Option<&'a str>)>;
+    let nothing: Changes = Vec::new();
+    let edit: Changes = vec![("a.txt", Some(edited.as_str()))];
+    let delete: Changes = vec![("a.txt", None)];
+    for (name, theirs, theirs_executable, expected) in [
+        ("edit", &edit, &[][..], "both merge cleanly to the same tree"),
+        ("delete", &delete, &[][..], "both report the same conflicts"),
+        ("same mode", &nothing, &["a.txt"][..], "both merge cleanly to the same tree"),
+    ] {
+        for flip in [false, true] {
+            // ours makes a.txt executable and changes nothing else
+            let (o, t, oe, te): (&Changes, &Changes, &[&str], &[&str]) = if flip {
+                (theirs, &nothing, theirs_executable, &["a.txt"])
+            } else {
+                (&nothing, theirs, &["a.txt"], theirs_executable)
+            };
+            let (_s, dir, o_id, t_id) = history_modes(&format!("mode_{}", name.replace(' ', "_")), &base, o, t, oe, te);
+            assert_eq!(answer(&dir, &o_id, &t_id), Ok(expected), "{name} (flipped {flip})");
+        }
+    }
+}
+
+/// A mode change that meets a move: Git carries the mode to the new name (to both, when both moved), libgit2 does not,
+/// so these are refused (the generator's rounds 389 and 486 of seed 8423).
+#[test]
+fn a_mode_change_that_meets_a_move_is_refused() {
+    let edited = LINES.replace("zeta six", "zeta SIX");
+    let base = [("a.txt", LINES), ("k.txt", "keep\n")];
+    // both moved the file, one of them made it executable: to different places, and to one place with an edit
+    for (name, ours, ours_exec, theirs, theirs_exec) in [
+        (
+            "own places",
+            vec![("a.txt", None), ("b.txt", Some(LINES))],
+            vec!["b.txt"],
+            vec![("a.txt", None), ("c.txt", Some(LINES))],
+            vec![],
+        ),
+        (
+            "one place",
+            vec![("a.txt", None), ("b.txt", Some(edited.as_str()))],
+            vec![],
+            vec![("a.txt", None), ("b.txt", Some(LINES))],
+            vec!["b.txt"],
+        ),
+        // moved and made executable on one side, edited on the other: libgit2 drops the mode
+        (
+            "moved with chmod, edited",
+            vec![("a.txt", Some(edited.as_str()))],
+            vec![],
+            vec![("a.txt", None), ("b.txt", Some(LINES))],
+            vec!["b.txt"],
+        ),
+        // a binary file made executable on one side and changed on the other: libgit2 reports a conflict, Git does not
+        ("binary", vec![], vec!["a.txt"], vec![("a.txt", Some("\0\u{1}\u{2}binary\0"))], vec![]),
+        // the other side made the file executable where it was
+        ("moved and chmod", vec![("a.txt", None), ("b.txt", Some(LINES))], vec![], vec![], vec!["a.txt"]),
+    ] {
+        for flip in [false, true] {
+            let (o, t, oe, te): (&[(&str, Option<&str>)], &[(&str, Option<&str>)], &[&str], &[&str]) = if flip {
+                (&theirs, &ours, &theirs_exec, &ours_exec)
+            } else {
+                (&ours, &theirs, &ours_exec, &theirs_exec)
+            };
+            let (_s, dir, o_id, t_id) =
+                history_modes(&format!("modemove_{}", name.replace(' ', "_")), &base, o, t, oe, te);
+            let got = answer(&dir, &o_id, &t_id);
+            assert!(got.is_err(), "{name} (flipped {flip}) was answered: {got:?}");
+        }
+    }
+}
+
+/// A merge attribute only matters for a file that both sides changed.
+#[test]
+fn a_merge_attribute_refuses_only_when_a_file_must_be_merged_by_content() {
+    let edited = LINES.replace("zeta six", "zeta SIX");
+    let other = LINES.replace("alpha one", "alpha ONE");
+    let base = [("a.txt", LINES), ("b.txt", "bee\n"), (".gitattributes", "*.dat merge=union\n")];
+    // different files edited on the two sides: no content merge happens
+    let (_s, dir, o, t) =
+        history("attr_apart", &base, &[("a.txt", Some(edited.as_str()))], &[("b.txt", Some("bee 2\n"))]);
+    assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
+    // the same file edited on both sides: the attribute may choose the driver
+    let (_s, dir, o, t) =
+        history("attr_same", &base, &[("a.txt", Some(edited.as_str()))], &[("a.txt", Some(other.as_str()))]);
+    assert_eq!(answer(&dir, &o, &t), Err("attributes".to_string()));
+}
+
 /// A rename that is close to the threshold, an edit on the other side, is refused (the two measures may differ there).
 #[test]
 fn a_rename_near_the_similarity_threshold_is_refused() {
@@ -260,38 +464,23 @@ fn lines_of(tag: &str) -> String {
     (1..=8).map(|n| format!("{tag} line {n}\n")).collect()
 }
 
-/// `merge.renames=false`: a move is a delete and an add, for Git and for the engine, and the answers are the same.
+/// `merge.renames=false` or `diff.renames=false`: Git 2.46's `merge` and `merge-tree` still detect renames (the answer
+/// depends on the Git), so the engine refuses rather than guess.
 #[test]
-fn with_rename_detection_off_a_moved_and_edited_file_merges_like_git() {
+fn a_setting_that_turns_rename_detection_off_is_refused() {
     let edited = LINES.replace("zeta six", "zeta SIX");
-    let (_s, dir, o, t) = history(
-        "set_renames",
-        &[("a.txt", LINES), ("k.txt", "keep\n")],
-        &[("a.txt", None), ("b.txt", Some(LINES))],
-        &[("a.txt", Some(edited.as_str()))],
-    );
-    set_config(&dir, "merge.renames", "false");
-    let kind = answer(&dir, &o, &t).unwrap_or_else(|reason| panic!("merge.renames=false refused: {reason}"));
-    assert_eq!(kind, "both report the same conflicts");
-    // diff.renames alone is what only some Git commands read: not computed
-    let (_s, dir, o, t) = history(
-        "set_renames_diff",
-        &[("a.txt", LINES), ("k.txt", "keep\n")],
-        &[("a.txt", None), ("b.txt", Some(LINES))],
-        &[("a.txt", Some(edited.as_str()))],
-    );
-    set_config(&dir, "diff.renames", "false");
-    assert_eq!(answer(&dir, &o, &t), Err("settings: diff.renames".to_string()));
-    // merge.renames wins over diff.renames
-    let (_s, dir, o, t) = history(
-        "set_renames_both",
-        &[("a.txt", LINES), ("k.txt", "keep\n")],
-        &[("a.txt", None), ("b.txt", Some(LINES))],
-        &[("a.txt", Some(edited.as_str()))],
-    );
-    set_config(&dir, "diff.renames", "false");
-    set_config(&dir, "merge.renames", "true");
-    assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
+    for key in ["merge.renames", "diff.renames"] {
+        let (_s, dir, o, t) = history(
+            "set_renames",
+            &[("a.txt", LINES), ("k.txt", "keep\n")],
+            &[("a.txt", None), ("b.txt", Some(LINES))],
+            &[("a.txt", Some(edited.as_str()))],
+        );
+        set_config(&dir, key, "false");
+        assert_eq!(answer(&dir, &o, &t), Err(format!("settings: {key}")));
+        set_config(&dir, key, "true");
+        assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"), "{key}=true");
+    }
 }
 
 /// `merge.directoryRenames=false`: a file added to a folder that moved stays where it was added.
@@ -381,7 +570,8 @@ fn show_the_stage_layouts_of_rename_conflicts() {
     use sgd_core::native_write::merge_compute::compute_without;
     let ours_edit = LINES.replace("zeta six", "zeta OURS");
     let theirs_edit = LINES.replace("zeta six", "zeta THEIRS");
-    let cases: Vec<(&str, Vec<(&str, Option<&str>)>, Vec<(&str, Option<&str>)>)> = vec![
+    type Changes<'a> = Vec<(&'a str, Option<&'a str>)>;
+    let cases: Vec<(&str, Changes, Changes)> = vec![
         (
             "rename + conflicting edit",
             vec![("a.txt", None), ("b.txt", Some(ours_edit.as_str()))],
@@ -429,4 +619,232 @@ fn show_the_stage_layouts_of_rename_conflicts() {
             Err(refusal) => println!("engine refused {}", refusal.reason),
         }
     }
+}
+
+/// Git's and the engine's answers (the `kind change` refusal lifted) when one path is changed in every pair of ways:
+/// edited, deleted, made executable, turned into a link, a folder or a submodule.
+#[test]
+#[ignore = "shows how the two lay out conflicts at a path that changes kind"]
+fn show_the_layouts_of_kind_changes() {
+    use sgd_core::native_write::merge_compute::compute_without;
+    let sandbox = Sandbox::new("show_kinds");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    write(&dir, "p", LINES);
+    write(&dir, "k.txt", "keep\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    write(&dir, "target.tmp", "target\n");
+    let link = git_ok(&dir, &["hash-object", "-w", "target.tmp"]).trim().to_string();
+    std::fs::remove_file(dir.join("target.tmp")).unwrap();
+    let ops = ["edit", "delete", "chmod", "link", "folder", "submodule", "link2"];
+    for (n, op) in ops.iter().enumerate() {
+        git_ok(&dir, &["switch", "-q", "-c", op, "main"]);
+        match *op {
+            "edit" => write(&dir, "p", &LINES.replace("zeta six", "zeta EDIT")),
+            "delete" => {
+                git_ok(&dir, &["rm", "-q", "p"]);
+            }
+            "chmod" => {
+                git_ok(&dir, &["update-index", "--chmod=+x", "p"]);
+            }
+            "link" | "link2" => {
+                let cache = format!("120000,{link},p");
+                git_ok(&dir, &["update-index", "--add", "--cacheinfo", &cache]);
+            }
+            "folder" => {
+                git_ok(&dir, &["rm", "-q", "p"]);
+                write(&dir, "p/inner.txt", "inner\n");
+            }
+            _ => {
+                git_ok(
+                    &dir,
+                    &["update-index", "--add", "--cacheinfo", "160000,00000000000000005c42857b98ad85353c6affba,p"],
+                );
+            }
+        }
+        if *op == "link2" {
+            // a link with another target than "link"
+            write(&dir, "target2.tmp", "other target\n");
+            let other = git_ok(&dir, &["hash-object", "-w", "target2.tmp"]).trim().to_string();
+            std::fs::remove_file(dir.join("target2.tmp")).unwrap();
+            git_ok(&dir, &["update-index", "--add", "--cacheinfo", &format!("120000,{other},p")]);
+        }
+        if !matches!(*op, "link" | "link2" | "submodule") {
+            git_ok(&dir, &["add", "-A"]);
+        }
+        git_dated_ok(&dir, T0 + 100 + n as i64, &["commit", "-q", "-m", op]);
+        git_ok(&dir, &["reset", "-q", "--hard"]);
+        git_ok(&dir, &["switch", "-q", "main"]);
+        git_ok(&dir, &["clean", "-qfd"]);
+    }
+    let repo = git2::Repository::open(&dir).unwrap();
+    for ours in ops {
+        for theirs in ops {
+            if ours == theirs && ours != "link2" {
+                continue;
+            }
+            if matches!((ours, theirs), ("edit" | "delete" | "chmod", "edit" | "delete" | "chmod")) {
+                continue;
+            }
+            let (o, t) = (
+                git_ok(&dir, &["rev-parse", ours]).trim().to_string(),
+                git_ok(&dir, &["rev-parse", theirs]).trim().to_string(),
+            );
+            let oracle = run_oracle(&dir, &o, &t);
+            let computed = compute_without(
+                &repo,
+                repo.revparse_single(&o).unwrap().id(),
+                repo.revparse_single(&t).unwrap().id(),
+                &["kind change"],
+            )
+            .unwrap();
+            let git_text = match &oracle {
+                Oracle::Conflict { stages, .. } => format!("{stages:?}"),
+                Oracle::Clean(tree) => format!("clean {tree}"),
+                Oracle::Failed(code, text) => format!("failed {code} {text}"),
+            };
+            let engine_text = match computed {
+                Ok(c) => format!("{:?}", stage_lines(&c)),
+                Err(r) => format!("refused {}", r.reason),
+            };
+            let same = git_text == engine_text;
+            let (git_text, engine_text) = (
+                git_text.replace(&o, "OURS").replace(&t, "THEIRS"),
+                engine_text.replace(&o, "OURS").replace(&t, "THEIRS"),
+            );
+            println!(
+                "KIND|{ours} vs {theirs}|{}|git {git_text}|engine {engine_text}",
+                if same { "SAME" } else { "DIFFERENT" }
+            );
+        }
+    }
+}
+
+/// How fast the engine's merge is against `git merge-tree --write-tree`, in a repository of 10,000 files where each
+/// side changes 10, 1,000 and 5,000 of them (disjoint files). The two are run in turns, five times each; the medians are
+/// printed. The engine's time includes opening the repository and writing the merged tree (what `merge-tree` does).
+/// Run by hand: `cargo test -p sgd_core --test native_merge_cases merge_speed -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn merge_speed_against_git_merge_tree() {
+    use std::time::Instant;
+    let sandbox = Sandbox::new("merge_speed");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    git_ok(&dir, &["config", "gc.auto", "0"]);
+    let body = |i: usize| -> String { (0..12).map(|n| format!("file {i} line {n}: the quick brown fox\n")).collect() };
+    for i in 0..10_000 {
+        write(&dir, &format!("d{:03}/f{i}.txt", i / 100), &body(i));
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    println!(
+        "files 10000; per side changed; git merge-tree ms; engine ms (open + merge + write tree); engine merge only ms"
+    );
+    let sizes: Vec<usize> = std::env::var("SGD_SPEED_CHANGED")
+        .ok()
+        .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![10, 1_000, 5_000]);
+    for changed in sizes {
+        let mut tips = Vec::new();
+        for (name, first) in [("ours", 0usize), ("theirs", 5_000)] {
+            git_ok(&dir, &["switch", "-q", "-c", &format!("{name}{changed}"), "main"]);
+            for i in first..first + changed {
+                write(&dir, &format!("d{:03}/f{i}.txt", i / 100), &format!("{}extra {name}\n", body(i)));
+            }
+            git_ok(&dir, &["add", "-A"]);
+            git_dated_ok(&dir, T0 + 100, &["commit", "-q", "-m", name]);
+            tips.push(git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string());
+            git_ok(&dir, &["switch", "-q", "main"]);
+        }
+        // SGD_SPEED_PACK=1: the repository is packed first, as a repository that has been used for a while is
+        // (Git's own auto-gc packs it somewhere in this run otherwise, and then the sizes cannot be compared)
+        if std::env::var("SGD_SPEED_PACK").is_ok() {
+            git_ok(&dir, &["gc", "-q", "--prune=now"]);
+        }
+        let (mut git_ms, mut engine_ms, mut merge_ms, mut write_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for rep in 0..5 {
+            let run_git = |git_ms: &mut Vec<f64>| {
+                let start = Instant::now();
+                assert!(matches!(run_oracle(&dir, &tips[0], &tips[1]), Oracle::Clean(_)));
+                git_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            };
+            let run_engine = |engine_ms: &mut Vec<f64>, merge_ms: &mut Vec<f64>, write_ms: &mut Vec<f64>| {
+                let start = Instant::now();
+                let repo = git2::Repository::open(&dir).unwrap();
+                let merging = Instant::now();
+                let computed =
+                    compute(&repo, git2::Oid::from_str(&tips[0]).unwrap(), git2::Oid::from_str(&tips[1]).unwrap())
+                        .unwrap()
+                        .expect("answered");
+                merge_ms.push(merging.elapsed().as_secs_f64() * 1000.0);
+                let writing = Instant::now();
+                computed.write_tree(&repo).unwrap();
+                write_ms.push(writing.elapsed().as_secs_f64() * 1000.0);
+                engine_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            };
+            if rep % 2 == 0 {
+                run_git(&mut git_ms);
+                run_engine(&mut engine_ms, &mut merge_ms, &mut write_ms);
+            } else {
+                run_engine(&mut engine_ms, &mut merge_ms, &mut write_ms);
+                run_git(&mut git_ms);
+            }
+        }
+        println!(
+            "SPEED|files 10000|changed per side {changed}|git merge-tree {:.0} ms|engine {:.0} ms|engine merge only {:.0} ms|writing the tree {:.0} ms",
+            median(git_ms),
+            median(engine_ms),
+            median(merge_ms),
+            median(write_ms)
+        );
+    }
+}
+
+/// A cherry-pick (a stash apply) merges with a base that is not the merge base: the picked commit's parent.
+#[test]
+fn a_merge_with_the_base_given_is_merged_like_merge_tree_with_merge_base() {
+    let sandbox = Sandbox::new("merge_given_base");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    for (path, text) in [("a.txt", LINES), ("b.txt", LINES)] {
+        write(&dir, path, text);
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    git_ok(&dir, &["switch", "-q", "-c", "side"]);
+    write(&dir, "a.txt", &LINES.replace("alpha one", "alpha ONE"));
+    git_ok(&dir, &["commit", "-qam", "first on the side"]);
+    let parent = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    write(&dir, "b.txt", &LINES.replace("zeta six", "zeta SIX"));
+    git_dated_ok(&dir, T0 + 100, &["commit", "-qam", "second on the side"]);
+    let picked = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    git_ok(&dir, &["switch", "-q", "main"]);
+    write(&dir, "b.txt", &LINES.replace("gamma three", "gamma THREE"));
+    git_dated_ok(&dir, T0 + 200, &["commit", "-qam", "on main"]);
+    let ours = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let repo = git2::Repository::open(&dir).unwrap();
+    let id = |text: &str| git2::Oid::from_str(text).unwrap();
+    let oracle = run_oracle_with_base(&dir, Some(&parent), &ours, &picked);
+    let computed = compute_with_base(&repo, id(&parent), id(&ours), id(&picked))
+        .expect("no repository failure")
+        .expect("the same rules answer it");
+    assert_eq!(judge(&oracle, &dir, &repo, computed), Ok("both merge cleanly to the same tree"));
+    // the base counts: with the merge base found instead, the first commit of the side comes along
+    let found = compute(&repo, id(&ours), id(&picked)).expect("no repository failure").expect("answered");
+    assert!(judge(&oracle, &dir, &repo, found).is_err(), "the default merge base gives another tree");
+    // and a refusal is the same rule: a mode change met by a move
+    let base_only = compute_with_base(&repo, id(&ours), id(&ours), id(&ours)).unwrap().unwrap();
+    assert!(base_only.is_clean());
 }

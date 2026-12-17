@@ -465,6 +465,7 @@ fn steps(force: u8) -> Vec<&'static str> {
     if force == 0 {
         vec![
             "worktree-remove:checked",
+            "worktree-remove:guarded",
             "worktree-remove:proved",
             "worktree-remove:ignored-gone",
             "worktree:removals",

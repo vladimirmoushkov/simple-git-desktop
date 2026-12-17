@@ -313,7 +313,7 @@ fn is_ignored_link(git: &Git, opened: &RepositoryLocation, folder: &Path, path: 
     }
     let folder_form = format!("{path}/");
     let answers = git.paths_ignored(opened, &[path, &folder_form]);
-    answers.iter().any(|answer| *answer == IgnoreAnswer::Ignored)
+    answers.contains(&IgnoreAnswer::Ignored)
 }
 
 fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
@@ -326,6 +326,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
     let changes = head_files(&repo)?;
     let request = MoveRequest { git, location: &opened, operation: REMOVE, wording: WORDING, changes: &changes };
     let token = prove_move(&request, &repo, &index)?;
+    step("worktree-remove:guarded", false)?;
     // what is in the folder besides the tracked files, told apart before any file goes (the rules to ignore it are
     // tracked files themselves): ignored things are deleted first, anything else is not ours to delete
     let plan = plan_leftovers(git, &opened, &resolved, &index)?;

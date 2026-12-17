@@ -12,6 +12,7 @@
 
 ### Changed
 
+- Built on GPUI 0.3.0, GPUI's first release from crates.io, instead of an unreleased revision of its repository.
 - The comparison's layout buttons, view options and its More button show the same tooltips as every other button. The app no longer uses Zed's `ui`, `theme`, `icons` and `menu` crates, so their licences leave the packages.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14

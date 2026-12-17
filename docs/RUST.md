@@ -129,7 +129,7 @@ How to check:
     Button "Create branch" disabled [722,457 112x28]
   ```
 
-Support at our GPUI pin (72729192), read from its code and AccessKit's:
+Support in GPUI 0.3.0 (the same accessibility code as the earlier pin 72729192), read from its code and AccessKit's:
 
 - **Windows** (`accesskit_windows`, started by the first `WM_GETOBJECT`): name, control type, AutomationId, value
   (with SetValue), toggle, expand/collapse, selection, position and size of set, level, enabled, dialog and modal
@@ -373,7 +373,7 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
   `sync`, `speedup`, or `all`; each scene (`selfcheck/shots/scenes.rs`) opens a fresh window on a fixture
   (`shots/fixture.rs`, the port of `New-ChangesFixture.ps1` with stash and submodule variants), runs its steps and writes
   `<dir>/<area>-<scene>-<light|dark>-<w>x<h>[-<shot>].png` at 1270 × 810 and 1040 × 608. They are at the machine's display
-  scale (the C# renders at 1.0, 1.5 and 2.0), and a Linux window cannot be read back at this GPUI pin (exit 2).
+  scale (the C# renders at 1.0, 1.5 and 2.0), and GPUI 0.3.0 cannot read a Linux window back (exit 2).
   The missing-Git scene injects an empty discovery provider. Sync uses a local tracking ref and verifies that a
   menu item is painted. Tests also simulate 100%, 150% and 200% display scales in GPUI's test window.
   A new scene is a few `Step`s. Add a new sample dialog to `dialogs::samples`.

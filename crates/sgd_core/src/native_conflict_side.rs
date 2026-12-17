@@ -31,7 +31,7 @@ use git2::{Index, IndexEntry, Oid};
 use std::path::Path;
 
 const OP: &str = "resolve a conflict";
-const WORDING: Wording = Wording { verb: "checkout", keep_advice: "", move_advice: "" };
+const WORDING: Wording = Wording { verb: "checkout", keep_advice: "", move_advice: "", during: "the conflict was being resolved" };
 const GITLINK: u32 = 0o160000;
 
 fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {

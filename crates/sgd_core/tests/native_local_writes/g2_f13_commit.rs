@@ -96,7 +96,7 @@ fn a_name_that_ends_in_a_dot_keeps_it() {
 }
 
 #[test]
-fn the_flush_to_disk_costs_what_the_evidence_says() {
+fn the_flush_to_disk_timing_costs_what_the_evidence_says() {
     let sb = Sandbox::new("g2_f13_fsync");
     let pair = Pair::new(&sb);
     let rounds = 15usize;

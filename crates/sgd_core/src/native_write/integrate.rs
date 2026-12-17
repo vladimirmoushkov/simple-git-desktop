@@ -36,6 +36,7 @@ pub(super) const MERGE_WORDING: Wording = Wording {
     move_advice: "Please move or remove them before you merge.",
     during: "the merge was being made",
     submodule_gone: "is not part of the merge result",
+    whole_folder: false,
 };
 
 const HOOKS: [&str; 5] = ["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge", "post-index-change"];

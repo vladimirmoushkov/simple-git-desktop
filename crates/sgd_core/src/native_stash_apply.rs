@@ -48,6 +48,7 @@ const WORDING: Wording = Wording {
     keep_advice: "Please commit your changes or stash them before you merge.",
     move_advice: "Please move or remove them before you merge.",
     during: "the stash was being applied",
+    ..Wording::SWITCH
 };
 const GITLINK: u32 = 0o160000;
 

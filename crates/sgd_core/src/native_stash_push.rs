@@ -45,7 +45,7 @@ use std::path::Path;
 
 const OP: &str = "create a stash";
 const WORDING: Wording =
-    Wording { verb: "stash", keep_advice: "", move_advice: "", during: "the stash was being made" };
+    Wording { verb: "stash", keep_advice: "", move_advice: "", during: "the stash was being made", ..Wording::SWITCH };
 
 fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {
     git_error(format!("fatal: {cause}; nothing was changed"), 128)

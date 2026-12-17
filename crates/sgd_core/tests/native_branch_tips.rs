@@ -8,7 +8,7 @@ use sgd_core::Git;
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 #[test]

@@ -406,7 +406,7 @@ fn a_file_inside_a_submodule_that_cannot_be_read_counts_as_a_change() {
     drop(index);
     let git = {
         common::git_executable(); // the shared test environment is in place first
-        Git::native(Vec::new())
+        common::native(Vec::new())
     };
     let location = open(&git, &sup);
     let cancel = Cancel::new();

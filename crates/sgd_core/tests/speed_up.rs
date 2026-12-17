@@ -322,6 +322,8 @@ fn folders(root: &Path, found: &mut Vec<PathBuf>) {
 
 #[test]
 fn after_the_warm_up_the_refresh_and_the_submodule_read_use_the_untracked_cache() {
+    // the command route and `try_run` read the installed system configuration: so does what prepares the repository
+    common::keep_system_config();
     let sandbox = Sandbox::new("after_the_warm_up_the_refresh_and_the_submodule_read_use_the_untracked_cache");
     let library = init_with_commit(&sandbox, "library");
     let repo = init_with_commit(&sandbox, "orchard");

@@ -24,7 +24,7 @@ fn native() -> Git {
         std::fs::create_dir_all(&folder).unwrap();
         folder
     });
-    Git::native(vec![
+    common::native(vec![
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])

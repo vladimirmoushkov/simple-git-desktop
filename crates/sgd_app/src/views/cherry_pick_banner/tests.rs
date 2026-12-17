@@ -3,7 +3,6 @@
 //! (the dialog, the order, the notices) is tested in `sgd_workspace`'s `cherry_pick`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use gpui::{Entity, Role, TestAppContext, px, size};
 use sgd_workspace::commands::{CommandRegistry, cherry_pick_commands as ids};
@@ -37,16 +36,9 @@ fn repository(sandbox: &Sandbox, name: &str) -> PathBuf {
     checkout
 }
 
-/// Git run for its exit code (an expected failure: the cherry-pick stops on its conflict).
+/// A command run for its success (an expected failure: the cherry-pick stops on its conflict).
 fn try_run(checkout: &Path, args: &[&str]) -> bool {
-    let mut command = Command::new(common::git_executable());
-    command.current_dir(checkout).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command.status().expect("start git").success()
+    common::try_run(checkout, args).is_ok()
 }
 
 /// The checkout with the retry cherry-picked onto feature and stopped on its conflict, as a terminal leaves it.

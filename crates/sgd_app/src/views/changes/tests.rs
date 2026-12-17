@@ -424,8 +424,7 @@ fn conflict_checkout(sandbox: &Sandbox) -> PathBuf {
     sandbox.commit_staged(&checkout, "theirs");
     common::run(&checkout, &["checkout", "-q", "-"]);
     // The merge stops with conflicts: Git exits 1.
-    let _ =
-        std::process::Command::new(common::git_executable()).current_dir(&checkout).args(["merge", "other"]).output();
+    let _ = common::try_run(&checkout, &["merge", "other"]);
     checkout
 }
 
@@ -668,10 +667,7 @@ fn a_stopped_cherry_pick_names_the_sides_adds_the_note_and_hides_the_composer(cx
     sandbox.write(&checkout, "a.txt", "theirs\n");
     let picked = sandbox.commit(&checkout, "theirs");
     common::run(&checkout, &["checkout", "-q", "-"]);
-    let _ = std::process::Command::new(common::git_executable())
-        .current_dir(&checkout)
-        .args(["cherry-pick", "-x", &picked])
-        .output();
+    let _ = common::try_run(&checkout, &["cherry-pick", "-x", &picked]);
     let mut view = ViewHarness::open(cx, &checkout);
     let index = unstaged(&mut view).iter().position(|item| item.path == "a.txt").unwrap();
     view.click(&format!("unstaged:{index}"));
@@ -696,14 +692,7 @@ fn a_submodule_changed_only_inside_has_a_disabled_stage_button_with_its_reason(c
     let sandbox = Sandbox::new("changes_submodule");
     let library = sandbox.repository("library", &[("lib.txt", "one\n")]);
     let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
-    let add = std::process::Command::new(common::git_executable())
-        .current_dir(&checkout)
-        .args(["-c", "protocol.file.allow=always", "submodule", "add", "-q"])
-        .arg(&library)
-        .arg("libs/library")
-        .output()
-        .unwrap();
-    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+    common::run(&checkout, &["submodule", "add", "-q", &library.display().to_string(), "libs/library"]);
     common::run(&checkout, &["add", "-A"]);
     sandbox.commit_staged(&checkout, "Add the library");
     // A change inside the submodule only.

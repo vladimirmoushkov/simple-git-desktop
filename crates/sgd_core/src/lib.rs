@@ -82,6 +82,11 @@ mod route_selector_tests;
 #[cfg(test)]
 extern crate self as sgd_core;
 
+/// libgit2's Rust binding, for the app's own fixture builder (the self-checks and the renders make their repositories
+/// with it, without a Git program: `sgd_app::views::minigit`).
+#[doc(hidden)]
+pub use git2;
+
 pub use branch_details::{BranchDetails, BranchTracking};
 pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};

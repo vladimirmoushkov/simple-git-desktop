@@ -681,6 +681,8 @@ impl IndexTxn {
 }
 
 const INTENT_TO_ADD: u16 = 0x2000;
+/// (Git's smudge looks at no flag but intent-to-add; the tests name this one to show it.)
+#[cfg(test)]
 const SKIP_WORKTREE: u16 = 0x4000;
 
 /// More racy files than this are read once by several threads before the one-by-one comparison.
@@ -976,6 +978,24 @@ mod link_tests {
         Repository::init(&real).unwrap();
         let link = top.join("jn");
         link_folder(&link, &real).then_some((top, link))
+    }
+
+    /// The folder every write opens is the one a link leads to, in the plain form (no `\\?\`), whether the link is the folder
+    /// or a folder above it; a folder that is not there is given back as it was.
+    #[test]
+    fn resolved_folder_leads_through_a_link_in_the_plain_form() {
+        let Some((top, link)) = linked("resolved-link") else { return };
+        let real = std::fs::canonicalize(top.join("real")).unwrap();
+        for folder in [link.clone(), link.join(".git")] {
+            let resolved = super::super::resolved_folder(&folder);
+            assert!(!resolved.components().any(|c| c.as_os_str() == "jn"), "{}", resolved.display());
+            assert!(!resolved.to_string_lossy().starts_with(r"\\?\"), "{}", resolved.display());
+            assert!(std::fs::canonicalize(&resolved).unwrap().starts_with(&real), "{}", resolved.display());
+        }
+        let missing = link.join("not-there");
+        assert_eq!(super::super::resolved_folder(&missing), missing);
+        unlink_folder(&link);
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     /// The checkout is opened by the folder the link leads to: libgit2 and every file made in the repository's folder

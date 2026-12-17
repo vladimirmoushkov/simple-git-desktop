@@ -56,6 +56,64 @@ fn linked(name: &str, kind: Link) -> Option<Rig> {
     Some(rig)
 }
 
+/// How a link is made. `Powershell` makes a junction with `New-Item -ItemType Junction`, which does not take the same path
+/// through the system as `mklink /J`.
+#[derive(Clone, Copy, Debug)]
+enum Maker {
+    Mklink,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Powershell,
+    Symbolic,
+}
+
+fn make_with(maker: Maker, link: &Path, target: &Path) -> bool {
+    match maker {
+        Maker::Mklink => make_link(Link::Junction, link, target),
+        Maker::Symbolic => make_link(Link::Symbolic, link, target),
+        #[cfg(windows)]
+        Maker::Powershell => std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command"])
+            .arg(format!(
+                "New-Item -ItemType Junction -Path '{}' -Target '{}' | Out-Null",
+                link.display(),
+                target.display()
+            ))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success()),
+        #[cfg(not(windows))]
+        Maker::Powershell => false,
+    }
+}
+
+/// The pair of `Rig::based` with both checkouts moved into one folder that a link makes reachable under another name: the
+/// checkouts themselves are real folders, a parent of theirs is the link.
+fn below_a_link(name: &str, maker: Maker) -> Option<Rig> {
+    let mut rig = Rig::based(name);
+    let root = rig.pair.git.parent().unwrap().to_path_buf();
+    let real = root.join("real-parent");
+    std::fs::create_dir_all(&real).unwrap();
+    for d in [&rig.pair.git, &rig.pair.native] {
+        std::fs::rename(d, real.join(d.file_name().unwrap())).unwrap();
+    }
+    let via = root.join("via-parent");
+    if !make_with(maker, &via, &real) {
+        evidence("links", format!("{name}: this machine cannot make a {maker:?} link; the case was not run"));
+        return None;
+    }
+    rig.pair.git = via.join(rig.pair.git.file_name().unwrap());
+    rig.pair.native = via.join(rig.pair.native.file_name().unwrap());
+    Some(rig)
+}
+
+fn each_parent_link(name: &str, body: impl Fn(&Rig)) {
+    for maker in [Maker::Mklink, Maker::Powershell, Maker::Symbolic] {
+        if let Some(rig) = below_a_link(&format!("{name}_{}", format!("{maker:?}").to_lowercase()), maker) {
+            body(&rig);
+        }
+    }
+}
+
 fn each_link(name: &str, body: impl Fn(&Rig)) {
     for kind in [Link::Junction, Link::Symbolic] {
         if let Some(rig) = linked(&format!("{name}_{}", format!("{kind:?}").to_lowercase()), kind) {
@@ -185,4 +243,13 @@ fn a_junction_named_as_a_folder_has_its_files_staged_like_git_does() {
     let listing = git_ok(&rig.pair.native, &["ls-files", "-s", "--", "jn"]);
     assert!(listing.contains("jn/x.txt") && listing.contains("jn/sub/y.txt"), "{listing}");
     assert!(!listing.contains("120000"), "{listing}");
+}
+
+/// A folder above the checkout is the link (a junction made by `mklink /J` or by PowerShell, or a folder symbolic link):
+/// staging, a commit, a new branch and a switch that creates folders match Git's.
+#[test]
+fn a_checkout_below_a_linked_folder_is_staged_committed_and_switched_like_git_does() {
+    each_parent_link("below_link_stage", stage_and_unstage);
+    each_parent_link("below_link_commit", commit_and_branch);
+    each_parent_link("below_link_switch", switch_with_new_folders);
 }

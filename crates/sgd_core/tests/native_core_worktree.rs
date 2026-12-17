@@ -228,3 +228,30 @@ fn a_core_worktree_that_names_another_folder_is_declined_and_nothing_else_is() {
     }
     assert!(git.cli_attempts().is_empty());
 }
+
+#[test]
+fn the_changes_inside_a_submodule_are_counted_as_git_lists_them() {
+    let sandbox = Sandbox::new("cwt_count");
+    let (root, module) = superproject(&sandbox);
+    sandbox.write(&module, "lib.txt", "edited inside\n");
+    sandbox.write(&module, "notes.txt", "untracked inside\n");
+    sandbox.write(&module, "build/a.txt", "a\n");
+    sandbox.write(&module, "build/b.txt", "b\n");
+    let built_in = native();
+    let cancel = sgd_core::Cancel::new();
+    let checkout = built_in
+        .list_submodules(&built_in.open(&root).unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.path == "libs/lib")
+        .unwrap()
+        .checkout()
+        .unwrap();
+    // What `git status` lists: the modified file, the untracked file and the untracked folder.
+    let listed = run(&module, &["status", "--porcelain=v2", "-z", "--no-renames"]);
+    let expected = listed.split('\0').filter(|record| !record.is_empty()).count();
+    assert_eq!(expected, 3, "{listed:?}");
+    assert_eq!(built_in.count_changes_inside(&checkout, 100, &cancel).unwrap(), expected);
+    assert!(built_in.has_changes_inside(&checkout, &cancel).unwrap());
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}

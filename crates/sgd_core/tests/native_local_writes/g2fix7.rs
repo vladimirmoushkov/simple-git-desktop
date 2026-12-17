@@ -146,3 +146,30 @@ fn a_path_that_is_not_text_names_the_operation_that_asked() {
     let text = error.to_string();
     assert!(text.contains("pull") && !text.contains("switch branches"), "{text}");
 }
+
+/// A submodule folder that holds files and is going gives the reason in the caller's words, not the switch's.
+#[test]
+fn a_submodule_folder_that_is_going_says_why_in_the_callers_words() {
+    let sb = Sandbox::new("g2fix7_submodule_words");
+    let pair = Pair::new(&sb);
+    write(&pair.native, "sub/loose.txt", "a loose file\n");
+    let change = sgd_core::native_write::checkout_guards::Change {
+        path: "sub".into(),
+        old: Some((git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap(), 0o160000)),
+        new: None,
+    };
+    for (wording, said, not) in [
+        (Wording::SWITCH, "is not part of the branch you are switching to", "removing"),
+        (Wording::REMOVE_WORKTREE, "belongs to the worktree you are removing", "switching"),
+    ] {
+        let error = sgd_core::native_write::checkout_guards::refuse_submodule_removal(
+            &pair.native,
+            "do it",
+            wording.submodule_gone,
+            std::slice::from_ref(&change),
+        )
+        .expect_err("a folder with files is refused");
+        let text = error.to_string();
+        assert!(text.contains(said) && !text.contains(not), "{text}");
+    }
+}

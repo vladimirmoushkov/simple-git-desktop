@@ -81,6 +81,9 @@ pub struct Wording {
     /// What was going on, for the notice about a file that changed under the writer: "<file> changed while <this> and
     /// was left as it is" ("the branch was being switched").
     pub during: &'static str,
+    /// Why a submodule's folder is going: "the folder of the submodule X <this>, and it holds files" ("is not part of
+    /// the branch you are switching to").
+    pub submodule_gone: &'static str,
 }
 
 impl Wording {
@@ -89,6 +92,7 @@ impl Wording {
         keep_advice: "Please commit your changes or stash them before you switch branches.",
         move_advice: "Please move or remove them before you switch branches.",
         during: "the branch was being switched",
+        submodule_gone: "is not part of the branch you are switching to",
     };
 
     /// Removing a worktree (`git worktree remove`).
@@ -97,6 +101,7 @@ impl Wording {
         keep_advice: "Please commit your changes or stash them before you remove the worktree.",
         move_advice: "Please move or remove them before you remove the worktree.",
         during: "the worktree was being removed",
+        submodule_gone: "belongs to the worktree you are removing",
     };
 }
 
@@ -687,7 +692,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     // the checks that need no look at the disk
     checkout_guards::refuse_unmerged(index)?;
     guards::refuse_attribute_files_naming_filters(repo, operation, changes)?;
-    checkout_guards::refuse_submodule_removal(workdir, operation, changes)?;
+    checkout_guards::refuse_submodule_removal(workdir, operation, request.wording.submodule_gone, changes)?;
 
     let git_dir = repo.path().to_path_buf();
     let record = writer::load_record(&git_dir);

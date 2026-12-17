@@ -51,7 +51,10 @@ param(
     [int] $TimeoutSec = 120,
     [string[]] $AllowChild = @(),
     # idle scenario: how long the driver is asked to keep the app up after "usable" (the gate requires 10 s)
-    [int] $IdleSeconds = 12
+    [int] $IdleSeconds = 12,
+    # selfcheck:<area> scenarios: the failing checks that are known engine gaps (tools/nogit/known-gaps.json). They are
+    # reported apart ("failing, known gap"); the verdict and the exit code stay FAIL while any check fails.
+    [string] $KnownGaps = (Join-Path $PSScriptRoot 'known-gaps.json')
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\Gate.ps1')
@@ -140,12 +143,26 @@ foreach ($name in $lanes) {
             $label, $verdict, $result.ProcessesCreated, $result.Children, $result.GitLike, $result.TripwireHits, $result.Unreadable,
             $result.OtherChildren, $result.ProcessesCreated, $result.Accounted, $traceText, $result.Seconds)
         foreach ($reason in $reasons) { Say "           - $reason" }
+        $gapFacts = $null
+        if ($Scenario -like 'selfcheck:*' -and $result.RunDir -and (Test-Path -LiteralPath (Join-Path $result.RunDir 'stdout.txt'))) {
+            $known = if (Test-Path -LiteralPath $KnownGaps) { Get-Content -Raw -LiteralPath $KnownGaps | ConvertFrom-Json } else { $null }
+            $output = Get-Content -LiteralPath (Join-Path $result.RunDir 'stdout.txt')
+            $failed = @($output | Where-Object { $_ -match '^FAILED: ' } | ForEach-Object { $_.Substring(8).Trim() })
+            $passed = @($output | Where-Object { $_ -match '^PASS  ' } | ForEach-Object { ($_.Substring(6) -split '\s{2,}')[0].Trim() })
+            $inList = @($failed | Where-Object { $known -and $known.checks.PSObject.Properties.Name -contains $_ })
+            $notKnown = @($failed | Where-Object { $inList -notcontains $_ })
+            $stale = @($passed | Where-Object { $known -and $known.checks.PSObject.Properties.Name -contains $_ })
+            foreach ($check in $inList) { Say "           failing, known gap: $check ($($known.checks.$check.gap); owner $($known.checks.$check.owner))" }
+            foreach ($check in $notKnown) { Say "           failing, NOT a known gap: $check" }
+            foreach ($check in $stale) { Say "           known gap now PASSES (take it out of known-gaps.json once it also passes with an empty cli_attempts): $check" }
+            $gapFacts = [pscustomobject]@{ knownGap = $inList; notKnown = $notKnown; nowPassing = $stale }
+        }
         foreach ($record in @($result.Records | Where-Object { -not $_.IsRoot })) { Say "           child: $(Format-RecordLine $record)" }
         foreach ($hit in $result.Tripwire) { Say "           tripwire: ppid=$($hit.ppid) args=$($hit.args)" }
         $summaries += [pscustomobject]@{
             lane = $name; launch = $launch.Phase; verdict = $verdict; reasons = @($reasons); processes = $result.ProcessesCreated; children = $result.Children
             git = $result.GitLike; tripwire = $result.TripwireHits; unreadable = $result.Unreadable; other = $result.OtherChildren
-            accounted = $result.Accounted; rootExitCode = $result.RootExitCode; timedOut = $result.TimedOut; trace = $traceFacts
+            accounted = $result.Accounted; gaps = $gapFacts; rootExitCode = $result.RootExitCode; timedOut = $result.TimedOut; trace = $traceFacts
             runDir = $result.RunDir; removedFromPath = $result.PathFoldersRemoved; environmentOverrides = $result.EnvironmentOverrides
         }
     }

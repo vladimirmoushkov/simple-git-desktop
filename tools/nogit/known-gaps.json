@@ -1,0 +1,50 @@
+{
+  "about": "Failing self-checks that need engine work not built yet. Reported by run-gate.ps1 as 'failing, known gap'; the verdict stays FAIL. A check leaves this list only when it passes with no Git program and an empty cli_attempts().",
+  "checks": {
+    "views::stash::apply_apply_and_delete_and_delete_work_from_the_stash_pane": {
+      "gap": "apply_stash: verify_stash/has_staged_changes ask `rev-parse`, apply asks `stash apply`",
+      "owner": "lane A, nogit/stash-wip",
+      "closedBy": null
+    },
+    "views::cherry_pick_banner::continue_waits_for_the_conflict_and_finishes_the_cherry_pick": {
+      "gap": "cherry-pick --continue is a Git program",
+      "owner": "lane C, T5d",
+      "closedBy": null
+    },
+    "views::cherry_pick_banner::abort_asks_first_and_returns_the_branch_to_where_it_was": {
+      "gap": "cherry-pick --abort is a Git program",
+      "owner": "lane C, T5d",
+      "closedBy": null
+    },
+    "views::submodules::a_moved_submodule_in_changes_shows_its_commits_and_stages_the_new_pointer": {
+      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
+      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
+      "closedBy": null
+    },
+    "views::submodules::f6_reaches_a_submodules_detail_on_its_primary_action": {
+      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
+      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
+      "closedBy": null
+    },
+    "views::submodules::initialize_works_from_the_detail_the_row_and_the_keyboard": {
+      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
+      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
+      "closedBy": null
+    },
+    "views::submodules::the_list_shows_rows_by_attention_and_the_detail_follows_the_selection": {
+      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
+      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
+      "closedBy": null
+    },
+    "views::submodules::update_all_asks_first_and_the_menu_lists_the_submodule_commands": {
+      "gap": "Git::open declines core.worktree (native_open.rs:84), which every submodule has",
+      "owner": "lane B, nogit/proof (core.worktree, T8.2 follow-up)",
+      "closedBy": null
+    },
+    "views::changes::primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message": {
+      "gap": "a pre-commit hook needs `sh`, found only in a Git for Windows install; fails only where there is none (the absent lanes on Windows)",
+      "owner": "environment: needs a POSIX shell; owner's decision",
+      "closedBy": null
+    }
+  }
+}

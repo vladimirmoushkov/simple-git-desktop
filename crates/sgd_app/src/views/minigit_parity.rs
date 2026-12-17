@@ -103,8 +103,13 @@ fn observe(real: &Real, directory: &Path, root: &Path, by_path: bool) -> Vec<Str
     let history = git(&["log", "--format=%s|%T|%P", "--topo-order", "--all"]);
     for line in history.lines() {
         let mut parts = line.splitn(3, '|');
-        let (subject, tree, parents) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        let subject = subject.split(' ').map(|word| if word.len() == 7 && word.bytes().all(|b| b.is_ascii_hexdigit()) { "<id>" } else { word }).collect::<Vec<_>>().join(" ");
+        let (subject, tree, parents) =
+            (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let subject = subject
+            .split(' ')
+            .map(|word| if word.len() == 7 && word.bytes().all(|b| b.is_ascii_hexdigit()) { "<id>" } else { word })
+            .collect::<Vec<_>>()
+            .join(" ");
         let tree = if by_path { "" } else { tree };
         add("log", format!("{subject} | {tree} | {} parents", parents.split_whitespace().count()));
     }
@@ -113,12 +118,21 @@ fn observe(real: &Real, directory: &Path, root: &Path, by_path: bool) -> Vec<Str
     add("refs", git(&["for-each-ref", "--format=%(refname) %(upstream)"]));
     add("stash", git(&["stash", "list", "--format=%s|%T"]));
     let worktrees = git(&["worktree", "list", "--porcelain"]).replace('\\', "/");
-    add("worktrees", worktrees.lines().map(|line| if line.starts_with("HEAD ") { "HEAD <id>" } else { line }).collect::<Vec<_>>().join("\n"));
+    add(
+        "worktrees",
+        worktrees
+            .lines()
+            .map(|line| if line.starts_with("HEAD ") { "HEAD <id>" } else { line })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     add("config", git(&["config", "--local", "--list"]).replace('\\', "/"));
     for state in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "MERGE_MSG", "ORIG_HEAD"] {
         let path = directory.join(".git").join(state);
         match std::fs::read_to_string(&path) {
-            Ok(text) => add(&format!("file {state}"), if state.ends_with("HEAD") { "present".to_string() } else { text }),
+            Ok(text) => {
+                add(&format!("file {state}"), if state.ends_with("HEAD") { "present".to_string() } else { text })
+            }
             Err(_) => add(&format!("file {state}"), "absent".to_string()),
         }
     }

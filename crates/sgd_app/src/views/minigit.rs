@@ -2,7 +2,7 @@
 //!
 //! `--selfcheck` and `--shots` must run on a machine that has no Git, so the repositories they use cannot be made
 //! with `git init` and `git commit`. This module is a small subset of the Git command line over libgit2 (the
-//! `sgd_core::git2` it re-exports): [`run`] takes the arguments a test would give `git` and does what the command
+//! `git2` crate): [`run`] takes the arguments a test would give `git` and does what the command
 //! does, for exactly the forms the checks use; any other form fails the check with a message that names it (add it
 //! here, deliberately). It never starts a process. [`Sandbox`] is the disposable folder with its helpers
 //! (`repository`, `commit`, `write`), with commit dates five minutes apart so that History's order never depends on
@@ -11,7 +11,8 @@
 //! The process-wide Git environment of a check run is made here once, like the one `sgd_workspace`'s test harness
 //! makes for its own tests: a private global configuration (`GIT_CONFIG_GLOBAL`), a private home and XDG folder, no
 //! prompts. libgit2 does not read `GIT_CONFIG_GLOBAL`, so the identity and the other defaults of that file are
-//! applied here, from the file, and the repository's own configuration is read from its own file only.
+//! applied here, from the file, and the repository's own configuration is read from its own file only. The engine's
+//! configuration context is activated first (`environment`), so that libgit2 reads only the private files too.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -19,9 +20,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use sgd_core::git2::{
-    self, BranchType, Commit, Config, IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature,
-    StashFlags, Status, StatusOptions, Time, build::CheckoutBuilder,
+use git2::{
+    self, BranchType, Commit, Config, IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature, StashFlags,
+    Status, StatusOptions, Time, build::CheckoutBuilder,
 };
 
 use super::test_support::common::try_delete;
@@ -63,6 +64,17 @@ fn environment() -> &'static Environment {
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::set_var("GIT_TERMINAL_PROMPT", "0");
             std::env::set_var("GCM_INTERACTIVE", "never");
+        }
+        // libgit2 finds its configuration through process-wide search paths. The engine sets them, once, from these
+        // variables (the system file left out by `GIT_CONFIG_NOSYSTEM`, the program-data folder never read, this
+        // global file included). So that the fixtures read exactly what the engine under test reads, and nothing of
+        // this machine's own system, program-data, XDG or global configuration (Git for Windows' system file says
+        // `core.autocrlf = true`), the engine's context is activated before the first fixture touches libgit2.
+        let engine = sgd_core::Git::native(Vec::new());
+        if let Err(error) = engine.open(&root)
+            && sgd_core::unsupported(&error).is_some()
+        {
+            panic!("the engine cannot take over the private configuration: {error:#}");
         }
         Environment { root, config }
     })
@@ -306,9 +318,8 @@ fn commit_index(repo: &Repository, message: &str, seconds: i64, allow_empty: boo
         parents.push(head.peel_to_commit()?);
     }
     let merging = repo.path().join("MERGE_HEAD");
-    let merge_heads: Vec<String> = std::fs::read_to_string(&merging)
-        .map(|text| text.lines().map(str::to_string).collect())
-        .unwrap_or_default();
+    let merge_heads: Vec<String> =
+        std::fs::read_to_string(&merging).map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default();
     for id in &merge_heads {
         parents.push(repo.find_commit(Oid::from_str(id.trim())?)?);
     }
@@ -778,29 +789,8 @@ fn clone(directory: &Path, args: &[&str]) -> Result<String> {
     if let Some(branch) = branch {
         builder.branch(branch);
     }
-    let cloned = builder.clone(url, &absolute(directory, destination))?;
-    write_the_files_again(&cloned)?;
+    builder.clone(url, &absolute(directory, destination))?;
     Ok(String::new())
-}
-
-/// A clone checks out with the configuration libgit2 finds on this machine, which on Windows includes Git for
-/// Windows' own system file (`core.autocrlf = true`): the files would carry CRLF, and Git (whose configuration here is
-/// the private one, `autocrlf = false`) would see every one of them modified. The files are written again as that
-/// private configuration says, and the setting that was only there for the writing is removed.
-fn write_the_files_again(repo: &Repository) -> Result<()> {
-    let config_file = repo.path().join("config");
-    let mut local = Config::open(&config_file)?;
-    local.set_str("core.autocrlf", "false")?;
-    let fresh = Repository::open(repo.path())?;
-    // A checkout leaves a file that looks as it should; the files go first.
-    if let Some(workdir) = fresh.workdir() {
-        for entry in fresh.index()?.iter() {
-            let _ = std::fs::remove_file(workdir.join(String::from_utf8_lossy(&entry.path).as_ref()));
-        }
-    }
-    fresh.checkout_head(Some(git2::build::CheckoutBuilder::new().force().recreate_missing(true)))?;
-    local.remove("core.autocrlf")?;
-    Ok(())
 }
 
 fn worktree(directory: &Path, args: &[&str]) -> Result<String> {
@@ -837,7 +827,9 @@ fn worktree(directory: &Path, args: &[&str]) -> Result<String> {
                     repo.branch(&temporary, &start, true)?;
                     format!("refs/heads/{temporary}")
                 }
-                (None, false) => format!("refs/heads/{}", positional.get(1).context("worktree add: a branch is required")?),
+                (None, false) => {
+                    format!("refs/heads/{}", positional.get(1).context("worktree add: a branch is required")?)
+                }
             };
             let reference = repo.find_reference(&reference_name)?;
             let mut options = git2::WorktreeAddOptions::new();
@@ -884,7 +876,10 @@ fn worktree(directory: &Path, args: &[&str]) -> Result<String> {
             };
             let main = Repository::open(repo.commondir()).unwrap_or_else(|_| open(directory).expect("open"));
             let (id, line) = head(&main);
-            out.push_str(&format!("worktree {}\nHEAD {id}\n{line}\n\n", main.workdir().unwrap_or(main.path()).display()));
+            out.push_str(&format!(
+                "worktree {}\nHEAD {id}\n{line}\n\n",
+                main.workdir().unwrap_or(main.path()).display()
+            ));
             for name in worktree_names(&repo)? {
                 let linked = repo.find_worktree(&name)?;
                 let (id, line) = match open(linked.path()) {
@@ -910,7 +905,7 @@ fn worktree_names(repo: &Repository) -> Result<Vec<String>> {
 
 fn find_worktree(repo: &Repository, path: &Path) -> Result<git2::Worktree> {
     let wanted = long_form(path.to_path_buf());
-    for name in worktree_names(&repo)? {
+    for name in worktree_names(repo)? {
         let linked = repo.find_worktree(&name)?;
         if long_form(linked.path().to_path_buf()) == wanted {
             return Ok(linked);
@@ -926,9 +921,7 @@ fn submodule(directory: &Path, args: &[&str]) -> Result<String> {
         ["add", url, path] => {
             let mut module = repo.submodule(url, Path::new(path), true)?;
             // The submodule's own branch: a clone checks out the remote's default branch, which is what Git leaves.
-            let cloned = module.clone(None)?;
-            write_the_files_again(&cloned)?;
-            drop(cloned);
+            drop(module.clone(None)?);
             module.add_finalize()?;
             Ok(String::new())
         }

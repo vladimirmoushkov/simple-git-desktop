@@ -68,7 +68,8 @@ fn run_all(checks: &[&'static Check]) -> i32 {
         // none. (`cli_attempts_total` counts every built-in engine of the process, one check at a time here.)
         let asked = sgd_core::Git::cli_attempts_total().saturating_sub(asked_before);
         if asked > 0 {
-            let note = format!("the built-in engine was asked for a Git program {asked} time(s): see its notices above");
+            let note =
+                format!("the built-in engine was asked for a Git program {asked} time(s): see its notices above");
             outcome = match outcome {
                 Ok(()) => Err(note),
                 Err(message) => Err(format!("{message}\n{note}")),

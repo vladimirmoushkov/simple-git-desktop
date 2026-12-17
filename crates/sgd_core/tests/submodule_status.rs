@@ -315,11 +315,10 @@ fn a_checkout_without_submodules_lists_none() {
     assert!(git.status_command(&open(&git, &bare)).unwrap().submodule_content);
 }
 
-/// The in-process read answers only where there is nothing to look inside (it declines checkouts it cannot answer
-/// for), so it reports the whole status; the command route of the same checkout leaves the submodules' content out.
+/// The in-process read of a command Git's instance reports what the command route reports for the same checkout.
 #[test]
-fn the_in_process_status_reports_the_whole_status() {
-    let sandbox = Sandbox::new("the_in_process_status_reports_the_whole_status");
+fn the_in_process_status_reports_what_the_command_route_reports() {
+    let sandbox = Sandbox::new("the_in_process_status_reports_what_the_command_route_reports");
     let repo = sandbox.init("repo");
     sandbox.write(
         &repo, "a.txt", "a
@@ -338,8 +337,8 @@ fn the_in_process_status_reports_the_whole_status() {
     let location = open(&git, &repo);
     let read = git.status(&location).unwrap();
     assert_eq!(git.last_route("status"), Some("native"), "the in-process read answered");
-    assert!(read.submodule_content);
-    assert!(!git.status_command(&location).unwrap().submodule_content);
+    assert_eq!(read.submodule_content, git.status_command(&location).unwrap().submodule_content);
+    assert!(!read.submodule_content);
 }
 
 /// The status record's `<sub>` field and object IDs become `changed_inside`, `commit_moved`, `head_object` and

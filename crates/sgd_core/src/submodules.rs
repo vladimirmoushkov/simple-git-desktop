@@ -243,7 +243,7 @@ fn is_true(value: Option<&str>) -> bool {
 
 /// A line "ignore = …" or "ignoreSubmodules = …" (any case, any section): a cautious, cheap text test (C#: the regex
 /// `^\s*ignore(submodules)?\s*(=|$)`, ignoring case, per line).
-fn sets_submodule_ignore(file: &Path) -> bool {
+pub(crate) fn sets_submodule_ignore(file: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(file) else { return false };
     if !metadata.is_file() || metadata.len() > 1 << 20 {
         return false;

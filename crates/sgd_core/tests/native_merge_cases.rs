@@ -334,7 +334,7 @@ fn a_file_moved_on_both_sides_merges_like_git_unless_one_side_also_edited_it() {
     let other: &'static str = Box::leak(LINES.replace("alpha one", "alpha ONE").into_boxed_str());
     for (name, ours, theirs, expected) in [
         ("same place", to("b.txt", LINES), to("b.txt", LINES), Ok("both merge cleanly to the same tree")),
-        ("same place, one edit", to("b.txt", LINES), to("b.txt", edited), Ok("both merge cleanly to the same tree")),
+        ("same place, one edit", to("b.txt", LINES), to("b.txt", edited), Err(both)),
         ("same place, two edits", to("b.txt", edited), to("b.txt", other), Err(both)),
         ("own places", to("b.txt", LINES), to("c.txt", LINES), Ok("both report the same conflicts")),
         ("own places, one edit", to("b.txt", LINES), to("c.txt", edited), Err(both)),
@@ -345,6 +345,22 @@ fn a_file_moved_on_both_sides_merges_like_git_unless_one_side_also_edited_it() {
             let got = answer(&dir, &o_id, &t_id);
             assert_eq!(got, expected.map_err(str::to_string), "{name} (flipped {flip})");
         }
+    }
+}
+
+/// Both sides moved a small file to one place and one of them removed a line from it (round 171 of seed 8451): the
+/// edit is a large part of such a file, and libgit2 does not take the two for one move. Refused.
+#[test]
+fn a_small_file_moved_to_one_place_on_both_sides_and_edited_on_one() {
+    let small = "theta 0\nalpha 1\ntheta 2\nepsilon 3\n";
+    let cut = "theta 0\ntheta 2\nepsilon 3\n";
+    let base = [("docs/g.txt", small), ("k.txt", "keep\n")];
+    for flip in [false, true] {
+        let moved: Vec<(&str, Option<&str>)> = vec![("docs/g.txt", None), ("e/g.txt", Some(small))];
+        let edited: Vec<(&str, Option<&str>)> = vec![("docs/g.txt", None), ("e/g.txt", Some(cut))];
+        let (o, t) = if flip { (&moved, &edited) } else { (&edited, &moved) };
+        let (_s, dir, o_id, t_id) = history("both_small", &base, o, t);
+        assert_eq!(answer(&dir, &o_id, &t_id), Err("rename meets change: renamed on both sides".to_string()), "{flip}");
     }
 }
 
@@ -411,7 +427,8 @@ fn a_mode_change_that_meets_a_move_is_refused() {
         ("moved and chmod", vec![("a.txt", None), ("b.txt", Some(LINES))], vec![], vec![], vec!["a.txt"]),
     ] {
         for flip in [false, true] {
-            let (o, t, oe, te): (&[(&str, Option<&str>)], &[(&str, Option<&str>)], &[&str], &[&str]) = if flip {
+            type Changes<'a> = &'a [(&'a str, Option<&'a str>)];
+            let (o, t, oe, te): (Changes, Changes, &[&str], &[&str]) = if flip {
                 (&theirs, &ours, &theirs_exec, &ours_exec)
             } else {
                 (&ours, &theirs, &ours_exec, &theirs_exec)

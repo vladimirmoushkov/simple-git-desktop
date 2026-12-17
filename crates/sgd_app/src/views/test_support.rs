@@ -66,6 +66,18 @@ impl ViewHarness {
         harness
     }
 
+    /// As [`ViewHarness::open`], over `git` (the built-in engine, to see what it does without a Git program).
+    pub fn open_with_git(cx: &mut TestAppContext, checkout: &Path, git: sgd_core::Git) -> ViewHarness {
+        let mut harness = Self::build(cx, Some(checkout), git);
+        let opened = harness.wait_until(|workspace, cx| {
+            let controller = workspace.shell().read(cx).workspace().read(cx);
+            controller.has_session() && !controller.is_opening()
+        });
+        assert!(opened, "the checkout did not open");
+        harness.settle();
+        harness
+    }
+
     /// The window with nothing to open: the welcome view, over the app's own built-in Git engine.
     pub fn open_welcome(cx: &mut TestAppContext) -> ViewHarness {
         let mut harness = Self::build(cx, None, sgd_core::Git::native(Vec::new()));

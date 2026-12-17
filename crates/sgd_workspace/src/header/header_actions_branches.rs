@@ -59,10 +59,7 @@ impl HeaderActions {
             if task.await {
                 let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
                 if !notes.is_empty() {
-                    this.update(cx, |this, cx| {
-                        this.show_notice(&format!("Switched to {switched}. {}", notes.join(" ")), cx)
-                    })
-                    .ok();
+                    this.update(cx, |this, cx| this.show_notice(&switch_notice(&switched, &notes), cx)).ok();
                 }
             }
         })
@@ -207,5 +204,39 @@ impl HeaderActions {
             .ok();
         })
         .detach();
+    }
+}
+
+/// How many of the engine's notes the notice tells (a switch that could not write a thousand files is one problem).
+const NOTES_SHOWN: usize = 5;
+
+/// "Switched to X." and then each note as a sentence of its own, the first few, with the count of the rest.
+fn switch_notice(switched: &str, notes: &[String]) -> String {
+    let sentence = |note: &str| {
+        let note = note.trim();
+        if note.ends_with(['.', '!', '?']) { note.to_string() } else { format!("{note}.") }
+    };
+    let mut text = format!("Switched to {switched}.");
+    for note in notes.iter().take(NOTES_SHOWN) {
+        text.push(' ');
+        text.push_str(&sentence(note));
+    }
+    if notes.len() > NOTES_SHOWN {
+        text.push_str(&format!(" And {} more.", notes.len() - NOTES_SHOWN));
+    }
+    text
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::switch_notice;
+
+    #[test]
+    fn each_note_is_a_sentence_and_the_rest_is_counted() {
+        let notes: Vec<String> = (1..=8).map(|n| format!("f{n} was left as it is")).collect();
+        let text = switch_notice("dev", &notes);
+        assert!(text.starts_with("Switched to dev. f1 was left as it is. f2 was left as it is."), "{text}");
+        assert!(text.ends_with("f5 was left as it is. And 3 more."), "{text}");
+        assert_eq!(switch_notice("dev", &["It stopped.".to_string()]), "Switched to dev. It stopped.");
     }
 }

@@ -163,7 +163,14 @@ pub fn refuse_state_for_commit(repo: &Repository) -> Result<()> {
 /// mailbox apply is in progress. A bisect does not stop it.
 pub fn refuse_state_for_switch(repo: &Repository) -> Result<()> {
     let (doing, quit) = match repo.state() {
-        RepositoryState::Clean | RepositoryState::Bisect => return Ok(()),
+        // libgit2 says Clean when only `sequencer/` is left (a cherry-pick or revert of several commits whose current
+        // step was committed): Git reads the first step of `sequencer/todo` and refuses by what that is
+        RepositoryState::Clean => match sequencer_action(repo) {
+            Some(Sequenced::Pick) => ("cherry-picking", "git cherry-pick --quit"),
+            Some(Sequenced::Revert) => ("reverting", "git revert --quit"),
+            None => return Ok(()),
+        },
+        RepositoryState::Bisect => return Ok(()),
         RepositoryState::Merge => ("merging", "git merge --quit"),
         RepositoryState::Revert | RepositoryState::RevertSequence => ("reverting", "git revert --quit"),
         RepositoryState::CherryPick | RepositoryState::CherryPickSequence => {
@@ -178,6 +185,27 @@ pub fn refuse_state_for_switch(repo: &Repository) -> Result<()> {
         format!("fatal: cannot switch branch while {doing}\nConsider \"{quit}\" or \"git worktree add\"."),
         128,
     ))
+}
+
+/// What the sequencer folder is doing.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Sequenced {
+    Pick,
+    Revert,
+}
+
+/// The kind of the steps left in `sequencer/todo`, read as Git's `sequencer_get_last_command` reads it: the first line
+/// that is not a comment starts with the step's word (`pick`, `revert`, or their short letters). `None` when there is
+/// no todo file or it names no step.
+pub fn sequencer_action(repo: &Repository) -> Option<Sequenced> {
+    let todo = std::fs::read_to_string(repo.path().join("sequencer").join("todo")).ok()?;
+    let line = todo.lines().map(str::trim_start).find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    let word = line.split_whitespace().next()?;
+    match word {
+        "pick" | "p" => Some(Sequenced::Pick),
+        "revert" | "r" => Some(Sequenced::Revert),
+        _ => None,
+    }
 }
 
 /// Where a branch is in use. `place` is "main worktree" or the worktree's folder name under `worktrees/`.

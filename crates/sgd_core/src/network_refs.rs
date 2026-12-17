@@ -269,8 +269,9 @@ pub(crate) fn classify(repo: &Repository, update: &Update, old: Option<Oid>) -> 
     if update.force { Ok(Change::Forced) } else { Err(Refusal::NonFastForward) }
 }
 
-/// The reflog text Git writes for a fetch.
-pub(crate) fn reflog_message(remote: &str, local: &str, change: Change) -> String {
+/// The reflog text Git writes for a fetch. `label` is "fetch <remote>", or the `GIT_REFLOG_ACTION` of the command that
+/// fetches ("pull --ff-only --no-rebase").
+pub(crate) fn reflog_message(label: &str, local: &str, change: Change) -> String {
     let what = match change {
         Change::FastForward => "fast-forward",
         Change::Forced => "forced-update",
@@ -278,7 +279,7 @@ pub(crate) fn reflog_message(remote: &str, local: &str, change: Change) -> Strin
         _ if local.starts_with("refs/heads/") || local.starts_with("refs/remotes/") => "storing head",
         _ => "storing ref",
     };
-    format!("fetch {remote}: {what}")
+    format!("{label}: {what}")
 }
 
 /// Who a reflog entry is written by, as Git chooses it when it writes one (not strictly: no name is not an error):
@@ -390,7 +391,7 @@ pub(crate) struct Applied {
 /// Sets and deletes references: all of them, or none (but see `unkept`). References whose names are no file names here, or
 /// that differ only in capitals from another one where the files do not, are written to `packed-refs` as Git's clone
 /// writes them (see `network_packed`); the others go through one libgit2 transaction.
-pub(crate) fn apply(repo: &Repository, remote: &str, updates: &[Update], deletes: &[String]) -> Result<Applied> {
+pub(crate) fn apply(repo: &Repository, label: &str, updates: &[Update], deletes: &[String]) -> Result<Applied> {
     use crate::network_packed as packed;
     let common = repo.commondir().to_path_buf();
     let folds = packed::ignores_case(repo);
@@ -490,7 +491,7 @@ pub(crate) fn apply(repo: &Repository, remote: &str, updates: &[Update], deletes
             file_sets.push((update.local.clone(), update.oid));
             continue;
         }
-        let message = reflog_message(remote, &update.local, *change);
+        let message = reflog_message(label, &update.local, *change);
         transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
     }
     transaction.commit().map_err(lock_error)?;
@@ -683,13 +684,21 @@ mod tests {
 
     #[test]
     fn reflog_messages_follow_git() {
-        assert_eq!(reflog_message("origin", "refs/remotes/origin/x", Change::New), "fetch origin: storing head");
+        assert_eq!(reflog_message("fetch origin", "refs/remotes/origin/x", Change::New), "fetch origin: storing head");
         assert_eq!(
-            reflog_message("origin", "refs/remotes/origin/x", Change::FastForward),
+            reflog_message("fetch origin", "refs/remotes/origin/x", Change::FastForward),
             "fetch origin: fast-forward"
         );
-        assert_eq!(reflog_message("origin", "refs/tags/v1", Change::New), "fetch origin: storing tag");
-        assert_eq!(reflog_message("origin", "refs/remotes/origin/x", Change::Forced), "fetch origin: forced-update");
+        assert_eq!(reflog_message("fetch origin", "refs/tags/v1", Change::New), "fetch origin: storing tag");
+        // a pull's fetch writes the command's own action instead of "fetch <remote>"
+        assert_eq!(
+            reflog_message("pull --progress --ff-only --no-rebase", "refs/remotes/origin/x", Change::FastForward),
+            "pull --progress --ff-only --no-rebase: fast-forward"
+        );
+        assert_eq!(
+            reflog_message("fetch origin", "refs/remotes/origin/x", Change::Forced),
+            "fetch origin: forced-update"
+        );
     }
 
     /// With `packed-refs.lock` held, a name that cannot be a file fails, and the message says which references the
@@ -710,7 +719,8 @@ mod tests {
             force: true,
             source: format!("refs/heads/{name}"),
         };
-        let error = apply(&repo, "origin", &[update("main"), update("a<b")], &[]).err().expect("the lock is held");
+        let error =
+            apply(&repo, "fetch origin", &[update("main"), update("a<b")], &[]).err().expect("the lock is held");
         let said = format!("{error:#}");
         assert!(said.contains("packed-refs.lock"), "{said}");
         assert!(said.contains("already written: refs/remotes/origin/main"), "{said}");

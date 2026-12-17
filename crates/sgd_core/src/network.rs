@@ -134,7 +134,13 @@ impl Git {
         };
         self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
             if self.is_native() {
-                return self.native_pull(location, cancel, progress, authentication);
+                return self.native_pull(
+                    location,
+                    cancel,
+                    progress,
+                    authentication,
+                    matches!(flavour, Flavour::Tracked(_)),
+                );
             }
             let directory = require_worktree(location)?;
             let remote = if authentication.is_some_and(|a| !a.is_empty()) {

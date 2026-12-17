@@ -1,8 +1,9 @@
 //! `pull_with_progress` without a Git program (T7b, item 4, first half): the fetch of the branch's remote and what
 //! `git pull --ff-only --no-rebase` then decides, word for word. Every case makes two clones of one repository, changes
 //! both the same way, lets the installed Git pull in one and the engine in the other, and compares the sentences (the tail
-//! of Git's text: its fetch report comes first) and the state: HEAD, the references and the working folder. A fast-forward,
-//! which has to change the working folder, is refused by name and changes nothing but the fetched references.
+//! of Git's text: its fetch report comes first) and the state: HEAD, the references and the working folder. A fast-forward
+//! moves the branch, the index and the working folder as Git does (the later tests; `native_pull_random` compares them for
+//! random repositories); what stops it is refused in Git's words, with the repository as the fetch left it.
 
 mod common;
 
@@ -35,7 +36,7 @@ fn git_pull(clone: &Path) -> (bool, String) {
         .arg("-C")
         .arg(clone)
         .current_dir(clone)
-        .args(["pull", "--ff-only", "--no-rebase"])
+        .args(["pull", "--progress", "--ff-only", "--no-rebase"])
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_CONFIG_GLOBAL")
@@ -185,35 +186,559 @@ fn several_merge_references_cannot_be_fast_forwarded() {
     same_state("several", &both);
 }
 
-/// Git moves the working folder; the engine does not do that yet and says so by name, leaving HEAD and the files as they
-/// were (the fetch has written `origin/main` in both clones).
-#[test]
-fn a_fast_forward_is_refused_by_name_and_changes_only_the_fetched_references() {
-    let sandbox = Sandbox::new("pull_ff");
+/// A pair of clones of one server that the server then moves ahead of: what Git pulls into `oracle` and the engine into
+/// `ours`.
+struct Pair {
+    sandbox: Sandbox,
+    server: PathBuf,
+    oracle: PathBuf,
+    ours: PathBuf,
+}
+
+fn pair(name: &str, on_server: impl Fn(&Sandbox, &Path), on_clone: impl Fn(&Path)) -> Pair {
+    let sandbox = Sandbox::new(name);
     let server = sandbox.init("server");
     sandbox.write(&server, "a.txt", "a\n");
+    sandbox.write(&server, "keep.txt", "keep\n");
+    sandbox.write(&server, "gone.txt", "gone\n");
+    sandbox.write(&server, "sub/deep.txt", "deep\n");
     sandbox.commit(&server, "one");
+    let oracle = sandbox.path(&["oracle"]);
     let ours = sandbox.path(&["ours"]);
-    run_with(&NO_SYSTEM, &sandbox.root, &["clone", "--quiet", "--no-hardlinks", &text(&server), &text(&ours)]);
-    commit_on(&sandbox, &server, "b.txt", "two");
-    let before = run(&ours, &["rev-parse", "HEAD"]);
-    let git = native();
-    let location = git.open(&ours).unwrap();
-    let error = git.pull_with_progress(&location, None, &Cancel::new(), None).unwrap_err();
-    let said = format!("{error:#}");
-    assert!(
-        said.contains("not built into Simple Git Desktop yet") && sgd_core::unsupported(&error).is_some(),
-        "{said}"
-    );
-    // the refusal says the fetch happened, which branch it updated and what to do now
-    assert!(said.contains("The fetch did update origin/main."), "{said}");
-    assert!(said.contains("merge --ff-only origin/main"), "{said}");
-    assert_eq!(run(&ours, &["rev-parse", "HEAD"]), before, "HEAD moved");
-    assert!(!ours.join("b.txt").exists(), "the working folder changed");
+    for clone in [&oracle, &ours] {
+        run_with(&NO_SYSTEM, &sandbox.root, &["clone", "--quiet", "--no-hardlinks", &text(&server), &text(clone)]);
+    }
+    on_server(&sandbox, &server);
+    for clone in [&oracle, &ours] {
+        on_clone(clone);
+    }
+    Pair { sandbox, server, oracle, ours }
+}
+
+/// The server's second commit: a changed file, a removed file, a new one in a new folder.
+fn move_ahead(sandbox: &Sandbox, server: &Path) {
+    sandbox.write(server, "a.txt", "a changed\n");
+    std::fs::remove_file(server.join("gone.txt")).unwrap();
+    sandbox.write(server, "new/inner.txt", "inner\n");
+    sandbox.commit(server, "two");
+}
+
+/// What the pull has to say on standard error, and whether it worked.
+fn git_pull_stderr(clone: &Path) -> (bool, String) {
+    let temp = std::env::temp_dir();
+    let output = std::process::Command::new(common::git_executable())
+        .arg("-C")
+        .arg(clone)
+        .current_dir(clone)
+        .args(["pull", "--progress", "--ff-only", "--no-rebase"])
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CEILING_DIRECTORIES", temp.parent().unwrap_or(&temp))
+        .output()
+        .expect("run git pull");
+    let said = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    (output.status.success(), said.trim().to_string())
+}
+
+/// The engine, with the places of Git for Windows (the hooks need its `sh`), and no system configuration file.
+fn native_with_shell() -> Git {
+    common::git_executable();
+    let mut variables = vec![("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())];
+    for name in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Ok(value) = std::env::var(name) {
+            variables.push((name.to_string(), value));
+        }
+    }
+    Git::native(variables)
+}
+
+fn engine_pull(ours: &Path) -> (Git, anyhow::Result<()>) {
+    engine_pull_with(native(), ours)
+}
+
+fn engine_pull_with(git: Git, ours: &Path) -> (Git, anyhow::Result<()>) {
+    let location = git.open(ours).unwrap();
+    let attempts = Git::cli_attempts_total();
+    let outcome = git.pull_with_progress(&location, None, &Cancel::new(), None);
+    assert_eq!(Git::cli_attempts_total(), attempts, "the engine tried the command line");
+    assert_eq!(git.processes_started(), 0, "the engine started a Git program");
+    (git, outcome)
+}
+
+fn files_of(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, folder: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let path = entry.path();
+            let name = text(path.strip_prefix(root).unwrap());
+            if name == ".git" {
+                continue;
+            }
+            if entry.metadata().unwrap().is_dir() {
+                out.insert(format!("{name}/"), Vec::new());
+                walk(root, &path, out);
+            } else {
+                out.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = Default::default();
+    walk(root, root, &mut out);
+    out
+}
+
+/// A reflog without its times.
+fn reflog(clone: &Path, name: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(clone.join(".git/logs").join(name)).unwrap_or_default();
+    text.lines()
+        .map(|line| {
+            let (head, message) = line.split_once('\t').unwrap_or((line, ""));
+            let mut parts: Vec<&str> = head.split(' ').collect();
+            parts.truncate(parts.len().saturating_sub(2));
+            format!("{}\t{message}", parts.join(" "))
+        })
+        .collect()
+}
+
+fn orig_head(clone: &Path) -> Option<String> {
+    std::fs::read_to_string(clone.join(".git/ORIG_HEAD")).ok().map(|text| text.trim().to_string())
+}
+
+/// What a pull must leave the same in both clones.
+fn assert_same_clones(name: &str, oracle: &Path, ours: &Path) {
+    assert_eq!(files_of(oracle), files_of(ours), "{name}: the working folders differ");
+    for args in [
+        &["ls-files", "--stage"][..],
+        &["status", "--porcelain"][..],
+        &["rev-parse", "HEAD"][..],
+        &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+    ] {
+        assert_eq!(run(oracle, args), run(ours, args), "{name}: `git {}` differs", args.join(" "));
+    }
+    for log in ["HEAD", "refs/heads/main", "refs/remotes/origin/main"] {
+        assert_eq!(reflog(oracle, log), reflog(ours, log), "{name}: the reflog of {log} differs");
+    }
+    assert_eq!(orig_head(oracle), orig_head(ours), "{name}: ORIG_HEAD differs");
+}
+
+fn no_leftovers(name: &str, ours: &Path) {
+    let left: Vec<String> = std::fs::read_dir(ours.join(".git"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|file| file.ends_with(".lock") || file.starts_with("sgd-") || file.starts_with("index.sgd"))
+        .collect();
+    assert!(left.is_empty(), "{name}: left behind: {left:?}");
+}
+
+/// The branch, the index, the working folder, ORIG_HEAD and the reflogs are what Git leaves (also the new reflog text of
+/// the fetch inside a pull), and nothing is left behind.
+#[test]
+fn a_fast_forward_moves_the_branch_the_index_and_the_files_as_git_does() {
+    let pair = pair("pull_ff_moves", move_ahead, |_| {});
+    let before = run(&pair.ours, &["rev-parse", "HEAD"]);
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.expect("the engine's pull");
+    assert_same_clones("fast-forward", &pair.oracle, &pair.ours);
+    assert_ne!(run(&pair.ours, &["rev-parse", "HEAD"]), before, "HEAD did not move");
+    assert_eq!(run(&pair.ours, &["rev-parse", "HEAD"]), run(&pair.server, &["rev-parse", "HEAD"]));
+    assert_eq!(std::fs::read_to_string(pair.ours.join("a.txt")).unwrap(), "a changed\n");
+    assert!(!pair.ours.join("gone.txt").exists() && pair.ours.join("new/inner.txt").exists());
+    assert_eq!(orig_head(&pair.ours), Some(before.trim().to_string()));
     assert_eq!(
-        run(&ours, &["rev-parse", "origin/main"]),
-        run(&server, &["rev-parse", "main"]),
-        "the fetch did not happen"
+        reflog(&pair.ours, "refs/heads/main")
+            .last()
+            .map(String::as_str)
+            .and_then(|line| line.split_once('\t'))
+            .map(|x| x.1),
+        Some("pull --progress --ff-only --no-rebase: Fast-forward")
     );
-    let _ = PathBuf::new();
+    no_leftovers("fast-forward", &pair.ours);
+    // nothing shows as changed: the index holds the files as they are
+    assert!(run(&pair.ours, &["status", "--porcelain"]).trim().is_empty());
+    drop(pair.sandbox);
+}
+
+/// A file with local changes that the pull would replace: Git's words, nothing changed (Git leaves ORIG_HEAD behind when
+/// it refuses; the engine writes it only when the pull goes ahead).
+#[test]
+fn a_dirty_file_the_pull_would_overwrite_is_refused_in_git_s_words_and_nothing_changes() {
+    let dirty = |clone: &Path| std::fs::write(clone.join("a.txt"), "local\n").unwrap();
+    let pair = pair("pull_ff_dirty", move_ahead, dirty);
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(!worked);
+    let before =
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
+    let (_, outcome) = engine_pull(&pair.ours);
+    let ours = format!("{:#}", outcome.unwrap_err());
+    assert!(said.contains(ours.trim()), "Git said\n{said}\nthe engine said\n{ours}");
+    assert!(
+        ours.starts_with("error: Your local changes to the following files would be overwritten by merge:\n\ta.txt\n"),
+        "{ours}"
+    );
+    assert_eq!(
+        before,
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))
+    );
+    assert_eq!(std::fs::read_to_string(pair.ours.join("a.txt")).unwrap(), "local\n");
+    assert!(orig_head(&pair.ours).is_none(), "a refused pull wrote ORIG_HEAD");
+    // the fetch happened, as in Git
+    assert_eq!(run(&pair.ours, &["rev-parse", "origin/main"]), run(&pair.server, &["rev-parse", "main"]));
+    no_leftovers("dirty", &pair.ours);
+    drop(pair.sandbox);
+}
+
+#[test]
+fn an_untracked_file_in_the_way_is_refused_in_git_s_words_and_kept() {
+    let in_the_way = |clone: &Path| {
+        std::fs::create_dir_all(clone.join("new")).unwrap();
+        std::fs::write(clone.join("new/inner.txt"), "mine\n").unwrap();
+    };
+    let pair = pair("pull_ff_untracked", move_ahead, in_the_way);
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(!worked);
+    let (_, outcome) = engine_pull(&pair.ours);
+    let ours = format!("{:#}", outcome.unwrap_err());
+    assert!(said.contains(ours.trim()), "Git said\n{said}\nthe engine said\n{ours}");
+    assert!(ours.contains("untracked working tree files would be overwritten by merge:\n\tnew/inner.txt\n"), "{ours}");
+    assert_eq!(std::fs::read_to_string(pair.ours.join("new/inner.txt")).unwrap(), "mine\n");
+    assert_eq!(
+        std::fs::read_to_string(pair.ours.join("a.txt")).unwrap(),
+        "a\n",
+        "a file was changed by a refused pull"
+    );
+    assert!(pair.ours.join("gone.txt").exists());
+    drop(pair.sandbox);
+}
+
+#[test]
+fn a_staged_change_to_a_file_the_pull_changes_is_refused_in_git_s_words() {
+    let staged = |clone: &Path| {
+        std::fs::write(clone.join("a.txt"), "staged\n").unwrap();
+        run(clone, &["add", "a.txt"]);
+    };
+    let pair = pair("pull_ff_staged", move_ahead, staged);
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(!worked);
+    let index = run(&pair.ours, &["ls-files", "--stage"]);
+    let (_, outcome) = engine_pull(&pair.ours);
+    let ours = format!("{:#}", outcome.unwrap_err());
+    assert!(said.contains(ours.trim()), "Git said\n{said}\nthe engine said\n{ours}");
+    assert_eq!(run(&pair.ours, &["ls-files", "--stage"]), index);
+    drop(pair.sandbox);
+}
+
+/// What the pull does not touch is carried over: a dirty file, a staged change, untracked and ignored files, as Git does.
+#[test]
+fn local_work_the_pull_does_not_touch_is_carried_over() {
+    let work = |clone: &Path| {
+        std::fs::write(clone.join("keep.txt"), "dirty\n").unwrap();
+        std::fs::write(clone.join("sub/deep.txt"), "staged\n").unwrap();
+        run(clone, &["add", "sub/deep.txt"]);
+        std::fs::write(clone.join("loose.txt"), "untracked\n").unwrap();
+        std::fs::write(clone.join(".git/info/exclude"), "*.ign\n").unwrap();
+        std::fs::write(clone.join("x.ign"), "ignored\n").unwrap();
+    };
+    let pair = pair("pull_ff_carried", move_ahead, work);
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.expect("the engine's pull");
+    assert_same_clones("carried over", &pair.oracle, &pair.ours);
+    assert_eq!(std::fs::read_to_string(pair.ours.join("keep.txt")).unwrap(), "dirty\n");
+    drop(pair.sandbox);
+}
+
+/// A file the pull changes that is missing from the working folder comes back, as in Git.
+#[test]
+fn a_changed_file_that_was_deleted_from_the_working_folder_comes_back() {
+    let pair = pair("pull_ff_deleted", move_ahead, |clone| std::fs::remove_file(clone.join("a.txt")).unwrap());
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.expect("the engine's pull");
+    assert_same_clones("deleted", &pair.oracle, &pair.ours);
+    drop(pair.sandbox);
+}
+
+/// An executable bit, a conversion (`core.autocrlf` with a CRLF file) and a changed attribute file, through the same pull.
+#[test]
+fn conversions_and_modes_come_out_as_git_writes_them() {
+    let on_server = |sandbox: &Sandbox, server: &Path| {
+        sandbox.write(server, ".gitattributes", "*.crlf text eol=crlf\n*.lf text eol=lf\n");
+        sandbox.write_bytes(server, "w.crlf", b"one\ntwo\n");
+        sandbox.write_bytes(server, "u.lf", b"one\ntwo\n");
+        sandbox.write(server, "run.sh", "#!/bin/sh\n");
+        run(server, &["add", "-A"]);
+        run(server, &["update-index", "--chmod=+x", "run.sh"]);
+        run(server, &["commit", "--quiet", "-m", "two"]);
+    };
+    let pair = pair("pull_ff_convert", on_server, |clone| {
+        run(clone, &["config", "core.autocrlf", "true"]);
+    });
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.expect("the engine's pull");
+    assert_same_clones("convert", &pair.oracle, &pair.ours);
+    assert_eq!(std::fs::read(pair.ours.join("w.crlf")).unwrap(), b"one\r\ntwo\r\n");
+    drop(pair.sandbox);
+}
+
+/// A submodule pointer that moves: the index entry follows, no file of the submodule's folder is touched.
+#[test]
+fn a_submodule_pointer_and_a_new_one_are_moved_as_git_moves_them() {
+    let on_server = |sandbox: &Sandbox, server: &Path| {
+        let head = run(server, &["rev-parse", "HEAD"]);
+        run(server, &["update-index", "--add", "--cacheinfo", &format!("160000,{},mod0", head.trim())]);
+        run(server, &["commit", "--quiet", "-m", "pointer"]);
+        sandbox.write(server, "a.txt", "a changed\n");
+        sandbox.commit(server, "two");
+    };
+    let pair = pair("pull_ff_gitlink", on_server, |_| {});
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.expect("the engine's pull");
+    assert_same_clones("gitlink", &pair.oracle, &pair.ours);
+    assert_eq!(pair.ours.join("mod0").exists(), pair.oracle.join("mod0").exists());
+    drop(pair.sandbox);
+}
+
+/// Git stops before the fetch for unmerged files and for an unfinished merge; the engine too, in the same words.
+#[test]
+fn unmerged_files_and_an_unfinished_merge_stop_the_pull_before_the_fetch() {
+    let pair = pair("pull_ff_before", move_ahead, |clone| {
+        let blob = run(clone, &["rev-parse", "HEAD:keep.txt"]);
+        let blob = blob.trim();
+        run_with(&[], clone, &["update-index", "--force-remove", "keep.txt"]);
+        let mut input = String::new();
+        for stage in [1, 2, 3] {
+            input.push_str(&format!("100644 {blob} {stage}\tkeep.txt\n"));
+        }
+        common::run_input(clone, &input, &["update-index", "--index-info"]);
+    });
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(!worked);
+    let (_, outcome) = engine_pull(&pair.ours);
+    let ours = format!("{:#}", outcome.unwrap_err());
+    assert_eq!(said, ours.trim(), "Git said\n{said}\nthe engine said\n{ours}");
+    assert_ne!(
+        run(&pair.ours, &["rev-parse", "origin/main"]),
+        run(&pair.server, &["rev-parse", "main"]),
+        "the engine fetched although the index has unmerged files"
+    );
+    drop(pair.sandbox);
+
+    let pair = pair_with_merge_head("pull_ff_merge_head");
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(!worked);
+    let (_, outcome) = engine_pull(&pair.ours);
+    let ours = format!("{:#}", outcome.unwrap_err());
+    assert_eq!(said, ours.trim(), "Git said\n{said}\nthe engine said\n{ours}");
+    drop(pair.sandbox);
+}
+
+fn pair_with_merge_head(name: &str) -> Pair {
+    pair(name, move_ahead, |clone| {
+        let head = run(clone, &["rev-parse", "HEAD"]);
+        std::fs::write(clone.join(".git/MERGE_HEAD"), head).unwrap();
+    })
+}
+
+/// An unfinished cherry-pick stops the merge, also when there is nothing to merge.
+#[test]
+fn an_unfinished_cherry_pick_stops_the_pull_even_when_up_to_date() {
+    for (name, on_server) in [("pull_ff_pick_ahead", true), ("pull_ff_pick_current", false)] {
+        let pair = pair(
+            name,
+            |sandbox, server| {
+                if on_server {
+                    move_ahead(sandbox, server);
+                }
+            },
+            |clone| {
+                let head = run(clone, &["rev-parse", "HEAD"]);
+                std::fs::write(clone.join(".git/CHERRY_PICK_HEAD"), head).unwrap();
+            },
+        );
+        let (worked, said) = git_pull_stderr(&pair.oracle);
+        assert!(!worked, "{name}");
+        let (_, outcome) = engine_pull(&pair.ours);
+        let ours = format!("{:#}", outcome.unwrap_err());
+        assert!(said.ends_with(ours.trim()), "{name}: Git said\n{said}\nthe engine said\n{ours}");
+        drop(pair.sandbox);
+    }
+}
+
+/// The hooks Git runs for a fast-forward run with the same arguments and the same standard input: `reference-transaction`
+/// for `ORIG_HEAD`, and for `HEAD` and the branch, `post-index-change` and `post-merge`.
+#[test]
+fn the_hooks_of_a_fast_forward_are_those_of_git() {
+    let install = |clone: &Path| {
+        let log = text(&clone.join(".git").join("hooklog"));
+        for hook in ["reference-transaction", "post-index-change", "post-merge"] {
+            let cat = if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() };
+            let body = format!("#!/bin/sh\nprintf '%s %s\\n' '{hook}' \"$*\" >> '{log}'\n{cat}");
+            std::fs::write(clone.join(".git/hooks").join(hook), body).unwrap();
+        }
+    };
+    let pair = pair("pull_ff_hooks", move_ahead, install);
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull_with(native_with_shell(), &pair.ours);
+    outcome.expect("the engine's pull");
+    let events = |clone: &Path| -> Vec<String> {
+        let log = std::fs::read_to_string(clone.join(".git/hooklog")).unwrap_or_default();
+        let mut events: Vec<String> = Vec::new();
+        for line in log.lines().map(str::trim) {
+            if line.starts_with("reference-transaction ") || line.starts_with("post-") {
+                events.push(line.to_string());
+            } else if let Some(last) = events.last_mut() {
+                last.push_str(&format!(" | {line}"));
+            }
+        }
+        // Git also announces and removes the pseudo reference AUTO_MERGE; the engine, which merges nothing, does not. And
+        // Git's fetch announces the remote-tracking branch, which the built-in fetch does not yet.
+        events.retain(|event| !event.contains("AUTO_MERGE") && !event.contains("refs/remotes/"));
+        events.sort();
+        events
+    };
+    assert_eq!(events(&pair.oracle), events(&pair.ours), "the hooks differ");
+    assert!(events(&pair.ours).iter().any(|e| e.starts_with("post-merge 0")));
+    assert!(events(&pair.ours).iter().any(|e| e.starts_with("post-index-change 1 0")));
+    drop(pair.sandbox);
+}
+
+/// A `reference-transaction` hook that refuses at `prepared` stops the pull before a file changes.
+#[test]
+fn a_hook_that_refuses_the_update_leaves_the_files_and_the_branch_as_they_were() {
+    // it refuses the announcement of the branch (not that of ORIG_HEAD, which comes first)
+    let refuse = |clone: &Path| {
+        std::fs::write(
+            clone.join(".git/hooks/reference-transaction"),
+            "#!/bin/sh\ninput=$(cat)\nif [ \"$1\" = prepared ] && echo \"$input\" | grep -q refs/heads/main; then exit 1; fi\n",
+        )
+        .unwrap();
+    };
+    let pair = pair("pull_ff_hook_refuses", move_ahead, refuse);
+    let before =
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
+    let (_, outcome) = engine_pull_with(native_with_shell(), &pair.ours);
+    let error = outcome.expect_err("the pull went ahead");
+    assert!(sgd_core::native_write::hook_failed(&error).is_some(), "not the hook's refusal: {error:#}");
+    assert_eq!(
+        before,
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))
+    );
+    assert!(orig_head(&pair.ours).is_none(), "ORIG_HEAD was written before the hook's refusal");
+    no_leftovers("hook", &pair.ours);
+    drop(pair.sandbox);
+}
+
+/// The branch cannot be moved after the files and the index were: the error says which half was done, and a second pull
+/// finishes.
+#[test]
+fn a_branch_that_cannot_be_moved_says_what_was_done_and_a_second_pull_finishes() {
+    let pair = pair("pull_ff_halfway", move_ahead, |_| {});
+    let git = native();
+    let location = git.open(&pair.ours).unwrap();
+    sgd_core::native_write::set_failpoint(Some(Box::new(|name| (name == "pull:branch").then_some(false))));
+    let outcome = git.pull_with_progress(&location, None, &Cancel::new(), None);
+    sgd_core::native_write::set_failpoint(None);
+    let error = outcome.unwrap_err();
+    let said = format!("{error:#}");
+    assert!(sgd_core::native_write::partial_write(&error).is_some(), "{said}");
+    assert!(said.contains("The files and the index are now those of the fetched commit"), "{said}");
+    assert!(!pair.ours.join("gone.txt").exists(), "the files were not moved");
+    no_leftovers("halfway", &pair.ours);
+    // the second pull finds the files in place and moves the branch
+    git.pull_with_progress(&location, None, &Cancel::new(), None).expect("the second pull");
+    assert_eq!(run(&pair.ours, &["rev-parse", "HEAD"]), run(&pair.server, &["rev-parse", "HEAD"]));
+    assert!(run(&pair.ours, &["status", "--porcelain"]).trim().is_empty());
+    drop(pair.sandbox);
+}
+
+/// A lock somebody else holds: said by name, nothing changed beyond the fetch, and the other's lock is left alone.
+#[test]
+fn an_index_lock_held_by_another_program_stops_the_pull_by_name() {
+    let pair = pair("pull_ff_lock", move_ahead, |clone| std::fs::write(clone.join(".git/index.lock"), "").unwrap());
+    let before = (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours));
+    let (_, outcome) = engine_pull(&pair.ours);
+    let said = format!("{:#}", outcome.unwrap_err());
+    assert!(said.contains("index.lock"), "{said}");
+    assert_eq!((run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours)), before);
+    assert!(pair.ours.join(".git/index.lock").exists(), "another program's lock was removed");
+    assert!(orig_head(&pair.ours).is_none());
+    drop(pair.sandbox);
+}
+
+/// What this engine does not do (a file that names a filter or an encoding) is refused by name before anything changes,
+/// as a switch refuses it.
+#[test]
+fn a_changed_attribute_file_that_names_a_filter_is_refused_by_name_and_changes_nothing() {
+    let on_server = |sandbox: &Sandbox, server: &Path| {
+        sandbox.write(server, ".gitattributes", "*.txt filter=lfs\n");
+        sandbox.write(server, "a.txt", "a changed\n");
+        sandbox.commit(server, "two");
+    };
+    let pair = pair("pull_ff_filter", on_server, |_| {});
+    let before =
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
+    let (_, outcome) = engine_pull(&pair.ours);
+    let error = outcome.unwrap_err();
+    let said = format!("{error:#}");
+    assert!(sgd_core::unsupported(&error).is_some() && said.contains("filter"), "{said}");
+    assert_eq!(
+        before,
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))
+    );
+    assert!(orig_head(&pair.ours).is_none());
+    drop(pair.sandbox);
+}
+
+/// A pull in the middle of a revert, or with a setting that makes Git do more than a fast-forward (`merge.autostash`,
+/// `submodule.recurse`) or in a sparse checkout, is declined by name before anything but the fetch changes.
+fn declined(name: &str, prepare: impl Fn(&Path), expected: &str) {
+    let pair = pair(&format!("pull_ff_declined_{name}"), move_ahead, prepare);
+    let before =
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
+    let (_, outcome) = engine_pull(&pair.ours);
+    let error = outcome.expect_err(name);
+    let said = format!("{error:#}");
+    assert!(sgd_core::unsupported(&error).is_some() && said.contains(expected), "{name}: {said}");
+    assert_eq!(
+        before,
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"])),
+        "{name}"
+    );
+    assert!(orig_head(&pair.ours).is_none(), "{name}");
+    drop(pair.sandbox);
+}
+
+#[test]
+fn a_pull_in_the_middle_of_a_revert_is_declined_by_name() {
+    declined(
+        "revert",
+        |clone| std::fs::write(clone.join(".git/REVERT_HEAD"), run(clone, &["rev-parse", "HEAD"])).unwrap(),
+        "middle of another operation",
+    );
+}
+
+#[test]
+fn a_pull_with_merge_autostash_on_is_declined_by_name() {
+    declined("autostash", |clone| drop(run(clone, &["config", "merge.autoStash", "true"])), "merge.autostash");
+}
+
+#[test]
+fn a_pull_with_submodule_recurse_on_is_declined_by_name() {
+    declined("recurse", |clone| drop(run(clone, &["config", "submodule.recurse", "true"])), "submodule.recurse");
+}
+
+#[test]
+fn a_pull_in_a_sparse_checkout_is_declined_by_name() {
+    declined("sparse", |clone| drop(run(clone, &["config", "core.sparseCheckout", "true"])), "sparse");
 }

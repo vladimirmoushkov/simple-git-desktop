@@ -49,3 +49,4 @@
 ^sgd_core/src/native_write/guards\.rs$|^RepositoryState::Merge\ =>\ \("merging",\ "git\ merge\ --quit"\),$
 ^sgd_core/src/native_write/guards\.rs$|^\("cherry-picking",\ "git\ cherry-pick\ --quit"\)$
 ^sgd_core/src/native_write/guards\.rs$|^\("rebasing",\ "git\ rebase\ --quit"\)$
+^sgd_core/src/native_write/path_rules\.rs$|^if\ protect\.ntfs\ &&\ \(ntfs_same\(part,\ "\.git"\)\ \|\|\ ntfs_short\(part,\ "git"\)\)\ \{$

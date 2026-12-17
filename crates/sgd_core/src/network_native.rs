@@ -2,7 +2,8 @@
 //! or OpenSSL for HTTPS; libssh2 for SSH; its local transport for paths). No Git program is looked for or started.
 //!
 //! The pieces: [`crate::network_conn`] connects and signs in, [`crate::network_policy`] refuses what libgit2 cannot do,
-//! [`crate::network_refs`] decides what the references become. Here is the order of things.
+//! [`crate::network_refs`] decides what the references become, [`crate::network_pull`] moves the branch, the index and the
+//! working folder when a pull has to fast-forward. Here is the order of things.
 //!
 //! Fetch downloads the objects first (libgit2 `Remote::download`, cancellable through its progress callback), then
 //! checks that nothing was cancelled and changes every reference in one transaction. A cancellation before the transfer,
@@ -48,6 +49,7 @@ struct Engine<'a> {
     repo: Repository,
     config: Config,
     cancel: &'a Cancel,
+    location: &'a RepositoryLocation,
     progress: Option<&'a dyn Fn(Progress)>,
     /// What the operation has to say to the person when it ends (references left out): shown beside the result.
     notices: std::cell::RefCell<Vec<String>>,
@@ -56,6 +58,9 @@ struct Engine<'a> {
     /// A clone's own fetch takes every tag in the first transfer, as `git clone` does (no later request for tags the pack
     /// did not carry), whatever `remote.<name>.tagopt` says.
     all_tags: std::cell::Cell<bool>,
+    /// Git's `GIT_REFLOG_ACTION` while a pull runs ("pull --ff-only --no-rebase"): the fetch of a pull writes it, instead of
+    /// "fetch <remote>", into the reflogs of the references it updates.
+    action: Option<String>,
 }
 
 /// The remote's HEAD and branches, as the last `fetch` read them (`total`: how many references it showed).
@@ -198,7 +203,7 @@ fn default_remote(repo: &Repository, config: &Config) -> Option<String> {
 impl<'a> Engine<'a> {
     fn new(
         git: &'a Git,
-        location: &RepositoryLocation,
+        location: &'a RepositoryLocation,
         cancel: &'a Cancel,
         progress: Option<&'a dyn Fn(Progress)>,
     ) -> Result<Engine<'a>> {
@@ -213,10 +218,12 @@ impl<'a> Engine<'a> {
             repo,
             config,
             cancel,
+            location,
             progress,
             notices: Default::default(),
             seen: Default::default(),
             all_tags: Default::default(),
+            action: None,
         })
     }
 
@@ -284,7 +291,7 @@ impl<'a> Engine<'a> {
     }
 
     /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
-    fn decide_pull(&self, notes: &[String]) -> Result<()> {
+    fn decide_pull(&self) -> Result<Vec<String>> {
         let branch = current_branch(&self.repo);
         let heads = self.merge_heads();
         if heads.is_empty() {
@@ -324,6 +331,7 @@ impl<'a> Engine<'a> {
         if heads.len() > 1 {
             return Err(git_error("fatal: Cannot fast-forward to multiple branches.", 128));
         }
+        crate::network_pull::refuse_cherry_pick(&self.repo)?;
         let target = heads[0];
         let head = self.repo.head().ok().and_then(|head| head.target());
         let Some(head) = head else {
@@ -334,21 +342,27 @@ impl<'a> Engine<'a> {
         };
         let descends = |tip: Oid, base: Oid| tip == base || self.repo.graph_descendant_of(tip, base).unwrap_or(false);
         if descends(head, target) {
-            return Ok(()); // Already up to date.
+            return Ok(Vec::new()); // Already up to date.
         }
         if descends(target, head) {
-            // The fetch is done and stays done: the refusal says so, keeps what the fetch had to say, and what can be done now.
-            let tracking = branch
-                .as_deref()
-                .and_then(|branch| {
-                    let remote = self.config.get_string(&format!("branch.{branch}.remote")).ok()?;
-                    let merge = merge_values(&self.config, branch).ok()?.into_iter().next()?;
-                    let short = merge.strip_prefix("refs/heads/").unwrap_or(&merge).to_string();
-                    Some(if remote == "." { short } else { format!("{remote}/{short}") })
-                })
-                .unwrap_or_else(|| "the remote-tracking branch".to_string());
-            let said = fast_forward_refusal(notes, &tracking);
-            return Err(unsupported_error("pull".to_string(), said));
+            // A fast-forward: the branch, the index and the working folder move to the fetched commit (see `network_pull`).
+            let Some(branch) = branch else {
+                return Err(unsupported_error(
+                    "pull".to_string(),
+                    "HEAD is not on a branch, and this engine moves only a branch; nothing was changed beyond the fetch"
+                        .to_string(),
+                ));
+            };
+            let action = self.action.clone().unwrap_or_else(|| "pull".to_string());
+            return crate::network_pull::fast_forward(&crate::network_pull::Move {
+                git: self.git,
+                location: self.location,
+                branch: &branch,
+                head,
+                target,
+                action: &action,
+                cancel: self.cancel,
+            });
         }
         let advice = self.config.get_bool("advice.diverging").unwrap_or(true)
             && self.config.get_bool("advice.default").unwrap_or(true);
@@ -554,7 +568,8 @@ impl<'a> Engine<'a> {
         } else {
             Vec::new()
         };
-        let applied = apply(&self.repo, &name, &plan.updates, &deletes)?;
+        let label = self.action.clone().unwrap_or_else(|| format!("fetch {name}"));
+        let applied = apply(&self.repo, &label, &plan.updates, &deletes)?;
         if !applied.unkept.is_empty() {
             let text = format!(
                 "{} not kept, because a reference whose name differs only in capitals already has the file: {}.",
@@ -1016,23 +1031,28 @@ impl Git {
     }
 
     /// Native `git pull --ff-only --no-rebase` up to the decision: fetches the branch's remote as `native_fetch` does and
-    /// then says what Git says: up to date (`Ok`), no merge candidate, several, diverged. A fast-forward that has to change
-    /// the working folder is not built in yet and is refused by name, with nothing changed beyond the fetch. Returns the
-    /// lines the fetch has to say (see `fetch_noticing`).
+    /// then says what Git says: up to date, no merge candidate, several, diverged; or moves the branch, the index and the
+    /// working folder to the fetched commit (a fast-forward, see `network_pull`). A tracked pull (`tracked`: the one that
+    /// asks for progress) writes `pull --progress --ff-only --no-rebase` into the reflogs, as the command does. Returns the
+    /// lines the fetch has to say (see `fetch_noticing`) and those of files the move could not handle.
     pub(crate) fn native_pull(
         &self,
         location: &RepositoryLocation,
         cancel: &Cancel,
         progress: Option<&dyn Fn(Progress)>,
         profiles: Option<&AuthenticationProfiles>,
+        tracked: bool,
     ) -> Result<Vec<String>> {
         require_worktree(location)?;
         cancel.check()?;
-        let engine = Engine::new(self, location, cancel, progress)?;
+        let mut engine = Engine::new(self, location, cancel, progress)?;
+        // what Git checks before it fetches
+        crate::network_pull::refuse_before_fetch(&engine.repo)?;
+        engine.action = Some(format!("pull{} --ff-only --no-rebase", if tracked { " --progress" } else { "" }));
         engine.fetch(None, profiles)?;
-        let notes = engine.notices.take();
+        let mut notes = engine.notices.take();
         cancel.check()?;
-        engine.decide_pull(&notes)?;
+        notes.extend(engine.decide_pull()?);
         Ok(notes)
     }
 
@@ -1256,44 +1276,6 @@ impl Git {
         checkout.map_err(|error| {
             git_error(format!("The repository was cloned to {} but checkout failed.\n\n{error}", path.display()), -1)
         })
-    }
-}
-
-/// What the refusal of a fast-forward says: the fetch is done and stays done, what it had to say is kept, and what can be
-/// done now. It is the end of "Simple Git Desktop can't pull yet: ...".
-fn fast_forward_refusal(notes: &[String], tracking: &str) -> String {
-    let mut said =
-        "moving the working folder to the fetched commit is not built into Simple Git Desktop yet".to_string();
-    for note in notes {
-        said.push_str(&format!(". {}", note.trim_end_matches('.')));
-    }
-    said.push_str(&format!(
-        ". The fetch did update {tracking}. To bring this branch up to date now, switch to {tracking} or merge it in a \
-         terminal (git merge --ff-only {tracking}), or wait for a build that does this"
-    ));
-    said
-}
-
-#[cfg(test)]
-mod pull_refusal_tests {
-    use super::fast_forward_refusal;
-
-    #[test]
-    fn the_refusal_keeps_the_fetch_notice_and_names_what_was_updated() {
-        let said = fast_forward_refusal(
-            &["1 reference was not fetched, because the name is not valid text: x.".into()],
-            "origin/main",
-        );
-        assert!(
-            said.starts_with(
-                "moving the working folder to the fetched commit is not built into Simple Git Desktop yet. 1 reference"
-            ),
-            "{said}"
-        );
-        assert!(said.contains("not valid text: x. The fetch did update origin/main."), "{said}");
-        assert!(said.contains("merge --ff-only origin/main") && said.contains("wait for a build"), "{said}");
-        let plain = fast_forward_refusal(&[], "origin/main");
-        assert!(plain.contains("yet. The fetch did update origin/main."), "{plain}");
     }
 }
 

@@ -194,7 +194,7 @@ fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<
 
 /// Commits the transaction and, when the index file changed, runs `post-index-change` as `git add` does.
 fn finish(mut txn: IndexTxn, git: &Git, operation: &str, hooks: &mut HookSet) -> Result<()> {
-    smudge_racy_entries(&mut txn, git, operation);
+    smudge_racy_entries(&mut txn, git, operation).map_err(|e| super::fatal(&e))?;
     let rewritten = txn.commit_if_changed().map_err(|e| super::fatal(&e))?;
     if rewritten {
         // The index is written: Cancel no longer applies, and the call reports what was done (as `commit` does).
@@ -206,9 +206,9 @@ fn finish(mut txn: IndexTxn, git: &Git, operation: &str, hooks: &mut HookSet) ->
 
 /// Git's racily-clean smudge (`IndexTxn::smudge_racy`), with the content of a file read as `git add` reads it. What cannot
 /// be set up (the attributes could not be read) leaves the bytes-as-they-are comparison, which smudges more.
-fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str) {
-    let Ok(names) = ConversionNames::new(git, &txn.repo, operation) else { return };
-    let Ok(converter) = names.converter(operation) else { return };
+pub(super) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str) -> Result<(), git2::Error> {
+    let Ok(names) = ConversionNames::new(git, &txn.repo, operation) else { return Ok(()) };
+    let Ok(converter) = names.converter(operation) else { return Ok(()) };
     let converter = converter.without_safecrlf();
     txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
         // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its
@@ -219,7 +219,7 @@ fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str) {
         let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
         let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
         git2::Oid::hash_object(ObjectType::Blob, &content).ok()
-    });
+    })
 }
 
 fn head_tree(repo: &Repository) -> Result<Option<git2::Tree<'_>>> {

@@ -195,6 +195,9 @@ pub fn commit(
         if !has_intent_to_add(&txn.index) {
             txn.index.write_tree().map_err(|e| super::fatal(&e))?;
         }
+        // racily clean entries are compared with their files as `git add` would read them (line-end conversion included),
+        // not as the bytes are: a converted file that did not change keeps its size, as in Git's index
+        super::staging::smudge_racy_entries(&mut txn, git, "commit").map_err(|e| super::fatal(&e))?;
         txn.commit_if_changed().map_err(|e| super::fatal(&e))?
     };
     cancel.check()?;

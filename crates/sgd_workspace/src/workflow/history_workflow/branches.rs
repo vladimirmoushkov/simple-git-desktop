@@ -230,7 +230,7 @@ impl HistoryWorkflow {
         let session = session.clone();
         self.branches.read_task = Some(cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(async move {
+                .background_spawn(crate::threading::guarded_read(async move {
                     let stamp = git.read_repository_stamp(&location);
                     let stamp = (stamp.head, stamp.references);
                     if Some(stamp) == known {
@@ -238,7 +238,7 @@ impl HistoryWorkflow {
                     }
                     let tips = git.list_branch_tips(&location)?;
                     Ok(Some((stamp, tips)))
-                })
+                }))
                 .await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
@@ -350,7 +350,9 @@ impl HistoryWorkflow {
         let (git, location) = (session.git.clone(), session.location.clone());
         self.branches.missing_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { git.list_missing_commits(&location, head.as_deref(), &tip, &cancel) })
+                .background_spawn(crate::threading::guarded_read(async move {
+                    git.list_missing_commits(&location, head.as_deref(), &tip, &cancel)
+                }))
                 .await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {

@@ -605,3 +605,24 @@ fn the_stash_commands_have_handlers(cx: &mut TestAppContext) {
     assert!(pump(cx, |cx| app.notice(cx).as_deref() == Some("Applied “Feature work”")));
     assert_eq!(read(&main, "README.md"), "# feature work\n");
 }
+
+/// M2 of the review of the guards: a stash-list read that panics at open showed "no stashes" without a word. The error
+/// shows (as the remotes' read does), and the list stays as it was.
+#[gpui::test]
+fn a_stash_list_read_that_panics_is_reported_not_shown_as_no_stashes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stash_panic");
+    let main = repository(&sandbox, "panic");
+    sgd_core::native_write::set_failpoint(Some(Box::new(|name| (name == "read:stashes").then_some(true))));
+    let app = Harness::open(cx, &main);
+    app.when_idle(cx);
+    sgd_core::native_write::set_failpoint(None);
+    let error = app
+        .operations
+        .read_with(cx, |operations, _| operations.error().map(|error| format!("{} {}", error.summary, error.details)));
+    let error = error.expect("the failed read is reported");
+    assert!(error.contains("An internal error stopped this read") && error.contains("read:stashes"), "{error}");
+    app.stashes.read_with(cx, |stashes, _| assert_eq!(stashes.count(), 0));
+    // the next read (F5) asks again and shows the stashes
+    app.refresh(cx);
+    wait_stashes(&app, cx, 2);
+}

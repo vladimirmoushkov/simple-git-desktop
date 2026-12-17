@@ -969,3 +969,44 @@ fn cancel_stops_a_running_commit_hook_and_leaves_the_repository_as_it_was(cx: &m
     assert!(!repo.join(".git/index.lock").exists() && !repo.join(".git/HEAD.lock").exists());
     assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
+
+/// M1 of the review of the guards: a drafts file that could not be read at the start was taken for "no drafts", and the
+/// first edit replaced it with this session's message alone: the unsent messages of the other checkouts were gone. The
+/// error shows, nothing is written while the file is unknown, and the next refresh reads it again and merges it.
+#[cfg(windows)]
+#[gpui::test]
+fn drafts_that_could_not_be_read_are_not_overwritten_and_come_back_with_the_next_refresh(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let sandbox = Sandbox::new("drafts_locked");
+    let main = sandbox.repository("drafts-locked", &[("a.txt", "a\n")]);
+    let linked = sandbox.path(&["drafts-locked-linked"]);
+    run(&main, &["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()]);
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Main draft");
+    open_checkout(&app, cx, &linked);
+    app.type_message(cx, "Linked draft");
+    app.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let file = app.settings_folder.path(&["settings.drafts.json"]);
+    assert!(file.exists());
+
+    // the file is held (no sharing), as an antivirus scan or a backup does
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let restarted = app.restart(cx, &main);
+    let blocked = restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked());
+    assert!(blocked, "the unreadable file must stop the saving");
+    let error = restarted
+        .operations
+        .read_with(cx, |operations, _| operations.error().map(|error| format!("{} {}", error.summary, error.details)));
+    assert!(error.is_some_and(|text| text.contains("could not be read")), "the failed read is reported");
+    restarted.type_message(cx, "Typed meanwhile");
+    restarted.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    drop(held);
+
+    // the next refresh reads the file again: saving starts and the other checkout's message is still in the file
+    restarted.refresh(cx);
+    assert!(pump(cx, |cx| !restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked())));
+    restarted.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("Linked draft"), "the other checkout's message is lost: {saved}");
+    assert!(saved.contains("Typed meanwhile"), "{saved}");
+}

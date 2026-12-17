@@ -105,6 +105,8 @@ impl Git {
     /// prints any of it, so counting costs what the yes-or-no answer costs; Git is stopped once `limit` entries
     /// arrived. C#: `CountChangesInsideAsync`.
     pub fn count_changes_inside(&self, submodule: &SubmoduleCheckout, limit: usize, cancel: &Cancel) -> Result<usize> {
+        // a named step where a test makes the read fail or panic (`native_write::set_failpoint`)
+        crate::native_write::failpoint("read:submodule-count")?;
         if self.is_native() {
             return Ok(self.native_changes_inside(submodule, cancel)?.min(limit));
         }

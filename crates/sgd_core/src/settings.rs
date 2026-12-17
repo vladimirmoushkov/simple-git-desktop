@@ -184,7 +184,8 @@ impl Git {
             return Ok(Remote { name: name.to_string(), url: raw.to_string(), account: String::new() });
         };
         let user = url.user_info.split(':').next().unwrap_or("");
-        Ok(Remote { name: name.to_string(), url: url.absolute_uri(""), account: unescape(user) })
+        // The URL as it is written, without its user information: nothing else is rewritten.
+        Ok(Remote { name: name.to_string(), url: replace_user_info(raw, None), account: unescape(user) })
     }
 
     /// `git remote add` or `set-url` (the account goes into an HTTPS URL as its user name). C#: `SaveRemoteAsync`.
@@ -193,6 +194,11 @@ impl Git {
             anyhow::bail!("A remote name and URL are required.");
         }
         let url = remote_url_with_account(&remote.url, &remote.account)?;
+        if self.is_native() {
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_remote_config::save_remote(self, location, &remote.name, &url, add)
+            });
+        }
         let args = ["remote", if add { "add" } else { "set-url" }, "--", &remote.name, &url];
         self.mutate(location, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false, false, None)
     }
@@ -294,13 +300,11 @@ fn fuzzy_term(term: &str) -> String {
 // ---------------------------------------------------------------------------------------------------------------
 // HTTP(S) remote URLs (C#: `Uri`/`UriBuilder`)
 
-/// The parts of an absolute `http` or `https` URL, as far as the remotes' settings need them.
+/// The parts of an absolute `http` or `https` URL, as far as the remotes' settings need them to know what the URL
+/// holds. The text is never rebuilt from them (see `replace_user_info`).
 struct HttpUrl {
     scheme: String,
     user_info: String,
-    host: String,
-    port: Option<u16>,
-    path: String,
     query: String,
 }
 
@@ -321,52 +325,35 @@ impl HttpUrl {
             Some(at) => (&authority[..at], &authority[at + 1..]),
             None => ("", authority),
         };
-        let (host, port) = match host_port.rfind(':') {
+        let host = match host_port.rfind(':') {
             Some(colon) if !host_port[colon..].contains(']') => {
                 let port = &host_port[colon + 1..];
-                (&host_port[..colon], if port.is_empty() { None } else { Some(port.parse::<u16>().ok()?) })
+                if !port.is_empty() {
+                    port.parse::<u16>().ok()?;
+                }
+                &host_port[..colon]
             }
-            _ => (host_port, None),
+            _ => host_port,
         };
         if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
             return None;
         }
-        let (path, query) = match tail.split_once('?') {
-            Some((path, query)) => (path, query),
-            None => (tail, ""),
-        };
-        Some(HttpUrl {
-            scheme,
-            user_info: user_info.to_string(),
-            host: host.to_ascii_lowercase(),
-            port,
-            path: if path.is_empty() { "/".to_string() } else { escape_path(path) },
-            query: query.to_string(),
-        })
-    }
-
-    /// `Uri.AbsoluteUri` with `user` as the user name (none when empty), no password, query or fragment.
-    fn absolute_uri(&self, user: &str) -> String {
-        let default = if self.scheme == "https" { 443 } else { 80 };
-        let port = self.port.filter(|p| *p != default).map(|p| format!(":{p}")).unwrap_or_default();
-        let user = if user.is_empty() { String::new() } else { format!("{}@", escape_user(user)) };
-        format!("{}://{user}{}{port}{}", self.scheme, self.host, self.path)
+        let query = tail.split_once('?').map_or("", |(_, query)| query);
+        Some(HttpUrl { scheme, user_info: user_info.to_string(), query: query.to_string() })
     }
 }
 
-/// Escapes what `Uri.AbsoluteUri` escapes in a path: controls, spaces, non-ASCII bytes and the characters URLs
-/// cannot hold. Existing escapes stay.
-fn escape_path(path: &str) -> String {
-    let mut escaped = String::with_capacity(path.len());
-    for byte in path.bytes() {
-        if byte <= 0x20 || byte >= 0x7F || matches!(byte, b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}' | b'\\')
-        {
-            escaped.push_str(&format!("%{byte:02X}"));
-        } else {
-            escaped.push(byte as char);
-        }
-    }
-    escaped
+/// `text` (an absolute URL) with its user information (`user:password@`) replaced by `user`, or taken out when there is
+/// none. Everything else stays as it was typed: the case of the scheme and host, the port, the path with its spaces and
+/// quotes, a query and a `#fragment`.
+fn replace_user_info(text: &str, user: Option<&str>) -> String {
+    let Some(start) = text.find("://").map(|index| index + 3) else { return text.to_string() };
+    let rest = &text[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rfind('@').map_or(authority, |at| &authority[at + 1..]);
+    let user = user.map(|user| format!("{}@", escape_user(user))).unwrap_or_default();
+    format!("{}{user}{host}{}", &text[..start], &rest[end..])
 }
 
 /// A user name as it is written into a URL: everything but unreserved characters is escaped.
@@ -422,15 +409,16 @@ fn unescape(text: &str) -> String {
     String::from_utf8_lossy(&raw).into_owned()
 }
 
-/// C#: `RemoteUrlWithAccount`: an HTTPS URL gets the account as its user name; other URLs are kept as typed and take
-/// no account.
+/// C#: `RemoteUrlWithAccount`, without its rewrites: the URL is kept as typed (its host's case, a `#fragment`, a
+/// trailing space or quotes in the path, a `user@` it already has). An HTTPS URL with an account gets only its user
+/// part set to the account; other URLs take no account.
 fn remote_url_with_account(text: &str, account: &str) -> Result<String> {
     if let Some(url) = HttpUrl::parse(text) {
         if url.user_info.contains(':') || !url.query.is_empty() {
             anyhow::bail!("Enter a repository URL and sign in through Git Credential Manager.");
         }
         if url.scheme == "https" {
-            return Ok(url.absolute_uri(account));
+            return Ok(if account.is_empty() { text.to_string() } else { replace_user_info(text, Some(account)) });
         }
     }
     if !account.is_empty() {
@@ -465,10 +453,11 @@ mod tests {
     }
 
     #[test]
-    fn http_remotes_are_normalised_like_uri() {
+    fn http_remotes_are_recognised_but_not_rewritten() {
         let url = HttpUrl::parse("HTTPS://User:secret@Example.com:443/team/app.git?x=1#f").unwrap();
-        assert_eq!(url.absolute_uri(""), "https://example.com/team/app.git");
-        assert_eq!(HttpUrl::parse("http://example.com").unwrap().absolute_uri(""), "http://example.com/");
+        assert_eq!((url.scheme.as_str(), url.user_info.as_str(), url.query.as_str()), ("https", "User:secret", "x=1"));
+        assert!(HttpUrl::parse("http://example.com").is_some());
+        assert!(HttpUrl::parse("https://example.com:notaport/x").is_none());
         assert!(HttpUrl::parse("git@example.com:team/app.git").is_none());
         assert!(HttpUrl::parse("ssh://example.com/x").is_none());
         assert_eq!(
@@ -482,5 +471,37 @@ mod tests {
         assert!(remote_url_with_account("git@example.com:team/app.git", "casey").is_err());
         assert!(remote_url_with_account("https://u:p@example.com/x", "").is_err());
         assert_eq!(unescape("a%40b%20c"), "a@b c");
+    }
+
+    /// The rewrites that `remote_url_with_account` used to make (they came from rebuilding the URL, as .NET's `Uri`
+    /// does): each of the three is gone.
+    #[test]
+    fn a_fragment_is_kept_and_an_account_changes_only_the_user_part() {
+        let url = "https://example.com/team/app.git#main";
+        assert_eq!(remote_url_with_account(url, "").unwrap(), url);
+        assert_eq!(remote_url_with_account(url, "casey").unwrap(), "https://casey@example.com/team/app.git#main");
+    }
+
+    #[test]
+    fn spaces_and_quotes_in_the_path_stay_as_typed() {
+        for url in
+            ["https://example.com/team/app.git ", "https://example.com/team/\"app\".git", "https://example.com/a b/c d"]
+        {
+            assert_eq!(remote_url_with_account(url, "").unwrap(), url, "no account");
+            let with = remote_url_with_account(url, "casey").unwrap();
+            assert_eq!(with, url.replacen("https://", "https://casey@", 1), "with an account");
+        }
+    }
+
+    #[test]
+    fn a_user_name_the_url_already_has_is_kept_when_no_account_is_given() {
+        let url = "https://casey@example.com/team/app.git";
+        assert_eq!(remote_url_with_account(url, "").unwrap(), url);
+        assert_eq!(remote_url_with_account(url, "robin").unwrap(), "https://robin@example.com/team/app.git");
+        // the host's case and a default port are the person's own, too
+        assert_eq!(remote_url_with_account("HTTPS://Example.com:443/x", "").unwrap(), "HTTPS://Example.com:443/x");
+        // the display of a stored remote takes out the user part and nothing else
+        assert_eq!(replace_user_info("https://casey:secret@Example.com/a b#f", None), "https://Example.com/a b#f");
+        assert_eq!(replace_user_info("https://example.com/x@y", None), "https://example.com/x@y");
     }
 }

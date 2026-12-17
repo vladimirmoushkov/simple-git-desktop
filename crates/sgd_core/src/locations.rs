@@ -272,6 +272,15 @@ impl Shared {
 
     /// C#: `ConfirmAsync`.
     fn confirm(&self) {
+        // Whatever happens below (a panic included), whoever waits in `confirmed` is let go.
+        struct Finish<'a>(&'a Shared);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finished = true;
+                self.0.done.notify_all();
+            }
+        }
+        let _finish = Finish(self);
         let temporary = std::env::temp_dir();
         let confirmed = (|| {
             let output = (self.run_git)(&temporary, &["var", "-l"])?;
@@ -286,8 +295,6 @@ impl Shared {
         if let Some(confirmed) = confirmed {
             self.write_cache(&confirmed);
         }
-        self.state.lock().unwrap().finished = true;
-        self.done.notify_all();
     }
 
     fn cache_key(&self) -> String {
@@ -339,5 +346,23 @@ impl Shared {
             std::fs::write(&temporary, serde_json::Value::Object(entries).to_string())?;
             std::fs::rename(&temporary, &path)
         })();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic in the confirmation (here: in the function that runs Git) must not leave `confirmed` waiting for ever.
+    #[test]
+    fn a_panic_in_the_confirmation_lets_the_waiter_go() {
+        let resolver = GitLocationResolver::new(PathBuf::from("no-such-git"), HashMap::new(), |_, _| {
+            panic!("a test makes the confirmation fail")
+        });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(resolver.confirmed());
+        });
+        receiver.recv_timeout(std::time::Duration::from_secs(20)).expect("the waiter must be let go");
     }
 }

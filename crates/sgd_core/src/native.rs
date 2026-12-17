@@ -560,42 +560,14 @@ pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
     }
     for pattern in &patterns {
         for url in &urls {
-            match wildmatch(pattern.as_bytes(), url.as_bytes()) {
-                Some(false) => {}
-                _ => return declined(),
+            // config.c `include_by_remote_url`: wildmatch with WM_PATHNAME (`*` stays inside a path part, and a
+            // `**/` between slashes may match no folder at all).
+            if crate::native_patch::attributes::wildmatch(pattern.as_bytes(), url.as_bytes(), true, false) {
+                return declined();
             }
         }
     }
     None
-}
-
-/// Git's `wildmatch` without `WM_PATHNAME`: `*` and `**` match any text (slashes too), `?` any one character. None for a
-/// pattern with a bracket or a backslash, which this does not evaluate.
-fn wildmatch(pattern: &[u8], text: &[u8]) -> Option<bool> {
-    if pattern.iter().any(|byte| matches!(byte, b'[' | b'\\')) {
-        return None;
-    }
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) && pattern[p] != b'*' {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
-            star = Some((p, t));
-            p += 1;
-        } else if let Some((star_p, star_t)) = star {
-            p = star_p + 1;
-            t = star_t + 1;
-            star = Some((star_p, star_t + 1));
-        } else {
-            return Some(false);
-        }
-    }
-    while p < pattern.len() && pattern[p] == b'*' {
-        p += 1;
-    }
-    Some(p == pattern.len())
 }
 
 fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
@@ -611,6 +583,23 @@ enum Conversion {
     Lfs,
     /// A filter, `ident` or `working-tree-encoding` only Git applies: the file is not read, the reason says why.
     Other(String),
+}
+
+/// How a tracked file is converted on its way to the index, for a file Git reads again.
+enum Class {
+    /// `filter=lfs`: compared with its pointer.
+    Lfs,
+    /// Line ends and `ident`, by the shared converter.
+    Plain(crate::native_patch::convert::Plan),
+}
+
+/// What Git says of a tracked file whose stat data no longer fits its index entry.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Modified,
+    Clean,
+    /// Git's answer is not reproduced: the file is named, with the reason.
+    Unread(String),
 }
 
 /// What decides how the working files of a checkout are converted before Git compares them with the index.
@@ -684,25 +673,61 @@ impl<'a> ConversionRules<'a> {
         ConversionRules { config, attributes, index: ParsedIndex { repo, index }, lfs, stop }
     }
 
+    /// What a `filter` attribute means: None when Git runs no driver for it (it has no command for the way in, or a
+    /// process, and is not required), else what the driver makes of the file.
+    fn driver(&self, driver: &str) -> Option<Conversion> {
+        let configured = ["clean", "process", "required"]
+            .iter()
+            .any(|part| config_has(self.config, &format!("filter.{driver}.{part}")));
+        if !configured {
+            return None;
+        }
+        let extensions =
+            self.config.entries(Some("^lfs\\.extension\\.")).is_ok_and(|mut entries| entries.next().is_some());
+        Some(if driver == "lfs" && !extensions {
+            Conversion::Lfs
+        } else {
+            Conversion::Other(format!("the filter \"{driver}\" converts it, which only Git applies"))
+        })
+    }
+
+    /// What Git does to the working file of a tracked `path` on its way to the index (for a file whose stat data no
+    /// longer fits its entry): the settled conversion, or why it cannot be told. Git's own attribute reading, the
+    /// shared converter's plan.
+    fn classify(
+        &self,
+        converter: &Result<crate::native_patch::convert::Converter, String>,
+        path: &str,
+    ) -> Result<Class, String> {
+        use crate::native_patch::attributes::Setting;
+        let attributes = self.attributes.as_ref().map_err(|reason| reason.clone())?;
+        let mut resolved = attributes.resolve(path, &self.index).map_err(|decline| decline.to_string())?;
+        if let Setting::Value(driver) = resolved.get("filter") {
+            match self.driver(&driver) {
+                Some(Conversion::Lfs) => return Ok(Class::Lfs),
+                Some(Conversion::Other(reason)) => return Err(reason),
+                _ => resolved = resolved.without("filter"),
+            }
+        }
+        if matches!(resolved.get("working-tree-encoding"), Setting::Value(_)) {
+            return Err("its working-tree-encoding converts it, which only Git applies".to_string());
+        }
+        let converter = converter.as_ref().map_err(|reason| reason.clone())?;
+        converter
+            .plan(&resolved)
+            .map(Class::Plain)
+            .map_err(|other| format!("its {} attribute is not applied", other.attribute))
+    }
+
     /// The conversion of `path` (relative to the checkout, with `/`), or why it cannot be told.
     fn of(&self, path: &str) -> Result<Conversion, String> {
         use crate::native_patch::attributes::Setting;
         let attributes = self.attributes.as_ref().map_err(|reason| reason.clone())?;
         let resolved = attributes.resolve(path, &self.index).map_err(|decline| decline.to_string())?;
-        if let Setting::Value(driver) = resolved.get("filter") {
-            // Git runs a driver only when it has a command for the way in (or a process, or must have one).
-            let configured = ["clean", "process", "required"]
-                .iter()
-                .any(|part| config_has(self.config, &format!("filter.{driver}.{part}")));
-            if configured {
-                let extensions =
-                    self.config.entries(Some("^lfs\\.extension\\.")).is_ok_and(|mut entries| entries.next().is_some());
-                return Ok(if driver == "lfs" && !extensions {
-                    Conversion::Lfs
-                } else {
-                    Conversion::Other(format!("the filter \"{driver}\" converts it, which only Git applies"))
-                });
-            }
+        if let Setting::Value(driver) = resolved.get("filter")
+            && let Some(conversion) = self.driver(&driver)
+        {
+            return Ok(conversion);
         }
         if resolved.get("ident") == Setting::Set {
             return Ok(Conversion::Other("its ident attribute rewrites it, which only Git applies".to_string()));
@@ -804,12 +829,8 @@ fn read_status_with(
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
     // Which files are untracked and which are ignored is decided here, by Git's rules (`native_ignore`), not by libgit2's.
-    let ignore = crate::native_ignore::Ignore::new(
-        &config,
-        git.standard_ignore_file()?,
-        &location.common_directory,
-        directory,
-    )?;
+    let ignore =
+        crate::native_ignore::Ignore::new(&config, git.standard_ignore_file()?, &location.common_directory, directory)?;
     let rules = ConversionRules::new(
         repo,
         &config,
@@ -905,8 +926,9 @@ fn branch_state(repo: &Repository, config: &git2::Config, unborn_ok: bool) -> Re
         && config_has(config, &format!("branch.{branch_name}.merge"))
     {
         // `# branch.upstream` names the tracking branch even when it is gone (and then there is no `# branch.ab`).
-        let full = repo.branch_upstream_name(head_name).or_decline("the upstream branch name cannot be read")?;
-        let full = full.as_str().or_decline("the upstream branch name is not text")?;
+        let full = crate::native_picks::tracking_reference(repo, config, head_name)
+            .or_decline("the upstream branch name cannot be read")?;
+        let full = full.as_str();
         match repo.find_reference(full) {
             Ok(tracking) => {
                 let upstream_tip =
@@ -1000,15 +1022,29 @@ fn collect_changes(
     // Beside libgit2's walk (which compares the tracked files), the untracked files are listed by Git's rules.
     let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+    // The walk also names the tracked files that no longer look as their entry says: Git reads those again.
+    let stat = crate::native_stale::StatRules {
+        trust_ctime: config_bool(config, "core.trustctime").unwrap_or(true),
+        minimal: config.get_string("core.checkstat").is_ok_and(|value| value.eq_ignore_ascii_case("minimal")),
+        index_time: index.map_or(0, |index| index.timestamp),
+    };
     let (statuses, walked) = std::thread::scope(|scope| {
-        let walking = scope.spawn(|| ignore.walk(&crate::native_ignore::Tracked::new(index, fold), threads));
+        let walking =
+            scope.spawn(|| ignore.walk(&crate::native_ignore::Tracked::new(index, fold).with_stat(stat), threads));
         let statuses = repo.statuses(Some(&mut options));
         let walked = walking.join().unwrap_or_else(|_| Err(Decline::new("the walk of the working folder failed")));
         (statuses, walked)
     });
     let statuses = statuses.or_decline("libgit2 could not read the status")?;
-    let walked = walked?;
+    let mut walked = walked?;
     checkpoint(rules.stop)?;
+    let verdicts = match index {
+        Some(index) => {
+            stale_verdicts(repo, directory, index, config, rules, std::mem::take(&mut walked.stale), exceptions)?
+        }
+        None => HashMap::new(),
+    };
+    let mut seen: HashSet<String> = HashSet::new();
     // Which stages each unmerged path has (1 base, 2 ours, 3 theirs): the letters of the `u` records.
     let mut stages: HashMap<&str, u8> = HashMap::new();
     if let Some(index) = index {
@@ -1042,6 +1078,9 @@ fn collect_changes(
         if refused.contains(path) {
             continue;
         }
+        if !verdicts.is_empty() {
+            seen.insert(path.to_string());
+        }
         let mut state = entry.status();
         if exceptions.unchecked.contains(path) {
             // Git does not look at the working file of an assume-unchanged or skip-worktree entry.
@@ -1049,6 +1088,27 @@ fn collect_changes(
             if state.is_empty() {
                 continue;
             }
+        }
+        // A file whose stat data no longer fits its entry: Git's own answer (the shared converter), not libgit2's.
+        let verdict = verdicts.get(path);
+        match verdict {
+            Some(Verdict::Unread(reason)) => {
+                exceptions.unread.push(UnreadPath { path: path.to_string(), reason: reason.clone() });
+                continue;
+            }
+            Some(Verdict::Modified) if !state.contains(git2::Status::WT_TYPECHANGE) => {
+                state |= git2::Status::WT_MODIFIED;
+            }
+            Some(Verdict::Clean)
+                if !state.contains(git2::Status::WT_TYPECHANGE)
+                    && !executable_bit_changed(index, directory, path, config_bool(config, "core.filemode")) =>
+            {
+                state &= !git2::Status::WT_MODIFIED;
+                if state.is_empty() {
+                    continue;
+                }
+            }
+            _ => {}
         }
         if state.contains(git2::Status::CONFLICTED) {
             let mask = stages.get(path).copied().or_decline("a conflicted path has no unmerged index entries")?;
@@ -1077,7 +1137,7 @@ fn collect_changes(
                 .as_ref()
                 .and_then(|tree| tree.get_path(Path::new(path)).ok())
                 .is_some_and(|entry| entry.filemode() == 0o160000);
-        if state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE) {
+        if verdict.is_none() && state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE) {
             // Only a file libgit2 found different in the working folder can be converted differently by Git.
             match rules.of(path) {
                 Ok(Conversion::None) => {}
@@ -1090,9 +1150,13 @@ fn collect_changes(
                     };
                     match verdict {
                         Some(crate::native_lfs::Verdict::Unchanged) => {
-                            state &= !git2::Status::WT_MODIFIED;
-                            if state.is_empty() {
-                                continue;
+                            // The content is the pointer's; a changed executable bit is still a change to Git
+                            // (`core.filemode`), and libgit2 reported this row for it.
+                            if !executable_bit_changed(index, directory, path, config_bool(config, "core.filemode")) {
+                                state &= !git2::Status::WT_MODIFIED;
+                                if state.is_empty() {
+                                    continue;
+                                }
                             }
                         }
                         Some(crate::native_lfs::Verdict::Modified) => {}
@@ -1139,6 +1203,22 @@ fn collect_changes(
             submodules.push((changes.len(), state));
         }
         changes.push(change);
+    }
+    // A stale file libgit2 did not list at all (it found the file as it was committed) and Git does.
+    for (path, verdict) in &verdicts {
+        if seen.contains(path) || refused.contains(path) {
+            continue;
+        }
+        match verdict {
+            Verdict::Modified => {
+                changes
+                    .push(workspace_change(path, git2::Status::WT_MODIFIED).or_decline("a change is not described")?);
+            }
+            Verdict::Unread(reason) => {
+                exceptions.unread.push(UnreadPath { path: path.clone(), reason: reason.clone() })
+            }
+            Verdict::Clean => {}
+        }
     }
     // The untracked files, as `git status --untracked-files=all` lists them.
     for (path, reason) in walked.unread {
@@ -1205,6 +1285,113 @@ fn collect_changes(
     Ok(changes)
 }
 
+/// Git's answer for each tracked file whose stat data no longer fits its index entry (`native_stale`): a file of another
+/// size is modified without being read; any other is read, converted as `convert_to_git` does and hashed, and is modified
+/// when the id is not the entry's. Not given: an LFS file (compared with its pointer by its own rule), an entry Git does
+/// not look at, a file that vanished (libgit2's answer). Named, not guessed: what the shared converter does not do.
+fn stale_verdicts(
+    repo: &Repository,
+    directory: &Path,
+    index: &IndexFile,
+    config: &git2::Config,
+    rules: &ConversionRules<'_>,
+    stale: Vec<crate::native_stale::Stale>,
+    exceptions: &IndexExceptions,
+) -> Result<HashMap<String, Verdict>, Decline> {
+    use crate::native_patch::convert::{Converter, Crlf, SafeCrlf};
+    if stale.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // `git status` compares without the safecrlf check (it writes nothing).
+    let converter = Converter::from_config(config).map(|mut converter| {
+        converter.safecrlf = SafeCrlf::Off;
+        converter
+    });
+    let mut verdicts = HashMap::new();
+    for (position, item) in stale.into_iter().enumerate() {
+        if position % 64 == 63 {
+            checkpoint(rules.stop)?;
+        }
+        if exceptions.unchecked.contains(&item.path) {
+            continue;
+        }
+        let Some(entry) = index.find(&item.path) else { continue };
+        if item.resized {
+            verdicts.insert(item.path, Verdict::Modified);
+            continue;
+        }
+        let plan = match rules.classify(&converter, &item.path) {
+            // An LFS file is compared with its pointer, as for the rows libgit2 reports.
+            Ok(Class::Lfs) => {
+                let verdict = match lfs_verdict(repo, Some(index), directory, &item.path, rules) {
+                    Some(crate::native_lfs::Verdict::Unchanged) => Verdict::Clean,
+                    Some(crate::native_lfs::Verdict::Modified) => Verdict::Modified,
+                    None => Verdict::Unread("it is an LFS file that could not be compared with its pointer".into()),
+                };
+                verdicts.insert(item.path, verdict);
+                continue;
+            }
+            Ok(Class::Plain(plan)) => plan,
+            Err(reason) => {
+                verdicts.insert(item.path, Verdict::Unread(reason));
+                continue;
+            }
+        };
+        let Ok(id) = Oid::from_bytes(&entry.id) else { continue };
+        let file = directory.join(&item.path);
+        let hashed = if plan.crlf == Crlf::Binary && !plan.ident {
+            // Nothing is converted: the file's own bytes.
+            git2::Oid::hash_file(git2::ObjectType::Blob, &file).map_err(|error| error.to_string())
+        } else {
+            match std::fs::metadata(&file) {
+                Ok(metadata) if metadata.len() > CONVERTED_FILE_LIMIT => {
+                    Err("it is converted and larger than the built-in engine reads".to_string())
+                }
+                Ok(_) => match std::fs::read(&file) {
+                    Ok(bytes) => {
+                        let mut blob = || match repo.find_blob(id) {
+                            Ok(blob) => Ok(Some(blob.content().to_vec())),
+                            Err(error) => Err(error.to_string()),
+                        };
+                        match converter.as_ref() {
+                            Ok(converter) => converter
+                                .to_git(plan, &item.path, bytes, &mut blob)
+                                .map_err(|stopped| match stopped {
+                                    crate::native_patch::convert::Stopped::Safecrlf(text)
+                                    | crate::native_patch::convert::Stopped::Cannot(text) => text,
+                                })
+                                .and_then(|converted| {
+                                    git2::Oid::hash_object(git2::ObjectType::Blob, &converted)
+                                        .map_err(|error| error.to_string())
+                                }),
+                            Err(reason) => Err(reason.clone()),
+                        }
+                    }
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        match hashed {
+            Ok(hash) => {
+                verdicts.insert(item.path, if hash == id { Verdict::Clean } else { Verdict::Modified });
+            }
+            // A file that went away or could not be opened: libgit2's answer stands (a deleted file is its row).
+            Err(reason) if std::fs::symlink_metadata(&file).is_err() => {
+                let _ = reason;
+            }
+            Err(reason) => {
+                verdicts
+                    .insert(item.path, Verdict::Unread(format!("it could not be compared with its entry ({reason})")));
+            }
+        }
+    }
+    Ok(verdicts)
+}
+
+/// Converted files above this are not read to be compared (the file is named instead).
+const CONVERTED_FILE_LIMIT: u64 = 256 * 1024 * 1024;
+
 /// An LFS file of the working folder against the pointer in the index.
 fn lfs_verdict(
     repo: &Repository,
@@ -1223,6 +1410,31 @@ fn lfs_verdict(
     }
     let content = repo.find_blob(id).ok()?.content().to_vec();
     rules.lfs.compare(&format!("{}|{path}", directory.display()), &directory.join(path), &content, rules.stop)
+}
+
+/// Whether the executable bit of the working file differs from the index entry's, which Git reports as a change when
+/// `core.filemode` is true (its default). Where the file system has no such bit (Windows) a file is not executable, as
+/// Git for Windows reads it.
+fn executable_bit_changed(index: Option<&IndexFile>, directory: &Path, path: &str, filemode: Option<bool>) -> bool {
+    if filemode == Some(false) {
+        return false;
+    }
+    let Some(entry) = index.and_then(|index| index.find(path)) else { return false };
+    if !entry.is_regular_file() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(directory.join(path)) else { return false };
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = {
+        let _ = metadata;
+        false
+    };
+    executable != (entry.mode == 0o100755)
 }
 
 /// The mode of `path` in HEAD's tree (0 when it is not there).
@@ -1639,6 +1851,25 @@ pub(crate) fn commit_texts(commit: &git2::Commit) -> Option<(String, String)> {
     Some((decode_text(charset, commit.author().name_bytes())?, decode_text(charset, commit.message_bytes())?))
 }
 
+/// What a History row shows of a commit whose character set cannot be converted here (Git converts with iconv): the
+/// text as it is, bytes that are not UTF-8 as U+FFFD, and a note on the subject saying so. One such commit must not
+/// refuse the whole page. Searching the messages stays strict (`commit_texts`): a match on text that is not
+/// converted could differ from Git's.
+fn commit_texts_shown(commit: &git2::Commit) -> Option<(String, String)> {
+    if let Some(texts) = commit_texts(commit) {
+        return Some(texts);
+    }
+    let name = match commit.message_encoding() {
+        Ok(Some(name)) => name.to_string(),
+        _ => "an unknown character set".to_string(),
+    };
+    let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let message = lossy(commit.message_bytes());
+    let subject = git_subject(&message);
+    let note = format!("[message in {name}, which this version cannot convert: shown with replacement characters]");
+    Some((lossy(commit.author().name_bytes()), format!("{subject} {note}")))
+}
+
 /// The commit IDs of History in Git's default order (revision.c, no limiting options): pop the newest commit from a
 /// list sorted by committer date, where a parent is inserted after every queued commit with the same or a newer date;
 /// parents are queued once. Returns the `wanted` IDs after the first `skip` that `keep` (a test of the message)
@@ -1702,7 +1933,7 @@ pub(crate) fn commit_record(repo: &Repository, id: Oid, zulu: Option<bool>) -> O
     if zulu.is_none() && when.offset_minutes() == 0 {
         return None;
     }
-    let (name, message) = commit_texts(&current)?;
+    let (name, message) = commit_texts_shown(&current)?;
     Some(Commit {
         id: id.to_string(),
         parents: current.parent_ids().map(|p| p.to_string()).collect(),
@@ -1873,7 +2104,7 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     if zulu.is_none() && when.offset_minutes() == 0 {
         return None;
     }
-    let (name, message) = commit_texts(&commit)?;
+    let (name, message) = commit_texts_shown(&commit)?;
     Some(Commit {
         id: commit.id().to_string(),
         parents: commit.parent_ids().map(|id| id.to_string()).collect(),
@@ -2067,7 +2298,9 @@ pub(crate) fn count_unreferenced(repo: &Repository) -> Option<usize> {
 }
 
 /// How many entries `git status --porcelain=v2 --no-renames` (untracked files as Git's default prints them: a
-/// folder with nothing tracked in it once) prints in the checkout at `directory`.
+/// folder with nothing tracked in it once) prints in the checkout at `directory`. A file the status could not read
+/// counts as a change: this count says whether removing or moving the submodule loses work, and "unread" must never
+/// read as "nothing there".
 pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize, Decline> {
     let location = git.open(directory).or_decline("the submodule cannot be opened")?;
     let status = read_status_with(git, &location, true, &|| false)?;
@@ -2085,6 +2318,9 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
         }
     }
     let mut entries: HashSet<String> = HashSet::new();
+    for unread in &status.unread {
+        entries.insert(unread.path.clone());
+    }
     for change in &status.changes {
         if !change.is_untracked {
             entries.insert(change.path.clone());

@@ -93,6 +93,72 @@ pub fn remove_branch_sections(text: &str, name: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// What a call that set a branch's settings puts back when it fails: the whole file as it was before (`before`) when only
+/// this branch's sections differ from it, so that settings the branch had before (a description, say) come back exactly;
+/// else, because somebody else changed the file meanwhile, only this branch's sections go. None: nothing to change.
+pub fn restore_branch_sections(
+    text: &str,
+    before: &Option<String>,
+    name: &str,
+    ours: &[(&str, &str)],
+) -> Option<String> {
+    let Some(before) = before else { return remove_branch_settings(text, name, ours) };
+    let ours_only = remove_branch_sections(text, name).unwrap_or_else(|| text.to_string())
+        == remove_branch_sections(before, name).unwrap_or_else(|| before.clone());
+    if ours_only { (text != before).then(|| before.clone()) } else { remove_branch_settings(text, name, ours) }
+}
+
+/// `text` without the settings `ours` (`key`, `value`) of the `[branch "<name>"]` sections, and without a section that
+/// has nothing else left in it: what somebody else wrote there since (a description, a value of another key, another
+/// value of the same key) stays. None when nothing matched.
+pub fn remove_branch_settings(text: &str, name: &str, ours: &[(&str, &str)]) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    // the section being read: its header, the lines that stay, and whether a line of ours went from it
+    let mut header: Option<String> = None;
+    let mut kept: Vec<&str> = Vec::new();
+    let mut took = false;
+    let flush = |out: &mut String, header: &mut Option<String>, kept: &mut Vec<&str>, took: &mut bool| {
+        if let Some(header) = header.take() {
+            let empty = kept.iter().all(|line| line.trim().is_empty());
+            if !(*took && empty) {
+                out.push_str(&header);
+                kept.iter().for_each(|line| out.push_str(line));
+            }
+        } else {
+            kept.iter().for_each(|line| out.push_str(line));
+        }
+        kept.clear();
+        *took = false;
+    };
+    for line in text.split_inclusive('\n') {
+        if is_header(line) {
+            flush(&mut out, &mut header, &mut kept, &mut took);
+            if matches_branch(line, name).is_some() {
+                header = Some(line.to_string());
+            } else {
+                out.push_str(line);
+            }
+            continue;
+        }
+        if header.is_none() {
+            out.push_str(line);
+            continue;
+        }
+        let setting = line.trim().split_once('=').map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim()));
+        let is_ours =
+            setting.as_ref().is_some_and(|(key, value)| ours.iter().any(|(k, v)| key.as_str() == *k && *value == *v));
+        if is_ours {
+            took = true;
+            changed = true;
+        } else {
+            kept.push(line);
+        }
+    }
+    flush(&mut out, &mut header, &mut kept, &mut took);
+    changed.then_some(out)
+}
+
 /// `<common>/config` under its `config.lock`: the text is read while the lock is ours, and what replaces it is
 /// written into the lock and renamed over the file, keeping the file's mode. Dropped without [`ConfigEdit::commit`]
 /// the lock is removed and the file is as it was. A lock somebody else holds is reported, never removed.
@@ -215,5 +281,32 @@ mod tests {
         assert_eq!(parse_header("  [core]\n"), Some(("core".into(), None, String::new())));
         assert_eq!(parse_header("name = value"), None);
         assert_eq!(quoted("a\"b\\c"), "a\\\"b\\\\c");
+    }
+
+    const OURS: [(&str, &str); 2] = [("remote", "origin"), ("merge", "refs/heads/topic")];
+
+    /// F2's race (review of T5c): somebody else changed the file between our settings and our undo. Only our two
+    /// settings go; what the branch had before, and what the other writer added, stays.
+    #[test]
+    fn an_undo_after_another_writer_changed_the_file_takes_out_only_our_settings() {
+        let before = "[core]\n\tbare = false\n[branch \"x\"]\n\tdescription = keep me\n".to_string();
+        let now = "[core]\n\tbare = false\n\tfileMode = true\n[branch \"x\"]\n\tdescription = keep me\n\tremote = origin\n\tmerge = refs/heads/topic\n";
+        let undone = restore_branch_sections(now, &Some(before), "x", &OURS).unwrap();
+        assert_eq!(undone, "[core]\n\tbare = false\n\tfileMode = true\n[branch \"x\"]\n\tdescription = keep me\n");
+    }
+
+    #[test]
+    fn an_undo_keeps_what_another_writer_put_in_a_section_that_did_not_exist_before() {
+        let now = "[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n\tdescription = theirs\n[branch \"y\"]\n\tremote = origin\n";
+        let undone = restore_branch_sections(now, &None, "x", &OURS).unwrap();
+        assert_eq!(undone, "[branch \"x\"]\n\tdescription = theirs\n[branch \"y\"]\n\tremote = origin\n");
+        // with nothing else in the section, the section goes too, and a value of ours that somebody changed stays
+        let now = "[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/other\n";
+        assert_eq!(
+            restore_branch_sections(now, &None, "x", &OURS).unwrap(),
+            "[branch \"x\"]\n\tmerge = refs/heads/other\n"
+        );
+        let now = "[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n";
+        assert_eq!(restore_branch_sections(now, &None, "x", &OURS).unwrap(), "");
     }
 }

@@ -138,12 +138,12 @@ impl DialogModel for AddSubmoduleDialog {
         };
         self.state.set_busy_text(Some("Checking the folder…".into()));
         let worktree = self.worktree.clone();
-        Accepting::Wait(cx.background_spawn(async move {
+        Accepting::Wait(cx.background_spawn(crate::threading::guarded_read(async move {
             match Self::folder_problem(&worktree, &relative) {
                 Some(problem) => Err(anyhow!(problem)),
                 None => Ok(true),
             }
-        }))
+        })))
     }
 }
 

@@ -28,8 +28,8 @@ openssl-sys = { version = "0.9", features = ["vendored"] }
 # libssh2 on Windows would use CNG by default; OpenSSL gives the same key types and host key algorithms everywhere.
 [target.'cfg(windows)'.dependencies]
 libssh2-sys = { version = "0.3", features = ["openssl-on-win32"] }
-# Windows Credential Manager (reading sign-ins that Git Credential Manager saved).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+# Windows Credential Manager (reading sign-ins that Git Credential Manager saved); a file's change time (the LFS digest cache).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
 
 # Saved sign-ins on macOS (Keychain) and Linux (Secret Service), in Git Credential Manager's form. Both crates are in
 # Cargo.lock already through gpui, at these versions and with the features gpui enables (oo7: async-std and

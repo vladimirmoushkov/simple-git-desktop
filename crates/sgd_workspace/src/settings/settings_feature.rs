@@ -190,7 +190,9 @@ impl SettingsFeature {
         let editor = self.host.platform.editor.clone();
         let chosen = self.host.settings.read(cx).current().editor_path.clone().filter(|path| !path.trim().is_empty());
         let file = file.to_string();
-        cx.background_spawn(async move { editor.open_in_editor(chosen.as_deref(), &file) })
+        cx.background_spawn(crate::threading::caught_into(
+            async move { editor.open_in_editor(chosen.as_deref(), &file) },
+        ))
     }
 
     /// Clears the repository's saved identity choice and every saved remote authentication.
@@ -253,26 +255,32 @@ impl SettingsFeature {
         let speed_up_read = host.speed_up_read.clone();
         cx.spawn(async move |cx| {
             let process = cx
-                .background_spawn(async move {
+                .background_spawn(crate::threading::caught(async move {
                     DiagnosticsReport::process(packaged, running.as_ref(), &DiagnosticsReport::read_os_version())
-                })
+                }))
                 .await;
+            // A report that could not be made says so; it is never a report with made-up facts.
+            let process = match process {
+                Ok(process) => process,
+                Err(error) => return format!("The diagnostics could not be collected.\n\n{error}"),
+            };
             let repository = match session {
                 Some(session) => {
                     let (git, location) = (session.git.clone(), session.location.clone());
                     let worktrees_and_remotes = {
                         let (git, location) = (git.clone(), location.clone());
-                        let job = cx.background_spawn(async move {
+                        // A read that panicked is "unknown" in the report, like one that took too long.
+                        let job = cx.background_spawn(crate::threading::caught(async move {
                             cache.and_then(|cache| cache.read_inventory(&git, &location).ok())
-                        });
-                        limited(cx, job).await.flatten()
+                        }));
+                        limited(cx, job).await.and_then(Result::ok).flatten()
                     };
                     let submodules = {
                         let (git, location) = (git.clone(), location.clone());
-                        let job = cx.background_spawn(async move {
+                        let job = cx.background_spawn(crate::threading::caught(async move {
                             git.list_submodule_checkouts(&location).map(|list| list.len())
-                        });
-                        limited(cx, job).await.flatten()
+                        }));
+                        limited(cx, job).await.and_then(Result::ok).flatten()
                     };
                     let (mut file_monitor, mut untracked_cache) = (None, None);
                     // The Speed up Git state is read with Git's own commands: the built-in engine has no reading of it
@@ -281,8 +289,10 @@ impl SettingsFeature {
                         let cancel = Cancel::new();
                         let (git, location, read, cancel_read) =
                             (git.clone(), location.clone(), speed_up_read.clone(), cancel.clone());
-                        let job = cx.background_spawn(async move { read.read(&git, &location, &cancel_read).ok() });
-                        let state = limited(cx, job).await.flatten();
+                        let job = cx.background_spawn(crate::threading::caught(async move {
+                            read.read(&git, &location, &cancel_read).ok()
+                        }));
+                        let state = limited(cx, job).await.and_then(Result::ok).flatten();
                         cancel.cancel();
                         if let Some(state) = state {
                             file_monitor = Some(if state.custom_file_monitor {

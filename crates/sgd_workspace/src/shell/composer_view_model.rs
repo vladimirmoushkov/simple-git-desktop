@@ -1008,7 +1008,7 @@ fn not_saved(reason: &str) -> OperationError {
     OperationError::from_text(
         &format!(
             "The saved commit messages could not be read ({reason}). Messages you type are not saved until they can be \
-             read again."
+             read again. If the app closes before then, they may be lost: copy anything you want to keep."
         ),
         Some("Reading the saved commit messages"),
     )

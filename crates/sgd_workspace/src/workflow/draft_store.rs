@@ -52,6 +52,8 @@ struct Inner {
     /// The drafts file could not be read, so what is in memory is not what the file holds: writing it now would replace
     /// the saved messages of every other checkout with this session's. Nothing is written until a load succeeds.
     saving_blocked: AtomicBool,
+    /// Where the unsaved drafts went when the drafts file stayed unreadable until the close.
+    beside: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -92,6 +94,7 @@ impl DraftStore {
             write_lock: Mutex::new(()),
             writers: Mutex::new(Vec::new()),
             saving_blocked: AtomicBool::new(false),
+            beside: Mutex::new(None),
         });
         DraftStore { file, clock, inner }
     }
@@ -200,6 +203,9 @@ impl DraftStore {
         // Saving is held back because the file could not be read: try once more now (the lock may be gone), merge, and
         // write when that works. What was typed meanwhile is never dropped on the way out.
         if self.is_saving_blocked() && self.load().is_err() {
+            // The file still cannot be read, and this is the last chance: what was typed goes to a new file beside it,
+            // never over the unreadable one, so that nothing is lost without a trace.
+            self.inner.save_beside();
             return;
         }
         {
@@ -208,6 +214,11 @@ impl DraftStore {
             state.pending = Some(snapshot(&state));
         }
         self.inner.write();
+    }
+
+    /// The file the unsaved drafts were written to at the last `flush` that could not read the drafts file, if any.
+    pub fn unsaved_copy(&self) -> Option<PathBuf> {
+        self.inner.beside.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Returns when the scheduled writes (if any) have finished. For tests.
@@ -326,7 +337,30 @@ impl Inner {
         self.saving_blocked.store(false, Ordering::SeqCst);
         let text = String::from_utf8_lossy(&bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let Ok(parsed) = serde_json::from_str::<OrderedMap<Option<Draft>>>(text) else { return Ok(()) };
+        let parsed = match serde_json::from_str::<OrderedMap<Option<Draft>>>(text) {
+            Ok(parsed) => parsed,
+            Err(_) if text.trim().is_empty() => return Ok(()),
+            Err(error) => {
+                // A file that is there but is not what a drafts file is: it is put aside, whole, before the first write
+                // replaces it (it may hold messages that a person can still read).
+                return match set_aside(file) {
+                    Ok(kept) => {
+                        log::warn!(
+                            "the saved commit messages are not valid JSON ({error}); the file was kept as {}",
+                            kept.display()
+                        );
+                        Ok(())
+                    }
+                    Err(failed) => {
+                        self.block_saving();
+                        Err(format!(
+                            "{} is not valid JSON ({error}) and could not be put aside ({failed})",
+                            file.display()
+                        ))
+                    }
+                };
+            }
+        };
         let mut state = self.state();
         let sep = std::path::MAIN_SEPARATOR;
         let forgotten: Vec<(String, String)> =
@@ -358,6 +392,38 @@ impl Inner {
         self.saving_blocked.store(true, Ordering::SeqCst);
     }
 
+    /// Writes what is in memory to `<name>.unsaved-<seconds>.json` beside the drafts file (never over it).
+    fn save_beside(&self) {
+        let Some(file) = &self.file else { return };
+        let _serial = self.write_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = {
+            let mut state = self.state();
+            state.pending = None;
+            if state.drafts.is_empty() {
+                return;
+            }
+            snapshot(&state)
+        };
+        let stem = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+        let seconds =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let target = file.with_file_name(format!("{stem}.unsaved-{seconds}.json"));
+        match write_once(&target, &snapshot) {
+            Ok(()) => {
+                log::warn!(
+                    "the saved commit messages could not be read; the messages typed in this session were written to {}",
+                    target.display()
+                );
+                *self.beside.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+            }
+            Err(error) => log::error!(
+                "the saved commit messages could not be read, and the messages typed in this session could not be \
+                 written to {} either: {error}",
+                target.display()
+            ),
+        }
+    }
+
     /// The state, also after a panic in a thread that held it (a draft is a convenience; the next keystroke must not
     /// panic because of an earlier one).
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -374,6 +440,21 @@ impl Inner {
         // Errors are ignored, as in C#: drafts are a convenience.
         let _ = write_once(file, &snapshot);
     }
+}
+
+/// Renames `file` to `<name>.bad` (`.bad-2`, … when that is taken), and returns the new name.
+fn set_aside(file: &Path) -> std::io::Result<PathBuf> {
+    let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    for n in 1..1000 {
+        let suffix = if n == 1 { "bad".to_string() } else { format!("bad-{n}") };
+        let target = file.with_file_name(format!("{name}.{suffix}"));
+        if target.exists() {
+            continue;
+        }
+        fs::rename(file, &target)?;
+        return Ok(target);
+    }
+    Err(std::io::Error::other("every name for a copy is taken"))
 }
 
 fn write_once(file: &Path, snapshot: &str) -> std::io::Result<()> {
@@ -662,5 +743,59 @@ mod tests {
         let again = DraftStore::new(Some(root.path().join("other.json")));
         again.set(&first, "x");
         assert_eq!(again.get(&first), "x");
+    }
+
+    /// The drafts file stays unreadable until the close: what was typed goes to a new file beside it, which holds it.
+    #[test]
+    fn what_is_typed_while_the_file_stays_unreadable_is_written_beside_it_at_the_close() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("drafts.json");
+        let key = rooted(r"C:\dev\two\.git");
+        fs::create_dir(&file).unwrap();
+        let store = DraftStore::new(Some(file.clone()));
+        assert!(store.load().is_err());
+        store.set(&key, "typed while the file was held");
+        store.flush();
+        assert!(file.is_dir(), "the unreadable file was touched");
+        let beside = store.unsaved_copy().expect("a file beside");
+        assert_eq!(beside.parent(), file.parent());
+        assert!(beside.file_name().unwrap().to_string_lossy().starts_with("drafts.unsaved-"), "{beside:?}");
+        let saved = DraftStore::new(Some(beside));
+        saved.load().unwrap();
+        assert_eq!(saved.get(&key), "typed while the file was held");
+        // nothing typed, nothing written
+        let quiet = DraftStore::new(Some(root.path().join("quiet.json")));
+        fs::create_dir(root.path().join("quiet.json")).unwrap();
+        assert!(quiet.load().is_err());
+        quiet.flush();
+        assert!(quiet.unsaved_copy().is_none());
+    }
+
+    /// A file that can be read but is not JSON is moved aside, whole, before the first write replaces it.
+    #[test]
+    fn a_drafts_file_that_is_not_json_is_kept_aside_before_it_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("drafts.json");
+        let key = rooted(r"C:\dev\two\.git");
+        fs::write(&file, "{ this is not json, but a person's text: Important message").unwrap();
+        let store = DraftStore::new(Some(file.clone()));
+        store.load().unwrap();
+        store.set(&key, "new draft");
+        store.flush();
+        let kept = fs::read_to_string(root.path().join("drafts.json.bad")).unwrap();
+        assert!(kept.contains("Important message"), "{kept}");
+        let again = DraftStore::new(Some(file.clone()));
+        again.load().unwrap();
+        assert_eq!(again.get(&key), "new draft");
+        // a second bad file does not replace the first copy
+        fs::write(&file, "also not json").unwrap();
+        let third = DraftStore::new(Some(file.clone()));
+        third.load().unwrap();
+        assert!(root.path().join("drafts.json.bad-2").exists());
+        assert!(fs::read_to_string(root.path().join("drafts.json.bad")).unwrap().contains("Important message"));
+        // an empty file is no drafts, not a damaged file
+        fs::write(&file, "  \n").unwrap();
+        DraftStore::new(Some(file.clone())).load().unwrap();
+        assert!(file.exists());
     }
 }

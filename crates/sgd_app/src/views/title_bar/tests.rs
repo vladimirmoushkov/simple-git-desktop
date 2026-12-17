@@ -670,6 +670,30 @@ fn a_long_branch_list_opens_on_the_current_branch_and_the_arrows_keep_the_highli
     view.press("escape");
 }
 
+// A row's tooltip names the row and its buttons' tooltips what they do: on the way to a button the row's tooltip must
+// not stay over it.
+#[sgd_selfcheck_macros::view_test]
+fn the_rows_tooltip_hides_when_the_pointer_reaches_its_button_which_then_shows_its_own(cx: &mut TestAppContext) {
+    let header = Header::new("flyout_tooltips");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    assert!(view.wait_until(|_, _| true));
+    view.settle();
+    let wait = |view: &mut ViewHarness| {
+        view.cx.executor().advance_clock(Duration::from_millis(600));
+        view.cx.run_until_parked();
+        view.settle();
+    };
+    mouse_to(&mut view, "selector:branch:row:0");
+    wait(&mut view);
+    assert!(view.bounds("tooltip:text").is_some(), "the row shows its tooltip");
+    mouse_to(&mut view, "selector:branch:action:0:0");
+    assert_eq!(view.bounds("tooltip:text"), None, "the row's tooltip hides when the pointer reaches its button");
+    wait(&mut view);
+    assert!(view.bounds("tooltip:text").is_some(), "the button shows its own tooltip");
+    view.press("escape");
+}
+
 #[sgd_selfcheck_macros::view_test]
 fn a_click_on_a_branch_rows_delete_never_chooses_the_row(cx: &mut TestAppContext) {
     let header = Header::new("row_action_click");

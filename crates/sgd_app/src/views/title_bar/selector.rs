@@ -251,7 +251,6 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             .items_center()
             .cursor_pointer()
             .when(highlighted, |d| d.bg(palette.row_selected_inactive))
-            .when_some(tooltip, |d, text| d.tooltip(tip(text)))
             .on_click(move |_, _, cx| SelectorViewModel::accept(&model, Some(chosen.clone()), cx))
             // Entering highlights; leaving does nothing (the row stays active until another row is entered). The
             // highlighted row's buttons occlude it, so moving onto them reports a leave, which must not hide them.
@@ -278,12 +277,17 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             .child(probe(format!("selector:{}:row:{position}", self.kind)))
             .child(
                 div()
+                    .id(("selector-row-text", position))
                     .flex_1()
                     .min_w(px(0.))
+                    .h_full()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .justify_center()
+                    // The row's tooltip is on its text, not on the row: GPUI keeps a shown tooltip while the pointer is
+                    // inside its element, so on the row's buttons the row's tooltip would stay over them.
+                    .when_some(tooltip, |d, text| d.tooltip(tip(text)))
                     .child(
                         div()
                             .flex()

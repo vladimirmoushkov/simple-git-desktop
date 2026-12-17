@@ -184,7 +184,7 @@ One row is active at a time: the highlighted one. The arrows move it, and the po
 as in a native menu. Row actions show on the active row only. Leaving the row for its own buttons, the gaps, the filter
 field, the footer or outside the flyout changes nothing, so the buttons stay until the pointer enters another row, the
 keyboard moves the highlight, the filter changes or the flyout closes. A keyboard move under a resting pointer keeps the
-keyboard's row. A click on a row action never chooses the row. Row actions never change a row's height or move its
+keyboard's row. A click on a row action never chooses the row. The row's tooltip belongs to its text; on a button it gives way to the button's own. Row actions never change a row's height or move its
 text: the other rows keep the buttons' room empty, a row's text is at least as tall as the 22 px action buttons, so
 one-line rows are 35 px and two-line rows 46 px whether their actions show or not. The header self-check walks the
 highlight through each flyout and checks every row's height.

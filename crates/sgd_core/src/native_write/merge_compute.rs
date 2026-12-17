@@ -75,6 +75,12 @@ pub struct Computed {
     pub entries: Vec<MergedEntry>,
     /// The conflicted paths, sorted.
     pub conflicts: Vec<Vec<u8>>,
+    /// The trees of our side, their side and the base: folders the merge left as one of them are not written again.
+    pub known_trees: Vec<Oid>,
+    /// Paths both sides changed to different content: Git says `Auto-merging <path>` for each (empty with several bases).
+    pub auto_merged: Vec<Vec<u8>>,
+    /// Some rename was lifted: the conflicts are laid out as Git's relocation does, and their messages are not worded.
+    pub relocated: bool,
 }
 
 impl Computed {
@@ -88,13 +94,23 @@ impl Computed {
     pub fn write_tree(&self, repo: &Repository) -> Result<Oid> {
         anyhow::ensure!(self.is_clean(), "a merge with conflicts has no tree");
         let entries: Vec<(&[u8], u32, Oid)> = self.entries.iter().map(|e| (e.path.as_slice(), e.mode, e.id)).collect();
-        write_level(repo, &entries)
+        self.write_entries(repo, &entries)
+    }
+
+    /// The tree of `entries` (sorted by path, stage 0 only): the merged tree, or the tree of the working folder with
+    /// the conflict markers in it.
+    pub fn write_entries(&self, repo: &Repository, entries: &[(&[u8], u32, Oid)]) -> Result<Oid> {
+        let known: Vec<Tree<'_>> = self.known_trees.iter().filter_map(|id| repo.find_tree(*id).ok()).collect();
+        write_level(repo, entries, &known)
     }
 }
 
 /// The tree of `entries` (paths relative to it, sorted), each directory written once, bottom up. The object is built
-/// by hand: libgit2's tree builder looks each entry up in the object database, as `write_tree_to` does.
-fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)]) -> Result<Oid> {
+/// by hand: libgit2's tree builder looks each entry up in the object database, as `write_tree_to` does. `known` are
+/// the trees of the same folder on our side, their side and the base: a folder that comes out as one of them is
+/// reachable and exists, so it is not written (writing it would look it up and touch its file, which costs a file
+/// operation for every folder of a large repository, as `ort` avoids by reusing the sides' trees).
+fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)], known: &[Tree<'_>]) -> Result<Oid> {
     // (name as Git sorts it, name, mode, id)
     let mut level: Vec<(Vec<u8>, Vec<u8>, u32, Oid)> = Vec::new();
     let mut at = 0;
@@ -116,7 +132,17 @@ fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)]) -> Result<Oid> 
                     inner.push((&entries[end].0[slash + 1..], entries[end].1, entries[end].2));
                     end += 1;
                 }
-                let sub = write_level(repo, &inner)?;
+                let below: Vec<Tree<'_>> = known
+                    .iter()
+                    .filter_map(|tree| {
+                        let entry = tree.get_name_bytes(folder)?;
+                        if entry.kind() != Some(git2::ObjectType::Tree) {
+                            return None;
+                        }
+                        repo.find_tree(entry.id()).ok()
+                    })
+                    .collect();
+                let sub = write_level(repo, &inner, &below)?;
                 let mut key = folder.to_vec();
                 key.push(b'/');
                 level.push((key, folder.to_vec(), 0o040000, sub));
@@ -131,6 +157,10 @@ fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)]) -> Result<Oid> 
         bytes.extend_from_slice(name);
         bytes.push(0);
         bytes.extend_from_slice(id.as_bytes());
+    }
+    let id = Oid::hash_object(git2::ObjectType::Tree, &bytes)?;
+    if known.iter().any(|tree| tree.id() == id) {
+        return Ok(id);
     }
     Ok(repo.odb()?.write(git2::ObjectType::Tree, &bytes)?)
 }
@@ -987,6 +1017,7 @@ fn compute_inner(
         }
     }
     let mut lifted: RenamePairs = Vec::new();
+    let mut auto_merged: Vec<Vec<u8>> = Vec::new();
     // libgit2 reads the files of a rename search even when no path was added and removed on the same side (the cost
     // grows with the files changed); with nothing to pair there are no renames to find
     let mut detect_renames = settings.renames;
@@ -1020,6 +1051,21 @@ fn compute_inner(
             Ok(side) => side,
             Err(error) => return Ok(refuse("many changes", error.to_string())),
         };
+        for (path, (_, mine_new)) in &mine.blobs {
+            if let Some((_, their_new)) = theirs_side.blobs.get(path)
+                && mine_new != their_new
+            {
+                auto_merged.push(path.clone());
+            }
+        }
+        for (path, (_, mine_id)) in &mine.added {
+            if let Some((_, their_id)) = theirs_side.added.get(path)
+                && mine_id != their_id
+            {
+                auto_merged.push(path.clone());
+            }
+        }
+        auto_merged.sort();
         let pairable = |side: &Side| !side.added.is_empty() && !side.deleted.is_empty();
         detect_renames = settings.renames && (pairable(&mine) || pairable(&theirs_side));
         if let Err(refusal) = refuse_merge_attributes(repo, &refs, Some((&mine, &theirs_side)))
@@ -1105,5 +1151,7 @@ fn compute_inner(
     let entries = entries_of(&index);
     let mut conflicts: Vec<Vec<u8>> = entries.iter().filter(|e| e.stage != 0).map(|e| e.path.clone()).collect();
     conflicts.dedup();
-    Ok(Ok(Computed { index, bases, entries, conflicts }))
+    let known_trees = vec![our_tree.id(), their_tree.id(), base_tree.id()];
+    let relocated = !lifted.is_empty();
+    Ok(Ok(Computed { index, bases, entries, conflicts, known_trees, auto_merged, relocated }))
 }

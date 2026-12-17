@@ -43,6 +43,8 @@ pub(crate) fn after_checkout(git: &Git, repo: &Repository) -> Vec<String> {
 }
 
 fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
+    // before this thread's handle or any helper's reads configuration (the helpers open their own)
+    git.activate_search_paths().map_err(|decline| decline.to_string())?;
     let mut config = repo.config().map_err(|error| error.message().to_string())?;
     let snapshot = config.snapshot().map_err(|error| error.message().to_string())?;
     let (converter, refused_settings) = match Converter::from_config(&snapshot) {

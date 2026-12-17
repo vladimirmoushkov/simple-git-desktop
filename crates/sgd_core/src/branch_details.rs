@@ -42,6 +42,9 @@ impl Git {
     /// branches (`Cancelled`). C#: `BranchInventory.Read`.
     pub fn read_branch_details(&self, location: &RepositoryLocation, cancel: &Cancel) -> Result<BranchDetails> {
         cancel.check()?;
+        if let Err(reason) = self.activate_search_paths() {
+            return Err(crate::process::unsupported_error("read the branches", reason.reason().to_string()));
+        }
         let Ok(repository) = Repository::open(&location.git_directory) else { return Ok(BranchDetails::default()) };
         let mut details = BranchDetails::default();
         let Ok(branches) = repository.branches(None) else { return Ok(details) };

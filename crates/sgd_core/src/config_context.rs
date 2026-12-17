@@ -540,3 +540,75 @@ mod tests {
         assert!(c.blocked().is_none());
     }
 }
+
+/// libgit2's search paths are one for the whole process. The built-in engine sets them once; a second engine with another
+/// configuration is refused by name on every route that reads through libgit2, and the first engine goes on.
+#[cfg(test)]
+mod process_wide_tests {
+    use crate::{Cancel, Git};
+    use std::path::Path;
+
+    #[test]
+    fn a_second_engine_with_another_configuration_is_refused_by_name_on_every_route() {
+        crate::network_stage::in_own_process(
+            "config_context::process_wide_tests::a_second_engine_with_another_configuration_is_refused_by_name_on_every_route",
+            body,
+        );
+    }
+
+    fn engine(global: &Path) -> Git {
+        Git::native([("GIT_CONFIG_GLOBAL".to_string(), global.to_string_lossy().into_owned())])
+    }
+
+    fn body() {
+        let root = std::env::temp_dir().join(format!("simplegit-twoengines-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let repo_path = root.join("repo");
+        let repo = git2::Repository::init(&repo_path).unwrap();
+        std::fs::write(repo_path.join("a.txt"), "a\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Ann", "ann@example.com").unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
+        let (one, two) = (root.join("one.gitconfig"), root.join("two.gitconfig"));
+        std::fs::write(&one, "[user]\n\tname = One\n").unwrap();
+        std::fs::write(&two, "[user]\n\tname = Two\n").unwrap();
+        let (first, second) = (engine(&one), engine(&two));
+
+        // the first engine sets the search paths, and reads through them
+        let location = first.open(&repo_path).expect("the first engine opens");
+        first.read_branch_details(&location, &Cancel::new()).expect("the first engine reads");
+
+        let refused = |route: &str, said: String| {
+            assert!(said.contains("another configuration"), "{route}: {said}");
+        };
+        refused("open", format!("{:#}", second.open(&repo_path).unwrap_err()));
+        refused("branch details", format!("{:#}", second.read_branch_details(&location, &Cancel::new()).unwrap_err()));
+        refused("attributes", second.standard_attribute_locations().err().expect("refused").to_string());
+        assert!(second.engine().open(&second, &repo_path, &location).is_none(), "the handle pool opened a handle");
+        refused(
+            "remote config",
+            format!(
+                "{:#}",
+                crate::native_remote_config::save_remote(&second, &location, "origin", "x", true).unwrap_err()
+            ),
+        );
+        let target = root.join("cloned");
+        refused(
+            "clone",
+            format!(
+                "{:#}",
+                second.clone_repository(&repo_path.to_string_lossy(), &target, &Cancel::new(), None).unwrap_err()
+            ),
+        );
+        assert!(!target.exists(), "the refused clone left a folder");
+        let notice = crate::network_clone_files::after_checkout(&second, &repo);
+        refused("attribute pass", notice.join(" "));
+
+        // and the first engine is not disturbed by the refusals
+        first.read_branch_details(&location, &Cancel::new()).expect("the first engine still reads");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

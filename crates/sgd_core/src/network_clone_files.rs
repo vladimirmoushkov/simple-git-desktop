@@ -45,7 +45,10 @@ pub(crate) fn after_checkout(git: &Git, repo: &Repository) -> Vec<String> {
 fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
     let mut config = repo.config().map_err(|error| error.message().to_string())?;
     let snapshot = config.snapshot().map_err(|error| error.message().to_string())?;
-    let converter = Converter::from_config(&snapshot).ok();
+    let (converter, refused_settings) = match Converter::from_config(&snapshot) {
+        Ok(converter) => (Some(converter), None),
+        Err(reason) => (None, Some(reason)),
+    };
     let locations = git.standard_attribute_locations().map_err(|decline| decline.to_string())?;
     let worktree = repo.workdir().ok_or("the repository has no working folder")?.to_path_buf();
     let info = Some(repo.commondir().join("info").join("attributes"));
@@ -83,7 +86,12 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
         if !relevant.iter().any(|name| resolved.mentions(name)) {
             continue;
         }
-        let Some(converter) = &converter else { continue };
+        let Some(converter) = &converter else {
+            // the conversion settings are refused (Git refuses them too): the file keeps what libgit2 wrote, and is named
+            let reason = refused_settings.as_deref().unwrap_or("the conversion settings are refused");
+            steps.push(Step::Unread(format!("{path}: {reason}")));
+            continue;
+        };
         let plan = match converter.plan(&resolved) {
             Ok(plan) => plan,
             Err(unconverted) => {
@@ -116,8 +124,9 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
             }
             Step::Job(job) => job,
         };
-        match results.next().unwrap_or(Outcome::Skip) {
-            Outcome::Skip | Outcome::Same => {}
+        match results.next().unwrap_or(Outcome::Failed) {
+            Outcome::Same => {}
+            Outcome::Unreadable => unread.push(format!("{}: its stored content could not be read", job.path)),
             Outcome::Kept => kept.push(job.path.clone()),
             Outcome::Failed => unread.push(format!("{}: could not be rewritten", job.path)),
             Outcome::Done(file) => {
@@ -170,8 +179,8 @@ struct Job {
 
 /// What became of one job.
 enum Outcome {
-    /// The blob could not be read: nothing is done and nothing is said.
-    Skip,
+    /// The blob could not be read: the file keeps what libgit2 wrote, and is named.
+    Unreadable,
     Same,
     Kept,
     Failed,
@@ -180,7 +189,7 @@ enum Outcome {
 }
 
 fn work(repo: &Repository, converter: &Converter, disk: &mut Disk, job: &Job) -> Outcome {
-    let Ok(blob) = repo.find_blob(job.id) else { return Outcome::Skip };
+    let Ok(blob) = repo.find_blob(job.id) else { return Outcome::Unreadable };
     let expected = converter.to_worktree(job.plan, blob.content(), job.id);
     // Every write below goes through a check that nothing but the checkout touched the path: see `rewrite`.
     let file = match disk.plain_file(&job.path) {
@@ -197,45 +206,71 @@ fn work(repo: &Repository, converter: &Converter, disk: &mut Disk, job: &Job) ->
 
 /// The results of `jobs`, in their order. Each thread opens the repository for itself (a handle is not shared) and takes
 /// the next block of files, so the files of a folder stay together and its listing is read once. At most 8 threads and
-/// never more than the machine has cores; the calling thread works too, with the handle it has.
+/// never more than the machine has cores; the calling thread works too, with the handle it has. Every result is stored as it
+/// comes. A job that has no result when the threads are done (its thread panicked, or could not open the repository) is done
+/// again on the calling thread, where a panic goes up and fails the clone: it is never taken for "nothing to do".
 fn run_jobs(first: &Repository, jobs: &[&Job], converter: &Converter, git_dir: &Path, worktree: &Path) -> Vec<Outcome> {
     const BLOCK: usize = 64;
     let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
     let threads = cores.min(8).min(jobs.len().div_ceil(BLOCK)).max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let take = |repo: &Repository, disk: &mut Disk| -> Vec<(usize, Outcome)> {
-        let mut done = Vec::new();
+    let results: std::sync::Mutex<Vec<Option<Outcome>>> =
+        std::sync::Mutex::new((0..jobs.len()).map(|_| None).collect());
+    let take = |repo: &Repository, disk: &mut Disk, helper: bool| {
         loop {
             let start = next.fetch_add(BLOCK, std::sync::atomic::Ordering::Relaxed);
             if start >= jobs.len() {
-                return done;
+                return;
+            }
+            if helper && WORKER_PANIC.load(std::sync::atomic::Ordering::SeqCst) {
+                panic!("a worker of the attribute pass panicked (test)");
             }
             let end = (start + BLOCK).min(jobs.len());
             for (offset, job) in jobs[start..end].iter().enumerate() {
-                done.push((start + offset, work(repo, converter, disk, job)));
+                let outcome = work(repo, converter, disk, job);
+                results.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[start + offset] = Some(outcome);
             }
         }
     };
-    let mut collected: Vec<(usize, Outcome)> = Vec::with_capacity(jobs.len());
     std::thread::scope(|scope| {
         let workers: Vec<_> = (1..threads)
             .map(|_| {
-                scope.spawn(|| match Repository::open(git_dir) {
-                    Ok(repo) => take(&repo, &mut Disk::new(worktree)),
-                    Err(_) => Vec::new(),
+                scope.spawn(|| {
+                    if let Ok(repo) = Repository::open(git_dir) {
+                        take(&repo, &mut Disk::new(worktree), true);
+                    }
                 })
             })
             .collect();
-        collected.extend(take(first, &mut Disk::new(worktree)));
+        if WORKER_PANIC.load(std::sync::atomic::Ordering::SeqCst) {
+            // tests: the helpers take their blocks (and die with them) before the calling thread takes any
+            for worker in workers {
+                let _ = worker.join();
+            }
+            take(first, &mut Disk::new(worktree), false);
+            return;
+        }
+        take(first, &mut Disk::new(worktree), false);
         for worker in workers {
-            collected.extend(worker.join().unwrap_or_default());
+            let _ = worker.join();
         }
     });
-    let mut results: Vec<Option<Outcome>> = (0..jobs.len()).map(|_| None).collect();
-    for (at, outcome) in collected {
-        results[at] = Some(outcome);
+    let mut done = results.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut disk = Disk::new(worktree);
+    for (at, job) in jobs.iter().enumerate() {
+        if done[at].is_none() {
+            done[at] = Some(work(first, converter, &mut disk, job));
+        }
     }
-    results.into_iter().map(|outcome| outcome.unwrap_or(Outcome::Skip)).collect()
+    done.into_iter().map(|outcome| outcome.expect("every job has a result")).collect()
+}
+
+/// Tests: makes every helper thread of the attribute pass panic once it has taken its first block of files.
+static WORKER_PANIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[doc(hidden)]
+pub fn set_clone_worker_panic_for_tests(on: bool) {
+    WORKER_PANIC.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The size and modification time the checkout recorded for a file it wrote.

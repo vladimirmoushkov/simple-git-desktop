@@ -58,6 +58,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\Gate.ps1')
+# `pwsh -File` passes -AllowChild a,b,c as one string: both spellings work
+$AllowChild = @($AllowChild | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $ProbeTools = [IO.Path]::GetFullPath($ProbeTools)
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 

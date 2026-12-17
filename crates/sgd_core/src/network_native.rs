@@ -1427,13 +1427,50 @@ impl Git {
                 }
                 notes.push("You appear to have cloned an empty repository.".to_string());
             } else {
-                // references, but no HEAD among them: nothing to check out
-                notes.push("remote HEAD refers to nonexistent ref, unable to checkout.".to_string());
+                // References, but no HEAD among them (the server's HEAD names a branch that is not there). Git, with
+                // protocol 0, guesses: the branch of the default name (`init.defaultBranch`, else `master`) if the server has
+                // it, which is checked out with its settings and no `origin/HEAD`; else nothing is checked out, the unborn
+                // default branch gets the settings, and Git says so
+                let local = repo
+                    .find_reference("HEAD")
+                    .ok()
+                    .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
+                    .and_then(|target| target.strip_prefix("refs/heads/").map(str::to_string));
+                let guess = local.as_ref().and_then(|branch| {
+                    seen.branches
+                        .iter()
+                        .find(|(name, _)| name == branch)
+                        .filter(|_| !crate::network_packed::is_not_a_file_name(&format!("refs/heads/{branch}")))
+                        .map(|(_, oid)| (branch.clone(), *oid))
+                });
+                if let Some(branch) = &local {
+                    let mut config =
+                        repo.config().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    for (key, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
+                        config
+                            .set_str(&format!("branch.{branch}.{key}"), &value)
+                            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    }
+                }
+                match guess {
+                    Some((branch, oid)) => {
+                        let name = format!("refs/heads/{branch}");
+                        repo.reference(&name, oid, false, &reason)
+                            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                        repo.set_head(&name).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                        logged = Some((oid, vec!["HEAD".to_string(), name]));
+                    }
+                    None => notes.push("remote HEAD refers to nonexistent ref, unable to checkout.".to_string()),
+                }
             }
         }
-        if let Some((oid, names)) = logged {
-            crate::network_refs::write_clone_logs(repo, &reason, oid, &names)
-                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        match logged {
+            Some((oid, names)) => crate::network_refs::write_clone_logs(repo, &reason, oid, &names)
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?,
+            // nothing was checked out: Git's clone leaves no reflog, and the fetch's own are dropped
+            None => {
+                let _ = std::fs::remove_dir_all(repo.path().join("logs"));
+            }
         }
         // a clone leaves no FETCH_HEAD
         let _ = std::fs::remove_file(repo.path().join("FETCH_HEAD"));

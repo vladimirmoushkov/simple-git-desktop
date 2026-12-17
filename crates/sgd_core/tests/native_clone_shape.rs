@@ -98,14 +98,54 @@ fn an_empty_server_repository_gives_an_unborn_branch_with_its_settings_and_git_s
     assert!(reflogs(&ours).is_empty(), "{:?}", reflogs(&ours));
 }
 
+/// A server whose HEAD names a branch that is not there. Git with protocol 0 (the engine's) takes the branch of the default
+/// name if the server has it (checked out, with its settings, no `origin/HEAD`), else it checks nothing out, keeps its unborn
+/// default branch, gives that the settings and warns. The clone's HEAD, branch settings, files, remote-tracking references
+/// and reflogs are Git's in both cases.
 #[test]
-fn a_server_head_that_names_no_branch_says_so_and_checks_nothing_out() {
-    let sandbox = Sandbox::new("clone_shape_nohead");
-    let server = serve(&sandbox);
-    run(&server, &["symbolic-ref", "HEAD", "refs/heads/gone"]);
-    let ours = sandbox.path(&["ours"]);
-    let (_, notes) = native().clone_repository_noticing(&text(&server), &ours, None, &Cancel::new(), None).unwrap();
-    assert!(notes.iter().any(|note| note.contains("remote HEAD refers to nonexistent ref")), "{notes:?}");
-    assert!(!ours.join("a.txt").exists(), "nothing is checked out");
-    assert!(run(&ours, &["for-each-ref", "refs/remotes/origin"]).contains("refs/remotes/origin/main"));
+fn a_server_head_that_names_no_branch_is_guessed_as_git_with_protocol_0_guesses() {
+    // (the server's only branch, whether the default branch `main` is there)
+    for (name, branch) in [("clone_shape_nohead_main", "main"), ("clone_shape_nohead_other", "dev")] {
+        let sandbox = Sandbox::new(name);
+        let server = serve(&sandbox);
+        if branch != "main" {
+            run(&server, &["branch", "-m", "main", branch]);
+        }
+        run(&server, &["symbolic-ref", "HEAD", "refs/heads/gone"]);
+        let oracle = sandbox.path(&["oracle"]);
+        let output = run_with(
+            &NO_SYSTEM,
+            &sandbox.root,
+            &["-c", "protocol.version=0", "clone", "--quiet", "--no-hardlinks", &text(&server), &text(&oracle)],
+        );
+        drop(output);
+        let ours = sandbox.path(&["ours"]);
+        let (_, notes) = native().clone_repository_noticing(&text(&server), &ours, None, &Cancel::new(), None).unwrap();
+        let git = |clone: &Path, args: &[&str]| {
+            let mut all = vec!["-c", "core.quotepath=off"];
+            all.extend_from_slice(args);
+            run_with(&NO_SYSTEM, clone, &all)
+        };
+        let state = |clone: &Path| {
+            (
+                git(clone, &["symbolic-ref", "HEAD"]),
+                git(clone, &["config", "--get-regexp", "^branch\\."]),
+                git(clone, &["ls-files"]),
+                git(clone, &["for-each-ref", "--format=%(refname) %(objectname) %(symref)"]),
+                clone.join("a.txt").exists(),
+                reflogs(clone),
+            )
+        };
+        let (mine, theirs) = (state(&ours), state(&oracle));
+        assert_eq!(mine, theirs, "{name}");
+        assert_eq!(
+            notes.iter().any(|note| note.contains("remote HEAD refers to nonexistent ref")),
+            branch != "main",
+            "{name}: {notes:?}"
+        );
+        assert_eq!(mine.4, branch == "main", "{name}");
+        assert!(
+            run(&ours, &["for-each-ref", "refs/remotes/origin"]).contains(&format!("refs/remotes/origin/{branch}"))
+        );
+    }
 }

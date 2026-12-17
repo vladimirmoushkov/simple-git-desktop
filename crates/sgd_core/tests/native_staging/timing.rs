@@ -196,8 +196,9 @@ fn measure_unstage(count: usize) {
 }
 
 /// `packed`: HEAD's blobs are in a pack (`git repack -a -d`) instead of loose files. `cold`: the objects are not read
-/// before the timing, so a route that looks every blob up pays for the first read of each (the review's 6.7 to 9 times
-/// Git's time came from `Index::add` validating the loose objects one by one); only the engine's pass is run first.
+/// before the timing (the trees are), so a route that looks every blob up pays for the first read of each (the review's
+/// 6.7 to 9 times Git's time came from `Index::add` validating the loose objects one by one); only the engine's pass is
+/// run first.
 fn measure_unstage_with(count: usize, packed: bool, cold: bool) {
     let rig = Rig::empty(&format!(
         "timing_unstage_{count}_{}{}",
@@ -230,6 +231,12 @@ fn measure_unstage_with(count: usize, packed: bool, cold: bool) {
     // tree lookups took 28 s the first time and 1.4 s the second), and the first route to read would pay for it.
     rig.both(|d| {
         if cold {
+            // The trees are read (the cost of reading a loose tree for the first time is the same for both routes and
+            // would hide what is measured), the blobs are not: the lookup of each restored blob is what the engine must
+            // not pay for.
+            let repo = git2::Repository::open(d).unwrap();
+            let head = repo.head().unwrap().peel_to_tree().unwrap();
+            head.walk(git2::TreeWalkMode::PreOrder, |_, _| git2::TreeWalkResult::Ok).unwrap();
             return;
         }
         let repo = git2::Repository::open(d).unwrap();
@@ -414,4 +421,77 @@ fn unstage_3000_modified_files_from_a_pack_read_for_the_first_time() {
 #[ignore = "the 5,000 + 5,000 timing is part of the evidence run"]
 fn unstage_5000_modified_files_read_for_the_first_time() {
     measure_unstage_with(5_000, false, true);
+}
+
+/// The realistic racy case: the app's own switch of `count` files writes them all in a few seconds and the index at the
+/// end, so the last files are racy, and a stage and a commit follow at once. Both routes are timed after the same switch.
+fn measure_after_a_switch(count: usize) {
+    let rig = Rig::empty(&format!("timing_switch_{count}"));
+    let names = files(count);
+    rig.both(|d| fill(d, &names));
+    rig.commit_all("one", T0 + 10);
+    rig.both(|d| {
+        git_ok(d, &["switch", "-q", "-c", "other"]);
+        for (n, name) in names.iter().enumerate() {
+            std::fs::write(d.join(name), format!("file number {n} on the other branch\nsecond line {}\n", n * 7))
+                .unwrap();
+        }
+    });
+    rig.commit_all("two", T0 + 20);
+    let git_location = location(&rig.pair.git);
+    let native_location = location(&rig.pair.native);
+    let started = Instant::now();
+    git_ok(&rig.pair.git, &["switch", "-q", "main"]);
+    let git_switch = started.elapsed();
+    let started = Instant::now();
+    sgd_core::native_write::switch_branch(&native(), &native_location, "main", &Cancel::new()).expect("switch");
+    let native_switch = started.elapsed();
+    rig.both(|d| write(d, "extra.txt", "one more file\n"));
+    let change = rig.changes(&["extra.txt"]);
+    let started = Instant::now();
+    rig.oracle.stage(&git_location, &change).unwrap();
+    let git_stage = started.elapsed();
+    let started = Instant::now();
+    rig.native.stage_cancellable(&native_location, &change, &Cancel::new()).unwrap();
+    let native_stage = started.elapsed();
+    let started = Instant::now();
+    git_dated_ok(&rig.pair.git, T0 + 30, &["commit", "-q", "-m", "three"]);
+    let git_commit = started.elapsed();
+    let started = Instant::now();
+    native_dated(T0 + 30).commit(&native_location, "three", None, None, &Cancel::new()).expect("commit");
+    let native_commit = started.elapsed();
+    let row = |what: &str, git: Duration, native: Duration| {
+        format!(
+            "{count} files switched by each route, then {what}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            git.as_secs_f64(),
+            native.as_secs_f64(),
+            native.as_secs_f64() / git.as_secs_f64()
+        )
+    };
+    let rows = [
+        row("the switch itself", git_switch, native_switch),
+        row("stage one file", git_stage, native_stage),
+        row("commit", git_commit, native_commit),
+    ];
+    for line in &rows {
+        evidence("staging-timing", line);
+    }
+    assert_eq!(git_ok(&rig.pair.git, &["ls-files", "-s"]), git_ok(&rig.pair.native, &["ls-files", "-s"]));
+    for (what, git, native) in [("stage", git_stage, native_stage), ("commit", git_commit, native_commit)] {
+        assert!(
+            native.as_secs_f64() <= 1.5 * git.as_secs_f64() + 1.0,
+            "{what} after a switch: the engine takes {native:?}, Git {git:?}"
+        );
+    }
+}
+
+#[test]
+fn stage_and_commit_after_a_switch_of_2000_files() {
+    measure_after_a_switch(2_000);
+}
+
+#[test]
+#[ignore = "the 6,000-file timing is part of the evidence run"]
+fn stage_and_commit_after_a_switch_of_6000_files() {
+    measure_after_a_switch(6_000);
 }

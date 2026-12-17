@@ -402,26 +402,37 @@ impl IndexTxn {
 
     /// Enters `entries` (ids that are known to be in the object store, such as the entries of HEAD's tree) in the index
     /// as they are. `Index::add` of an index that belongs to a repository looks each id up in the object store
-    /// (libgit2's `git_object__is_valid`), which reads a loose object's header and costs about a millisecond a file; an
-    /// index with no repository does not look. So many entries go through a second handle on the private copy: the
-    /// edits so far are written to it, the entries are added there, and this handle reads it again. Without
-    /// `core.ignorecase` only (an index with no repository compares names exactly), and not for a handful of entries.
+    /// (libgit2's `git_object__is_valid`), which reads a loose object's header and costs about a millisecond a file,
+    /// and much more when the object was not read before; an index with no repository does not look. So many entries
+    /// go through a second handle on the private copy: the edits so far are written to it, the entries are added there,
+    /// and this handle reads it again. Under `core.ignorecase` (the default on Windows and macOS) that handle, which
+    /// compares names exactly, only gets the entries whose spelling (and whose folders' spelling) the index has
+    /// already; the others take the ordinary way. Not for a handful of entries.
     pub fn add_trusted(&mut self, entries: &[IndexEntry]) -> Result<(), Error> {
-        if entries.len() < 64 || self.settings.ignorecase {
-            for entry in entries {
-                self.index.add(entry)?;
-            }
-            return Ok(());
-        }
-        self.index.write()?;
-        let mut plain = Index::open(&self.guard.work)?;
+        let mut direct: Vec<&IndexEntry> = Vec::new();
+        let mut asked: Vec<&IndexEntry> = Vec::new();
         for entry in entries {
-            plain.add(entry)?;
+            let same_spelling = !self.settings.ignorecase || {
+                let name = String::from_utf8_lossy(&entry.path).into_owned();
+                let actual = self.fold().paths.get(&fold(&entry.path)).cloned();
+                self.adjust_dirname_case(&name) == name && actual.is_none_or(|actual| actual == entry.path)
+            };
+            if entries.len() >= 64 && same_spelling { direct.push(entry) } else { asked.push(entry) }
         }
-        plain.write()?;
-        drop(plain);
-        self.index.read(true)?;
-        self.fold = None;
+        if !direct.is_empty() {
+            self.index.write()?;
+            let mut plain = Index::open(&self.guard.work)?;
+            for entry in direct {
+                plain.add(entry)?;
+            }
+            plain.write()?;
+            drop(plain);
+            self.index.read(true)?;
+            self.fold = None;
+        }
+        for entry in asked {
+            self.index.add(entry)?;
+        }
         Ok(())
     }
 
@@ -935,6 +946,51 @@ mod smudge_tests {
             txn.index_seconds
                 .is_some_and(|s| s < ahead.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64)
         );
+        drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// Entries for `names` with one stored blob, as HEAD's tree would name them.
+    fn restored(top: &Path, names: &[String]) -> Vec<IndexEntry> {
+        let repo = Repository::open(top).unwrap();
+        let id = repo.blob(b"from head\n").unwrap();
+        names
+            .iter()
+            .map(|name| IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id,
+                flags: 0,
+                flags_extended: 0,
+                path: name.as_bytes().to_vec(),
+            })
+            .collect()
+    }
+
+    /// Many entries go in through the index with no repository (no lookup of each id); `core.ignorecase` (the default
+    /// on Windows) does not turn that off for names the index spells as they come. The timing tests show the speed.
+    #[test]
+    fn add_trusted_enters_many_entries_and_keeps_the_case_rules() {
+        let (top, _) = racy_repository("add-trusted", &[]);
+        Repository::open(&top).unwrap().config().unwrap().set_bool("core.ignorecase", true).unwrap();
+        let first: Vec<String> = (0..80).map(|n| format!("D/f{n}.txt")).collect();
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        txn.add_trusted(&restored(&top, &first)).unwrap();
+        assert_eq!(txn.index.len(), 80);
+        // names spelled in another case than the index has take the ordinary way (this index compares names exactly, as
+        // it did before: `stage` does the case work itself), and new names are added
+        let again: Vec<String> =
+            (0..80).map(|n| format!("d/f{n}.txt")).chain((0..10).map(|n| format!("e/g{n}.txt"))).collect();
+        txn.add_trusted(&restored(&top, &again)).unwrap();
+        assert_eq!(txn.index.len(), 170);
+        // an index with no repository is not what the caller sees: the transaction's own index validates what it adds
+        assert!(txn.index.get_path(Path::new("e/g3.txt"), 0).is_some());
         drop(txn);
         let _ = std::fs::remove_dir_all(&top);
     }

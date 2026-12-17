@@ -8,7 +8,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::native_write::merge_compute::{Computed, compute};
+use sgd_core::native_write::merge_compute::{Computed, compute, compute_with_base};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -25,11 +25,16 @@ enum Oracle {
 }
 
 fn run_oracle(dir: &Path, ours: &str, theirs: &str) -> Oracle {
+    run_oracle_with_base(dir, None, ours, theirs)
+}
+
+fn run_oracle_with_base(dir: &Path, base: Option<&str>, ours: &str, theirs: &str) -> Oracle {
     let mut command = Command::new(common::git_executable());
-    command
-        .current_dir(dir)
-        .args(["merge-tree", "--write-tree", "-z", "--no-messages", ours, theirs])
-        .env("LC_ALL", "C");
+    command.current_dir(dir).args(["merge-tree", "--write-tree", "-z", "--no-messages"]).env("LC_ALL", "C");
+    if let Some(base) = base {
+        command.arg(format!("--merge-base={base}"));
+    }
+    command.args([ours, theirs]);
     for (k, v) in base_variables() {
         command.env(k, v);
     }
@@ -803,4 +808,43 @@ fn merge_speed_against_git_merge_tree() {
             median(write_ms)
         );
     }
+}
+
+/// A cherry-pick (a stash apply) merges with a base that is not the merge base: the picked commit's parent.
+#[test]
+fn a_merge_with_the_base_given_is_merged_like_merge_tree_with_merge_base() {
+    let sandbox = Sandbox::new("merge_given_base");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    for (path, text) in [("a.txt", LINES), ("b.txt", LINES)] {
+        write(&dir, path, text);
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    git_ok(&dir, &["switch", "-q", "-c", "side"]);
+    write(&dir, "a.txt", &LINES.replace("alpha one", "alpha ONE"));
+    git_ok(&dir, &["commit", "-qam", "first on the side"]);
+    let parent = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    write(&dir, "b.txt", &LINES.replace("zeta six", "zeta SIX"));
+    git_dated_ok(&dir, T0 + 100, &["commit", "-qam", "second on the side"]);
+    let picked = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    git_ok(&dir, &["switch", "-q", "main"]);
+    write(&dir, "b.txt", &LINES.replace("gamma three", "gamma THREE"));
+    git_dated_ok(&dir, T0 + 200, &["commit", "-qam", "on main"]);
+    let ours = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let repo = git2::Repository::open(&dir).unwrap();
+    let id = |text: &str| git2::Oid::from_str(text).unwrap();
+    let oracle = run_oracle_with_base(&dir, Some(&parent), &ours, &picked);
+    let computed = compute_with_base(&repo, id(&parent), id(&ours), id(&picked))
+        .expect("no repository failure")
+        .expect("the same rules answer it");
+    assert_eq!(judge(&oracle, &dir, &repo, computed), Ok("both merge cleanly to the same tree"));
+    // the base counts: with the merge base found instead, the first commit of the side comes along
+    let found = compute(&repo, id(&ours), id(&picked)).expect("no repository failure").expect("answered");
+    assert!(judge(&oracle, &dir, &repo, found).is_err(), "the default merge base gives another tree");
+    // and a refusal is the same rule: a mode change met by a move
+    let base_only = compute_with_base(&repo, id(&ours), id(&ours), id(&ours)).unwrap().unwrap();
+    assert!(base_only.is_clean());
 }

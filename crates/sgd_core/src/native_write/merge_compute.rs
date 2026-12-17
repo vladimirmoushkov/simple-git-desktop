@@ -913,7 +913,19 @@ fn entries_of(index: &Index) -> Vec<MergedEntry> {
 
 /// Merges `theirs` into `ours` in memory. The outer error is a failure of the repository; the inner one is a refusal.
 pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_without(repo, ours, theirs, &[])
+    compute_inner(repo, None, ours, theirs, &[])
+}
+
+/// [`compute`] with the merge base given instead of found (`git merge-tree --write-tree --merge-base=<base>`): the same
+/// rules and the same refusals. A cherry-pick merges with the picked commit's parent as the base, a stash apply with
+/// the stash's first parent.
+pub fn compute_with_base(
+    repo: &Repository,
+    base: Oid,
+    ours: Oid,
+    theirs: Oid,
+) -> Result<std::result::Result<Computed, Refusal>> {
+    compute_inner(repo, Some(base), ours, theirs, &[])
 }
 
 /// [`compute`] without the rules named in `skip`: for measuring, in the generated comparison, what each rule costs and
@@ -925,9 +937,22 @@ pub fn compute_without(
     theirs: Oid,
     skip: &[&str],
 ) -> Result<std::result::Result<Computed, Refusal>> {
+    compute_inner(repo, None, ours, theirs, skip)
+}
+
+fn compute_inner(
+    repo: &Repository,
+    given_base: Option<Oid>,
+    ours: Oid,
+    theirs: Oid,
+    skip: &[&str],
+) -> Result<std::result::Result<Computed, Refusal>> {
     let our_commit = repo.find_commit(ours)?;
     let their_commit = repo.find_commit(theirs)?;
-    let bases: Vec<Oid> = repo.merge_bases(ours, theirs).map(|b| b.iter().copied().collect()).unwrap_or_default();
+    let bases: Vec<Oid> = match given_base {
+        Some(base) => vec![base],
+        None => repo.merge_bases(ours, theirs).map(|b| b.iter().copied().collect()).unwrap_or_default(),
+    };
     if bases.is_empty() {
         return Ok(refuse("unrelated", "the two histories have no commit in common"));
     }
@@ -1055,7 +1080,11 @@ pub fn compute_without(
 
     let mut options = MergeOptions::new();
     options.find_renames(detect_renames).rename_threshold(50);
-    let mut index = repo.merge_commits(&our_commit, &their_commit, Some(&options))?;
+    let mut index = match given_base {
+        // the base is the caller's, not the history's: merge the trees as they are
+        Some(_) => repo.merge_trees(&base_tree, &our_tree, &their_tree, Some(&options))?,
+        None => repo.merge_commits(&our_commit, &their_commit, Some(&options))?,
+    };
     if !lifted.is_empty()
         && (index.has_conflicts() || lifted.iter().any(|l| l.2))
         && !relocate_conflicts(&mut index, &lifted)

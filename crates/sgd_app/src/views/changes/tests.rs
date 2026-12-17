@@ -369,16 +369,40 @@ fn primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message(cx: &m
     view.press(&format!("{}-enter", primary()));
     wait_idle(&mut view);
     assert_eq!(common::run(&checkout, &["rev-parse", "HEAD"]), before, "the hook refused: no commit");
-    assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "Committed in process");
+    assert_eq!(
+        composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()),
+        "Committed in process"
+    );
     let details = view.read(|workspace, cx| {
         workspace.shell().read(cx).operations().read(cx).error().map(|error| error.details.clone()).unwrap_or_default()
     });
-    assert!(details.contains("blocked by the hook"), "{details}");
+    // A hook runs with Git's `sh`. Where there is none (a Windows machine without Git for Windows) the engine does not
+    // skip the hook: it refuses by name before it writes anything, so the commit is not made and nothing is lost.
+    let shell = sgd_core::native_write::hooks::shell_available(&view.git);
+    if shell {
+        assert!(details.contains("blocked by the hook"), "{details}");
+    } else {
+        assert!(
+            details.contains("pre-commit") && details.contains("needs `sh`") && details.contains("nothing was changed"),
+            "{details}"
+        );
+    }
     assert_eq!(staged(&mut view).len(), 1, "the file is still staged");
 
     std::fs::remove_file(checkout.join(".git/refuse")).unwrap();
     view.press(&format!("{}-enter", primary()));
     wait_idle(&mut view);
+    if !shell {
+        // still refused by name: the hook is active and cannot run, so the message and the staged file stay
+        assert_eq!(common::run(&checkout, &["rev-parse", "HEAD"]), before, "no sh: no commit");
+        assert_eq!(
+            composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()),
+            "Committed in process"
+        );
+        assert_eq!(staged(&mut view).len(), 1, "the file is still staged");
+        assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+        return;
+    }
     assert_eq!(common::run(&checkout, &["log", "-1", "--format=%s"]).trim(), "Committed in process");
     assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "");
     assert!(staged(&mut view).is_empty());

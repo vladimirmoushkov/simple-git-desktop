@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 /// Git, allowed to fail (a conflicting cherry-pick stops with a non-zero exit).

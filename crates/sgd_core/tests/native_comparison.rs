@@ -29,7 +29,7 @@ fn world(name: &str, build: impl FnOnce(&Sandbox, &Path)) -> World {
     let path = sandbox.init("repo");
     build(&sandbox, &path);
     common::git_executable(); // the shared test environment first
-    let native = Git::native(Vec::new());
+    let native = common::native(Vec::new());
     let command = common::git();
     command.set_read_options(ReadOptions { patch: ReadRoute::Command, ..ReadOptions::default() });
     let location = native.open(&path).expect("open the checkout");

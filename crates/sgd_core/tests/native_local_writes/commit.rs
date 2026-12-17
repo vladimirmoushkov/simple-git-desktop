@@ -389,12 +389,14 @@ fn the_message_file_holds_the_cleaned_message_like_git_does() {
 /// where the last checkout put it (an abbreviated id, a tag, a branch), "HEAD detached from <name>" once it moved.
 #[test]
 fn a_refusal_on_a_detached_head_names_it_like_git_does() {
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
         ("id", &["switch", "-q", "--detach", "HEAD"]),
         ("tag", &["checkout", "-q", "v1"]),
         ("branch", &["checkout", "-q", "--detach", "side"]),
         ("remote", &["checkout", "-q", "--detach", "origin/main"]),
         ("moved", &["checkout", "-q", "v1"]),
+        // a symbolic reference (`origin` is `refs/remotes/origin/HEAD`): Git names the one it leads to, origin/main
+        ("symbolic", &["checkout", "-q", "origin"]),
     ];
     for (name, checkout) in cases {
         let sb = Sandbox::new(&format!("commit_detached_{name}"));
@@ -403,6 +405,9 @@ fn a_refusal_on_a_detached_head_names_it_like_git_does() {
             git_ok(d, &["tag", "v1"]);
             git_ok(d, &["branch", "side"]);
             git_ok(d, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            if name == "symbolic" {
+                git_ok(d, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+            }
             git_ok(d, checkout);
             if name == "moved" {
                 git_dated_ok(d, T0 + 700, &["commit", "-q", "--allow-empty", "-m", "moved on"]);

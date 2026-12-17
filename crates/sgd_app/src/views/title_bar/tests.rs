@@ -609,9 +609,9 @@ fn picking_a_branch_switches_over_the_built_in_engine_without_a_git_program(cx: 
         "the switch did not report its result"
     );
     view.settle();
-    assert_eq!(run(&header.main, &["branch", "--show-current"]), "docs/cleanup");
+    assert_eq!(run(&header.main, &["branch", "--show-current"]).trim(), "docs/cleanup");
     assert!(!header.main.join("docs/index.md").exists(), "the branch has no index page: the file went");
-    assert_eq!(run(&header.main, &["status", "--porcelain"]), "");
+    assert_eq!(run(&header.main, &["status", "--porcelain"]).trim(), "");
     let attempts = git.cli_attempts();
     assert!(attempts.len() == before, "the switch asked for no Git program: {:?}", &attempts[before..]);
     let tree = tree(&mut view);

@@ -239,3 +239,32 @@ fn l4_a_head_that_cannot_be_replaced_is_named_in_gits_words() {
     assert_eq!(std::fs::read(admin.join("HEAD")).unwrap(), before, "HEAD is as it was");
     assert!(!admin.join("HEAD.lock").exists(), "no lock is left");
 }
+
+/// I2 of the pull review: a stop where nothing was changed leaves no `sgd-written` record; one where files were
+/// written keeps it (the next try accepts those files).
+#[test]
+fn i2_the_record_of_written_files_is_left_only_where_something_was_written() {
+    use super::g2_common::add_edit_branch;
+    use sgd_core::native_write::set_failpoint;
+    let record = |d: &std::path::Path| git_dir(d).join("sgd-written").exists();
+    for (stop_at, expected) in [("worktree:removals", false), ("worktree:writes", false), ("worktree:index", true)] {
+        let sb = Sandbox::new("r2_i2");
+        let pair = Pair::new(&sb);
+        add_edit_branch(&pair);
+        let before = snapshot(&pair.native);
+        set_failpoint(Some(Box::new(move |name| (name == stop_at).then_some(false))));
+        let result = switch_branch(&native(), &pair.location(), "edit", &Cancel::new());
+        set_failpoint(None);
+        assert!(result.is_err(), "{stop_at}: the switch stopped");
+        assert_eq!(record(&pair.native), expected, "{stop_at}: the record is there only if files were written");
+        if !expected {
+            assert_eq!(snapshot(&pair.native), before, "{stop_at}: nothing changed");
+            let leftovers: Vec<_> = std::fs::read_dir(git_dir(&pair.native))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("sgd-written"))
+                .collect();
+            assert!(leftovers.is_empty(), "{stop_at}: no record or temporary file: {leftovers:?}");
+        }
+    }
+}

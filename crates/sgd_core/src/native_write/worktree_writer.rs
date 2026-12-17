@@ -1114,7 +1114,16 @@ pub fn apply_with_progress(
         }
     };
     tick();
-    apply_counting(token, index, &finished, &tick)
+    // The record is for a move that stopped with something already changed (a later try accepts the files it wrote). A
+    // stop where nothing was changed has nothing to be recorded, so the record this try made goes again; one an
+    // earlier try left stays, since its files are still there.
+    let git_dir = token.0.git_dir.clone();
+    let had_record = git_dir.join(RECORD).exists();
+    let result = apply_counting(token, index, &finished, &tick);
+    if matches!(&result, Err(stopped) if !stopped.changed) && !had_record {
+        forget_record(&git_dir);
+    }
+    result
 }
 
 fn apply_counting(

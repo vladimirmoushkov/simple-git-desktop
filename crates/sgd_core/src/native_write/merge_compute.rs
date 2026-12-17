@@ -11,13 +11,14 @@
 //! - `unrelated`: the commits have no common ancestor (Git refuses too, without `--allow-unrelated-histories`).
 //! - `settings`: a setting that changes how Git merges and is not reproduced: `merge.renormalize`,
 //!   `merge.directoryRenames`, `merge.renames` or `diff.renames` other than yes, `merge.renameLimit`, `diff.renameLimit`.
-//! - `attributes`: a `merge` attribute anywhere (a merge driver, `union`, `binary` and `-merge` are all refused for now).
+//! - `attributes`: a `merge` attribute anywhere (a merge driver, `union` and `-merge`), when a file has to be merged by
+//!   content (changed on both sides, or moved and met by a change).
 //! - `directory rename`: one side moved a whole folder and the other side added a file to it (Git relocates the file or
 //!   reports a conflict; libgit2 leaves it where it was).
 //! - `similar files`: a file that could be the rename of more than one other file.
 //! - `rename meets change`: a rename, or a file a lot like the one it replaced, and the other side changed either end.
 //! - `kind change`: a path changed between file, link, folder and submodule, and the other side changed it too.
-//! - `mode change`: the mode of a file changed on one side and the other side changed the file.
+//! - `mode change`: the mode of a file changed on one side and the other side moved the file.
 //! - `many changes`: more added and removed paths than rename detection is trusted with.
 //! - `submodule`: a submodule changed on both sides (Git may merge it by looking inside the submodule).
 //! - `criss-cross`: more than one merge base, and merging the bases conflicts.
@@ -225,11 +226,32 @@ fn mentions_conversion(text: &str) -> bool {
 
 /// A `merge` attribute in any `.gitattributes` of the three trees, in `info/attributes` or in the user's attributes
 /// file.
-fn refuse_merge_attributes(repo: &Repository, trees: &[&Tree<'_>]) -> std::result::Result<(), Refusal> {
-    match scan_attributes(repo, trees, mentions_merge) {
-        Some(what) => refuse("attributes", format!("{what} sets a merge attribute")),
-        None => Ok(()),
+///
+/// A merge attribute only picks how the versions of a file that both sides changed are merged. With `sides` (one merge
+/// base) the refusal is made only when there is such a file: the same path edited or added on both sides, or a moved
+/// file whose source or destination the other side touched. Without them (several merge bases) any such attribute refuses.
+fn refuse_merge_attributes(
+    repo: &Repository,
+    trees: &[&Tree<'_>],
+    sides: Option<(&Side, &Side)>,
+) -> std::result::Result<(), Refusal> {
+    let Some(what) = scan_attributes(repo, trees, mentions_merge) else { return Ok(()) };
+    if let Some((mine, theirs)) = sides
+        && !needs_content_merge(mine, theirs)
+    {
+        return Ok(());
     }
+    refuse("attributes", format!("{what} sets a merge attribute"))
+}
+
+/// Whether some file has to be merged by content: changed (or added) on both sides, or moved on one side and touched
+/// at either end on the other.
+fn needs_content_merge(mine: &Side, theirs: &Side) -> bool {
+    mine.modified.keys().any(|k| theirs.modified.contains_key(k))
+        || mine.added.keys().any(|k| theirs.added.contains_key(k))
+        || [(mine, theirs), (theirs, mine)]
+            .into_iter()
+            .any(|(a, b)| a.renames.iter().any(|(src, dst)| touched(b, src) || touched(b, dst)))
 }
 
 /// (old path, new path) pairs.
@@ -243,6 +265,9 @@ struct Side {
     /// path, (old mode, new mode)
     modified: BTreeMap<Vec<u8>, (u32, u32)>,
     typechanged: BTreeSet<Vec<u8>>,
+    /// The modified paths whose old or new blob has a NUL byte (libgit2 does not merge a binary file whose mode and
+    /// content were changed on different sides).
+    binary: BTreeSet<Vec<u8>>,
     /// (old, new) pairs that Git or libgit2 may see as a rename: identical blobs, or a score of 35 percent or more
     /// by Git's own measure, or a pair libgit2 finds at 30 percent
     renames: Vec<(Vec<u8>, Vec<u8>)>,
@@ -320,6 +345,7 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
         deleted: BTreeMap::new(),
         modified: BTreeMap::new(),
         typechanged: BTreeSet::new(),
+        binary: BTreeSet::new(),
         renames: Vec::new(),
         ambiguous: false,
         firm: BTreeSet::new(),
@@ -339,6 +365,10 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
                 out.typechanged.insert(new);
             }
             _ => {
+                let has_nul = |id: Oid| repo.find_blob(id).is_ok_and(|blob| blob.content().contains(&0));
+                if has_nul(delta.old_file().id()) || has_nul(delta.new_file().id()) {
+                    out.binary.insert(new.clone());
+                }
                 out.modified.insert(new, (old_mode, new_mode));
             }
         }
@@ -581,6 +611,10 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
                     lifted.push((src.clone(), dst.clone(), reason == SOURCE_DELETED));
                     continue;
                 }
+                if reason == BOTH_RENAMED && renamed_alike(a, b, src, dst) {
+                    // both moved the file: to one place, or each to a place of its own without touching the content
+                    continue;
+                }
                 gate!(
                     skip,
                     reason,
@@ -632,13 +666,19 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
                 );
             }
         }
-        // an executable bit changed on one side and anything else done to the file on the other
+        // The mode of a file changed on one side and the other side moved it: Git carries the mode to the new name
+        // (to both names, when both moved it), libgit2 does not; and a binary file whose mode changed on one side and
+        // whose content changed on the other is a conflict to libgit2. Every other meeting of a mode change with an
+        // edit, a deletion or the same mode change is merged the same way.
         for (path, (old, new)) in &a.modified {
-            if old != new && touched(b, path) {
+            if old != new
+                && (b.renames.iter().any(|(src, dst)| src == path || dst == path)
+                    || (touched(b, path) && (a.binary.contains(path) || b.binary.contains(path))))
+            {
                 gate!(
                     skip,
                     "mode change",
-                    format!("the mode of '{}' changed and the other side changed the file", path_text(path))
+                    format!("the mode of '{}' changed and the other side moved the file", path_text(path))
                 );
             }
         }
@@ -648,11 +688,34 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
 
 const SOURCE_EDITED: &str = "rename meets change: source edited";
 const SOURCE_DELETED: &str = "rename meets change: source deleted";
+const BOTH_RENAMED: &str = "rename meets change: renamed on both sides";
+
+/// Both sides moved `src`, `a` to `dst`. Merged like Git when both are sure moves and either they went to the same
+/// place, or each went to a place of its own with the content untouched: Git then lists the base and the two names
+/// (`rename/rename (1to2)`) as libgit2 does. When one side also edited the file, Git carries the edit to both names and
+/// libgit2 does not.
+fn renamed_alike(a: &Side, b: &Side, src: &[u8], dst: &[u8]) -> bool {
+    let mut theirs = b.renames.iter().filter(|(old, _)| old == src);
+    let (Some((_, other)), None) = (theirs.next(), theirs.next()) else { return false };
+    if !a.firm.contains(&(src.to_vec(), dst.to_vec())) || !b.firm.contains(&(src.to_vec(), other.clone())) {
+        return false;
+    }
+    // a move that also changes the mode is carried by Git to both names, and not by libgit2
+    let same_mode = |side: &Side, to: &[u8]| matches!((side.deleted.get(src), side.added.get(to)), (Some((was, _)), Some((now, _))) if was == now);
+    if !same_mode(a, dst) || !same_mode(b, other) {
+        return false;
+    }
+    if dst == other.as_slice() {
+        return true;
+    }
+    let exact = |side: &Side, to: &[u8]| matches!((side.deleted.get(src), side.added.get(to)), (Some((_, was)), Some((_, now))) if was == now);
+    exact(a, dst) && exact(b, other) && !touched(b, dst) && !touched(a, other)
+}
 
 /// Which kind of meeting a rename (`src` to `dst` on one side) has with what the other side `b` did.
 fn rename_meets(b: &Side, src: &[u8], dst: &[u8]) -> &'static str {
     if b.renames.iter().any(|(old, _)| old == src) {
-        "rename meets change: renamed on both sides"
+        BOTH_RENAMED
     } else if b.deleted.contains_key(src) {
         SOURCE_DELETED
     } else if b.modified.contains_key(src) {
@@ -829,7 +892,8 @@ pub fn compute_without(
         all.push(repo.find_commit(*extra)?.tree()?);
     }
     let refs: Vec<&Tree<'_>> = all.iter().collect();
-    if let Err(refusal) = refuse_merge_attributes(repo, &refs)
+    if bases.len() > 1
+        && let Err(refusal) = refuse_merge_attributes(repo, &refs, None)
         && !skip.contains(&refusal.reason)
     {
         return Ok(Err(refusal));
@@ -853,6 +917,11 @@ pub fn compute_without(
             Ok(side) => side,
             Err(error) => return Ok(refuse("many changes", error.to_string())),
         };
+        if let Err(refusal) = refuse_merge_attributes(repo, &refs, Some((&mine, &theirs_side)))
+            && !skip.contains(&refusal.reason)
+        {
+            return Ok(Err(refusal));
+        }
         if let Some((limit, reason)) = settings.rename_limit
             && !(within_rename_limit(&mine, limit) && within_rename_limit(&theirs_side, limit))
             && !skip.contains(&reason)

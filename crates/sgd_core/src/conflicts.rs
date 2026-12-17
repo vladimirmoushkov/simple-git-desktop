@@ -26,6 +26,9 @@ impl Git {
         }
         self.in_write_lock(location, cancel, None, || {
             let directory = require_worktree(location)?;
+            if self.is_native() {
+                return crate::native_conflict_side::take(self, location, path, side, cancel);
+            }
             let args: Vec<String> =
                 ["ls-files", "--unmerged", "-z", "--", path].iter().map(|s| s.to_string()).collect();
             let unmerged =

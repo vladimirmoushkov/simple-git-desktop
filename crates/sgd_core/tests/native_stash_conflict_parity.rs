@@ -355,7 +355,6 @@ fn conflict(dir: &Path, ours: &dyn Fn(&Path), theirs: &dyn Fn(&Path)) {
 }
 
 #[test]
-#[ignore = "not implemented natively yet: waits for lane C's guard module"]
 fn taking_a_side_of_a_conflict_matches_the_command_route() {
     let cases: Vec<(&str, Setup, Setup, Vec<&str>)> = vec![
         ("both modified", b(|d| write(d, "a.txt", "ours\n")), b(|d| write(d, "a.txt", "theirs\n")), vec!["a.txt"]),
@@ -406,7 +405,6 @@ fn taking_a_side_of_a_conflict_matches_the_command_route() {
 }
 
 #[test]
-#[ignore = "not implemented natively yet: waits for lane C's guard module"]
 fn a_path_without_a_conflict_is_refused_as_the_command_route_refuses() {
     let s = sides("conflict_none", &|d| conflict(d, &|d| write(d, "a.txt", "o\n"), &|d| write(d, "a.txt", "t\n")));
     let expected =

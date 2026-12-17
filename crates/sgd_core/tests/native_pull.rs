@@ -972,28 +972,23 @@ fn the_cherry_pick_refusal_leaves_out_its_advice_when_git_does() {
 /// may pass without the fix).
 #[test]
 fn a_tag_as_the_upstream_is_fast_forwarded_to_and_written_once_to_fetch_head() {
-    for (name, annotated) in [("pull_tag_upstream", false)] {
-        let pair = pair(
-            name,
-            move |sandbox, server| {
-                move_ahead(sandbox, server);
-                if annotated {
-                    run(server, &["tag", "-a", "v1", "-m", "release"]);
-                } else {
-                    run(server, &["tag", "v1"]);
-                }
-            },
-            |clone| drop(run(clone, &["config", "branch.main.merge", "refs/tags/v1"])),
-        );
-        let (worked, said) = git_pull_stderr(&pair.oracle);
-        assert!(worked, "{name}: {said}");
-        let (_, outcome) = engine_pull(&pair.ours);
-        outcome.unwrap_or_else(|error| panic!("{name}: {error:#}"));
-        assert_same_clones(name, &pair.oracle, &pair.ours);
-        let fetch_head = |clone: &Path| std::fs::read_to_string(clone.join(".git/FETCH_HEAD")).unwrap();
-        assert_eq!(fetch_head(&pair.oracle), fetch_head(&pair.ours), "{name}");
-        drop(pair.sandbox);
-    }
+    let name = "pull_tag_upstream";
+    let pair = pair(
+        name,
+        |sandbox, server| {
+            move_ahead(sandbox, server);
+            run(server, &["tag", "v1"]);
+        },
+        |clone| drop(run(clone, &["config", "branch.main.merge", "refs/tags/v1"])),
+    );
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{name}: {said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    assert_same_clones(name, &pair.oracle, &pair.ours);
+    let fetch_head = |clone: &Path| std::fs::read_to_string(clone.join(".git/FETCH_HEAD")).unwrap();
+    assert_eq!(fetch_head(&pair.oracle), fetch_head(&pair.ours), "{name}");
+    drop(pair.sandbox);
 }
 
 /// A refspec that writes the checked-out branch: Git's pull passes --update-head-ok and goes on; the engine says so by

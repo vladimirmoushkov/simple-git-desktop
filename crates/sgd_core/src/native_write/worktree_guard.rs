@@ -55,6 +55,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 const SPELLING: &str = "a name on the disk is spelled differently from the name in the repository";
+const CASE_RENAME: &str = "the branch renames a file in capitals only, and the disk already has it spelled the new way, which this engine does not do yet (Git does)";
 const LINKED: &str = "a folder in the path is a link, a junction or another reparse point";
 const BYTES: &str = "a path that this system cannot hold exactly or that is not text";
 const IGNORED: &str = "an ignored file would be overwritten (Git overwrites it, this engine does not yet)";
@@ -81,6 +82,10 @@ pub struct Wording {
     /// What was going on, for the notice about a file that changed under the writer: "<file> changed while <this> and
     /// was left as it is" ("the branch was being switched").
     pub during: &'static str,
+    /// A refusal for local changes or untracked files is one sentence that names the working folder
+    /// (`fatal: '<folder>' contains modified or untracked files, use --force to delete it`), as `git worktree remove`
+    /// says it, not Git's lists of files.
+    pub whole_folder: bool,
 }
 
 impl Wording {
@@ -89,14 +94,17 @@ impl Wording {
         keep_advice: "Please commit your changes or stash them before you switch branches.",
         move_advice: "Please move or remove them before you switch branches.",
         during: "the branch was being switched",
+        whole_folder: false,
     };
 
-    /// Removing a worktree (`git worktree remove`).
+    /// Removing a worktree (`git worktree remove`): Git does not list files, it says the folder "contains modified or
+    /// untracked files, use --force to delete it" (`whole_folder`; the other texts are never shown).
     pub const REMOVE_WORKTREE: Wording = Wording {
         verb: "removal",
         keep_advice: "Please commit your changes or stash them before you remove the worktree.",
         move_advice: "Please move or remove them before you remove the worktree.",
         during: "the worktree was being removed",
+        whole_folder: true,
     };
 }
 
@@ -113,6 +121,7 @@ pub struct MoveRequest<'a> {
 #[derive(Default)]
 struct Found {
     spelling: Vec<String>,
+    case_rename: Vec<String>,
     linked: Vec<String>,
     bytes: Vec<String>,
     ignored: Vec<String>,
@@ -138,6 +147,7 @@ struct Found {
 impl Found {
     fn is_empty(&self) -> bool {
         self.spelling.is_empty()
+            && self.case_rename.is_empty()
             && self.linked.is_empty()
             && self.bytes.is_empty()
             && self.ignored.is_empty()
@@ -157,6 +167,7 @@ impl Found {
     /// Reasons that name a limit of this engine (checked before the disk is compared).
     fn has_limits(&self) -> bool {
         !(self.spelling.is_empty()
+            && self.case_rename.is_empty()
             && self.linked.is_empty()
             && self.bytes.is_empty()
             && self.ignored.is_empty()
@@ -979,6 +990,21 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                     size: 0,
                 });
                 maybe_done.push(jobs.len() - 1);
+            } else if let Some(old_spelling) = settings
+                .ignorecase
+                .then(|| {
+                    changes.iter().find(|other| {
+                        other.new.is_none()
+                            && other.old.is_some()
+                            && other.path != path
+                            && other.path.eq_ignore_ascii_case(path)
+                    })
+                })
+                .flatten()
+            {
+                // the branch renames a file in capitals only, and the disk already has it spelled the new way: Git
+                // switches, and so could this engine, but it is not done yet: said as what it is, not as "untracked"
+                found.case_rename.push(format!("{path} (renamed from {})", old_spelling.path));
             } else {
                 found.unknown.push(path.to_string());
             }
@@ -989,7 +1015,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     }
     found.unreadable.extend(std::mem::take(&mut disk.unreadable));
     if found.has_limits() {
-        return Err(refusal(operation, &request.wording, found));
+        return Err(refusal(operation, &request.wording, workdir, found));
     }
 
     // the plans: how each file the move writes is converted, by the rules of the target (the index the move builds
@@ -1223,10 +1249,11 @@ fn refusal_with_ignore(request: &MoveRequest<'_>, mut found: Found) -> anyhow::E
             }
         }
     }
-    refusal(request.operation, &request.wording, found)
+    let workdir = request.location.worktree_path.as_deref().unwrap_or(&request.location.git_directory);
+    refusal(request.operation, &request.wording, workdir, found)
 }
 
-fn refusal(operation: &str, wording: &Wording, found: Found) -> anyhow::Error {
+fn refusal(operation: &str, wording: &Wording, workdir: &Path, found: Found) -> anyhow::Error {
     let mut reasons: Vec<String> = Vec::new();
     // each name once, in the order it was found
     let list = |what: &str, paths: &[String]| {
@@ -1236,6 +1263,9 @@ fn refusal(operation: &str, wording: &Wording, found: Found) -> anyhow::Error {
     };
     if !found.spelling.is_empty() {
         reasons.push(list(SPELLING, &found.spelling));
+    }
+    if !found.case_rename.is_empty() {
+        reasons.push(list(CASE_RENAME, &found.case_rename));
     }
     if !found.linked.is_empty() {
         reasons.push(list(LINKED, &found.linked));
@@ -1267,14 +1297,24 @@ fn refusal(operation: &str, wording: &Wording, found: Found) -> anyhow::Error {
     if !reasons.is_empty() {
         return unsupported_error(operation.to_string(), format!("{}; nothing was changed", reasons.join("; ")));
     }
-    if !found.modified.is_empty() || !found.staged.is_empty() {
-        // a list for the staged files and one for the changed ones, each in path order as Git's are
-        let (mut staged, mut modified) = (found.staged, found.modified);
-        for list in [&mut staged, &mut modified] {
-            list.sort();
-            list.dedup();
-        }
-        return checkout_guards::would_be_overwritten_lists(&[&staged, &modified], wording.verb, wording.keep_advice);
+    if wording.whole_folder {
+        // `git worktree remove`: one sentence for local changes and untracked files alike, with the folder as Git
+        // prints it (forward slashes)
+        let folder = workdir.to_string_lossy().replace('\\', "/");
+        return git_error(
+            format!(
+                "fatal: '{}' contains modified or untracked files, use --force to delete it",
+                folder.trim_end_matches('/')
+            ),
+            128,
+        );
+    }
+    // Git's lists, in its order: staged files and changed files (each with its own advice), the folders that would
+    // lose untracked files, then the untracked files in the way; one "Aborting" at the end
+    let (mut staged, mut modified) = (found.staged, found.modified);
+    for list in [&mut staged, &mut modified] {
+        list.sort();
+        list.dedup();
     }
     let mut untracked = found.untracked;
     untracked.sort();
@@ -1282,25 +1322,41 @@ fn refusal(operation: &str, wording: &Wording, found: Found) -> anyhow::Error {
     let mut folders = found.untracked_dirs;
     folders.sort();
     folders.dedup();
-    if folders.is_empty() {
+    if folders.is_empty() && staged.is_empty() && modified.is_empty() {
         return untracked_overwritten(&untracked, wording);
     }
-    // Git's two messages in its order (the folders first), under one "Aborting"
-    let mut text = String::from("error: Updating the following directories would lose untracked files in them:\n");
-    for folder in &folders {
-        text.push_str(&format!("\t{folder}\n"));
-    }
-    if untracked.is_empty() {
-        text.push_str("\nAborting");
-    } else {
+    let mut text = String::new();
+    for paths in [&staged, &modified].into_iter().filter(|paths| !paths.is_empty()) {
         text.push_str(&format!(
-            "\nerror: The following untracked working tree files would be overwritten by {}:\n",
+            "error: Your local changes to the following files would be overwritten by {}:\n",
+            wording.verb
+        ));
+        for path in paths {
+            text.push_str(&format!("\t{path}\n"));
+        }
+        text.push_str(&format!("{}\n", wording.keep_advice));
+    }
+    if !folders.is_empty() {
+        text.push_str("error: Updating the following directories would lose untracked files in them:\n");
+        for folder in &folders {
+            text.push_str(&format!("\t{folder}\n"));
+        }
+        if !untracked.is_empty() {
+            text.push('\n');
+        }
+    }
+    if !untracked.is_empty() {
+        text.push_str(&format!(
+            "error: The following untracked working tree files would be overwritten by {}:\n",
             wording.verb
         ));
         for path in &untracked {
             text.push_str(&format!("\t{path}\n"));
         }
-        text.push_str(&format!("{}\nAborting", wording.move_advice));
+        text.push_str(&format!("{}\n", wording.move_advice));
+    } else if !folders.is_empty() {
+        text.push('\n');
     }
+    text.push_str("Aborting");
     git_error(text, 1)
 }

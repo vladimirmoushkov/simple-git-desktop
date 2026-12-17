@@ -17,11 +17,22 @@
 //!   a path is the same: the path is reported as not (completely) removed.
 //! - A path is reported **removed** only after a last look finds nothing at it.
 //!
+//! - **Only exact names.** A part that this system would read as another name is refused: on Windows one ending in a
+//!   dot or a space, with a `:`, a reserved device name, an 8.3 short name or any spelling of `.git` (`path_rules::
+//!   alias_problem`). A part that exists on the disk
+//!   under another spelling (capitals, a short name) is refused too: every part must be a name in its folder's
+//!   listing, byte for byte. The deletes themselves are made on `\\?\` paths, which Windows does not rewrite, so the
+//!   name that is deleted is the name that was looked at.
+//!
 //! The paths are relative to the working folder, with `/` between parts (the shape of the ignore reader's answers).
 
 use super::worktree_writer::{HELD_OPEN, clear_readonly};
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+/// The names of the folders looked at in one call, to tell a part that is spelled exactly from one that only means it.
+type Listings = HashMap<PathBuf, HashSet<OsString>>;
 
 /// What [`remove_untracked`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -42,12 +53,14 @@ pub fn remove_untracked(workdir: &Path, paths: &[String]) -> Removal {
     let workdir = super::resolved_folder(workdir);
     let root = std::fs::canonicalize(&workdir);
     let mut out = Removal::default();
+    let mut listings = Listings::new();
     for path in paths {
         let Ok(root) = &root else {
             out.notices.push(format!("{path} was left as it is (the working folder cannot be looked at)"));
             continue;
         };
-        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remove_one(&workdir, root, path)));
+        let attempt =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remove_one(&workdir, root, path, &mut listings)));
         match attempt {
             Ok(Ok(())) => out.removed.push(path.clone()),
             Ok(Err(notes)) => out.notices.extend(notes),
@@ -97,7 +110,7 @@ impl Folder {
     }
 }
 
-fn remove_one(workdir: &Path, root: &Path, rel: &str) -> Result<(), Vec<String>> {
+fn remove_one(workdir: &Path, root: &Path, rel: &str, listings: &mut Listings) -> Result<(), Vec<String>> {
     let alone = |text: String| vec![text];
     if !super::path_rules::only_plain_components(rel) {
         return Err(alone(format!("{rel} was left as it is (it is not a name inside the working folder)")));
@@ -106,15 +119,24 @@ fn remove_one(workdir: &Path, root: &Path, rel: &str) -> Result<(), Vec<String>>
     if parts[0].eq_ignore_ascii_case(".git") {
         return Err(alone(format!("{rel} was left as it is (it is Git's own)")));
     }
+    // every spelling this system reads as another name is refused (a part ending in a dot or a space, a short name, a
+    // device name, a `:`) and every spelling of `.git`, whatever core.protectNTFS says
+    if let Some(why) = super::path_rules::alias_problem(rel) {
+        let why = if why == "a .git folder" { "it is Git's own".to_string() } else { why.to_string() };
+        return Err(alone(format!("{rel} was left as it is ({why})")));
+    }
     if let Err(error) = super::failpoint(&format!("remove-untracked:{rel}")) {
         return Err(alone(format!("{rel} was left as it is ({error})")));
     }
     let (name, folders) = parts.split_last().expect("a path has a part");
-    let Some(parent) = verified_folder(workdir, root, folders, rel)? else { return Ok(()) };
+    let Some(parent) = verified_folder(workdir, root, folders, rel, listings)? else { return Ok(()) };
+    if let Err(note) = spelled_exactly(listings, &parent.path, name, rel) {
+        return Err(alone(note));
+    }
     let mut notes = Notes::new();
     let gone = delete_entry(root, &parent, OsStr::new(name), rel, &mut notes);
     // the last look: gone is what a look finds, not what a delete said
-    let missing = matches!(std::fs::symlink_metadata(parent.path.join(name)),
+    let missing = matches!(std::fs::symlink_metadata(wide(&parent.path.join(name))),
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory));
     if gone && missing && parent.unchanged() {
         return Ok(());
@@ -128,12 +150,21 @@ fn remove_one(workdir: &Path, root: &Path, rel: &str) -> Result<(), Vec<String>>
 
 /// The folder `folders` below the working folder, looked at without following links. `Ok(None)` when a folder on the way
 /// is not there: so the path is not either.
-fn verified_folder(workdir: &Path, root: &Path, folders: &[&str], rel: &str) -> Result<Option<Folder>, Vec<String>> {
+fn verified_folder(
+    workdir: &Path,
+    root: &Path,
+    folders: &[&str],
+    rel: &str,
+    listings: &mut Listings,
+) -> Result<Option<Folder>, Vec<String>> {
     let mut current = workdir.to_path_buf();
     let before = std::fs::canonicalize(&current).ok();
     for part in folders {
+        if let Err(note) = spelled_exactly(listings, &current, part, rel) {
+            return Err(vec![note]);
+        }
         current.push(part);
-        match std::fs::symlink_metadata(&current) {
+        match std::fs::symlink_metadata(wide(&current)) {
             Ok(meta) if link_like(&meta) => {
                 return Err(vec![format!(
                     "{rel} was left as it is ({} is a link, which is not followed)",
@@ -172,7 +203,7 @@ fn verified_folder(workdir: &Path, root: &Path, folders: &[&str], rel: &str) -> 
 
 /// Removes `name` inside `parent`; whether it is gone. What stays is told in `notes`.
 fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &mut Notes) -> bool {
-    let path = parent.path.join(name);
+    let path = wide(&parent.path.join(name));
     if let Err(error) = super::failpoint(&format!("remove-untracked:entry:{rel}")) {
         notes.add(format!("{rel} was left as it is ({error})"));
         return false;
@@ -224,7 +255,7 @@ fn delete_folder(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &m
         notes.add(format!("{rel} was left as it is (it leads out of the folder that holds it)"));
         return false;
     }
-    let folder = Folder { path: path.to_path_buf(), canonical };
+    let folder = Folder { path: wide(path), canonical };
     let entries = match std::fs::read_dir(&folder.path) {
         Ok(entries) => entries,
         Err(error) => {
@@ -295,7 +326,7 @@ fn shown(workdir: &Path, path: &Path) -> String {
 }
 
 /// An operating-system error in words for the user, without its number.
-fn reason(error: &std::io::Error) -> String {
+pub(super) fn reason(error: &std::io::Error) -> String {
     // 32 sharing violation, 33 lock violation (Windows): another program has the file open
     if matches!(error.raw_os_error(), Some(32 | 33)) {
         return HELD_OPEN.to_string();
@@ -307,5 +338,54 @@ fn reason(error: &std::io::Error) -> String {
     match text.rfind(" (os error ") {
         Some(at) => text[..at].to_string(),
         None => text,
+    }
+}
+
+/// `path` as Windows takes it literally: with the `\\?\` prefix, which it does not rewrite (a trailing dot or space of a
+/// name is not dropped, `x.` is not `x`). Other systems have no such rewriting.
+fn wide(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy().replace('/', "\\");
+        if text.starts_with("\\\\?\\") || text.starts_with("\\\\") || !path.is_absolute() {
+            return PathBuf::from(text);
+        }
+        PathBuf::from(format!("\\\\?\\{text}"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// `part` of `folder` is there under exactly this spelling, or not there at all. A name that the disk answers to but
+/// lists under another spelling (capitals, an 8.3 short name) is another file's, and is refused.
+fn spelled_exactly(listings: &mut Listings, folder: &Path, part: &str, rel: &str) -> Result<(), String> {
+    let found = std::fs::symlink_metadata(wide(&folder.join(part)));
+    match found {
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return Ok(());
+        }
+        // an answer other than "there" or "not there" is for the caller of the look that follows
+        Err(_) => return Ok(()),
+        Ok(_) => {}
+    }
+    if !listings.contains_key(folder) {
+        let names: HashSet<OsString> = match std::fs::read_dir(wide(folder)) {
+            Ok(entries) => entries.flatten().map(|entry| entry.file_name()).collect(),
+            Err(error) => {
+                return Err(format!(
+                    "{rel} was left as it is ({} could not be listed: {})",
+                    folder.display(),
+                    reason(&error)
+                ));
+            }
+        };
+        listings.insert(folder.to_path_buf(), names);
+    }
+    if listings[folder].contains(OsStr::new(part)) {
+        Ok(())
+    } else {
+        Err(format!("{rel} was left as it is ({part} is spelled differently on the disk, so it may be another file)"))
     }
 }

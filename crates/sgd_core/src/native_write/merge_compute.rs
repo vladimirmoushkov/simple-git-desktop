@@ -317,9 +317,9 @@ struct Side {
     /// path, (old mode, new mode)
     modified: BTreeMap<Vec<u8>, (u32, u32)>,
     typechanged: BTreeSet<Vec<u8>>,
-    /// The modified paths whose old or new blob has a NUL byte (libgit2 does not merge a binary file whose mode and
-    /// content were changed on different sides).
-    binary: BTreeSet<Vec<u8>>,
+    /// The old and new blob of each modified path (read only for a path whose mode changed, to see if it is binary:
+    /// libgit2 does not merge a binary file whose mode and content both changed as Git does).
+    blobs: BTreeMap<Vec<u8>, (Oid, Oid)>,
     /// (old, new) pairs that Git or libgit2 may see as a rename: identical blobs, or a score of 35 percent or more
     /// by Git's own measure, or a pair libgit2 finds at 30 percent
     renames: Vec<(Vec<u8>, Vec<u8>)>,
@@ -397,7 +397,7 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
         deleted: BTreeMap::new(),
         modified: BTreeMap::new(),
         typechanged: BTreeSet::new(),
-        binary: BTreeSet::new(),
+        blobs: BTreeMap::new(),
         renames: Vec::new(),
         ambiguous: false,
         firm: BTreeSet::new(),
@@ -417,11 +417,7 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
                 out.typechanged.insert(new);
             }
             _ => {
-                let has_nul = |id: Oid| repo.find_blob(id).is_ok_and(|blob| blob.content().contains(&0));
-                // the other side's edit of a file whose mode changed may be a binary one: every edit is looked at
-                if has_nul(delta.old_file().id()) || has_nul(delta.new_file().id()) {
-                    out.binary.insert(new.clone());
-                }
+                out.blobs.insert(new.clone(), (delta.old_file().id(), delta.new_file().id()));
                 out.modified.insert(new, (old_mode, new_mode));
             }
         }
@@ -645,7 +641,18 @@ fn refuse_renormalized_changes(
 ///
 /// Answers the renames that met an edit of their source (`(source, destination)`), which are merged, but whose conflicts
 /// are laid out by Git at the destination: [`relocate_conflicts`] does that after the merge.
-fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::result::Result<RenamePairs, Refusal> {
+fn refuse_known_differences(
+    repo: &Repository,
+    mine: &Side,
+    theirs: &Side,
+    skip: &[&str],
+) -> std::result::Result<RenamePairs, Refusal> {
+    // whether either blob of a modified path has a NUL byte
+    let binary = |side: &Side, path: &[u8]| {
+        side.blobs.get(path).is_some_and(|(old, new)| {
+            [old, new].iter().any(|id| repo.find_blob(**id).is_ok_and(|blob| blob.content().contains(&0)))
+        })
+    };
     let mut lifted: RenamePairs = Vec::new();
     if mine.ambiguous || theirs.ambiguous {
         gate!(skip, "similar files", "a file could be the rename of more than one other file");
@@ -737,7 +744,7 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
         for (path, (old, new)) in &a.modified {
             if old != new
                 && (b.renames.iter().any(|(src, dst)| src == path || dst == path)
-                    || (touched(b, path) && (a.binary.contains(path) || b.binary.contains(path))))
+                    || (touched(b, path) && (binary(a, path) || binary(b, path))))
             {
                 gate!(
                     skip,
@@ -770,10 +777,11 @@ fn renamed_alike(a: &Side, b: &Side, src: &[u8], dst: &[u8]) -> bool {
         return false;
     }
     if dst == other.as_slice() {
-        // one place: libgit2 does not merge the content when both sides edited the file as they moved it
+        // one place: only when neither side changed the file as it moved it. With one edit libgit2 agrees with Git while
+        // the edit is a small part of the file (one line in eight), and does not take the two for one move when it is
+        // a large part (one line in four); with two edits it does not merge them
         let id = |side: &Side| side.added.get(dst).map(|(_, id)| *id);
-        let was = a.deleted.get(src).map(|(_, id)| *id);
-        return id(a) == id(b) || id(a) == was || id(b) == was;
+        return id(a) == id(b);
     }
     let exact = |side: &Side, to: &[u8]| matches!((side.deleted.get(src), side.added.get(to)), (Some((_, was)), Some((_, now))) if was == now);
     exact(a, dst) && exact(b, other) && !touched(b, dst) && !touched(a, other)
@@ -1031,7 +1039,7 @@ fn compute_inner(
         {
             return Ok(Err(refusal));
         }
-        match refuse_known_differences(&mine, &theirs_side, skip) {
+        match refuse_known_differences(repo, &mine, &theirs_side, skip) {
             Ok(found) => lifted = found,
             Err(refusal) => return Ok(Err(refusal)),
         }

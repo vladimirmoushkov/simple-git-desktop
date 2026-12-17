@@ -96,6 +96,45 @@ pub(super) fn clear_branch_state(git_dir: &Path) {
     }
 }
 
+/// What a person is told about finishing a switch that stopped: the files that were written already show as changes,
+/// so the app asks about them first.
+const FINISH: &str = "The files already written show as changes, so the dialog about uncommitted changes opens when \
+you switch again: choose \"Bring changes\" there to finish.";
+
+/// What Git says when it moves an autostash of a merge to the stash list.
+const AUTOSTASH_NOTICE: &str = "Autostash exists; creating a new stash entry. Your changes are safe in the stash. \
+You can run \"git stash pop\" or \"git stash drop\" at any time.";
+
+/// `clear_branch_state`, and what else Git's `remove_branch_state` does: a `MERGE_AUTOSTASH` (the stash a merge with
+/// `--autostash` made and could not apply again) goes into the stash list as `autostash`, as `git stash store` does,
+/// instead of staying for the next commit to apply to the wrong branch. The sentences Git prints are returned.
+pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
+    clear_branch_state(repo.path());
+    let file = repo.path().join("MERGE_AUTOSTASH");
+    let Some(id) = std::fs::read_to_string(&file).ok().and_then(|text| Oid::from_str(text.trim()).ok()) else {
+        return Vec::new();
+    };
+    // the stash commit must be there; what is not one is left as it is
+    if repo.find_commit(id).is_err() {
+        return Vec::new();
+    }
+    let Ok(who) = committer(git, repo) else { return Vec::new() };
+    let current = repo.find_reference("refs/stash").ok().and_then(|r| r.target());
+    // `git stash store` makes the log even where the setting would not
+    let log = repo.path().join("logs").join("refs").join("stash");
+    if let Some(folder) = log.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    if !log.exists() {
+        let _ = std::fs::write(&log, b"");
+    }
+    if identity::update_ref(repo, "refs/stash", id, current, &who, "autostash").is_err() {
+        return Vec::new();
+    }
+    let _ = std::fs::remove_file(&file);
+    vec![AUTOSTASH_NOTICE.to_string()]
+}
+
 // ------------------------------------------------------------------------------------------ reference-transaction
 
 /// `prepared` for one ref update. A hook that refuses stops the operation (and gets `aborted`).
@@ -322,7 +361,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         return Err(error);
     }
     ended(&mut hooks, "committed", &line);
-    clear_branch_state(repo.path());
+    leave_branch_state(git, &repo);
     let _ = hooks.run(
         "post-checkout",
         &[tip.to_string(), tip.to_string(), "1".into()],
@@ -899,7 +938,7 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
 fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, cancel: &Cancel) -> Result<()> {
     const OP: &str = "switch branches";
     let Some(tip) = head.commit() else {
-        clear_branch_state(repo.path());
+        leave_branch_state(git, repo);
         return Ok(());
     };
     let who = committer(git, repo)?;
@@ -915,7 +954,7 @@ fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, ca
         return Err(error);
     }
     ended(&mut hooks, "committed", &line);
-    clear_branch_state(repo.path());
+    leave_branch_state(git, repo);
     let _ = hooks.run(
         "post-checkout",
         &[tip.to_string(), tip.to_string(), "1".into()],
@@ -1070,7 +1109,7 @@ pub fn switch_branch_with_progress(
             format!(
                 "Some files already belong to '{name}', but the branch you are on ('{old_label}') and the saved \
                  index were not changed. Cause: {cause}. Fix that and switch again: the files that were written are \
-                 accepted when they hold what the branch says."
+                 accepted when they hold what the branch says. {FINISH}"
             ),
         )
     };
@@ -1121,7 +1160,7 @@ pub fn switch_branch_with_progress(
             OP,
             format!(
                 "The files and the index are now those of '{name}', but HEAD still names '{old_label}'. Cause: {cause}. \
-                 Switch again to finish."
+                 Switch again to finish. {FINISH}"
             ),
         )
     };
@@ -1137,7 +1176,8 @@ pub fn switch_branch_with_progress(
         return Err(stop(&mut hooks, moved_to(error.to_string())));
     }
     ended(&mut hooks, "committed", lines.last().expect("the HEAD line"));
-    clear_branch_state(&git_dir);
+    let mut kept_notices = applied.notices;
+    kept_notices.extend(leave_branch_state(git, &repo));
     let _ = hooks.run(
         "post-checkout",
         &[head.commit().unwrap_or(Oid::ZERO_SHA1).to_string(), target_id.to_string(), "1".into()],
@@ -1146,7 +1186,7 @@ pub fn switch_branch_with_progress(
         Strength::Reports,
         &Cancel::new(),
     );
-    Ok(applied.notices)
+    Ok(kept_notices)
 }
 
 // ----------------------------------------------------------------------------------- an interrupted rename

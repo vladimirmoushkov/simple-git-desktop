@@ -35,6 +35,7 @@ const MERGE: Wording = Wording {
     verb: "merge",
     keep_advice: "Please commit your changes or stash them before you merge.",
     move_advice: "Please move or remove them before you merge.",
+    during: "the branch was being brought up to date",
 };
 
 /// What is moved: the checked-out branch `branch`, from `head` to `target`, which descends from it.
@@ -128,6 +129,23 @@ fn finish(hooks: &mut HookSet, state: &str, lines: &[Vec<u8>]) {
     }
 }
 
+/// Git prints "Updating <old>..<new>" before it refuses for local changes or untracked files in the way; the line goes in
+/// front of that refusal (and of no other).
+fn with_updating(repo: &Repository, m: &Move<'_>, error: anyhow::Error) -> anyhow::Error {
+    let text = format!("{error:#}");
+    if !text.starts_with("error: ") || !text.contains(" would be overwritten by merge:") {
+        return error;
+    }
+    let short = |id: Oid| {
+        repo.find_object(id, None)
+            .and_then(|object| object.short_id())
+            .ok()
+            .and_then(|buffer| buffer.as_str().ok().map(str::to_string))
+            .unwrap_or_else(|| id.to_string()[..7].to_string())
+    };
+    git_error(format!("Updating {}..{}\n{text}", short(m.head), short(m.target)), 1)
+}
+
 /// Moves the branch, the index and the working folder. Returns the notices of files that could not be handled (named,
 /// left as they were).
 pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
@@ -186,29 +204,12 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     let changes: Vec<Change> = {
         let old_tree = repo.find_commit(m.head).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
         let new_tree = repo.find_commit(m.target).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
-        checkout_guards::changes(&repo, Some(&old_tree), &new_tree).map_err(|error| match unsupported(&error) {
-            Some(why) => unsupported_error(OP, why.requirement.clone()),
-            None => error,
-        })?
+        checkout_guards::changes_for(&repo, Some(&old_tree), &new_tree, OP)?
     };
-    // staged changes the move would replace, in Git's words for a merge
-    {
-        let index = repo.index().map_err(|e| native_write::fatal(&e))?;
-        let staged: Vec<String> = changes
-            .iter()
-            .filter(|change| {
-                let held = checkout_guards::exact_entry(&index, &change.path).map(|entry| (entry.id, entry.mode));
-                held != change.old && held != change.new
-            })
-            .map(|change| change.path.clone())
-            .collect();
-        if !staged.is_empty() {
-            return Err(checkout_guards::would_be_overwritten_with(&staged, MERGE.verb, MERGE.keep_advice));
-        }
-    }
     let request = MoveRequest { git, location, operation: OP, wording: MERGE, changes: &changes };
     // the proof, a first time before anything is announced or locked: a refusal here costs nothing
-    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)?;
+    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)
+        .map_err(|error| with_updating(&repo, m, error))?;
     cancel.check()?;
 
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
@@ -249,7 +250,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     } else {
         match worktree_guard::prove_move(&request, &txn.repo, &txn.index) {
             Ok(token) => token,
-            Err(error) => return Err(stop(&mut hooks, error)),
+            Err(error) => return Err(stop(&mut hooks, with_updating(&repo, m, error))),
         }
     };
     let git_dir = repo.path().to_path_buf();

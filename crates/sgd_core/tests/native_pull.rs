@@ -239,6 +239,17 @@ fn git_pull_stderr(clone: &Path) -> (bool, String) {
         .output()
         .expect("run git pull");
     let said = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    // Git prints "Updating <old>..<new>" on standard output, before it refuses for local changes or untracked files; piped,
+    // that line comes out later than the error. In the order Git means: in front of the refusal.
+    let out = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let said = match (out.lines().find(|line| line.starts_with("Updating ")), said.find("error: ")) {
+        (Some(updating), Some(at)) if !output.status.success() => {
+            let mut text = said.clone();
+            text.insert_str(at, &format!("{updating}\n"));
+            text
+        }
+        _ => said,
+    };
     (output.status.success(), said.trim().to_string())
 }
 
@@ -376,7 +387,7 @@ fn a_dirty_file_the_pull_would_overwrite_is_refused_in_git_s_words_and_nothing_c
     let ours = format!("{:#}", outcome.unwrap_err());
     assert!(said.contains(ours.trim()), "Git said\n{said}\nthe engine said\n{ours}");
     assert!(
-        ours.starts_with("error: Your local changes to the following files would be overwritten by merge:\n\ta.txt\n"),
+        ours.contains("error: Your local changes to the following files would be overwritten by merge:\n\ta.txt\n"),
         "{ours}"
     );
     assert_eq!(

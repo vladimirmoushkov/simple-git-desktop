@@ -447,6 +447,17 @@ fn git_pull(clone: &Path) -> (bool, String) {
         .output()
         .expect("run git pull");
     let said = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    // Git prints "Updating <old>..<new>" on standard output, before it refuses for local changes or untracked files; piped,
+    // that line comes out later than the error. In the order Git means: in front of the refusal.
+    let out = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let said = match (out.lines().find(|line| line.starts_with("Updating ")), said.find("error: ")) {
+        (Some(updating), Some(at)) if !output.status.success() => {
+            let mut text = said.clone();
+            text.insert_str(at, &format!("{updating}\n"));
+            text
+        }
+        _ => said,
+    };
     (output.status.success(), said.trim().to_string())
 }
 

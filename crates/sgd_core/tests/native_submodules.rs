@@ -570,6 +570,79 @@ fn update_moves_a_populated_submodule_and_the_one_inside_it_as_git_does() {
     drop(m.fixture);
 }
 
+/// The engine, with the places of Git for Windows (the hooks need its `sh`), and no system configuration file.
+fn native_with_shell() -> Git {
+    common::git_executable();
+    sgd_core::allow_unreviewed_submodule_writes(true);
+    let mut variables = vec![("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())];
+    for name in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Ok(value) = std::env::var(name) {
+            variables.push((name.to_string(), value));
+        }
+    }
+    common::native(variables)
+}
+
+/// Hooks in the submodule's own Git folder that write what they were called with, and (the reference transaction) what they
+/// read, into `hooklog` there.
+fn install_hook_log(git_dir: &Path) {
+    let log = text(&git_dir.join("hooklog"));
+    for hook in ["reference-transaction", "post-checkout", "post-index-change"] {
+        let cat = if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() };
+        let body = format!("#!/bin/sh\nprintf '%s %s\\n' '{hook}' \"$*\" >> '{log}'\n{cat}");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        std::fs::write(git_dir.join("hooks").join(hook), body).unwrap();
+    }
+}
+
+/// What the hooks logged, one entry per call with the lines it read. Git announces `prepared` for HEAD after the files and
+/// the index were written; this engine announces it before the first file, so that a hook that refuses leaves everything
+/// as it was (the one known move, on the owner's list: the event is put where Git has it, nothing else moves).
+fn hook_events(git_dir: &Path) -> Vec<String> {
+    let log = std::fs::read_to_string(git_dir.join("hooklog")).unwrap_or_default();
+    let mut events: Vec<String> = Vec::new();
+    for line in log.lines().map(str::trim) {
+        if line.starts_with("reference-transaction ") || line.starts_with("post-") {
+            events.push(line.to_string());
+        } else if let Some(last) = events.last_mut() {
+            last.push_str(&format!(" | {line}"));
+        }
+    }
+    // Git's checkout also announces and removes the pseudo reference AUTO_MERGE; the engine, which merges nothing, does not
+    events.retain(|event| !event.contains("AUTO_MERGE"));
+    let mut at = 0;
+    while at < events.len() {
+        let prepared = events[at].starts_with("reference-transaction prepared") && events[at].contains(" HEAD");
+        let later = events[at + 1..].iter().position(|event| event.starts_with("post-index-change"));
+        match (prepared, later) {
+            (true, Some(offset)) => {
+                let event = events.remove(at);
+                events.insert(at + offset + 1, event);
+            }
+            _ => at += 1,
+        }
+    }
+    events
+}
+
+#[test]
+fn update_runs_the_hooks_of_the_move_as_git_does() {
+    let m = moved("sm_update_hooks", false, |_| {});
+    let modules = |copy: &Path| copy.join(".git/modules/libs/lib");
+    for copy in [&m.oracle, &m.ours] {
+        install_hook_log(&modules(copy));
+    }
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native_with_shell();
+    git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the engine updates the submodule");
+    let (oracle, ours) = (hook_events(&modules(&m.oracle)), hook_events(&modules(&m.ours)));
+    assert!(oracle.iter().any(|event| event.starts_with("post-checkout ")), "Git ran no post-checkout: {oracle:?}");
+    assert_eq!(oracle, ours, "the hooks differ");
+    drop(m.fixture);
+}
+
 #[test]
 fn update_with_a_dirty_file_the_move_would_replace_is_refused_as_git_refuses() {
     let dirty = |copy: &Path| std::fs::write(copy.join("libs/lib/lib.txt"), "mine\n").unwrap();

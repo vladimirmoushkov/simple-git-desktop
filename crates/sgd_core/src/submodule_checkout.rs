@@ -153,12 +153,9 @@ pub(crate) fn check_out_detached(
     let lock = HeadLock::take(&repo, OP)?;
     owner.locked_head(&repo.path().join("HEAD.lock"))?;
     lock.verify(&head)?;
-    // Git shows the old value of HEAD as zeros when HEAD names a branch (a symbolic reference's log)
-    let old_for_hook = match &head {
-        HeadState::Detached(id) => Some(*id),
-        HeadState::Branch { .. } => None,
-    };
-    let line = transaction_line(old_for_hook, Some(target), "HEAD");
+    // Git's checkout updates HEAD without naming its old value, so the hooks read zeros there, detached or not (the
+    // reflog line has the real one)
+    let line = transaction_line(None, Some(target), "HEAD");
     if let Err(error) = announce(&mut hooks, "prepared", &line, cancel, Strength::Aborts) {
         let _ = announce(&mut hooks, "aborted", &line, &Cancel::new(), Strength::Reports);
         return Err(error);

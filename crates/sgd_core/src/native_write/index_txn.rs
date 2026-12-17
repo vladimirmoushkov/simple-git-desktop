@@ -1135,6 +1135,26 @@ mod smudge_tests {
         let _ = std::fs::remove_dir_all(&top);
     }
 
+    /// `ce_match_stat_basic` also compares the creation (change) time's whole second (`trust_ctime`): a racy entry whose
+    /// file has the same size and modification time but another creation second is left alone, with nothing read, even
+    /// though the content differs (Git for Windows, a file replaced by a copy that kept its times).
+    #[test]
+    fn a_racy_entry_whose_creation_second_differs_is_not_read() {
+        let (top, ahead) = racy_repository("smudge-ctime", &[("a.txt", "aaaa")]);
+        std::fs::write(top.join("a.txt"), "bbbb").unwrap();
+        set_time(&top.join("a.txt"), ahead);
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        let mut entry = txn.index.get_path(Path::new("a.txt"), 0).unwrap();
+        // the entry's creation second is long before the file's own
+        entry.ctime = git2::IndexTime::new(1_000_000, 0);
+        txn.index.add(&entry).unwrap();
+        assert_eq!(smudge(&mut txn), 0, "the stat data differ: Git returns before it reads the file");
+        assert_eq!(size_of(&txn, "a.txt"), 4, "the entry keeps its stat data");
+        // the same entry with the file's own creation second is read and smudged, as the test before this one shows
+        drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
     /// An edit must never turn into "clean": an entry whose blob is not in the object store is smudged all the same
     /// (Git only writes `sd_size = 0`), not left with its size because the index refused the replacement.
     #[test]

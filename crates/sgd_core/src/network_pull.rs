@@ -22,7 +22,7 @@ use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::{HeadState, moved};
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
-use crate::process::{git_error, unsupported, unsupported_error};
+use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
 use git2::{Oid, Repository, RepositoryState};
@@ -80,9 +80,14 @@ pub(crate) fn refuse_before_fetch(repo: &Repository) -> Result<()> {
 /// Git's `merge` stops at an unfinished cherry-pick, whether there is something to merge or not.
 pub(crate) fn refuse_cherry_pick(repo: &Repository) -> Result<()> {
     if repo.path().join("CHERRY_PICK_HEAD").exists() {
+        // the second line is advice (`advice.resolveConflict`)
+        let hints =
+            repo.config().ok().and_then(|config| config.get_bool("advice.resolveconflict").ok()).unwrap_or(true);
         return Err(git_error(
-            "fatal: You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).\nPlease, commit your changes before \
-             you merge.",
+            format!(
+                "fatal: You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).{}",
+                if hints { "\nPlease, commit your changes before you merge." } else { "" }
+            ),
             128,
         ));
     }
@@ -146,6 +151,47 @@ fn with_updating(repo: &Repository, m: &Move<'_>, error: anyhow::Error) -> anyho
     git_error(format!("Updating {}..{}\n{text}", short(m.head), short(m.target)), 1)
 }
 
+/// ORIG_HEAD, written as Git's merge writes it: announced to `reference-transaction` with no old value (also when the file
+/// exists), then compare-and-set. A failure or a panic tells the hook `aborted` (a hook told `prepared` is always told how
+/// it ended).
+fn write_orig_head(repo: &Repository, hooks: &mut HookSet, who: &Ident, head: Oid, cancel: &Cancel) -> Result<()> {
+    let before = repo.refname_to_id("ORIG_HEAD").ok();
+    let line = line_of(None, head, "ORIG_HEAD");
+    prepare(hooks, std::slice::from_ref(&line), cancel)?;
+    let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        native_write::failpoint("pull:orig-head")
+            .map_err(|e| git_error(format!("fatal: cannot write ORIG_HEAD: {e}"), 128))
+            .and_then(|()| {
+                identity::update_ref(repo, "ORIG_HEAD", head, before, who, "updating ORIG_HEAD")
+                    .map_err(|e| ref_error(OP, repo, "ORIG_HEAD", e))
+            })
+    }));
+    match wrote {
+        Ok(Ok(())) => {
+            finish(hooks, "committed", std::slice::from_ref(&line));
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            finish(hooks, "aborted", std::slice::from_ref(&line));
+            Err(error)
+        }
+        Err(panic) => {
+            finish(hooks, "aborted", std::slice::from_ref(&line));
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+/// A pull with nothing to bring: Git's merge still writes ORIG_HEAD (= HEAD) and announces it. A repository this engine
+/// cannot write to is left as it was: the pull is "up to date" as before.
+pub(crate) fn record_up_to_date(git: &Git, location: &RepositoryLocation, head: Oid, cancel: &Cancel) -> Result<()> {
+    let Ok(repo) = native_write::open_for_write(git, location, OP) else { return Ok(()) };
+    let who: Ident = identity::reflog_committer(git, &repo.config()?, None);
+    let mut hooks = HookSet::locate(git, &repo);
+    hooks.ensure_runnable(OP, &HOOKS)?;
+    write_orig_head(&repo, &mut hooks, &who, head, cancel)
+}
+
 /// Moves the branch, the index and the working folder. Returns the notices of files that could not be handled (named,
 /// left as they were).
 pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
@@ -155,7 +201,26 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     refuse_state(&repo)?;
     {
         let config = repo.config()?;
-        guards::refuse_valueless(&config, OP, &["merge.autostash", "submodule.recurse", "merge.verifysignatures"])?;
+        // `branch.<name>.mergeoptions` is what Git's merge reads; `--ff-only` of the command line overrides only `--ff` and
+        // `--no-ff`. Anything else (`--squash`, `--verify-signatures`, `--autostash`, ...) changes what the merge does
+        let options_key = format!("branch.{}.mergeoptions", m.branch);
+        guards::refuse_valueless(
+            &config,
+            OP,
+            &["merge.autostash", "submodule.recurse", "merge.verifysignatures", options_key.as_str()],
+        )?;
+        if let Ok(options) = config.get_string(&options_key)
+            && let Some(other) = options.split_whitespace().find(|word| !matches!(*word, "--ff" | "--no-ff"))
+        {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "{options_key} is '{}', and Git's merge would act on {other}, which this engine does not do; nothing was \
+                     changed beyond the fetch",
+                    options.trim()
+                ),
+            ));
+        }
         for (key, what) in [
             ("merge.autostash", "stash local changes before the merge and bring them back"),
             ("submodule.recurse", "update the submodules after the merge"),
@@ -185,22 +250,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
 
     // Git writes ORIG_HEAD when it has decided to fast-forward, before it looks at the files: a refusal for local changes,
     // untracked files or a locked index leaves it behind, and so does this engine
-    {
-        let before = repo.refname_to_id("ORIG_HEAD").ok();
-        let line = line_of(before, m.head, "ORIG_HEAD");
-        prepare(&mut hooks, std::slice::from_ref(&line), cancel)?;
-        let wrote = native_write::failpoint("pull:orig-head")
-            .map_err(|e| git_error(format!("fatal: cannot write ORIG_HEAD: {e}"), 128))
-            .and_then(|()| {
-                identity::update_ref(&repo, "ORIG_HEAD", m.head, before, &who, "updating ORIG_HEAD")
-                    .map_err(|e| ref_error(OP, &repo, "ORIG_HEAD", e))
-            });
-        if let Err(error) = wrote {
-            finish(&mut hooks, "aborted", std::slice::from_ref(&line));
-            return Err(error);
-        }
-        finish(&mut hooks, "committed", std::slice::from_ref(&line));
-    }
+    write_orig_head(&repo, &mut hooks, &who, m.head, cancel)?;
     let changes: Vec<Change> = {
         let old_tree = repo.find_commit(m.head).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
         let new_tree = repo.find_commit(m.target).and_then(|c| c.tree()).map_err(|e| native_write::fatal(&e))?;
@@ -276,16 +326,15 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             return Err(stop(&mut hooks, error));
         }
     };
-    let rewritten = match txn.commit_if_changed() {
-        Ok(rewritten) => rewritten,
+    match txn.commit_if_changed() {
+        Ok(_) => {}
         Err(error) => {
             return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
         }
     };
     worktree_writer::forget_record(&git_dir);
-    if rewritten {
-        let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
-    }
+    // Git rewrites the index in every fast-forward (also to a commit with the same tree), and tells the hook
+    let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
 
     // the branch, and HEAD's log with it; the files are the target's from here on
     let moved_to = |cause: String| -> anyhow::Error {

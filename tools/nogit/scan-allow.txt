@@ -44,6 +44,7 @@
 ^sgd_core/src/submodules\.rs$|^pub\ const\ SUBMODULE_STATUS_ARGUMENTS:\ \[&str;\ 4]\ =\ \["status",\ "--porcelain=v2",\ "-z",\ "--no-renames"];$
 ^sgd_workspace/src/workflow/cherry_pick_dialog\.rs$|^let\ mut\ parts:\ Vec<String>\ =\ vec!\["git"\.into\(\),\ "cherry-pick"\.into\(\)];$
 ^sgd_core/src/network_native\.rs$|^or:\\nhint:\\nhint:\ \\tgit\ rebase\\nhint:\\nhint:\ Disable\ this\ message\ with\ \\"git\ config\ advice\.diverging\ false\\"\\n"$
+# Lane D, network_policy.rs and transport.rs: "git" and "ssh" here are URL scheme names in a protocol table and in a scheme test (protocol.<name>.allow, an address without a host); nothing is launched, in either mode.
 ^sgd_core/src/network_policy\.rs$|^"http"\ \|\ "https"\ \|\ "git"\ \|\ "ssh"\ =>\ "always",$
 ^sgd_core/src/transport\.rs$|^if\ !matches!\(scheme\.to_ascii_lowercase\(\)\.as_str\(\),\ "http"\ \|\ "https"\ \|\ "git"\ \|\ "ssh"\ \|\ "git\+ssh"\ \|\ "ssh\+git"\)\ \{$
 ^sgd_core/src/native_write/guards\.rs$|^RepositoryState::Merge\ =>\ \("merging",\ "git\ merge\ --quit"\),$

@@ -630,42 +630,73 @@ fn an_unfinished_cherry_pick_stops_the_pull_even_when_up_to_date() {
     }
 }
 
-/// The hooks Git runs for a fast-forward run with the same arguments and the same standard input: `reference-transaction`
-/// for `ORIG_HEAD`, and for `HEAD` and the branch, `post-index-change` and `post-merge`.
+/// Hooks that log what they are given: `reference-transaction` with its standard input, `post-index-change` and `post-merge`.
+fn install_hook_log(clone: &Path) {
+    let log = text(&clone.join(".git").join("hooklog"));
+    for hook in ["reference-transaction", "post-index-change", "post-merge"] {
+        let cat = if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() };
+        let body = format!("#!/bin/sh\nprintf '%s %s\\n' '{hook}' \"$*\" >> '{log}'\n{cat}");
+        std::fs::write(clone.join(".git/hooks").join(hook), body).unwrap();
+    }
+}
+
+/// The hook events of a clone in the order they happened, each with the lines it read. Git also announces and removes the
+/// pseudo reference AUTO_MERGE; the engine, which merges nothing, does not. And Git's fetch announces the remote-tracking
+/// branch, which the built-in fetch does not yet (the fetch's hooks are a topic of their own).
+fn hook_events(clone: &Path) -> Vec<String> {
+    let log = std::fs::read_to_string(clone.join(".git/hooklog")).unwrap_or_default();
+    let mut events: Vec<String> = Vec::new();
+    for line in log.lines().map(str::trim) {
+        if line.starts_with("reference-transaction ") || line.starts_with("post-") {
+            events.push(line.to_string());
+        } else if let Some(last) = events.last_mut() {
+            last.push_str(&format!(" | {line}"));
+        }
+    }
+    events.retain(|event| !event.contains("AUTO_MERGE") && !event.contains("refs/remotes/"));
+    events
+}
+
+/// The one difference in order that is known (and on the owner's list): Git announces `prepared` for HEAD and the branch
+/// after the files and the index were written (after `post-index-change 1 0`); this engine announces it before the first
+/// file, so that a hook that refuses leaves everything as it was. The events are put in Git's order for that one event;
+/// nothing else moves, and nothing is sorted.
+fn in_git_order(mut events: Vec<String>) -> Vec<String> {
+    let mut at = 0;
+    while at < events.len() {
+        let prepared = events[at].starts_with("reference-transaction prepared") && events[at].contains(" HEAD | ");
+        let later = events[at + 1..]
+            .iter()
+            .take_while(|event| !event.starts_with("post-merge"))
+            .position(|event| event.starts_with("post-index-change 1 0"));
+        match (prepared, later) {
+            (true, Some(offset)) => {
+                let event = events.remove(at);
+                events.insert(at + offset + 1, event); // right after the index change, which moved up by one
+            }
+            _ => at += 1,
+        }
+    }
+    events
+}
+
+fn assert_same_hooks(name: &str, oracle: &Path, ours: &Path) {
+    assert_eq!(in_git_order(hook_events(oracle)), in_git_order(hook_events(ours)), "{name}: the hooks differ");
+}
+
+/// The hooks Git runs for a fast-forward run with the same arguments and the same standard input, in the same order
+/// (but for the one known move, `in_git_order`): `reference-transaction` for `ORIG_HEAD`, and for `HEAD` and the branch,
+/// `post-index-change` and `post-merge`.
 #[test]
 fn the_hooks_of_a_fast_forward_are_those_of_git() {
-    let install = |clone: &Path| {
-        let log = text(&clone.join(".git").join("hooklog"));
-        for hook in ["reference-transaction", "post-index-change", "post-merge"] {
-            let cat = if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() };
-            let body = format!("#!/bin/sh\nprintf '%s %s\\n' '{hook}' \"$*\" >> '{log}'\n{cat}");
-            std::fs::write(clone.join(".git/hooks").join(hook), body).unwrap();
-        }
-    };
-    let pair = pair("pull_ff_hooks", move_ahead, install);
+    let pair = pair("pull_ff_hooks", move_ahead, install_hook_log);
     let (worked, said) = git_pull_stderr(&pair.oracle);
     assert!(worked, "{said}");
     let (_, outcome) = engine_pull_with(native_with_shell(), &pair.ours);
     outcome.expect("the engine's pull");
-    let events = |clone: &Path| -> Vec<String> {
-        let log = std::fs::read_to_string(clone.join(".git/hooklog")).unwrap_or_default();
-        let mut events: Vec<String> = Vec::new();
-        for line in log.lines().map(str::trim) {
-            if line.starts_with("reference-transaction ") || line.starts_with("post-") {
-                events.push(line.to_string());
-            } else if let Some(last) = events.last_mut() {
-                last.push_str(&format!(" | {line}"));
-            }
-        }
-        // Git also announces and removes the pseudo reference AUTO_MERGE; the engine, which merges nothing, does not. And
-        // Git's fetch announces the remote-tracking branch, which the built-in fetch does not yet.
-        events.retain(|event| !event.contains("AUTO_MERGE") && !event.contains("refs/remotes/"));
-        events.sort();
-        events
-    };
-    assert_eq!(events(&pair.oracle), events(&pair.ours), "the hooks differ");
-    assert!(events(&pair.ours).iter().any(|e| e.starts_with("post-merge 0")));
-    assert!(events(&pair.ours).iter().any(|e| e.starts_with("post-index-change 1 0")));
+    assert_same_hooks("fast-forward", &pair.oracle, &pair.ours);
+    assert!(hook_events(&pair.ours).iter().any(|e| e.starts_with("post-merge 0")));
+    assert!(hook_events(&pair.ours).iter().any(|e| e.starts_with("post-index-change 1 0")));
     drop(pair.sandbox);
 }
 
@@ -801,4 +832,248 @@ fn a_pull_with_submodule_recurse_on_is_declined_by_name() {
 #[test]
 fn a_pull_in_a_sparse_checkout_is_declined_by_name() {
     declined("sparse", |clone| drop(run(clone, &["config", "core.sparseCheckout", "true"])), "sparse");
+}
+
+/// `branch.<name>.mergeoptions` is what Git's merge reads; `--ff-only` of the command line overrides only `--ff` and
+/// `--no-ff`. For each of the others Git does something other than the plain fast-forward (refuses, writes SQUASH_MSG and
+/// leaves the branch, stashes and conflicts), so the engine declines by name before it changes anything; for the two it
+/// overrides, both pull alike.
+#[test]
+fn branch_mergeoptions_are_declined_by_name_unless_the_command_line_overrides_them() {
+    // (name, the setting, whether the engine goes on, what Git does instead)
+    let cases: [(&str, &str, bool, fn(&Path, bool, &str) -> bool); 6] = [
+        ("ff", "--ff", true, |_, _, _| true),
+        ("noff", "--no-ff", true, |_, _, _| true),
+        ("squash", "--squash", false, |git, worked, server_head| {
+            worked && run(git, &["rev-parse", "HEAD"]).trim() != server_head && git.join(".git/SQUASH_MSG").exists()
+        }),
+        ("verify", "--verify-signatures", false, |git, worked, server_head| {
+            !worked && run(git, &["rev-parse", "HEAD"]).trim() != server_head
+        }),
+        ("autostash", "--autostash", false, |git, _, _| run(git, &["status", "--porcelain"]).contains("UU a.txt")),
+        ("two", "--no-ff --squash", false, |git, worked, server_head| {
+            worked && run(git, &["rev-parse", "HEAD"]).trim() != server_head && git.join(".git/SQUASH_MSG").exists()
+        }),
+    ];
+    for (name, setting, goes_on, git_does_otherwise) in cases {
+        let pair = pair(&format!("pull_mergeopts_{name}"), move_ahead, |clone| {
+            drop(run(clone, &["config", "branch.main.mergeoptions", setting]));
+            if name == "autostash" {
+                std::fs::write(clone.join("a.txt"), "local\n").unwrap(); // the pull changes it too
+            }
+        });
+        let server_head = run(&pair.server, &["rev-parse", "HEAD"]).trim().to_string();
+        let before =
+            (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
+        let (worked, said) = git_pull_stderr(&pair.oracle);
+        let (_, outcome) = engine_pull(&pair.ours);
+        if goes_on {
+            assert!(worked, "{name}: {said}");
+            outcome.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            assert_same_clones(name, &pair.oracle, &pair.ours);
+        } else {
+            assert!(git_does_otherwise(&pair.oracle, worked, &server_head), "{name}: Git did the plain pull: {said}");
+            let error = outcome.expect_err(name);
+            let engine_said = format!("{error:#}");
+            assert!(
+                sgd_core::unsupported(&error).is_some() && engine_said.contains("mergeoptions"),
+                "{name}: {engine_said}"
+            );
+            assert_eq!(
+                before,
+                (
+                    run(&pair.ours, &["rev-parse", "HEAD"]),
+                    files_of(&pair.ours),
+                    run(&pair.ours, &["ls-files", "--stage"])
+                ),
+                "{name}"
+            );
+            assert!(orig_head(&pair.ours).is_none(), "{name}: ORIG_HEAD");
+        }
+        drop(pair.sandbox);
+    }
+}
+
+/// A pull with nothing to bring: Git's merge still writes ORIG_HEAD (= HEAD) and announces it.
+#[test]
+fn an_up_to_date_pull_writes_orig_head_and_announces_it_as_git_does() {
+    let pair = pair("pull_uptodate_orig", |_, _| {}, install_hook_log);
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull_with(native_with_shell(), &pair.ours);
+    outcome.expect("the engine's pull");
+    assert!(orig_head(&pair.oracle).is_some(), "Git wrote no ORIG_HEAD");
+    assert_same_clones("up to date", &pair.oracle, &pair.ours);
+    assert_same_hooks("up to date", &pair.oracle, &pair.ours);
+    assert!(!hook_events(&pair.ours).is_empty());
+    drop(pair.sandbox);
+}
+
+/// A second pull: ORIG_HEAD exists, and Git announces its update with no old value.
+#[test]
+fn a_second_pull_announces_orig_head_as_git_does() {
+    let pair = pair("pull_second_orig", move_ahead, install_hook_log);
+    let again = |sandbox: &Sandbox, server: &Path| {
+        sandbox.write(server, "b.txt", "b\n");
+        sandbox.commit(server, "three");
+    };
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull_with(native_with_shell(), &pair.ours);
+    outcome.expect("the first pull");
+    again(&pair.sandbox, &pair.server);
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull_with(native_with_shell(), &pair.ours);
+    outcome.expect("the second pull");
+    assert_same_clones("second pull", &pair.oracle, &pair.ours);
+    assert_same_hooks("second pull", &pair.oracle, &pair.ours);
+    drop(pair.sandbox);
+}
+
+/// A fast-forward to a commit with the same tree: Git rewrites the index and tells `post-index-change`.
+#[test]
+fn a_fast_forward_to_a_commit_with_the_same_tree_runs_the_index_hook_as_git_does() {
+    let pair = pair(
+        "pull_same_tree",
+        |_, server| drop(run(server, &["commit", "--quiet", "--allow-empty", "-m", "same tree"])),
+        install_hook_log,
+    );
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull_with(native_with_shell(), &pair.ours);
+    outcome.expect("the engine's pull");
+    assert_same_clones("same tree", &pair.oracle, &pair.ours);
+    assert_same_hooks("same tree", &pair.oracle, &pair.ours);
+    assert!(hook_events(&pair.ours).iter().any(|e| e.starts_with("post-index-change 1 0")));
+    drop(pair.sandbox);
+}
+
+/// With `advice.resolveConflict=false` Git's cherry-pick refusal is one line.
+#[test]
+fn the_cherry_pick_refusal_leaves_out_its_advice_when_git_does() {
+    let pair = pair("pull_pick_no_advice", move_ahead, |clone| {
+        drop(run(clone, &["config", "advice.resolveConflict", "false"]));
+        let head = run(clone, &["rev-parse", "HEAD"]);
+        std::fs::write(clone.join(".git/CHERRY_PICK_HEAD"), head).unwrap();
+    });
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(!worked);
+    let (_, outcome) = engine_pull(&pair.ours);
+    let ours = format!("{:#}", outcome.unwrap_err());
+    assert!(said.ends_with(ours.trim()), "Git said\n{said}\nthe engine said\n{ours}");
+    assert!(!ours.contains("Please, commit"), "{ours}");
+    drop(pair.sandbox);
+}
+
+/// The upstream is a tag: the tag is merged, and FETCH_HEAD names it once.
+#[test]
+fn a_tag_as_the_upstream_is_fast_forwarded_to_and_written_once_to_fetch_head() {
+    let pair = pair(
+        "pull_tag_upstream",
+        |sandbox, server| {
+            move_ahead(sandbox, server);
+            run(server, &["tag", "v1"]);
+        },
+        |clone| drop(run(clone, &["config", "branch.main.merge", "refs/tags/v1"])),
+    );
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.unwrap_or_else(|error| panic!("{error:#}"));
+    assert_same_clones("tag upstream", &pair.oracle, &pair.ours);
+    let fetch_head = |clone: &Path| std::fs::read_to_string(clone.join(".git/FETCH_HEAD")).unwrap();
+    assert_eq!(fetch_head(&pair.oracle), fetch_head(&pair.ours));
+    drop(pair.sandbox);
+}
+
+/// A refspec that writes the checked-out branch: Git's pull passes --update-head-ok and goes on; the engine says so by
+/// name and changes nothing.
+#[test]
+fn a_fetch_that_would_write_the_checked_out_branch_is_declined_by_name_in_a_pull() {
+    let pair = pair("pull_update_head", move_ahead, |clone| {
+        drop(run(clone, &["config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main"]));
+    });
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "Git's pull went on: {said}");
+    let before =
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
+    let (_, outcome) = engine_pull(&pair.ours);
+    let error = outcome.expect_err("the engine's pull");
+    let said = format!("{error:#}");
+    assert!(sgd_core::unsupported(&error).is_some() && said.contains("checked out"), "{said}");
+    assert_eq!(
+        before,
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))
+    );
+    drop(pair.sandbox);
+}
+
+/// The branch moved while the fetch ran (another program, here a progress callback): Git goes on from "fetch updated the
+/// current branch head"; the engine declines by name instead of reporting "up to date" over files of the old commit.
+#[test]
+fn a_branch_moved_during_the_fetch_is_declined_by_name() {
+    let pair = pair("pull_moved_in_fetch", move_ahead, |clone| {
+        run(clone, &["checkout", "--quiet", "-b", "side"]);
+        std::fs::write(clone.join("side.txt"), "side\n").unwrap();
+        run(clone, &["add", "side.txt"]);
+        run(clone, &["commit", "--quiet", "-m", "side"]);
+        run(clone, &["checkout", "--quiet", "main"]);
+    });
+    let side = run(&pair.ours, &["rev-parse", "side"]).trim().to_string();
+    let git = native();
+    let location = git.open(&pair.ours).unwrap();
+    let moved = std::cell::Cell::new(false);
+    let ours = pair.ours.clone();
+    let callback = |_: sgd_core::Progress| {
+        if !moved.replace(true) {
+            // the branch only, as a program that ignores HEAD.lock would: files and index stay
+            run(&ours, &["update-ref", "refs/heads/main", &side]);
+        }
+    };
+    let outcome = git.pull_with_progress(&location, Some(&callback), &Cancel::new(), None);
+    assert!(moved.get(), "no progress was reported, the branch was not moved");
+    let error = outcome.expect_err("the engine's pull");
+    let said = format!("{error:#}");
+    assert!(sgd_core::unsupported(&error).is_some() && said.contains("moved while the fetch"), "{said}");
+    assert_eq!(run(&pair.ours, &["rev-parse", "main"]).trim(), side, "the engine moved the branch itself");
+    drop(pair.sandbox);
+}
+
+/// H3 of the review: an entry recorded in the same second as the index is "racily clean" for Git (seconds), though not for
+/// libgit2 (nanoseconds). Git smudges such an entry whose content differs when it writes the index, so the change stays
+/// visible; the engine's index write must do the same, or a later checkout overwrites the change unseen. Both clones are
+/// given the same stat state: `keep.txt` recorded at S+0.1 s, the index written at S+0.5 s, `keep.txt` saved with the same
+/// size at S+0.3 s, so both list it in `diff-files` before the pull.
+///
+/// Waits for the merge of nogit/proof (`IndexTxn::commit` smudging racy entries, with `smudge_racy` taking the engine's
+/// converter); run with `--ignored` to see it fail until then.
+#[test]
+#[ignore = "waits for nogit/proof's IndexTxn racy-entry smudge (review H3)"]
+fn a_racily_clean_entry_is_smudged_by_the_pull_as_git_smudges_it() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let set_time = |path: &Path, at: SystemTime| {
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(at).unwrap();
+    };
+    let whole = SystemTime::now() - Duration::from_secs(30);
+    let second = UNIX_EPOCH + Duration::from_secs(whole.duration_since(UNIX_EPOCH).unwrap().as_secs());
+    let at = |millis: u64| second + Duration::from_millis(millis);
+    let racy = |clone: &Path| {
+        set_time(&clone.join("keep.txt"), at(100));
+        run(clone, &["update-index", "--refresh"]);
+        set_time(&clone.join(".git/index"), at(500));
+        std::fs::write(clone.join("keep.txt"), "KEEP\n").unwrap(); // the same size as "keep\n"
+        set_time(&clone.join("keep.txt"), at(300));
+    };
+    let pair = pair("pull_racy", move_ahead, racy);
+    let changed = |clone: &Path| run(clone, &["diff-files", "--name-only"]);
+    assert_eq!(changed(&pair.oracle), changed(&pair.ours));
+    assert!(changed(&pair.ours).contains("keep.txt"), "the entry is not racy: {}", changed(&pair.ours));
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.expect("the engine's pull");
+    assert_same_clones("racy entry", &pair.oracle, &pair.ours);
+    assert!(run(&pair.ours, &["status", "--porcelain"]).contains("keep.txt"), "the change was lost");
+    drop(pair.sandbox);
 }

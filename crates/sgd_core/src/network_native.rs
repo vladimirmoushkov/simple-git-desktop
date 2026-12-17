@@ -291,7 +291,7 @@ impl<'a> Engine<'a> {
     }
 
     /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
-    fn decide_pull(&self) -> Result<Vec<String>> {
+    fn decide_pull(&self, tip_before: Option<Oid>) -> Result<Vec<String>> {
         let branch = current_branch(&self.repo);
         let heads = self.merge_heads();
         if heads.is_empty() {
@@ -340,9 +340,21 @@ impl<'a> Engine<'a> {
                 "a branch with no commit yet cannot be pulled by this engine".to_string(),
             ));
         };
+        if tip_before != Some(head) {
+            return Err(unsupported_error(
+                "pull".to_string(),
+                "the current branch was moved while the fetch ran, which Git reports as \"fetch updated the current branch \
+                 head\" and goes on from; this engine does not. Nothing was changed beyond the fetch"
+                    .to_string(),
+            ));
+        }
         let descends = |tip: Oid, base: Oid| tip == base || self.repo.graph_descendant_of(tip, base).unwrap_or(false);
         if descends(head, target) {
-            return Ok(Vec::new()); // Already up to date.
+            // Already up to date. Git's merge still writes ORIG_HEAD
+            if branch.is_some() {
+                crate::network_pull::record_up_to_date(self.git, self.location, head, self.cancel)?;
+            }
+            return Ok(Vec::new());
         }
         if descends(target, head) {
             // A fast-forward: the branch, the index and the working folder move to the fetched commit (see `network_pull`).
@@ -656,6 +668,17 @@ impl<'a> Engine<'a> {
     fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
         for (reference, path) in self.checked_out_branches() {
             if plan.updates.iter().any(|update| update.local == reference) {
+                if self.action.is_some() {
+                    // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
+                    return Err(unsupported_error(
+                        "pull".to_string(),
+                        format!(
+                            "the fetch would update '{reference}', the branch checked out at '{}', which Git's pull allows and \
+                             this engine does not; nothing was changed",
+                            path.display()
+                        ),
+                    ));
+                }
                 return Err(git_error(
                     format!("fatal: refusing to fetch into branch '{reference}' checked out at '{}'", path.display()),
                     128,
@@ -741,8 +764,15 @@ impl<'a> Engine<'a> {
         let url = url.trim_end_matches('/');
         let url = if url.len() > 5 { url.strip_suffix(".git").unwrap_or(url) } else { url };
         let mut lines: Vec<(bool, String)> = Vec::new();
+        let mut marked: Vec<&str> = Vec::new();
         for fetched in &plan.fetched {
-            let merges = merges.iter().any(|merge| merge == &fetched.source);
+            // a reference asked for twice (the upstream is a tag, and the tag was followed too) is marked for merge once:
+            // Git writes the merge line, and the followed tag after it as `not-for-merge`
+            let merges =
+                merges.iter().any(|merge| merge == &fetched.source) && !marked.contains(&fetched.source.as_str());
+            if merges {
+                marked.push(&fetched.source);
+            }
             let what = match fetched.source.as_str() {
                 name if name.starts_with("refs/heads/") => {
                     format!("branch '{}' of {url}", &name["refs/heads/".len()..])
@@ -1049,10 +1079,13 @@ impl Git {
         // what Git checks before it fetches
         crate::network_pull::refuse_before_fetch(&engine.repo)?;
         engine.action = Some(format!("pull{} --ff-only --no-rebase", if tracked { " --progress" } else { "" }));
+        // Git compares the branch before and after its fetch (a fetch into the checked-out branch, or another program
+        // moving it, is "fetch updated the current branch head"); this engine does not go on in that case
+        let tip_before = engine.repo.head().ok().and_then(|head| head.target());
         engine.fetch(None, profiles)?;
         let mut notes = engine.notices.take();
         cancel.check()?;
-        notes.extend(engine.decide_pull()?);
+        notes.extend(engine.decide_pull(tip_before)?);
         Ok(notes)
     }
 

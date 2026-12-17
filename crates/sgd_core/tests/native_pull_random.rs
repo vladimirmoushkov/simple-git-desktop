@@ -489,8 +489,42 @@ fn hook_events(clone: &Path) -> Vec<String> {
     // The fetch inside Git's pull announces the update of the remote-tracking branch as well; the built-in fetch does not
     // run `reference-transaction` yet (and Git's AUTO_MERGE, which a merge makes, is not made by a fast-forward here).
     events.retain(|event| !event.contains("refs/remotes/") && !event.contains("AUTO_MERGE"));
-    events.sort();
+    // in the order they happened, but for the one known move (see `native_pull.rs`, `in_git_order`): Git announces
+    // `prepared` for HEAD and the branch after the files and the index were written, this engine before the first file
+    let mut at = 0;
+    while at < events.len() {
+        let prepared = events[at].starts_with("reference-transaction prepared") && events[at].contains(" HEAD | ");
+        let later = events[at + 1..]
+            .iter()
+            .take_while(|event| !event.starts_with("post-merge"))
+            .position(|event| event.starts_with("post-index-change 1 0"));
+        match (prepared, later) {
+            (true, Some(offset)) => {
+                let event = events.remove(at);
+                events.insert(at + offset + 1, event); // right after the index change, which moved up by one
+            }
+            _ => at += 1,
+        }
+    }
     events
+}
+
+/// Gives the clone a stat state that does not depend on when it was made: every tracked file's time is a minute in the past
+/// (the same for all, to the nanosecond) and the index records it, so no entry is racily clean (the same second as the
+/// index) in either clone. Before this, the two clones of a seed differed in which entries were racy, and Git's refresh and
+/// its smudging made the comparison depend on timing (review M1).
+fn settle(clone: &Path) {
+    use std::time::{Duration, SystemTime};
+    let past = SystemTime::now() - Duration::from_secs(60);
+    for path in try_git(clone, &["ls-files"]).lines() {
+        let file = clone.join(path);
+        if file.is_file()
+            && let Ok(handle) = std::fs::OpenOptions::new().write(true).open(&file)
+        {
+            let _ = handle.set_modified(past);
+        }
+    }
+    let _ = run_with(&[], clone, &["update-index", "-q", "--refresh"]);
 }
 
 /// The repository as a pull may change it: HEAD, the branches, ORIG_HEAD, the index, the files, the logs of HEAD and the branch.
@@ -531,6 +565,16 @@ fn one(
     for clone in [&oracle, &ours] {
         local_state(clone, state, case);
         install_hooks(clone);
+    }
+    // the clones must start alike: the files Git sees as changed before the pull (printed, and a violation when they differ)
+    let changed = |clone: &Path| try_git(clone, &["diff-files", "--name-only"]);
+    let (changed_oracle, changed_ours) = (changed(&oracle), changed(&ours));
+    println!("diff-files before the pull, {label}: oracle {changed_oracle:?}, ours {changed_ours:?}");
+    if changed_oracle != changed_ours {
+        violations.push(format!(
+            "{label}: the clones differ before the pull: diff-files {changed_oracle:?} | {changed_ours:?}"
+        ));
+        return;
     }
     // the state before the pull, for the engine's refusals (the fetch changes only references of the remote)
     let before = repository_state(&ours, true);
@@ -686,6 +730,7 @@ fn the_fast_forward_equals_git_for_random_repositories_and_local_states() {
                     &sandbox.root,
                     &["clone", "--quiet", "--no-hardlinks", &text(&case.server), &text(&clone)],
                 );
+                settle(&clone);
             }
         }
         advance(&mut case);

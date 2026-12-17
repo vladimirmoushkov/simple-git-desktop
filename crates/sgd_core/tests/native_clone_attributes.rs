@@ -13,7 +13,7 @@ fn native() -> Git {
     common::git_executable();
     let empty = std::env::temp_dir().join(format!("simplegit-cloneattr-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    Git::native(vec![
+    common::native(vec![
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])
@@ -55,7 +55,7 @@ fn remote_with_attributes(sandbox: &Sandbox) -> PathBuf {
     run(&seed, &["add", ".gitattributes"]);
     run(&seed, &["commit", "--quiet", "-m", "attributes"]);
     run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
-    run(&seed, &["push", "--quiet", "--no-verify", "origin", "main"]);
+    run(&seed, &["push", "--quiet", "origin", "main"]);
     remote
 }
 
@@ -131,7 +131,7 @@ fn a_clone_without_such_attributes_has_no_notice() {
     sandbox.write(&seed, "a.txt", "a\n");
     sandbox.commit(&seed, "one");
     run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
-    run(&seed, &["push", "--quiet", "--no-verify", "origin", "main"]);
+    run(&seed, &["push", "--quiet", "origin", "main"]);
     let git = native();
     let ours = sandbox.path(&["engine"]);
     let (_, notes) = git.clone_repository_noticing(&path_text(&remote), &ours, None, &Cancel::new(), None).unwrap();
@@ -162,7 +162,7 @@ fn paths_that_collide_in_capitals_are_named() {
     }
     run(&seed, &["commit", "--quiet", "-m", "collide", "--no-verify"]);
     run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
-    run(&seed, &["push", "--quiet", "--no-verify", "origin", "main"]);
+    run(&seed, &["push", "--quiet", "origin", "main"]);
     let outside = sandbox.write(&sandbox.root, "outside.txt", "mine\n");
     let ours = sandbox.path(&["engine"]);
     let (_, notes) =

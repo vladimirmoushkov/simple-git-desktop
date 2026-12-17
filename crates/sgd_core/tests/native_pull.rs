@@ -19,7 +19,7 @@ fn native() -> Git {
     common::git_executable();
     let empty = std::env::temp_dir().join(format!("simplegit-pull-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    Git::native(vec![
+    common::native(vec![
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])
@@ -262,7 +262,7 @@ fn native_with_shell() -> Git {
             variables.push((name.to_string(), value));
         }
     }
-    Git::native(variables)
+    common::native(variables)
 }
 
 fn engine_pull(ours: &Path) -> (Git, anyhow::Result<()>) {

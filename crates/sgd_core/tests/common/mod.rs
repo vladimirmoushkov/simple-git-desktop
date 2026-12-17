@@ -16,9 +16,10 @@ struct Environment {
     git: PathBuf,
 }
 
-/// C#: `TestEnvironment.Initialize` (a module initializer). HOME and XDG_CONFIG_HOME point into a private temporary
-/// folder before Git or libgit2 is first used, so the user's global configuration never takes part. System
-/// configuration is left as installed: the in-process routes must match Git under the configuration users have.
+/// C#: `TestEnvironment.Initialize` (a module initializer). HOME, USERPROFILE and XDG_CONFIG_HOME point into a private
+/// temporary folder before Git or libgit2 is first used, and the runner's `GIT_CONFIG_*` variables are dropped, so the
+/// user's global configuration never takes part. The system configuration is off for every Git process the helpers start
+/// and for every engine made with [`native`] (a test about the system file names its own, see there).
 ///
 /// This is the only place a test may change the process environment (docs/RUST.md, "Tests"). It runs once, before
 /// any test of the binary starts Git: every test enters through `git()` or `Sandbox::new`, which wait for it.
@@ -49,6 +50,21 @@ fn environment() -> &'static Environment {
             std::env::set_var("HOME", &home);
             std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
             std::env::set_var("GIT_TERMINAL_PROMPT", "0");
+            // The user's folder is the test home for everything that asks (Windows: USERPROFILE too), and no variable of
+            // the runner names another configuration. The system file is switched off per Git process (`run_process`) and
+            // per engine (`native`), not here: an engine reads the process's variables after its own, and a command-route
+            // `Git` declines when `GIT_CONFIG_NOSYSTEM` is set at all.
+            std::env::set_var("USERPROFILE", &home);
+            for name in [
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+            ] {
+                std::env::remove_var(name);
+            }
         }
         let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
             Some(chosen) => PathBuf::from(chosen),
@@ -91,6 +107,33 @@ pub fn git() -> Git {
     // once on every system (C#: `ConfirmLocationsAsync`).
     git.locations().confirmed();
     git
+}
+
+static SYSTEM_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on the helpers' Git reads the installed system configuration, as the command route does. For a test that
+/// compares the command route's own Git with what the helpers prepare or read (its clone, its untracked cache): both
+/// must see one configuration. A switch of this test binary, never an environment variable.
+pub fn keep_system_config() {
+    SYSTEM_CONFIG.store(true, Ordering::Relaxed);
+}
+
+/// An engine with the test's private configuration: the process's variables are the test home's (`HOME`, `USERPROFILE`,
+/// `XDG_CONFIG_HOME`, no `GIT_CONFIG_GLOBAL`), and the system file is off (`GIT_CONFIG_NOSYSTEM=1`), as for every Git the
+/// helpers start. A test that names a system file or a fake install root (`GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
+/// `ProgramFiles`, `LOCALAPPDATA`) keeps what it names. Never `Git::native` in a test about anything else.
+pub fn native(variables: impl IntoIterator<Item = (String, String)>) -> Git {
+    environment();
+    let mut variables: Vec<(String, String)> = variables.into_iter().collect();
+    let names_a_system_file = variables.iter().any(|(name, _)| {
+        ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "ProgramFiles", "LOCALAPPDATA"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+    });
+    if !names_a_system_file {
+        variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
+    }
+    Git::native(variables)
 }
 
 /// A temporary folder for one test, deleted when dropped (C#: `Sandbox`).
@@ -232,6 +275,9 @@ fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)]
         .args(args)
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // no system file (Git for Windows' `etc\gitconfig` brings `filter.lfs`, `core.autocrlf=true` and the hooks of Git LFS):
+        // the same private configuration as the engines of [`native`]; a test may name a system file in `variables`
+        .env("GIT_CONFIG_NOSYSTEM", if SYSTEM_CONFIG.load(Ordering::Relaxed) { "0" } else { "1" })
         // the test's own global configuration is `HOME/.gitconfig`; a variable of the person who runs the tests must not
         // point Git at another file (and hide the one the tests write)
         .env_remove("GIT_CONFIG_GLOBAL");

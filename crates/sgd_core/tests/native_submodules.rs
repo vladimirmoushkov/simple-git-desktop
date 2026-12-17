@@ -22,7 +22,7 @@ fn native() -> Git {
     sgd_core::allow_unreviewed_submodule_writes(true);
     let empty = std::env::temp_dir().join(format!("simplegit-submodules-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    Git::native(vec![
+    common::native(vec![
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])

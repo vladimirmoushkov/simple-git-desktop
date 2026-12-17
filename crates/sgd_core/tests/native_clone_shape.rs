@@ -12,7 +12,7 @@ const NO_SYSTEM: [(&str, &str); 1] = [("GIT_CONFIG_NOSYSTEM", "1")];
 
 fn native() -> Git {
     common::git_executable();
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 fn text(path: &Path) -> String {

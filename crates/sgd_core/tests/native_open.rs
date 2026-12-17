@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 /// Two paths name the same place (long or short names, case on Windows, either slash).
@@ -211,7 +211,7 @@ fn git_ceiling_directories_stop_the_search_like_git() {
     sandbox.commit(&repo, "first");
     let sub = repo.join("sub");
     let ceiling = repo.to_str().unwrap().to_string();
-    let git = Git::native([("GIT_CEILING_DIRECTORIES".to_string(), ceiling.clone())]);
+    let git = common::native([("GIT_CEILING_DIRECTORIES".to_string(), ceiling.clone())]);
     // Git must not climb into the ceiling folder itself, so the subfolder finds nothing.
     assert!(oracle(&[("GIT_CEILING_DIRECTORIES", &ceiling)], &sub).is_none());
     let error = git.open(&sub).unwrap_err();
@@ -222,7 +222,7 @@ fn git_ceiling_directories_stop_the_search_like_git() {
     assert_eq!(expected.is_some(), location.is_ok(), "{location:?}");
     // A ceiling above the checkout changes nothing.
     let above = sandbox.root.to_str().unwrap().to_string();
-    let git = Git::native([("GIT_CEILING_DIRECTORIES".to_string(), above.clone())]);
+    let git = common::native([("GIT_CEILING_DIRECTORIES".to_string(), above.clone())]);
     let expected = oracle(&[("GIT_CEILING_DIRECTORIES", &above)], &sub).expect("Git finds it");
     assert_same_as_git(&git.open(&sub).unwrap(), &expected, "ceiling above");
 }

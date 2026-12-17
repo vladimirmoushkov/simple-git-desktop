@@ -16,7 +16,7 @@ fn engine() -> Git {
     common::git_executable();
     let empty = std::env::temp_dir().join(format!("simplegit-fetchdiff-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    Git::native(vec![
+    common::native(vec![
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])

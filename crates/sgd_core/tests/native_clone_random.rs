@@ -41,7 +41,7 @@ fn native() -> Git {
     common::git_executable();
     let empty = std::env::temp_dir().join(format!("simplegit-cloneraw-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    Git::native(vec![
+    common::native(vec![
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])
@@ -193,7 +193,7 @@ fn make(sandbox: &Sandbox, seed: u64) -> Case {
     }
     run(&work, &["commit", "--quiet", "--allow-empty", "-m", "attributes"]);
     run(&work, &["remote", "add", "origin", &text(&remote)]);
-    run(&work, &["push", "--quiet", "--no-verify", "origin", "main"]);
+    run(&work, &["push", "--quiet", "origin", "main"]);
     Case { remote, paths }
 }
 

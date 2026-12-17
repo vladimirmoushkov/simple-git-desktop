@@ -17,7 +17,7 @@ fn native() -> Git {
     common::git_executable();
     let empty = std::env::temp_dir().join(format!("simplegit-workerpanic-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    Git::native(vec![
+    common::native(vec![
         ("ProgramFiles".to_string(), empty.display().to_string()),
         ("LOCALAPPDATA".to_string(), empty.display().to_string()),
     ])
@@ -67,7 +67,7 @@ fn a_panicking_helper_leaves_no_file_unconverted_and_refused_settings_are_named(
     run(&work, &["add", ".gitattributes"]);
     run(&work, &["commit", "--quiet", "-m", "attributes"]);
     run(&work, &["remote", "add", "origin", &text(&remote)]);
-    run(&work, &["push", "--quiet", "--no-verify", "origin", "main"]);
+    run(&work, &["push", "--quiet", "origin", "main"]);
 
     let home = PathBuf::from(std::env::var_os("HOME").expect("the test home"));
     let original = std::fs::read_to_string(home.join(".gitconfig")).unwrap();

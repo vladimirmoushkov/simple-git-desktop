@@ -54,7 +54,7 @@ fn native() -> Git {
             variables.push((name.to_string(), value));
         }
     }
-    Git::native(variables)
+    common::native(variables)
 }
 
 fn text(path: &Path) -> String {

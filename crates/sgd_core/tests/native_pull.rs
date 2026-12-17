@@ -1077,3 +1077,32 @@ fn a_racily_clean_entry_is_smudged_by_the_pull_as_git_smudges_it() {
     assert!(run(&pair.ours, &["status", "--porcelain"]).contains("keep.txt"), "the change was lost");
     drop(pair.sandbox);
 }
+
+/// A panic while ORIG_HEAD is written (a thread that dies): the hook that was told `prepared` is told `aborted`, and the
+/// repository is as the fetch left it (review I3).
+#[test]
+fn a_panic_while_orig_head_is_written_tells_the_hook_aborted() {
+    let pair = pair("pull_orig_panic", move_ahead, install_hook_log);
+    let git = native_with_shell();
+    let location = git.open(&pair.ours).unwrap();
+    let before =
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]));
+    sgd_core::native_write::set_failpoint(Some(Box::new(|name| (name == "pull:orig-head").then_some(true))));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        git.pull_with_progress(&location, None, &Cancel::new(), None)
+    }));
+    sgd_core::native_write::set_failpoint(None);
+    assert!(outcome.is_err(), "the panic was swallowed");
+    let events = hook_events(&pair.ours);
+    let orig: Vec<&String> = events.iter().filter(|event| event.contains("ORIG_HEAD")).collect();
+    assert_eq!(orig.len(), 2, "{events:#?}");
+    assert!(orig[0].starts_with("reference-transaction prepared"), "{events:#?}");
+    assert!(orig[1].starts_with("reference-transaction aborted"), "{events:#?}");
+    assert_eq!(
+        before,
+        (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))
+    );
+    assert!(orig_head(&pair.ours).is_none());
+    no_leftovers("panic", &pair.ours);
+    drop(pair.sandbox);
+}

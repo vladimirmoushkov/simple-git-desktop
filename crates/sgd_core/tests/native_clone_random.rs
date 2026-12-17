@@ -178,7 +178,19 @@ fn make(sandbox: &Sandbox, seed: u64) -> Case {
         sandbox.write_bytes(&work, &path, &bytes);
         paths.push(path);
     }
+    // a link to the first file where links can be made (not on this Windows machine: the code is for the other systems)
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&paths[0], work.join("link0")).unwrap();
+        paths.push("link0".to_string());
+    }
     sandbox.commit(&work, "files");
+    // executable bits on every third file, in the commit (`update-index` after the add, so that a file system that keeps
+    // modes does not undo them): the clone must write what Git writes, and `ls-files --stage` is compared
+    for path in paths.iter().step_by(3) {
+        run(&work, &["update-index", "--chmod=+x", "--", path]);
+    }
+    run(&work, &["commit", "--quiet", "--amend", "--no-edit"]);
     for (file, count) in [(".gitattributes", 2 + rng.below(4)), ("sub/.gitattributes", rng.below(3))] {
         if count == 0 {
             continue;

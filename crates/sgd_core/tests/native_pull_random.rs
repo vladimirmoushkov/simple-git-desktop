@@ -17,7 +17,7 @@
 //! - on a refusal that Git makes as well, the words are Git's, and the repository is exactly as it was before the pull
 //!   (apart from the fetch and `ORIG_HEAD`, which Git leaves behind when it refuses and the engine leaves the same).
 //!
-//! `SGD_RANDOM_SEEDS` (default 9) is the number of seeds, three local states each. A violation is printed with its seed.
+//! `SGD_RANDOM_SEEDS` (default 9) is the last seed, `SGD_RANDOM_FIRST` (default 1) the first; three local states each. A violation is printed with its seed.
 
 mod common;
 
@@ -551,6 +551,28 @@ struct Tally {
     declined: BTreeMap<String, usize>,
 }
 
+/// Whether two `status --porcelain` outputs differ only in ` M` lines of files whose conversion does not round-trip (the
+/// working file does not clean to the blob of the index). For those Git itself answers by the clock: it smudges a racily
+/// clean entry (the entry's second is the index's) and shows ` M`, or finds the stat data matching and shows nothing, and
+/// the two clones are pulled some seconds apart. The racy rule itself is the deterministic Git-twin test of `native_pull.rs`
+/// (`a_racily_clean_entry_is_smudged_by_the_pull_as_git_smudges_it`).
+fn only_timing_dependent(oracle: &Path, ours: &Path, x: &str, y: &str) -> bool {
+    let differing: Vec<&str> = x
+        .lines()
+        .filter(|line| !y.lines().any(|o| o == *line))
+        .chain(y.lines().filter(|l| !x.lines().any(|o| o == *l)))
+        .collect();
+    differing.iter().all(|line| {
+        let Some(path) = line.strip_prefix(" M ") else { return false };
+        let blob = try_git(ours, &["ls-files", "--stage", "--", path]);
+        let id = blob.split_whitespace().nth(1).unwrap_or("").to_string();
+        let same_index =
+            try_git(oracle, &["ls-files", "--stage", "--", path]).split_whitespace().nth(1) == Some(id.as_str());
+        let cleaned = try_git(ours, &["hash-object", "--path", path, "--", path]);
+        same_index && cleaned.trim() != id
+    })
+}
+
 fn one(
     (label, key): (&str, &str),
     case: &Case,
@@ -606,6 +628,8 @@ fn one(
                     }
                 }
             }
+            // the hooks first: the `git status` below may write the index again and run `post-index-change`
+            let hooks = (hook_events(&oracle), hook_events(&ours));
             for (what, args) in [
                 ("ls-files --stage", &["ls-files", "--stage"][..]),
                 ("status --porcelain", &["status", "--porcelain"][..]),
@@ -614,6 +638,9 @@ fn one(
                 ("ORIG_HEAD", &["rev-parse", "--verify", "-q", "ORIG_HEAD"][..]),
             ] {
                 let (x, y) = (try_git(&oracle, args), try_git(&ours, args));
+                if what == "status --porcelain" && x != y && only_timing_dependent(&oracle, &ours, &x, &y) {
+                    continue;
+                }
                 if x != y {
                     let mut more = String::new();
                     if what == "status --porcelain" {
@@ -621,7 +648,8 @@ fn one(
                         for line in y.lines().filter(|line| !x.lines().any(|other| other == *line)) {
                             let path = line.get(3..).unwrap_or("");
                             more.push_str(&format!(
-                                "\n{path}: git entry {} | engine entry {} | file {:?}",
+                                "\n{path}: attributes {:?} | git entry {} | engine entry {} | file {:?}",
+                                try_git(&ours, &["check-attr", "-a", "--", path]).replace('\n', "; "),
                                 try_git(&oracle, &["ls-files", "--debug", "--", path]).replace('\n', " "),
                                 try_git(&ours, &["ls-files", "--debug", "--", path]).replace('\n', " "),
                                 std::fs::metadata(ours.join(path)).map(|m| (m.len(), m.modified().ok()))
@@ -638,7 +666,7 @@ fn one(
                         .push(format!("{label}: the reflog of {name} differs:\n--- git\n{x:?}\n--- engine\n{y:?}"));
                 }
             }
-            let (x, y) = (hook_events(&oracle), hook_events(&ours));
+            let (x, y) = hooks;
             if x != y {
                 violations.push(format!("{label}: the hooks differ:\n--- git\n{x:#?}\n--- engine\n{y:#?}"));
             }
@@ -717,7 +745,9 @@ fn the_fast_forward_equals_git_for_random_repositories_and_local_states() {
     let mut violations = Vec::new();
     let mut tally = Tally::default();
     let mut cases = 0;
-    for seed in 1..=seeds {
+    // `SGD_RANDOM_FIRST` starts at a later seed (to look at one that failed)
+    let first: u64 = std::env::var("SGD_RANDOM_FIRST").ok().and_then(|text| text.parse().ok()).unwrap_or(1);
+    for seed in first..=seeds {
         let (name, extra) = SETTINGS[(seed as usize - 1) % SETTINGS.len()];
         set_global(&original, extra);
         let mut case = make(&sandbox, seed);

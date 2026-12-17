@@ -315,8 +315,6 @@ fn entries_hash(index: &git2::Index) -> Option<Oid> {
 /// The marker of a registration whose folder is gone (a removal that stopped after the folder was deleted): the
 /// registration's own name, HEAD and index must still be what the marker says. The folder's name is not compared.
 fn marker_matches_missing_folder(ctx: &crate::native_worktrees::Context, admin: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(admin.join(MARKER)) else { return false };
-    let name = admin.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
     let head = match std::fs::read_to_string(admin.join("HEAD")) {
         Ok(head) => match head.trim().strip_prefix("ref: ") {
             Some(reference) => match ctx.repo.find_reference(reference).ok().and_then(|r| r.target()) {
@@ -327,6 +325,15 @@ fn marker_matches_missing_folder(ctx: &crate::native_worktrees::Context, admin: 
         },
         Err(_) => return false,
     };
+    marker_matches_gone(admin, &head)
+}
+
+/// [`marker_matches_missing_folder`] with HEAD's id already read (the id, or any text of zeros or "unborn" for a branch
+/// that has no commit): what the worktree list calls for each Missing row, on its worker.
+pub(crate) fn marker_matches_gone(admin: &Path, head_id: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(admin.join(MARKER)) else { return false };
+    let name = admin.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let head = if head_id.chars().all(|c| c == '0') { "unborn" } else { head_id };
     let index = match git2::Index::open(&admin.join("index")) {
         Ok(index) => index,
         Err(_) if !admin.join("index").exists() => match git2::Index::new() {
@@ -423,7 +430,7 @@ fn is_overwrite_refusal(error: &anyhow::Error) -> bool {
 
 fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool) -> Result<()> {
     let resolved = native_write::resolved_folder(folder);
-    let identity = identity_of(&resolved);
+    let identity = identity_of(&resolved)?;
     // The worktree's own handle and index. No `index.lock` is taken: the worktree goes away, a lock left by a crash
     // would block the next removal, and the writer looks at every file once more before it removes it.
     let repo = Repository::open(&resolved).map_err(|e| native_write::fatal(&e))?;
@@ -553,16 +560,22 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     finish_folder(&resolved, &identity)
 }
 
-/// What a folder is, without following a link: its kind and the time it was made, so that another folder (a junction
-/// or a folder that took its place) is told from it.
-struct Identity(Option<std::time::SystemTime>);
+/// What a folder is, without following a link: the volume and the file id the system gives it (`FILE_ID_INFO` on
+/// Windows, device and inode elsewhere), so that another folder (a junction or a folder that took its place, a copy
+/// that carries the same times) is told from it.
+struct Identity(String);
 
-fn identity_of(folder: &Path) -> Identity {
-    Identity(std::fs::symlink_metadata(folder).ok().and_then(|meta| meta.created().ok()))
+fn identity_of(folder: &Path) -> Result<Identity> {
+    native_write::lock_owner::file_identity(folder).map(Identity).ok_or_else(|| {
+        nothing_changed(format!(
+            "the identity of the folder '{}' could not be read, so it could not be told from another one",
+            folder.display()
+        ))
+    })
 }
 
 fn is_same_folder(folder: &Path, identity: &Identity) -> bool {
-    see(folder) == Kind::Dir && identity_of(folder).0 == identity.0
+    see(folder) == Kind::Dir && native_write::lock_owner::file_identity(folder).as_deref() == Some(identity.0.as_str())
 }
 
 fn replaced_folder() -> anyhow::Error {
@@ -770,7 +783,7 @@ fn finish_folder(folder: &Path, identity: &Identity) -> Result<()> {
 /// the last file to go, so that a stop leaves a worktree that is still registered and can be removed again.
 fn remove_everything(folder: &Path) -> Result<()> {
     let resolved = native_write::resolved_folder(folder);
-    let identity = identity_of(&resolved);
+    let identity = identity_of(&resolved)?;
     let entries = std::fs::read_dir(&resolved)
         .map_err(|e| nothing_changed(format!("failed to delete '{}': {}", folder.display(), clean_os(&e))))?;
     step("worktree-remove:contents", false)?;

@@ -175,6 +175,9 @@ impl Git {
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
             }
+            if self.is_native() {
+                return crate::native_stash_apply::apply(self, location, stash, drop, cancel);
+            }
             self.verify_stash(&directory, stash)?;
             if !self.unmerged_paths(&directory)?.is_empty() {
                 return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));

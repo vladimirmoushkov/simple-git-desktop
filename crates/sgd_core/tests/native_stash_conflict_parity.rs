@@ -218,33 +218,61 @@ fn first(side: &Path) -> StashEntry {
     native().stashes(&location(side)).unwrap().remove(0)
 }
 
+/// What a case must end in.
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    /// Git applies it, and so does the built-in engine, to the same files, index and stash list.
+    Applied,
+    /// Git refuses, and the built-in engine refuses in the same words, changing nothing either.
+    Refused,
+    /// Git applies it; the built-in engine refuses by name and changes nothing (a gap that is written down here, never
+    /// counted as a pass of the apply).
+    NotYet,
+    /// Git refuses and, as a side effect of the refusal, unstages what the person had staged elsewhere (its index ends
+    /// with HEAD's entries there). The built-in engine refuses in the same words and leaves the index as it was: a
+    /// difference on purpose, written down here and in the report.
+    SaferRefusal,
+}
+
+fn staged_edit(d: &Path) {
+    write(d, "b.txt", "BEE\n");
+    git_ok(d, &["add", "b.txt"]);
+}
+
 #[test]
-#[ignore = "apply is not native yet: it needs the merge writer (3-way merge into the working folder, conflict markers, AUTO_MERGE, `apply --cached`), which is not connected; see the boundary report"]
 fn applying_a_stash_matches_the_command_route() {
-    let cases: Vec<(&str, Setup, Setup, bool, bool)> = vec![
-        ("clean apply", b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)), b(|_| {}), false, false),
+    let cases: Vec<(&str, Setup, Setup, bool, Ends)> = vec![
+        (
+            "clean apply",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
+            b(|_| {}),
+            false,
+            Ends::Applied,
+        ),
         (
             "clean apply and drop",
             b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
             b(|_| {}),
             true,
-            false,
+            Ends::Applied,
         ),
+        ("staged state comes back", b(|d| stashed(d, &staged_edit, false)), b(|_| {}), false, Ends::Applied),
         (
-            "staged state comes back",
+            "staged and unstaged edits of one file",
             b(|d| {
                 stashed(
                     d,
                     &|d| {
-                        write(d, "b.txt", "BEE\n");
-                        git_ok(d, &["add", "b.txt"]);
+                        write(d, "a.txt", "ONE\ntwo\nthree\n");
+                        git_ok(d, &["add", "a.txt"]);
+                        write(d, "a.txt", "ONE\ntwo\nTHREE\n");
                     },
                     false,
                 )
             }),
             b(|_| {}),
-            false,
-            false,
+            true,
+            Ends::Applied,
         ),
         (
             "with untracked files",
@@ -253,6 +281,7 @@ fn applying_a_stash_matches_the_command_route() {
                     d,
                     &|d| {
                         write(d, "u.txt", "u\n");
+                        write(d, "dir/v.txt", "v\n");
                         write(d, "a.txt", "x\n");
                     },
                     true,
@@ -260,70 +289,297 @@ fn applying_a_stash_matches_the_command_route() {
             }),
             b(|_| {}),
             true,
-            false,
+            Ends::Applied,
         ),
         (
-            "conflict with a later commit",
-            b(|d| stashed(d, &|d| write(d, "a.txt", "stash\n"), false)),
-            b(|d| {
-                write(d, "a.txt", "later\n");
-                git_dated_ok(d, T0 + 400, &["commit", "-q", "-am", "later"]);
-            }),
-            true,
-            true,
-        ),
-        (
-            "local change in the way",
-            b(|d| stashed(d, &|d| write(d, "a.txt", "stash\n"), false)),
-            b(|d| write(d, "a.txt", "local\n")),
-            false,
-            true,
-        ),
-        (
-            "untracked file in the way",
-            b(|d| stashed(d, &|d| write(d, "u.txt", "stash\n"), true)),
-            b(|d| write(d, "u.txt", "local\n")),
-            false,
-            true,
-        ),
-        (
-            "staged changes already in the index",
+            "a new staged file",
             b(|d| {
                 stashed(
                     d,
                     &|d| {
-                        write(d, "b.txt", "BEE\n");
-                        git_ok(d, &["add", "b.txt"]);
+                        write(d, "n.txt", "new\n");
+                        git_ok(d, &["add", "n.txt"]);
                     },
                     false,
                 )
             }),
+            b(|_| {}),
+            false,
+            Ends::Applied,
+        ),
+        (
+            "a deleted file",
+            b(|d| stashed(d, &|d| std::fs::remove_file(d.join("b.txt")).unwrap(), false)),
+            b(|_| {}),
+            true,
+            Ends::Applied,
+        ),
+        (
+            "a deletion staged",
+            b(|d| {
+                stashed(
+                    d,
+                    &|d| {
+                        git_ok(d, &["rm", "-q", "b.txt"]);
+                    },
+                    false,
+                )
+            }),
+            b(|_| {}),
+            false,
+            Ends::Applied,
+        ),
+        (
+            "a rename staged",
+            b(|d| {
+                stashed(
+                    d,
+                    &|d| {
+                        git_ok(d, &["mv", "b.txt", "bb.txt"]);
+                    },
+                    false,
+                )
+            }),
+            b(|_| {}),
+            false,
+            Ends::Applied,
+        ),
+        (
+            "a binary file",
+            b(|d| stashed(d, &|d| std::fs::write(d.join("blob.bin"), [0u8, 1, 2, 255, 0]).unwrap(), true)),
+            b(|_| {}),
+            false,
+            Ends::Applied,
+        ),
+        (
+            "an edit in a file with spaces in its name and a folder",
+            b(|d| {
+                stashed(
+                    d,
+                    &|d| {
+                        write(d, "sp ace/d e.txt", "DEE\n");
+                        write(d, "sub/c.txt", "SEE\n");
+                    },
+                    false,
+                )
+            }),
+            b(|_| {}),
+            false,
+            Ends::Applied,
+        ),
+        (
+            "a dirty working folder, another file",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
+            b(|d| write(d, "b.txt", "local\n")),
+            false,
+            Ends::Applied,
+        ),
+        (
+            "a dirty working folder, another file, with an untracked one",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
+            b(|d| {
+                write(d, "b.txt", "local\n");
+                write(d, "scratch.txt", "mine\n");
+            }),
+            true,
+            Ends::Applied,
+        ),
+        (
+            "a later commit on another file",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
+            b(|d| {
+                write(d, "b.txt", "later\n");
+                git_dated_ok(d, T0 + 400, &["commit", "-q", "-am", "later"]);
+            }),
+            true,
+            Ends::Applied,
+        ),
+        (
+            "a later commit on the same file, changes far apart",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "ONE\ntwo\nthree\n"), false)),
+            b(|d| {
+                write(d, "a.txt", "one\ntwo\nTHREE\n");
+                git_dated_ok(d, T0 + 400, &["commit", "-q", "-am", "later"]);
+            }),
+            false,
+            Ends::Applied,
+        ),
+        (
+            "staged changes already in the index, elsewhere",
+            b(|d| stashed(d, &staged_edit, false)),
             b(|d| {
                 write(d, "sub/c.txt", "see more\n");
                 git_ok(d, &["add", "sub/c.txt"]);
             }),
             false,
+            Ends::SaferRefusal,
+        ),
+        (
+            "staged changes already in the index, and a stash without a staged state",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
+            b(|d| {
+                write(d, "sub/c.txt", "see more\n");
+                git_ok(d, &["add", "sub/c.txt"]);
+            }),
             false,
+            Ends::Applied,
+        ),
+        (
+            "the same change already staged",
+            b(|d| stashed(d, &staged_edit, false)),
+            b(staged_edit),
+            false,
+            Ends::Applied,
+        ),
+        (
+            "a staged change that does not apply to the index, merged without it",
+            b(|d| {
+                stashed(
+                    d,
+                    &|d| {
+                        write(d, "a.txt", "ONE\ntwo\nthree\n");
+                        git_ok(d, &["add", "a.txt"]);
+                    },
+                    false,
+                )
+            }),
+            b(|d| {
+                write(d, "a.txt", "one\ntwo\nTHREE\n");
+                git_ok(d, &["add", "a.txt"]);
+            }),
+            false,
+            Ends::NotYet,
+        ),
+        (
+            "a local change in the way",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "stash\n"), false)),
+            b(|d| write(d, "a.txt", "local\n")),
+            false,
+            Ends::Refused,
+        ),
+        (
+            "a staged change in the way",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "stash\n"), false)),
+            b(|d| {
+                write(d, "a.txt", "staged\n");
+                git_ok(d, &["add", "a.txt"]);
+            }),
+            false,
+            Ends::NotYet,
+        ),
+        (
+            "an untracked file in the way of a new tracked file",
+            b(|d| {
+                stashed(
+                    d,
+                    &|d| {
+                        write(d, "n.txt", "new\n");
+                        git_ok(d, &["add", "n.txt"]);
+                    },
+                    false,
+                )
+            }),
+            b(|d| write(d, "n.txt", "mine\n")),
+            false,
+            Ends::Refused,
+        ),
+        (
+            "an untracked file in the way of a stashed untracked one",
+            b(|d| stashed(d, &|d| write(d, "u.txt", "stash\n"), true)),
+            b(|d| write(d, "u.txt", "local\n")),
+            false,
+            Ends::Refused,
         ),
     ];
-    for (label, before, after, drop, may_fail) in cases {
-        let s = sides("stash_apply", &|d| {
-            before(d);
-            after(d);
-        });
-        let expected = oracle(T0 + 700).apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new());
-        let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
-        match (expected, actual) {
-            (Ok(e), Ok(a)) => assert_eq!(a, e, "{label}: the result"),
-            (Err(e), Err(a)) if may_fail => assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label}: the refusal"),
-            (e, a) => panic!("{label}: the command route gave {e:?}, the built-in engine {a:?}"),
+    // every case runs, and the failures are told together
+    let mut failures: Vec<String> = Vec::new();
+    for (label, before, after, drop, ends) in cases {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let s = sides("stash_apply", &|d| {
+                before(d);
+                after(d);
+            });
+            let before = dump::dump(&s.native, &s.native_root);
+            let expected =
+                oracle(T0 + 700).apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new());
+            let actual =
+                native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
+            match (expected, actual, ends) {
+                (Ok(e), Ok(a), Ends::Applied) => assert_eq!(a, e, "{label}: the result"),
+                (Err(e), Err(a), Ends::Refused) => {
+                    assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label}: the refusal")
+                }
+                (Err(e), Err(a), Ends::SaferRefusal) => {
+                    assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label}: the refusal");
+                    assert_eq!(dump::dump(&s.native, &s.native_root), before, "{label}: the engine changed something");
+                    return;
+                }
+                (Ok(_), Err(a), Ends::NotYet) => {
+                    let text = format!("{a:#}");
+                    assert!(text.contains("can't apply a stash yet"), "{label}: {text}");
+                    assert_eq!(dump::dump(&s.native, &s.native_root), before, "{label}: the engine changed something");
+                    return;
+                }
+                (e, a, _) => panic!("{label}: the command route gave {e:?}, the built-in engine {a:?}"),
+            }
+            same_state(&s, &format!("after applying a stash ({label})"));
+        }));
+        if let Err(payload) = run {
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            failures.push(format!("[{label}] {text}"));
         }
-        same_state(&s, &format!("after applying a stash ({label})"));
+    }
+    assert!(failures.is_empty(), "{} cases failed:\n{}", failures.len(), failures.join("\n=========\n"));
+}
+
+/// A merge with conflicts is refused by name, before anything changes: not applied halfway, the stash kept even with
+/// `drop` (a pop), and Git's own answer is a result with conflicts.
+#[test]
+fn a_stash_that_conflicts_is_refused_by_name_and_changes_nothing() {
+    for drop in [false, true] {
+        let s = sides("stash_apply_conflict", &|d| {
+            stashed(d, &|d| write(d, "a.txt", "stash\n"), false);
+            write(d, "a.txt", "later\n");
+            git_dated_ok(d, T0 + 400, &["commit", "-q", "-am", "later"]);
+        });
+        let expected = oracle(T0 + 700)
+            .apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new())
+            .expect("Git reports the conflict as a result");
+        assert_eq!(expected.conflicts, vec!["a.txt".to_string()], "Git's own answer");
+        assert!(!expected.dropped, "Git keeps the stash of a conflict");
+        let before = dump::dump(&s.native, &s.native_root);
+        let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
+        let error = actual.expect_err("the built-in engine does not write conflicts yet");
+        let text = format!("{error:#}");
+        assert!(text.contains("can't apply a stash yet"), "{text}");
+        assert!(text.contains("a.txt"), "the conflict is named: {text}");
+        assert_eq!(
+            dump::dump(&s.native, &s.native_root),
+            before,
+            "the built-in engine changed something (drop {drop})"
+        );
+        assert_eq!(native().stashes(&location(&s.native)).unwrap().len(), 1, "the stash is kept");
     }
 }
 
+/// A pop (apply and drop) drops the stash only after the files are in place: a refusal keeps it.
 #[test]
-#[ignore = "apply is not native yet: it needs the merge writer (3-way merge into the working folder, conflict markers, AUTO_MERGE, `apply --cached`), which is not connected; see the boundary report"]
+fn a_pop_that_is_refused_keeps_the_stash() {
+    let s = sides("stash_pop_refused", &|d| {
+        stashed(d, &|d| write(d, "a.txt", "stash\n"), false);
+        write(d, "a.txt", "local\n");
+    });
+    let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), true, &Cancel::new());
+    assert!(actual.is_err());
+    assert_eq!(native().stashes(&location(&s.native)).unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(s.native.join("a.txt")).unwrap(), "local\n");
+}
+
+#[test]
 fn applying_a_stash_whose_list_changed_is_refused_with_nothing_touched() {
     let s = sides("stash_apply_stale", &|d| {
         stashed(d, &|d| write(d, "a.txt", "one\n"), false);

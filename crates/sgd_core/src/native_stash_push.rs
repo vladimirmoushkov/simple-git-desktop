@@ -44,7 +44,8 @@ use git2::{Index, IndexEntry, IndexTime, Oid, Repository, Signature};
 use std::path::Path;
 
 const OP: &str = "create a stash";
-const WORDING: Wording = Wording { verb: "stash", keep_advice: "", move_advice: "", during: "the stash was being made" };
+const WORDING: Wording =
+    Wording { verb: "stash", keep_advice: "", move_advice: "", during: "the stash was being made" };
 
 fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {
     git_error(format!("fatal: {cause}; nothing was changed"), 128)
@@ -74,7 +75,7 @@ fn subject_of(message: &str) -> String {
 
 /// Git's identity for a stash: each part as for a commit, and where there is none, `git stash` and `git@stash` (Git
 /// does not guess from the account here, and does not stop).
-fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Ident {
+pub(crate) fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Ident {
     let (prefix, variable) = match role {
         Role::Author => ("author", "AUTHOR"),
         Role::Committer => ("committer", "COMMITTER"),
@@ -96,12 +97,12 @@ fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Ident {
 
 /// Whether HEAD's reflog is written: Git does so unless `core.logAllRefUpdates` says false/never (a log that exists
 /// is written to even then, which this does not do: it then writes nothing).
-fn logs_head(setting: &Option<String>) -> bool {
+pub(crate) fn logs_head(setting: &Option<String>) -> bool {
     !matches!(setting.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("false" | "no" | "off" | "0" | "never"))
 }
 
 /// A line of a reflog's identity: "name <email> seconds +hhmm".
-fn log_identity(who: &Signature<'_>) -> String {
+pub(crate) fn log_identity(who: &Signature<'_>) -> String {
     let when = who.when();
     let offset = when.offset_minutes();
     let sign = if offset < 0 { '-' } else { '+' };

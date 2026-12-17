@@ -1,0 +1,462 @@
+//! `git stash apply [--index]` (and the first half of a pop) without a Git program, for a merge that has no conflicts.
+//!
+//! What Git does (`builtin/stash.c`, `do_apply_stash`): `c_tree` is the tree of the *index* as it is now; the merge is
+//! `c_tree` with the stash's working tree `W` as the other side and the stash's base commit (its first parent, the
+//! commit HEAD was at) as the base. The merged files are written to the working folder, and then the index is set:
+//! with `--index` and a staged state to bring back, to `c_tree` plus the staged changes of the stash (the diff from the
+//! base to the stash's index commit, applied to the index with `git apply --cached`; when that does not apply Git
+//! says "Conflicts in index" and the caller tries again without `--index`); otherwise to what it was, plus the files
+//! the merge added (staged). The untracked files of a stash made with `--include-untracked` are written first, and
+//! Git refuses to write over a file that is there ("<path> already exists, no checkout").
+//!
+//! Here the merge is [`merge_compute::compute_with_base`](crate::native_write::merge_compute::compute_with_base), and
+//! the files are the proof and the writer ([`prove_move`], [`apply`](crate::native_write::worktree_writer::apply)) as
+//! for a branch switch: the move is from `c_tree` to the merged tree, so a file that holds anything but what the index
+//! says is refused in Git's words ("Your local changes to the following files would be overwritten by merge").
+//!
+//! **Refused by name, before anything changes:** a merge with conflicts (the writer of conflict markers is not here yet),
+//! a merge the computation does not reproduce exactly (its `reason` is named), a staged change of the stash that does
+//! not apply to the index exactly as it was staged (Git may still apply it by its context; this engine does not guess),
+//! some untracked files of the stash with others already there, assume-unchanged or skip-worktree or intent-to-add
+//! entries, a sparse checkout, a submodule.
+//!
+//! The order, and what each stop leaves: everything that can refuse, and the proof, change nothing. The files come
+//! next; a stop after the first file says so and keeps the index as it was (the paths read as changes of the person's,
+//! none is lost). The index is saved last; a stop there says that the files are in place and the index is not.
+
+use crate::Git;
+use crate::cancel::Cancel;
+use crate::model::{RepositoryLocation, StashApplyResult, StashEntry};
+use crate::native_write::checkout_guards::{self, Change};
+use crate::native_write::guards;
+use crate::native_write::identity::{self, Role};
+use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::merge_compute;
+use crate::native_write::refs::HeadState;
+use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
+use crate::native_write::worktree_writer;
+use crate::native_write::{self, failpoint, partial_error};
+use crate::process::{git_error, unsupported_error};
+use anyhow::Result;
+use git2::{IndexEntry, IndexTime, ObjectType, Oid, Repository, Signature, Time, TreeWalkMode, TreeWalkResult};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+const OP: &str = "apply a stash";
+const WORDING: Wording = Wording {
+    verb: "merge",
+    keep_advice: "Please commit your changes or stash them before you merge.",
+    move_advice: "Please move or remove them before you merge.",
+    during: "the stash was being applied",
+};
+const GITLINK: u32 = 0o160000;
+
+fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {
+    git_error(format!("fatal: {cause}; nothing was changed"), 128)
+}
+
+/// A named step: an injected failure before anything changed is a failure that changed nothing.
+fn step(name: &str) -> Result<()> {
+    failpoint(name).map_err(nothing_changed)
+}
+
+fn entry_of(path: &str, id: Oid, mode: u32) -> IndexEntry {
+    IndexEntry {
+        ctime: IndexTime::new(0, 0),
+        mtime: IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id,
+        flags: 0,
+        flags_extended: 0,
+        path: path.as_bytes().to_vec(),
+    }
+}
+
+/// Bringing the staged state back makes Git reset the index first: a line in HEAD's reflog, as `git reset` writes it
+/// (written before the merge is tried, so a refusal leaves it too).
+fn log_index_reset(git: &Git, location: &RepositoryLocation, repo: &Repository, head: Option<Oid>) -> Result<()> {
+    let head_state = HeadState::read(repo)?;
+    let logging = repo.config().ok().and_then(|c| c.get_string("core.logallrefupdates").ok());
+    if let (HeadState::Branch { .. }, Some(head_id)) = (&head_state, head)
+        && crate::native_stash_push::logs_head(&logging)
+    {
+        use std::io::Write;
+        let config = repo.config().map_err(|e| native_write::fatal(&e))?;
+        let committer = identity::signature(
+            git,
+            Role::Committer,
+            &crate::native_stash_push::stash_ident(git, &config, Role::Committer),
+        )?;
+        let log = location.git_directory.join("logs").join("HEAD");
+        let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
+            let _ = writeln!(
+                file,
+                "{head_id} {head_id} {}\treset: moving to HEAD",
+                crate::native_stash_push::log_identity(&committer)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn head_tree_of(repo: &Repository) -> Option<Oid> {
+    let id = repo.head().ok()?.target()?;
+    Some(repo.find_commit(id).ok()?.tree_id())
+}
+
+/// Git says so after any failed merge of an apply with `--index`.
+fn with_index_note(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<crate::process::GitError>() {
+        Some(e) if e.exit_code == 1 && e.message.contains("would be overwritten") => {
+            git_error(format!("{}\nIndex was not unstashed.", e.message), 1)
+        }
+        _ => error,
+    }
+}
+
+/// Every blob of a tree: path, mode, id (submodules and links are listed too; the caller decides).
+fn flatten(repo: &Repository, tree: Oid) -> Result<BTreeMap<String, (Oid, u32)>> {
+    let tree = repo.find_tree(tree).map_err(|e| native_write::fatal(&e))?;
+    let mut out = BTreeMap::new();
+    let mut bad: Option<String> = None;
+    tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
+        if entry.kind() == Some(ObjectType::Tree) {
+            return TreeWalkResult::Ok;
+        }
+        match entry.name().ok() {
+            Some(name) => {
+                out.insert(format!("{dir}{name}"), (entry.id(), entry.filemode() as u32));
+            }
+            None => bad = Some(String::from_utf8_lossy(entry.name_bytes()).into_owned()),
+        }
+        TreeWalkResult::Ok
+    })
+    .map_err(|e| native_write::fatal(&e))?;
+    if let Some(name) = bad {
+        return Err(unsupported_error(
+            OP,
+            format!("a name that is not text ({name}) is in the stash; nothing was changed"),
+        ));
+    }
+    Ok(out)
+}
+
+/// `git stash apply [--index]` of `stash`, under the repository's write lock. With `drop` (a pop) the entry goes after
+/// the files and the index are in place.
+pub(crate) fn apply(
+    git: &Git,
+    location: &RepositoryLocation,
+    stash: &StashEntry,
+    drop: bool,
+    cancel: &Cancel,
+) -> Result<StashApplyResult> {
+    cancel.check()?;
+    let repo = native_write::open_for_write(git, location, OP)?;
+    guards::refuse_sparse_checkout(&repo, OP)?;
+    // the entry is still what the caller saw
+    let listed = git.stashes(location)?;
+    if !listed.get(stash.index).is_some_and(|entry| entry.id.eq_ignore_ascii_case(&stash.id)) {
+        return Err(git_error(crate::stash::STASH_LIST_CHANGED, 1));
+    }
+    let work_id = Oid::from_str(&stash.id).map_err(|e| native_write::fatal(&e))?;
+    let work = repo.find_commit(work_id).map_err(|e| native_write::fatal(&e))?;
+    let parents: Vec<Oid> = work.parent_ids().collect();
+    if parents.len() < 2 || parents.len() > 3 {
+        return Err(unsupported_error(OP, "the stash commit does not have the form Git makes; nothing was changed"));
+    }
+    let base_commit = repo.find_commit(parents[0]).map_err(|e| native_write::fatal(&e))?;
+    let index_commit = repo.find_commit(parents[1]).map_err(|e| native_write::fatal(&e))?;
+    let b_tree = base_commit.tree_id();
+    let i_tree = index_commit.tree_id();
+    let w_tree = work.tree_id();
+    let untracked_tree = match parents.get(2) {
+        Some(id) => Some(repo.find_commit(*id).map_err(|e| native_write::fatal(&e))?.tree_id()),
+        None => None,
+    };
+    let staged = b_tree != i_tree;
+
+    let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
+    let mut txn = IndexTxn::begin(&workdir, OP)?;
+    if txn.index.has_conflicts() {
+        return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));
+    }
+    for entry in txn.index.iter() {
+        if entry.flags & 0x8000 != 0 || entry.flags_extended & 0x4000 != 0 || entry.flags_extended & 0x2000 != 0 {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "{} is marked assume-unchanged, skip-worktree or intent-to-add, which Git treats in its own way; nothing was changed",
+                    String::from_utf8_lossy(&entry.path)
+                ),
+            ));
+        }
+        if entry.mode == GITLINK {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "{} is a submodule, whose files are not written by this engine; nothing was changed",
+                    String::from_utf8_lossy(&entry.path)
+                ),
+            ));
+        }
+    }
+    let c_tree = txn.index.write_tree_to(&txn.repo).map_err(|e| native_write::fatal(&e))?;
+
+    // the untracked files of the stash: written first by Git, and never over a file that is there
+    let mut restored: BTreeMap<String, (Oid, u32)> = BTreeMap::new();
+    if let Some(tree) = untracked_tree {
+        restored = flatten(&txn.repo, tree)?;
+        if restored.values().any(|(_, mode)| *mode == GITLINK) {
+            return Err(unsupported_error(
+                OP,
+                "an untracked folder of the stash holds another repository; nothing was changed",
+            ));
+        }
+        let present: Vec<&String> =
+            restored.keys().filter(|path| std::fs::symlink_metadata(workdir.join(path.as_str())).is_ok()).collect();
+        if !present.is_empty() {
+            if restored.len() > present.len() {
+                return Err(unsupported_error(
+                    OP,
+                    format!(
+                        "{} of the untracked files of the stash are already there and the others are not; Git writes \
+                         the others, this engine does not; nothing was changed",
+                        present.len()
+                    ),
+                ));
+            }
+            let mut text = String::new();
+            for path in &present {
+                text.push_str(&format!("{path} already exists, no checkout\n"));
+            }
+            text.push_str("error: could not restore untracked files from stash");
+            return Err(git_error(text, 1));
+        }
+    }
+
+    // the staged state of the stash, as `git apply --cached` of its diff would leave the index
+    let b_files = flatten(&txn.repo, b_tree)?;
+    let i_files = flatten(&txn.repo, i_tree)?;
+    let mut staged_paths: BTreeMap<String, Option<(Oid, u32)>> = BTreeMap::new();
+    let mut index_restored = true;
+    let bring_back = staged && c_tree != i_tree;
+    if bring_back {
+        let paths: BTreeSet<&String> = b_files.keys().chain(i_files.keys()).collect();
+        for path in paths {
+            let (before, after) = (b_files.get(path).copied(), i_files.get(path).copied());
+            if before == after {
+                continue;
+            }
+            let now = txn.index.get_path(Path::new(path), 0).map(|entry| (entry.id, entry.mode));
+            if now == before {
+                staged_paths.insert(path.clone(), after);
+            } else if now == after {
+                // the change is staged already: Git's patch does not apply, and the changes come without the index
+                index_restored = false;
+                staged_paths.clear();
+                break;
+            } else {
+                return Err(unsupported_error(
+                    OP,
+                    format!(
+                        "{path} is staged differently from the stash's base, and Git may or may not apply the staged \
+                         change to it by its context; this engine does not guess; nothing was changed"
+                    ),
+                ));
+            }
+        }
+    }
+    // Git's merge needs the index to be what HEAD holds when the staged state is brought back: it names the files
+    // that differ ("Your local changes ... overwritten by merge") and says the index was not restored
+    if bring_back && index_restored {
+        let head_tree = head_tree_of(&repo);
+        if head_tree != Some(c_tree) {
+            let from = match head_tree {
+                Some(id) => Some(txn.repo.find_tree(id).map_err(|e| native_write::fatal(&e))?),
+                None => None,
+            };
+            let to = txn.repo.find_tree(c_tree).map_err(|e| native_write::fatal(&e))?;
+            let mut names: Vec<String> = checkout_guards::changes_for(&txn.repo, from.as_ref(), &to, OP)?
+                .into_iter()
+                .map(|change| change.path)
+                .collect();
+            names.sort();
+            return Err(git_error(
+                format!(
+                    "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not unstashed.",
+                    names.join("\n  ")
+                ),
+                1,
+            ));
+        }
+    }
+    let with_staged_state = bring_back && index_restored;
+    step("stash-apply:checked")?;
+
+    // the merge: the index's tree and the stash's, over the stash's base
+    let head = repo.head().ok().and_then(|head| head.target());
+    let signature = Signature::new("git stash", "git@stash", &Time::new(0, 0)).map_err(|e| native_write::fatal(&e))?;
+    let ours = match head {
+        Some(head) if repo.find_commit(head).map(|c| c.tree_id()).ok() == Some(c_tree) => head,
+        _ => {
+            let tree = txn.repo.find_tree(c_tree).map_err(|e| native_write::fatal(&e))?;
+            let parents: Vec<git2::Commit<'_>> = head.and_then(|id| repo.find_commit(id).ok()).into_iter().collect();
+            let parents: Vec<&git2::Commit<'_>> = parents.iter().collect();
+            txn.repo
+                .commit(None, &signature, &signature, "index", &tree, &parents)
+                .map_err(|e| native_write::fatal(&e))?
+        }
+    };
+    let computed = match merge_compute::compute_with_base(&txn.repo, parents[0], ours, work_id) {
+        Ok(Ok(computed)) => computed,
+        Ok(Err(refusal)) => {
+            return Err(unsupported_error(OP, format!("{}: {}; nothing was changed", refusal.reason, refusal.detail)));
+        }
+        Err(error) => return Err(error),
+    };
+    if !computed.is_clean() {
+        let names: Vec<String> =
+            computed.conflicts.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
+        return Err(unsupported_error(
+            OP,
+            format!(
+                "the stash conflicts with the files in {}, and this engine does not write conflict markers yet; \
+                 nothing was changed",
+                names.join(", ")
+            ),
+        ));
+    }
+    let merged = computed.write_tree(&txn.repo)?;
+    cancel.check()?;
+    // the move: from the index's tree to the merged one, and the untracked files as additions
+    let from = txn.repo.find_tree(c_tree).map_err(|e| native_write::fatal(&e))?;
+    let to = txn.repo.find_tree(merged).map_err(|e| native_write::fatal(&e))?;
+    let mut moves: Vec<Change> = checkout_guards::changes_for(&txn.repo, Some(&from), &to, OP)?;
+    std::mem::drop((from, to));
+    for (path, target) in &restored {
+        moves.push(Change { path: path.clone(), old: None, new: Some(*target) });
+    }
+    if with_staged_state {
+        log_index_reset(git, location, &repo, head)?;
+    }
+    let opened = git.open(&workdir)?;
+    let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves };
+    let token = prove_move(&request, &txn.repo, &txn.index).map_err(with_index_note)?;
+    step("stash-apply:proved")?;
+    cancel.check()?;
+
+    // what the index held at the paths of the move, to put back where the stash only changes files
+    let originals: BTreeMap<String, IndexEntry> = moves
+        .iter()
+        .filter(|change| change.old.is_some())
+        .filter_map(|change| txn.index.get_path(Path::new(&change.path), 0).map(|entry| (change.path.clone(), entry)))
+        .collect();
+    step("stash-apply:files")?;
+    let applied = match worktree_writer::apply(token, &mut txn.index) {
+        Ok(applied) => applied,
+        Err(stopped) => {
+            if stopped.changed {
+                return Err(partial_error(
+                    OP,
+                    format!(
+                        "{}. Some files of the stash are in the working folder; the index was not changed, so they \
+                         read as changes of yours, and the stash is kept. Apply it again to finish.",
+                        stopped.cause
+                    ),
+                ));
+            }
+            return Err(nothing_changed(stopped.cause));
+        }
+    };
+    if !applied.notices.is_empty() {
+        return Err(partial_error(
+            OP,
+            format!(
+                "These files could not be written and were left as they are: {}. The other files of the stash are in \
+                 the working folder, the index was not changed, and the stash is kept.",
+                applied.notices.join("; ")
+            ),
+        ));
+    }
+
+    // Git's merge leaves the tree it merged in AUTO_MERGE (what `git diff AUTO_MERGE` reads), when it changed anything
+    if w_tree != b_tree {
+        step("stash-apply:auto-merge").map_err(|e| {
+            partial_error(
+                OP,
+                format!("The files of the stash are in the working folder; {e}. Apply it again to finish."),
+            )
+        })?;
+        std::fs::write(location.git_directory.join("AUTO_MERGE"), format!("{merged}\n")).map_err(|e| {
+            partial_error(
+                OP,
+                format!("The files of the stash are in the working folder, but AUTO_MERGE could not be written ({e})."),
+            )
+        })?;
+    }
+    // the index: the files the stash only changes stay as they were, the files it adds are staged, and the staged
+    // state comes back where it could
+    let restored_paths: BTreeSet<&String> = restored.keys().collect();
+    let saved = failpoint("stash-apply:index").map_err(|e| e.to_string()).and_then(|()| {
+        for change in &moves {
+            let path = Path::new(&change.path);
+            if with_staged_state && staged_paths.contains_key(&change.path) {
+                // the staged state sets this entry (below), and keeps the one the writer made when it is the same
+                continue;
+            }
+            if restored_paths.contains(&change.path) {
+                // untracked files stay untracked
+                let _ = txn.index.remove_path(path);
+            } else if let Some(original) = originals.get(&change.path) {
+                // a file the stash only changes or deletes keeps the entry it had (id and mode, as Git reads it back
+                // from the tree, without the file's stat): the change is not staged
+                let _ = txn.index.remove_path(path);
+                txn.index
+                    .add(&entry_of(&change.path, original.id, original.mode))
+                    .map_err(|e| e.message().to_string())?;
+            } else if with_staged_state {
+                // a file the stash adds is staged only if the stash's index had it (below)
+                let _ = txn.index.remove_path(path);
+            }
+            // otherwise the file is new, and the writer's entry (staged, with the file's stat) stays
+        }
+        if with_staged_state {
+            for (path, target) in &staged_paths {
+                // an entry that already is the staged one (the file was just written with that content) keeps its stat
+                let now = txn.index.get_path(Path::new(path), 0).map(|entry| (entry.id, entry.mode));
+                if now == *target {
+                    continue;
+                }
+                let _ = txn.index.remove_path(Path::new(path));
+                if let Some((id, mode)) = target {
+                    txn.index.add(&entry_of(path, *id, *mode)).map_err(|e| e.message().to_string())?;
+                }
+            }
+        }
+        txn.index.write_tree_to(&txn.repo).map_err(|e| e.message().to_string())?;
+        txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
+    });
+    if let Err(cause) = saved {
+        return Err(partial_error(
+            OP,
+            format!(
+                "The files of the stash are in the working folder, but the index could not be saved ({cause}). They \
+                 read as changes of yours; the stash is kept. Apply it again, or stage them yourself."
+            ),
+        ));
+    }
+    worktree_writer::forget_record(location.git_directory.as_path());
+    let dropped = if drop {
+        let current = git.open(&workdir)?;
+        crate::native_stash::drop_entry(git, &current, stash.index, &stash.id)?
+    } else {
+        false
+    };
+    Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped })
+}

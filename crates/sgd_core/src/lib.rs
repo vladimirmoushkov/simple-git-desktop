@@ -36,6 +36,7 @@ mod native_renames;
 mod native_stale;
 mod native_conflict_side;
 mod native_stash;
+mod native_stash_apply;
 mod native_stash_push;
 mod native_worktree_remove;
 mod native_worktrees;

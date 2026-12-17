@@ -642,10 +642,13 @@ fn remotes_are_read_without_credentials_and_saved_with_their_account() {
     let location = open(&git, &repo);
     let remote =
         |name: &str, url: &str, account: &str| Remote { name: name.into(), url: url.into(), account: account.into() };
+    // G2 owner decision (commit 6f23ac6): a remote URL is kept as typed, so the host's capitals stay. BUILD004
+    // lowercased the host (`https://casey@example.com/...`). If the owner chooses BUILD004's normalisation, this test
+    // and 6f23ac6 are reverted together.
     git.save_remote(&location, &remote("origin", "https://Example.com/team/app.git", "casey"), true).unwrap();
-    assert_eq!(run(&repo, &["remote", "get-url", "origin"]).trim(), "https://casey@example.com/team/app.git");
+    assert_eq!(run(&repo, &["remote", "get-url", "origin"]).trim(), "https://casey@Example.com/team/app.git");
     let read = git.get_remote(&location, "origin").unwrap();
-    assert_eq!((read.url.as_str(), read.account.as_str()), ("https://example.com/team/app.git", "casey"));
+    assert_eq!((read.url.as_str(), read.account.as_str()), ("https://Example.com/team/app.git", "casey"));
 
     git.save_remote(&location, &remote("origin", "https://example.com/team/other.git", ""), false).unwrap();
     assert_eq!(run(&repo, &["remote", "get-url", "origin"]).trim(), "https://example.com/team/other.git");

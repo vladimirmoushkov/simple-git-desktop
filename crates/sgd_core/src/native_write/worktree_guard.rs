@@ -700,10 +700,9 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         unreadable: Vec::new(),
         stale: &stale,
     };
-    let mut found = Found::default();
     // staged changes the move would overwrite: they are found here but refused together with the files changed in the
     // working folder, as Git does (the loop below leaves these paths alone)
-    found.staged = checkout_guards::staged_conflicts(index, changes);
+    let mut found = Found { staged: checkout_guards::staged_conflicts(index, changes), ..Found::default() };
     let staged_conflicts: HashSet<String> = found.staged.iter().cloned().collect();
     let removed: HashSet<&str> = changes
         .iter()

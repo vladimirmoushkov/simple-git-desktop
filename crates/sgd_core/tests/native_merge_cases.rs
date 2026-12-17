@@ -411,7 +411,8 @@ fn a_mode_change_that_meets_a_move_is_refused() {
         ("moved and chmod", vec![("a.txt", None), ("b.txt", Some(LINES))], vec![], vec![], vec!["a.txt"]),
     ] {
         for flip in [false, true] {
-            let (o, t, oe, te): (&[(&str, Option<&str>)], &[(&str, Option<&str>)], &[&str], &[&str]) = if flip {
+            type Changes<'a> = &'a [(&'a str, Option<&'a str>)];
+            let (o, t, oe, te): (Changes, Changes, &[&str], &[&str]) = if flip {
                 (&theirs, &ours, &theirs_exec, &ours_exec)
             } else {
                 (&ours, &theirs, &ours_exec, &theirs_exec)

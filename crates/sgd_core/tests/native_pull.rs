@@ -967,7 +967,9 @@ fn the_cherry_pick_refusal_leaves_out_its_advice_when_git_does() {
 }
 
 /// The upstream is a tag (a lightweight one: with an annotated tag Git's own pull says "Diverging branches" here): the tag is
-/// merged and FETCH_HEAD is Git's (review L5 saw the tag twice, both marked for merge; not reproduced on this base).
+/// merged and FETCH_HEAD is Git's (review L5: the followed tag was written a second time, also marked for merge, and the
+/// pull said "Cannot fast-forward to multiple branches"; whether the tag arrives twice depends on the run, so a single run
+/// may pass without the fix).
 #[test]
 fn a_tag_as_the_upstream_is_fast_forwarded_to_and_written_once_to_fetch_head() {
     for (name, annotated) in [("pull_tag_upstream", false)] {

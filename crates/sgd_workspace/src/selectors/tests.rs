@@ -169,6 +169,7 @@ fn worktree(path: &str, head: &str, branch: Option<&str>) -> Worktree {
         lock_reason: None,
         is_prunable: false,
         prune_reason: None,
+        removal_pending: false,
     }
 }
 
@@ -178,6 +179,7 @@ fn worktree_rows_show_tags_and_missing_ones_cannot_be_chosen() {
         Worktree {
             is_prunable: true,
             prune_reason: Some("gone".into()),
+            removal_pending: false,
             ..worktree("/dev/gone", "0123456789", Some("old"))
         },
         false,

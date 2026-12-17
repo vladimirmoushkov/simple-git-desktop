@@ -306,19 +306,29 @@ impl HeaderActions {
                                 PathKeys::same(Some(&display(&candidate.path)), Some(&display(&read_tree.path)))
                             })
                             .cloned();
-                        let Some(listed) = listed else { return Ok((trees, None, None)) };
-                        if !WorktreeRules::can_delete(&listed) {
-                            return Ok((trees, Some(listed), None));
+                        let Some(listed) = listed else { return Ok((trees, None, None, false)) };
+                        // An earlier removal that stopped halfway deleted committed files, or the whole folder: they
+                        // show as changes (or the worktree as prunable), but they are the removal's own. The removal
+                        // itself proves every file that is still there.
+                        let pending = git.worktree_removal_pending(&location, &listed);
+                        let finishes = pending && !listed.is_main && !listed.is_bare && !listed.is_locked;
+                        if !WorktreeRules::can_delete(&listed) && !finishes {
+                            return Ok((trees, Some(listed), None, false));
                         }
-                        let opened = git.open(&read_tree.path)?;
-                        let status = git.status(&opened)?;
-                        Ok((trees, Some(listed), Some(status)))
+                        // a folder that is gone has no status to read
+                        let status = if listed.is_prunable {
+                            None
+                        } else {
+                            let opened = git.open(&read_tree.path)?;
+                            Some(git.status(&opened)?)
+                        };
+                        Ok((trees, Some(listed), status, pending))
                     },
-                    move |dialog: &mut DeleteWorktreeDialog, (trees, listed, status), cx| {
+                    move |dialog: &mut DeleteWorktreeDialog, (trees, listed, status, pending), cx| {
                         let name = apply_tree.name();
                         let changed = status.as_ref().map(|status| status.changes.len()).unwrap_or(0);
                         let fallback = WorktreeRules::delete_fallback(&trees, &apply_tree).cloned();
-                        if listed.is_none() || status.is_none() {
+                        if listed.is_none() || (status.is_none() && !pending) {
                             let locked = listed.as_ref().is_some_and(|listed| listed.is_locked);
                             dialog.refuse(
                                 if locked {
@@ -328,7 +338,7 @@ impl HeaderActions {
                                 },
                                 cx,
                             );
-                        } else if changed > 0 {
+                        } else if changed > 0 && !pending {
                             dialog.refuse(
                                 format!(
                                     "{name} has uncommitted changes. Git deletes only clean worktrees: commit, stash or discard the {} changed {} first.",

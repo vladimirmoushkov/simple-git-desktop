@@ -108,7 +108,7 @@ impl CheckoutWatch {
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let previous = self.current.lock().unwrap().take();
-        self.folders.lock().unwrap().clear();
+        self.folders().clear();
         self.bump();
         drop(previous);
     }
@@ -133,7 +133,7 @@ impl CheckoutWatch {
         }
         let key = full(&folder.to_string_lossy());
         let sequence = self.sequence();
-        Some(*self.folders.lock().unwrap().entry(key).or_insert(sequence))
+        Some(*self.folders().entry(key).or_insert(sequence))
     }
 
     fn start(self: Arc<Self>, location: RepositoryLocation, generation: u64) {
@@ -228,7 +228,7 @@ impl CheckoutWatch {
             return;
         }
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut folders = self.folders.lock().unwrap();
+        let mut folders = self.folders();
         for (folder, value) in folders.iter_mut() {
             let below = path.is_none_or(|path| {
                 PathKeys::equals(path, folder) || PathKeys::starts_with(path, &format!("{folder}{MAIN_SEPARATOR}"))
@@ -241,6 +241,12 @@ impl CheckoutWatch {
 
     fn bump(&self) {
         self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The followed folders, also after a thread that held them panicked (the UI thread reads them: a poisoned lock
+    /// must not end the app).
+    fn folders(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.folders.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -314,5 +320,36 @@ pub(crate) mod tests {
         assert!(!watch.is_watching(&location), "a failed watch is still claimed to be complete");
         assert!(watch.sequence_under(&root).is_none());
         assert!(watch.sequence() > before, "the failure counts as a change");
+    }
+
+    /// I3 of the recheck: a panic of the handler while it holds the followed folders poisoned the lock, and the UI
+    /// thread unwrapped it later.
+    #[test]
+    fn a_poisoned_folder_lock_does_not_end_the_ui_thread() {
+        let root = std::env::temp_dir().join("sgd-watch-poison").join("repo");
+        let git = root.join(".git");
+        let location = RepositoryLocation {
+            common_directory: git.clone(),
+            git_directory: git,
+            worktree_path: Some(root.clone()),
+            is_bare: false,
+        };
+        let fake = Arc::new(Fake::default());
+        let watch = CheckoutWatch::new(Some(Arc::new(Shared(fake))));
+        watch.watch(&location);
+        let started = std::time::Instant::now();
+        while !watch.is_watching(&location) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the watches never started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let held = watch.clone();
+        let _ = std::thread::spawn(move || {
+            let _folders = held.folders.lock().unwrap();
+            panic!("the handler dies while it holds the folders");
+        })
+        .join();
+        assert!(watch.folders.is_poisoned());
+        assert!(watch.sequence_under(&root).is_some());
+        watch.stop();
     }
 }

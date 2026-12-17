@@ -752,6 +752,31 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
     read_status_with(git, location, false, &|| false)
 }
 
+/// Whether the workspace status may leave the submodules' content out, as the command route does for the same
+/// checkout and configuration (`Git::can_leave_submodule_content`): no configuration sets a submodule ignore rule
+/// (`submodule.<name>.ignore`, `diff.ignoreSubmodules`, an `ignore` line of `.gitmodules` or of the worktree's own
+/// configuration) and no environment variable adds configuration. With a rule, Git's own answer is the whole status
+/// (its rule is applied there), so this one reports the whole status too (with its note). A command Git asks its own
+/// locations (the same answer for both routes); the built-in engine reads the configuration through libgit2.
+fn can_leave_submodule_content(git: &Git, location: &RepositoryLocation, config: &git2::Config) -> bool {
+    if !git.is_native() {
+        return git.can_leave_submodule_content(location);
+    }
+    let Some(worktree) = &location.worktree_path else { return true };
+    let set = |key: &str| git.variable(key).is_some_and(|value| !value.is_empty());
+    if set("GIT_CONFIG_PARAMETERS") || set("GIT_CONFIG_COUNT") || set("GIT_CONFIG") {
+        return false;
+    }
+    !config_sets_submodule_ignore(config)
+        && !crate::submodules::sets_submodule_ignore(&worktree.join(".gitmodules"))
+        && !crate::submodules::sets_submodule_ignore(&location.git_directory.join("config.worktree"))
+}
+
+fn config_sets_submodule_ignore(config: &git2::Config) -> bool {
+    config_has(config, "diff.ignoresubmodules")
+        || config.entries(Some("^submodule\\..*\\.ignore$")).is_ok_and(|mut entries| entries.next().is_some())
+}
+
 /// `read_status` that ends early, with `scan_gate::SUPERSEDED` as its reason, once `stop` is true (a newer request for
 /// the same checkout exists).
 pub(crate) fn read_status_stoppable(
@@ -858,8 +883,21 @@ fn read_status_with(
         }
     }
     let BranchState { tip, branch, upstream: upstream_name, ahead, behind } = branch_state(repo, &config, unborn_ok)?;
-    let mut changes =
-        collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions, &rules, &ignore)?;
+    // The workspace status leaves the submodules' content out where the command route does (what changed inside is read
+    // apart, `Git::count_changes_inside`); the count inside a submodule (`no_renames`) is the whole status.
+    let leave_content = !no_renames && can_leave_submodule_content(git, location, &config);
+    let mut changes = collect_changes(
+        repo,
+        directory,
+        index.as_deref(),
+        &config,
+        tip,
+        no_renames,
+        leave_content,
+        &mut exceptions,
+        &rules,
+        &ignore,
+    )?;
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
         || operation(git_directory) != operation_before
@@ -880,9 +918,9 @@ fn read_status_with(
         behind,
         changes,
         operation: operation_before,
-        // The answer is the whole status, as `git status` without `--ignore-submodules`: what changed inside each
-        // submodule is in it.
-        submodule_content: true,
+        // `git status --ignore-submodules=dirty` (a submodule is listed when its recorded commit moved) unless a
+        // configuration sets a rule; the whole status, as `git status` without the option, otherwise.
+        submodule_content: !leave_content,
         unread: unread_sorted(std::mem::take(&mut exceptions.unread)),
         refused: None,
         notes: notes_sorted(std::mem::take(&mut exceptions.notes)),
@@ -990,6 +1028,7 @@ fn collect_changes(
     config: &git2::Config,
     tip: Option<Oid>,
     no_renames: bool,
+    leave_content: bool,
     exceptions: &mut IndexExceptions,
     rules: &ConversionRules<'_>,
     ignore: &crate::native_ignore::Ignore,
@@ -1062,6 +1101,8 @@ fn collect_changes(
     let mut submodules: Vec<(usize, git2::Status)> = Vec::new();
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
+    // tracked files that are there, below a junction in the place of a tracked folder (Git reads through it, libgit2 does not)
+    let through: HashSet<String> = std::mem::take(&mut walked.through_links).into_iter().collect();
     for (position, entry) in statuses.iter().enumerate() {
         if position % 256 == 255 {
             checkpoint(rules.stop)?;
@@ -1081,6 +1122,19 @@ fn collect_changes(
             seen.insert(path.to_string());
         }
         let mut state = entry.status();
+        if through.contains(path) && state.intersects(git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE) {
+            state &= !(git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE);
+            if state.is_empty() {
+                match verdicts.get(path) {
+                    Some(Verdict::Modified) => state = git2::Status::WT_MODIFIED,
+                    Some(Verdict::Unread(reason)) => {
+                        exceptions.unread.push(UnreadPath { path: path.to_string(), reason: reason.clone() });
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+        }
         if exceptions.unchecked.contains(path) {
             // Git does not look at the working file of an assume-unchanged or skip-worktree entry.
             state &= !(git2::Status::WT_MODIFIED | git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE);
@@ -1267,7 +1321,21 @@ fn collect_changes(
         let path = changes[row].path.clone();
         let mut change = std::mem::replace(&mut changes[row], plain_change(&path));
         let old_path = change.old_path.take();
-        describe_submodule(repo, config, &path, state, &mut change, head_tree.as_ref(), index, &mut exceptions.notes)?;
+        describe_submodule(
+            repo,
+            config,
+            &path,
+            state,
+            leave_content,
+            &mut change,
+            head_tree.as_ref(),
+            index,
+            &mut exceptions.notes,
+        )?;
+        if change.index_code == '.' && change.worktree_code == '.' {
+            // only what changed inside it: with the content left out, Git does not list the submodule
+            gone[row] = true;
+        }
         if moved_submodule.contains_key(&row) {
             // A renamed row has no object ids in Git's record (only an ordinary row has them).
             change.head_object = None;
@@ -1503,6 +1571,7 @@ fn describe_submodule(
     config: &git2::Config,
     path: &str,
     state: git2::Status,
+    leave_content: bool,
     change: &mut Change,
     head_tree: Option<&git2::Tree<'_>>,
     index: Option<&IndexFile>,
@@ -1513,9 +1582,8 @@ fn describe_submodule(
         .or_decline("a submodule is not declared in .gitmodules, so its state is Git's to read")?;
     // An ignore rule (`diff.ignoreSubmodules`, `submodule.<name>.ignore`, `ignore=` in .gitmodules) is not applied here:
     // the row is shown with everything that changed in or about the submodule, and the status says so.
-    let ruled = config_has(config, "diff.ignoresubmodules")
-        || !matches!(submodule.ignore_rule(), git2::SubmoduleIgnore::Unspecified | git2::SubmoduleIgnore::None)
-        || config.entries(Some("^submodule\\..*\\.ignore$")).is_ok_and(|mut entries| entries.next().is_some());
+    let ruled = config_sets_submodule_ignore(config)
+        || !matches!(submodule.ignore_rule(), git2::SubmoduleIgnore::Unspecified | git2::SubmoduleIgnore::None);
     if ruled {
         notes.push(format!(
             "{path}: a submodule ignore setting is set; its row is listed in full, where Git may leave parts of it out"
@@ -1527,7 +1595,12 @@ fn describe_submodule(
     use git2::SubmoduleStatus as S;
     change.is_submodule = true;
     change.commit_moved = found.contains(S::WD_MODIFIED);
-    change.changed_inside = found.intersects(S::WD_INDEX_MODIFIED | S::WD_WD_MODIFIED | S::WD_UNTRACKED);
+    change.changed_inside =
+        !leave_content && found.intersects(S::WD_INDEX_MODIFIED | S::WD_WD_MODIFIED | S::WD_UNTRACKED);
+    if leave_content && !change.commit_moved && !state.contains(git2::Status::WT_DELETED) {
+        // libgit2 flags a dirty submodule as modified; with its content left out only a moved commit is a change
+        change.worktree_code = '.';
+    }
     if change.worktree_code == '.' && (change.commit_moved || change.changed_inside) {
         change.worktree_code = 'M';
     }

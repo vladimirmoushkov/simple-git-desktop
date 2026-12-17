@@ -183,7 +183,7 @@ Shown when nothing is open: the app's icon, "Open a repository", one line on wha
 Opens under the chip, left edges aligned, at least 320 px and at most 480 px wide, up to 420 px high. Focus starts in the filter field and the highlight on the current repository, worktree or branch, scrolled into view. Typing filters and moves the highlight to the first match, arrows move, Enter selects, Escape closes and returns focus to the chip.
 
 - Repository rows: alias or folder name, then the path. Row actions: settings, remove from list. Footer: Add existing, Clone, Initialize.
-- Worktree rows: folder name and branch or detached commit, then the path, with Main, Locked and Missing badges. Row actions: lock or unlock, move, delete. Footer: New worktree.
+- Worktree rows: folder name and branch or detached commit, then the path, with Main, Locked and Missing badges. Row actions: lock or unlock, move, delete. A Missing row (its folder is gone) is disabled and has no actions, except when a removal of ours stopped after it deleted the folder: then its tooltip says so, and Delete finishes the removal. Footer: New worktree.
 - Branch rows: name, upstream and ahead or behind counts, and the worktree that has it checked out. Row actions: merge into current, delete. Footer: New branch.
 
 Destructive actions are never the default and always confirm with the exact target named.

@@ -563,6 +563,61 @@ fn f2_a_failed_add_keeps_the_settings_the_branch_had_before() {
     assert!(!config.with_file_name("config.lock").exists());
 }
 
+/// N4 of the recheck: another program changes the branch's own section between our settings and our undo. Only what we
+/// added goes (F2a: a key added to the section; F2b: a key the section had; F2d: one of our values changed; F2e: a
+/// section from before, with its old value, and another change elsewhere).
+#[test]
+fn n4_an_undo_after_another_program_changed_the_branchs_own_section_takes_out_only_our_settings() {
+    type Edit = fn(&str) -> String;
+    let cases: [(&str, &str, Edit, &str); 4] = [
+        // (name, text before, what the other program does, what must be left)
+        (
+            "F2a",
+            "",
+            |t| t.replace("\tmerge = refs/heads/topic\n", "\tmerge = refs/heads/topic\n\tdescription = theirs\n"),
+            "[branch \"x\"]\n\tdescription = theirs\n",
+        ),
+        (
+            "F2b",
+            "[branch \"x\"]\n\tdescription = keep me\n",
+            |t| t.replace("keep me", "changed by them"),
+            "[branch \"x\"]\n\tdescription = changed by them\n",
+        ),
+        ("F2d", "", |t| t.replace("remote = origin", "remote = upstream"), "[branch \"x\"]\n\tremote = upstream\n"),
+        (
+            "F2e",
+            "[branch \"x\"]\n\tremote = old\n",
+            |t| format!("{t}[extra]\n\tfrom = them\n"),
+            "[branch \"x\"]\n\tremote = old\n[extra]\n\tfrom = them\n",
+        ),
+    ];
+    for (name, before, other, left) in cases {
+        let s = sides(&format!("wt_n4_{name}"));
+        let config = s.native.join(".git").join("config");
+        let base = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{base}{before}")).unwrap();
+        let start = std::fs::read_to_string(&config).unwrap();
+        let path = config.clone();
+        fail_at("add:checkout", move || {
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, other(&text)).unwrap();
+        });
+        let outcome = native_side(&s, &new("wts/x", "x", "origin/topic"));
+        sgd_core::native_write::set_failpoint(None);
+        let Outcome::Failed(_, message) = &outcome else { panic!("{name}: {outcome:?}") };
+        let now = std::fs::read_to_string(&config).unwrap();
+        let expected = match name {
+            "F2a" | "F2d" => format!("{base}{left}"),
+            "F2b" => format!("{base}{left}"),
+            _ => format!("{base}{left}"),
+        };
+        assert_eq!(now, expected, "{name}: the configuration after the undo (it started as {start:?})");
+        if name == "F2d" {
+            assert!(message.contains("branch.x.remote = upstream"), "{name}: the kept value is not named: {message}");
+        }
+    }
+}
+
 /// F3: the folder of a registered worktree that is missing (locked or not) is not a place to move to.
 #[test]
 fn f3_a_worktree_is_not_moved_onto_the_folder_of_a_missing_registered_one() {

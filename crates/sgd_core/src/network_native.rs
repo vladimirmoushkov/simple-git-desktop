@@ -74,7 +74,10 @@ fn open_repository(git: &Git, location: &RepositoryLocation) -> Result<Repositor
     git.config_context()
         .activate()
         .map_err(|reason| unsupported_error("reach a remote", reason.reason().to_string()))?;
-    Repository::open(location.command_directory())
+    // The checkout may be reached through a junction or a link: libgit2 then creates its files (the pack of a fetch, with
+    // an exclusive create) by that path, which some systems answer with "The file exists". The resolved folder is the same
+    // folder.
+    Repository::open(crate::native_write::resolved_folder(location.command_directory()))
         .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))
 }
 
@@ -1228,12 +1231,14 @@ impl Git {
         self.config_context().activate().map_err(|reason| unsupported_error("clone", reason.reason().to_string()))?;
         let existed = path.try_exists()?;
         let root = if existed { path } else { parent };
+        // the staging folder is made by the resolved folder (see `open_repository`)
+        let resolved_root = crate::native_write::resolved_folder(root);
         // what a killed clone left in the folder the staging folder goes in (see `network_stage`)
-        let mut clone_notes: Vec<String> = crate::network_stage::sweep(root);
+        let mut clone_notes: Vec<String> = crate::network_stage::sweep(&resolved_root);
         if existed {
             crate::network::check_empty_destination(path, None)?;
         }
-        let guard = crate::network_stage::Stage::create(root)
+        let guard = crate::network_stage::Stage::create(&resolved_root)
             .map_err(|error| git_error(format!("Could not prepare a clone in {}. {error}", root.display()), -1))?;
         let stage = guard.folder().to_path_buf();
         let outcome = (|| -> Result<()> {
@@ -1278,8 +1283,8 @@ impl Git {
 
         let checkout = (|| -> Result<(RepositoryLocation, Vec<String>)> {
             let location = self.open(path)?;
-            let repository =
-                Repository::open(path).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            let repository = Repository::open(crate::native_write::resolved_folder(path))
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             if repository.head().is_ok() {
                 let mut options = CheckoutBuilder::new();
                 options.safe().recreate_missing(true);
@@ -1639,5 +1644,76 @@ mod tests {
         assert!(push_outcome("refs/heads/main", &accepted).is_some(), "no line for the reference is not a success");
         assert!(push_outcome("refs/heads/main", &[]).is_some());
         assert!(push_outcome("refs/heads/main", &["refs/heads/main".to_string()]).is_none());
+    }
+}
+
+/// A checkout reached through a junction or a link is opened by its resolved folder (review L8 of recheck G2fix4: libgit2
+/// creates the pack of a fetch there with an exclusive create, which some systems answer with "The file exists" by the
+/// junction's path). The handle's working folder shows which path libgit2 was given.
+#[cfg(test)]
+mod resolved_open_tests {
+    use crate::model::RepositoryLocation;
+    use std::path::{Path, PathBuf};
+
+    fn link_folder(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let plain = |path: &Path| path.to_string_lossy().replace('/', "\\");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(plain(link))
+                .arg(plain(target))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_network_and_submodule_opens_use_the_resolved_folder() {
+        crate::network_stage::in_own_process(
+            "network_native::resolved_open_tests::the_network_and_submodule_opens_use_the_resolved_folder",
+            body,
+        );
+    }
+
+    fn body() {
+        let root = std::env::temp_dir().join(format!("simplegit-resolved-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let real = crate::native_write::resolved_folder(&root).join("real");
+        git2::Repository::init(&real).unwrap();
+        let link = crate::native_write::resolved_folder(&root).join("link");
+        link_folder(&link, &real);
+        let location = RepositoryLocation {
+            git_directory: link.join(".git"),
+            common_directory: link.join(".git"),
+            worktree_path: Some(link.clone()),
+            is_bare: false,
+        };
+        let git = crate::Git::native(Vec::new());
+        let same = |a: &Path, b: &Path| {
+            let (a, b) = (crate::native_write::resolved_folder(a), crate::native_write::resolved_folder(b));
+            a == b
+        };
+        let spelled = |workdir: Option<&Path>| -> PathBuf { workdir.expect("a working folder").to_path_buf() };
+
+        let repo = super::open_repository(&git, &location).expect("the network open");
+        let workdir = spelled(repo.workdir());
+        assert!(same(&workdir, &real), "{workdir:?}");
+        assert!(!workdir.starts_with(&link) || cfg!(unix), "the network open used the link's own path: {workdir:?}");
+
+        let repo = git.open_for_submodules(&location).expect("the submodule open");
+        let workdir = spelled(repo.workdir());
+        assert!(same(&workdir, &real), "{workdir:?}");
+        assert!(!workdir.starts_with(&link) || cfg!(unix), "the submodule open used the link's own path: {workdir:?}");
+
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

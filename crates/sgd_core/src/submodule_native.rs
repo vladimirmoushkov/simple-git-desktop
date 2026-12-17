@@ -51,7 +51,9 @@ impl Git {
         self.config_context()
             .activate()
             .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
-        Repository::open(location.command_directory()).map_err(|error| fatal(&error))
+        // by the resolved folder: see `network_native::open_repository`
+        Repository::open(crate::native_write::resolved_folder(location.command_directory()))
+            .map_err(|error| fatal(&error))
     }
 
     /// The location of the repository of a populated submodule. `Git::open` declines a repository with `core.worktree`
@@ -61,7 +63,7 @@ impl Git {
         self.config_context()
             .activate()
             .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
-        let repo = Repository::open(folder).map_err(|error| fatal(&error))?;
+        let repo = Repository::open(crate::native_write::resolved_folder(folder)).map_err(|error| fatal(&error))?;
         let workdir = repo.workdir().map(Path::to_path_buf);
         let same = workdir.as_ref().is_some_and(|workdir| {
             matches!((std::fs::canonicalize(workdir), std::fs::canonicalize(folder)), (Ok(a), Ok(b)) if a == b)

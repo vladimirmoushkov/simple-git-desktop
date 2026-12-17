@@ -73,12 +73,12 @@ fn a_removal_is_refused_and_noticed_in_its_own_words() {
         Ok(_) => panic!("the staged and the changed file must refuse the removal"),
         Err(error) => error.to_string(),
     };
-    assert_eq!(
-        error.trim(),
-        "error: Your local changes to the following files would be overwritten by removal:\n\ta.txt\n\
-         Please commit your changes or stash them before you remove the worktree.\n\
-         error: Your local changes to the following files would be overwritten by removal:\n\tb.txt\n\
-         Please commit your changes or stash them before you remove the worktree.\nAborting",
+    // `git worktree remove` does not list files: it says the folder contains modified or untracked files (the folder as
+    // the engine resolved it, which may spell a long name where the fixture's path has a short one)
+    assert!(
+        error.trim().starts_with("fatal: '")
+            && error.trim().ends_with("/native' contains modified or untracked files, use --force to delete it"),
+        "{error}"
     );
     // clean again: the proof passes, a file saved before the writer runs is kept, and the notice says what was going on
     git_ok(&d, &["reset", "-q", "--hard"]);

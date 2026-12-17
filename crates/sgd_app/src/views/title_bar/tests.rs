@@ -581,6 +581,43 @@ fn a_branch_checked_out_elsewhere_opens_that_worktree_with_a_notice(cx: &mut Tes
     assert_eq!(tree.expect(Role::Button, "Branch").description.as_deref(), Some("hotfix/redirects"));
 }
 
+/// The branch flyout over the built-in engine (no Git program): picking a branch moves the files, the status row says
+/// "Switched to ...", and no Git command was tried.
+#[sgd_selfcheck_macros::view_test]
+fn picking_a_branch_switches_over_the_built_in_engine_without_a_git_program(cx: &mut TestAppContext) {
+    let header = Header::new("native_switch");
+    let git = sgd_core::Git::native(Vec::new());
+    let mut view = ViewHarness::open_with_git(cx, &header.main, git.clone());
+    assert!(header.main.join("docs/index.md").exists(), "main has the index page");
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).branch_selector().clone());
+    assert!(view.wait_until(|_, cx| selector.read(cx).items().len() > 3 && !selector.read(cx).is_loading()));
+    view.settle();
+    view.cx.simulate_input("docs/cleanup");
+    view.cx.run_until_parked();
+    assert_eq!(
+        selector.read_with(&view.cx, |selector, _| selector.highlighted().map(|item| item.item.key.clone())),
+        Some("docs/cleanup".to_string())
+    );
+    let before = git.cli_attempts().len();
+    view.press("enter");
+    assert_eq!(flyout(&mut view), None);
+    assert!(
+        view.wait_until(|workspace, cx| {
+            workspace.shell().read(cx).operations().read(cx).notice().is_some_and(|n| n == "Switched to docs/cleanup")
+        }),
+        "the switch did not report its result"
+    );
+    view.settle();
+    assert_eq!(run(&header.main, &["branch", "--show-current"]).trim(), "docs/cleanup");
+    assert!(!header.main.join("docs/index.md").exists(), "the branch has no index page: the file went");
+    assert_eq!(run(&header.main, &["status", "--porcelain"]).trim(), "");
+    let attempts = git.cli_attempts();
+    assert!(attempts.len() == before, "the switch asked for no Git program: {:?}", &attempts[before..]);
+    let tree = tree(&mut view);
+    assert_eq!(tree.expect(Role::Button, "Branch").description.as_deref(), Some("docs/cleanup"));
+}
+
 #[sgd_selfcheck_macros::view_test]
 fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &mut TestAppContext) {
     let header = Header::new("footer_dialog");

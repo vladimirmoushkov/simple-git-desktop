@@ -183,11 +183,12 @@ pub fn commit(
     }
     let mut reported: Vec<HookRun> = Vec::new();
     drop(config);
+    let git_folder = super::resolved_folder(repo.path());
     drop(repo);
 
     // 2. the index lock: tree objects, the cache tree, post-index-change
     let rewritten = {
-        let mut txn = IndexTxn::begin_retry(&super::resolved_folder(&workdir), "commit", Duration::from_millis(0))?;
+        let mut txn = IndexTxn::begin_retry(&git_folder, "commit", Duration::from_millis(0))?;
         if txn.index.has_conflicts() {
             return Err(unmerged());
         }

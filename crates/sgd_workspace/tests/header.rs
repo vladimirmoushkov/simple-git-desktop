@@ -102,6 +102,11 @@ fn name_of(path: &Path) -> String {
 impl Header {
     /// The shell with nothing open (the welcome screen).
     fn new(cx: &mut TestAppContext) -> Header {
+        Header::with_git(cx, common::git())
+    }
+
+    /// The same over `git` (the built-in engine, for the tests that must start no Git program).
+    fn with_git(cx: &mut TestAppContext, git: sgd_core::Git) -> Header {
         let folder = Sandbox::new("header-settings");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
         settings.load();
@@ -113,7 +118,7 @@ impl Header {
         let shell = cx.new(|cx| {
             ShellViewModel::new(
                 ShellOptions {
-                    git: common::git(),
+                    git,
                     watcher: None,
                     settings,
                     comparisons: None,
@@ -1558,3 +1563,62 @@ fn a_new_branch_keeps_the_changes_without_asking(cx: &mut TestAppContext) {
 // The registry's rules (names from URLs, branch names) are in header_rules.rs.
 #[allow(dead_code)]
 fn _uses(_: Option<&Worktree>, _: Option<&RepositoryItem>, _: Option<&RepositoryRegistry>) {}
+
+// ---------------------------------------------------------------------------------------------- the built-in engine
+
+/// The title bar's branch switch over `Git::native`: no Git program is asked for, the files move, the status row says
+/// "Switched to ..." and a refusal reads as Git's.
+#[gpui::test]
+fn the_built_in_engine_switches_branches_without_a_git_program(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("native_switch");
+    let main = init(&sandbox, "native_switch");
+    cli(&main, &["switch", "--quiet", "-c", "feature/n"]);
+    commit(&sandbox, &main, "extra.txt", "extra\n", "Extra");
+    cli(&main, &["switch", "--quiet", "main"]);
+    let git = sgd_core::Git::native(Vec::new());
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+
+    switch_to(&header, cx, "feature/n");
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "feature/n");
+    assert!(main.join("extra.txt").exists());
+    assert_eq!(cli(&main, &["status", "--porcelain"]), "");
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to feature/n"));
+    assert_eq!(header.error_summary(cx), "");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+
+    switch_to(&header, cx, "main");
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert!(!main.join("extra.txt").exists());
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+/// Bringing changes along over a file the target changes: the engine refuses as Git does, names the file, and the
+/// dialog offers to stash and switch.
+#[gpui::test]
+fn the_built_in_engine_refuses_an_overwrite_like_git_and_offers_to_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("native_overwrite");
+    let main = init(&sandbox, "native_overwrite");
+    cli(&main, &["switch", "--quiet", "-c", "other"]);
+    commit(&sandbox, &main, "README.md", "# other\n", "Other readme");
+    cli(&main, &["switch", "--quiet", "main"]);
+    sandbox.write(&main, "README.md", "# local edit\n");
+    let git = sgd_core::Git::native(Vec::new());
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+
+    switch_to(&header, cx, "other");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    accept_secondary(&header, cx, &dialog);
+    let offer = header.dialog::<ConfirmationDialog>(cx);
+    offer.read_with(cx, |d, _| {
+        assert_eq!(d.dialog().title.as_ref(), "Git did not switch to other");
+        assert_eq!(d.target.as_deref(), Some("README.md"));
+        assert_eq!(d.dialog().primary_text.as_ref(), "Stash and switch");
+    });
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert_eq!(std::fs::read_to_string(main.join("README.md")).unwrap(), "# local edit\n");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}

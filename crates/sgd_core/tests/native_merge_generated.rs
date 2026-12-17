@@ -18,7 +18,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::native_write::merge_compute::{Computed, compute, compute_without};
+use sgd_core::native_write::merge_compute::{Computed, compute, compute_with_base, compute_without};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -378,11 +378,17 @@ enum Oracle {
 }
 
 fn run_oracle(dir: &Path, ours: &str, theirs: &str) -> Oracle {
+    run_oracle_with_base(dir, None, ours, theirs)
+}
+
+/// `git merge-tree --write-tree`, with the merge base given when `base` is.
+fn run_oracle_with_base(dir: &Path, base: Option<&str>, ours: &str, theirs: &str) -> Oracle {
     let mut command = Command::new(common::git_executable());
-    command
-        .current_dir(dir)
-        .args(["merge-tree", "--write-tree", "-z", "--no-messages", ours, theirs])
-        .env("LC_ALL", "C");
+    command.current_dir(dir).args(["merge-tree", "--write-tree", "-z", "--no-messages"]).env("LC_ALL", "C");
+    if let Some(base) = base {
+        command.arg(format!("--merge-base={base}"));
+    }
+    command.args([ours, theirs]);
     for (k, v) in base_variables() {
         command.env(k, v);
     }
@@ -520,6 +526,26 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
     let (ours, theirs) = (ids[ours].clone(), ids[theirs].clone());
     if verbose {
         println!("round {number}: {}", description.join(" | "));
+        for (label, at) in [
+            ("base", 0usize),
+            ("ours", if ours == ids[side_tip[0]] { side_tip[0] } else { side_tip[1] }),
+            ("theirs", if theirs == ids[side_tip[0]] { side_tip[0] } else { side_tip[1] }),
+        ] {
+            println!("  {label}:");
+            for (path, node) in &specs[at].tree {
+                match node {
+                    Node::Blob { bytes, exec } => {
+                        println!(
+                            "    {path}{} {:?}",
+                            if *exec { " (exec)" } else { "" },
+                            String::from_utf8_lossy(bytes)
+                        )
+                    }
+                    Node::Link(target) => println!("    {path} -> {target}"),
+                    Node::Gitlink(id) => println!("    {path} submodule {id}"),
+                }
+            }
+        }
     }
 
     let oracle = run_oracle(&dir, &ours, &theirs);
@@ -574,6 +600,34 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
             },
         },
     }
+    // SGD_GEN_PICK=1: the same histories merged as a cherry-pick merges them, with the parent of `theirs` as the base
+    if std::env::var("SGD_GEN_PICK").is_ok() {
+        let parent = git_try(&dir, &["rev-parse", "--verify", "-q", &format!("{theirs}^")]);
+        if parent.ok() {
+            let parent = parent.stdout.trim().to_string();
+            let oracle = run_oracle_with_base(&dir, Some(&parent), &ours, &theirs);
+            let engine = compute_with_base(
+                &repo,
+                git2::Oid::from_str(&parent).unwrap(),
+                git2::Oid::from_str(&ours).unwrap(),
+                git2::Oid::from_str(&theirs).unwrap(),
+            );
+            let say = |what: String| {
+                format!("round {number} (seed {seed}) with the base given: {what}\n    {}", description.join("\n    "))
+            };
+            match (engine, &oracle) {
+                (Err(error), _) => violations.push(say(format!("the engine failed: {error:#}"))),
+                (Ok(Err(refusal)), _) => keys.push(format!("with a base: engine refuses: {}", refusal.reason)),
+                (Ok(Ok(_)), Oracle::Failed(code, text)) => {
+                    violations.push(say(format!("git failed ({code}: {text}) and the engine answered")))
+                }
+                (Ok(Ok(computed)), _) => match judge(&oracle, &dir, &repo, computed) {
+                    Ok(key) => keys.push(format!("with a base: {key}")),
+                    Err(message) => violations.push(say(message)),
+                },
+            }
+        }
+    }
     (keys, violations)
 }
 
@@ -588,8 +642,12 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                     computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
                 ));
             }
+            let written = computed.write_tree(repo).unwrap().to_string();
             let mut index = computed.index;
             let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            if written != ours_tree {
+                return Err(format!("the engine's two tree writers differ: {written} and {ours_tree}"));
+            }
             if &ours_tree != tree {
                 return Err(format!("both merge cleanly to different trees: git {tree}, engine {ours_tree}"));
             }

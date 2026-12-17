@@ -2113,6 +2113,96 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     })
 }
 
+/// One changed path of a comparison of two trees.
+pub(crate) struct TreeDelta {
+    pub status: Delta,
+    pub path: String,
+    pub old: Option<(Oid, u32)>,
+    pub new: Option<(Oid, u32)>,
+}
+
+/// The changed files between two trees (`before` None: an empty one), sorted by path, as libgit2's tree comparison with
+/// type changes lists them, but opening only the folders whose tree id differs: a commit that touches one file of a
+/// tree with a hundred thousand reads the trees on the way to it, not all of them. None for a name that is not text.
+pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) -> Option<Vec<TreeDelta>> {
+    use std::collections::BTreeMap;
+    type Entries = BTreeMap<String, (Oid, u32)>;
+    const TREE: u32 = 0o040_000;
+    const KIND: u32 = 0o170_000;
+    fn entries(repo: &Repository, id: Option<Oid>) -> Option<Entries> {
+        let mut out = Entries::new();
+        let Some(id) = id else { return Some(out) };
+        for entry in repo.find_tree(id).ok()?.iter() {
+            out.insert(entry.name()?.to_string(), (entry.id(), entry.filemode_raw() as u32));
+        }
+        Some(out)
+    }
+    fn join(prefix: &str, name: &str) -> String {
+        if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") }
+    }
+    fn side(
+        repo: &Repository,
+        path: String,
+        (id, mode): (Oid, u32),
+        status: Delta,
+        out: &mut Vec<TreeDelta>,
+    ) -> Option<()> {
+        if mode & KIND == TREE {
+            return if status == Delta::Added {
+                walk(repo, &path, None, Some(id), out)
+            } else {
+                walk(repo, &path, Some(id), None, out)
+            };
+        }
+        let value = Some((id, mode));
+        let (old, new) = if status == Delta::Added { (None, value) } else { (value, None) };
+        out.push(TreeDelta { status, path, old, new });
+        Some(())
+    }
+    fn walk(
+        repo: &Repository,
+        prefix: &str,
+        old: Option<Oid>,
+        new: Option<Oid>,
+        out: &mut Vec<TreeDelta>,
+    ) -> Option<()> {
+        let (before, after) = (entries(repo, old)?, entries(repo, new)?);
+        for name in before.keys().chain(after.keys().filter(|name| !before.contains_key(*name))) {
+            let path = join(prefix, name);
+            match (before.get(name).copied(), after.get(name).copied()) {
+                (Some(a), Some(b)) => match (a.1 & KIND == TREE, b.1 & KIND == TREE) {
+                    (true, true) => {
+                        if a.0 != b.0 {
+                            walk(repo, &path, Some(a.0), Some(b.0), out)?;
+                        }
+                    }
+                    (false, false) => {
+                        if a == b {
+                            continue;
+                        }
+                        let status = if a.1 & KIND != b.1 & KIND { Delta::Typechange } else { Delta::Modified };
+                        out.push(TreeDelta { status, path, old: Some(a), new: Some(b) });
+                    }
+                    _ => {
+                        side(repo, path.clone(), a, Delta::Deleted, out)?;
+                        side(repo, path, b, Delta::Added, out)?;
+                    }
+                },
+                (Some(a), None) => side(repo, path, a, Delta::Deleted, out)?,
+                (None, Some(b)) => side(repo, path, b, Delta::Added, out)?,
+                (None, None) => {}
+            }
+        }
+        Some(())
+    }
+    let mut out = Vec::new();
+    if before != Some(after) {
+        walk(repo, "", before, Some(after), &mut out)?;
+    }
+    out.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    Some(out)
+}
+
 /// Files changed by a commit, as `git diff --name-status -z -M -l500` (or `diff-tree --root -r` for a root commit)
 /// lists them: a tree comparison with Git's rename detection (50 % similar, at most 500 candidates on a side),
 /// type changes, and a submodule's pointer as a modified file. None where Git's answer could differ: a rename pair
@@ -2138,46 +2228,22 @@ pub(crate) fn try_list_commit_files(
     }
     let after = repo.find_commit(Oid::from_str(commit).ok()?).ok()?;
     let before = match parent {
-        Some(parent) => Some(repo.find_commit(Oid::from_str(parent).ok()?).ok()?.tree().ok()?),
-        None => match after.parents().next() {
-            Some(first_parent) => Some(first_parent.tree().ok()?),
-            None => None,
-        },
+        Some(parent) => Some(repo.find_commit(Oid::from_str(parent).ok()?).ok()?.tree_id()),
+        None => after.parents().next().map(|first_parent| first_parent.tree_id()),
     };
-    let mut options = git2::DiffOptions::new();
-    options.include_typechange(true);
-    let after_tree = after.tree().ok()?;
-    let diff = repo.diff_tree_to_tree(before.as_ref(), Some(&after_tree), Some(&mut options)).ok()?;
-    let deltas: Vec<git2::DiffDelta<'_>> = diff.deltas().collect();
+    // Only the folders that differ are opened (as Git's own tree comparison does): the files of a large tree that the
+    // commit did not touch are never read.
+    let deltas = tree_deltas(repo, before, after.tree_id())?;
     // Git's own pairing of the deleted and the created files (`git diff -M -l500`).
-    let mode_in = |tree: Option<&git2::Tree<'_>>, path: &str| {
-        tree.and_then(|tree| tree.get_path(Path::new(path)).ok()).map_or(0, |entry| entry.filemode() as u32)
-    };
     let mut sources: Vec<(usize, Candidate)> = Vec::new();
     let mut targets: Vec<(usize, Candidate)> = Vec::new();
     for (index, delta) in deltas.iter().enumerate() {
-        match delta.status() {
-            Delta::Deleted => {
-                let path = delta.old_file().path()?.to_str()?;
-                sources.push((
-                    index,
-                    Candidate {
-                        path: path.to_string(),
-                        id: delta.old_file().id(),
-                        mode: mode_in(before.as_ref(), path),
-                    },
-                ));
+        match (delta.status, delta.old, delta.new) {
+            (Delta::Deleted, Some((id, mode)), _) => {
+                sources.push((index, Candidate { path: delta.path.clone(), id, mode }));
             }
-            Delta::Added => {
-                let path = delta.new_file().path()?.to_str()?;
-                targets.push((
-                    index,
-                    Candidate {
-                        path: path.to_string(),
-                        id: delta.new_file().id(),
-                        mode: mode_in(Some(&after_tree), path),
-                    },
-                ));
+            (Delta::Added, _, Some((id, mode))) => {
+                targets.push((index, Candidate { path: delta.path.clone(), id, mode }));
             }
             _ => {}
         }
@@ -2200,17 +2266,17 @@ pub(crate) fn try_list_commit_files(
         if paired_sources.contains(&index) {
             continue;
         }
-        let (code, file, old_path) = match delta.status() {
+        let (code, old_path) = match delta.status {
             Delta::Added => match renamed.get(&index) {
-                Some(source) => ('R', delta.new_file(), Some(deltas[*source].old_file().path()?.to_str()?.to_string())),
-                None => ('A', delta.new_file(), None),
+                Some(source) => ('R', Some(deltas[*source].path.clone())),
+                None => ('A', None),
             },
-            Delta::Modified => ('M', delta.new_file(), None),
-            Delta::Deleted => ('D', delta.old_file(), None),
-            Delta::Typechange => ('T', delta.new_file(), None),
+            Delta::Modified => ('M', None),
+            Delta::Deleted => ('D', None),
+            Delta::Typechange => ('T', None),
             _ => return None,
         };
-        files.push(CommitFile { path: file.path()?.to_str()?.to_string(), old_path, code });
+        files.push(CommitFile { path: delta.path.clone(), old_path, code });
     }
     Some(files)
 }

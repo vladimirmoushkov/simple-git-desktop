@@ -120,6 +120,9 @@ fn a_sign_in_the_server_answered_with_data_is_saved() {
     let server = harness::backend("r4-ok", &["--user", USER, "--password", PASSWORD]);
     let bare = server.bare("r4-ok");
     let seed = scratch.work("seed");
+    // a commit of its own: the seed and the work repository both start with `a.txt` and the same message, and with dates in
+    // one second they are one commit, which the fetch would not have to download (no answer with data, nothing to save)
+    harness::commit(&seed, "extra.txt", "extra\n", "extra");
     run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main:main"]);
     let address = format!("http://127.0.0.1:{}/r4-ok.git", server.port);
     let store = Arc::new(Memory::default());

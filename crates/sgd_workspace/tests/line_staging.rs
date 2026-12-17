@@ -4,7 +4,9 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext};
@@ -12,7 +14,7 @@ use sgd_core::{DiffKind, DiffRequest};
 use sgd_model::{Document, FILLER, Layout};
 use sgd_workspace::commands::{CommandRegistry, changes_commands};
 use sgd_workspace::comparison::ComparisonService;
-use sgd_workspace::workflow::{ChangeSection, ComparisonWorkflow, LineAction, LineStaging};
+use sgd_workspace::workflow::{ChangeSection, ComparisonEvent, ComparisonWorkflow, LineAction, LineStaging};
 
 use common::{Harness, Sandbox, Slot, pump, run, status};
 
@@ -587,6 +589,21 @@ fn rapid_selection_and_f5_end_on_the_latest_document(cx: &mut TestAppContext) {
     sandbox.write(&repo, "b.txt", &big.replace("row 7\n", "row seven\n"));
     sandbox.write(&repo, "c.txt", FIVE_CHANGED);
     let (app, git) = Harness::open_native(cx, &repo);
+    // Every document the comparison shows, in order: the earlier selections' reads are still running when the last
+    // one is made, so none of them may ever appear (a result that arrives later is dropped, not shown and replaced).
+    let shown_paths = Rc::new(RefCell::new(Vec::<String>::new()));
+    let _subscription = {
+        let (shown_paths, workflow) = (shown_paths.clone(), comparison(&app, cx));
+        cx.update(|cx| {
+            cx.subscribe(&workflow, move |workflow, event: &ComparisonEvent, cx| {
+                if let ComparisonEvent::DocumentChanged { .. } = event
+                    && let Some(document) = workflow.read(cx).document()
+                {
+                    shown_paths.borrow_mut().push(document.request.path.clone());
+                }
+            })
+        })
+    };
     for path in ["a.txt", "b.txt"] {
         let item = app.unstaged(cx, path);
         app.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
@@ -605,6 +622,8 @@ fn rapid_selection_and_f5_end_on_the_latest_document(cx: &mut TestAppContext) {
     // Nothing of the earlier files shows up late: give any stale read time to arrive, then look again.
     common::drain(cx, 300);
     assert!(comparison.read_with(cx, |workflow, _| workflow.document().unwrap().request.path == "c.txt"));
+    let paths = shown_paths.borrow().clone();
+    assert!(!paths.is_empty() && paths.iter().all(|path| path == "c.txt"), "documents shown: {paths:?}");
     // The lines follow the document that is shown: a pick in it is for c.txt.
     toggle(&app, cx, Layout::Split, 1, row_with(&after, Layout::Split, 1, "four-b"));
     assert!(apply(&app, cx, None));

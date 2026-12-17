@@ -2,13 +2,15 @@
 //! belong to the lists, the composer and the conflict tools (the stash and submodule parts are agent C's). Each test
 //! drives the real window with real pointer and key input over a disposable checkout.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, TestAppContext};
 use sgd_workspace::commands::changes_commands;
 use sgd_workspace::shell::ComposerViewModel;
-use sgd_workspace::workflow::{ChangeSection, ChangesWorkflow, FileItem};
+use sgd_workspace::workflow::{ChangeSection, ChangesWorkflow, ComparisonEvent, FileItem};
 
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::test_support::{Sandbox, ViewHarness, common, primary};
@@ -740,10 +742,27 @@ fn native_rapid_selection_ends_on_the_latest_document_and_f5_keeps_the_viewport(
     let mut view = ViewHarness::open_native(cx, &checkout);
     let at = |view: &mut ViewHarness, path: &str| unstaged(view).iter().position(|item| item.path == path).unwrap();
     let pane = view.read(|workspace, _| workspace.changes_comparison().unwrap().clone());
-    // Large, b, c with no pause, then F5 in the middle of the last read.
+    // Every document the comparison shows, in order: none of the earlier selections may ever appear.
+    let shown_paths = Rc::new(RefCell::new(Vec::<String>::new()));
+    let _subscription = {
+        let shown_paths = shown_paths.clone();
+        let workflow = pane.read_with(&view.cx, |pane, _| pane.workflow().clone());
+        view.cx.update(|_window, cx| {
+            cx.subscribe(&workflow, move |workflow, event: &ComparisonEvent, cx| {
+                if let ComparisonEvent::DocumentChanged { .. } = event
+                    && let Some(document) = workflow.read(cx).document()
+                {
+                    shown_paths.borrow_mut().push(document.request.path.clone());
+                }
+            })
+        })
+    };
+    // Large, b, c with nothing run between them (a click would let the reads finish first), then F5 in the middle of
+    // the last read.
+    let changes_entity = changes(&mut view);
     for path in ["Large.cs", "b.txt", "c.txt"] {
-        let index = at(&mut view, path);
-        view.click(&format!("unstaged:{index}"));
+        let item = unstaged(&mut view).into_iter().find(|item| item.path == path).unwrap();
+        changes_entity.update(&mut view.cx, |changes, cx| changes.select(Some(&item), cx));
     }
     view.press("f5");
     view.settle();
@@ -756,6 +775,8 @@ fn native_rapid_selection_ends_on_the_latest_document_and_f5_keeps_the_viewport(
     }));
     view.settle();
     assert_eq!(selection(&mut view).2.as_deref(), Some("c.txt"));
+    let paths = shown_paths.borrow().clone();
+    assert!(!paths.is_empty() && paths.iter().all(|path| path == "c.txt"), "documents shown: {paths:?}");
     let shown = pane.read_with(&view.cx, |pane, cx| pane.document_rows(cx));
     assert!(shown.is_some(), "the comparison shows rows");
     // Back to the large file: scroll, edit, F5, and the viewport stays.

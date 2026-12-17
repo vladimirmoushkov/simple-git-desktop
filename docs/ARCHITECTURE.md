@@ -49,7 +49,8 @@ The cost is memory: 276 MB working set once usable against R32's 126 MB, and up 
 ## Rules the code follows
 
 The .NET design below records the 0.34.3 implementation. The [Rust edition](RUST.md) implements these rules in
-`sgd_core`, `sgd_model`, `sgd_workspace` and `sgd_app`. Git remains the only index writer. On a cancelled
+`sgd_core`, `sgd_model`, `sgd_workspace` and `sgd_app`. In the C# edition Git is the only index writer; in the Rust
+edition's native engine every index write goes through `IndexTxn` (see "The native engine" below). On a cancelled
 submodule add, cleanup may remove a previously absent directory only if an atomic empty-directory removal succeeds.
 A cancelled clone cleans only its private transfer directory. Neither operation empties a user-selected folder.
 
@@ -69,6 +70,45 @@ A cancelled clone cleans only its private transfer directory. Neither operation 
 - **The Rust edition's app never looks for or starts a Git program (nogit boundary).** Its `Git` is `Git::native`: libgit2 and our own code. `GitProcess::start` is the one choke point every command-line read and write goes through; with no executable it records the attempt (`Git::cli_attempts`, `Git::cli_attempts_total`) and returns `Unsupported { operation, requirement }` before touching the file system, so what the app cannot do yet is a named error ("Simple Git Desktop can't read the status yet: …", `operation` being a phrase that follows "can't" and `requirement` a short plain reason that never suggests installing Git), never a guessed answer and never "Git was not found". A read that has an in-process route and a command route (status, History pages and message search, the files of a commit, a patch and a file's text for colouring, the branches/worktrees/remotes inventory, the stash list, HEAD and its upstream, a commit range, Speed up Git) returns `Unsupported` with the reason its in-process answer declined and never goes on to the command route, so no attempt is recorded (`tests/native_no_command_route.rs` has one case for each of these reads and asserts the `Unsupported` reason and the empty attempt list; it lists the reads known today, so a read added later needs its own case, and it does not prove that no read is missing). A read that has no in-process route yet (the branch, worktree and remote lists on their own, submodule and stash details, every write) reaches the choke point: it is refused there and recorded, and the error names the operation. A race with another Git program (the index changed while it was read) is retried and then reported as `Busy` ("try again"), never as `Unsupported`; an open that meets `Busy` is read once more after a short pause (`retry_when_busy` in the workspace controller) and, if the checkout is still busy, fails with that message so the user can open it again; a held `index.lock` does not stop a read, as it does not stop Git's own status. The test and tooling constructors (`Git::find`, `with_executable`, `with_environment`, `GitProcess::new`, `existing_executables`, a `Command` with a Git path) are found by a source scan, `crates/sgd_core/tests/no_git_lookup.rs`, which fails for a call in production code outside the listed constructors (`Git::find(` and `Self::find(` alike, and a `Command::new(` whose argument names Git or an executable, also across lines); `#[cfg(test)]` modules (inline, or in the file a `#[path]` names, relative to the declaring file's folder) and `sgd_app/src/selfcheck/` are exempt. It is a text scan that catches the spellings it lists, not a proof that no production code can start a program. Today the self-checks and renders over a fixture checkout, and the packaged `--selfcheck`, still use a command Git as test tooling (they open fixture repositories that Git builds); only the Welcome and Settings-without-a-checkout scenes run on the built-in engine. Configuration (system, global, XDG, local, worktree, includes) is read from a `ConfigContext` built from the environment, not from `git var` or a Git installation; libgit2's search paths are process-wide, so one process has one context: the built-in engine owns them (a built-in context replaces the paths a command Git's alignment set, and the alignment never displaces them, so mixing both in one test binary never fails a built-in open, and the command route then asks Git itself), which is why a test that names other configuration files is a test binary of its own. The workspace and app tests (and the headless self-checks, which share their environment) set `HOME` and `XDG_CONFIG_HOME` to their private test folder as well as `GIT_CONFIG_GLOBAL`, so a `~/.config/git/config` on the machine never refuses their opens (`sgd_workspace/tests/real_profile.rs` plants one in a child process). `GIT_CONFIG_GLOBAL` redirects the global file only: `$XDG_CONFIG_HOME/git/ignore` and `attributes` still apply, and an `$XDG_CONFIG_HOME/git/config` that Git ignores under it is named as a reason to decline rather than read. A configuration with `includeIf "hasconfig:…"` (which libgit2 1.9.7 does not follow) declines with its reason. `Git::find`, `with_executable` and `with_environment` stay for tests and fixtures only (see the source scan above). The app creates one built-in engine and hands the same instance to the startup read, the workspace controller and the session, so caches and the refused-command record are not split.
 - **OS-specific code stays in `Desktop/Platform`.** Git discovery, credentials and SSH agents, file watching, clipboard, opening folders and terminals, theme, and window controls each sit behind a small interface declared in Workspace. Two read-only facts about the running process are plain statics in `Workspace/Platform` instead: `OsInfo.Current` (the OS family) and `PackagedApp.IsPackaged` (running as the Microsoft Store package, which the Store updates, so the app's own update check stays off there).
 - **The update check is the app's only network access other than Git.** Git's own traffic (clone, fetch, pull, push, sign-in) is Git's. The update check (`Workspace/Settings/UpdateCheck.cs`) makes one HTTPS GET of `https://api.github.com/repos/vladimirmoushkov/simple-git-desktop/releases/latest` through `IHttpFetcher`, declared in `Workspace/Platform` and implemented by `Desktop/Platform/HttpFetcher.cs`: HTTPS only, no cookies, no credentials, at most 1 MB, and no headers but `User-Agent: SimpleGitDesktop/<version>` and `Accept`. Only the desktop app's own start (`App`) hands the client to the shell, so tests, self-checks, renders and benchmarks never reach the network and use a fake. It does not run in the Microsoft Store edition or with the setting off, waits until the first checkout's reads are done, asks at most once in 24 hours (the time is kept in settings, whatever the answer), gives up after 10 seconds, and fails silently.
+
+## The native engine (Rust edition)
+
+The Rust app starts no Git program. What it can do is in `sgd_core`; what it cannot do is a named refusal.
+
+**The boundary.** `Git::native` (`crates/sgd_core/src/lib.rs`) builds the engine: libgit2 plus our own code, with no Git
+executable looked for. `GitProcess::start` (`crates/sgd_core/src/process.rs`) is the one place a Git program would
+start; without an executable it records the operation (`Git::cli_attempts()`, at most 64 names, and the process-wide
+`Git::cli_attempts_total()`) and returns `Unsupported { operation, requirement }` before touching the disk. Tests and the
+headless self-checks assert that list is empty. A read or write the engine cannot do exactly is refused there, never
+guessed.
+
+**The write path.** Every native write that changes the working folder, the index or a reference takes the same steps:
+1. The repository's write lock (`Git::in_write_lock`, the operation tracker); the caller keeps reads away meanwhile
+   (`crates/sgd_core/src/native_write/mod.rs`).
+2. The **guard**: `worktree_guard::prove_move` (`native_write/worktree_guard.rs`) proves, path by path, that the move loses
+   nothing, and returns a token. What it cannot prove is refused by name before any file changes
+   (`checkout_guards.rs` describes the paths of a switch, discard, merge and so on as `Change`s).
+3. The **writer**: `worktree_writer::apply` (`native_write/worktree_writer.rs`) takes only that token. It writes each file
+   through a temporary file and a rename, never through a link or a junction. `path_removal::remove_untracked`
+   (`native_write/path_removal.rs`) deletes untracked and ignored paths (a worktree being removed takes its ignored files),
+   looks at every folder again before each delete, and removes only exact names (no Windows alias of another name).
+4. **`IndexTxn`** (`native_write/index_txn.rs`) is the only way the index changes: `index.lock` first, edits in a copy,
+   rename at the end. **`HeadLock`** (`native_write/head.rs`) does the same for `HEAD`; references change only with an
+   expected old value. Every lock and record file is created with `lock_file::create_exclusive`
+   (`native_write/lock_file.rs`), which believes "already exists" only when the file can be seen. A lock somebody else
+   holds is never removed, and a stale one is never deleted.
+5. A stop at any step leaves what the message says: files and index agree, or the error names what is left (`failpoint`
+   steps in the tests prove each stop).
+
+**The refusal rules.**
+- A refusal covers **only what it concerns**: a file the engine cannot read exactly (`RepositoryStatus::unread`) does not
+  stop the status of the others, and a path the guard cannot prove is named while the rest of a move is refused whole,
+  with nothing changed.
+- **Unread is never clean.** Where something is deleted or overwritten afterwards (removing a worktree or a submodule,
+  switching, applying a stash), a file or folder that could not be read is a reason to refuse, never an empty or
+  unchanged one. A read error other than "not there" is never taken for "removed".
+- **A panic is never a value.** A panic in the middle of a path or a read becomes "not removed completely" or a refusal,
+  never "clean", "safe" or "done".
 
 ## What was rejected
 

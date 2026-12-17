@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::views::minigit;
-use crate::views::test_support::shared;
 
 /// The two ways to make and read a repository.
 trait Tool {
@@ -26,7 +25,44 @@ trait Tool {
 }
 
 struct Mini(minigit::Sandbox);
-struct Real(shared::Sandbox);
+/// Git's way: a folder from `minigit` (so the process's private configuration is the one `minigit` made), the files
+/// written by the standard library and the repositories made by the Git program. Not `sgd_workspace`'s test harness:
+/// its initializer would put another global configuration on the process while the other view tests read it.
+struct Real {
+    folder: minigit::Sandbox,
+    git: PathBuf,
+    clock: std::cell::Cell<i64>,
+}
+
+impl Real {
+    fn new(name: &str) -> Real {
+        let git = sgd_core::Git::find()
+            .expect("Git is required for this test")
+            .executable()
+            .expect("a command Git")
+            .to_path_buf();
+        Real { folder: minigit::Sandbox::new(name), git, clock: std::cell::Cell::new(1_767_603_600) }
+    }
+
+    fn start(&self, directory: &Path, variables: &[(&str, &str)], args: &[&str]) -> Result<String, String> {
+        let mut command = Command::new(&self.git);
+        command.current_dir(directory).args(["-c", "core.quotepath=false"]).args(args).env("LC_ALL", "C");
+        for (name, value) in variables {
+            command.env(name, value);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let output = command.output().expect("start git");
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+}
 
 impl Tool for Mini {
     fn sandbox_root(&self) -> PathBuf {
@@ -48,31 +84,29 @@ impl Tool for Mini {
 
 impl Tool for Real {
     fn sandbox_root(&self) -> PathBuf {
-        self.0.path(&[])
+        self.folder.path(&[])
     }
     fn init(&self, name: &str) -> PathBuf {
-        self.0.init(name)
+        let path = self.folder.path(&[name]);
+        std::fs::create_dir_all(&path).expect("create the repository folder");
+        self.run(&path, &["init", "--quiet", "--initial-branch=main"]);
+        self.run(&path, &["config", "core.autocrlf", "false"]);
+        self.run(&path, &["config", "commit.gpgsign", "false"]);
+        path
     }
     fn write(&self, directory: &Path, relative: &str, content: &str) {
-        self.0.write(directory, relative, content);
+        self.folder.write(directory, relative, content);
     }
     fn commit(&self, directory: &Path, message: &str) {
-        self.0.commit(directory, message);
+        self.run(directory, &["add", "-A"]);
+        self.clock.set(self.clock.get() + 300);
+        let date = format!("{} +0000", self.clock.get());
+        let variables = [("GIT_AUTHOR_DATE", date.as_str()), ("GIT_COMMITTER_DATE", date.as_str())];
+        self.start(directory, &variables, &["commit", "--quiet", "--allow-empty", "-m", message])
+            .unwrap_or_else(|error| panic!("git commit failed: {error}"));
     }
     fn try_run(&self, directory: &Path, args: &[&str]) -> Result<String, String> {
-        let mut command = Command::new(shared::git_executable());
-        command.current_dir(directory).args(["-c", "core.quotepath=false"]).args(args).env("LC_ALL", "C");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        let output = command.output().expect("start git");
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).into_owned())
-        }
+        self.start(directory, &[], args)
     }
 }
 
@@ -227,7 +261,7 @@ fn scenario(tool: &dyn Tool) -> Vec<PathBuf> {
 
 #[test]
 fn minigit_leaves_the_repositories_git_leaves() {
-    let real_box = Real(shared::Sandbox::new("parity_git"));
+    let real_box = Real::new("parity_git");
     let mini_box = Mini(minigit::Sandbox::new("parity_mini"));
     let real_dirs = scenario(&real_box);
     let mini_dirs = scenario(&mini_box);

@@ -53,12 +53,15 @@ fn environment() -> &'static Environment {
             // The user's folder is the test home for everything that asks (Windows: USERPROFILE too), and no variable of
             // the runner names another configuration. The system file is switched off per Git process (`run_process`) and
             // per engine (`native`), not here: an engine reads the process's variables after its own, and a command-route
-            // `Git` declines when `GIT_CONFIG_NOSYSTEM` is set at all.
+            // `Git` declines when `GIT_CONFIG_NOSYSTEM` is set at all. A safe run does set it for the whole process
+            // (AGENTS.md), so it is dropped here with the other runner variables, and every Git the helpers start
+            // is given its own.
             std::env::set_var("USERPROFILE", &home);
             for name in [
                 "HOMEDRIVE",
                 "HOMEPATH",
                 "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_NOSYSTEM",
                 "GIT_CONFIG_SYSTEM",
                 "GIT_CONFIG_PARAMETERS",
                 "GIT_CONFIG_COUNT",
@@ -97,6 +100,20 @@ fn remove_stale_roots(temp: &Path) {
 /// The Git executable the tests use (`SIMPLE_GIT_DESKTOP_TEST_GIT`, or the one `Git::find` finds).
 pub fn git_executable() -> PathBuf {
     environment().git.clone()
+}
+
+/// The test's Git as a command for a test that has to start it by hand (a pipe, an input, a failing exit it checks
+/// itself): the same private configuration as [`run`] gives every Git it starts (no system file, no `GIT_CONFIG_GLOBAL`
+/// of the person who runs the tests), `LC_ALL=C`, no optional locks. Never `Command::new(git_executable())`: that reads
+/// the machine's system configuration (Git for Windows: `core.autocrlf=true`, the hooks of Git LFS).
+pub fn command() -> Command {
+    let mut command = Command::new(&environment().git);
+    command
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", if SYSTEM_CONFIG.load(Ordering::Relaxed) { "0" } else { "1" })
+        .env_remove("GIT_CONFIG_GLOBAL");
+    command
 }
 
 /// Puts the environment in place (the private HOME and XDG_CONFIG_HOME) without starting anything. The crate's own unit

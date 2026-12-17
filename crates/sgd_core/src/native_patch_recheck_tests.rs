@@ -300,7 +300,7 @@ fn setting_text(setting: &Setting) -> String {
 /// `git check-attr -a -z --stdin`: path -> name -> value, for the names that are set, unset or have a value.
 fn git_check_attr(repo: &Repo, xdg: &Path, paths: &[&str]) -> BTreeMap<String, BTreeMap<String, String>> {
     use std::io::Write;
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(&repo.root).args(["check-attr", "-a", "-z", "--stdin"]);
     command_environment(&mut command, xdg);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

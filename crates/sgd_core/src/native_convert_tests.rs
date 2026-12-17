@@ -8,11 +8,11 @@ use super::*;
 use crate::index_tests::common;
 use crate::native_patch::attributes::{Attributes, IndexFallback, NoIndex, Sources};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn run_git(directory: &Path, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
     use std::io::Write;
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
     command
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -272,7 +272,7 @@ fn safecrlf_stops_where_git_stops() {
                 Attributes::new(Sources::new(&snapshot, None, None, None, root.clone(), IndexFallback::Use).unwrap());
             for (number, content) in CONTENTS.iter().enumerate() {
                 let path = format!("c{number:02}/f.txt");
-                let mut command = Command::new(common::git_executable());
+                let mut command = common::command();
                 command.current_dir(root).args(["hash-object", "-w", "--path", &path, "--stdin"]).env("LC_ALL", "C");
                 command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
                 #[cfg(windows)]

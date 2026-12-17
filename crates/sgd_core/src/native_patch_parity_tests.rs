@@ -22,8 +22,9 @@ use std::process::{Command, Stdio};
 
 /// One disposable repository. The process-wide test environment (HOME, XDG_CONFIG_HOME, the temporary root with the
 /// long path names, the Git executable) is `tests/common`'s, the same for every test of this binary. No configuration is
-/// set here: a case that needs one (`core.autocrlf=false` for CRLF in the blobs, for example) sets it itself, so the
-/// others run under the machine's own system configuration (Git for Windows: `core.autocrlf=true`).
+/// set here beyond what `tests/common` gives every Git (no system file, no global file of the person who runs the
+/// tests, `common::command`): a case that needs one (`core.autocrlf=false` for CRLF in the blobs, for example) sets it
+/// itself.
 struct Repo {
     root: PathBuf,
     git: Git,
@@ -32,7 +33,7 @@ struct Repo {
 
 fn run_git(directory: &Path, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
     use std::io::Write;
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
     command
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -96,7 +97,7 @@ impl Repo {
 
     /// A Git command that may exit with a failure (a merge that stops at a conflict).
     fn run_allowing_failure(&self, args: &[&str]) {
-        let mut command = Command::new(common::git_executable());
+        let mut command = common::command();
         command.current_dir(&self.root).args(args).env("LC_ALL", "C").stdin(Stdio::null());
         command.stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(windows)]
@@ -151,7 +152,7 @@ impl Repo {
     /// What `Git::patch` reads today when no native route answers: `git diff` with `display_arguments`.
     fn command_route(&self, request: &DiffRequest) -> Vec<u8> {
         let arguments = crate::display_arguments(request).expect("the arguments");
-        let mut command = Command::new(common::git_executable());
+        let mut command = common::command();
         command
             .current_dir(&request.directory)
             .args(["--no-pager", "-c", "color.ui=false", "-c", "core.quotepath=false", "--literal-pathspecs"])

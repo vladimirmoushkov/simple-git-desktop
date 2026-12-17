@@ -72,6 +72,8 @@ impl ViewHarness {
 
     /// The same as `open`; the name the tests that were written for the built-in engine use.
     pub fn open_native(cx: &mut TestAppContext, checkout: &Path) -> ViewHarness {
+        // (the private configuration first: the engine takes libgit2's search paths once, from the first environment it sees)
+        let _ = super::minigit::root();
         let mut harness = Self::build(cx, Some(checkout), sgd_core::Git::native(Vec::new()));
         let opened = harness.wait_until(|workspace, cx| {
             let controller = workspace.shell().read(cx).workspace().read(cx);
@@ -84,6 +86,7 @@ impl ViewHarness {
 
     /// The window with nothing to open: the welcome view, over the app's own built-in Git engine.
     pub fn open_welcome(cx: &mut TestAppContext) -> ViewHarness {
+        let _ = super::minigit::root();
         let mut harness = Self::build(cx, None, sgd_core::Git::native(Vec::new()));
         harness.settle();
         harness

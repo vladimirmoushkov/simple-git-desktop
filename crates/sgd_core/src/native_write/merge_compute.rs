@@ -770,10 +770,11 @@ fn renamed_alike(a: &Side, b: &Side, src: &[u8], dst: &[u8]) -> bool {
         return false;
     }
     if dst == other.as_slice() {
-        // one place: libgit2 does not merge the content when both sides edited the file as they moved it
+        // one place: only when neither side changed the file as it moved it. With one edit libgit2 agrees with Git while
+        // the edit is a small part of the file (one line in eight), and does not take the two for one move when it is
+        // a large part (one line in four); with two edits it does not merge them
         let id = |side: &Side| side.added.get(dst).map(|(_, id)| *id);
-        let was = a.deleted.get(src).map(|(_, id)| *id);
-        return id(a) == id(b) || id(a) == was || id(b) == was;
+        return id(a) == id(b);
     }
     let exact = |side: &Side, to: &[u8]| matches!((side.deleted.get(src), side.added.get(to)), (Some((_, was)), Some((_, now))) if was == now);
     exact(a, dst) && exact(b, other) && !touched(b, dst) && !touched(a, other)

@@ -101,7 +101,7 @@ impl HeadLock {
             .map_err(|e| git_error(format!("fatal: cannot write HEAD.lock: {e}"), 128))?;
         drop(file);
         super::index_txn::rename_with_retry(&self.lock, &self.head, Duration::from_millis(300))
-            .map_err(|e| super::fatal(&e))?;
+            .map_err(|_| git_error("fatal: update_ref failed for ref 'HEAD': couldn't set 'HEAD'", 128))?;
         self.done = true;
         Ok(())
     }

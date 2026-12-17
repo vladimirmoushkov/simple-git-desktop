@@ -465,3 +465,20 @@ fn a_file_held_open_by_another_program_stops_the_push_before_anything_changes() 
     assert_same_tree(&before, &after, "something changed although the push was refused");
     assert!(native_dated(T0 + 700).stash(&location(&dir), None, true, &Cancel::new()).is_ok());
 }
+
+/// Applying and popping a stash is not done without Git yet (it needs the merge writer, which is not connected): the
+/// built-in engine refuses by name, nothing changes, and no Git program is started.
+#[test]
+fn applying_a_stash_is_refused_by_name_and_changes_nothing() {
+    let (_sb, dir) = native_only("sp_apply_refused", &|d| write(d, "a.txt", "changed\n"));
+    let git = native_dated(T0 + 600);
+    assert!(git.stash(&location(&dir), None, false, &Cancel::new()).unwrap().created);
+    let entry = git.stashes(&location(&dir)).unwrap().remove(0);
+    let before = tree_of(&dir);
+    for drop in [false, true] {
+        let error = git.apply_stash(&location(&dir), &entry, drop, &Cancel::new()).unwrap_err();
+        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+        assert_same_tree(&before, &tree_of(&dir), "an apply that was refused changed something");
+    }
+    assert_eq!(git.stashes(&location(&dir)).unwrap().len(), 1, "the stash is still on the list");
+}

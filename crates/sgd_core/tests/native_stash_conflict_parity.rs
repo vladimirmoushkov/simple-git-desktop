@@ -219,7 +219,7 @@ fn first(side: &Path) -> StashEntry {
 }
 
 #[test]
-#[ignore = "not implemented natively yet: waits for lane C's guard module"]
+#[ignore = "apply is not native yet: it needs the merge writer (3-way merge into the working folder, conflict markers, AUTO_MERGE, `apply --cached`), which is not connected; see the boundary report"]
 fn applying_a_stash_matches_the_command_route() {
     let cases: Vec<(&str, Setup, Setup, bool, bool)> = vec![
         ("clean apply", b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)), b(|_| {}), false, false),
@@ -323,7 +323,7 @@ fn applying_a_stash_matches_the_command_route() {
 }
 
 #[test]
-#[ignore = "not implemented natively yet: waits for lane C's guard module"]
+#[ignore = "apply is not native yet: it needs the merge writer (3-way merge into the working folder, conflict markers, AUTO_MERGE, `apply --cached`), which is not connected; see the boundary report"]
 fn applying_a_stash_whose_list_changed_is_refused_with_nothing_touched() {
     let s = sides("stash_apply_stale", &|d| {
         stashed(d, &|d| write(d, "a.txt", "one\n"), false);

@@ -91,6 +91,18 @@ fn complete_line(text: &str) -> String {
     if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}\n") }
 }
 
+/// What Git writes to `COMMIT_EDITMSG` before it runs the hooks: the message with its whitespace cleaned up (trailing
+/// blanks and blank lines at either end stripped, runs of blank lines made one) unless the cleanup is `verbatim`.
+/// Comment lines stay: `strip` takes them out only of the commit's own message.
+fn editmsg_text(text: &str, mode: Cleanup) -> String {
+    match mode {
+        Cleanup::Verbatim => complete_line(text),
+        Cleanup::Whitespace | Cleanup::Strip => {
+            git2::message_prettify(text, None).map_or_else(|_| complete_line(text), |cleaned| complete_line(&cleaned))
+        }
+    }
+}
+
 /// How a path inside the Git folder is written in a hook's arguments: relative (`.git/COMMIT_EDITMSG`) in an
 /// ordinary checkout, absolute in a linked worktree, as Git shows them.
 pub(crate) fn git_path(repo: &Repository, name: &str) -> String {
@@ -240,10 +252,10 @@ pub fn commit(
     if tree_id == head_tree && merge_heads.is_empty() {
         let place = match &head {
             HeadState::Branch { name, .. } => format!("On branch {name}\n"),
-            HeadState::Detached(_) => "HEAD detached\n".to_string(),
+            HeadState::Detached(id) => format!("{}\n", detached_place(&repo, *id)),
         };
         // Git has written the message file by the time it finds that there is nothing to commit
-        let _ = std::fs::write(repo.path().join("COMMIT_EDITMSG"), complete_line(&start_text));
+        let _ = std::fs::write(repo.path().join("COMMIT_EDITMSG"), editmsg_text(&start_text, mode));
         if let Some(picked) = &pick {
             return Err(git_error(
                 format!(
@@ -264,7 +276,7 @@ pub fn commit(
 
     // 4. the message file and its hooks
     let message_path = repo.path().join("COMMIT_EDITMSG");
-    std::fs::write(&message_path, complete_line(&start_text))
+    std::fs::write(&message_path, editmsg_text(&start_text, mode))
         .map_err(|e| git_error(format!("fatal: could not write COMMIT_EDITMSG: {e}"), 128))?;
     let shown = git_path(&repo, "COMMIT_EDITMSG");
     hooks.run(
@@ -521,4 +533,62 @@ fn nothing_staged(repo: &Repository) -> String {
         text.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")");
     }
     text
+}
+
+/// Git's "HEAD detached at <name>" (the head is where the last `checkout` put it) or "HEAD detached from <name>" (it has
+/// moved since), as `wt_status_get_detached_from` finds it in the reflog of HEAD. The name is the branch or tag that was
+/// checked out when it still names that commit, else the abbreviated id. Without a `checkout` entry Git says "Not
+/// currently on any branch.".
+fn detached_place(repo: &Repository, head: Oid) -> String {
+    let Some((target, checked_out)) = last_checkout(repo) else { return "Not currently on any branch.".to_string() };
+    let abbreviated = |id: Oid| {
+        repo.find_object(id, None)
+            .and_then(|object| object.short_id())
+            .ok()
+            .and_then(|buffer| buffer.as_str().map(str::to_owned).ok())
+            .unwrap_or_else(|| id.to_string()[..7].to_string())
+    };
+    let name = named_commit(repo, &target, checked_out).unwrap_or_else(|| abbreviated(checked_out));
+    format!("HEAD detached {} {name}", if head == checked_out { "at" } else { "from" })
+}
+
+/// The newest "checkout: moving from <a> to <b>" entry of the reflog of HEAD: `<b>`, and the commit it left HEAD at.
+fn last_checkout(repo: &Repository) -> Option<(String, Oid)> {
+    let reflog = repo.reflog("HEAD").ok()?;
+    reflog.iter().find_map(|entry| {
+        let message = entry.message().ok()??;
+        let target = message.strip_prefix("checkout: moving from ")?.split_once(" to ")?.1;
+        Some((target.to_string(), entry.id_new()))
+    })
+}
+
+/// `target` as Git's `dwim_ref` reads it when exactly one reference answers to it and that reference is `commit`
+/// (a tag peeled).
+fn named_commit(repo: &Repository, target: &str, commit: Oid) -> Option<String> {
+    let rules = [
+        target.to_string(),
+        format!("refs/{target}"),
+        format!("refs/tags/{target}"),
+        format!("refs/heads/{target}"),
+        format!("refs/remotes/{target}"),
+        format!("refs/remotes/{target}/HEAD"),
+    ];
+    let mut found: Vec<git2::Reference> = Vec::new();
+    for rule in &rules {
+        if let Ok(reference) = repo.find_reference(rule) {
+            found.push(reference);
+        }
+    }
+    let [reference] = found.as_slice() else { return None };
+    if reference.peel_to_commit().ok()?.id() != commit {
+        return None;
+    }
+    let full = reference.name().ok()?;
+    // as `wt_status_get_detached_from` writes it: a tag or a remote-tracking branch without its prefix, a local branch
+    // (`refs/heads/side`) as it is; `HEAD` itself names nothing
+    if !full.starts_with("refs/") {
+        return None;
+    }
+    let name = full.strip_prefix("refs/tags/").or_else(|| full.strip_prefix("refs/remotes/")).unwrap_or(full);
+    Some(name.to_string())
 }

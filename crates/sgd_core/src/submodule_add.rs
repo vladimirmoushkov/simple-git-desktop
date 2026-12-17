@@ -217,26 +217,30 @@ impl Git {
 }
 
 /// Removes the header `[submodule "<name>"]` of `config` when no setting is left under it (the header an unset leaves).
+/// The file is read under `config.lock`, as Git's own rewrite does, so a change made between the read and the rename cannot
+/// be lost; a lock somebody else holds leaves the (harmless) header where it is.
 fn remove_empty_section(config: &Path, name: &str) {
-    let Ok(bytes) = std::fs::read(config) else { return };
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    let header = format!("[submodule \"{name}\"]");
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let Some(at) = lines.iter().position(|line| line.trim_end_matches(['\r', '\n']) == header) else { return };
-    let end = lines[at + 1..]
-        .iter()
-        .position(|line| line.trim_start().starts_with('['))
-        .map_or(lines.len(), |offset| at + 1 + offset);
-    if lines[at + 1..end].iter().any(|line| !line.trim().is_empty()) {
-        return;
-    }
-    let kept: String = lines[..at].iter().chain(lines[end..].iter()).copied().collect();
-    // through `config.lock`, as Git writes the file: a lock somebody else holds leaves the (harmless) header where it is
     let lock = config.with_file_name("config.lock");
     let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) else { return };
-    let written = std::io::Write::write_all(&mut file, kept.as_bytes()).and_then(|()| file.sync_all());
+    let replaced = (|| {
+        let bytes = std::fs::read(config).ok()?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let header = format!("[submodule \"{name}\"]");
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let at = lines.iter().position(|line| line.trim_end_matches(['\r', '\n']) == header)?;
+        let end = lines[at + 1..]
+            .iter()
+            .position(|line| line.trim_start().starts_with('['))
+            .map_or(lines.len(), |offset| at + 1 + offset);
+        if lines[at + 1..end].iter().any(|line| !line.trim().is_empty()) {
+            return None;
+        }
+        let kept: String = lines[..at].iter().chain(lines[end..].iter()).copied().collect();
+        std::io::Write::write_all(&mut file, kept.as_bytes()).and_then(|()| file.sync_all()).ok()?;
+        Some(())
+    })();
     drop(file);
-    if written.is_err() || std::fs::rename(&lock, config).is_err() {
+    if replaced.is_none() || std::fs::rename(&lock, config).is_err() {
         let _ = std::fs::remove_file(&lock);
     }
 }
@@ -273,6 +277,56 @@ mod config_tests {
         std::fs::write(&config, "[submodule \"libs\"]\n\turl = y\n").unwrap();
         remove_empty_section(&config, "libs");
         assert!(std::fs::read_to_string(&config).unwrap().contains("url = y"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Git rewrites the file under `config.lock`, reading it after it took the lock. A writer that commits while the
+    /// header is being removed must not lose its setting (a read before the lock could return the older text and write it
+    /// over the writer's). The two run against each other many times; every setting the writer committed must be there.
+    #[test]
+    fn a_setting_committed_while_the_empty_section_is_removed_is_not_lost() {
+        let root = folder("config-race");
+        let config = root.join("config");
+        let writes = 400;
+        let writer = {
+            let (config, lock) = (config.clone(), root.join("config.lock"));
+            std::thread::spawn(move || {
+                for index in 0..writes {
+                    // Git's own order: take the lock, read, write the lock, rename it over the file
+                    let mut file = loop {
+                        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                            Ok(file) => break file,
+                            Err(_) => std::thread::yield_now(),
+                        }
+                    };
+                    let mut text = std::fs::read_to_string(&config).unwrap();
+                    text.push_str(&format!("[extra \"{index}\"]\n\tkey = {index}\n"));
+                    std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+                    drop(file);
+                    std::fs::rename(&lock, &config).unwrap();
+                }
+            })
+        };
+        std::fs::write(&config, "[submodule \"libs\"]\n").unwrap();
+        while !writer.is_finished() {
+            remove_empty_section(&config, "libs");
+            // put the header back (under the lock, as the writer does) so that there is something to remove again
+            let lock = root.join("config.lock");
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                let mut text = std::fs::read_to_string(&config).unwrap();
+                if !text.contains("[submodule \"libs\"]") {
+                    text.insert_str(0, "[submodule \"libs\"]\n");
+                }
+                std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+                drop(file);
+                std::fs::rename(&lock, &config).unwrap();
+            }
+        }
+        writer.join().unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        for index in 0..writes {
+            assert!(text.contains(&format!("[extra \"{index}\"]\n\tkey = {index}\n")), "setting {index} was lost");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

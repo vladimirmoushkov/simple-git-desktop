@@ -45,14 +45,10 @@ use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
 use std::path::{Path, PathBuf};
 
 const REMOVE: &str = "remove a worktree";
-/// The same, as a noun, for "The ... stopped halfway".
-const REMOVAL: &str = "removal of the worktree";
+/// For "The attempt to ... stopped halfway."
+const REMOVAL: &str = "remove the worktree";
 
-const WORDING: Wording = Wording {
-    verb: "removal",
-    keep_advice: "Please commit your changes or stash them before you remove the worktree.",
-    move_advice: "Please move or remove them before you remove the worktree.",
-};
+const WORDING: Wording = Wording::REMOVE_WORKTREE;
 
 /// What the disk has at a path, looked at without following a link, a junction or any other reparse point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,17 +341,18 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
     // The ignored files go first. A stop here leaves every committed file where it was: the worktree is as clean as it
     // was, and a second removal checks it all again.
     let ignored_gone = !plan.ignored.is_empty();
-    for path in &plan.ignored {
-        delete_below(&resolved.join(path)).map_err(|e| {
-            partial_error(
-                REMOVAL,
-                format!(
-                    "failed to delete the ignored '{path}': {}. The committed files are untouched and the worktree was \
-                     kept; close what holds it and remove the worktree again.",
-                    clean_os(&e)
-                ),
-            )
-        })?;
+    // through the writer's removal of untracked paths: the folder that holds each one is looked at again right before
+    // the delete, a link goes as a link, and what is held or changed is named and kept
+    let removal = native_write::remove_untracked(&resolved, &plan.ignored);
+    if !removal.notices.is_empty() {
+        return Err(partial_error(
+            REMOVAL,
+            format!(
+                "{}. The committed files are untouched and the worktree was kept; if another program holds these, \
+                 close it, then remove the worktree again.",
+                removal.notices.join("; ")
+            ),
+        ));
     }
     step("worktree-remove:ignored-gone", ignored_gone)?;
     let state = marker_state(&repo).ok_or_else(|| {
@@ -529,23 +526,6 @@ fn plan_leftovers(git: &Git, opened: &RepositoryLocation, folder: &Path, index: 
     Ok(plan)
 }
 
-/// Deletes one name below the worktree: a link as a link, a folder with everything in it (std's recursive delete
-/// does not follow links either), a file after clearing a read-only mark.
-fn delete_below(path: &Path) -> std::io::Result<()> {
-    match see(path) {
-        Kind::Missing => Ok(()),
-        Kind::Link => std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path)),
-        Kind::Dir => std::fs::remove_dir_all(path),
-        Kind::File | Kind::Unreadable => std::fs::remove_file(path).or_else(|first| {
-            let mut permissions = std::fs::metadata(path)?.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            std::fs::set_permissions(path, permissions)?;
-            std::fs::remove_file(path).map_err(|_| first)
-        }),
-    }
-}
-
 /// The `.git` file last, then the folder, which must be empty by now. A listing that fails, or an entry of it that
 /// does, is not "empty": the `.git` file stays, so that the folder still points to its registration.
 fn finish_folder(folder: &Path) -> Result<()> {
@@ -576,9 +556,34 @@ fn finish_folder(folder: &Path) -> Result<()> {
             ),
         ));
     }
-    delete_below(&folder.join(".git")).map_err(|e| {
-        partial_error(REMOVAL, format!("failed to delete '.git': {}; the worktree was kept", clean_os(&e)))
-    })?;
+    // The `.git` file is the one raw delete left on the person's side of the folder, because the writer's call refuses
+    // Git's own names. It is a plain file that was checked when the removal began (a link or a folder in its place is
+    // refused here, never followed), in the worktree's own folder, and it holds only the path of the registration.
+    let git_file = folder.join(".git");
+    match see(&git_file) {
+        Kind::Missing => {}
+        Kind::File => {
+            std::fs::remove_file(&git_file)
+                .or_else(|first| {
+                    let mut permissions = std::fs::metadata(&git_file)?.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    permissions.set_readonly(false);
+                    std::fs::set_permissions(&git_file, permissions)?;
+                    std::fs::remove_file(&git_file).map_err(|_| first)
+                })
+                .map_err(|e| {
+                    partial_error(REMOVAL, format!("failed to delete '.git': {}; the worktree was kept", clean_os(&e)))
+                })?;
+        }
+        _ => {
+            return Err(partial_error(
+                REMOVAL,
+                "the '.git' of the worktree is not a plain file any more, so it was left as it is; the worktree was kept",
+            ));
+        }
+    }
+    // `remove_dir` takes away an empty folder and nothing else (a junction swapped in meanwhile goes as a link, its
+    // target is not opened), so this one call needs no check of its own
     std::fs::remove_dir(folder).map_err(|e| {
         partial_error(
             REMOVAL,
@@ -593,26 +598,39 @@ fn finish_folder(folder: &Path) -> Result<()> {
 /// the last file to go, so that a stop leaves a worktree that is still registered and can be removed again.
 fn remove_everything(folder: &Path) -> Result<()> {
     let resolved = native_write::resolved_folder(folder);
-    let mut failed: Vec<String> = Vec::new();
     let entries = std::fs::read_dir(&resolved)
         .map_err(|e| nothing_changed(format!("failed to delete '{}': {}", folder.display(), clean_os(&e))))?;
     step("worktree-remove:contents", false)?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
+    let mut names: Vec<String> = Vec::new();
+    let mut not_text: Vec<String> = Vec::new();
+    for entry in entries {
+        let name = entry
+            .map_err(|e| {
+                partial_error(
+                    REMOVAL,
+                    format!(
+                        "The folder '{}' could not be listed ({}); the worktree was kept.",
+                        folder.display(),
+                        clean_os(&e)
+                    ),
+                )
+            })?
+            .file_name();
         if name == ".git" {
             continue;
         }
-        if let Err(error) = delete_below(&resolved.join(&name)) {
-            failed.push(format!("'{}' ({})", name.to_string_lossy(), clean_os(&error)));
+        match name.to_str() {
+            Some(text) => names.push(text.to_string()),
+            None => not_text.push(name.to_string_lossy().into_owned()),
         }
     }
+    let removal = native_write::remove_untracked(&resolved, &names);
+    let mut failed = removal.notices;
+    failed.extend(not_text.iter().map(|name| format!("'{name}' has a name that is not text and was left as it is")));
     if !failed.is_empty() {
         return Err(partial_error(
             REMOVAL,
-            format!(
-                "failed to delete {}. The worktree was kept; remove it again after closing what holds them.",
-                list(&failed)
-            ),
+            format!("{}. The worktree was kept; remove it again after closing what holds them.", failed.join("; ")),
         ));
     }
     step("worktree-remove:contents-gone", true)?;

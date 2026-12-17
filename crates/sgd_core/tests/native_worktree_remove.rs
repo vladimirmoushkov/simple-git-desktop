@@ -724,10 +724,13 @@ fn a_removal_that_stopped_on_a_held_file_does_not_make_the_next_one_delete_what_
     });
     let held = stop_on_a_held_ignored_file(&s, "wts/one");
     drop(held);
+    // the ignored notes went with the first attempt (a rule ignored them, as in Git); the person writes new ones after
+    // the stop, and takes the rule away
     git_ok(&s.native_root.join("wts/one"), &["checkout", "--", "."]);
     for repo in [&s.git, &s.native] {
         std::fs::write(repo.join(".git/info/exclude"), "").unwrap();
     }
+    both(&s, |root| append(root, "wts/one/notes.local", "my notes, written after the stop\n"));
     same_refusal(&s, "wts/one", "an exclude rule that is gone", &["notes.local"]);
 
     // (2) a file of the ignored folder that the person staged with `git add -f`
@@ -938,5 +941,74 @@ fn the_messages_of_a_removal_that_stopped_name_the_removal() {
     sgd_core::native_write::set_failpoint(None);
     let Outcome::Partial(text) = &outcome else { panic!("{outcome:?}") };
     assert!(!text.contains("remove a worktree stopped"), "{text}");
-    assert!(text.starts_with("The removal of the worktree stopped halfway."), "{text}");
+    assert!(text.starts_with("The attempt to remove the worktree stopped halfway."), "{text}");
+}
+
+// ------------------------------------------------------------------------------------- R2: deletes of ignored files
+
+/// R2 of the review: an ignored file in a folder that another program swaps for a junction during the removal. The
+/// delete does not go through the junction: the file outside the worktree is whole, the removal stops with the
+/// worktree kept, and the committed files are untouched. Swapped before the removal of the path starts, and in the
+/// moment between the look at the holding folder and the delete.
+#[cfg(windows)]
+#[test]
+fn an_ignored_file_below_a_folder_swapped_for_a_junction_is_not_deleted_through_it() {
+    for (variant, at) in [("before", "worktree-remove:proved"), ("inside", "remove-untracked:logs/x.log")] {
+        let s = sides(&format!("rm_r2_swap_{variant}"), &["wts/one"]);
+        let outside = s._sb.path("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x.log"), "precious, outside the worktree\n").unwrap();
+        let wt = s.native_root.join("wts/one");
+        append(&wt, "logs/x.log", "ignored log\n");
+        let (wt2, out2, moved) = (wt.clone(), outside.clone(), s._sb.path("moved-logs"));
+        let mut done = false;
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+            if name == at && !done {
+                done = true;
+                std::fs::rename(wt2.join("logs"), &moved).unwrap();
+                junction(&wt2.join("logs"), &out2);
+            }
+            None
+        })));
+        let outcome = native_side(&s, "wts/one", 0);
+        sgd_core::native_write::set_failpoint(None);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("x.log")).unwrap_or_default(),
+            "precious, outside the worktree\n",
+            "{variant}: a file outside the worktree was deleted ({outcome:?})"
+        );
+        assert!(matches!(outcome, Outcome::Partial(_)), "{variant}: {outcome:?}");
+        assert!(s.native.join(".git/worktrees/one").exists(), "{variant}: the registration is gone");
+        assert!(wt.join("a.txt").exists(), "{variant}: a committed file was removed before the ignored ones");
+    }
+}
+
+/// With force, the same: the contents are removed through the writer's call, a link as a link.
+#[cfg(windows)]
+#[test]
+fn a_forced_removal_never_deletes_through_a_junction_swapped_in_during_it() {
+    let s = sides("rm_r2_forced", &["wts/one"]);
+    let outside = s._sb.path("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("x.log"), "precious, outside the worktree\n").unwrap();
+    let wt = s.native_root.join("wts/one");
+    append(&wt, "logs/x.log", "ignored log\n");
+    let (wt2, out2, moved) = (wt.clone(), outside.clone(), s._sb.path("moved-logs"));
+    let mut done = false;
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+        if name == "worktree-remove:contents" && !done {
+            done = true;
+            std::fs::rename(wt2.join("logs"), &moved).unwrap();
+            junction(&wt2.join("logs"), &out2);
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 1);
+    sgd_core::native_write::set_failpoint(None);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("x.log")).unwrap(),
+        "precious, outside the worktree\n",
+        "{outcome:?}"
+    );
+    assert!(!wt.exists() || matches!(outcome, Outcome::Partial(_)), "{outcome:?}");
 }

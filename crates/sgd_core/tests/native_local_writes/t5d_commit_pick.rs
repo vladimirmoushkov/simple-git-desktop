@@ -131,12 +131,15 @@ fn a_pick_with_unresolved_conflicts_and_a_pick_of_several_commits_are_refused() 
     // the conflict is still in the index: Git's error for unmerged files
     let error = commit(&native_dated(T0 + 900), &pair.location(), &request, &Cancel::new()).expect_err("unmerged");
     assert!(format!("{error}").contains("unmerged files"), "{error}");
-    // a pick of several commits has a sequencer folder: still refused, by name
+    // a pick of several commits that stopped on one is committed like a single one (t5d_pick); a revert sequence has
+    // its own rules and is refused, by name
     pair.both(|d| {
         write(d, "f", "resolved\n");
         git_ok(d, &["add", "f"]);
+        std::fs::remove_file(git_dir(d).join("CHERRY_PICK_HEAD")).unwrap();
+        std::fs::write(git_dir(d).join("REVERT_HEAD"), git_ok(d, &["rev-parse", "HEAD"])).unwrap();
         std::fs::create_dir_all(git_dir(d).join("sequencer")).unwrap();
-        std::fs::write(git_dir(d).join("sequencer").join("todo"), "pick 0123456 later\n").unwrap();
+        std::fs::write(git_dir(d).join("sequencer").join("todo"), "revert 0123456 later\n").unwrap();
     });
     let before = snapshot(&pair.native);
     let error = commit(&native_dated(T0 + 900), &pair.location(), &request, &Cancel::new()).expect_err("sequence");

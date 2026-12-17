@@ -480,10 +480,11 @@ fn fast_forward(
     const OP: &str = "merge";
     let head_tree = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?.tree_id();
     let target_tree = repo.find_commit(theirs).map_err(|e| super::fatal(&e))?.tree_id();
+    let git_dir = repo.path().to_path_buf();
+    // ORIG_HEAD is there before the files are looked at, and stays when the move is refused
+    write_state_file(&git_dir, "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
     // "Updating a..b" is Git's standard output; what a refusal says is its standard error alone
     let landed = land(git, location, repo, head_tree, target_tree, &[], None, OP, MERGE_WORDING, progress, cancel)?;
-    let git_dir = repo.path().to_path_buf();
-    write_state_file(&git_dir, "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
     if landed.rewritten {
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, cancel);
     }

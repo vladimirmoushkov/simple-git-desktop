@@ -251,8 +251,27 @@ impl<'a> Run<'a> {
         }
         let author = commit.author().to_owned();
         drop(commit);
-        self.commit_pick(&author, &message, worked.tree)?;
-        Ok(Step::Committed)
+        // while it is committed the pick shows as in progress, to the hooks too; a hook that refuses leaves it so
+        write_state_file(&git_dir, "CHERRY_PICK_HEAD", format!("{picked}\n").as_bytes())?;
+        write_state_file(&git_dir, "MERGE_MSG", message.as_bytes())?;
+        match self.commit_pick(&author, &message, worked.tree) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(git_dir.join("CHERRY_PICK_HEAD"));
+                let _ = std::fs::remove_file(git_dir.join("MERGE_MSG"));
+                Ok(Step::Committed)
+            }
+            Err(error) => match super::hooks::hook_failed(&error) {
+                Some(failed) => {
+                    let mut text = failed.output.trim().to_string();
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("error: '{}' hook failed\nfatal: cherry-pick failed", failed.hook));
+                    Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message: text })
+                }
+                None => Err(error),
+            },
+        }
     }
 
     /// The commit of a clean pick: the message, `prepare-commit-msg`, the commit, the branch and `post-commit`.
@@ -580,7 +599,7 @@ pub fn abort_cherry_pick(
     cancel.check()?;
     let git_dir = location.git_directory.clone();
     let Some(files) = read_sequencer_files(&git_dir) else {
-        return Err(git_error("No cherry-pick is in progress.", -1));
+        return Err(git_error("error: no cherry-pick or revert in progress\nfatal: cherry-pick failed", 128));
     };
     let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
     let mut run = Run::open(git, location, &options, progress, cancel)?;

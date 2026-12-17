@@ -545,6 +545,116 @@ fn fold_twins(writes: &[&Job]) -> HashSet<String> {
     writes.iter().filter(|job| seen[&job.path.to_ascii_lowercase()] > 1).map(|job| job.path.clone()).collect()
 }
 
+/// How often one folder may be made by "another worker" (creating answers "exists") while looking at it still answers
+/// "not found" before the walk gives up: the two answers together mean the folder is not one this move can use (a
+/// dangling junction, a name the system hides), and waiting would never end.
+const FOLDER_ATTEMPTS: usize = 8;
+
+/// Looks at every folder from `workdir` down to the parent of `path`: none may be a link, a junction or a file. With
+/// `create` the missing ones are made; without it a missing one answers `None` (nothing is there). `look` and `make`
+/// are the file system's answers to looking at a folder and to creating one (they are the system's own, except in the
+/// tests).
+fn walk_folders(
+    workdir: &Path,
+    path: &str,
+    create: bool,
+    look: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+    make: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>, String> {
+    let mut current = workdir.to_path_buf();
+    let parts: Vec<&str> = path.split('/').collect();
+    for part in &parts[..parts.len() - 1] {
+        current.push(part);
+        let mut exists_but_not_found = 0usize;
+        loop {
+            match look(&current) {
+                Ok(meta) => {
+                    if is_link(&meta, &current) {
+                        return Err(format!("{} is a link, which is not followed", rel(workdir, &current)));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!("{} is a file where a folder is needed", rel(workdir, &current)));
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => match make(&current) {
+                    Ok(()) => {}
+                    // another worker made it: look again, a few times
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        exists_but_not_found += 1;
+                        if exists_but_not_found >= FOLDER_ATTEMPTS {
+                            return Err(format!(
+                                "{} cannot be made and cannot be looked at: the system says it exists and that it \
+                                 is not there",
+                                rel(workdir, &current)
+                            ));
+                        }
+                        std::thread::yield_now();
+                    }
+                    Err(error) => {
+                        return Err(format!("{}: {}", rel(workdir, &current), reason(&error)));
+                    }
+                },
+                Err(error) => return Err(format!("{}: {}", rel(workdir, &current), reason(&error))),
+            }
+        }
+    }
+    Ok(Some(current))
+}
+
+#[cfg(test)]
+mod folder_walk_tests {
+    use super::*;
+
+    /// L11: "exists" when making and "not found" when looking, for ever, used to spin with the index locked.
+    #[test]
+    fn a_folder_that_exists_and_is_not_there_is_refused_not_waited_for() {
+        let looks = std::cell::Cell::new(0usize);
+        let result = walk_folders(
+            Path::new("work"),
+            "a/b/file.txt",
+            true,
+            &|_| {
+                looks.set(looks.get() + 1);
+                assert!(looks.get() < 10_000, "the walk never ends");
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            },
+            &|_| Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        );
+        let message = result.expect_err("refused");
+        assert!(message.contains("a cannot be made and cannot be looked at"), "{message}");
+        assert!(looks.get() <= FOLDER_ATTEMPTS + 1, "{}", looks.get());
+    }
+
+    /// Another worker making the folder at the same time is still fine: one more look finds it.
+    #[test]
+    fn a_folder_another_worker_made_is_found_on_the_next_look() {
+        let dir = std::env::temp_dir().join(format!("sgd-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = std::cell::Cell::new(false);
+        let result = walk_folders(
+            &dir,
+            "a/file.txt",
+            true,
+            &|folder| {
+                if made.get() { std::fs::symlink_metadata(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) }
+                .map(|m| {
+                    let _ = folder;
+                    m
+                })
+            },
+            &|_| {
+                made.set(true);
+                Err(std::io::ErrorKind::AlreadyExists.into())
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_ok(), "{result:?}");
+    }
+}
+
 impl Worker<'_> {
     fn repo(&mut self) -> Result<&Repository, String> {
         if self.repo.is_none() {
@@ -560,41 +670,13 @@ impl Worker<'_> {
     /// Looks at every folder from the working folder down to the parent of `path`: none may be a link, a junction or
     /// a file. With `create` the missing ones are made; without it a missing one answers `None` (nothing is there).
     fn walk_parents(&self, path: &str, create: bool) -> Result<Option<PathBuf>, String> {
-        let mut current = self.prepared.workdir.clone();
-        let parts: Vec<&str> = path.split('/').collect();
-        for part in &parts[..parts.len() - 1] {
-            current.push(part);
-            loop {
-                match std::fs::symlink_metadata(&current) {
-                    Ok(meta) => {
-                        if is_link(&meta, &current) {
-                            return Err(format!(
-                                "{} is a link, which is not followed",
-                                rel(&self.prepared.workdir, &current)
-                            ));
-                        }
-                        if !meta.is_dir() {
-                            return Err(format!(
-                                "{} is a file where a folder is needed",
-                                rel(&self.prepared.workdir, &current)
-                            ));
-                        }
-                        break;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&current) {
-                        Ok(()) => {}
-                        // another worker made it: look again
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(error) => {
-                            return Err(format!("{}: {}", rel(&self.prepared.workdir, &current), reason(&error)));
-                        }
-                    },
-                    Err(error) => return Err(format!("{}: {}", rel(&self.prepared.workdir, &current), reason(&error))),
-                }
-            }
-        }
-        Ok(Some(current))
+        walk_folders(
+            &self.prepared.workdir,
+            path,
+            create,
+            &|folder| std::fs::symlink_metadata(folder),
+            &|folder| std::fs::create_dir(folder),
+        )
     }
 
     fn parent(&self, path: &str) -> Result<PathBuf, String> {

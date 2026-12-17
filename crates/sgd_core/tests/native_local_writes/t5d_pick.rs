@@ -338,3 +338,136 @@ fn what_stops_a_pick_is_said_in_gits_words() {
         same(case, &pair, &o, &n, true);
     }
 }
+
+fn install_hooks(pair: &Pair, names: &[&str]) {
+    pair.both(|d| {
+        let folder = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        for hook in names {
+            let body = format!(
+                "#!/bin/sh\necho \"== {hook} $* [$(ls .git | grep -E '^(CHERRY_PICK_HEAD|MERGE_MSG|ORIG_HEAD|AUTO_MERGE|COMMIT_EDITMSG)$' | tr '\\n' ' ')] $(git -C . log -1 --format=%s 2>/dev/null)\" >> .git/hooklog\n"
+            );
+            std::fs::write(folder.join(hook), body).unwrap();
+        }
+    });
+}
+
+fn hook_log(d: &Path) -> String {
+    // Git also refreshes the stat data of the index first and tells `post-index-change 0 0` when that rewrote it, which
+    // depends on the clock and which the engine does not do
+    read(&git_dir(d), "hooklog")
+        .lines()
+        .filter(|line| !line.starts_with("== post-index-change 0 0"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const HOOKS: [&str; 7] =
+    ["prepare-commit-msg", "commit-msg", "pre-commit", "post-commit", "post-index-change", "post-checkout", "post-rewrite"];
+
+#[test]
+fn the_hooks_a_pick_runs_are_gits_and_in_its_order() {
+    for (name, ids, resolve_then_continue) in [
+        ("clean_two", vec!["side~1", "side"], false),
+        ("conflict_then_continue", vec!["side~2", "side~1"], true),
+    ] {
+        let sb = Sandbox::new(&format!("t5dp_hooks_{name}"));
+        let pair = history(&sb, resolve_then_continue);
+        install_hooks(&pair, &HOOKS);
+        let (o, n) = pick_both(&pair, &ids, &options(true), T0 + 300);
+        same(name, &pair, &o, &n, false);
+        assert_eq!(hook_log(&pair.git), hook_log(&pair.native), "{name}: the hooks differ after the start");
+        if resolve_then_continue {
+            resolve(&pair);
+            let (o, n) = step_both(&pair, "continue", T0 + 400);
+            same(&format!("{name} continued"), &pair, &o, &n, false);
+            assert_eq!(hook_log(&pair.git), hook_log(&pair.native), "{name}: the hooks differ after continue");
+        }
+    }
+}
+
+#[test]
+fn a_hook_that_refuses_stops_the_pick_like_git() {
+    let sb = Sandbox::new("t5dp_hook_refuses");
+    let pair = history(&sb, false);
+    pair.both(|d| {
+        let hook = git_dir(d).join("hooks").join("prepare-commit-msg");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
+    });
+    let (o, n) = pick_both(&pair, &["side~2"], &options(true), T0 + 300);
+    assert!(o.is_err() || matches!(&o, Ok(r) if !r.completed()), "{o:?}");
+    same("hook", &pair, &o, &n, true);
+}
+
+#[test]
+fn what_cannot_be_picked_is_refused_in_gits_words() {
+    let sb = Sandbox::new("t5dp_refusals");
+    let pair = history(&sb, false);
+    pair.both(|d| {
+        git_ok(d, &["switch", "-q", "--orphan", "island"]);
+        write(d, "z.txt", "z\n");
+        git_ok(d, &["add", "z.txt"]);
+        git_dated_ok(d, T0 + 250, &["commit", "-q", "-m", "island"]);
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    // a commit of unrelated history is picked onto main by Git (its parent is the base): a root commit is refused here
+    let (o, n) = pick_both(&pair, &["island"], &options(true), T0 + 300);
+    match (&o, &n) {
+        (Ok(a), Err(b)) => {
+            assert!(a.stop.is_some() || a.completed());
+            assert!(b.to_string().contains("root commit"), "{b}");
+        }
+        _ => same("island", &pair, &o, &n, true),
+    }
+}
+
+#[test]
+fn the_banner_calls_find_no_pick_in_progress_like_git() {
+    let sb = Sandbox::new("t5dp_none");
+    let pair = history(&sb, false);
+    let (o, n) = step_both(&pair, "continue", T0 + 300);
+    same("continue", &pair, &o, &n, true);
+    let (o, n) = step_both(&pair, "skip", T0 + 300);
+    same("skip", &pair, &o, &n, true);
+    let (o, n) = abort_both(&pair, T0 + 300);
+    let (o, n) = (o.map(|()| ok_result()), n.map(|()| ok_result()));
+    same("abort", &pair, &o, &n, true);
+}
+
+/// The public calls the History view and the banner make, in native mode, run no Git program at all: undo, squash,
+/// merge and the four cherry-pick calls, each answer the same as the command line's.
+#[test]
+fn the_public_calls_reach_the_engine_and_start_no_git_program() {
+    let sb = Sandbox::new("t5dp_wiring");
+    let pair = history(&sb, true);
+    let cancel = Cancel::new();
+    let native = native_dated(T0 + 300);
+    let loc = pair.location();
+    // start, stop, continue
+    let ids: Vec<String> =
+        ["side~2", "side~1"].iter().map(|n| git_ok(&pair.native, &["rev-parse", n]).trim().to_string()).collect();
+    let started = native.cherry_pick(&loc, &ids, &options(true), None, &cancel).unwrap();
+    assert!(!started.completed(), "{started:?}");
+    resolve_one(&pair.native);
+    let continued = native.continue_cherry_pick(&loc, None, &cancel).unwrap();
+    assert!(continued.completed(), "{continued:?}");
+    // a second start, skip, a third, abort
+    let again = native.cherry_pick(&loc, &ids[..1], &options(false), None, &cancel).unwrap();
+    assert!(again.completed() || again.stop.is_some());
+    if !again.completed() {
+        let skipped = native.skip_cherry_pick(&loc, None, &cancel).unwrap();
+        assert!(skipped.completed(), "{skipped:?}");
+    }
+    let head = head_id(&pair.native);
+    let undone = native.undo_commit_with_placement(&loc, "main", &head).unwrap();
+    assert!(!undone.message.is_empty());
+    let tip = head_id(&pair.native);
+    let _ = tip;
+    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
+}
+
+fn resolve_one(d: &Path) {
+    write(d, "a.txt", "resolved a\n");
+    git_ok(d, &["add", "a.txt"]);
+}

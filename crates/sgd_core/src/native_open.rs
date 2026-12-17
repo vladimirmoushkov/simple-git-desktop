@@ -42,6 +42,26 @@ pub(crate) fn ownership_message(top_level: &Path) -> String {
     )
 }
 
+/// Whether `core.worktree` of a repository names exactly `folder`, the folder the search found it in. Every submodule
+/// Git makes is that case (its own configuration says `worktree = ../../../<path>`, relative to its Git directory,
+/// and the `.git` file in `folder` leads to it); an absolute path is the same. A value that names another folder is
+/// not read (Git takes that folder as the working tree, wherever the search began), and neither is a linked
+/// worktree's (Git ignores the setting there).
+pub(crate) fn core_worktree_is(
+    config: &git2::Config,
+    git_directory: &Path,
+    common_directory: &Path,
+    folder: &Path,
+) -> bool {
+    if !same_path(git_directory, common_directory) {
+        return false;
+    }
+    let Ok(value) = config.get_string("core.worktree") else { return false };
+    let named = Path::new(&value);
+    let resolved = if named.is_absolute() { named.to_path_buf() } else { git_directory.join(named) };
+    same_path(&resolved, folder)
+}
+
 fn trimmed(path: &Path) -> PathBuf {
     PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']))
 }
@@ -81,7 +101,13 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
         return Err(unsupported_error("open this repository", decline.reason().to_string()));
     }
     if config_has(&config, "core.worktree") {
-        return Err(unsupported_error("open this repository", "core.worktree is set, which is not read yet"));
+        let found = top_level_of(&directory, &context.ceilings().iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        if !core_worktree_is(&config, &git_directory, &common_directory, &found) {
+            return Err(unsupported_error(
+                "open this repository",
+                "core.worktree names another folder than the one the repository was found in, which is not read yet",
+            ));
+        }
     }
     if repository.is_bare() {
         return Ok(RepositoryLocation { common_directory, git_directory, worktree_path: None, is_bare: true });

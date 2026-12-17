@@ -360,6 +360,37 @@ impl<'a> Disk<'a> {
     }
 }
 
+/// The spelling the disk has for `relative`: each part as the listing of its folder gives it (equal, or equal but for
+/// ASCII capitals). `None` when a part is missing, a folder on the way is a link, or a listing cannot be read.
+fn on_disk_spelling(workdir: &Path, relative: &str) -> Option<String> {
+    let parts: Vec<&str> = relative.split('/').collect();
+    let mut current = workdir.to_path_buf();
+    let mut spelled: Vec<String> = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        let mut found: Option<String> = None;
+        for entry in std::fs::read_dir(&current).ok()? {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            if name == *part {
+                found = Some(name);
+                break;
+            }
+            if name.eq_ignore_ascii_case(part) {
+                found = Some(name);
+            }
+        }
+        let name = found?;
+        current.push(&name);
+        if at + 1 < parts.len() {
+            let meta = std::fs::symlink_metadata(&current).ok()?;
+            if writer::is_link(&meta, &current) || !meta.is_dir() {
+                return None;
+            }
+        }
+        spelled.push(name);
+    }
+    Some(spelled.join("/"))
+}
+
 /// Only this means "there is nothing": a name that cannot be looked at is unknown, not absent.
 fn is_absent(error: &std::io::Error) -> bool {
     matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
@@ -755,6 +786,23 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
             Look::OtherSpelling => {
                 found.spelling.push(path.to_string());
                 continue;
+            }
+            Look::CaseOnly(_) if change.new.is_none() && settings.ignorecase => {
+                // a removal: the file the index names is on the disk under another spelling of capitals. On a disk that
+                // does not tell capitals apart, the index's spelling opens exactly that file (the same kind, size and
+                // time), and removing it is what Git does (`git rm`, `git worktree remove`).
+                let same = on_disk_spelling(workdir, path).and_then(|on_disk| {
+                    let (by_disk, by_index) = (see(&workdir.join(on_disk)), see(&workdir.join(path)));
+                    (by_disk == by_index && !matches!(by_disk.kind, Kind::Missing | Kind::Unreadable | Kind::Link))
+                        .then_some(by_disk)
+                });
+                match same {
+                    Some(seen) => Some(seen),
+                    None => {
+                        found.spelling.push(path.to_string());
+                        continue;
+                    }
+                }
             }
             Look::CaseOnly(actual) => {
                 // the old name is a tracked file of this move, or a folder with only such files: it goes first

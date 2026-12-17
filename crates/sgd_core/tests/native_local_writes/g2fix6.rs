@@ -228,3 +228,118 @@ fn a_switch_in_a_checkout_reached_through_a_folder_link_is_done_like_git() {
     });
     result.unwrap();
 }
+
+/// A linked worktree whose `.git` file names its Git folder through a junction (the main repository's `.git` is
+/// reached by the junction): the switch is done like Git does it, and no lock passes through the junction.
+#[test]
+fn a_linked_worktree_whose_git_file_goes_through_a_junction_is_switched_like_git() {
+    let sb = Sandbox::new("g2fix6_gitfile");
+    let pair = Pair::new(&sb);
+    let mut worktrees = Vec::new();
+    for (name, main) in [("git", &pair.git), ("native", &pair.native)] {
+        let wt = sb.path(&format!("wt-{name}"));
+        git_ok(main, &["worktree", "add", "-q", "-b", "wtb", &wt.to_string_lossy(), "main"]);
+        let junction = sb.path(&format!("jn-{name}"));
+        assert!(link_folder(&junction, &main.join(".git"), false), "a junction can always be made");
+        let admin = junction.join("worktrees").join(format!("wt-{name}"));
+        let text = std::fs::read_to_string(wt.join(".git")).unwrap();
+        assert!(text.starts_with("gitdir:"), "{text}");
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.to_string_lossy().replace('\\', "/"))).unwrap();
+        // Git itself works through the junction
+        assert!(git_try(&wt, &["status", "--short"]).ok(), "Git reads the worktree through the junction");
+        worktrees.push((wt, junction));
+    }
+    let oracle = git_try(&worktrees[0].0, &["switch", "-q", "other"]);
+    let result = switch_branch(&native(), &location(&worktrees[1].0), "other", &Cancel::new());
+    let (git_state, native_state) = (
+        git_ok(&worktrees[0].0, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]),
+        git_ok(&worktrees[1].0, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]),
+    );
+    let (git_files, native_files) = (worktree_files(&worktrees[0].0), worktree_files(&worktrees[1].0));
+    for (_, junction) in &worktrees {
+        unlink_folder(junction);
+    }
+    assert!(oracle.ok(), "{}", oracle.text());
+    result.unwrap();
+    assert_eq!(native_state, git_state);
+    assert_eq!(native_files, git_files);
+    assert!(only_locks_left(&pair.native).is_empty());
+}
+
+/// What a finished switch clears (`remove_branch_state`): the merge message and mode, a squash message, the merge
+/// recorder's pointer and the `AUTO_MERGE` tree; and what it leaves (`ORIG_HEAD`, `FETCH_HEAD`, `COMMIT_EDITMSG`).
+#[test]
+fn a_switch_clears_the_merge_state_that_git_clears_and_no_other() {
+    use sgd_core::native_write::create_branch;
+    for what in ["switch", "create", "same branch"] {
+        let sb = Sandbox::new("g2fix6_state");
+        let pair = Pair::new(&sb);
+        let plant = |d: &Path| {
+            let tree = git_ok(d, &["rev-parse", "HEAD^{tree}"]);
+            for name in
+                ["SQUASH_MSG", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG"]
+            {
+                std::fs::write(git_dir(d).join(name), "planted\n").unwrap();
+            }
+            std::fs::write(git_dir(d).join("AUTO_MERGE"), tree).unwrap();
+            std::fs::create_dir_all(git_dir(d).join("rr-cache")).unwrap();
+            std::fs::write(git_dir(d).join("rr-cache").join("z"), "kept\n").unwrap();
+        };
+        plant(&pair.git);
+        plant(&pair.native);
+        match what {
+            "switch" => {
+                git_ok(&pair.git, &["switch", "-q", "other"]);
+                switch_branch(&native(), &pair.location(), "other", &Cancel::new()).unwrap();
+            }
+            "create" => {
+                git_ok(&pair.git, &["switch", "-q", "-c", "fresh"]);
+                create_branch(&native(), &pair.location(), "fresh", &Cancel::new()).unwrap();
+            }
+            _ => {
+                git_ok(&pair.git, &["switch", "-q", "main"]);
+                switch_branch(&native(), &pair.location(), "main", &Cancel::new()).unwrap();
+            }
+        }
+        assert_eq!(git_files(&pair.native), git_files(&pair.git), "{what}: the files of the Git folder");
+        assert_same(what, &pair);
+    }
+}
+
+/// A switch tells how far the files are: "Updating files", from the first report to every file done, never going back,
+/// and never offering a cancel (once the files move, the move runs to its end).
+#[test]
+fn a_switch_reports_the_files_it_writes() {
+    use sgd_core::native_write::switch_branch_with_progress;
+    let sb = Sandbox::new("g2fix6_progress");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        git_ok(d, &["switch", "-q", "other"]);
+        for i in 0..120 {
+            write(d, &format!("many/f{i}.txt"), &format!("file {i}\n"));
+        }
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 300, &["commit", "-q", "-m", "many"]);
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    git_ok(&pair.git, &["switch", "-q", "other"]);
+    let reports = std::cell::RefCell::new(Vec::new());
+    let notices = switch_branch_with_progress(
+        &native(),
+        &pair.location(),
+        "other",
+        Some(&|report| reports.borrow_mut().push(report)),
+        &Cancel::new(),
+    )
+    .unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_same("switch with progress", &pair);
+    let reports = reports.into_inner();
+    assert!(!reports.is_empty());
+    assert!(reports.iter().all(|r| r.phase == "Updating files" && !r.can_cancel && !r.is_remote), "{reports:?}");
+    let counts: Vec<i64> = reports.iter().map(|r| r.completed.unwrap()).collect();
+    assert_eq!(counts.first(), Some(&0), "{counts:?}");
+    assert_eq!(counts.last(), Some(&121), "{counts:?}");
+    assert!(counts.windows(2).all(|w| w[0] < w[1]), "{counts:?}");
+    assert_eq!(reports.last().unwrap().percent, Some(100));
+}

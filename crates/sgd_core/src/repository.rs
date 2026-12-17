@@ -215,6 +215,23 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        self.switch_noticing(location, branch, progress, cancel).map(|_| ())
+    }
+
+    /// As `switch`; also returns the notices of files the built-in engine could not write as the branch has them (Git
+    /// prints them as warnings and goes on): each names a file that shows as changed afterwards. Empty with Git.
+    pub fn switch_noticing(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
+        if self.is_native() {
+            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+                crate::native_write::switch_branch_with_progress(self, location, branch, progress, cancel)
+            });
+        }
         let mut args = strings(&["switch"]);
         if progress.is_some() {
             args.push("--progress".into());
@@ -223,6 +240,7 @@ impl Git {
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
             self.run_local_write(location, &require_worktree(location)?, &args, progress, &[])
         })
+        .map(|()| Vec::new())
     }
 
     /// A write of the local operations (switch, merge, commit, add worktree) in `directory`, inside the write lock:

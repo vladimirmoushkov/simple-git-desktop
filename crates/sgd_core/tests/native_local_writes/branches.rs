@@ -234,7 +234,8 @@ fn clean_switch_matches_git() {
     git_ok(&pair.git, &["switch", "-q", "main"]);
     switch_branch(&native(), &pair.location(), "main", &Cancel::new()).unwrap();
     assert_same("switch from a detached HEAD", &pair);
-    // the branch we are on: Git says so and does nothing
+    // the branch we are on: Git says so, and writes the reflog entry "moving from main to main"
+    git_ok(&pair.git, &["switch", "-q", "main"]);
     switch_branch(&native(), &pair.location(), "main", &Cancel::new()).unwrap();
     assert_same("already on it", &pair);
 }

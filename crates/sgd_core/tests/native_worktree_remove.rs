@@ -1242,3 +1242,116 @@ fn a_name_that_windows_reads_as_a_tracked_file_is_not_a_way_to_delete_it() {
         }
     }
 }
+
+#[cfg(windows)]
+fn rv7_copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        let kind = std::fs::symlink_metadata(&src).unwrap().file_type();
+        if kind.is_dir() {
+            rv7_copy_tree(&src, &dst);
+        } else if kind.is_file() {
+            // CopyFile keeps the modification time: the copy has the size and the time the index holds
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn rv7_files(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(base: &Path, at: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if std::fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                walk(base, &p, out);
+            } else {
+                out.push(p.strip_prefix(base).unwrap().display().to_string().replace('\\', "/"));
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// P1-1 (reviewer A, round 3): the worktree's folder is swapped for another one (a junction, or a plain folder) at a step
+/// before the bulk deletes. Byte-identical copies, and the person's own different files, sit in the other folder: none of
+/// them is deleted, and the removal does not say it finished.
+#[cfg(windows)]
+#[test]
+fn a_folder_put_under_the_worktrees_name_before_the_deletes_is_not_emptied() {
+    for (at, force) in [
+        ("worktree-remove:guarded", 0u8),
+        ("worktree-remove:proved", 0),
+        ("worktree-remove:ignored-gone", 0),
+        ("worktree-remove:contents", 1),
+    ] {
+        for (copies, as_junction) in [(true, true), (true, false), (false, true)] {
+            let s = sides(&format!("rm_p11_{}_{copies}_{as_junction}", at.replace([':', '.'], "_")), &["wts/one"]);
+            let wt = s.native_root.join("wts/one");
+            append(&wt, "notes.log", "ignored notes\n");
+            let outside = s.native_root.join("elsewhere");
+            if copies {
+                rv7_copy_tree(&wt, &outside);
+            } else {
+                for (path, text) in [
+                    ("notes.log", "the person's own log, not a copy\n"),
+                    ("a.txt", "the person's own a.txt\n"),
+                    ("sub/mine.txt", "a file only the other folder has\n"),
+                    ("other.txt", "a name the worktree does not have\n"),
+                ] {
+                    append(&outside, path, text);
+                }
+            }
+            let before = rv7_files(&outside);
+            let contents_before: Vec<String> =
+                before.iter().map(|f| std::fs::read_to_string(outside.join(f)).unwrap_or_default()).collect();
+            let aside = s.native_root.join("wts/one-aside");
+            let (wt2, outside2, aside2) = (wt.clone(), outside.clone(), aside.clone());
+            sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+                if name == at {
+                    std::fs::rename(&wt2, &aside2).unwrap();
+                    if as_junction {
+                        junction(&wt2, &outside2);
+                    } else {
+                        rv7_copy_tree(&outside2, &wt2);
+                    }
+                }
+                None
+            })));
+            let outcome = native_side(&s, "wts/one", force);
+            sgd_core::native_write::set_failpoint(None);
+            let label = format!("swap at {at} force {force} copies {copies} junction {as_junction}: {outcome:?}");
+            let target = if as_junction { outside.clone() } else { wt.clone() };
+            let after = rv7_files(&target);
+            let lost: Vec<&String> = before.iter().filter(|f| !after.contains(f)).collect();
+            assert!(lost.is_empty(), "{label}: lost in the folder under the name: {lost:?}");
+            let now: Vec<String> =
+                before.iter().map(|f| std::fs::read_to_string(target.join(f)).unwrap_or_default()).collect();
+            assert_eq!(now, contents_before, "{label}: a file in the folder under the name changed");
+            assert!(!matches!(outcome, Outcome::Done), "{label}: the removal said it was done");
+            if as_junction {
+                let _ = std::fs::remove_dir(&wt);
+            }
+        }
+    }
+}
+
+/// `remove_untracked` given a working folder that is itself a link deletes nothing in its target.
+#[cfg(windows)]
+#[test]
+fn a_working_folder_that_is_a_link_is_not_a_root_to_delete_in() {
+    let sb = Sandbox::new("rm_root_link");
+    let target = sb.path("elsewhere");
+    append(&target, "a.txt", "the person's own\n");
+    append(&target, "sub/mine.txt", "also theirs\n");
+    let link = sb.path("name");
+    junction(&link, &target);
+    let removal = sgd_core::native_write::remove_untracked(&link, &["a.txt".to_string(), "sub".to_string()]);
+    assert!(removal.removed.is_empty(), "{removal:?}");
+    assert_eq!(removal.notices.len(), 2, "{removal:?}");
+    assert_eq!(std::fs::read_to_string(target.join("a.txt")).unwrap(), "the person's own\n");
+    assert_eq!(std::fs::read_to_string(target.join("sub/mine.txt")).unwrap(), "also theirs\n");
+}

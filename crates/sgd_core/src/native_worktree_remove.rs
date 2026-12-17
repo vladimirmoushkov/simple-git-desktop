@@ -421,11 +421,12 @@ fn tracked_files_are_whole(index: &git2::Index, changes: &[Change], folder: &Pat
     in_order && changes.iter().all(|change| matches!(see(&folder.join(&change.path)), Kind::File | Kind::Link))
 }
 
-/// The guard's refusal of a file that holds something else than the index says (as opposed to a failure to read).
-fn is_overwrite_refusal(error: &anyhow::Error) -> bool {
+/// The guard's refusal of a file that holds something else than the index says (as opposed to a failure to read): its
+/// one sentence for changes (`Wording::whole_folder`), which names the resolved folder where Git names the argument.
+fn is_changes_refusal(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::process::GitError>()
-        .is_some_and(|e| e.exit_code == 1 && e.message.contains("would be overwritten"))
+        .is_some_and(|e| e.exit_code == 128 && e.message.contains("contains modified or untracked files"))
 }
 
 fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool) -> Result<()> {
@@ -449,7 +450,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
         Ok(token) => token,
         // With the marker the status was not asked: a file the proof refuses is what Git's status would have named,
         // so the person reads Git's words for it, and Git's exit code
-        Err(error) if trusted && is_overwrite_refusal(&error) => {
+        Err(error) if trusted && is_changes_refusal(&error) => {
             return Err(git_error(
                 format!("fatal: '{arg}' contains modified or untracked files, use --force to delete it"),
                 128,
@@ -475,6 +476,13 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     // The ignored files go first. A stop here leaves every committed file where it was: the worktree is as clean as it
     // was, and a second removal checks it all again.
     let ignored_gone = !plan.ignored.is_empty();
+    // the folder is still the one that was proved: a link put under its name since would make the deletes below reach
+    // another folder
+    if !is_same_folder(&resolved, &identity) {
+        return Err(nothing_changed(
+            "the folder of the worktree was replaced by another one while it was being looked at",
+        ));
+    }
     // through the writer's removal of untracked paths: the folder that holds each one is looked at again right before
     // the delete, a link goes as a link, and what is held or changed is named and kept
     let removal = native_write::remove_untracked(&resolved, &plan.ignored);
@@ -506,6 +514,13 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
             nothing_changed(cause)
         }
     })?;
+    if !is_same_folder(&resolved, &identity) {
+        return Err(if ignored_gone {
+            replaced_folder()
+        } else {
+            nothing_changed("the folder of the worktree was replaced by another one while it was being removed")
+        });
+    }
     let applied = worktree_writer::apply(token, &mut index).map_err(|stopped| {
         if stopped.changed {
             partial_error(
@@ -809,6 +824,12 @@ fn remove_everything(folder: &Path) -> Result<()> {
             Some(text) => names.push(text.to_string()),
             None => not_text.push(name.to_string_lossy().into_owned()),
         }
+    }
+    // it is the folder whose contents were listed (a link put under its name since would be listed and emptied)
+    if !is_same_folder(&resolved, &identity) {
+        return Err(nothing_changed(
+            "the folder of the worktree was replaced by another one while it was being looked at",
+        ));
     }
     let removal = native_write::remove_untracked(&resolved, &names);
     let mut failed = removal.notices;

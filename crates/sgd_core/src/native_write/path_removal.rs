@@ -50,6 +50,18 @@ const NOTICES_PER_PATH: usize = 8;
 /// Removes `paths` (relative to `workdir`, `/` between parts) as described in the module's text. Nothing here fails as
 /// a whole: the answer says path by path what happened.
 pub fn remove_untracked(workdir: &Path, paths: &[String]) -> Removal {
+    // A working folder that is itself a link (a junction put under its name after the caller looked at it) is not
+    // somewhere to delete in: canonicalizing it below would make its target the root, and every listed name there
+    // would go. The caller's own path is looked at before it is resolved.
+    if std::fs::symlink_metadata(workdir).is_ok_and(|meta| super::worktree_writer::is_link(&meta, workdir)) {
+        return Removal {
+            removed: Vec::new(),
+            notices: paths
+                .iter()
+                .map(|path| format!("{path} was left as it is (the working folder is a link, which is not followed)"))
+                .collect(),
+        };
+    }
     let workdir = super::resolved_folder(workdir);
     let root = std::fs::canonicalize(&workdir);
     let mut out = Removal::default();

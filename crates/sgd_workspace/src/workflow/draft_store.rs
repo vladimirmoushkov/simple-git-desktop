@@ -228,10 +228,20 @@ impl DraftStore {
         }
     }
 
-    /// The copies of unsaved drafts that an earlier session left beside the drafts file, found by the last `load` and
-    /// renamed to `<name>.kept` there. Each is returned once.
+    /// The copies of unsaved drafts that an earlier session left beside the drafts file, found by the last `load`.
+    /// They are renamed to `<name>.kept` here, so each is told once; a `load` that nobody asks about (the read at the
+    /// close) leaves them where they are, and the next start finds them.
     pub fn take_recovered_copies(&self) -> Vec<PathBuf> {
-        std::mem::take(&mut *self.inner.recovered.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        let found =
+            std::mem::take(&mut *self.inner.recovered.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut kept = Vec::new();
+        for path in found {
+            let target = PathBuf::from(format!("{}.kept", path.display()));
+            if !target.exists() && fs::rename(&path, &target).is_ok() {
+                kept.push(target);
+            }
+        }
+        kept
     }
 
     /// The file the unsaved drafts were written to at the last `flush` that could not read the drafts file, if any.
@@ -414,10 +424,11 @@ impl Inner {
 
     /// Copies of unsaved drafts that an earlier session left beside the file: kept, and told once.
     fn find_copies(&self, file: &Path) {
-        let kept = keep_copies_beside(file);
-        if !kept.is_empty() {
-            self.recovered.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(kept);
-        }
+        // this session's own copy (made at a close) is not "recovered"
+        let own = self.beside.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let mut found = copies_beside(file);
+        found.retain(|path| Some(path) != own.as_ref());
+        *self.recovered.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
     }
 
     /// Writes what is in memory to `<name>.unsaved-<seconds>.json` beside the drafts file (never over it).
@@ -497,8 +508,8 @@ fn write_new_copy(file: &Path, stem: &str, seconds: u64, snapshot: &str) -> std:
     Err(std::io::Error::other("every name for a copy is taken"))
 }
 
-/// The copies an earlier session left beside `file`, renamed to `<name>.kept` so that each is told once.
-fn keep_copies_beside(file: &Path) -> Vec<PathBuf> {
+/// The copies an earlier session left beside `file` (`<stem>.unsaved-<seconds>[-n].json`), oldest name first.
+fn copies_beside(file: &Path) -> Vec<PathBuf> {
     let Some(directory) = file.parent() else { return Vec::new() };
     let stem = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let prefix = format!("{stem}.unsaved-");
@@ -513,14 +524,7 @@ fn keep_copies_beside(file: &Path) -> Vec<PathBuf> {
         })
         .collect();
     found.sort();
-    let mut kept = Vec::new();
-    for path in found {
-        let target = PathBuf::from(format!("{}.kept", path.display()));
-        if !target.exists() && fs::rename(&path, &target).is_ok() {
-            kept.push(target);
-        }
-    }
-    kept
+    found
 }
 
 /// Renames `file` to `<name>.bad` (`.bad-2`, … when that is taken), and returns the new name.
@@ -949,5 +953,27 @@ mod tests {
         let later = DraftStore::new(Some(file));
         later.load().unwrap();
         assert!(later.take_recovered_copies().is_empty(), "the kept copy is not told again");
+    }
+
+    /// F2: a read that nobody asked about (the one at the close) does not use up the copy: the next start tells it.
+    #[test]
+    fn a_read_at_the_close_leaves_the_copy_for_the_next_start() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("drafts.json");
+        let key = rooted(r"C:\dev\two\.git");
+        fs::create_dir(&file).unwrap();
+        let earlier = DraftStore::new(Some(file.clone()));
+        assert!(earlier.load().is_err());
+        earlier.set(&key, "typed while the file was held");
+        earlier.flush();
+        let copy = earlier.unsaved_copy().unwrap();
+        fs::remove_dir(&file).unwrap();
+        let closing = DraftStore::new(Some(file.clone()));
+        closing.load().unwrap();
+        closing.flush();
+        assert!(copy.exists(), "the read at the close must not rename the copy");
+        let next = DraftStore::new(Some(file));
+        next.load().unwrap();
+        assert_eq!(next.take_recovered_copies().len(), 1);
     }
 }

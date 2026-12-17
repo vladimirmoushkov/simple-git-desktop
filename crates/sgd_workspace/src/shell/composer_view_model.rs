@@ -142,16 +142,7 @@ impl ComposerViewModel {
         let drafts_task = Some(cx.spawn(async move |this, cx| {
             let loaded = load.await;
             this.update(cx, |this, cx| match loaded {
-                Ok(Ok(())) => {
-                    // an earlier session could not save what was typed at its close: say where it went, once
-                    let copies = this.drafts.take_recovered_copies();
-                    if !copies.is_empty() {
-                        operations_for_drafts.update(cx, |tracker, cx| {
-                            tracker.show_notice(Some(recovered_copies(&copies).into()), Vec::new(), cx)
-                        });
-                    }
-                    this.on_drafts_loaded(cx)
-                }
+                Ok(Ok(())) => this.on_drafts_loaded(cx),
                 // A draft that was not read is not shown as empty: the error says so, and no draft is put in the box.
                 // Nothing is written to the drafts file until a later read succeeds (`read_drafts_again`): the
                 // messages of the other checkouts in it would be lost.
@@ -402,6 +393,13 @@ impl ComposerViewModel {
 
     fn on_drafts_loaded(&mut self, cx: &mut Context<Self>) {
         self.drafts_task = None;
+        // an earlier session could not save what was typed at its close: say where it went, once (the start's read and
+        // the retry's both come here)
+        let copies = self.drafts.take_recovered_copies();
+        if !copies.is_empty() {
+            self.operations
+                .update(cx, |tracker, cx| tracker.show_notice(Some(recovered_copies(&copies).into()), Vec::new(), cx));
+        }
         // The checkout opened before the drafts file was read: show its draft unless the user has typed already.
         if let Some(key) = self.draft_key.clone()
             && self.message.is_empty()

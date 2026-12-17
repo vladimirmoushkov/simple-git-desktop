@@ -699,6 +699,37 @@ fn drafts_that_could_not_be_read_are_not_overwritten_and_come_back_with_the_next
     assert!(saved.contains("Typed meanwhile"), "{saved}");
 }
 
+/// F2: a copy of unsaved messages that an earlier session left is told once, also when the first read of the file
+/// failed and the retry (the next refresh) is the one that finds it.
+#[cfg(windows)]
+#[gpui::test]
+fn a_copy_left_by_an_earlier_session_is_told_when_the_retry_finds_it(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let sandbox = Sandbox::new("drafts_copy_retry");
+    let main = sandbox.repository("drafts-copy-retry", &[("a.txt", "a\n")]);
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Saved before");
+    app.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let file = app.settings_folder.path(&["settings.drafts.json"]);
+    let copy = app.settings_folder.path(&["settings.drafts.unsaved-1700000000.json"]);
+    std::fs::write(&copy, "{}").unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let restarted = app.restart(cx, &main);
+    assert!(restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked()));
+    assert!(
+        restarted.operations.read_with(cx, |operations, _| operations.notice().is_none_or(|n| !n.contains("unsaved")))
+    );
+    drop(held);
+    restarted.refresh(cx);
+    assert!(pump(cx, |cx| !restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked())));
+    let notice = restarted
+        .operations
+        .read_with(cx, |operations, _| operations.notice().map(|n| n.to_string()))
+        .unwrap_or_default();
+    assert!(notice.contains("settings.drafts.unsaved-1700000000.json.kept"), "{notice}");
+    assert!(!copy.exists());
+}
+
 /// N3 of the recheck: after a panic in the read of the saved messages the person is told, in the same words, that what
 /// they type is not saved; typing reads the file again, and when that works the block is lifted although no refresh came.
 #[gpui::test]

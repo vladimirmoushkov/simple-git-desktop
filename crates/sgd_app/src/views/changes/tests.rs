@@ -382,7 +382,7 @@ fn primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message(cx: &m
     assert_eq!(common::run(&checkout, &["log", "-1", "--format=%s"]).trim(), "Committed in process");
     assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "");
     assert!(staged(&mut view).is_empty());
-    assert_eq!(sgd_core::Git::cli_attempts_total(), 0, "a Git program was asked for");
+    assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 #[sgd_selfcheck_macros::view_test]

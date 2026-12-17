@@ -81,6 +81,58 @@ impl Computed {
     pub fn is_clean(&self) -> bool {
         self.conflicts.is_empty()
     }
+
+    /// Writes the tree of a clean merge. `Index::write_tree_to` checks that every blob exists, which costs a file
+    /// lookup for each of the files of the tree when the objects are loose (seconds, with 10,000 files); the entries come
+    /// from commits, so the objects are known to be there.
+    pub fn write_tree(&self, repo: &Repository) -> Result<Oid> {
+        anyhow::ensure!(self.is_clean(), "a merge with conflicts has no tree");
+        let entries: Vec<(&[u8], u32, Oid)> = self.entries.iter().map(|e| (e.path.as_slice(), e.mode, e.id)).collect();
+        write_level(repo, &entries)
+    }
+}
+
+/// The tree of `entries` (paths relative to it, sorted), each directory written once, bottom up. The object is built
+/// by hand: libgit2's tree builder looks each entry up in the object database, as `write_tree_to` does.
+fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)]) -> Result<Oid> {
+    // (name as Git sorts it, name, mode, id)
+    let mut level: Vec<(Vec<u8>, Vec<u8>, u32, Oid)> = Vec::new();
+    let mut at = 0;
+    while at < entries.len() {
+        let (path, mode, id) = entries[at];
+        match path.iter().position(|b| *b == b'/') {
+            None => {
+                level.push((path.to_vec(), path.to_vec(), mode, id));
+                at += 1;
+            }
+            Some(slash) => {
+                let folder = &path[..slash];
+                let mut end = at;
+                let mut inner: Vec<(&[u8], u32, Oid)> = Vec::new();
+                while end < entries.len()
+                    && entries[end].0.starts_with(folder)
+                    && entries[end].0.get(slash) == Some(&b'/')
+                {
+                    inner.push((&entries[end].0[slash + 1..], entries[end].1, entries[end].2));
+                    end += 1;
+                }
+                let sub = write_level(repo, &inner)?;
+                let mut key = folder.to_vec();
+                key.push(b'/');
+                level.push((key, folder.to_vec(), 0o040000, sub));
+                at = end;
+            }
+        }
+    }
+    level.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut bytes: Vec<u8> = Vec::new();
+    for (_, name, mode, id) in &level {
+        bytes.extend_from_slice(format!("{mode:o} ").as_bytes());
+        bytes.extend_from_slice(name);
+        bytes.push(0);
+        bytes.extend_from_slice(id.as_bytes());
+    }
+    Ok(repo.odb()?.write(git2::ObjectType::Tree, &bytes)?)
 }
 
 fn config_flag(config: &git2::Config, key: &str) -> Option<String> {
@@ -366,6 +418,7 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
             }
             _ => {
                 let has_nul = |id: Oid| repo.find_blob(id).is_ok_and(|blob| blob.content().contains(&0));
+                // the other side's edit of a file whose mode changed may be a binary one: every edit is looked at
                 if has_nul(delta.old_file().id()) || has_nul(delta.new_file().id()) {
                     out.binary.insert(new.clone());
                 }
@@ -607,7 +660,18 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
                     && !touched(b, dst)
                 {
                     // one side edited (or deleted) the file the other moved: the edit follows the file; a deletion is
-                    // a conflict, laid out at the new name
+                    // a conflict, laid out at the new name. libgit2 does not carry the mode of a file that was moved
+                    // and made executable (or not) at once.
+                    if a.deleted.get(src).map(|(mode, _)| mode) != a.added.get(dst).map(|(mode, _)| mode) {
+                        gate!(
+                            skip,
+                            "mode change",
+                            format!(
+                                "the mode of '{}' changed as it was moved and the other side changed the file",
+                                path_text(src)
+                            )
+                        );
+                    }
                     lifted.push((src.clone(), dst.clone(), reason == SOURCE_DELETED));
                     continue;
                 }
@@ -890,6 +954,9 @@ pub fn compute_without(
         }
     }
     let mut lifted: RenamePairs = Vec::new();
+    // libgit2 reads the files of a rename search even when no path was added and removed on the same side (the cost
+    // grows with the files changed); with nothing to pair there are no renames to find
+    let mut detect_renames = settings.renames;
     let mut all: Vec<Tree<'_>> = vec![base_tree.clone(), our_tree.clone(), their_tree.clone()];
     for extra in &bases[1..] {
         all.push(repo.find_commit(*extra)?.tree()?);
@@ -920,6 +987,8 @@ pub fn compute_without(
             Ok(side) => side,
             Err(error) => return Ok(refuse("many changes", error.to_string())),
         };
+        let pairable = |side: &Side| !side.added.is_empty() && !side.deleted.is_empty();
+        detect_renames = settings.renames && (pairable(&mine) || pairable(&theirs_side));
         if let Err(refusal) = refuse_merge_attributes(repo, &refs, Some((&mine, &theirs_side)))
             && !skip.contains(&refusal.reason)
         {
@@ -985,7 +1054,7 @@ pub fn compute_without(
     }
 
     let mut options = MergeOptions::new();
-    options.find_renames(settings.renames).rename_threshold(50);
+    options.find_renames(detect_renames).rename_threshold(50);
     let mut index = repo.merge_commits(&our_commit, &their_commit, Some(&options))?;
     if !lifted.is_empty()
         && (index.has_conflicts() || lifted.iter().any(|l| l.2))

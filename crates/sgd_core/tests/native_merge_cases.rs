@@ -85,8 +85,7 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                     computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
                 ));
             }
-            let mut index = computed.index;
-            let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            let ours_tree = computed.write_tree(repo).unwrap().to_string();
             if &ours_tree != tree {
                 return Err(format!("both merge cleanly to different trees: git {tree}, engine {ours_tree}"));
             }
@@ -389,6 +388,14 @@ fn a_mode_change_that_meets_a_move_is_refused() {
         (
             "one place",
             vec![("a.txt", None), ("b.txt", Some(edited.as_str()))],
+            vec![],
+            vec![("a.txt", None), ("b.txt", Some(LINES))],
+            vec!["b.txt"],
+        ),
+        // moved and made executable on one side, edited on the other: libgit2 drops the mode
+        (
+            "moved with chmod, edited",
+            vec![("a.txt", Some(edited.as_str()))],
             vec![],
             vec![("a.txt", None), ("b.txt", Some(LINES))],
             vec!["b.txt"],
@@ -724,6 +731,7 @@ fn merge_speed_against_git_merge_tree() {
     std::fs::create_dir_all(&dir).unwrap();
     git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
     git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    git_ok(&dir, &["config", "gc.auto", "0"]);
     let body = |i: usize| -> String { (0..12).map(|n| format!("file {i} line {n}: the quick brown fox\n")).collect() };
     for i in 0..10_000 {
         write(&dir, &format!("d{:03}/f{i}.txt", i / 100), &body(i));
@@ -737,7 +745,11 @@ fn merge_speed_against_git_merge_tree() {
     println!(
         "files 10000; per side changed; git merge-tree ms; engine ms (open + merge + write tree); engine merge only ms"
     );
-    for changed in [10usize, 1_000, 5_000] {
+    let sizes: Vec<usize> = std::env::var("SGD_SPEED_CHANGED")
+        .ok()
+        .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![10, 1_000, 5_000]);
+    for changed in sizes {
         let mut tips = Vec::new();
         for (name, first) in [("ours", 0usize), ("theirs", 5_000)] {
             git_ok(&dir, &["switch", "-q", "-c", &format!("{name}{changed}"), "main"]);
@@ -749,14 +761,19 @@ fn merge_speed_against_git_merge_tree() {
             tips.push(git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string());
             git_ok(&dir, &["switch", "-q", "main"]);
         }
-        let (mut git_ms, mut engine_ms, mut merge_ms) = (Vec::new(), Vec::new(), Vec::new());
+        // SGD_SPEED_PACK=1: the repository is packed first, as a repository that has been used for a while is
+        // (Git's own auto-gc packs it somewhere in this run otherwise, and then the sizes cannot be compared)
+        if std::env::var("SGD_SPEED_PACK").is_ok() {
+            git_ok(&dir, &["gc", "-q", "--prune=now"]);
+        }
+        let (mut git_ms, mut engine_ms, mut merge_ms, mut write_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for rep in 0..5 {
             let run_git = |git_ms: &mut Vec<f64>| {
                 let start = Instant::now();
                 assert!(matches!(run_oracle(&dir, &tips[0], &tips[1]), Oracle::Clean(_)));
                 git_ms.push(start.elapsed().as_secs_f64() * 1000.0);
             };
-            let run_engine = |engine_ms: &mut Vec<f64>, merge_ms: &mut Vec<f64>| {
+            let run_engine = |engine_ms: &mut Vec<f64>, merge_ms: &mut Vec<f64>, write_ms: &mut Vec<f64>| {
                 let start = Instant::now();
                 let repo = git2::Repository::open(&dir).unwrap();
                 let merging = Instant::now();
@@ -765,23 +782,25 @@ fn merge_speed_against_git_merge_tree() {
                         .unwrap()
                         .expect("answered");
                 merge_ms.push(merging.elapsed().as_secs_f64() * 1000.0);
-                let mut index = computed.index;
-                index.write_tree_to(&repo).unwrap();
+                let writing = Instant::now();
+                computed.write_tree(&repo).unwrap();
+                write_ms.push(writing.elapsed().as_secs_f64() * 1000.0);
                 engine_ms.push(start.elapsed().as_secs_f64() * 1000.0);
             };
             if rep % 2 == 0 {
                 run_git(&mut git_ms);
-                run_engine(&mut engine_ms, &mut merge_ms);
+                run_engine(&mut engine_ms, &mut merge_ms, &mut write_ms);
             } else {
-                run_engine(&mut engine_ms, &mut merge_ms);
+                run_engine(&mut engine_ms, &mut merge_ms, &mut write_ms);
                 run_git(&mut git_ms);
             }
         }
         println!(
-            "SPEED|files 10000|changed per side {changed}|git merge-tree {:.0} ms|engine {:.0} ms|engine merge only {:.0} ms",
+            "SPEED|files 10000|changed per side {changed}|git merge-tree {:.0} ms|engine {:.0} ms|engine merge only {:.0} ms|writing the tree {:.0} ms",
             median(git_ms),
             median(engine_ms),
-            median(merge_ms)
+            median(merge_ms),
+            median(write_ms)
         );
     }
 }

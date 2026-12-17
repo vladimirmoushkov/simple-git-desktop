@@ -608,8 +608,12 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                     computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
                 ));
             }
+            let written = computed.write_tree(repo).unwrap().to_string();
             let mut index = computed.index;
             let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            if written != ours_tree {
+                return Err(format!("the engine's two tree writers differ: {written} and {ours_tree}"));
+            }
             if &ours_tree != tree {
                 return Err(format!("both merge cleanly to different trees: git {tree}, engine {ours_tree}"));
             }

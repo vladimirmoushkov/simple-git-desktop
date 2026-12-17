@@ -79,9 +79,7 @@ fn strip_noise(stderr: &str) -> String {
 fn git_side(s: &Sides, folder: &str, force: u8) -> Outcome {
     let path = s.git_root.join(folder).display().to_string();
     let mut args = vec!["worktree", "remove"];
-    for _ in 0..force {
-        args.push("--force");
-    }
+    args.extend(std::iter::repeat_n("--force", force as usize));
     args.push("--");
     args.push(&path);
     let out = git_try(&s.git, &args);
@@ -255,7 +253,6 @@ fn a_main_a_missing_and_a_locked_worktree_are_refused_as_git_refuses_them() {
     // not a worktree, and the main one (named as a linked one: the app never does, the engine still answers as Git)
     let outcome = remove_both(&s, "nowhere", 0, "not a worktree");
     assert!(matches!(&outcome, Outcome::Failed(128, text) if text.contains("is not a working tree")), "{outcome:?}");
-    let main = format!("repo");
     let (expected, actual) = {
         let path = s.git.display().to_string();
         let out = git_try(&s.git, &["worktree", "remove", "--", &path]);
@@ -268,7 +265,7 @@ fn a_main_a_missing_and_a_locked_worktree_are_refused_as_git_refuses_them() {
             outcome_of(result, &s),
         )
     };
-    assert_eq!(actual, expected, "the main worktree ({main})");
+    assert_eq!(actual, expected, "the main worktree");
     compare_folders(&s, "main");
     // locked, with and without a reason: refused by 0 and by 1, removed by 2
     for (repo, root) in [(&s.git, &s.git_root), (&s.native, &s.native_root)] {
@@ -367,13 +364,11 @@ fn a_worktree_with_a_checked_out_submodule_needs_force_and_one_without_does_not(
     // the submodule is not checked out: as for any clean worktree
     assert_eq!(remove_both(&s, "wts/plain", 0, "uninitialised submodule"), Outcome::Done);
     // checked out: refused with and without changes; one forced away
-    for force in [0] {
-        let outcome = remove_both(&s, "wts/populated", force, "populated submodule");
-        assert!(
-            matches!(&outcome, Outcome::Failed(128, text) if text.contains("working trees containing submodules cannot be moved or removed")),
-            "{outcome:?}"
-        );
-    }
+    let outcome = remove_both(&s, "wts/populated", 0, "populated submodule");
+    assert!(
+        matches!(&outcome, Outcome::Failed(128, text) if text.contains("working trees containing submodules cannot be moved or removed")),
+        "{outcome:?}"
+    );
     assert_eq!(remove_both(&s, "wts/populated", 1, "populated submodule, forced"), Outcome::Done);
     // and the kept `modules` of a worktree that was deinitialised
     both(&s, |root| {

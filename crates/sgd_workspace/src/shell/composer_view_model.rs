@@ -194,8 +194,7 @@ impl ComposerViewModel {
                 let drafts = drafts.clone();
                 move |_, cx| {
                     let drafts = drafts.clone();
-                    let flushed = cx.background_spawn(async move { drafts.flush() });
-                    async move { flushed.await }
+                    cx.background_spawn(async move { drafts.flush() })
                 }
             }),
         ];

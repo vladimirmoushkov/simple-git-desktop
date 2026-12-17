@@ -55,7 +55,7 @@ pub const ALL_HOOKS: [&str; 6] =
     ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-index-change", "reference-transaction"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Cleanup {
+pub(super) enum Cleanup {
     Whitespace,
     Strip,
     Verbatim,
@@ -75,7 +75,7 @@ fn cleanup_mode(repo: &Repository) -> Result<Cleanup> {
 }
 
 /// `strbuf_stripspace`, with comment lines removed for `Strip`.
-fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
+pub(super) fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
     match mode {
         Cleanup::Verbatim => Ok(text.to_string()),
         Cleanup::Whitespace => git2::message_prettify(text, None).map_err(|e| super::fatal(&e)),
@@ -87,7 +87,7 @@ fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
     }
 }
 
-fn complete_line(text: &str) -> String {
+pub(super) fn complete_line(text: &str) -> String {
     if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}\n") }
 }
 

@@ -1,0 +1,320 @@
+//! T5d: `Git::merge_branch` in native mode against the command line (`git merge --ff --no-edit`), both through the
+//! public call on two copies of one history: the answer (its text and exit code), the refs, the index with its stages,
+//! the files, the reflogs, the state files and the commit's bytes must be the same.
+
+use super::support::*;
+use sgd_core::{Cancel, Git};
+use std::path::Path;
+
+fn oracle(time: i64) -> Git {
+    let mut variables = base_variables();
+    variables.extend(dated(time));
+    let git = Git::with_environment(super::common::git_executable(), variables);
+    git.locations().confirmed();
+    git
+}
+
+const STATE: [&str; 8] = [
+    "ORIG_HEAD",
+    "MERGE_HEAD",
+    "MERGE_MODE",
+    "MERGE_MSG",
+    "AUTO_MERGE",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "SQUASH_MSG",
+];
+
+fn state_files(dir: &Path) -> String {
+    let mut out = String::new();
+    for name in STATE {
+        if let Ok(text) = std::fs::read(git_dir(dir).join(name)) {
+            out.push_str(&format!("[{name}] {}\n", String::from_utf8_lossy(&text)));
+        }
+    }
+    out
+}
+
+fn head_commit_text(dir: &Path) -> String {
+    git_ok(dir, &["cat-file", "-p", "HEAD"])
+}
+
+fn tip(dir: &Path) -> String {
+    head_id(dir)
+}
+
+/// Runs the merge of `source` into `main` in both copies.
+fn merge_both(pair: &Pair, source: &str, time: i64) -> (anyhow::Result<()>, anyhow::Result<()>) {
+    let (git_tip, native_tip) = (tip(&pair.git), tip(&pair.native));
+    let cancel = Cancel::new();
+    let oracle_result = oracle(time).merge_branch(&location(&pair.git), "main", &git_tip, source, None, &cancel);
+    let native_result = native_dated(time).merge_branch(&pair.location(), "main", &native_tip, source, None, &cancel);
+    (oracle_result, native_result)
+}
+
+fn same_text(what: &str, pair: &Pair, oracle: &anyhow::Result<()>, native: &anyhow::Result<()>) {
+    match (oracle, native) {
+        (Ok(()), Ok(())) => {}
+        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{what}: the refusals differ"),
+        (a, b) => panic!("{what}: git {a:?}, native {b:?}"),
+    }
+    // a merge that Git refused when it came to the files leaves an AUTO_MERGE with the working files' tree in it, which
+    // only `git diff AUTO_MERGE` reads and the next merge replaces; the engine leaves none
+    if matches!(oracle, Err(error) if !error.to_string().contains("Automatic merge failed")) {
+        let _ = std::fs::remove_file(git_dir(&pair.git).join("AUTO_MERGE"));
+    }
+    assert_eq!(head_commit_text(&pair.git), head_commit_text(&pair.native), "{what}: the commit differs");
+    assert_same(what, pair);
+    assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what}: the state files differ");
+    assert_eq!(head_commit_text(&pair.git), head_commit_text(&pair.native), "{what}: the commit differs");
+    assert!(lock_files(&pair.native).is_empty(), "{what}: lock files left: {:?}", lock_files(&pair.native));
+}
+
+/// Both copies: `a.txt` of eight lines, `b.txt`, a `side` branch and `main` that went on.
+fn history(sb: &Sandbox, side: impl Fn(&Path), main: impl Fn(&Path)) -> Pair {
+    let pair = Pair::empty(sb);
+    pair.both(|d| {
+        let lines: String = (1..=8).map(|n| format!("line {n}\n")).collect();
+        write(d, "a.txt", &lines);
+        write(d, "b.txt", "b\n");
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        side(d);
+        git_ok(d, &["switch", "-q", "main"]);
+        main(d);
+    });
+    pair
+}
+
+fn commit_all(d: &Path, time: i64, message: &str) {
+    git_ok(d, &["add", "-A"]);
+    git_dated_ok(d, time, &["commit", "-q", "-m", message]);
+}
+
+fn replace_line(d: &Path, name: &str, from: &str, to: &str) {
+    let text = read(d, name).replace(from, to);
+    write(d, name, &text);
+}
+
+#[test]
+fn a_fast_forward_up_to_date_and_a_clean_merge_are_git_s() {
+    for (name, side_only, main_edits) in
+        [("fast_forward", true, false), ("clean_merge", true, true), ("already_up_to_date", false, true)]
+    {
+        let sb = Sandbox::new(&format!("t5dm_{name}"));
+        let pair = history(
+            &sb,
+            |d| {
+                if side_only {
+                    write(d, "c.txt", "c\n");
+                    replace_line(d, "a.txt", "line 2", "line two");
+                    commit_all(d, T0 + 100, "side work\n\nwith a body");
+                }
+            },
+            |d| {
+                if main_edits {
+                    write(d, "b.txt", "b changed on main\n");
+                    commit_all(d, T0 + 200, "main work");
+                }
+            },
+        );
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        same_text(name, &pair, &o, &n);
+        assert!(o.is_ok(), "{o:?}");
+    }
+}
+
+#[test]
+fn conflicts_stop_the_merge_like_gits() {
+    for (name, side, main) in [
+        ("content", ("a.txt", "line 2", "side two"), ("a.txt", "line 2", "main two")),
+        ("two_files", ("a.txt", "line 3", "side three"), ("a.txt", "line 3", "main three")),
+    ] {
+        let sb = Sandbox::new(&format!("t5dm_conflict_{name}"));
+        let pair = history(
+            &sb,
+            |d| {
+                replace_line(d, side.0, side.1, side.2);
+                if name == "two_files" {
+                    write(d, "b.txt", "b from side\n");
+                    write(d, "n.txt", "new on side\n");
+                }
+                commit_all(d, T0 + 100, "side work");
+            },
+            |d| {
+                replace_line(d, main.0, main.1, main.2);
+                if name == "two_files" {
+                    write(d, "b.txt", "b from main\n");
+                    write(d, "n.txt", "new on main\n");
+                }
+                commit_all(d, T0 + 200, "main work");
+            },
+        );
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        assert!(o.is_err(), "{name}: git must stop on the conflicts");
+        same_text(name, &pair, &o, &n);
+    }
+}
+
+#[test]
+fn modify_delete_and_add_add_conflicts_are_git_s() {
+    for (name, side_deletes) in [("main_deletes", false), ("side_deletes", true)] {
+        let sb = Sandbox::new(&format!("t5dm_moddel_{name}"));
+        let pair = history(
+            &sb,
+            |d| {
+                if side_deletes {
+                    git_ok(d, &["rm", "-q", "b.txt"]);
+                } else {
+                    write(d, "b.txt", "b edited on side\n");
+                }
+                commit_all(d, T0 + 100, "side work");
+            },
+            |d| {
+                if side_deletes {
+                    write(d, "b.txt", "b edited on main\n");
+                } else {
+                    git_ok(d, &["rm", "-q", "b.txt"]);
+                }
+                commit_all(d, T0 + 200, "main work");
+            },
+        );
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        assert!(o.is_err(), "{name}: git must stop");
+        same_text(name, &pair, &o, &n);
+    }
+}
+
+/// What stops a merge before it starts: the words and the exit code are Git's, and nothing changes.
+#[test]
+fn what_stops_a_merge_is_said_in_gits_words() {
+    for (name, ff) in [("true_merge", false), ("fast_forward", true)] {
+        for (case, prepare) in [
+            ("dirty_overlap", 0),
+            ("staged_overlap", 1),
+            ("staged_unrelated", 2),
+            ("untracked_in_the_way", 3),
+            ("dirty_unrelated_is_fine", 4),
+        ] {
+            let sb = Sandbox::new(&format!("t5dm_stop_{name}_{case}"));
+            let pair = history(
+                &sb,
+                |d| {
+                    write(d, "c.txt", "c from side\n");
+                    replace_line(d, "a.txt", "line 5", "side five");
+                    commit_all(d, T0 + 100, "side work");
+                },
+                |d| {
+                    if !ff {
+                        write(d, "b.txt", "b on main\n");
+                        commit_all(d, T0 + 200, "main work");
+                    }
+                },
+            );
+            pair.both(|d| match prepare {
+                0 => replace_line(d, "a.txt", "line 1", "dirty one"),
+                1 => {
+                    replace_line(d, "a.txt", "line 1", "staged one");
+                    git_ok(d, &["add", "a.txt"]);
+                }
+                2 => {
+                    write(d, "q.txt", "q\n");
+                    git_ok(d, &["add", "q.txt"]);
+                }
+                3 => write(d, "c.txt", "untracked c\n"),
+                _ => replace_line(d, "b.txt", "b", "b dirty"),
+            });
+            let (o, n) = merge_both(&pair, "side", T0 + 300);
+            same_text(&format!("{name} {case}"), &pair, &o, &n);
+        }
+    }
+}
+
+#[test]
+fn a_missing_branch_unrelated_histories_and_a_moved_head_are_refused_like_git() {
+    let sb = Sandbox::new("t5dm_refusals");
+    let pair = history(
+        &sb,
+        |d| {
+            write(d, "c.txt", "c\n");
+            commit_all(d, T0 + 100, "side work");
+        },
+        |d| {
+            write(d, "b.txt", "b on main\n");
+            commit_all(d, T0 + 200, "main work");
+            git_ok(d, &["switch", "-q", "--orphan", "island"]);
+            write(d, "z.txt", "z\n");
+            git_ok(d, &["add", "z.txt"]);
+            git_dated_ok(d, T0 + 250, &["commit", "-q", "-m", "island"]);
+            git_ok(d, &["switch", "-q", "main"]);
+        },
+    );
+    for source in ["nope", "island"] {
+        let (o, n) = merge_both(&pair, source, T0 + 300);
+        assert!(o.is_err());
+        same_text(source, &pair, &o, &n);
+    }
+    // a head that is not the one the caller saw
+    let cancel = Cancel::new();
+    let stale = "0123456789012345678901234567890123456789";
+    let o = oracle(T0 + 300).merge_branch(&location(&pair.git), "main", stale, "side", None, &cancel).unwrap_err();
+    let n = native_dated(T0 + 300).merge_branch(&pair.location(), "main", stale, "side", None, &cancel).unwrap_err();
+    assert_eq!(o.to_string(), n.to_string());
+    assert_same("moved head", &pair);
+}
+
+#[test]
+fn the_hooks_a_merge_runs_are_gits_and_in_its_order() {
+    for (name, ff) in [("true_merge", false), ("fast_forward", true), ("conflict", false)] {
+        let sb = Sandbox::new(&format!("t5dm_hooks_{name}"));
+        let pair = history(
+            &sb,
+            |d| {
+                write(d, "c.txt", "c\n");
+                replace_line(d, "a.txt", "line 2", "side two");
+                commit_all(d, T0 + 100, "side work");
+            },
+            |d| {
+                if !ff {
+                    write(d, "b.txt", "b on main\n");
+                    if name == "conflict" {
+                        replace_line(d, "a.txt", "line 2", "main two");
+                    }
+                    commit_all(d, T0 + 200, "main work");
+                }
+            },
+        );
+        pair.both(|d| {
+            let folder = git_dir(d).join("hooks");
+            std::fs::create_dir_all(&folder).unwrap();
+            for hook in [
+                "pre-merge-commit",
+                "prepare-commit-msg",
+                "commit-msg",
+                "post-merge",
+                "post-index-change",
+                "pre-commit",
+                "post-commit",
+                "post-checkout",
+            ] {
+                let body = format!(
+                    "#!/bin/sh\necho \"== {hook} $* [$(ls .git | grep -E '^(MERGE_HEAD|MERGE_MODE|MERGE_MSG|ORIG_HEAD|AUTO_MERGE)$' | tr '\\n' ' ')] $(head -1 .git/MERGE_MSG 2>/dev/null)\" >> .git/hooklog\n"
+                );
+                std::fs::write(folder.join(hook), body).unwrap();
+            }
+        });
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        same_text(name, &pair, &o, &n);
+        // Git also refreshes the stat data of the index first and tells `post-index-change 0 0` when that rewrote it,
+        // which depends on the clock and which the engine does not do (the index it leaves is what Git's would hold)
+        let log = |d: &Path| {
+            read(&git_dir(d), "hooklog")
+                .lines()
+                .filter(|line| !line.starts_with("== post-index-change 0 0"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(log(&pair.git), log(&pair.native), "{name}: the hooks differ");
+    }
+}

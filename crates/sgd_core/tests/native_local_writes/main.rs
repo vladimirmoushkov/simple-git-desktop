@@ -46,5 +46,6 @@ mod g2fix11_case;
 mod hooks;
 mod init;
 mod t5d_commit_pick;
+mod t5d_merge;
 mod t5d_rewrite;
 mod t5d_state;

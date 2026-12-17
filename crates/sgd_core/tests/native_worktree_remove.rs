@@ -844,7 +844,7 @@ fn a_current_marker_lets_the_second_removal_finish_but_not_delete_a_new_file() {
     both(&s, |root| append(root, "wts/one/late.txt", "late\n"));
     let outcome = native_side(&s, "wts/one", 0);
     let Outcome::Failed(128, text) = &outcome else { panic!("{outcome:?}") };
-    assert!(text.contains("late.txt"), "{text}");
+    assert!(text.contains("contains modified or untracked files"), "{text}");
     assert_eq!(std::fs::read_to_string(s.native_root.join("wts/one/late.txt")).unwrap(), "late\n");
     std::fs::remove_file(s.native_root.join("wts/one/late.txt")).unwrap();
     assert_eq!(native_side(&s, "wts/one", 0), Outcome::Done);
@@ -1011,4 +1011,96 @@ fn a_forced_removal_never_deletes_through_a_junction_swapped_in_during_it() {
         "{outcome:?}"
     );
     assert!(!wt.exists() || matches!(outcome, Outcome::Partial(_)), "{outcome:?}");
+}
+
+// ------------------------------------------------------------------------------ the second recheck (N2, N3, D5)
+
+/// N2: a rewrite of the index that changes no entry (the untracked cache that "Speed up Git" turns on, a stat refresh)
+/// does not drop the marker: the second removal still finishes.
+#[test]
+fn an_index_rewrite_that_changes_no_entry_keeps_the_marker() {
+    let s = sides("rm_n2_untracked_cache", &["wts/one"]);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:files-gone").then_some(false))));
+    assert!(matches!(native_side(&s, "wts/one", 0), Outcome::Partial(_)));
+    sgd_core::native_write::set_failpoint(None);
+    let wt = s.native_root.join("wts/one");
+    let index = s.native.join(".git/worktrees/one/index");
+    let before = std::fs::read(&index).unwrap();
+    git_ok(&wt, &["-c", "core.untrackedCache=true", "update-index", "--untracked-cache"]);
+    git_ok(&wt, &["-c", "core.untrackedCache=true", "status", "--porcelain"]);
+    let _ = git_try(&wt, &["update-index", "--really-refresh"]);
+    assert_ne!(std::fs::read(&index).unwrap(), before, "the test must rewrite the index file");
+    assert_eq!(native_side(&s, "wts/one", 0), Outcome::Done);
+    assert!(!wt.exists());
+}
+
+/// N2, the other way: a real change of an entry (staging a file) still drops the marker.
+#[test]
+fn staging_after_a_stop_drops_the_marker() {
+    let s = sides("rm_n2_staged", &["wts/one"]);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:files-gone").then_some(false))));
+    assert!(matches!(native_side(&s, "wts/one", 0), Outcome::Partial(_)));
+    sgd_core::native_write::set_failpoint(None);
+    let wt = s.native_root.join("wts/one");
+    append(&wt, "new.txt", "staged\n");
+    git_ok(&wt, &["add", "new.txt"]);
+    let outcome = native_side(&s, "wts/one", 0);
+    assert!(matches!(outcome, Outcome::Failed(..)), "{outcome:?}");
+    assert!(wt.join("new.txt").exists());
+    assert!(!s.native.join(".git/worktrees/one/sgd-removing").exists(), "the stale marker is kept");
+}
+
+/// N1 (core): the pending removal is told apart for the app, and is not told for a worktree that was changed.
+#[test]
+fn a_pending_removal_is_known_while_head_and_the_entries_are_as_the_stop_left_them() {
+    let s = sides("rm_n1_pending", &["wts/one"]);
+    let git = native();
+    let location = location(&s.native);
+    let worktree = worktree_of(&git, &s.native, &s.native_root.join("wts/one"));
+    assert!(!git.worktree_removal_pending(&location, &worktree), "nothing stopped yet");
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:files-gone").then_some(false))));
+    assert!(matches!(native_side(&s, "wts/one", 0), Outcome::Partial(_)));
+    sgd_core::native_write::set_failpoint(None);
+    assert!(git.worktree_removal_pending(&location, &worktree));
+    let wt = s.native_root.join("wts/one");
+    append(&wt, "new.txt", "staged\n");
+    git_ok(&wt, &["add", "new.txt"]);
+    assert!(!git.worktree_removal_pending(&location, &worktree), "an index with a new entry");
+}
+
+/// N3: when the writer keeps a changed file after the ignored files and the other committed files are gone, the
+/// message says what is gone and what is kept, in the words of a removal.
+#[test]
+fn a_file_kept_by_the_writer_is_told_with_what_is_gone_and_what_is_kept() {
+    let s = sides("rm_n3_words", &["wts/one"]);
+    both(&s, |root| append(root, "wts/one/ign/build.txt", "built\n"));
+    let wt = s.native_root.join("wts/one");
+    let root = wt.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if at == "worktree-remove:ignored-gone" {
+            append(&root, "a.txt", "a line added a moment ago\n");
+        }
+        None
+    })));
+    let outcome = native_side(&s, "wts/one", 0);
+    sgd_core::native_write::set_failpoint(None);
+    let Outcome::Partial(text) = &outcome else { panic!("{outcome:?}") };
+    assert!(text.contains("a.txt changed while the worktree was being removed"), "{text}");
+    assert!(!text.contains("branch"), "{text}");
+    assert!(text.contains("ignored files and the other committed files of the worktree are gone"), "{text}");
+    assert!(text.contains("Kept as they are"), "{text}");
+    assert!(text.contains("delete the worktree again"), "{text}");
+    assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "a\na line added a moment ago\n");
+    assert!(!wt.join("ign").exists() && !wt.join("sub/deep/b.txt").exists());
+}
+
+/// Difference 5, with lane C's db253f2: a file whose capitals changed on the disk (`a.txt` as `A.txt`) goes with the
+/// worktree, as Git removes it.
+#[cfg(windows)]
+#[test]
+fn a_file_whose_capitals_changed_on_the_disk_is_removed_as_git_removes_it() {
+    let s = sides("rm_d5_case", &["wts/one"]);
+    both(&s, |root| std::fs::rename(root.join("wts/one/a.txt"), root.join("wts/one/A.txt")).unwrap());
+    assert_eq!(remove_both(&s, "wts/one", 0, "a.txt on the disk as A.txt"), Outcome::Done);
+    assert!(!s.native_root.join("wts/one").exists());
 }

@@ -384,6 +384,19 @@ impl Git {
         self.relocate_worktree(location, worktree, &args, true)
     }
 
+    /// Whether a removal of this worktree by this engine stopped halfway and left its marker, and HEAD and the entries
+    /// of the index are still as it left them: the committed files that are missing are the removal's own. The
+    /// removal itself still proves every file that is there. Always `false` for the command route.
+    pub fn worktree_removal_pending(&self, location: &RepositoryLocation, worktree: &Worktree) -> bool {
+        if !self.is_native() || linked_path(worktree).is_err() {
+            return false;
+        }
+        match self.checkout_outside(location, worktree) {
+            Ok(from) => crate::native_worktree_remove::removal_pending(self, &from, worktree),
+            Err(_) => false,
+        }
+    }
+
     /// The checkout a removal runs from: the open one, unless it is the worktree itself (then another one that is
     /// present, as `relocate_worktree` picks it).
     fn checkout_outside(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<RepositoryLocation> {

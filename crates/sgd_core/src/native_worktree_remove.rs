@@ -48,7 +48,13 @@ const REMOVE: &str = "remove a worktree";
 /// For "The attempt to ... stopped halfway."
 const REMOVAL: &str = "remove the worktree";
 
-const WORDING: Wording = Wording::REMOVE_WORKTREE;
+/// The shared words of a removal, with advice that a person can follow for every kind of change: the editor of a file
+/// that Git was told not to look at (assume-unchanged, skip-worktree) is not found by a commit or a stash.
+const WORDING: Wording = Wording {
+    keep_advice: "Please restore these files (or commit or stash them; for a file marked assume-unchanged or \
+                  skip-worktree, tell Git to look at it again) before you remove the worktree.",
+    ..Wording::REMOVE_WORKTREE
+};
 
 /// What the disk has at a path, looked at without following a link, a junction or any other reparse point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +89,7 @@ fn step(name: &str, changed: bool) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) if changed => Err(partial_error(
             REMOVAL,
-            format!("{error}. Some files of the worktree are gone; remove it again to finish."),
+            format!("{error}. Some files of the worktree are gone. Delete the worktree again to finish."),
         )),
         Err(error) => Err(nothing_changed(error)),
     }
@@ -137,18 +143,16 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
         }
         if force == 0 {
             refuse_submodules(&found.admin, &folder, REMOVE)?;
-            // a removal of ours that stopped halfway left the tracked files it deleted missing: they are not changes
-            // of the person's, and the proof of the move and the look at the other files below still apply, but only
-            // while HEAD and the index are as that removal left them
-            if !marker_is_current(&found.admin, &folder) {
-                refuse_unclean(git, &folder, &arg)?;
-            }
         }
     }
     step("worktree-remove:checked", false)?;
     if present {
         if force == 0 {
-            remove_clean(git, &folder, &found.admin)?;
+            // a removal of ours that stopped halfway left the tracked files it deleted missing: they are not changes
+            // of the person's, and the proof of the move and the look at the other files still apply, but only while
+            // HEAD and the entries of the index are as that removal left them
+            let trusted = marker_is_current(&found.admin, &folder, true);
+            remove_clean(git, &folder, &found.admin, &arg, trusted)?;
         } else {
             remove_everything(&folder)?;
         }
@@ -204,9 +208,9 @@ fn validate(ctx: &Context, found: &Registered, location: &RepositoryLocation, fo
 /// Git's `check_clean_worktree`: `git status --porcelain` says nothing (ignored files do not count).
 fn refuse_unclean(git: &Git, folder: &Path, arg: &str) -> Result<()> {
     let opened = git.open(folder)?;
-    // With `status.showUntrackedFiles=no` the status does not list untracked files, and Git would delete them. This
-    // engine looks at every file of the folder itself before it deletes one (`plan_leftovers`), whatever the setting,
-    // and stops when there is one that no rule ignores.
+    // The app's status lists untracked files whatever `status.showUntrackedFiles` says (Git would not look for them
+    // and would delete them). Either way this engine looks at every file of the folder itself before it deletes one
+    // (`plan_leftovers`) and stops when there is one that no rule ignores.
     let status = git.status(&opened)?;
     // an ignored link or junction is not read through; it is removed as a link and never followed
     let unread = status.unread.iter().find(|entry| !is_ignored_link(git, &opened, folder, &entry.path));
@@ -272,33 +276,69 @@ fn head_files(repo: &Repository) -> Result<Vec<Change>> {
 /// is deleted besides the committed files is decided again, by the rules as they are read at that time).
 const MARKER: &str = "sgd-removing";
 
-/// What the marker says about the worktree: the id of HEAD and of the bytes of its index file. `None` when either
-/// cannot be told: such a marker is never trusted.
-fn marker_state(repo: &Repository) -> Option<String> {
+/// What the marker says about the worktree: the id of HEAD, and a hash of what the index *means*: for each entry its
+/// path, stage, mode, id and the assume-unchanged, skip-worktree and intent-to-add flags. Stat data and extensions
+/// are left out, so a rewrite of the index that changes no entry (a stat refresh, the untracked cache of
+/// `core.untrackedCache`) keeps the marker, and any staging drops it. `None` when HEAD cannot be told.
+fn marker_state(repo: &Repository, index: &git2::Index) -> Option<String> {
     let head = match repo.head() {
         Ok(head) => head.target()?.to_string(),
         Err(error) if matches!(error.code(), git2::ErrorCode::UnbornBranch) => "unborn".to_string(),
         Err(_) => return None,
     };
-    let index = match std::fs::read(repo.path().join("index")) {
-        Ok(bytes) => Oid::hash_object(ObjectType::Blob, &bytes).ok()?.to_string(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "none".to_string(),
-        Err(_) => return None,
-    };
-    Some(format!("sgd-removing 1\nhead {head}\nindex {index}\n"))
+    let mut bytes: Vec<u8> = Vec::new();
+    for entry in index.iter() {
+        bytes.extend_from_slice(&entry.path);
+        bytes.push(0);
+        let stage = (entry.flags >> 12) & 3;
+        let assume_valid = entry.flags & 0x8000 != 0;
+        let extended = entry.flags_extended & (0x4000 | 0x2000);
+        bytes.extend_from_slice(format!("{stage} {} {assume_valid} {extended} ", entry.mode).as_bytes());
+        bytes.extend_from_slice(entry.id.as_bytes());
+        bytes.push(b'\n');
+    }
+    let entries = Oid::hash_object(ObjectType::Blob, &bytes).ok()?;
+    Some(format!("sgd-removing 2\nhead {head}\nentries {entries}\n"))
 }
 
-/// Whether the registration's marker describes the worktree as it is now. A marker that does not is deleted: the
-/// person went on working in the worktree, and the removal makes the whole check as the first one did.
-fn marker_is_current(admin: &Path, folder: &Path) -> bool {
+/// The marker as the registration's index file says it now (the file is read; the repository's cached index is not
+/// asked, which another program may have changed).
+fn marker_state_of_disk(repo: &Repository) -> Option<String> {
+    let path = repo.path().join("index");
+    let index = match git2::Index::open(&path) {
+        Ok(index) => index,
+        Err(_) if !path.exists() => git2::Index::new().ok()?,
+        Err(_) => return None,
+    };
+    marker_state(repo, &index)
+}
+
+/// Whether the registration's marker describes the worktree as it is now. With `drop_stale` a marker that does not is
+/// deleted: the person went on working in the worktree, and the removal makes the whole check as the first one did.
+fn marker_is_current(admin: &Path, folder: &Path, drop_stale: bool) -> bool {
     let marker = admin.join(MARKER);
     let Ok(text) = std::fs::read_to_string(&marker) else { return false };
-    let current = Repository::open(folder).ok().and_then(|repo| marker_state(&repo));
+    let current = Repository::open(folder).ok().and_then(|repo| marker_state_of_disk(&repo));
     if current.as_deref() == Some(text.as_str()) {
         return true;
     }
-    let _ = std::fs::remove_file(&marker);
+    if drop_stale {
+        let _ = std::fs::remove_file(&marker);
+    }
     false
+}
+
+/// Whether a removal of ours stopped halfway in the worktree at `worktree` and has left its marker, and HEAD and the
+/// index are still as that removal left them: the committed files that are missing are the removal's own, not changes
+/// of the person's. The app asks it before it refuses to delete a worktree that "has uncommitted changes".
+pub(crate) fn removal_pending(git: &Git, location: &RepositoryLocation, worktree: &Worktree) -> bool {
+    let Ok(ctx) = context(git, location, REMOVE) else { return false };
+    let all = crate::native_worktrees::registered(&ctx);
+    let arg = worktree.path.to_string_lossy().into_owned();
+    let Some(found) = find(&ctx, &all, &arg) else { return false };
+    !found.main
+        && see(Path::new(&found.path)) == Kind::Dir
+        && marker_is_current(&found.admin, Path::new(&found.path), false)
 }
 
 /// Whether `path` is a link or junction that the rules ignore, as a file or as a folder: it is removed as a link,
@@ -312,7 +352,25 @@ fn is_ignored_link(git: &Git, opened: &RepositoryLocation, folder: &Path, path: 
     answers.contains(&IgnoreAnswer::Ignored)
 }
 
-fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
+/// Whether the cheap look is enough to say that nothing of the person's is in the tracked files: the proof of the move
+/// has passed (every file that is there holds what the index says, the index holds what HEAD has), every committed file
+/// is there as a file or a link, and the index has exactly HEAD's paths, all merged and none intent-to-add. Anything
+/// else (a missing file, a sparse checkout, a submodule folder, a staged new file) is left to the status, whose words
+/// are Git's.
+fn tracked_files_are_whole(index: &git2::Index, changes: &[Change], folder: &Path) -> bool {
+    if index.len() != changes.len() {
+        return false;
+    }
+    let wanted: std::collections::HashSet<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+    let in_order = index.iter().all(|entry| {
+        entry.flags & 0x3000 == 0
+            && entry.flags_extended & 0x2000 == 0
+            && std::str::from_utf8(&entry.path).is_ok_and(|path| wanted.contains(path))
+    });
+    in_order && changes.iter().all(|change| matches!(see(&folder.join(&change.path)), Kind::File | Kind::Link))
+}
+
+fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool) -> Result<()> {
     let resolved = native_write::resolved_folder(folder);
     // The worktree's own handle and index. No `index.lock` is taken: the worktree goes away, a lock left by a crash
     // would block the next removal, and the writer looks at every file once more before it removes it.
@@ -321,18 +379,24 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
     let opened = git.open(&resolved)?;
     let changes = head_files(&repo)?;
     let request = MoveRequest { git, location: &opened, operation: REMOVE, wording: WORDING, changes: &changes };
-    let token = prove_move(&request, &repo, &index)?;
+    // Git's check is `git status --porcelain`. The proof reads every tracked file already, so the status (which reads
+    // them all once more) is asked only when the cheap look at the proof's result does not settle it, and when the
+    // proof refuses, so that the person reads Git's words for it.
+    let proof = prove_move(&request, &repo, &index);
+    if !trusted && !(proof.is_ok() && tracked_files_are_whole(&index, &changes, &resolved)) {
+        refuse_unclean(git, folder, arg)?;
+    }
+    let token = proof?;
     step("worktree-remove:guarded", false)?;
     // what is in the folder besides the tracked files, told apart before any file goes (the rules to ignore it are
     // tracked files themselves): ignored things are deleted first, anything else is not ours to delete
-    let plan = plan_leftovers(git, &opened, &resolved, &index)?;
+    let fold = repo.config().ok().and_then(|config| config.get_bool("core.ignorecase").ok()).unwrap_or(false);
+    let plan = plan_leftovers(git, &opened, &resolved, &index, fold)?;
     if !plan.untracked.is_empty() {
+        // Git's words (nothing was deleted yet); the first of the files is in the log for whoever needs it
+        log::debug!("worktree removal refused, not ignored: {}", list(&plan.untracked));
         return Err(git_error(
-            format!(
-                "fatal: '{}' contains modified or untracked files, use --force to delete it; nothing was changed ({})",
-                folder.display(),
-                list(&plan.untracked)
-            ),
+            format!("fatal: '{arg}' contains modified or untracked files, use --force to delete it"),
             128,
         ));
     }
@@ -349,13 +413,14 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
             REMOVAL,
             format!(
                 "{}. The committed files are untouched and the worktree was kept; if another program holds these, \
-                 close it, then remove the worktree again.",
+                 close it, then delete the worktree again.",
                 removal.notices.join("; ")
             ),
         ));
     }
     step("worktree-remove:ignored-gone", ignored_gone)?;
-    let state = marker_state(&repo).ok_or_else(|| {
+    // the state of the index that was proved (the copy loaded at the start, not a fresh read of the file)
+    let state = marker_state(&repo, &index).ok_or_else(|| {
         let cause = "HEAD or the index file could not be read";
         if ignored_gone {
             partial_error(REMOVAL, format!("{cause}; the ignored files are gone, the rest is untouched"))
@@ -376,7 +441,8 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
             partial_error(
                 REMOVAL,
                 format!(
-                    "{}. Some files of the worktree are gone (they were the committed ones); remove it again to finish.",
+                    "{}. The ignored files and some of the committed ones are gone; the others are still there. Delete the \
+                     worktree again to finish.",
                     stopped.cause
                 ),
             )
@@ -384,7 +450,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
             partial_error(
                 REMOVAL,
                 format!(
-                    "{}. The ignored files are gone, the committed ones are untouched; remove it again to finish.",
+                    "{}. The ignored files are gone, the committed ones are untouched. Delete the worktree again to finish.",
                     stopped.cause
                 ),
             )
@@ -396,8 +462,9 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path) -> Result<()> {
         return Err(partial_error(
             REMOVAL,
             format!(
-                "These files were left as they are: {}. The worktree was kept; if another program holds them, close \
-                 it, then remove the worktree again.",
+                "The ignored files and the other committed files of the worktree are gone. Kept as they are: {}. The \
+                 worktree stays registered; if another program holds a file, close it, or if the file changed, \
+                 restore it, then delete the worktree again to finish.",
                 applied.notices.join("; ")
             ),
         ));
@@ -448,7 +515,15 @@ fn either(first: IgnoreAnswer, second: IgnoreAnswer) -> IgnoreAnswer {
     }
 }
 
-fn plan_leftovers(git: &Git, opened: &RepositoryLocation, folder: &Path, index: &git2::Index) -> Result<Leftovers> {
+fn plan_leftovers(
+    git: &Git,
+    opened: &RepositoryLocation,
+    folder: &Path,
+    index: &git2::Index,
+    fold: bool,
+) -> Result<Leftovers> {
+    // with `core.ignorecase` a name on the disk that differs from the index's only in capitals is that file
+    let folded = |path: &str| if fold { path.to_ascii_lowercase() } else { path.to_string() };
     let mut files: std::collections::HashSet<String> = std::collections::HashSet::new();
     // the folders that hold a tracked file: an ignored one among them is not deleted whole (the writer takes its
     // committed files out, after they are proven) but looked into
@@ -458,10 +533,10 @@ fn plan_leftovers(git: &Git, opened: &RepositoryLocation, folder: &Path, index: 
         let mut end = 0;
         while let Some(slash) = path[end..].find('/') {
             end += slash;
-            holding.insert(path[..end].to_string());
+            holding.insert(folded(&path[..end]));
             end += 1;
         }
-        files.insert(path);
+        files.insert(folded(&path));
     }
     let unreadable = |dir: &str, error: &std::io::Error| {
         nothing_changed(format!("the folder '{dir}' could not be read ({})", clean_os(error)))
@@ -481,7 +556,7 @@ fn plan_leftovers(git: &Git, opened: &RepositoryLocation, folder: &Path, index: 
                 }
                 let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
                 let kind = see(&at.join(entry.file_name()));
-                if files.contains(&relative) && kind != Kind::Dir {
+                if files.contains(&folded(&relative)) && kind != Kind::Dir {
                     continue; // tracked: the writer's
                 }
                 children.push((relative, kind));
@@ -510,7 +585,7 @@ fn plan_leftovers(git: &Git, opened: &RepositoryLocation, folder: &Path, index: 
         level = Vec::new();
         for ((path, kind), answer) in children.into_iter().zip(answers) {
             match answer {
-                IgnoreAnswer::Ignored if kind == Kind::Dir && holding.contains(&path) => level.push(path),
+                IgnoreAnswer::Ignored if kind == Kind::Dir && holding.contains(&folded(&path)) => level.push(path),
                 IgnoreAnswer::Ignored => plan.ignored.push(path),
                 IgnoreAnswer::CannotTell(reason) if kind == Kind::Link => {
                     return Err(unsupported_error(
@@ -534,7 +609,7 @@ fn finish_folder(folder: &Path) -> Result<()> {
             REMOVAL,
             format!(
                 "The folder '{}' could not be listed ({}), so it was not deleted. The worktree stays registered; \
-                 remove it again.",
+                 delete the worktree again.",
                 folder.display(),
                 clean_os(error)
             ),
@@ -551,7 +626,7 @@ fn finish_folder(folder: &Path) -> Result<()> {
         return Err(partial_error(
             REMOVAL,
             format!(
-                "These are not ignored and were kept: {}. The worktree stays registered; look at them, then remove it again.",
+                "These are not ignored and were kept: {}. The worktree stays registered; look at them, then delete the worktree again.",
                 list(&leftover)
             ),
         ));
@@ -630,7 +705,10 @@ fn remove_everything(folder: &Path) -> Result<()> {
     if !failed.is_empty() {
         return Err(partial_error(
             REMOVAL,
-            format!("{}. The worktree was kept; remove it again after closing what holds them.", failed.join("; ")),
+            format!(
+                "{}. The worktree was kept; delete the worktree again after closing what holds them.",
+                failed.join("; ")
+            ),
         ));
     }
     step("worktree-remove:contents-gone", true)?;

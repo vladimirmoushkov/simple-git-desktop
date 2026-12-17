@@ -142,7 +142,16 @@ impl ComposerViewModel {
         let drafts_task = Some(cx.spawn(async move |this, cx| {
             let loaded = load.await;
             this.update(cx, |this, cx| match loaded {
-                Ok(Ok(())) => this.on_drafts_loaded(cx),
+                Ok(Ok(())) => {
+                    // an earlier session could not save what was typed at its close: say where it went, once
+                    let copies = this.drafts.take_recovered_copies();
+                    if !copies.is_empty() {
+                        operations_for_drafts.update(cx, |tracker, cx| {
+                            tracker.show_notice(Some(recovered_copies(&copies).into()), Vec::new(), cx)
+                        });
+                    }
+                    this.on_drafts_loaded(cx)
+                }
                 // A draft that was not read is not shown as empty: the error says so, and no draft is put in the box.
                 // Nothing is written to the drafts file until a later read succeeds (`read_drafts_again`): the
                 // messages of the other checkouts in it would be lost.
@@ -1011,6 +1020,16 @@ fn not_saved(reason: &str) -> OperationError {
              read again. If the app closes before then, they may be lost: copy anything you want to keep."
         ),
         Some("Reading the saved commit messages"),
+    )
+}
+
+/// The notice for the copies of commit messages that the last session saved beside the drafts file.
+fn recovered_copies(copies: &[std::path::PathBuf]) -> String {
+    let names: Vec<String> = copies.iter().map(|path| path.display().to_string()).collect();
+    format!(
+        "Commit messages typed when the app last closed could not be saved in the usual place. They are in {}. To get \
+         a message back, open that file in a text editor and copy it; the file stays until you delete it.",
+        names.join(", ")
     )
 }
 

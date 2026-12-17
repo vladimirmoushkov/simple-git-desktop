@@ -54,6 +54,8 @@ struct Inner {
     saving_blocked: AtomicBool,
     /// Where the unsaved drafts went when the drafts file stayed unreadable until the close.
     beside: Mutex<Option<PathBuf>>,
+    /// Copies an earlier session left (see `DraftStore::take_recovered_copies`).
+    recovered: Mutex<Vec<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -95,6 +97,7 @@ impl DraftStore {
             writers: Mutex::new(Vec::new()),
             saving_blocked: AtomicBool::new(false),
             beside: Mutex::new(None),
+            recovered: Mutex::new(Vec::new()),
         });
         DraftStore { file, clock, inner }
     }
@@ -202,7 +205,13 @@ impl DraftStore {
     pub fn flush(&self) {
         // Saving is held back because the file could not be read: try once more now (the lock may be gone), merge, and
         // write when that works. What was typed meanwhile is never dropped on the way out.
-        if self.is_saving_blocked() && self.load().is_err() {
+        // (a panic in the read counts as "could not be read": the copy is made all the same)
+        let unread = || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.load()))
+                .unwrap_or_else(|_| Err("the read failed unexpectedly".to_string()))
+                .is_err()
+        };
+        if self.is_saving_blocked() && unread() {
             // The file still cannot be read, and this is the last chance: what was typed goes to a new file beside it,
             // never over the unreadable one, so that nothing is lost without a trace.
             self.inner.save_beside();
@@ -213,7 +222,16 @@ impl DraftStore {
             state.timer = None;
             state.pending = Some(snapshot(&state));
         }
-        self.inner.write();
+        // The file can be read but not written (another program holds it): the text is not lost, it goes beside it.
+        if !self.inner.write() {
+            self.inner.save_beside();
+        }
+    }
+
+    /// The copies of unsaved drafts that an earlier session left beside the drafts file, found by the last `load` and
+    /// renamed to `<name>.kept` there. Each is returned once.
+    pub fn take_recovered_copies(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.inner.recovered.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     /// The file the unsaved drafts were written to at the last `flush` that could not read the drafts file, if any.
@@ -249,7 +267,7 @@ impl DraftStore {
                         let mut state = writer.state();
                         state.pending = Some(snapshot(&state));
                     }
-                    writer.write()
+                    let _ = writer.write();
                 }) {
                     inner.writers.lock().unwrap().push(handle);
                 }
@@ -327,6 +345,7 @@ impl Inner {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.saving_blocked.store(false, Ordering::SeqCst);
+                self.find_copies(file);
                 return Ok(());
             }
             Err(error) => {
@@ -335,6 +354,7 @@ impl Inner {
             }
         };
         self.saving_blocked.store(false, Ordering::SeqCst);
+        self.find_copies(file);
         let text = String::from_utf8_lossy(&bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let parsed = match serde_json::from_str::<OrderedMap<Option<Draft>>>(text) {
@@ -392,6 +412,14 @@ impl Inner {
         self.saving_blocked.store(true, Ordering::SeqCst);
     }
 
+    /// Copies of unsaved drafts that an earlier session left beside the file: kept, and told once.
+    fn find_copies(&self, file: &Path) {
+        let kept = keep_copies_beside(file);
+        if !kept.is_empty() {
+            self.recovered.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(kept);
+        }
+    }
+
     /// Writes what is in memory to `<name>.unsaved-<seconds>.json` beside the drafts file (never over it).
     fn save_beside(&self) {
         let Some(file) = &self.file else { return };
@@ -407,9 +435,8 @@ impl Inner {
         let stem = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
         let seconds =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let target = file.with_file_name(format!("{stem}.unsaved-{seconds}.json"));
-        match write_once(&target, &snapshot) {
-            Ok(()) => {
+        match write_new_copy(file, &stem, seconds, &snapshot) {
+            Ok(target) => {
                 log::warn!(
                     "the saved commit messages could not be read; the messages typed in this session were written to {}",
                     target.display()
@@ -417,9 +444,9 @@ impl Inner {
                 *self.beside.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
             }
             Err(error) => log::error!(
-                "the saved commit messages could not be read, and the messages typed in this session could not be \
-                 written to {} either: {error}",
-                target.display()
+                "the saved commit messages could not be saved, and the messages typed in this session could not be \
+                 written beside {} either: {error}",
+                file.display()
             ),
         }
     }
@@ -430,16 +457,70 @@ impl Inner {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn write(&self) {
+    /// Writes the pending snapshot. `false` when the write failed (the caller at the close makes a copy then); a
+    /// scheduled write ignores that, as in C#: drafts are a convenience.
+    fn write(&self) -> bool {
         let _serial = self.write_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = self.state().pending.take();
         if self.saving_blocked.load(Ordering::SeqCst) {
-            return;
+            return true;
         }
-        let (Some(snapshot), Some(file)) = (snapshot, &self.file) else { return };
-        // Errors are ignored, as in C#: drafts are a convenience.
-        let _ = write_once(file, &snapshot);
+        let (Some(snapshot), Some(file)) = (snapshot, &self.file) else { return true };
+        write_once(file, &snapshot).is_ok()
     }
+}
+
+/// Writes `snapshot` to a new file `<stem>.unsaved-<seconds>.json` beside `file` (`-2`, `-3`, … when that name is
+/// taken): an earlier copy is never replaced.
+fn write_new_copy(file: &Path, stem: &str, seconds: u64, snapshot: &str) -> std::io::Result<PathBuf> {
+    for n in 1..1000 {
+        let name = if n == 1 {
+            format!("{stem}.unsaved-{seconds}.json")
+        } else {
+            format!("{stem}.unsaved-{seconds}-{n}.json")
+        };
+        let target = file.with_file_name(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(mut stream) => {
+                let written = stream.write_all(snapshot.as_bytes()).and_then(|()| stream.sync_all());
+                if let Err(error) = written {
+                    drop(stream);
+                    let _ = fs::remove_file(&target);
+                    return Err(error);
+                }
+                return Ok(target);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other("every name for a copy is taken"))
+}
+
+/// The copies an earlier session left beside `file`, renamed to `<name>.kept` so that each is told once.
+fn keep_copies_beside(file: &Path) -> Vec<PathBuf> {
+    let Some(directory) = file.parent() else { return Vec::new() };
+    let stem = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let prefix = format!("{stem}.unsaved-");
+    let Ok(entries) = fs::read_dir(directory) else { return Vec::new() };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+        })
+        .collect();
+    found.sort();
+    let mut kept = Vec::new();
+    for path in found {
+        let target = PathBuf::from(format!("{}.kept", path.display()));
+        if !target.exists() && fs::rename(&path, &target).is_ok() {
+            kept.push(target);
+        }
+    }
+    kept
 }
 
 /// Renames `file` to `<name>.bad` (`.bad-2`, … when that is taken), and returns the new name.
@@ -797,5 +878,76 @@ mod tests {
         fs::write(&file, "  \n").unwrap();
         DraftStore::new(Some(file.clone())).load().unwrap();
         assert!(file.exists());
+    }
+
+    /// N4: two closes in one second do not replace each other's copy.
+    #[test]
+    fn a_copy_beside_the_file_never_replaces_an_earlier_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("drafts.json");
+        let key = rooted(r"C:\dev\two\.git");
+        fs::create_dir(&file).unwrap();
+        let mut copies = Vec::new();
+        for text in ["first close", "second close", "third close"] {
+            let store = DraftStore::new(Some(file.clone()));
+            assert!(store.load().is_err());
+            store.set(&key, text);
+            store.flush();
+            copies.push((store.unsaved_copy().expect("a copy"), text));
+        }
+        for (copy, text) in &copies {
+            let saved = DraftStore::new(Some(copy.clone()));
+            saved.load().unwrap();
+            assert_eq!(saved.get(&key), *text, "{copy:?}");
+        }
+        let names: std::collections::HashSet<_> = copies.iter().map(|(copy, _)| copy.clone()).collect();
+        assert_eq!(names.len(), 3);
+    }
+
+    /// N5: a drafts file that reads fine but is held by another program at the close: the text goes beside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_can_be_read_but_not_written_at_the_close_gets_a_copy_beside_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("drafts.json");
+        let key = rooted(r"C:\dev\two\.git");
+        fs::write(&file, "{}").unwrap();
+        let store = DraftStore::new(Some(file.clone()));
+        store.load().unwrap();
+        store.set(&key, "typed just before the close");
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        store.flush();
+        drop(held);
+        let copy = store.unsaved_copy().expect("a copy beside the held file");
+        let saved = DraftStore::new(Some(copy));
+        saved.load().unwrap();
+        assert_eq!(saved.get(&key), "typed just before the close");
+    }
+
+    /// I5: the next session finds the copy, keeps it as `.kept` and reports it once.
+    #[test]
+    fn the_next_session_finds_a_copy_once_and_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("drafts.json");
+        let key = rooted(r"C:\dev\two\.git");
+        fs::create_dir(&file).unwrap();
+        let closing = DraftStore::new(Some(file.clone()));
+        assert!(closing.load().is_err());
+        closing.set(&key, "typed while the file was held");
+        closing.flush();
+        let copy = closing.unsaved_copy().unwrap();
+        fs::remove_dir(&file).unwrap();
+        let next = DraftStore::new(Some(file.clone()));
+        next.load().unwrap();
+        let found = next.take_recovered_copies();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].to_string_lossy().ends_with(".json.kept"), "{found:?}");
+        assert!(!copy.exists());
+        assert!(fs::read_to_string(&found[0]).unwrap().contains("typed while the file was held"));
+        assert!(next.take_recovered_copies().is_empty(), "told once");
+        let later = DraftStore::new(Some(file));
+        later.load().unwrap();
+        assert!(later.take_recovered_copies().is_empty(), "the kept copy is not told again");
     }
 }

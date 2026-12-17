@@ -304,6 +304,74 @@ fn the_files_a_switch_wrote_keep_their_size_in_the_index_like_git_does() {
     }
 }
 
+/// A racy file the write did not stat (a switch's untouched entry, the entry of an undo) is compared as `git add` reads
+/// it: a CRLF file under `core.autocrlf=true` is clean, so Git's index keeps its size; the raw bytes are another blob
+/// than the entry's, and a smudge on them made the size 0.
+#[test]
+fn a_racy_converted_file_a_switch_or_an_undo_did_not_write_keeps_its_size_like_git_does() {
+    for action in ["switch", "undo"] {
+        let rig = Rig::based("racy-untouched-conversion");
+        rig.config("core.autocrlf", "true");
+        rig.both(|dir| std::fs::write(dir.join("k.txt"), b"keep\r\nthis\r\n").unwrap());
+        rig.commit_all("k", T0 + 40);
+        rig.both(|dir| {
+            git_ok(dir, &["switch", "-q", "-c", "conv"]);
+            write(dir, "a.txt", "a changed\non two lines\n");
+        });
+        rig.commit_all("conv", T0 + 50);
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        match action {
+            "switch" => {
+                rig.both(|dir| {
+                    git_ok(dir, &["switch", "-q", "main"]);
+                });
+                for dir in [&rig.pair.git, &rig.pair.native] {
+                    // k.txt is not written by the switch to conv, and its entry is racy against an index file this old
+                    std::fs::File::options()
+                        .write(true)
+                        .open(dir.join(".git").join("index"))
+                        .unwrap()
+                        .set_modified(long_ago)
+                        .unwrap();
+                }
+                git_ok(&rig.pair.git, &["switch", "-q", "conv"]);
+                sgd_core::native_write::switch_branch(&rig.native, &location(&rig.pair.native), "conv", &Cancel::new())
+                    .expect("the engine switches to conv");
+            }
+            _ => {
+                for dir in [&rig.pair.git, &rig.pair.native] {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(dir.join(".git").join("index"))
+                        .unwrap()
+                        .set_modified(long_ago)
+                        .unwrap();
+                }
+                let head = head_id(&rig.pair.git);
+                rig.oracle.undo_commit_with_placement(&location(&rig.pair.git), "conv", &head).expect("Git undoes");
+                let head = head_id(&rig.pair.native);
+                sgd_core::native_write::undo_commit(
+                    &rig.native,
+                    &location(&rig.pair.native),
+                    "conv",
+                    &head,
+                    &Cancel::new(),
+                )
+                .expect("the engine undoes");
+            }
+        }
+        let (git_sizes, native_sizes) = (index_sizes(&rig.pair.git), index_sizes(&rig.pair.native));
+        assert_eq!(native_sizes, git_sizes, "{action}: the sizes the index records");
+        let k = native_sizes.iter().find(|(path, _)| path == "k.txt").map(|(_, size)| *size);
+        assert_eq!(k, Some(12), "{action}: k.txt keeps the size of the file on disk in {native_sizes:?}");
+        assert_eq!(
+            git_ok(&rig.pair.native, &["status", "--porcelain"]),
+            git_ok(&rig.pair.git, &["status", "--porcelain"]),
+            "{action}: the status"
+        );
+    }
+}
+
 /// An edit hidden behind a clean-looking entry is a lost change. Git smudges a racy entry whether or not the blob it
 /// names is in the object store (it compares the file's content with the entry's id, and then writes size 0). An index
 /// that belongs to a repository refuses to add an entry whose blob is missing, so a smudge that went through it left

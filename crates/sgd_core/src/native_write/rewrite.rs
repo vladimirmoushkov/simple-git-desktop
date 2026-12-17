@@ -205,8 +205,11 @@ pub fn undo_commit(
     drop(head_lock);
 
     if replaced {
-        let installed =
-            step("undo:index", "cannot write the index").and_then(|()| txn.commit().map_err(|e| super::fatal(&e)));
+        let installed = step("undo:index", "cannot write the index").and_then(|()| {
+            // a racy file is compared as `git add` reads it (a converted one keeps its size), then the index is saved
+            super::staging::smudge_racy_entries(&mut txn, git, OP).map_err(|e| super::fatal(&e))?;
+            txn.commit().map_err(|e| super::fatal(&e))
+        });
         if let Err(error) = installed {
             // the branch goes back to where it was
             let restored = match &parent {

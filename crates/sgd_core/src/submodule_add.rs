@@ -190,6 +190,9 @@ impl Git {
             let mut txn = IndexTxn::begin(&worktree, "add a submodule")?;
             txn.stage(".gitmodules").map_err(|error| fatal(&error))?;
             txn.stage(relative).map_err(|error| fatal(&error))?;
+            // a racy file is compared as `git add` reads it (a converted one keeps its size)
+            crate::native_write::staging::smudge_racy_entries(&mut txn, self, "add a submodule")
+                .map_err(|error| fatal(&error))?;
             txn.commit().map_err(|error| fatal(&error))
         })();
         match outcome {

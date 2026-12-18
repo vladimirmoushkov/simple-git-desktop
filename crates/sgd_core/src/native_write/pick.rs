@@ -267,7 +267,8 @@ impl<'a> Run<'a> {
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str(&format!("error: '{}' hook failed\nfatal: cherry-pick failed", failed.hook));
+                    // Git 2.56 ends here (2.46 added `fatal: cherry-pick failed`)
+                    text.push_str(&format!("error: '{}' hook failed", failed.hook));
                     Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message: text })
                 }
                 None => Err(error),

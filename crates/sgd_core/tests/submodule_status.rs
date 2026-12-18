@@ -329,6 +329,11 @@ fn the_in_process_status_reports_what_the_command_route_reports() {
         &repo, "a.txt", "edited
 ",
     );
+    // The edit was made in the second the index was written: such a "racy" file makes the in-process read give way to the
+    // command route when the machine is slow. An index stamped later than the file makes the first read a plain one.
+    let index = std::fs::File::options().write(true).open(repo.join(".git").join("index")).unwrap();
+    index.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+    drop(index);
     let git = common::git();
     let mut options = git.read_options();
     options.status = sgd_core::ReadRoute::Native;

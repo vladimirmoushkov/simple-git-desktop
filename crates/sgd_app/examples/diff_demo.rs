@@ -8,40 +8,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{
-    App, Bounds, Context, Entity, Font, Pixels, Render, Window, WindowBounds, WindowOptions, div, font, prelude::*, px,
-    size,
-};
+use gpui::{App, Bounds, Context, Entity, Render, Window, WindowBounds, WindowOptions, div, prelude::*, px, size};
 use gpui_platform::application;
 use sgd_app::comparison::{self, ComparisonEvent, ComparisonPane, Layout};
 use sgd_app::palette::Palette;
 use sgd_core::{DiffKind, DiffRequest, Git};
 use sgd_workspace::comparison::ComparisonService;
 use sgd_workspace::workflow::ComparisonWorkflow;
-use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
-
-struct DemoFonts {
-    ui: Font,
-    buffer: Font,
-}
-
-impl ThemeSettingsProvider for DemoFonts {
-    fn ui_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
-        &self.ui
-    }
-    fn buffer_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
-        &self.buffer
-    }
-    fn ui_font_size(&self, _cx: &App) -> Pixels {
-        px(13.)
-    }
-    fn buffer_font_size(&self, _cx: &App) -> Pixels {
-        px(12.)
-    }
-    fn ui_density(&self, _cx: &App) -> UiDensity {
-        UiDensity::Default
-    }
-}
 
 struct Demo {
     pane: Entity<ComparisonPane>,
@@ -87,12 +60,7 @@ fn main() {
     };
 
     application().run(move |cx: &mut App| {
-        theme::init(LoadThemes::JustBase, cx);
         cx.set_global(if dark { Palette::dark() } else { Palette::light() });
-        theme::set_theme_settings_provider(
-            Box::new(DemoFonts { ui: font("Segoe UI"), buffer: font("JetBrains Mono") }),
-            cx,
-        );
         comparison::init(cx);
 
         let git = Git::find().expect("git");

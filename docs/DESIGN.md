@@ -111,7 +111,7 @@ Two parts split at the sidebar seam. Left, under the repository chip in a column
 - A stash: a 48 px header with Back ("Back to stashes"), the message trimmed at the end, and "branch · relative date · stash@{n}" under it; a 40 px action bar with Apply (primary), Delete (quiet, trash icon) and a menu with Apply and delete; then its files as Changes rows without stage buttons (untracked files are Added), the first selected, and the selected file's read-only comparison. Apply returns to Changes, where the applied files show, with "Applied “message”" (or "Applied with conflicts in 2 files · the stash is kept", with "(staged state not restored)" when Git could not stage them again). Delete confirms ("Delete this stash?", Cancel is the default) and returns to the list. Stash, apply and delete are disabled during a merge, rebase, cherry-pick or revert and in a bare repository, with the reason in the tooltip.
 - Composer, top to bottom with 8 px between rows: the message field with the expand button inside its top-right corner, 8 px text padding; the identity chip on its own row, left-aligned (avatar, name, chevron), whose name trims only when it is longer than the whole row; the Commit button across the whole row, 32 px high; the unpushed-commit strip, which uses normal text colors and has Undo at its right.
 - Commit names where the commit goes: `Commit to feature/x` (an unborn branch is named too), `Commit (detached HEAD)`, and `Committing…` while it writes. Its tooltip counts the files with the shortcut, `Commit 4 staged files to feature/x (Ctrl+Enter)` (Cmd on macOS), and its accessible name is `Commit 4 files to feature/x`; Alt+M and Ctrl+Enter commit. A branch longer than the row trims in the middle. At the narrowest sidebar (258 px) and at the minimum window, `Alex Morgan` and `Commit to feature/heat-wave` are whole. The expanded editor keeps `Commit 4 files`.
-- History: "History of" with a branch selector (the checked-out branch first, marked "checked out here", then local and remote-tracking branches), then the search field with a search icon and a clear button. Commit rows have the subject on the first line and the short ID, author and relative date on the second. The footer shows the range and the page buttons together. The changed-files pane below has the commit subject, a copy-ID button, the filter field, and the parent picker for merges. See "Cherry-pick" for another branch's history.
+- History: "History of" with a branch selector (the checked-out branch first, marked "checked out here", then local and remote-tracking branches; from 9 branches on its list opens with a "Find a branch" filter field, see "Drop-down lists"), then the search field with a search icon and a clear button. Commit rows have the subject on the first line and the short ID, author and relative date on the second. The footer shows the range and the page buttons together. The changed-files pane below has the commit subject, a copy-ID button, the filter field, and the parent picker for merges. See "Cherry-pick" for another branch's history.
 
 ### Comparison, level 3
 
@@ -180,7 +180,7 @@ Shown when nothing is open: the app's icon, "Open a repository", one line on wha
 
 ## Flyout for repository, worktree and branch
 
-Opens under the chip, left edges aligned, at least 320 px and at most 480 px wide, up to 420 px high. Focus starts in the filter field and the highlight on the current repository, worktree or branch, scrolled into view. Typing filters and moves the highlight to the first match, arrows move, Enter selects, Escape closes and returns focus to the chip.
+Opens under the chip, left edges aligned, at least 320 px and at most 480 px wide, up to 420 px high. Focus starts in the filter field and the highlight on the current repository, worktree or branch. The list scrolls only as far as it must to show that row whole, measured once the rows read behind the cached ones are laid out, so a long list whose current branch fits opens at its top; the arrows likewise scroll the least that shows the highlighted row whole. Typing filters and moves the highlight to the first match, arrows move, Enter selects, Escape closes and returns focus to the chip.
 
 - Repository rows: alias or folder name, then the path. Row actions: settings, remove from list. Footer: Add existing, Clone, Initialize.
 - Worktree rows: folder name and branch or detached commit, then the path, with Main, Locked and Missing badges. Row actions: lock or unlock, move, delete. A Missing row (its folder is gone) is disabled and has no actions, except when a removal of ours stopped after it deleted the folder: then its tooltip says so, and Delete finishes the removal. Footer: New worktree.
@@ -188,9 +188,24 @@ Opens under the chip, left edges aligned, at least 320 px and at most 480 px wid
 
 Destructive actions are never the default and always confirm with the exact target named.
 
-Row actions appear on hover, on the highlighted row and with keyboard focus, and they never change a row's height: a
-row's text is at least as tall as the 22 px action buttons, so one-line rows are 35 px and two-line rows 46 px whether
-their actions show or not. The header self-check walks the highlight through each flyout and checks every row's height.
+One row is active at a time: the highlighted one. The arrows move it, and the pointer entering a row moves it there,
+as in a native menu. Row actions show on the active row only. Leaving the row for its own buttons, the gaps, the filter
+field, the footer or outside the flyout changes nothing, so the buttons stay until the pointer enters another row, the
+keyboard moves the highlight, the filter changes or the flyout closes. A keyboard move under a resting pointer keeps the
+keyboard's row. A click on a row action never chooses the row. The row's tooltip belongs to its text; on a button it gives way to the button's own. Row actions never change a row's height or move its
+text: the other rows keep the buttons' room empty, a row's text is at least as tall as the 22 px action buttons, so
+one-line rows are 35 px and two-line rows 46 px whether their actions show or not. The header self-check walks the
+highlight through each flyout and checks every row's height.
+
+## Drop-down lists
+
+A drop-down list is a 28 px box with the chosen item and a chevron; its list opens under it, as wide as the box. A
+searchable one (History's branch picker, dialog choices such as New worktree's "Start from") whose list has more than 8
+items opens with a 28 px filter field at the top of the list, with a search icon and the focus in it, and the list is
+then at least 240 px wide. The filter uses the flyouts' rules: every word must match, an item whose label starts with
+the text comes first, then one with a word that starts with it (after `/`, `-` or a space), then the rest. The first
+match is highlighted; Up and Down move through the matches, Enter picks, Escape closes and returns the focus to the
+box. A space is part of the text. With nothing matching, the list reads `Nothing matches “x”` in `TextMuted`.
 
 ## Reference renders
 

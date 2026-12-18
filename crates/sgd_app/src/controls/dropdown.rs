@@ -6,19 +6,27 @@
 //! open list is a list box of options with their place ("2 of 4"). Focus stays on the box while the list is open (as
 //! in Avalonia), and the list is drawn deferred, outside the box's node, so GPUI's active descendant cannot point into
 //! it; instead the box's value follows the highlighted item while the list is open, which readers announce.
+//!
+//! Searchable (`searchable`): a list of more than 8 items opens with a filter field at its top, and the focus goes
+//! there. Typing filters with the title bar flyouts' rules (`SelectorFilter`: every word must match, label matches
+//! first) and highlights the first match; Up and Down move through the matches, Enter picks, Escape closes and the
+//! focus returns to the box. With nothing matching the list says so.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, App, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
+    Anchor, App, Bounds, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px,
+    Styled as _, Subscription, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
-use super::a11y::{A11y, AccessibleExt as _};
+use sgd_workspace::selectors::SelectorFilter;
+
+use super::a11y::{A11y, AccessibleExt as _, LiveSetting};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
+use crate::text_input::{TextInput, TextInputEvent, field_frame};
 
 actions!(sg_dropdown, [Open, Next, Previous, Pick, Close]);
 
@@ -31,7 +39,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", Next, Some("SgDropdown")),
         KeyBinding::new("up", Previous, Some("SgDropdown")),
         KeyBinding::new("enter", Pick, Some("SgDropdown && DropdownOpen")),
-        KeyBinding::new("space", Pick, Some("SgDropdown && DropdownOpen")),
+        // In a filter field a space is text (several words narrow the list).
+        KeyBinding::new("space", Pick, Some("SgDropdown && DropdownOpen && !DropdownSearch")),
         KeyBinding::new("escape", Close, Some("SgDropdown && DropdownOpen")),
         KeyBinding::new("f4", Close, Some("SgDropdown && DropdownOpen")),
     ]);
@@ -72,6 +81,11 @@ impl DropItem {
     }
 }
 
+/// A searchable list shows its filter field from this many items on (C#: more than 8).
+pub const SEARCH_FROM: usize = 9;
+/// The open list of a searchable drop-down is at least this wide, so the field and the names have room.
+const SEARCH_MIN_WIDTH: f32 = 240.;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropdownEvent {
     /// The user chose the item with this key.
@@ -91,6 +105,13 @@ pub struct Dropdown {
     scroll: ScrollHandle,
     /// Where the box was drawn last frame (the list opens under it).
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The filter field's placeholder (also its name) when the drop-down is searchable.
+    search_placeholder: Option<SharedString>,
+    /// The filter field, made the first time a long list opens.
+    search: Option<(Entity<TextInput>, Subscription)>,
+    query: String,
+    /// What the open list shows: indices into `items`, in the filter's order (all of them without a filter).
+    shown: Vec<usize>,
 }
 
 impl EventEmitter<DropdownEvent> for Dropdown {}
@@ -116,7 +137,27 @@ impl Dropdown {
             focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             bounds: Rc::default(),
+            search_placeholder: None,
+            search: None,
+            query: String::new(),
+            shown: Vec::new(),
         }
+    }
+
+    /// Gives a list of more than 8 items a filter field, named and labelled by `placeholder`.
+    pub fn searchable(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.search_placeholder = Some(placeholder.into());
+        self
+    }
+
+    /// Whether the open list has its filter field.
+    pub fn is_searching(&self) -> bool {
+        self.search_placeholder.is_some() && self.items.len() >= SEARCH_FROM
+    }
+
+    /// The labels the open list shows, in order (after the filter).
+    pub fn shown_labels(&self) -> Vec<SharedString> {
+        self.shown.iter().map(|&index| self.items[index].label.clone()).collect()
     }
 
     pub fn is_open(&self) -> bool {
@@ -139,6 +180,12 @@ impl Dropdown {
         }
         self.items = items.to_vec();
         self.selected = selected.cloned();
+        if self.open {
+            self.refilter();
+            if !self.shown.contains(&self.highlighted) {
+                self.highlighted = self.shown.first().copied().unwrap_or(0);
+            }
+        }
         if self.enabled != enabled {
             self.enabled = enabled;
             self.focus = self.focus.clone().tab_stop(enabled);
@@ -154,13 +201,86 @@ impl Dropdown {
         self.items.iter().position(|item| &item.key == key)
     }
 
-    fn open_list(&mut self, cx: &mut Context<Self>) {
+    fn open_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.enabled || self.items.is_empty() {
             return;
         }
         self.open = true;
+        self.query.clear();
+        self.refilter();
         self.highlighted = self.selected_index().unwrap_or(0);
+        if self.is_searching() {
+            let input = self.search_input(window, cx);
+            input.update(cx, |input, cx| input.sync_text("", cx));
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+        }
+        self.reveal();
         cx.notify();
+    }
+
+    /// The filter field, made once and kept (its events filter, pick and close).
+    fn search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextInput> {
+        if let Some((input, _)) = &self.search {
+            return input.clone();
+        }
+        let placeholder = self.search_placeholder.clone().unwrap_or_default();
+        let input = cx.new(|cx| TextInput::new(placeholder.clone(), cx).label(placeholder).tab_stop(false));
+        let events = cx.subscribe_in(&input, window, |this, input, event: &TextInputEvent, window, cx| match event {
+            TextInputEvent::Changed => {
+                let text = input.read(cx).text().to_string();
+                this.set_query(text, cx);
+            }
+            TextInputEvent::Confirm => this.pick(window, cx),
+            TextInputEvent::Cancel => this.close_list(window, cx),
+        });
+        self.search = Some((input.clone(), events));
+        input
+    }
+
+    /// Filters the open list: the first match is highlighted (the chosen item again when the filter is cleared).
+    fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.query == query {
+            return;
+        }
+        self.query = query;
+        self.refilter();
+        self.highlighted = if self.query.trim().is_empty() {
+            self.selected_index().unwrap_or(0)
+        } else {
+            self.shown.first().copied().unwrap_or(self.highlighted)
+        };
+        self.reveal();
+        cx.notify();
+    }
+
+    fn refilter(&mut self) {
+        let search: Vec<String> = self
+            .items
+            .iter()
+            .map(|item| match &item.detail {
+                Some(detail) => format!("{}\n{detail}", item.label),
+                None => item.label.to_string(),
+            })
+            .collect();
+        let rows: Vec<(usize, &str, &str)> = self
+            .items
+            .iter()
+            .zip(&search)
+            .enumerate()
+            .map(|(index, (item, search))| (index, item.label.as_ref(), search.as_str()))
+            .collect();
+        let shown: Vec<usize> = SelectorFilter::apply_by(&rows, Some(&self.query), |row| (row.1, row.2))
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        self.shown = shown;
+    }
+
+    /// Scrolls the highlighted item into view.
+    fn reveal(&self) {
+        if let Some(position) = self.shown.iter().position(|&index| index == self.highlighted) {
+            self.scroll.scroll_to_item(position);
+        }
     }
 
     fn close_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,8 +300,8 @@ impl Dropdown {
         cx.notify();
     }
 
-    fn on_open(&mut self, _: &Open, _window: &mut Window, cx: &mut Context<Self>) {
-        self.open_list(cx);
+    fn on_open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_list(window, cx);
     }
 
     fn on_close(&mut self, _: &Close, window: &mut Window, cx: &mut Context<Self>) {
@@ -201,9 +321,16 @@ impl Dropdown {
             return;
         }
         if self.open {
-            let last = self.items.len() as isize - 1;
-            self.highlighted = (self.highlighted as isize + delta).clamp(0, last) as usize;
-            self.scroll.scroll_to_item(self.highlighted);
+            if self.shown.is_empty() {
+                return;
+            }
+            let last = self.shown.len() as isize - 1;
+            let position = match self.shown.iter().position(|&index| index == self.highlighted) {
+                Some(position) => (position as isize + delta).clamp(0, last) as usize,
+                None => 0,
+            };
+            self.highlighted = self.shown[position];
+            self.scroll.scroll_to_item(position);
             cx.notify();
         } else {
             let last = self.items.len() as isize - 1;
@@ -218,7 +345,14 @@ impl Dropdown {
     }
 
     fn on_pick(&mut self, _: &Pick, window: &mut Window, cx: &mut Context<Self>) {
-        self.choose(self.highlighted, window, cx);
+        self.pick(window, cx);
+    }
+
+    /// Picks the highlighted item if the list shows it (a filter with no match picks nothing).
+    fn pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown.contains(&self.highlighted) {
+            self.choose(self.highlighted, window, cx);
+        }
     }
 }
 
@@ -242,20 +376,27 @@ impl Render for Dropdown {
         } else {
             (palette.field_bg, palette.line_strong, palette.text)
         };
-        let context = if self.open { "SgDropdown DropdownOpen" } else { "SgDropdown" };
-        let count = self.items.len();
+        let searching = self.open && self.is_searching();
+        let context = match (self.open, searching) {
+            (true, true) => "SgDropdown DropdownOpen DropdownSearch",
+            (true, false) => "SgDropdown DropdownOpen",
+            _ => "SgDropdown",
+        };
+        let count = self.shown.len();
         let spoken_item =
             if self.open { self.items.get(self.highlighted) } else { self.selected_index().map(|i| &self.items[i]) };
         let spoken = spoken_item.map(DropItem::accessible_text).unwrap_or_default();
         let bounds_cell = self.bounds.clone();
         let bounds = bounds_cell.get();
+        let search = self.search.as_ref().map(|(input, _)| input.clone()).filter(|_| searching);
         let list = self.open.then(|| {
-            let rows = self.items.iter().enumerate().map(|(index, item)| {
+            let rows = self.shown.iter().enumerate().map(|(position, &index)| {
+                let item = &self.items[index];
                 let chosen = self.selected.as_ref() == Some(&item.key);
                 let highlighted = index == self.highlighted;
                 div()
                     .id(("drop-item", index))
-                    .a11y(A11y::option(item.accessible_text(), index, count, highlighted))
+                    .a11y(A11y::option(item.accessible_text(), position, count, highlighted))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -284,6 +425,18 @@ impl Render for Dropdown {
                         div().ml(px(8.)).truncate().text_size(px(12.)).text_color(palette.text_muted).child(detail)
                     }))
             });
+            let nothing = (searching && self.shown.is_empty()).then(|| {
+                let text: SharedString = format!("Nothing matches “{}”", self.query.trim()).into();
+                div()
+                    .id("drop-nothing")
+                    .a11y(A11y::status(text.clone(), LiveSetting::Polite))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_size(px(12.))
+                    .text_color(palette.text_muted)
+                    .child(text)
+            });
+            let width = if searching { bounds.size.width.max(px(SEARCH_MIN_WIDTH)) } else { bounds.size.width };
             deferred(
                 anchored()
                     .anchor(Anchor::TopLeft)
@@ -291,14 +444,11 @@ impl Render for Dropdown {
                     .offset(point(px(0.), px(2.)))
                     .child(
                         div()
-                            .id("drop-list")
-                            .a11y(A11y::list(self.label.clone(), count))
+                            .id("drop-popup")
                             .occlude()
-                            .w(bounds.size.width)
-                            .max_h(px(320.))
-                            .py(px(4.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
+                            .w(width)
+                            .flex()
+                            .flex_col()
                             .rounded(px(8.))
                             .bg(palette.raised_bg)
                             .border_1()
@@ -310,7 +460,27 @@ impl Render for Dropdown {
                                     this.close_list(window, cx);
                                 }
                             }))
-                            .children(rows),
+                            .children(search.map(|input| {
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .mx(px(8.))
+                                    .mt(px(8.))
+                                    .mb(px(4.))
+                                    .child(field_frame(&input, Some(ic::SEARCH), window, cx))
+                                    .child(crate::kit::probe("dropdown:filter"))
+                            }))
+                            .child(
+                                div()
+                                    .id("drop-list")
+                                    .a11y(A11y::list(self.label.clone(), count))
+                                    .max_h(px(320.))
+                                    .py(px(4.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .children(rows)
+                                    .children(nothing),
+                            ),
                     ),
             )
             .with_priority(1)
@@ -353,7 +523,7 @@ impl Render for Dropdown {
                         if this.open {
                             this.close_list(window, cx);
                         } else {
-                            this.open_list(cx);
+                            this.open_list(window, cx);
                         }
                     }))
                     .children(
@@ -379,5 +549,117 @@ impl Render for Dropdown {
                     .child(canvas(move |bounds, _, _| bounds_cell.set(bounds), |_, _, _, _| {}).absolute().size_full()),
             )
             .children(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    const BRANCHES: [&str; 10] = [
+        "main",
+        "docs/cleanup",
+        "feature/redirect-table",
+        "hotfix/redirects",
+        "spike/old-idea",
+        "origin/main",
+        "origin/docs/cleanup",
+        "origin/feature/search",
+        "release/1.0",
+        "cleanup-old-tests",
+    ];
+
+    fn items(names: &[&str]) -> Vec<DropItem> {
+        names.iter().map(|name| DropItem::new(*name, *name)).collect()
+    }
+
+    /// A drop-down in a window with the keys bound, its items synced and the focus on its box; and what it chose.
+    fn open_window<'a>(
+        cx: &'a mut TestAppContext,
+        names: &[&str],
+    ) -> (Entity<Dropdown>, &'a mut VisualTestContext, Rc<RefCell<Vec<SharedString>>>) {
+        cx.update(|cx| {
+            cx.set_global(Palette::light());
+            bind_keys(cx);
+            crate::text_input::bind_keys(cx);
+        });
+        let (dropdown, window) =
+            cx.add_window_view(|_, cx| Dropdown::new("branches", "History of", cx).searchable("Find a branch"));
+        let items = items(names);
+        dropdown.update_in(window, |dropdown, window, cx| {
+            dropdown.sync(&items, Some(&"main".into()), true, cx);
+            window.focus(&dropdown.focus_handle(cx), cx);
+        });
+        let chosen: Rc<RefCell<Vec<SharedString>>> = Rc::default();
+        let sink = chosen.clone();
+        window.update(|_, cx| {
+            cx.subscribe(&dropdown, move |_, event: &DropdownEvent, _| {
+                let DropdownEvent::Selected(key) = event;
+                sink.borrow_mut().push(key.clone());
+            })
+            .detach()
+        });
+        window.run_until_parked();
+        (dropdown, window, chosen)
+    }
+
+    fn shown(dropdown: &Entity<Dropdown>, window: &mut VisualTestContext) -> Vec<String> {
+        dropdown
+            .read_with(window, |dropdown, _| dropdown.shown_labels().iter().map(|label| label.to_string()).collect())
+    }
+
+    #[gpui::test]
+    fn a_long_list_filters_as_you_type_and_enter_picks_the_highlighted_match(cx: &mut TestAppContext) {
+        let (dropdown, window, chosen) = open_window(cx, &BRANCHES);
+        window.simulate_keystrokes("space");
+        let (open, searching) = dropdown.read_with(window, |d, _| (d.is_open(), d.is_searching()));
+        assert!(open && searching, "a list of {} items opens with its filter field", BRANCHES.len());
+        assert_eq!(shown(&dropdown, window).len(), BRANCHES.len());
+        let filter_focused = window.update(|window, cx| {
+            let dropdown = dropdown.read(cx);
+            let (input, _) = dropdown.search.as_ref().unwrap();
+            input.read(cx).focus_handle(cx).is_focused(window)
+        });
+        assert!(filter_focused, "the focus goes to the filter field");
+
+        // The title flyouts' rules: the name that starts with it, then those with a word that does, in list order.
+        window.simulate_input("clean");
+        assert_eq!(shown(&dropdown, window), ["cleanup-old-tests", "docs/cleanup", "origin/docs/cleanup"]);
+        // Down moves through the matches; Enter picks; the list closes and the focus is back on the box.
+        window.simulate_keystrokes("down enter");
+        assert_eq!(chosen.borrow().as_slice(), [SharedString::from("docs/cleanup")]);
+        let (open, focused) =
+            window.update(|window, cx| (dropdown.read(cx).is_open(), dropdown.read(cx).focus.is_focused(window)));
+        assert!(!open && focused, "the list closed and the focus returned to the box");
+
+        // Opening again shows everything; several words narrow the list (a space is text in the filter).
+        window.simulate_keystrokes("space");
+        assert_eq!(shown(&dropdown, window).len(), BRANCHES.len(), "the old filter is gone");
+        window.simulate_input("origin docs");
+        assert_eq!(shown(&dropdown, window), ["origin/docs/cleanup"]);
+        // Nothing matches: the list says so, and Enter picks nothing.
+        window.simulate_input(" zzz");
+        assert!(shown(&dropdown, window).is_empty());
+        window.simulate_keystrokes("enter");
+        assert_eq!(chosen.borrow().len(), 1, "a filter with no match picks nothing");
+        // Escape closes without a change.
+        window.simulate_keystrokes("escape");
+        let (open, selected) = dropdown.read_with(window, |d, _| (d.is_open(), d.selected_key().cloned()));
+        assert!(!open);
+        assert_eq!(selected.as_deref(), Some("docs/cleanup"));
+    }
+
+    #[gpui::test]
+    fn a_short_list_has_no_filter_and_space_picks(cx: &mut TestAppContext) {
+        let (dropdown, window, chosen) = open_window(cx, &BRANCHES[..SEARCH_FROM - 1]);
+        window.simulate_keystrokes("space");
+        let (open, searching) = dropdown.read_with(window, |d, _| (d.is_open(), d.is_searching()));
+        assert!(open && !searching, "8 items need no filter");
+        window.simulate_keystrokes("down space");
+        assert_eq!(chosen.borrow().as_slice(), [SharedString::from("docs/cleanup")]);
     }
 }

@@ -22,7 +22,7 @@ use sgd_workspace::commands::{repository_commands as ids, workspace_commands};
 use sgd_workspace::operations::OperationOptions;
 use sgd_workspace::settings::RecentRepository;
 
-use super::{FlyoutKind, TitleBar, layout, request_close};
+use super::{FlyoutKind, FlyoutView, TitleBar, layout, request_close};
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::test_support::{Sandbox, ViewHarness, common, primary};
 
@@ -454,26 +454,269 @@ fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mu
     for name in ["Lock orchard-redirects", "Move orchard-redirects", "Delete orchard-redirects"] {
         tree.expect(Role::Button, name);
     }
-    // C#: a row's action buttons are visible (so in the tree) only while the row is highlighted or hovered: the other
-    // rows' buttons are laid out but not announced; the pointer on a row announces its buttons.
-    let announced = |tree: &crate::controls::a11y::testing::A11yTree| -> Vec<String> {
-        tree.all(Role::Button)
-            .into_iter()
-            .map(|node| node.name().to_string())
-            .filter(|name| ["Lock ", "Unlock ", "Move ", "Delete "].iter().any(|prefix| name.starts_with(prefix)))
-            .collect()
-    };
+    // One active row: only the highlighted row has its buttons (in the tree too). The pointer entering another row
+    // highlights it, and the buttons go with it; leaving the flyout keeps them.
     assert_eq!(announced(&tree).len(), 3, "only the highlighted row's actions are announced: {:?}", announced(&tree));
     let hotfix = rows.iter().position(|r| name_of(&r.tree.path) == name_of(&header.hotfix)).unwrap();
     mouse_to(&mut view, &format!("selector:worktree:row:{hotfix}"));
     view.draw();
+    assert_eq!(selector.read_with(&view.cx, |selector, _| selector.highlighted_index()), Some(hotfix));
     let hovered = self::tree(&mut view);
-    hovered.expect(Role::Button, &format!("Unlock {}", name_of(&header.hotfix)));
-    assert_eq!(announced(&hovered).len(), 4, "the hovered row's button joins them: {:?}", announced(&hovered));
+    assert_eq!(announced(&hovered), [format!("Unlock {}", name_of(&header.hotfix))], "the entered row's only");
     rest(&mut view);
     view.draw();
-    assert_eq!(announced(&self::tree(&mut view)).len(), 3, "and leaves with the pointer");
+    assert_eq!(announced(&self::tree(&mut view)).len(), 1, "and they stay when the pointer leaves the flyout");
     view.press("escape");
+}
+
+/// The names of the drawn row action buttons (Lock, Unlock, Move, Delete, Merge…).
+fn announced(tree: &A11yTree) -> Vec<String> {
+    tree.all(Role::Button)
+        .into_iter()
+        .map(|node| node.name().to_string())
+        .filter(|name| ["Lock ", "Unlock ", "Move ", "Delete ", "Merge "].iter().any(|prefix| name.starts_with(prefix)))
+        .collect()
+}
+
+/// The worktree flyout, open and read, with the row position of `path`.
+fn worktree_flyout(
+    view: &mut ViewHarness,
+    path: &Path,
+) -> (gpui::Entity<sgd_workspace::selectors::SelectorViewModel<sgd_workspace::selectors::WorktreeItem>>, usize) {
+    open_flyout(view, "t", FlyoutKind::Worktree);
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).worktree_selector().clone());
+    assert!(view.wait_until(|_, cx| selector.read(cx).items().len() >= 5 && !selector.read(cx).is_loading()));
+    view.settle();
+    let name = name_of(path);
+    let position = selector.read_with(&view.cx, |selector, _| {
+        selector.visible().iter().position(|r| name_of(&r.tree.path) == name).unwrap()
+    });
+    (selector, position)
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn a_rows_actions_stay_while_the_pointer_goes_to_them_and_until_it_enters_another_row(cx: &mut TestAppContext) {
+    let header = Header::new("row_actions_stay");
+    let mut view = header.open(cx, &header.main);
+    let (selector, redirects) = worktree_flyout(&mut view, &header.redirects);
+    let highlighted = |view: &mut ViewHarness| selector.read_with(&view.cx, |selector, _| selector.highlighted_index());
+    assert_ne!(highlighted(&mut view), Some(redirects), "the flyout opens on the current worktree");
+    let lock = format!("Lock {}", name_of(&header.redirects));
+    let buttons = |view: &mut ViewHarness| announced(&self::tree(view));
+
+    // The pointer enters the row by its name: the row is highlighted and its three buttons show.
+    mouse_to(&mut view, &format!("selector:worktree:row:{redirects}"));
+    view.draw();
+    assert_eq!(highlighted(&mut view), Some(redirects));
+    assert_eq!(buttons(&mut view).len(), 3, "{:?}", buttons(&mut view));
+    // On its way to the Lock button and onto it, the row and its buttons stay (they vanished here before).
+    let action = format!("selector:worktree:action:{redirects}:0");
+    let (row_at, action_at) = (
+        view.bounds(&format!("selector:worktree:row:{redirects}")).unwrap().center(),
+        view.bounds(&action).unwrap().center(),
+    );
+    for step in 1..=4 {
+        let at = row_at + (action_at - row_at) * (step as f32 / 4.);
+        view.cx.simulate_mouse_move(at, None, Modifiers::none());
+        view.cx.run_until_parked();
+        view.draw();
+        assert_eq!(highlighted(&mut view), Some(redirects), "step {step}");
+        assert!(view.bounds(&action).is_some(), "the Lock button is still drawn at step {step}");
+    }
+    self::tree(&mut view).expect(Role::Button, &lock);
+
+    // Leaving the row for the filter, the footer or outside the flyout changes nothing.
+    for (place, probe) in [("the filter", "selector:worktree:filter"), ("the footer", "selector:worktree:footer:0")] {
+        mouse_to(&mut view, probe);
+        view.draw();
+        assert_eq!(highlighted(&mut view), Some(redirects), "on {place}");
+        assert!(buttons(&mut view).contains(&lock), "the buttons stay with the pointer on {place}");
+    }
+    rest(&mut view);
+    view.draw();
+    assert!(buttons(&mut view).contains(&lock), "the buttons stay with the pointer outside the flyout");
+    // Typing in the filter (the keyboard) keeps the highlighted row's buttons.
+    view.cx.simulate_input("redirects");
+    view.cx.run_until_parked();
+    view.draw();
+    let redirects = highlighted(&mut view).expect("a match is highlighted");
+    assert!(buttons(&mut view).contains(&lock), "typing keeps the buttons: {:?}", buttons(&mut view));
+
+    // A click on the button runs it: the Lock dialog opens and the flyout closes; the worktree did not switch.
+    view.click(&format!("selector:worktree:action:{redirects}:0"));
+    assert_eq!(flyout(&mut view), None, "the action closes the flyout for its dialog");
+    self::tree(&mut view).expect(Role::Dialog, &format!("Lock worktree {}", name_of(&header.redirects)));
+    view.press("escape");
+    view.settle();
+    let open = view.shell.read_with(&view.cx, |shell, cx| {
+        shell.workspace().read(cx).session().map(|session| name_of(Path::new(&session.checkout_path())))
+    });
+    assert_eq!(open, Some(name_of(&header.main)), "the click did not open the row's worktree");
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_buttons_move_to_the_row_the_pointer_enters_and_the_keyboard_continues_from_it(cx: &mut TestAppContext) {
+    let header = Header::new("row_actions_move");
+    let mut view = header.open(cx, &header.main);
+    let (selector, redirects) = worktree_flyout(&mut view, &header.redirects);
+    let hotfix =
+        selector.read_with(&view.cx, |s, _| s.visible().iter().position(|r| name_of(&r.tree.path) == "orchard-hotfix"));
+    let hotfix = hotfix.unwrap();
+    mouse_to(&mut view, &format!("selector:worktree:row:{redirects}"));
+    view.draw();
+    mouse_to(&mut view, &format!("selector:worktree:row:{hotfix}"));
+    view.draw();
+    assert_eq!(announced(&self::tree(&mut view)), [format!("Unlock {}", name_of(&header.hotfix))]);
+    // The keyboard moves on from the entered row, and the pointer resting on it does not take the highlight back.
+    view.press("down");
+    view.draw();
+    let next = selector.read_with(&view.cx, |selector, _| selector.highlighted_index());
+    assert_eq!(next, Some(hotfix + 1), "Down moves on from the row the pointer entered");
+    view.press("escape");
+}
+
+// Issue: "the branch list needs type-to-search". The flyout has it; this checks the mouse route to it: a click on the
+// chip leaves the focus in the filter field, so typing filters at once.
+#[sgd_selfcheck_macros::view_test]
+fn clicking_the_branch_chip_then_typing_filters_the_branches(cx: &mut TestAppContext) {
+    let header = Header::new("branch_filter_click");
+    let mut view = header.open(cx, &header.main);
+    view.click("chip:branch");
+    assert_eq!(flyout(&mut view), Some(FlyoutKind::Branch));
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).branch_selector().clone());
+    assert!(view.wait_until(|_, cx| selector.read(cx).items().len() >= 5 && !selector.read(cx).is_loading()));
+    view.settle();
+    view.cx.simulate_input("clean");
+    view.draw();
+    let (names, highlighted) = selector.read_with(&view.cx, |selector, _| {
+        let names: Vec<String> = selector.visible().iter().map(|row| row.branch.name.clone()).collect();
+        (names, selector.highlighted().map(|row| row.branch.name.clone()))
+    });
+    assert_eq!(names, ["docs/cleanup"]);
+    assert_eq!(highlighted.as_deref(), Some("docs/cleanup"), "the first match is highlighted");
+    // A word inside a name finds it too ("redirect" is the second word of feature/redirect-table).
+    view.press("backspace backspace backspace backspace backspace");
+    view.cx.simulate_input("redirect");
+    view.draw();
+    let names: Vec<String> =
+        selector.read_with(&view.cx, |s, _| s.visible().iter().map(|row| row.branch.name.clone()).collect());
+    assert_eq!(names.first().map(String::as_str), Some("feature/redirect-table"), "{names:?}");
+    view.press("escape");
+    assert_eq!(flyout(&mut view), None);
+}
+
+// The rows arrive behind the cached ones (none on a first open), so the list is taller than in the frame before: a
+// reveal measured with that frame once scrolled the current branch of a long list out of view, or the list to its end.
+#[sgd_selfcheck_macros::view_test]
+fn a_long_branch_list_opens_on_the_current_branch_and_the_arrows_keep_the_highlighted_row_whole(
+    cx: &mut TestAppContext,
+) {
+    let header = Header::new("flyout_long");
+    for n in 1..=4 {
+        run(&header.main, &["branch", &format!("aa/branch-{n}")]);
+        run(&header.main, &["branch", &format!("zz/branch-{n}")]);
+    }
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    assert!(view.wait_until(|_, _| true));
+    view.settle();
+    // The branch rows, in order, from the screen reader's view: (position, name, count).
+    let options = |view: &mut ViewHarness| -> Vec<(u64, String, u64)> {
+        tree(view)
+            .nodes()
+            .iter()
+            .filter(|node| node.role.contains("Option") && node.size.is_some_and(|size| size >= 14))
+            .map(|node| (node.position.unwrap(), node.name().to_string(), node.size.unwrap()))
+            .collect()
+    };
+    // A row is whole when its probe is not cut by the list's edges (35 px, or 46 with a second line).
+    let whole = |view: &mut ViewHarness, position: u64| -> bool {
+        view.bounds(&format!("selector:branch:row:{position}"))
+            .is_some_and(|bounds| [35., 46.].contains(&f32::from(bounds.size.height)))
+    };
+    let rows = options(&mut view);
+    let count = rows[0].2;
+    let current = rows.iter().find(|(_, name, _)| name.starts_with("main,")).expect("main is listed").0;
+    assert!(current >= 6 && current + 4 < count, "main is in the middle of the list: {rows:?}");
+    let opened_at_the_top = |view: &mut ViewHarness, when: &str| {
+        assert!(whole(view, 0), "{when}: the list is at its top: {:?}", probe_ids(view, "selector:branch:row:"));
+        assert!(whole(view, current), "{when}: the current branch is whole");
+        assert!(!whole(view, count - 1), "{when}: the list is longer than the flyout, its last row not shown yet");
+    };
+    opened_at_the_top(&mut view, "opened");
+
+    // A first open: a frame of the empty list, then the rows.
+    let bar = title_bar(&mut view);
+    let model = view.cx.update(|_, cx| match &bar.read(cx).flyout.as_ref().expect("the flyout is open").view {
+        FlyoutView::Branch(panel) => panel.read(cx).model().clone(),
+        _ => panic!("the branch flyout is open"),
+    });
+    let items = view.cx.update(|_, cx| model.read(cx).items().to_vec());
+    view.cx.update(|_, cx| model.update(cx, |model, cx| model.set_items(Vec::new(), None, cx)));
+    view.settle();
+    view.cx.update(|_, cx| model.update(cx, |model, cx| model.set_items(items, None, cx)));
+    view.settle();
+    opened_at_the_top(&mut view, "the rows arrived after a frame of the empty list");
+
+    for _ in current..count - 1 {
+        view.press("down");
+    }
+    assert!(whole(&mut view, count - 1), "the arrows scroll the last row into view, whole");
+    assert!(!whole(&mut view, 0), "and the top rows out of it");
+    for _ in 0..count - 1 {
+        view.press("up");
+    }
+    assert!(whole(&mut view, 0), "back at the top, the first row is whole again");
+    view.press("escape");
+}
+
+// A row's tooltip names the row and its buttons' tooltips what they do: on the way to a button the row's tooltip must
+// not stay over it.
+#[sgd_selfcheck_macros::view_test]
+fn the_rows_tooltip_hides_when_the_pointer_reaches_its_button_which_then_shows_its_own(cx: &mut TestAppContext) {
+    let header = Header::new("flyout_tooltips");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    assert!(view.wait_until(|_, _| true));
+    view.settle();
+    let wait = |view: &mut ViewHarness| {
+        view.cx.executor().advance_clock(Duration::from_millis(600));
+        view.cx.run_until_parked();
+        view.settle();
+    };
+    mouse_to(&mut view, "selector:branch:row:0");
+    wait(&mut view);
+    assert!(view.bounds("tooltip:text").is_some(), "the row shows its tooltip");
+    mouse_to(&mut view, "selector:branch:action:0:0");
+    assert_eq!(view.bounds("tooltip:text"), None, "the row's tooltip hides when the pointer reaches its button");
+    wait(&mut view);
+    assert!(view.bounds("tooltip:text").is_some(), "the button shows its own tooltip");
+    view.press("escape");
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn a_click_on_a_branch_rows_delete_never_chooses_the_row(cx: &mut TestAppContext) {
+    let header = Header::new("row_action_click");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).branch_selector().clone());
+    assert!(view.wait_until(|_, cx| {
+        selector.read(cx).visible().iter().any(|row| row.branch.name == "docs/cleanup")
+            && !selector.read(cx).is_loading()
+    }));
+    view.settle();
+    let position = selector
+        .read_with(&view.cx, |s, _| s.visible().iter().position(|row| row.branch.name == "docs/cleanup"))
+        .unwrap();
+    mouse_to(&mut view, &format!("selector:branch:row:{position}"));
+    view.draw();
+    self::tree(&mut view).expect(Role::Button, "Delete docs/cleanup");
+    view.click(&format!("selector:branch:action:{position}:1"));
+    self::tree(&mut view).expect(Role::Dialog, "Delete branch docs/cleanup?");
+    view.press("escape");
+    view.settle();
+    assert_eq!(run(&header.main, &["branch", "--show-current"]).trim(), "main", "the row was not chosen");
+    assert!(run(&header.main, &["branch", "--list", "docs/cleanup"]).contains("docs/cleanup"), "nothing was deleted");
 }
 
 #[sgd_selfcheck_macros::view_test]

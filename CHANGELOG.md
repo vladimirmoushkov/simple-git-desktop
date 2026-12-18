@@ -6,6 +6,7 @@
 
 - Remote operations ask when they need something instead of failing: an unknown SSH server (trust it or cancel), a key's passphrase, a user name and password or token, the Windows account for a server that asks for it, and an untrusted certificate. A dialog opens over the clone, fetch, pull, push or connection check, the operation runs again with your answer, and Cancel ends it as cancelled. A changed SSH host key is explained and cannot be accepted. Secrets are typed into a masked field that offers no copy, undo or reveal, is cleared when the dialog closes, and is never written to the settings, the logs or the accessibility tree.
 - Settings lists the servers you approved for your Windows account and the certificates you trusted, with Remove.
+- History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
 
 ### Fixed
 
@@ -39,6 +40,8 @@
 - The comparison reads attributes exactly as Git does, for every attributes file: quoted patterns (`"my file.txt" -diff`) are understood, lines Git ignores (a leading `!`, a trailing `# note`) are ignored, `!diff` in a repository file stops the same attribute from your `core.attributesFile`, and the XDG attributes file is not read when `core.attributesFile` is set. A user attributes file with `* text=auto` no longer stops unstaged and untracked comparisons.
 - A commit's comparison in a linked worktree uses that worktree's `.gitattributes`, not the main checkout's. Links and submodules get no diff attributes, as in Git.
 - A submodule that moved without changing is shown as a rename, and `diff.submodule=log` no longer stops a submodule's comparison. Export patch declines where a multi-pack index could make Git print a longer object id.
+- A long repository, worktree or branch list in the title bar opens on the current one, whole and only as far down as needed. It could open scrolled with the current branch cut off at the top and the first branches hidden.
+- The repository, worktree and branch lists of the title bar keep a row's buttons while the pointer goes to them. The row under the pointer is highlighted, as in a menu, and keeps its buttons until the pointer enters another row, the arrows move on or the list closes; a click on a button never chooses the row. The row's tooltip no longer stays over its buttons.
 
 ### Changed
 
@@ -53,6 +56,8 @@
 - Copy diagnostics names the Git engine instead of the Git version and path.
 - Speed up Git is not offered with the built-in engine: Repository settings and Clone show no box for it, Add existing applies nothing, and the one-time offer is not made. A repository's own settings are left as they are.
 - The built-in engine reads the status (renames, conflicts and operations in progress, type changes, submodules, nested repositories, large and version 3 or 4 indexes, `core.excludesFile` and `core.attributesFile`), History pages of any depth, message search, commit files, ranges, unpushed commits and submodule details itself; no Git program or helper process is started for them. On Windows it reads Git for Windows' system settings from `%ProgramFiles%\Git` or `%LOCALAPPDATA%\Programs\Git` (no PATH or registry search). A repository that another Git program is writing to (a held `index.lock`) still opens; a read that raced with another program says to try again instead of "can't … yet". An open that meets such a race is read once more before it fails. The "dubious ownership" message names the top-level folder and no longer shows a command to run.
+- Built on GPUI 0.3.0, GPUI's first release from crates.io, instead of an unreleased revision of its repository.
+- The comparison's layout buttons, view options and its More button show the same tooltips as every other button. The app no longer uses Zed's `ui`, `theme`, `icons` and `menu` crates, so their licences leave the packages.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

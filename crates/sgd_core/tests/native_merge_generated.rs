@@ -701,18 +701,84 @@ fn end_to_end(
     let say = |what: String| {
         format!("round {number} (seed {seed}) the whole merge: {what}\n    {}", description.join("\n    "))
     };
+    // a third of the rounds change what surrounds the merge: where the branches start, what the person has changed,
+    // the hooks and the settings that touch the message
+    let variant = if number % 3 == 0 { 1 + (number / 3) % 9 } else { 0 };
+    let base = git_try(dir, &["merge-base", ours, theirs]);
+    let base = base.ok().then(|| base.stdout.trim().to_string()).filter(|id| !id.is_empty());
+    let (variant, name) = match (variant, &base) {
+        (0, _) => (0, "merge"),
+        (_, None) => (0, "merge"),
+        (1, _) => (1, "merge, a fast-forward"),
+        (2, _) => (2, "merge, up to date"),
+        (3, _) => (3, "merge, an unstaged change"),
+        (4, _) => (4, "merge, a staged change"),
+        (5, _) => (5, "merge, an untracked file"),
+        (6, _) => (6, "merge, a deleted file"),
+        (7, _) => (7, "merge, a refusing hook"),
+        (8, _) => (8, "merge, a hook that adds to the message"),
+        _ => (9, "merge, merge.ff=false"),
+    };
+    let (start, side) = match (variant, &base) {
+        (1 | 9, Some(base)) => (base.clone(), theirs.to_string()),
+        (2, Some(base)) => (ours.to_string(), base.clone()),
+        _ => (ours.to_string(), theirs.to_string()),
+    };
     for copy in [&git_copy, &native_copy] {
-        let out = git_try(copy, &["checkout", "-q", "-f", "-B", "main", ours]);
+        let out = git_try(copy, &["checkout", "-q", "-f", "-B", "main", &start]);
         if !out.ok() {
-            return (vec!["merge: the fixture does not check out".to_string()], Vec::new());
+            return (vec![format!("{name}: the fixture does not check out")], Vec::new());
         }
-        git_ok(copy, &["branch", "-q", "-f", "side", theirs]);
+        git_ok(copy, &["branch", "-q", "-f", "side", &side]);
+        match variant {
+            3 | 4 | 6 => {
+                if let Some(file) = git_ok(copy, &["ls-files"]).lines().next().map(str::to_string) {
+                    if variant == 6 {
+                        let _ = std::fs::remove_file(copy.join(&file));
+                    } else if !git_try(copy, &["ls-files", "-s", "--", &file]).stdout.starts_with("120000") {
+                        let mut text = std::fs::read(copy.join(&file)).unwrap_or_default();
+                        text.extend_from_slice(b"\nmy own line\n");
+                        std::fs::write(copy.join(&file), text).unwrap();
+                        if variant == 4 {
+                            git_ok(copy, &["add", "--", &file]);
+                        }
+                    }
+                }
+            }
+            5 => {
+                // an untracked file where the other side adds one (or, failing that, a plain one)
+                let added = git_ok(copy, &["diff", "--name-only", "--diff-filter=A", &start, &side]);
+                let file = added.lines().next().unwrap_or("untracked-mine.txt").to_string();
+                write(copy, &file, "mine\n");
+            }
+            7 => {
+                let folder = git_dir(copy).join("hooks");
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("pre-merge-commit"), "#!/bin/sh\necho 'not now'\nexit 1\n").unwrap();
+            }
+            8 => {
+                let folder = git_dir(copy).join("hooks");
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(
+                    folder.join("prepare-commit-msg"),
+                    "#!/bin/sh\nprintf '# a comment\\nSigned-off-by: Hook <hook@example.com>\\n' >> \"$1\"\n",
+                )
+                .unwrap();
+            }
+            9 => {
+                let _ = git_ok(copy, &["config", "merge.ff", "false"]);
+            }
+            _ => {}
+        }
     }
     let time = T0 + 5_000;
     let cancel = sgd_core::Cancel::new();
+    let ours = start.as_str();
     let git_result = gen_oracle(time).merge_branch(&location(&git_copy), "main", ours, "side", None, &cancel);
     let before = snapshot(&native_copy);
-    let native_result = native_dated(time).merge_branch(
+    let before_state = state_text(&native_copy);
+    let native_git = native_dated(time);
+    let native_result = native_git.merge_branch(
         &Pair { git: git_copy.clone(), native: native_copy.clone() }.location(),
         "main",
         ours,
@@ -722,11 +788,15 @@ fn end_to_end(
     );
     let mut keys = Vec::new();
     let mut violations = Vec::new();
+    if !native_git.cli_attempts().is_empty() {
+        violations.push(say(format!("the engine asked for a Git program: {:?}", native_git.cli_attempts())));
+    }
     let kind = match &git_result {
         Ok(()) => "git merges".to_string(),
         Err(e) if e.to_string().contains("Automatic merge failed") => "git stops on conflicts".to_string(),
         Err(_) => "git refuses".to_string(),
     };
+    let kind = format!("{name}: {kind}");
     if let Err(error) = &native_result
         && sgd_core::unsupported(error).is_some()
     {
@@ -736,10 +806,13 @@ fn end_to_end(
             .and_then(|(_, rest)| rest.split_once(')'))
             .map(|(reason, _)| reason.to_string())
             .unwrap_or_else(|| text.chars().take(70).collect());
-        keys.push(format!("merge: {kind}, engine refuses: {reason}"));
-        // a refusal changes nothing but the ORIG_HEAD the merge leaves first
-        if snapshot(&native_copy) != before {
-            violations.push(say(format!("the engine refused ({reason}) and changed the checkout")));
+        keys.push(format!("{kind}, engine refuses: {reason}"));
+        // a refusal by name changes nothing: no file, no index entry, no state file (ORIG_HEAD included)
+        if snapshot(&native_copy) != before || state_text(&native_copy) != before_state {
+            violations.push(say(format!(
+                "the engine refused ({reason}) and changed the checkout or its state files:\n  before: {before_state}\n  after: {}",
+                state_text(&native_copy)
+            )));
         }
         return (keys, violations);
     }
@@ -748,13 +821,9 @@ fn end_to_end(
         (Err(a), Err(b)) if a.to_string() == b.to_string() => {}
         (a, b) => {
             violations.push(say(format!("the answers differ:\n  git: {a:?}\n  native: {b:?}")));
-            keys.push(format!("merge: {kind}, answer differs"));
+            keys.push(format!("{kind}, answer differs"));
             return (keys, violations);
         }
-    }
-    if matches!(&git_result, Err(error) if !error.to_string().contains("Automatic merge failed")) {
-        let _ = std::fs::remove_file(git_dir(&git_copy).join("AUTO_MERGE"));
-        let _ = std::fs::remove_file(git_dir(&native_copy).join("AUTO_MERGE"));
     }
     let commit = |d: &Path| git_ok(d, &["cat-file", "-p", "HEAD"]);
     let mut failures: Vec<&str> = Vec::new();
@@ -764,11 +833,49 @@ fn end_to_end(
     let (g, n) = (snapshot(&git_copy), snapshot(&native_copy));
     if g != n {
         failures.push("refs, index or files");
-        let diff: Vec<String> =
-            g.lines().zip(n.lines()).filter(|(a, b)| a != b).take(6).map(|(a, b)| format!("git: {a}\n  native: {b}")).collect();
+        let diff: Vec<String> = g
+            .lines()
+            .zip(n.lines())
+            .filter(|(a, b)| a != b)
+            .take(6)
+            .map(|(a, b)| format!("git: {a}\n  native: {b}"))
+            .collect();
         violations.push(say(format!("{kind}: refs, index or files differ:\n{}", diff.join("\n"))));
     }
-    if state_text(&git_copy) != state_text(&native_copy) {
+    // the tree of the AUTO_MERGE a merge leaves when it is refused for local changes is not Git's (it holds the person's
+    // changed files there; the engine's is the merge result, see `land_changes`): only that it is there is compared
+    let refused_for_changes = matches!(&git_result, Err(e) if e.to_string().contains("Your local changes"));
+    // and where the engine could not work the merge out (it declines that merge by name, so it has no tree to write),
+    // the file is simply not there: a known deviation, counted below, that nothing reads
+    let native_has_none = !git_dir(&native_copy).join("AUTO_MERGE").exists();
+    if refused_for_changes && native_has_none && git_dir(&git_copy).join("AUTO_MERGE").exists() {
+        keys.push(format!("{kind}: AUTO_MERGE not written (its merge cannot be worked out here)"));
+    }
+    let masked = |text: String| {
+        if !refused_for_changes {
+            return text;
+        }
+        let mut out: Vec<&str> = Vec::new();
+        let mut skip_blank = false;
+        for line in text.lines() {
+            if line.starts_with("[AUTO_MERGE]") {
+                if native_has_none {
+                    skip_blank = true;
+                    continue;
+                }
+                out.push("[AUTO_MERGE]");
+                continue;
+            }
+            if skip_blank && line.is_empty() {
+                skip_blank = false;
+                continue;
+            }
+            skip_blank = false;
+            out.push(line);
+        }
+        out.join("\n")
+    };
+    if masked(state_text(&git_copy)) != masked(state_text(&native_copy)) {
         failures.push("the state files");
         violations.push(say(format!(
             "{kind}: the state files differ:\n  git: {}\n  native: {}",
@@ -777,10 +884,10 @@ fn end_to_end(
         )));
     }
     if failures.is_empty() {
-        keys.push(format!("merge: {kind}, same as git"));
+        keys.push(format!("{kind}, same as git"));
     } else {
         for f in failures {
-            keys.push(format!("merge: {kind}, differs in {f}"));
+            keys.push(format!("{kind}, differs in {f}"));
         }
         if violations.is_empty() {
             violations.push(say(format!("{kind}: the merge commits differ")));

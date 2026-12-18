@@ -18,7 +18,7 @@
 //! changes with `--no-commit`, a `reference-transaction` hook, and the abort of a sequence after HEAD was moved.
 
 use super::checkout_guards::{self, Change};
-use super::commit::{CommitRequest, Cleanup, cleaned, complete_line, git_path};
+use super::commit::{Cleanup, CommitRequest, cleaned, complete_line, git_path};
 use super::guards;
 use super::head::LogEntry;
 use super::hooks::{HookSet, Strength};
@@ -182,7 +182,8 @@ impl<'a> Run<'a> {
             ));
         }
         let stages: Vec<&MergedEntry> = computed.entries.iter().filter(|e| e.stage != 0).collect();
-        let message = merge_state::cherry_pick_message(&original, &picked.to_string(), self.record_origin, self.comment);
+        let message =
+            merge_state::cherry_pick_message(&original, &picked.to_string(), self.record_origin, self.comment);
         let landed = land(
             self.git,
             self.location,
@@ -315,10 +316,8 @@ impl<'a> Run<'a> {
         drop(config);
         let tree = self.repo.find_tree(tree_id).map_err(|e| super::fatal(&e))?;
         let parent = self.repo.find_commit(self.head).map_err(|e| super::fatal(&e))?;
-        let new_id = self
-            .repo
-            .commit(None, author, &committer, &text, &tree, &[&parent])
-            .map_err(|e| super::fatal(&e))?;
+        let new_id =
+            self.repo.commit(None, author, &committer, &text, &tree, &[&parent]).map_err(|e| super::fatal(&e))?;
         let reflog = format!("cherry-pick: {}", subject(&text));
         move_branch(&self.repo, &self.branch, self.head, new_id, &self.who, &reflog)?;
         self.head = new_id;
@@ -328,13 +327,33 @@ impl<'a> Run<'a> {
     }
 
     /// Picks `todo` in order. `sequenced`: a `sequencer/` folder is kept for a stop (several commits).
-    fn run_picks(&mut self, original_head: Oid, todo: &[Oid], sequenced: bool) -> Result<Outcome> {
+    /// `committed_before`: a commit of this call (the resolved pick that Continue commits) already exists, so a pick that
+    /// is refused is a stop with the rest still to do, not an error.
+    fn run_picks(
+        &mut self,
+        original_head: Oid,
+        todo: &[Oid],
+        sequenced: bool,
+        committed_before: bool,
+    ) -> Result<Outcome> {
         for (at, id) in todo.iter().enumerate() {
             let step = match self.pick_step(*id) {
                 Ok(step) => step,
                 Err(error) => {
-                    if sequenced && at > 0 {
+                    if sequenced && (at > 0 || committed_before) {
                         let _ = write_sequencer(&self.repo, original_head, &todo[at..], self.record_origin, self.head);
+                        // what the command line does: Git fails after its first commit, a pick is in progress, and the
+                        // app is told it stopped (with Git's words), not that nothing was done
+                        let own = error.downcast_ref::<crate::Unsupported>().is_some()
+                            || super::partial_write(&error).is_some()
+                            || super::lock_held(&error).is_some();
+                        if !own {
+                            return Ok(Outcome::Stopped {
+                                kind: CherryPickStop::Other,
+                                paths: Vec::new(),
+                                message: error.to_string(),
+                            });
+                        }
                     }
                     return Err(error);
                 }
@@ -473,7 +492,7 @@ pub fn cherry_pick(
         ));
     }
     let original = run.head;
-    let outcome = run.run_picks(original, &picked, picked.len() > 1)?;
+    let outcome = run.run_picks(original, &picked, picked.len() > 1, false)?;
     let summary = run.summary();
     let created = run.created_texts();
     run.result(outcome, created, summary)
@@ -530,16 +549,26 @@ fn step(
         .collect();
     if stopped_on_pick {
         if skip {
-            reset_merge(&mut run, before)?;
+            reset_merge(&mut run, before).map_err(|error| {
+                if error.downcast_ref::<crate::Unsupported>().is_some()
+                    || super::partial_write(&error).is_some()
+                    || super::lock_held(&error).is_some()
+                {
+                    return error;
+                }
+                git_error(
+                    format!(
+                        "{}\nerror: failed to skip the commit\nfatal: cherry-pick failed",
+                        error.to_string().trim_end()
+                    ),
+                    128,
+                )
+            })?;
             clear_pick_files(&git_dir);
             let _ = std::fs::remove_file(git_dir.join("AUTO_MERGE"));
         } else {
             // the commit of the resolved pick: Git runs `git commit`, so the engine's own commit is the answer
             let committed = super::commit::commit(git, location, &CommitRequest::default(), cancel);
-            // Git drops AUTO_MERGE when it refuses to continue over unmerged paths
-            if committed.is_err() && run.repo.index().is_ok_and(|index| index.has_conflicts()) {
-                let _ = std::fs::remove_file(git_dir.join("AUTO_MERGE"));
-            }
             let outcome = committed?;
             if let Ok(id) = Oid::from_str(&outcome.id) {
                 run.head = id;
@@ -571,7 +600,7 @@ fn step(
     let outcome = if remaining.is_empty() {
         Outcome::Done
     } else {
-        run.run_picks(start, &remaining, true)?
+        run.run_picks(start, &remaining, true, stopped_on_pick || !run.created.is_empty())?
     };
     if matches!(outcome, Outcome::Done) {
         let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
@@ -615,12 +644,10 @@ pub fn abort_cherry_pick(
             .ok()
             .and_then(|text| Oid::from_str(text.trim()).ok());
         if safe != Some(run.head) {
-            return Err(unsupported_error(
-                OP.to_string(),
-                "HEAD is not where the sequence left it, and Git's answer to that is not worded here; nothing was \
-                 changed"
-                    .to_string(),
-            ));
+            // Git warns ("You seem to have moved HEAD. Not rewinding, check your HEAD!"), leaves the files and HEAD
+            // alone, removes the sequencer folder and succeeds: the pick is over, whatever the person committed stays
+            let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
+            return Ok(());
         }
         original
     } else {
@@ -649,18 +676,19 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         .collect();
     unmerged.sort();
     unmerged.dedup();
-    // the index as it would be without the unmerged paths, against the target
+    // the index as the move sees it: an unmerged path is an ordinary entry holding what the working folder has (the
+    // person's half-done resolution included), so the target's version replaces it, or it goes when the target has
+    // none; nothing is deleted before the proof of the whole move and the index lock
+    let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
     let mut settled = repo.index().map_err(|e| super::fatal(&e))?;
     settled.read(true).map_err(|e| super::fatal(&e))?;
-    for path in &unmerged {
-        let _ = settled.conflict_remove(Path::new(path));
-        let _ = settled.remove(Path::new(path), 0);
-    }
+    super::integrate::adopt_working_files(&mut settled, &workdir, &unmerged);
     let settled_tree = settled.write_tree_to(repo).map_err(|e| super::fatal(&e))?;
     let from = repo.find_tree(settled_tree).map_err(|e| super::fatal(&e))?;
     let all: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &target_tree, OP)?;
     drop(from);
-    // what Git refuses first: a staged path whose working file is not what the index has
+    // what Git refuses first: a staged path whose working file is not what the index has (a file that is not there
+    // is accepted, as Git's `verify_uptodate` does, so an Abort that stopped halfway can be run again)
     let ordinary: Vec<&str> =
         all.iter().filter(|change| !unmerged.contains(&change.path)).map(|change| change.path.as_str()).collect();
     if !ordinary.is_empty() {
@@ -670,7 +698,10 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
             options.pathspec(path);
         }
         let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
-        let dirty = diff.deltas().find_map(|d| d.new_file().path().map(|p| p.to_string_lossy().into_owned()));
+        let dirty = diff
+            .deltas()
+            .filter(|d| d.status() != git2::Delta::Deleted)
+            .find_map(|d| d.new_file().path().map(|p| p.to_string_lossy().into_owned()));
         if let Some(path) = dirty {
             return Err(git_error(
                 format!(
@@ -680,27 +711,12 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
             ));
         }
     }
-    // the unmerged working files go, whatever they hold, and their entries with them; the target's versions come back
-    // through the one writer together with the other paths
-    let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
-    if !unmerged.is_empty() {
-        let gone = super::path_removal::remove_untracked(&workdir, &unmerged);
-        if let Some(note) = gone.notices.first() {
-            return Err(super::partial_error(OP, format!("{note}. Run it again.")));
-        }
-        let mut txn = super::index_txn::IndexTxn::begin(&super::resolved_folder(repo.path()), OP)?;
-        for path in &unmerged {
-            let _ = txn.index.conflict_remove(Path::new(path));
-            let _ = txn.index.remove(Path::new(path), 0);
-        }
-        txn.commit_if_changed().map_err(|e| super::fatal(&e))?;
-    }
     let landed = land_changes(
         run.git,
         run.location,
         repo,
         &all,
-        &[],
+        &unmerged,
         &[],
         None,
         OP,
@@ -720,12 +736,12 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         if path.is_empty() {
             return error;
         }
-        git_error(
-            format!(
-                "error: Entry '{path}' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision '{label}'."
-            ),
-            128,
-        )
+        let first = if text.contains("untracked working tree files would be overwritten") {
+            format!("error: Untracked working tree file '{path}' would be overwritten by merge.")
+        } else {
+            format!("error: Entry '{path}' not uptodate. Cannot merge.")
+        };
+        git_error(format!("{first}\nfatal: Could not reset index file to revision '{label}'."), 128)
     })?;
     if landed.rewritten || !unmerged.is_empty() {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);

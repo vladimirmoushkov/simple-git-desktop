@@ -146,13 +146,16 @@ pub fn refuse_sparse_checkout(repo: &Repository, operation: &str) -> Result<()> 
 /// revert or a mailbox apply has its own rules, which are not reproduced here.
 pub fn refuse_state_for_commit(repo: &Repository) -> Result<()> {
     let what = match repo.state() {
-        RepositoryState::Clean | RepositoryState::Merge | RepositoryState::Bisect | RepositoryState::CherryPick => {
+        // a pick of several commits that stopped on one (libgit2 says so only while CHERRY_PICK_HEAD exists): the pick
+        // being committed is the one CHERRY_PICK_HEAD names, and the commit ends the sequence when it was the last
+        RepositoryState::Clean
+        | RepositoryState::Merge
+        | RepositoryState::Bisect
+        | RepositoryState::CherryPick
+        | RepositoryState::CherryPickSequence => {
             return Ok(());
         }
-        // a pick of several commits that stopped on one: the pick being committed is the one CHERRY_PICK_HEAD names
-        RepositoryState::CherryPickSequence if repo.path().join("CHERRY_PICK_HEAD").is_file() => return Ok(()),
         RepositoryState::Revert | RepositoryState::RevertSequence => "a revert is in progress",
-        RepositoryState::CherryPickSequence => "a cherry-pick of several commits is in progress",
         RepositoryState::Rebase | RepositoryState::RebaseInteractive | RepositoryState::RebaseMerge => {
             "a rebase is in progress"
         }

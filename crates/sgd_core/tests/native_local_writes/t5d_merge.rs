@@ -58,14 +58,23 @@ fn same_text(what: &str, pair: &Pair, oracle: &anyhow::Result<()>, native: &anyh
         (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{what}: the refusals differ"),
         (a, b) => panic!("{what}: git {a:?}, native {b:?}"),
     }
-    // a merge that Git refused when it came to the files leaves an AUTO_MERGE with the working files' tree in it, which
-    // only `git diff AUTO_MERGE` reads and the next merge replaces; the engine leaves none
-    if matches!(oracle, Err(error) if !error.to_string().contains("Automatic merge failed")) {
-        let _ = std::fs::remove_file(git_dir(&pair.git).join("AUTO_MERGE"));
-    }
     assert_eq!(head_commit_text(&pair.git), head_commit_text(&pair.native), "{what}: the commit differs");
     assert_same(what, pair);
-    assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what}: the state files differ");
+    // the tree of the AUTO_MERGE a merge leaves when it is refused for local changes is not Git's (see `land_changes`):
+    // only that it is there is compared
+    let hide_tree = |text: String| {
+        text.lines()
+            .map(|l| if l.starts_with("[AUTO_MERGE]") { "[AUTO_MERGE]" } else { l })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let refused_for_changes = matches!(oracle, Err(e) if e.to_string().contains("Your local changes"));
+    let (git_state, native_state) = (state_files(&pair.git), state_files(&pair.native));
+    if refused_for_changes {
+        assert_eq!(hide_tree(git_state), hide_tree(native_state), "{what}: the state files differ");
+    } else {
+        assert_eq!(git_state, native_state, "{what}: the state files differ");
+    }
     assert_eq!(head_commit_text(&pair.git), head_commit_text(&pair.native), "{what}: the commit differs");
     assert!(lock_files(&pair.native).is_empty(), "{what}: lock files left: {:?}", lock_files(&pair.native));
 }
@@ -316,5 +325,122 @@ fn the_hooks_a_merge_runs_are_gits_and_in_its_order() {
                 .join("\n")
         };
         assert_eq!(log(&pair.git), log(&pair.native), "{name}: the hooks differ");
+    }
+}
+
+// ------------------------------------------------------------------------------- the review of T5d (M1, L1, L2)
+
+fn clean_merge_history(sb: &Sandbox) -> Pair {
+    history(
+        sb,
+        |d| {
+            write(d, "c.txt", "c\n");
+            commit_all(d, T0 + 100, "side work");
+        },
+        |d| {
+            write(d, "b.txt", "b on main\n");
+            commit_all(d, T0 + 200, "main work");
+        },
+    )
+}
+
+fn install_hook(pair: &Pair, name: &str, body: &str) {
+    pair.both(|d| {
+        let folder = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+    });
+}
+
+#[test]
+fn a_hook_or_an_empty_message_that_stops_a_merge_leaves_it_in_progress_like_git() {
+    for (name, hook, body) in [
+        (
+            "pre_merge_commit",
+            "pre-merge-commit",
+            "echo \"[$(ls .git | grep -E '^(MERGE_HEAD|MERGE_MSG|AUTO_MERGE)$' | tr '\\n' ' ')]\"\necho 'not now'\nexit 1",
+        ),
+        ("prepare_commit_msg", "prepare-commit-msg", "echo '# edited by the hook' >> \"$1\"\necho 'no pcm'\nexit 1"),
+        ("commit_msg", "commit-msg", "echo '# edited by the hook' >> \"$1\"\necho 'no commit-msg' >&2\nexit 3"),
+        ("empty_message", "commit-msg", ": > \"$1\""),
+        ("quiet_failure", "commit-msg", "exit 1"),
+    ] {
+        let sb = Sandbox::new(&format!("t5dm_m1_{name}"));
+        let pair = clean_merge_history(&sb);
+        install_hook(&pair, hook, body);
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        assert!(o.is_err(), "{name}: git must stop: {o:?}");
+        same_text(name, &pair, &o, &n);
+        for d in [&pair.git, &pair.native] {
+            for kept in ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "AUTO_MERGE"] {
+                assert!(git_dir(d).join(kept).exists(), "{name}: {kept} must stay");
+            }
+        }
+        // the commit the person makes next has both parents (git's own commit, in both copies)
+        pair.both(|d| {
+            let out = git_dated_try(d, T0 + 400, &["-c", "core.hooksPath=/nonexistent", "commit", "-q", "--no-edit"]);
+            assert!(out.ok(), "{name}: {}", out.text());
+            assert_eq!(git_ok(d, &["rev-list", "--parents", "-n1", "HEAD"]).split_whitespace().count(), 3);
+        });
+        assert_eq!(head_id(&pair.git), head_id(&pair.native), "{name}: the commits differ");
+    }
+}
+
+#[test]
+fn the_message_a_hook_is_handed_is_gits_bytes_and_a_non_default_cleanup_is_refused() {
+    // the file has no last line feed when the hooks read it; what they add is cleaned like Git cleans it
+    let sb = Sandbox::new("t5dm_l1_bytes");
+    let pair = clean_merge_history(&sb);
+    install_hook(
+        &pair,
+        "prepare-commit-msg",
+        "od -c \"$1\" | tail -3 >> .git/hooklog\nprintf 'extra line\\n' >> \"$1\"",
+    );
+    let (o, n) = merge_both(&pair, "side", T0 + 300);
+    assert!(o.is_ok(), "{o:?}");
+    same_text("hook bytes", &pair, &o, &n);
+    assert_eq!(read(&git_dir(&pair.git), "hooklog"), read(&git_dir(&pair.native), "hooklog"), "the file a hook reads");
+
+    for value in ["strip", "scissors", "verbatim"] {
+        let sb = Sandbox::new(&format!("t5dm_l1_cleanup_{value}"));
+        let pair = clean_merge_history(&sb);
+        pair.both(|d| git_ok(d, &["config", "commit.cleanup", value]));
+        let before = snapshot(&pair.native);
+        let tip = head_id(&pair.native);
+        let error = native_dated(T0 + 300)
+            .merge_branch(&pair.location(), "main", &tip, "side", None, &Cancel::new())
+            .expect_err("a cleanup that is not done here must be refused");
+        assert!(sgd_core::unsupported(&error).is_some(), "{value}: {error}");
+        assert_eq!(snapshot(&pair.native), before, "{value}: nothing may change");
+    }
+}
+
+#[test]
+fn a_merge_refused_for_local_changes_leaves_auto_merge_like_git_and_an_untracked_file_leaves_none() {
+    for (name, prepare) in [("unstaged", 0), ("staged", 1), ("untracked", 2)] {
+        let sb = Sandbox::new(&format!("t5dm_l2_{name}"));
+        let pair = history(
+            &sb,
+            |d| {
+                write(d, "c.txt", "c\n");
+                replace_line(d, "a.txt", "line 2", "side two");
+                commit_all(d, T0 + 100, "side work");
+            },
+            |d| {
+                write(d, "b.txt", "b on main\n");
+                commit_all(d, T0 + 200, "main work");
+            },
+        );
+        pair.both(|d| match prepare {
+            0 => write(d, "a.txt", "my own a\n"),
+            1 => {
+                write(d, "a.txt", "my own a\n");
+                git_ok(d, &["add", "a.txt"]);
+            }
+            _ => write(d, "c.txt", "mine\n"),
+        });
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        assert!(o.is_err(), "{name}: git must refuse: {o:?}");
+        same_text(name, &pair, &o, &n);
     }
 }

@@ -141,6 +141,10 @@ fn undo_a_root_commit_leaves_the_branch_unborn() {
     assert_undo("undo root", &pair, "main", T0 + 5);
     assert_eq!(branch_id(&pair.native, "main"), None);
     assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]).trim(), "?? a.txt");
+    // the reflog line of an undo that leaves the branch unborn has no message, and Git writes no tab then
+    let last = |d: &Path| read(&git_dir(d), "logs/HEAD").lines().last().unwrap_or("").to_string();
+    assert!(!last(&pair.git).contains('\t'), "git: {:?}", last(&pair.git));
+    assert!(!last(&pair.native).contains('\t'), "native: {:?}", last(&pair.native));
 }
 
 #[test]
@@ -561,7 +565,9 @@ fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines
     let native_head = head_id(&pair.native);
     let native = native_dated(T0 + 960);
     let identity = Identity { name: "App Person".into(), email: "app@example.com".into() };
-    for (what, range, message) in [("squash", "HEAD~3..HEAD~1", "public squash\n\nbody"), ("squash again", "HEAD~1..HEAD", "again")] {
+    for (what, range, message) in
+        [("squash", "HEAD~3..HEAD~1", "public squash\n\nbody"), ("squash again", "HEAD~1..HEAD", "again")]
+    {
         let _ = (&git_head, &native_head);
         let g = head_id(&pair.git);
         let n = head_id(&pair.native);
@@ -573,14 +579,22 @@ fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines
             message,
             Some(&identity),
         );
-        let r = native.squash_commits(&pair.location(), "main", &n, &ids(&pair.native, range), message, Some(&identity));
+        let r =
+            native.squash_commits(&pair.location(), "main", &n, &ids(&pair.native, range), message, Some(&identity));
         assert_eq!(o.is_ok(), r.is_ok(), "{what}: {o:?} / {r:?}");
         assert_eq!(head_id(&pair.git), head_id(&pair.native), "{what}: the commits must be identical");
         assert_equal_after(what, &pair);
     }
     // a refusal is the same words: the expected head is not the branch's
     let stale = "0123456789012345678901234567890123456789";
-    let o = oracle(T0 + 970).squash_commits(&location(&pair.git), "main", stale, &ids(&pair.git, "HEAD~1..HEAD"), "x", None);
+    let o = oracle(T0 + 970).squash_commits(
+        &location(&pair.git),
+        "main",
+        stale,
+        &ids(&pair.git, "HEAD~1..HEAD"),
+        "x",
+        None,
+    );
     let r = native.squash_commits(&pair.location(), "main", stale, &ids(&pair.native, "HEAD~1..HEAD"), "x", None);
     assert_eq!(o.unwrap_err().to_string(), r.unwrap_err().to_string());
     assert_equal_after("stale squash", &pair);
@@ -590,4 +604,80 @@ fn the_public_squash_and_undo_calls_reach_the_engine_and_equal_the_command_lines
     assert_eq!(o, r);
     assert_equal_after("undo", &pair);
     assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
+}
+
+/// The public call in both modes: the answer (text of a refusal), the commits, files, index, refs and state.
+fn public_squash(
+    pair: &Pair,
+    selection: &dyn Fn(&Path) -> Vec<String>,
+    message: &str,
+    time: i64,
+) -> anyhow::Result<()> {
+    let (g, n) = (head_id(&pair.git), head_id(&pair.native));
+    let native = native_dated(time);
+    let o = oracle(time).squash_commits(&location(&pair.git), "main", &g, &selection(&pair.git), message, None);
+    let r = native.squash_commits(&pair.location(), "main", &n, &selection(&pair.native), message, None);
+    assert!(native.cli_attempts().is_empty(), "{:?}", native.cli_attempts());
+    match (o, r) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(a), Err(b)) => {
+            assert_eq!(a.to_string(), b.to_string(), "the refusals differ");
+            Err(a)
+        }
+        (a, b) => panic!("git {a:?}, native {b:?}"),
+    }
+}
+
+#[test]
+fn the_public_squash_of_the_root_the_middle_and_around_local_changes_equals_the_command_line() {
+    // (name, commits made first, what is done before, the selection)
+    type Prepare = Box<dyn Fn(&Path)>;
+    type Selection = Box<dyn Fn(&Path) -> Vec<String>>;
+    let cases: Vec<(&str, usize, Prepare, Selection)> = vec![
+        ("root", 2, Box::new(|_| {}), Box::new(|d| ids(d, "HEAD~1"))),
+        ("middle with replay", 5, Box::new(|_| {}), Box::new(|d| ids(d, "HEAD~4..HEAD~2"))),
+        (
+            "staged change",
+            3,
+            Box::new(|d| {
+                write(d, "staged.txt", "staged\n");
+                git_ok(d, &["add", "staged.txt"]);
+            }),
+            Box::new(|d| ids(d, "HEAD~2..HEAD")),
+        ),
+        (
+            "dirty and untracked files",
+            4,
+            Box::new(|d| {
+                write(d, "f0.txt", "edited, not staged\n");
+                write(d, "untracked.txt", "u\n");
+            }),
+            Box::new(|d| ids(d, "HEAD~3..HEAD~1")),
+        ),
+    ];
+    for (name, count, prepare, selection) in cases {
+        let sb = Sandbox::new(&format!("t5d_public_squash_{}", name.replace(' ', "_")));
+        let pair = Pair::new(&sb);
+        pair.both(|d| more_commits(d, count));
+        pair.both(|d| prepare(d));
+        public_squash(&pair, &*selection, &format!("public {name}\n\nbody"), T0 + 990)
+            .unwrap_or_else(|e| panic!("{name}: git refused: {e}"));
+        assert_equal_after(name, &pair);
+    }
+    // a merge among the commits that come after the selection is refused in the same words
+    let sb = Sandbox::new("t5d_public_squash_tail_merge");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        more_commits(d, 3);
+        git_ok(d, &["switch", "-q", "-c", "side", "HEAD~2"]);
+        write(d, "side.txt", "s\n");
+        git_ok(d, &["add", "side.txt"]);
+        git_dated_ok(d, T0 + 400, &["commit", "-q", "-m", "side"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        git_dated_ok(d, T0 + 410, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+        more_commits_named(d, 1);
+    });
+    let refusal = public_squash(&pair, &|d| vec![rev(d, "HEAD~3"), rev(d, "HEAD~4")], "x", T0 + 995);
+    assert!(refusal.is_err(), "both must refuse a merge in the tail");
+    assert_equal_after("refused tail merge", &pair);
 }

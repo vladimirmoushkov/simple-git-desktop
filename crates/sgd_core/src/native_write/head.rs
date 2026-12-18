@@ -21,7 +21,9 @@ pub(crate) fn now_line(old: Oid, new: Oid, who: &Ident, message: &str) -> String
     );
     let offset = now.offset_minutes();
     let zone = format!("{}{:02}{:02}", if offset < 0 { '-' } else { '+' }, offset.abs() / 60, offset.abs() % 60);
-    format!("{old} {new} {} <{}> {} {zone}\t{message}\n", who.name, who.email, now.seconds())
+    // Git writes the tab only before a message
+    let tab = if message.is_empty() { "" } else { "\t" };
+    format!("{old} {new} {} <{}> {} {zone}{tab}{message}\n", who.name, who.email, now.seconds())
 }
 
 /// What goes into HEAD's reflog.
@@ -102,14 +104,13 @@ impl HeadLock {
             .and_then(|()| file.sync_all())
             .map_err(|e| git_error(format!("fatal: cannot write HEAD.lock: {e}"), 128))?;
         drop(file);
-        super::index_txn::rename_with_retry(&self.lock, &self.head, Duration::from_millis(300))
-            .map_err(|_| {
-                if symref {
-                    git_error("error: couldn't set 'HEAD'\nfatal: unable to update HEAD", 128)
-                } else {
-                    git_error("fatal: update_ref failed for ref 'HEAD': couldn't set 'HEAD'", 128)
-                }
-            })?;
+        super::index_txn::rename_with_retry(&self.lock, &self.head, Duration::from_millis(300)).map_err(|_| {
+            if symref {
+                git_error("error: couldn't set 'HEAD'\nfatal: unable to update HEAD", 128)
+            } else {
+                git_error("fatal: update_ref failed for ref 'HEAD': couldn't set 'HEAD'", 128)
+            }
+        })?;
         self.done = true;
         Ok(())
     }

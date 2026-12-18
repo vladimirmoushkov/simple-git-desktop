@@ -639,11 +639,12 @@ mod folder_walk_tests {
             "a/file.txt",
             true,
             &|folder| {
-                if made.get() { std::fs::symlink_metadata(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) }
-                .map(|m| {
-                    let _ = folder;
-                    m
-                })
+                if made.get() { std::fs::symlink_metadata(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) }.map(
+                    |m| {
+                        let _ = folder;
+                        m
+                    },
+                )
             },
             &|_| {
                 made.set(true);
@@ -670,13 +671,9 @@ impl Worker<'_> {
     /// Looks at every folder from the working folder down to the parent of `path`: none may be a link, a junction or
     /// a file. With `create` the missing ones are made; without it a missing one answers `None` (nothing is there).
     fn walk_parents(&self, path: &str, create: bool) -> Result<Option<PathBuf>, String> {
-        walk_folders(
-            &self.prepared.workdir,
-            path,
-            create,
-            &|folder| std::fs::symlink_metadata(folder),
-            &|folder| std::fs::create_dir(folder),
-        )
+        walk_folders(&self.prepared.workdir, path, create, &|folder| std::fs::symlink_metadata(folder), &|folder| {
+            std::fs::create_dir(folder)
+        })
     }
 
     fn parent(&self, path: &str) -> Result<PathBuf, String> {

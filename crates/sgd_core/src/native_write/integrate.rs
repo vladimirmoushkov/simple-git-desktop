@@ -202,14 +202,30 @@ pub(super) fn land(
     land_changes(git, location, repo, &changes, &[], stages, auto_merge, operation, wording, progress, cancel)
 }
 
-/// [`land`] for the changes given, and with the index entries of `forgotten` (paths that were unmerged) taken out.
+/// The index as a move that settles unmerged paths is to see it: each path of `adopt` (unmerged now) holds what the
+/// working folder has, as an ordinary entry, or nothing when the file is not there. The move then replaces or removes
+/// that file like any other tracked file, and nothing has been deleted before the proof of the whole move.
+pub(super) fn adopt_working_files(index: &mut Index, workdir: &std::path::Path, adopt: &[String]) {
+    for path in adopt {
+        let _ = index.conflict_remove(std::path::Path::new(path));
+        let _ = index.remove(std::path::Path::new(path), 0);
+        let there = std::fs::symlink_metadata(workdir.join(path))
+            .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink());
+        if there {
+            let _ = index.add_path(std::path::Path::new(path));
+        }
+    }
+}
+
+/// [`land`] for the changes given. `adopt` names paths that are unmerged now: the move sees them as ordinary entries
+/// holding what the working folder has ([`adopt_working_files`]), and the changes must be made from that state.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn land_changes(
     git: &Git,
     location: &RepositoryLocation,
     repo: &Repository,
     changes: &[Change],
-    forgotten: &[String],
+    adopt: &[String],
     stages: &[&MergedEntry],
     auto_merge: Option<Oid>,
     operation: &str,
@@ -218,13 +234,36 @@ pub(super) fn land_changes(
     cancel: &Cancel,
 ) -> Result<Landed> {
     let request = MoveRequest { git, location, operation, wording, changes };
-    let first = worktree_guard::prove_move(&request, repo, &repo.index().map_err(|e| super::fatal(&e))?)?;
+    let workdir = repo.workdir().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let mut seen = repo.index().map_err(|e| super::fatal(&e))?;
+    if !adopt.is_empty() {
+        seen.read(true).map_err(|e| super::fatal(&e))?;
+        adopt_working_files(&mut seen, &workdir, adopt);
+    }
+    // Git's merge writes `AUTO_MERGE` before it looks at the files, but leaves none behind when an untracked file is in
+    // the way; a refusal for changes to tracked files leaves it (a cherry-pick leaves none). Its tree is not Git's there
+    // (Git's holds the person's changed files, with nothing that the merge adds): nothing reads it, and the twin tests
+    // compare only that it exists
+    let git_dir = repo.path().to_path_buf();
+    let proved = |result: Result<worktree_writer::Token>| -> Result<worktree_writer::Token> {
+        if let (Err(error), Some(tree)) = (&result, auto_merge)
+            && operation == "merge"
+            && error.to_string().starts_with("error: Your local changes to the following files would be overwritten")
+        {
+            let _ = write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes());
+        }
+        result
+    };
+    let first = proved(worktree_guard::prove_move(&request, repo, &seen))?;
     cancel.check()?;
     let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), operation)?;
+    if !adopt.is_empty() {
+        adopt_working_files(&mut txn.index, &workdir, adopt);
+    }
     let token = if first.still_valid(&txn.index) {
         first
     } else {
-        worktree_guard::prove_move(&request, &txn.repo, &txn.index)?
+        proved(worktree_guard::prove_move(&request, &txn.repo, &txn.index))?
     };
     let files_done = |done: usize, total: usize| {
         if let Some(report) = progress {
@@ -260,13 +299,8 @@ pub(super) fn land_changes(
             });
         }
     };
-    for path in forgotten {
-        let _ = txn.index.conflict_remove(std::path::Path::new(path));
-        let _ = txn.index.remove(std::path::Path::new(path), 0);
-    }
     set_stages(&mut txn.index, stages)?;
-    let git_dir = repo.path().to_path_buf();
-    // `AUTO_MERGE` is there before the index is saved, as Git has it (a move that was refused leaves none)
+    // `AUTO_MERGE` is there before the index is saved, as Git has it
     if let Some(tree) = auto_merge {
         write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes())?;
     }
@@ -323,6 +357,38 @@ pub fn merge_branch(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<()> {
+    // what `ORIG_HEAD` held before the merge wrote it: a merge this engine declines by name has changed nothing, so the
+    // file goes back to it (Git's own refusals leave it written, as they do here)
+    let mut saved: Option<Option<Vec<u8>>> = None;
+    let result = merge_branch_run(git, location, branch, expected_head, source, progress, cancel, &mut saved);
+    if let (Err(error), Some(old)) = (&result, saved)
+        && error.downcast_ref::<crate::Unsupported>().is_some()
+        && let Ok(repo) = Repository::open(&location.git_directory)
+    {
+        let file = repo.path().join("ORIG_HEAD");
+        match old {
+            Some(bytes) => {
+                let _ = std::fs::write(&file, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_branch_run(
+    git: &Git,
+    location: &RepositoryLocation,
+    branch: &str,
+    expected_head: &str,
+    source: &str,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+    saved: &mut Option<Option<Vec<u8>>>,
+) -> Result<()> {
     const OP: &str = "merge";
     crate::parse::ensure_object_id(expected_head)?;
     cancel.check()?;
@@ -332,6 +398,17 @@ pub fn merge_branch(
     guards::refuse_sparse_checkout(&repo, OP)?;
     merge_state::refuse_unreproduced_settings(&repo, OP, Some(branch))?;
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
+    // the message is cleaned of white space only; `strip`, `scissors` and `verbatim` are not done here
+    if let Ok(value) = repo.config()?.get_string("commit.cleanup")
+        && !value.eq_ignore_ascii_case("whitespace")
+    {
+        return Err(unsupported_error(
+            OP.to_string(),
+            format!(
+                "commit.cleanup is {value}, and only the default cleaning of a merge message is done here; nothing was changed"
+            ),
+        ));
+    }
     let their_ref = format!("refs/heads/{source}");
     let theirs = repo
         .refname_to_id(&their_ref)
@@ -359,10 +436,21 @@ pub fn merge_branch(
         );
     }
     // ORIG_HEAD is there before anything else is checked, and stays when the merge is refused
+    *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
     write_state_file(repo.path(), "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
     // a true merge needs the index to be HEAD's (Git: "Your local changes ... would be overwritten by merge")
     let staged = staged_paths(&repo, head_tree)?;
     if !staged.is_empty() {
+        // Git has written AUTO_MERGE (the tree the merge made) by the time it finds the staged changes in the way; its
+        // tree there is not the engine's (see `land_changes`), only that the file is there is the same
+        if let Ok(Ok(computed)) = compute(&repo, head_id, theirs) {
+            let labels = Labels::for_merge(&their_ref, computed.bases.first().copied(), computed.bases.len() > 1, 7);
+            if (computed.bases.len() <= 1 || computed.is_clean())
+                && let Ok(worked) = worked_tree(&repo, &computed, &labels, merge_state::conflict_style(&repo), OP)
+            {
+                let _ = write_state_file(repo.path(), "AUTO_MERGE", format!("{}\n", worked.tree).as_bytes());
+            }
+        }
         // Git restores HEAD before it gives up, which writes an entry of HEAD's reflog from HEAD to itself
         if let Ok(lock) = HeadLock::take(&repo, OP) {
             lock.append_log(&super::head::LogEntry {
@@ -544,11 +632,30 @@ fn finish_merge(
     let drop_state = |git_dir: &std::path::Path| clear_merge_files(git_dir);
     let environment = super::commit::commit_environment(repo);
     let shown = git_path(repo, "MERGE_MSG");
+    // Git's `abort_commit`: a merge that a hook or an empty message stops stays a merge in progress, so the commit
+    // the person makes next has both parents
+    const NOT_COMMITTING: &str = "Not committing merge; use 'git commit' to complete the merge.";
+    let keep_merge = |why: Option<&str>, error: anyhow::Error| -> anyhow::Error {
+        let kept = write_state_file(&git_dir, "MERGE_HEAD", format!("{theirs}\n").as_bytes())
+            .and_then(|()| write_state_file(&git_dir, "MERGE_MODE", b""))
+            .and_then(|()| write_state_file(&git_dir, "MERGE_MSG", complete_line(message).as_bytes()));
+        if let Err(failed) = kept {
+            return failed;
+        }
+        let said = match (super::hooks::hook_failed(&error), why) {
+            (Some(failed), _) => failed.output.trim_end_matches('\n').to_string(),
+            (None, Some(why)) => why.to_string(),
+            (None, None) => return error,
+        };
+        let lead = if said.is_empty() { String::new() } else { format!("{said}\n") };
+        git_error(format!("{lead}{NOT_COMMITTING}"), 1)
+    };
     let hooked = (|| -> Result<String> {
         hooks.run("pre-merge-commit", &[], None, &environment, Strength::Aborts, cancel)?;
         write_state_file(&git_dir, "MERGE_HEAD", format!("{theirs}\n").as_bytes())?;
         write_state_file(&git_dir, "MERGE_MODE", b"")?;
-        write_state_file(&git_dir, "MERGE_MSG", message.as_bytes())?;
+        // the hooks are handed the message as Git has it before it adds the last line feed
+        write_state_file(&git_dir, "MERGE_MSG", message.trim_end_matches('\n').as_bytes())?;
         hooks.run(
             "prepare-commit-msg",
             &[shown.clone(), "merge".into()],
@@ -570,13 +677,15 @@ fn finish_merge(
     let text = match hooked {
         Ok(text) => text,
         Err(error) => {
+            if super::hooks::hook_failed(&error).is_some() {
+                return Err(keep_merge(None, error));
+            }
             drop_state(&git_dir);
             return Err(error);
         }
     };
     if text.trim().is_empty() {
-        drop_state(&git_dir);
-        return Err(git_error("Aborting commit due to empty commit message.", 1));
+        return Err(keep_merge(Some("error: Empty commit message."), anyhow::anyhow!("empty message")));
     }
     let tree = repo.find_tree(tree_id).map_err(|e| super::fatal(&e))?;
     let parents = [

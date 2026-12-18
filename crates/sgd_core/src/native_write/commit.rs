@@ -375,6 +375,14 @@ pub fn commit(
     }
 
     // 6. merge state, post-commit
+    // a commit made while a cherry-pick of several commits is stopped on its last commit ends the pick, as Git's
+    // `sequencer_post_commit_cleanup` does: the folder goes with the pick head (the todo list holds that one commit)
+    if repo.path().join("CHERRY_PICK_HEAD").is_file() {
+        let todo = std::fs::read_to_string(repo.path().join("sequencer").join("todo")).unwrap_or_default();
+        if repo.path().join("sequencer").is_dir() && todo.lines().filter(|line| !line.trim().is_empty()).count() <= 1 {
+            let _ = std::fs::remove_dir_all(repo.path().join("sequencer"));
+        }
+    }
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
         let _ = std::fs::remove_file(repo.path().join(name));
     }

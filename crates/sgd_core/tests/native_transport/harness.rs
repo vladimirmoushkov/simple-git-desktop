@@ -35,6 +35,9 @@ pub const PASSWORD: &str = "s3cret-for-tests";
 pub struct Init {
     pub root: PathBuf,
     pub git: PathBuf,
+    /// The Git that serves the fixtures' smart HTTP (`git http-backend`): the oracle, unless that install has none (a
+    /// MinGit has no `git-http-backend`), then the full Git of the machine, or `SIMPLE_GIT_DESKTOP_TEST_SERVER_GIT`.
+    pub server_git: PathBuf,
     pub ssh_keygen: PathBuf,
     pub ssh: Option<PathBuf>,
     pub python: String,
@@ -161,7 +164,7 @@ pub fn backend(name: &str, extra: &[&str]) -> Server {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("http_backend_server.py");
     let root = init.root.join("backends").join(name);
     remove_all(&root);
-    let git_text = init.git.to_str().unwrap().to_string();
+    let git_text = init.server_git.to_str().unwrap().to_string();
     let mut args = vec!["--git", git_text.as_str()];
     args.extend_from_slice(extra);
     start(&init.python, &script, &root, &args)
@@ -278,7 +281,8 @@ pub fn init() -> &'static Init {
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport");
         let http_script = scripts.join("http_backend_server.py");
         let ssh_script = scripts.join("ssh_server.py");
-        let git_text = git.to_str().unwrap().to_string();
+        let server_git = server_git_for(&git);
+        let git_text = server_git.to_str().unwrap().to_string();
         let authorized = [format!("{}.pub", keys.ed25519.display()), format!("{}.pub", keys.encrypted.display())];
 
         let http = start(&python, &http_script, &root.join("http"), &["--git", &git_text]);
@@ -381,6 +385,7 @@ pub fn init() -> &'static Init {
         Init {
             root,
             git,
+            server_git,
             ssh_keygen,
             ssh,
             python,
@@ -871,4 +876,33 @@ mod job {
         assert!(ok != 0, "QueryInformationJobObject failed");
         info.total_processes
     }
+}
+
+/// The Git whose `http-backend` serves the fixtures: `SIMPLE_GIT_DESKTOP_TEST_SERVER_GIT`, else `oracle` when its install
+/// has `git-http-backend`, else the full Git for Windows of the machine (a MinGit, which CI's newest Git can be here, has
+/// no `git-http-backend`). The server only speaks the protocol; the oracle's own behaviour is what the twins compare.
+fn server_git_for(oracle: &Path) -> PathBuf {
+    if let Some(named) = std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_SERVER_GIT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(named);
+    }
+    let has_backend = |git: &Path| {
+        Command::new(git)
+            .arg("--exec-path")
+            .output()
+            .ok()
+            .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+            .is_some_and(|dir| dir.join("git-http-backend.exe").is_file() || dir.join("git-http-backend").is_file())
+    };
+    if has_backend(oracle) {
+        return oracle.to_path_buf();
+    }
+    for variable in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(root) = std::env::var_os(variable) {
+            let candidate = PathBuf::from(root).join("Git").join("cmd").join("git.exe");
+            if candidate.is_file() && has_backend(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    oracle.to_path_buf()
 }

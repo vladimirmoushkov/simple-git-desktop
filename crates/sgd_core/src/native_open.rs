@@ -10,7 +10,7 @@
 
 use crate::Git;
 use crate::model::RepositoryLocation;
-use crate::native::{config_has, same_path};
+use crate::native::same_path;
 use crate::process::{full_path, git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ErrorCode, Repository, RepositoryOpenFlags};
@@ -83,19 +83,38 @@ pub(crate) fn core_worktree_setting(
     let own_worktree = worktree_file.as_ref().and_then(|file| file.get_entry("core.worktree").ok()).and_then(read);
     let value = if let Some(value) = own_worktree {
         value
-    } else if (linked && !extension) || !config_has(config, "core.worktree") {
+    } else if linked && !extension {
         return WorktreeSetting::Ignored;
     } else {
+        // (the merged configuration of a handle also holds the main working folder's `config.worktree` entries, which
+        // are no setting of this checkout: only the repository's `config` and the user and system files are asked)
         let local = config.open_level(git2::ConfigLevel::Local).ok();
         match local.as_ref().and_then(|local| local.get_entry("core.worktree").ok()).and_then(read) {
             Some(value) => value,
-            None => return WorktreeSetting::OnlyOutsideTheRepository,
+            None if core_worktree_in_user_or_system_files(config) => {
+                return WorktreeSetting::OnlyOutsideTheRepository;
+            }
+            None => return WorktreeSetting::Ignored,
         }
     };
     let Some(value) = value else { return WorktreeSetting::NoValue };
     let named = Path::new(&value);
     let resolved = if named.is_absolute() { named.to_path_buf() } else { git_directory.join(named) };
     if same_path(&resolved, folder) { WorktreeSetting::NamesTheFolder } else { WorktreeSetting::NamesAnotherFolder }
+}
+
+/// Whether a user or system configuration file (not the repository's files) has `core.worktree`.
+fn core_worktree_in_user_or_system_files(config: &git2::Config) -> bool {
+    use git2::ConfigLevel::{App, Global, ProgramData, System, XDG};
+    let Ok(mut entries) = config.entries(Some("^core\\.worktree$")) else { return true };
+    while let Some(entry) = entries.next() {
+        match entry {
+            Ok(entry) if matches!(entry.level(), System | XDG | Global | ProgramData | App) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 /// `extensions.worktreeConfig`, read from the repository's own `config` only: Git reads extensions nowhere else, so a
@@ -123,16 +142,6 @@ pub(crate) fn linked_worktree_is_bare_for_git(
     let own = bool_of(git2::Config::open(&git_directory.join("config.worktree")).ok());
     let shared = bool_of(config.open_level(git2::ConfigLevel::Local).ok());
     own.or(shared).unwrap_or(false)
-}
-
-/// Whether `core.worktree` of a repository names exactly `folder` (see [`core_worktree_setting`]).
-pub(crate) fn core_worktree_is(
-    config: &git2::Config,
-    git_directory: &Path,
-    common_directory: &Path,
-    folder: &Path,
-) -> bool {
-    core_worktree_setting(config, git_directory, common_directory, folder) == WorktreeSetting::NamesTheFolder
 }
 
 fn trimmed(path: &Path) -> PathBuf {

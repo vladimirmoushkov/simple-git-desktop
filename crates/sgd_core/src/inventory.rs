@@ -15,10 +15,17 @@ use std::sync::Arc;
 
 /// A `core.worktree` that names the very folder the checkout was opened at (a submodule's) changes nothing the
 /// inventory reads: references and configuration are in the Git directory.
-fn core_worktree_names_the_checkout(config: &git2::Config, location: &RepositoryLocation) -> bool {
-    location.worktree_path.as_deref().is_some_and(|folder| {
-        crate::native_open::core_worktree_is(config, &location.git_directory, &location.common_directory, folder)
-    })
+fn core_worktree_allows_the_checkout(config: &git2::Config, location: &RepositoryLocation) -> bool {
+    use crate::native_open::{WorktreeSetting, core_worktree_setting};
+    match location.worktree_path.as_deref() {
+        // read as Git's setup reads it for the checkout asked about: the handle is the common one, whose merged
+        // configuration also holds the main working folder's `config.worktree`
+        Some(folder) => matches!(
+            core_worktree_setting(config, &location.git_directory, &location.common_directory, folder),
+            WorktreeSetting::Ignored | WorktreeSetting::NamesTheFolder
+        ),
+        None => !config_has(config, "core.worktree"),
+    }
 }
 
 impl Git {
@@ -88,7 +95,7 @@ impl Git {
         let repo = lease.repository();
         let config = repo.config().ok()?;
         if !same_path(repo.path(), &location.common_directory)
-            || (config_has(&config, "core.worktree") && !core_worktree_names_the_checkout(&config, location))
+            || !core_worktree_allows_the_checkout(&config, location)
             || crate::native::unreadable_include(&config).is_some()
             || has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
@@ -162,7 +169,7 @@ impl Git {
         let repo = lease.repository();
         let config = repo.config().ok()?;
         if !same_path(repo.path(), &location.common_directory)
-            || (config_has(&config, "core.worktree") && !core_worktree_names_the_checkout(&config, location))
+            || !core_worktree_allows_the_checkout(&config, location)
             || crate::native::unreadable_include(&config).is_some()
             || has_link_in_path(&location.common_directory)
         {

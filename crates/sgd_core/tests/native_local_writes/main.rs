@@ -46,6 +46,7 @@ mod g2fix9_speed;
 mod h1_aliases;
 mod hooks;
 mod init;
+mod l19_setup_include;
 mod r2_findings;
 mod t5d_commit_pick;
 mod t5d_merge;

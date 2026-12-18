@@ -40,7 +40,7 @@ use super::commit::{ref_error, transaction_line};
 use super::config_text;
 use super::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
 use super::head::{HeadLock, LogEntry, now_line};
-use super::hooks::{HookSet, Strength};
+use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident};
 use super::index_txn::IndexTxn;
 use super::lock_owner::SwitchOwner;
@@ -137,20 +137,15 @@ pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
 
 // ------------------------------------------------------------------------------------------ reference-transaction
 
-/// `prepared` for one ref update. A hook that refuses stops the operation (and gets `aborted`).
+/// `preparing` and `prepared` for one ref update, with the same lines in both (see [`RefTransaction`]). A hook that
+/// refuses stops the operation (and gets `aborted`).
 pub(super) fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
-    if let Err(error) =
-        hooks.run("reference-transaction", &["prepared".into()], Some(line), &[], Strength::Aborts, cancel)
-    {
-        ended(hooks, "aborted", line);
-        return Err(error);
-    }
-    Ok(())
+    RefTransaction::new(line.to_vec()).prepare(hooks, cancel)
 }
 
 /// `committed` or `aborted`; these only report.
 pub(super) fn ended(hooks: &mut HookSet, state: &str, line: &[u8]) {
-    let _ = hooks.run("reference-transaction", &[state.into()], Some(line), &[], Strength::Reports, &Cancel::new());
+    RefTransaction::new(line.to_vec()).ended(hooks, state);
 }
 
 fn all_ended(hooks: &mut HookSet, state: &str, lines: &[Vec<u8>]) {
@@ -201,8 +196,7 @@ fn drop_ref(
     cancel: &Cancel,
 ) -> Result<()> {
     let line = transaction_line(None, None, target);
-    ended(hooks, "aborted", &line);
-    prepared(hooks, &line, cancel)?;
+    RefTransaction::new(line.clone()).prepare_deletion(hooks, cancel)?;
     if let Err(error) = refs::delete_ref(repo, target, tip, operation) {
         ended(hooks, "aborted", &line);
         return Err(error);

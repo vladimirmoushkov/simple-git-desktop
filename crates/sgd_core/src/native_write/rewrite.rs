@@ -19,7 +19,7 @@ use super::branches::{ended, prepared};
 use super::commit::{ref_error, transaction_line};
 use super::guards;
 use super::head::{HeadLock, LogEntry};
-use super::hooks::{HookSet, Strength};
+use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{self, HeadState};
@@ -59,7 +59,7 @@ fn step(name: &str, what: &str) -> Result<()> {
 }
 
 /// Moves `refs/heads/<branch>` from `old` to `new` the way `git update-ref -m <message>` does with HEAD on that branch:
-/// one `reference-transaction` announcement naming the branch and HEAD, the update under the ref's lock with the old
+/// one `reference-transaction` announcement naming the branch, the update under the ref's lock with the old
 /// value checked, and Git's reflog lines. `new == None` deletes the branch (its reflog goes; HEAD's log gets the
 /// deletion line).
 #[allow(clippy::too_many_arguments)]
@@ -76,13 +76,16 @@ fn move_branch(
     cancel: &Cancel,
 ) -> Result<()> {
     let full = format!("refs/heads/{branch}");
-    let mut line = transaction_line(Some(old), new, &full);
-    line.extend(transaction_line(Some(old), new, "HEAD"));
+    // `update-ref refs/heads/<branch>`: Git 2.56 announces the branch alone (see `RefTransaction`)
+    let transaction = match new {
+        Some(new) => RefTransaction::new(transaction_line(Some(old), Some(new), &full)),
+        None => RefTransaction::deletion(old, &full),
+    };
     if new.is_none() {
-        // Git announces the deletion of a ref once as `aborted` with zeros before the real transaction
-        ended(hooks, "aborted", &transaction_line(None, None, &full));
+        transaction.prepare_deletion(hooks, cancel)?;
+    } else {
+        transaction.prepare(hooks, cancel)?;
     }
-    prepared(hooks, &line, cancel)?;
     let result = match new {
         Some(new) => {
             step(failpoint, "cannot update the branch")?;
@@ -99,11 +102,11 @@ fn move_branch(
     };
     match result {
         Ok(()) => {
-            ended(hooks, "committed", &line);
+            transaction.committed(hooks);
             Ok(())
         }
         Err(error) => {
-            ended(hooks, "aborted", &line);
+            transaction.aborted(hooks);
             Err(error)
         }
     }

@@ -462,6 +462,109 @@ fn spawn_and_wait(mut command: Command, stdin: Option<&[u8]>, cancel: &Cancel, n
     Ok(HookRun { hook: name.to_string(), code: status.code().unwrap_or(-1), output: text })
 }
 
+// ------------------------------------------------------------------------------------------ reference-transaction
+
+/// One ref transaction as Git 2.56 announces it to the `reference-transaction` hook; every write of the engine that
+/// updates a ref announces it through this type, so the rules are in one place. Checked against Git 2.56.1 (what CI
+/// uses; 2.46.2 differs in the first two points):
+///
+/// 1. The states are `preparing`, `prepared`, then `committed` or `aborted`. 2.46.2 had no `preparing`. A hook that
+///    fails on `preparing` or `prepared` stops the write ([`Strength::Aborts`]) and gets `aborted` with the lines of
+///    the state it failed on; `committed` and `aborted` only report.
+/// 2. An update made through `HEAD` (a commit, a reset, a merge, a pick) is announced to `preparing` as one line for
+///    `HEAD` with the branch's old and new value, and to `prepared`, `committed` and `aborted` as one line for the
+///    branch alone (2.46.2: a `HEAD` line with a zero old value, then the branch line, in every state). See
+///    [`RefTransaction::head_update`]. An update of the branch by its own name (`update-ref refs/heads/<b>`, which
+///    undo and squash use in the command-line engine) has no `HEAD` line in 2.56 in any state ([`RefTransaction::new`]).
+/// 3. Deleting a ref goes through `preparing`, `aborted` (a first pass of the transaction), `prepared` and
+///    `committed`. The first pass is announced with zero old and new values; with `update-ref -d <ref> <old>` the other
+///    states carry `<old>`, with `branch -d` zeros ([`RefTransaction::deletion`], [`RefTransaction::prepare_deletion`]).
+/// 4. A pseudo ref (`ORIG_HEAD`, `AUTO_MERGE`, `CHERRY_PICK_HEAD`) and a plain ref update (a new branch, the symbolic
+///    `HEAD` of a switch) are announced with the same lines in every state ([`RefTransaction::new`]).
+#[derive(Debug, Clone)]
+pub(crate) struct RefTransaction {
+    /// What `preparing` is given.
+    preparing: Vec<u8>,
+    /// What `prepared`, `committed` and `aborted` are given.
+    lines: Vec<u8>,
+    /// What the `aborted` of a deletion's first pass is given.
+    first_pass: Vec<u8>,
+}
+
+impl RefTransaction {
+    /// The same lines (`<old> <new> <ref>\n`, see `commit::transaction_line`) in every state.
+    pub(crate) fn new(lines: Vec<u8>) -> Self {
+        RefTransaction { preparing: lines.clone(), first_pass: lines.clone(), lines }
+    }
+
+    /// The deletion of `reference` that was at `old`, as `update-ref -d <reference> <old>` announces it.
+    pub(crate) fn deletion(old: git2::Oid, reference: &str) -> Self {
+        use super::commit::transaction_line;
+        let lines = transaction_line(Some(old), None, reference);
+        RefTransaction { preparing: lines.clone(), first_pass: transaction_line(None, None, reference), lines }
+    }
+
+    /// The update of the branch `branch_ref` (`refs/heads/<name>`) that HEAD points at: `old` to `new` (`None` is
+    /// zeros, as a deletion or a creation shows them).
+    pub(crate) fn head_update(old: Option<git2::Oid>, new: Option<git2::Oid>, branch_ref: &str) -> Self {
+        use super::commit::transaction_line;
+        let lines = transaction_line(old, new, branch_ref);
+        RefTransaction { preparing: transaction_line(old, new, "HEAD"), first_pass: lines.clone(), lines }
+    }
+
+    fn run(
+        &self,
+        hooks: &mut HookSet,
+        state: &str,
+        lines: &[u8],
+        strength: Strength,
+        cancel: &Cancel,
+    ) -> Result<Option<HookRun>> {
+        hooks.run("reference-transaction", &[state.into()], Some(lines), &[], strength, cancel)
+    }
+
+    /// `preparing`, then `prepared`. A hook that refuses stops the write: it is `aborted` and the error returned.
+    pub(crate) fn prepare(&self, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
+        self.prepare_after(hooks, cancel, false)
+    }
+
+    /// As [`prepare`](Self::prepare) for the deletion of a ref: `preparing`, an `aborted` of that first pass, then
+    /// `prepared`.
+    pub(crate) fn prepare_deletion(&self, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
+        self.prepare_after(hooks, cancel, true)
+    }
+
+    fn prepare_after(&self, hooks: &mut HookSet, cancel: &Cancel, deletion: bool) -> Result<()> {
+        if let Err(error) = self.run(hooks, "preparing", &self.preparing, Strength::Aborts, cancel) {
+            let _ = self.run(hooks, "aborted", &self.preparing, Strength::Reports, &Cancel::new());
+            return Err(error);
+        }
+        if deletion {
+            let _ = self.run(hooks, "aborted", &self.first_pass, Strength::Reports, &Cancel::new());
+        }
+        if let Err(error) = self.run(hooks, "prepared", &self.lines, Strength::Aborts, cancel) {
+            let _ = self.run(hooks, "aborted", &self.lines, Strength::Reports, &Cancel::new());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// `committed`: the update is done; what the hook says is returned, nothing fails.
+    pub(crate) fn committed(&self, hooks: &mut HookSet) -> Option<HookRun> {
+        self.run(hooks, "committed", &self.lines, Strength::Reports, &Cancel::new()).ok().flatten()
+    }
+
+    /// `aborted`: the update failed after `prepared`.
+    pub(crate) fn aborted(&self, hooks: &mut HookSet) {
+        let _ = self.run(hooks, "aborted", &self.lines, Strength::Reports, &Cancel::new());
+    }
+
+    /// `committed` or `aborted`, by name.
+    pub(crate) fn ended(&self, hooks: &mut HookSet, state: &str) {
+        let _ = self.run(hooks, state, &self.lines, Strength::Reports, &Cancel::new());
+    }
+}
+
 /// Git's environment for a hook that sees an index: `GIT_INDEX_FILE` as an absolute path (Git passes the path it
 /// opened, relative to the working folder when it was started inside the checkout, absolute here), and for the
 /// commit flows `GIT_EDITOR=:` (no editor is ever started).

@@ -24,7 +24,7 @@
 
 use super::guards::{self, comment_char};
 use super::head::HeadLock;
-use super::hooks::{HookRun, HookSet, Strength};
+use super::hooks::{HookRun, HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
@@ -307,28 +307,12 @@ pub fn commit(
         HeadState::Branch { name, target } => (format!("refs/heads/{name}"), *target),
         HeadState::Detached(id) => ("HEAD".to_string(), Some(*id)),
     };
-    // Git lists HEAD first (its old value unknown, shown as zeros) when HEAD is on the branch being updated.
-    let line = match &head {
-        HeadState::Branch { .. } => {
-            let mut line = transaction_line(None, Some(new_id), "HEAD");
-            line.extend(transaction_line(old, Some(new_id), &ref_name));
-            line
-        }
-        HeadState::Detached(_) => transaction_line(old, Some(new_id), "HEAD"),
+    // On a branch Git announces `preparing` with HEAD and the later states with the branch alone (`RefTransaction`)
+    let transaction = match &head {
+        HeadState::Branch { .. } => RefTransaction::head_update(old, Some(new_id), &ref_name),
+        HeadState::Detached(_) => RefTransaction::new(transaction_line(old, Some(new_id), "HEAD")),
     };
-    if let Err(error) =
-        hooks.run("reference-transaction", &["prepared".into()], Some(&line), &[], Strength::Aborts, cancel)
-    {
-        let _ = hooks.run(
-            "reference-transaction",
-            &["aborted".into()],
-            Some(&line),
-            &[],
-            Strength::Reports,
-            &Cancel::new(),
-        );
-        return Err(error);
-    }
+    transaction.prepare(&mut hooks, cancel)?;
     // On a branch, HEAD must still be what it was when the commit started: its lock is held for the update, so
     // nobody can point it elsewhere between the check and the write.
     let updated = match (&head, old) {
@@ -344,33 +328,16 @@ pub fn commit(
     let updated = match updated {
         Ok(result) => result,
         Err(error) => {
-            let _ = hooks.run(
-                "reference-transaction",
-                &["aborted".into()],
-                Some(&line),
-                &[],
-                Strength::Reports,
-                &Cancel::new(),
-            );
+            transaction.aborted(&mut hooks);
             return Err(error);
         }
     };
     if let Err(error) = updated {
-        let _ = hooks.run(
-            "reference-transaction",
-            &["aborted".into()],
-            Some(&line),
-            &[],
-            Strength::Reports,
-            &Cancel::new(),
-        );
+        transaction.aborted(&mut hooks);
         return Err(ref_error("commit", &repo, &ref_name, error));
     }
     // From here the commit exists: nothing below fails the call.
-    let uncancellable = Cancel::new();
-    if let Ok(Some(run)) =
-        hooks.run("reference-transaction", &["committed".into()], Some(&line), &[], Strength::Reports, &uncancellable)
-    {
+    if let Some(run) = transaction.committed(&mut hooks) {
         reported.push(run);
     }
 

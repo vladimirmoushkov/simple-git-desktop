@@ -499,3 +499,130 @@ fn s9_a_pop_whose_drop_fails_says_the_stash_was_applied_and_kept() {
     assert_eq!(git_try(&s.native, &["stash", "list"]).stdout.lines().count(), 1);
     assert!(lock.exists(), "somebody else's lock is not ours to remove");
 }
+
+// ------------------------------------------------------------------------------------------------------- N1, N2
+
+/// A link named `ln` to `target`, put in the index and the commit without the file system.
+fn cacheinfo_link(d: &Path, target: &str) {
+    write(d, "target.tmp", target);
+    let id = git_ok(d, &["hash-object", "-w", "target.tmp"]);
+    std::fs::remove_file(d.join("target.tmp")).unwrap();
+    git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("120000,{},ln", id.trim())]);
+}
+
+fn exec_base(d: &Path) {
+    git_ok(d, &["update-index", "--chmod=+x", "a.txt"]);
+    git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "a.txt executable"]);
+}
+
+/// N1: with `core.filemode` or `core.symlinks` off (the Windows defaults), the mode of a taken side comes from the
+/// conflict's entries (stage 2, else 1, else 3), not from the file on the disk.
+#[test]
+fn n1_a_taken_side_keeps_the_mode_git_takes_from_the_conflict_entries() {
+    for filemode in ["false", "true"] {
+        let setup_mode = |d: &Path| git_ok(d, &["config", "core.filemode", filemode]);
+        // an executable file on our side
+        let ours_exec = |d: &Path| {
+            conflicted(
+                d,
+                &|d| {
+                    write(d, "a.txt", "ours\n");
+                    git_ok(d, &["add", "a.txt"]);
+                    git_ok(d, &["update-index", "--chmod=+x", "a.txt"]);
+                },
+                &|d| write(d, "a.txt", "theirs\n"),
+            );
+            setup_mode(d);
+        };
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(&format!("executable ours, filemode {filemode}"), &ours_exec, "a.txt", side);
+        }
+        // an executable base that our side deleted
+        let deleted_here = |d: &Path| {
+            exec_base(d);
+            conflicted(d, &|d| std::fs::remove_file(d.join("a.txt")).unwrap(), &|d| write(d, "a.txt", "theirs\n"));
+            setup_mode(d);
+        };
+        take_pair(
+            &format!("executable base deleted here, filemode {filemode}"),
+            &deleted_here,
+            "a.txt",
+            ConflictSide::Theirs,
+        );
+        // a script that is executable everywhere
+        let everywhere = |d: &Path| {
+            exec_base(d);
+            conflicted(d, &|d| write(d, "a.txt", "ours\n"), &|d| write(d, "a.txt", "theirs\n"));
+            setup_mode(d);
+        };
+        take_pair(&format!("executable everywhere, filemode {filemode}"), &everywhere, "a.txt", ConflictSide::Theirs);
+        take_pair(&format!("executable everywhere, filemode {filemode}"), &everywhere, "a.txt", ConflictSide::Ours);
+    }
+}
+
+/// N1: a link on one side and a file on the other, with `core.symlinks` off.
+#[test]
+fn n1_a_link_that_becomes_a_regular_file_keeps_the_type_git_gives_it() {
+    for symlinks in ["false"] {
+        let linked = |d: &Path| {
+            git_ok(d, &["config", "core.symlinks", symlinks]);
+            git_ok(d, &["switch", "-q", "-c", "theirs"]);
+            write(d, "target.tmp", "a.txt");
+            let id = git_ok(d, &["hash-object", "-w", "target.tmp"]);
+            std::fs::remove_file(d.join("target.tmp")).unwrap();
+            git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("120000,{},ln", id.trim())]);
+            git_dated_ok(d, T0 + 60, &["commit", "-q", "-m", "theirs links"]);
+            git_ok(d, &["reset", "-q", "--hard"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            write(d, "ln", "a regular file\n");
+            git_ok(d, &["add", "ln"]);
+            git_dated_ok(d, T0 + 120, &["commit", "-q", "-m", "ours file"]);
+            let merged = git_dated_try(d, T0 + 180, &["merge", "theirs"]);
+            assert!(!merged.ok(), "the fixture must conflict: {}", merged.text());
+        };
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(&format!("link and file, symlinks {symlinks}"), &linked, "ln", side);
+        }
+        // a link on both sides (the targets differ), over a base that has a link as well
+        let both = |d: &Path| {
+            git_ok(d, &["config", "core.symlinks", symlinks]);
+            cacheinfo_link(d, "a.txt");
+            git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "base link"]);
+            git_ok(d, &["reset", "-q", "--hard"]);
+            git_ok(d, &["switch", "-q", "-c", "theirs"]);
+            cacheinfo_link(d, "b.txt");
+            git_dated_ok(d, T0 + 60, &["commit", "-q", "-m", "theirs link"]);
+            git_ok(d, &["reset", "-q", "--hard"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            cacheinfo_link(d, "c.txt");
+            git_dated_ok(d, T0 + 120, &["commit", "-q", "-m", "ours link"]);
+            git_ok(d, &["reset", "-q", "--hard"]);
+            let merged = git_dated_try(d, T0 + 180, &["merge", "theirs"]);
+            assert!(!merged.ok(), "the fixture must conflict: {}", merged.text());
+        };
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(&format!("links on both sides, symlinks {symlinks}"), &both, "ln", side);
+        }
+    }
+}
+
+/// N2: `eol=crlf` or the legacy `crlf` attribute (with `core.autocrlf`) make the file plain text, which `git add`
+/// always normalizes, whatever CRLF the index holds.
+#[test]
+fn n2_an_eol_or_crlf_attribute_is_not_an_automatic_conversion() {
+    for attributes in ["*.txt eol=crlf\n", "*.txt crlf\n", "*.txt eol=lf\n", "*.txt text=auto eol=crlf\n"] {
+        let setup = |d: &Path| {
+            conflicted(d, &|d| write(d, "a.txt", "ours\r\nline\r\n"), &|d| write(d, "a.txt", "theirs\nline\n"));
+            git_ok(d, &["config", "core.autocrlf", "true"]);
+            write(d, ".git/info/attributes", attributes);
+        };
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(
+                &format!("attributes {}", attributes.trim().replace(' ', "_").replace('*', "x")),
+                &setup,
+                "a.txt",
+                side,
+            );
+        }
+    }
+}

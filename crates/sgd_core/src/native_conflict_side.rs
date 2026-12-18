@@ -70,6 +70,10 @@ pub(crate) fn take(
     // holds a CRLF copy of it, and in a conflict that copy is stage 2 (ours): the staged content is then the file's own
     // bytes (libgit2 would still normalize them, as it reads stage 0 only)
     let keeps_crlf = ours_copy_has_crlf(&txn.repo, conflict.our.as_ref()) && converts_automatically(&txn.repo, path);
+    // the entry `git add` takes the mode of a file from when the platform cannot say (`core.filemode`,
+    // `core.symlinks`): stage 2, else 1, else 3 (a conflicted path has no stage 0)
+    let reference_mode =
+        conflict.our.as_ref().or(conflict.ancestor.as_ref()).or(conflict.their.as_ref()).map(|e| e.mode);
     // the side's entry: stage 2 for ours, 3 for theirs; None when that side deleted the path
     let chosen: Option<IndexEntry> = if side == ConflictSide::Ours { conflict.our } else { conflict.their };
     if let Some(entry) = &chosen
@@ -178,7 +182,13 @@ pub(crate) fn take(
                     txn.index.add(&entry).map_err(|e| e.message().to_string())?;
                 }
             }
-            if txn.index.get_path(Path::new(path), 0).is_none() {
+            if let Some(mut entry) = txn.index.get_path(Path::new(path), 0) {
+                let wanted = mode_like_git(&txn.repo, reference_mode, entry.mode);
+                if wanted != entry.mode {
+                    entry.mode = wanted;
+                    txn.index.add(&entry).map_err(|e| e.message().to_string())?;
+                }
+            } else {
                 return Err("the file was written but the index has no entry for it".to_string());
             }
         }
@@ -205,18 +215,51 @@ fn ours_copy_has_crlf(repo: &git2::Repository, ours: Option<&IndexEntry>) -> boo
     content.windows(2).any(|pair| pair == b"\r\n") && !content.contains(&0) && !lone_cr
 }
 
-/// Whether a file is converted only "automatically" (`text=auto`, or no `text` attribute with `core.autocrlf` true or
-/// input), the case in which an index copy with a CRLF stops the conversion on its way in.
+/// Git's `ce_mode_from_stat` for a regular file: with `core.symlinks` off it stays a link where the entry it replaces is
+/// one, and with `core.filemode` off it takes the entry's mode (100644 where there is none).
+fn mode_like_git(repo: &git2::Repository, reference: Option<u32>, from_disk: u32) -> u32 {
+    use crate::native_write::index_txn::Settings;
+    const LINK: u32 = 0o120000;
+    let regular = |mode: u32| mode == 0o100644 || mode == 0o100755;
+    let settings = Settings::read(repo);
+    if !settings.symlinks && regular(from_disk) && reference == Some(LINK) {
+        return LINK;
+    }
+    if !settings.filemode && regular(from_disk) {
+        return match reference {
+            Some(mode) if regular(mode) => mode,
+            _ => 0o100644,
+        };
+    }
+    from_disk
+}
+
+/// Whether a file is converted only "automatically" (convert.c `convert_attrs`: `text=auto`, or no `text` or `crlf`
+/// attribute and no `eol`, with `core.autocrlf` true or input), the case in which an index copy with a CRLF stops the
+/// conversion on its way in. `eol=lf|crlf` or the legacy `crlf` attribute make a file plain text, which is always
+/// converted.
 fn converts_automatically(repo: &git2::Repository, path: &str) -> bool {
-    let value = repo.get_attr(Path::new(path), "text", git2::AttrCheckFlags::FILE_THEN_INDEX).ok().flatten();
-    match git2::AttrValue::from_string(value) {
-        git2::AttrValue::String(text) => text.eq_ignore_ascii_case("auto"),
-        git2::AttrValue::Unspecified => repo
+    let attribute = |name: &str| {
+        let value = repo.get_attr(Path::new(path), name, git2::AttrCheckFlags::FILE_THEN_INDEX).ok().flatten();
+        match git2::AttrValue::from_string(value) {
+            git2::AttrValue::String(text) => Some(text.to_ascii_lowercase()),
+            git2::AttrValue::True => Some("set".to_string()),
+            git2::AttrValue::False => Some("unset".to_string()),
+            _ => None,
+        }
+    };
+    // `text`, else the legacy `crlf`
+    let said = attribute("text").or_else(|| attribute("crlf"));
+    let eol = attribute("eol").filter(|value| value == "lf" || value == "crlf");
+    match said.as_deref() {
+        Some("auto") => true,
+        Some(_) => false,
+        None if eol.is_some() => false,
+        None => repo
             .config()
             .ok()
             .and_then(|config| config.get_string("core.autocrlf").ok())
             .is_some_and(|value| value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("input")),
-        _ => false,
     }
 }
 

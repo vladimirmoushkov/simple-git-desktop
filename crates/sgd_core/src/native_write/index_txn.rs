@@ -708,10 +708,7 @@ fn warm_up(workdir: &Path, entries: &[IndexEntry]) {
         for _ in 0..threads {
             scope.spawn(|| {
                 let mut buffer = vec![0u8; 64 * 1024];
-                loop {
-                    let Some(entry) = entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
-                        break;
-                    };
+                while let Some(entry) = entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     let path = workdir.join(String::from_utf8_lossy(&entry.path).as_ref());
                     if let Some((Some(mut file), meta)) = open_itself(&path)
                         && meta.is_file()

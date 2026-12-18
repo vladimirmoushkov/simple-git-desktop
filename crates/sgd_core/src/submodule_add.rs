@@ -280,6 +280,18 @@ mod config_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The file's text. The section's removal replaces the file by renaming one over it, and a read in that moment can find
+    /// it missing (on Windows, a rename over a file is not one step for a reader): the reader tries again.
+    fn read_again(path: &std::path::Path) -> String {
+        for _ in 0..2000 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return text;
+            }
+            std::thread::yield_now();
+        }
+        std::fs::read_to_string(path).unwrap()
+    }
+
     /// Git rewrites the file under `config.lock`, reading it after it took the lock. A writer that commits while the
     /// header is being removed must not lose its setting (a read before the lock could return the older text and write it
     /// over the writer's). The two run against each other many times; every setting the writer committed must be there.
@@ -299,7 +311,7 @@ mod config_tests {
                             Err(_) => std::thread::yield_now(),
                         }
                     };
-                    let mut text = std::fs::read_to_string(&config).unwrap();
+                    let mut text = read_again(&config);
                     text.push_str(&format!("[extra \"{index}\"]\n\tkey = {index}\n"));
                     std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
                     drop(file);
@@ -313,7 +325,7 @@ mod config_tests {
             // put the header back (under the lock, as the writer does) so that there is something to remove again
             let lock = root.join("config.lock");
             if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-                let mut text = std::fs::read_to_string(&config).unwrap();
+                let mut text = read_again(&config);
                 if !text.contains("[submodule \"libs\"]") {
                     text.insert_str(0, "[submodule \"libs\"]\n");
                 }

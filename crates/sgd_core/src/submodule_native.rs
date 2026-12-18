@@ -74,6 +74,34 @@ fn failed(mut failures: Vec<anyhow::Error>) -> Result<()> {
     }
 }
 
+/// What an error of the submodules inside `path` says in the words of the repository above: every `submodule path 'x'`
+/// is `path/x`, and a last line says that the update could not recurse into `path` (Git's `Failed to recurse into
+/// submodule path`). A cancellation, a refusal of the engine and an error of a hook go on as they are.
+fn recursing_from(error: anyhow::Error, path: &str) -> anyhow::Error {
+    if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
+        return error;
+    }
+    let Some(git) = error.downcast_ref::<crate::process::GitError>() else { return error };
+    let code = git.exit_code;
+    if crate::native_write::hook_failed(&error).is_some() {
+        let said = format!("fatal: Failed to recurse into submodule path '{path}'");
+        return error.context(crate::process::GitError { message: said, exit_code: code });
+    }
+    const MARK: &str = "submodule path '";
+    let mut out = String::new();
+    let mut rest = git.message.as_str();
+    while let Some(at) = rest.find(MARK) {
+        let (before, after) = rest.split_at(at + MARK.len());
+        out.push_str(before);
+        out.push_str(path);
+        out.push('/');
+        rest = after;
+    }
+    out.push_str(rest);
+    out.push_str(&format!("\nfatal: Failed to recurse into submodule path '{path}'"));
+    git_error(out, code)
+}
+
 /// A gitlink of the index.
 struct Link {
     path: String,
@@ -401,13 +429,24 @@ impl Git {
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
-        let modules = Self::modules_of(location)?;
         let (links, all) = Self::index_links(&repo)?;
         let selected = Self::select(links, &all, paths)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
         let target_tree = match moving {
             Moving::To(commit) => repo.find_commit(commit).and_then(|commit| commit.tree()).ok(),
             _ => None,
+        };
+        // what the update will read is the `.gitmodules` of the commit this repository is at when it gets to them: for a
+        // repository that is going to another commit, that commit's (its update settings can differ from the ones here)
+        let modules = match &target_tree {
+            Some(tree) => match tree.get_path(Path::new(".gitmodules")) {
+                Ok(found) => match repo.find_blob(found.id()) {
+                    Ok(blob) => Modules::read_text(blob.content())?,
+                    Err(_) => Self::modules_of(location)?,
+                },
+                Err(_) => Modules::default(),
+            },
+            None => Self::modules_of(location)?,
         };
         for link in selected {
             let Some(entry) = modules.by_path(&link.path) else { continue };
@@ -435,17 +474,29 @@ impl Git {
             let head = Self::head_of(&folder)?;
             // populated: at another commit it is checked out there, which is `git checkout`; the other strategies would
             // rebase or merge, which this engine does not do
-            if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge))
-                && recorded.is_none_or(|at| head != Some(at))
-            {
-                return Err(unsupported(
-                    "update submodules",
-                    format!(
-                        "the submodule '{}' is not at the recorded commit and its update setting rebases or merges, \
-                         which this engine does not do",
-                        link.path
-                    ),
-                ));
+            if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge)) {
+                if recorded.is_none() {
+                    return Err(unsupported(
+                        "update submodules",
+                        format!(
+                            "the submodule '{}' has an update setting that rebases or merges, and the commit that its \
+                             repository moves to is not fetched yet, so it cannot be told whether the submodule is at \
+                             the recorded commit (it is left alone there, and rebased or merged elsewhere, which this \
+                             engine does not do). Fetch first, then update; nothing was changed",
+                            link.path
+                        ),
+                    ));
+                }
+                if recorded.is_some_and(|at| head != Some(at)) {
+                    return Err(unsupported(
+                        "update submodules",
+                        format!(
+                            "the submodule '{}' is not at the recorded commit and its update setting rebases or merges, \
+                             which this engine does not do",
+                            link.path
+                        ),
+                    ));
+                }
             }
             let nested = self.open_submodule(&folder)?;
             let nested_moving = match recorded {
@@ -556,7 +607,7 @@ impl Git {
                 Err(error) => return Err(created.undo_after(error)),
             }
         };
-        self.update_in(&nested_location, &[], call)
+        self.update_in(&nested_location, &[], call).map_err(|error| recursing_from(error, &link.path))
     }
 
     /// `git checkout -q <commit>` in the populated submodule, after a fetch when it does not have the commit (Git's
@@ -583,7 +634,13 @@ impl Git {
                 if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
                     return error;
                 }
-                git_error(format!("{error:#}\nfatal: Unable to checkout '{commit}' in submodule path '{path}'"), 1)
+                let said = format!("fatal: Unable to checkout '{commit}' in submodule path '{path}'");
+                // Git's checkout dies (128) when a hook refuses the move of HEAD, and the update stops there; the error
+                // stays what it was underneath, so a caller can still tell it is the hook
+                if crate::native_write::hook_failed(&error).is_some() {
+                    return error.context(crate::process::GitError { message: said, exit_code: 128 });
+                }
+                git_error(format!("{error:#}\n{said}"), 1)
             })
     }
 

@@ -265,6 +265,17 @@ impl Modules {
         Ok(modules)
     }
 
+    /// Reads the text of a `.gitmodules` that is in a commit (not in the working folder). libgit2 reads a configuration
+    /// from a file only, so the text goes to a file of its own in the temporary folder for the time of the read.
+    pub(crate) fn read_text(text: &[u8]) -> Result<Modules> {
+        let file = std::env::temp_dir().join(format!("sgd-gitmodules-{}", crate::revisions::unique_name()));
+        std::fs::write(&file, text)
+            .map_err(|error| git_error(format!("fatal: unable to read .gitmodules: {error}"), 128))?;
+        let read = Modules::read(&file);
+        let _ = std::fs::remove_file(&file);
+        read
+    }
+
     /// The section that declares `path` (Git's `submodule_from_path`).
     pub(crate) fn by_path(&self, path: &str) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.path.as_deref() == Some(path))

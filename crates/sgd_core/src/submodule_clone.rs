@@ -339,8 +339,19 @@ impl Git {
                 created
                     .create_dirs(&parent)
                     .map_err(|error| io("could not create the folder for the repository", error))?;
-                let stage = parent.join(format!(".sgd-{}", crate::revisions::unique_name()));
-                std::fs::create_dir(&stage).map_err(|error| io("could not prepare a clone", error))?;
+                // a short name: the clone lives at `<stage>/.git/` and a submodule of a submodule of a submodule sits deep
+                // in a long path, where every character counts
+                let stage = {
+                    let mut tries = 0;
+                    loop {
+                        let stage = parent.join(stage_name());
+                        match std::fs::create_dir(&stage) {
+                            Ok(()) => break stage,
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 20 => tries += 1,
+                            Err(error) => return Err(io("could not prepare a clone", error)),
+                        }
+                    }
+                };
                 stage_dir = Some(stage.clone());
                 self.clone_to_stage(
                     place.url,
@@ -601,5 +612,26 @@ mod tests {
         for fine in [".gitignore", ".github", "git", "gitx", "a.git"] {
             assert!(!is_dot_git_variant(fine), "{fine}");
         }
+    }
+}
+
+/// The name of the folder a submodule's clone is made in before it is moved into place. It is short on purpose: the clone's
+/// files sit at `<name>/.git/...`, and a submodule of a submodule of a submodule is deep in a path that is long already.
+fn stage_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(".s{:x}-{:x}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod stage_name_tests {
+    use super::stage_name;
+
+    #[test]
+    fn the_staging_folder_name_is_short_and_new_every_time() {
+        let (first, second) = (stage_name(), stage_name());
+        assert_ne!(first, second);
+        // it was `.sgd-` and 24 hexadecimal digits (29 characters)
+        assert!(first.len() <= 16, "{first}");
     }
 }

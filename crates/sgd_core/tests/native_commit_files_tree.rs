@@ -495,3 +495,25 @@ fn a_missing_object_is_named_and_is_not_blamed_on_renames() {
     assert!(text.contains(&tree), "the missing object is named: {text}");
     assert!(!text.contains("renames"), "{text}");
 }
+
+/// H8: a blob that rename detection needs and that is missing is named, as a tree is, and is not blamed on renames.
+#[test]
+fn a_missing_blob_of_a_rename_candidate_is_named() {
+    let sb = Sandbox::new("cft_missing_blob");
+    let dir = repository(&sb, "repo");
+    write(&dir, "old.txt", "a text long enough to be a rename source\nline two\nline three\nline four\nline five\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "first"]);
+    // the same text with one line changed under another name: a rename candidate that has to be read
+    git_ok(&dir, &["mv", "old.txt", "new.txt"]);
+    write(&dir, "new.txt", "a text long enough to be a rename source\nline two\nline three\nline four\nline 5\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0 + 60, &["commit", "-q", "-m", "second"]);
+    let head = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    let blob = git_ok(&dir, &["rev-parse", "HEAD:new.txt"]).trim().to_string();
+    remove_object(&dir.join(".git/objects").join(&blob[..2]).join(&blob[2..]));
+    let error = native().commit_files(&location(&dir), &head, None).expect_err("a blob is missing");
+    let text = error.to_string();
+    assert!(text.contains(&blob), "the missing object is named: {text}");
+    assert!(!text.contains("renames"), "{text}");
+}

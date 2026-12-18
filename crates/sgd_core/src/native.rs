@@ -2293,8 +2293,20 @@ pub(crate) fn try_list_commit_files(
             sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
         let to: Vec<Candidate> =
             targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
-        let mut read = blob_reader(repo);
-        let Ok(pairs) = pair_renames(&from, &to, 500, &mut read) else { return declined };
+        // a blob that cannot be read is named; one that is too large is only left out of the pairing
+        let mut missing: Option<String> = None;
+        let mut read = |id: Oid| match repo.find_blob(id) {
+            Ok(blob) => (blob.size() <= RENAME_FILE_LIMIT).then(|| blob.content().to_vec()),
+            Err(error) => {
+                missing.get_or_insert_with(|| format!("the blob {id} could not be read: {}", error.message()));
+                None
+            }
+        };
+        let paired = pair_renames(&from, &to, 500, &mut read);
+        if let Some(message) = missing {
+            return Err(message);
+        }
+        let Ok(pairs) = paired else { return declined };
         for pair in pairs {
             renamed.insert(targets[pair.target].0, sources[pair.source].0);
             paired_sources.insert(sources[pair.source].0);

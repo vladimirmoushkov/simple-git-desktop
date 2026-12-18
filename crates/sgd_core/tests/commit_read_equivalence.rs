@@ -249,12 +249,8 @@ fn syntax_sources_match_cat_file_for_every_kind_and_side() {
     run(&repo, &["checkout", "--quiet", "main"]);
     sandbox.write(&repo, "conflict.txt", "main\n");
     sandbox.commit(&repo, "main side");
-    let merge = std::process::Command::new(common::git_executable())
-        .current_dir(&repo)
-        .args(["merge", "--quiet", "other"])
-        .env("LC_ALL", "C")
-        .output()
-        .unwrap();
+    let merge =
+        common::command().current_dir(&repo).args(["merge", "--quiet", "other"]).env("LC_ALL", "C").output().unwrap();
     assert!(!merge.status.success(), "the merge conflicts");
     compare_all();
 }

@@ -175,7 +175,7 @@ fn d5_an_index_path_that_is_not_text_is_refused_for_that_file_only() {
     // `update-index --index-info` reads the path as bytes, so a name no text holds can be put into the index.
     let mut line = format!("100644 {id}\t").into_bytes();
     line.extend_from_slice(b"odd-\xe9-name.txt\n");
-    let mut child = std::process::Command::new(common::git_executable())
+    let mut child = common::command()
         .current_dir(&path)
         .args(["update-index", "--add", "--index-info"])
         .stdin(std::process::Stdio::piped())

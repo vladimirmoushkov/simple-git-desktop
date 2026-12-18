@@ -14,7 +14,7 @@ use sgd_core::{
     Cancel, DiffKind, DiffRequest, Git, PatchLine, ReadOptions, ReadRoute, RepositoryLocation, unsupported,
 };
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 struct World {
     _sandbox: Sandbox,
@@ -78,7 +78,7 @@ fn text(n: usize) -> String {
 }
 
 fn git_allow_failure(directory: &Path, args: &[&str]) {
-    let status = Command::new(common::git_executable())
+    let status = common::command()
         .current_dir(directory)
         .args(args)
         .env("LC_ALL", "C")

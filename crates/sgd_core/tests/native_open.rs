@@ -28,7 +28,7 @@ struct Answer {
 
 /// What `git rev-parse` says from `directory`, or None when Git fails.
 fn oracle(environment: &[(&str, &str)], directory: &Path) -> Option<Answer> {
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .current_dir(directory)
         .args([
             "rev-parse",
@@ -187,7 +187,7 @@ fn another_object_format_is_unsupported_not_guessed() {
     let sandbox = Sandbox::new("open_sha256");
     let repo = sandbox.path(&["repo"]);
     std::fs::create_dir_all(&repo).unwrap();
-    let made = std::process::Command::new(common::git_executable())
+    let made = common::command()
         .current_dir(&repo)
         .args(["init", "--quiet", "--object-format=sha256"])
         .status()

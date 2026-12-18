@@ -43,7 +43,7 @@ fn big(seed: u8, length: usize) -> Vec<u8> {
 }
 
 fn lfs_repository(sandbox: &Sandbox) -> PathBuf {
-    let version = std::process::Command::new(common::git_executable()).args(["lfs", "version"]).output();
+    let version = common::command().args(["lfs", "version"]).output();
     assert!(version.is_ok_and(|out| out.status.success()), "git-lfs is needed on the PATH for these tests");
     let path = sandbox.init("repo");
     for (key, value) in [
@@ -175,7 +175,7 @@ fn concurrent_status_reads_of_one_checkout_all_answer_as_git_does() {
 #[test]
 fn quoted_patterns_notes_and_negations_in_attribute_files_are_read_as_git_reads_them() {
     let sandbox = Sandbox::new("g2_lfs_attr_lines");
-    let version = std::process::Command::new(common::git_executable()).args(["lfs", "version"]).output();
+    let version = common::command().args(["lfs", "version"]).output();
     assert!(version.is_ok_and(|out| out.status.success()), "git-lfs is needed on the PATH for these tests");
     let path = sandbox.init("repo");
     for (key, value) in [

@@ -8,12 +8,12 @@ mod common;
 use common::{Sandbox, git_executable, run};
 use sgd_core::{DiffKind, DiffRequest, Git, LinePick, PatchLine, PatchLineKind, PickedLine, RepositoryLocation};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Runs the test's Git with bytes on standard input and returns its exit code, output and error.
 fn run_bytes(directory: &Path, input: Option<&[u8]>, args: &[&str]) -> (i32, Vec<u8>, String) {
     use std::io::Write;
-    let mut command = Command::new(git_executable());
+    let mut command = common::command();
     command.current_dir(directory).args(args).env("LC_ALL", "C");
     command
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })

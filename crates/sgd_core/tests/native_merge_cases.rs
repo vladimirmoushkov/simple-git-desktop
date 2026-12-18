@@ -11,7 +11,6 @@ mod support;
 use sgd_core::native_write::merge_compute::{Computed, compute};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 use support::*;
 
 enum Oracle {
@@ -21,7 +20,7 @@ enum Oracle {
 }
 
 fn run_oracle(dir: &Path, ours: &str, theirs: &str) -> Oracle {
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command
         .current_dir(dir)
         .args(["merge-tree", "--write-tree", "-z", "--no-messages", ours, theirs])

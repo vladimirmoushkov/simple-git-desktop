@@ -287,7 +287,7 @@ fn refused(name: &str, module_name: &str, url: &str, update: Option<&str>, git_r
     let before = std::fs::read(ours.join(".git").join("config")).unwrap();
     if git_refuses {
         write_gitmodules(&oracle, module_name, url, update);
-        let status = std::process::Command::new(common::git_executable())
+        let status = common::command()
             .current_dir(&oracle)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--quiet", "--", "libs/lib"])

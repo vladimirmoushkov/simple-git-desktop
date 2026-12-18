@@ -490,7 +490,7 @@ fn lfs_attributes_are_detectable() {
 
 /// `git hash-object -w --stdin` for exact bytes.
 fn hash_blob(d: &Path, bytes: &[u8]) -> String {
-    let mut child = std::process::Command::new(crate::common::git_executable());
+    let mut child = crate::common::command();
     child
         .current_dir(d)
         .args(["hash-object", "-w", "--stdin"])

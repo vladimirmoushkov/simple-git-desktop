@@ -15,7 +15,7 @@ use sgd_core::Cancel;
 use sgd_core::native_write::switch_branch;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use support::*;
 
@@ -78,7 +78,7 @@ fn build(dir: &Path, files: usize, sizes: &[usize]) {
         commit(&mut stream, &format!("refs/heads/b{size}"), base_commit + 1 + at, Some(base_commit), &ids);
     }
     stream.extend_from_slice(b"done\n");
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(dir).args(["fast-import", "--quiet", "--done"]).stdin(Stdio::piped());
     for (name, value) in base_variables() {
         command.env(name, value);

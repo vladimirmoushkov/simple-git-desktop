@@ -8,7 +8,7 @@ mod common;
 use common::Sandbox;
 use sgd_core::{Git, GitCommitRange, GitSyncTips, ReadOptions, ReadRoute};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 fn core(native: bool) -> Git {
@@ -40,7 +40,7 @@ fn rows(range: &GitCommitRange) -> Vec<(String, String, String)> {
 
 /// `git rev-parse --verify --quiet name`, None when Git does not resolve it.
 fn rev_parse(repo: &Path, name: &str) -> Option<String> {
-    let output = Command::new(common::git_executable())
+    let output = common::command()
         .current_dir(repo)
         .args(["rev-parse", "--verify", "--quiet", name])
         .env("LC_ALL", "C")

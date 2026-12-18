@@ -11,8 +11,7 @@ use sgd_core::{Git, RepositoryLocation, unsupported};
 use std::path::{Path, PathBuf};
 
 fn native() -> Git {
-    common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 fn same(left: &Path, right: &Path) -> bool {
@@ -22,7 +21,7 @@ fn same(left: &Path, right: &Path) -> bool {
 
 /// `git rev-parse` from `directory`: common dir, git dir, bare, inside the working tree, top level.
 fn oracle(environment: &[(&str, &str)], directory: &Path) -> Option<Vec<String>> {
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .current_dir(directory)
         .args([
             "rev-parse",
@@ -183,7 +182,7 @@ fn a_ceiling_folder_stops_the_search_for_a_submodule_as_it_does_for_git() {
     let (_root, module) = superproject(&sandbox);
     let below = module.join("src");
     let ceiling = module.to_str().unwrap().to_string();
-    let git = Git::native([("GIT_CEILING_DIRECTORIES".to_string(), ceiling.clone())]);
+    let git = common::native([("GIT_CEILING_DIRECTORIES".to_string(), ceiling.clone())]);
     // Git must not climb into the ceiling folder itself: from below it nothing is found.
     assert!(oracle(&[("GIT_CEILING_DIRECTORIES", &ceiling)], &below).is_none());
     let error = git.open(&below).unwrap_err();
@@ -192,7 +191,7 @@ fn a_ceiling_folder_stops_the_search_for_a_submodule_as_it_does_for_git() {
     let expected = oracle(&[("GIT_CEILING_DIRECTORIES", &ceiling)], &module).expect("Git opens the folder");
     assert_same_as_git(&git.open(&module).unwrap(), &expected, "the folder at its ceiling");
     let above = sandbox.root.to_str().unwrap().to_string();
-    let git = Git::native([("GIT_CEILING_DIRECTORIES".to_string(), above.clone())]);
+    let git = common::native([("GIT_CEILING_DIRECTORIES".to_string(), above.clone())]);
     let expected = oracle(&[("GIT_CEILING_DIRECTORIES", &above)], &below).expect("Git finds it");
     assert_same_as_git(&git.open(&below).unwrap(), &expected, "a ceiling above");
 }

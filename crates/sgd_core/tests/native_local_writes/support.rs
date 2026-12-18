@@ -4,7 +4,7 @@
 use sgd_core::{Git, RepositoryLocation};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -89,7 +89,7 @@ impl Out {
 }
 
 pub fn git_try_env(dir: &Path, env: &[(String, String)], args: &[&str]) -> Out {
-    let mut command = Command::new(super::common::git_executable());
+    let mut command = super::common::command();
     command
         .current_dir(dir)
         .args(args)

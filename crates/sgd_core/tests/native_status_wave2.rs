@@ -27,7 +27,7 @@ fn describe(status: &RepositoryStatus) -> String {
 
 /// Git, with a failure allowed (a conflicting merge exits 1).
 fn attempt(directory: &Path, args: &[&str]) -> bool {
-    std::process::Command::new(common::git_executable())
+    common::command()
         .current_dir(directory)
         .args(args)
         .env("LC_ALL", "C")

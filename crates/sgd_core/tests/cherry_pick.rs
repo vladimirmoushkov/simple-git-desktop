@@ -9,7 +9,7 @@ use common::Sandbox;
 use sgd_core::{Cancel, CherryPickOptions, CherryPickStop, GitError, RepositoryLocation};
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn open(repo: &Path) -> (sgd_core::Git, RepositoryLocation) {
     let git = common::git();
@@ -35,7 +35,7 @@ fn read(path: &Path) -> String {
 
 /// Runs Git and reports whether it failed (`common::run` panics on failure; a conflict is the expected outcome here).
 fn fails(repo: &Path, args: &[&str]) -> bool {
-    let status = Command::new(common::git_executable())
+    let status = common::command()
         .current_dir(repo)
         .args(args)
         .env("LC_ALL", "C")

@@ -10,7 +10,6 @@ mod common;
 use common::{Sandbox, run};
 use sgd_core::{Cancel, Git};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn engine() -> Git {
     common::git_executable();
@@ -35,7 +34,7 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 fn try_git(directory: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(common::git_executable())
+    let output = common::command()
         .current_dir(directory)
         .args(args)
         .env("LC_ALL", "C")

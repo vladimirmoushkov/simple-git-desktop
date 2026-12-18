@@ -106,13 +106,37 @@ pub fn git_executable() -> PathBuf {
 /// itself): the same private configuration as [`run`] gives every Git it starts (no system file, no `GIT_CONFIG_GLOBAL`
 /// of the person who runs the tests), `LC_ALL=C`, no optional locks. Never `Command::new(git_executable())`: that reads
 /// the machine's system configuration (Git for Windows: `core.autocrlf=true`, the hooks of Git LFS).
+///
+/// The folder rule of [`run`] holds here as far as a command can hold it before its folder is known: it starts in the
+/// tests' temporary root (never in the checkout the tests run from, whose repository a Git with no folder of its own
+/// would otherwise use). A test that sets another `current_dir` names a folder inside the temporary folder;
+/// [`command_in`] checks that, and keeps Git's search from climbing above it (`GIT_CEILING_DIRECTORIES`). `command`
+/// itself leaves the environment alone beyond the configuration: a test that compares what a hook sees needs it equal.
 pub fn command() -> Command {
     let mut command = Command::new(&environment().git);
     command
+        .current_dir(&environment().root)
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", if SYSTEM_CONFIG.load(Ordering::Relaxed) { "0" } else { "1" })
         .env_remove("GIT_CONFIG_GLOBAL");
+    command
+}
+
+/// [`command`] for `args` in `directory`, refused before Git is started unless `directory` is absolute and inside the
+/// temporary folder (the same check as [`run`]'s).
+pub fn command_in(directory: &Path, args: &[&str]) -> Command {
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    assert!(
+        guard_allows(directory, args, &temp),
+        "refusing to run Git outside the temporary folder: {}",
+        directory.display()
+    );
+    let mut command = command();
+    command.current_dir(directory).args(args);
+    if let Some(above) = temp.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", above);
+    }
     command
 }
 

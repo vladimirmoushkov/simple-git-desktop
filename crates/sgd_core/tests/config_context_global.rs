@@ -28,7 +28,7 @@ fn a_global_file_with_any_name_is_read_in_place_of_the_home_files() {
     let author = git.configured_author(Some(&location)).expect("author");
     // The oracle, with the same two variables for its one process.
     let oracle = |key: &str| {
-        let output = std::process::Command::new(common::git_executable())
+        let output = common::command()
             .current_dir(&repo)
             .env("GIT_CONFIG_GLOBAL", &file)
             .env("GIT_CONFIG_NOSYSTEM", "1")

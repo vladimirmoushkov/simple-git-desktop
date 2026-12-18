@@ -17,8 +17,7 @@ use std::sync::Mutex;
 static FILES: Mutex<()> = Mutex::new(());
 
 fn native() -> Git {
-    common::git_executable();
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 fn home() -> PathBuf {
@@ -69,7 +68,7 @@ impl Drop for GlobalFiles {
 
 /// `(value, scope)` of `key` as Git reads it in `directory` (None: unset). `--show-scope` gives the scope word.
 fn git_value(directory: &Path, key: &str, global_only: bool) -> Option<(String, String)> {
-    let mut command = std::process::Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(directory).arg("config");
     if global_only {
         // `--global` alone ignores `include` directives; the app's global read follows them.

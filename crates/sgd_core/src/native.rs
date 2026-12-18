@@ -517,6 +517,29 @@ pub(crate) fn config_has(config: &git2::Config, key: &str) -> bool {
     config.get_entry(key).is_ok()
 }
 
+/// `extensions.worktreeConfig`, `core.bare` and `core.worktree` are read by Git's setup from the repository's own
+/// `config` file alone, without following `[include]`; libgit2's local level follows it. A value one of them has
+/// through an include is a setting Git does not see (it would give the wrong commit author through `config.worktree`, a
+/// linked worktree "that must be run in a work tree", a checkout read as bare), so it declines by name.
+fn setup_setting_through_include(config: &git2::Config) -> Option<Decline> {
+    let mut entries = config.entries(Some("^(extensions\\.worktreeconfig|core\\.bare|core\\.worktree)$")).ok()?;
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else {
+            return Some(Decline::new(
+                "a repository setting cannot be read where Git reads it, which is not supported yet",
+            ));
+        };
+        if entry.level() == git2::ConfigLevel::Local && entry.include_depth() > 0 {
+            return Some(Decline::new(
+                "extensions.worktreeConfig, core.bare or core.worktree is set through an [include] in the repository's \
+                 configuration, which Git does not read for them and libgit2 does, so the repository's setup is not \
+                 read yet",
+            ));
+        }
+    }
+    None
+}
+
 /// Why a configuration cannot be trusted: libgit2 1.9.7 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
 /// `onbranch:` only. A `hasconfig:remote.*.url:` include is silently not followed, where Git follows it when one of
 /// the configured remote URLs matches its pattern, so a value it brings (a work e-mail address, a filter) would
@@ -524,6 +547,9 @@ pub(crate) fn config_has(config: &git2::Config, key: &str) -> bool {
 /// one that matches, or that is not a form this evaluates, declines. Any scope counts: the scan reads the merged
 /// configuration.
 pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
+    if let Some(decline) = setup_setting_through_include(config) {
+        return Some(decline);
+    }
     let declined = || {
         Some(Decline::new(
             "a configuration file has includeIf \"hasconfig:\" that applies here, which Simple Git Desktop does not follow yet",

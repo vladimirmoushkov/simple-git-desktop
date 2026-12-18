@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use support::*;
 
 fn oracle() -> Git {
-    let git = Git::with_environment(PathBuf::from("git"), base_variables());
+    let git = Git::with_environment(common::git_executable(), base_variables());
     git.set_read_options(ReadOptions {
         history: ReadRoute::Command,
         commit_files: ReadRoute::Command,

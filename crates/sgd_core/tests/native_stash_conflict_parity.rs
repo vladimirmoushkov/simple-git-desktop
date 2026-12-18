@@ -32,7 +32,7 @@ struct Sides {
 fn oracle(time: i64) -> Git {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    Git::with_environment(PathBuf::from("git"), variables)
+    Git::with_environment(common::git_executable(), variables)
 }
 
 fn fixture(dir: &Path) {

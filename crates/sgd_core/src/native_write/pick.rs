@@ -220,7 +220,7 @@ impl<'a> Run<'a> {
                     "\nhint: After resolving the conflicts, mark them with\nhint: \"git add/rm <pathspec>\", then run\n\
                      hint: \"git cherry-pick --continue\".\nhint: You can instead skip this commit with \"git cherry-pick --skip\".\n\
                      hint: To abort and get back to the state before \"git cherry-pick\",\nhint: run \"git cherry-pick --abort\".\n\
-                     hint: Disable this message with \"git config advice.mergeConflict false\"",
+                     hint: Disable this message with \"git config set advice.mergeConflict false\"",
                 );
             }
             if !worked.report.is_empty() {

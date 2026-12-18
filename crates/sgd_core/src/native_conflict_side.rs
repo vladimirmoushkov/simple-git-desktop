@@ -20,7 +20,10 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::{ConflictSide, RepositoryLocation};
+use crate::native_patch::attributes::ReadOrder;
+use crate::native_patch::convert::{Converter, Crlf};
 use crate::native_write::checkout_guards::Change;
+use crate::native_write::guards::{self, FilterCheck, IndexView};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
 use crate::native_write::worktree_writer;
@@ -36,6 +39,7 @@ const WORDING: Wording = Wording {
     keep_advice: "",
     move_advice: "",
     during: "the conflict was being resolved",
+    working_file_attributes_first: true,
     ..Wording::SWITCH
 };
 const GITLINK: u32 = 0o160000;
@@ -69,7 +73,8 @@ pub(crate) fn take(
     // Git's `git add` leaves the line endings of an automatically converted file as they are when the index already
     // holds a CRLF copy of it, and in a conflict that copy is stage 2 (ours): the staged content is then the file's own
     // bytes (libgit2 would still normalize them, as it reads stage 0 only)
-    let keeps_crlf = ours_copy_has_crlf(&txn.repo, conflict.our.as_ref()) && converts_automatically(&txn.repo, path);
+    let keeps_crlf = ours_copy_has_crlf(&txn.repo, conflict.our.as_ref())
+        && converts_automatically(git, &txn.repo, &txn.index, path)?;
     // the entry `git add` takes the mode of a file from when the platform cannot say (`core.filemode`,
     // `core.symlinks`): stage 2, else 1, else 3 (a conflicted path has no stage 0)
     let reference_mode =
@@ -234,32 +239,23 @@ fn mode_like_git(repo: &git2::Repository, reference: Option<u32>, from_disk: u32
     from_disk
 }
 
-/// Whether a file is converted only "automatically" (convert.c `convert_attrs`: `text=auto`, or no `text` or `crlf`
-/// attribute and no `eol`, with `core.autocrlf` true or input), the case in which an index copy with a CRLF stops the
-/// conversion on its way in. `eol=lf|crlf` or the legacy `crlf` attribute make a file plain text, which is always
-/// converted.
-fn converts_automatically(repo: &git2::Repository, path: &str) -> bool {
-    let attribute = |name: &str| {
-        let value = repo.get_attr(Path::new(path), name, git2::AttrCheckFlags::FILE_THEN_INDEX).ok().flatten();
-        match git2::AttrValue::from_string(value) {
-            git2::AttrValue::String(text) => Some(text.to_ascii_lowercase()),
-            git2::AttrValue::True => Some("set".to_string()),
-            git2::AttrValue::False => Some("unset".to_string()),
-            _ => None,
+/// Whether a file is converted only "automatically" (convert.c `convert_attrs` settled on one of the `auto` kinds:
+/// `text=auto`, or no `text`, `crlf` or `eol` and `core.autocrlf` true or input), the case in which an index copy with
+/// a CRLF stops the conversion on its way in. The decision is the shared converter's, from the attributes read as `git
+/// add` reads them (the working file's `.gitattributes`, then the index's).
+fn converts_automatically(git: &Git, repo: &git2::Repository, index: &Index, path: &str) -> Result<bool> {
+    let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| native_write::fatal(&e))?;
+    let converter = Converter::from_config(&config).map_err(|why| unsupported_error(OP.to_string(), why))?;
+    let check = FilterCheck::new(git, repo, OP, ReadOrder::FileThenIndex)?;
+    let resolved =
+        check.resolve(path, &IndexView::new(repo, index)).map_err(|decline| guards::undecided(OP, &decline))?;
+    match converter.plan(&resolved) {
+        Ok(plan) => Ok(matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf)),
+        // a filter or an encoding applies: Git runs it, and this engine does not
+        Err(_) => {
+            guards::refuse_named(OP, &[path.to_string()])?;
+            Ok(false)
         }
-    };
-    // `text`, else the legacy `crlf`
-    let said = attribute("text").or_else(|| attribute("crlf"));
-    let eol = attribute("eol").filter(|value| value == "lf" || value == "crlf");
-    match said.as_deref() {
-        Some("auto") => true,
-        Some(_) => false,
-        None if eol.is_some() => false,
-        None => repo
-            .config()
-            .ok()
-            .and_then(|config| config.get_string("core.autocrlf").ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("input")),
     }
 }
 

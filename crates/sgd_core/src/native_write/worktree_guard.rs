@@ -86,6 +86,10 @@ pub struct Wording {
     /// (`fatal: '<folder>' contains modified or untracked files, use --force to delete it`), as `git worktree remove`
     /// says it, not Git's lists of files.
     pub whole_folder: bool,
+    /// Which `.gitattributes` decides how a file is written. A branch switch reads the index's copy first (the one
+    /// the move builds: `GIT_ATTR_CHECKOUT`); `git checkout --ours|--theirs -- <path>` reads the working file's copy
+    /// first, as `git add` does (`false`: the switch's way, `true`: the working file's).
+    pub working_file_attributes_first: bool,
 }
 
 impl Wording {
@@ -95,6 +99,7 @@ impl Wording {
         move_advice: "Please move or remove them before you switch branches.",
         during: "the branch was being switched",
         whole_folder: false,
+        working_file_attributes_first: false,
     };
 
     /// Removing a worktree (`git worktree remove`): Git does not list files, it says the folder "contains modified or
@@ -105,6 +110,7 @@ impl Wording {
         move_advice: "Please move or remove them before you remove the worktree.",
         during: "the worktree was being removed",
         whole_folder: true,
+        working_file_attributes_first: false,
     };
 }
 
@@ -1020,7 +1026,9 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
 
     // the plans: how each file the move writes is converted, by the rules of the target (the index the move builds
     // first, then the working file), and how each file it replaces is compared, by the rules the files have now
-    let written = FilterCheck::new(request.git, repo, operation, ReadOrder::IndexThenFile)?;
+    let written_order =
+        if request.wording.working_file_attributes_first { ReadOrder::FileThenIndex } else { ReadOrder::IndexThenFile };
+    let written = FilterCheck::new(request.git, repo, operation, written_order)?;
     let leaving = FilterCheck::new(request.git, repo, operation, ReadOrder::FileThenIndex)?;
     let after = IndexView::after_switch(repo, index, changes);
     let now: &dyn IndexBlobs = &IndexView::new(repo, index);

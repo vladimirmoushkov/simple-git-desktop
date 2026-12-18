@@ -1,0 +1,226 @@
+//! A value of the `text`, `crlf` or `eol` attribute that Git does not know, or knows only in another case, is
+//! "unspecified" to Git (`git_path_check_crlf` compares `input` and `auto` exactly), and "take ours / theirs" then goes
+//! on to the next rule. Each case is the same repository twice, the command side done by Git, the other by this engine,
+//! and the whole of both (Git folder files, status, index) must be the same.
+
+#[path = "common/mod.rs"]
+mod common;
+#[path = "t5c_support/dump.rs"]
+mod dump;
+#[path = "native_local_writes/support.rs"]
+mod support;
+
+use sgd_core::{Cancel, ConflictSide, Git};
+use std::path::{Path, PathBuf};
+use support::*;
+
+fn oracle(time: i64) -> Git {
+    let mut variables = base_variables();
+    variables.extend(dated(time));
+    Git::with_environment(PathBuf::from("git"), variables)
+}
+
+fn fixture(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git_ok(dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(dir, &["config", "user.name", COMMITTER.0]);
+    git_ok(dir, &["config", "user.email", COMMITTER.1]);
+    git_ok(dir, &["config", "core.autocrlf", "false"]);
+    write(dir, ".gitignore", "*.log\n");
+    write(dir, "a.txt", "one\ntwo\nthree\n");
+    write(dir, "b.txt", "bee\n");
+    write(dir, "sub/c.txt", "see\n");
+    write(dir, "sp ace/d e.txt", "dee\n");
+    git_ok(dir, &["add", "."]);
+    git_dated_ok(dir, T0, &["commit", "-q", "-m", "first"]);
+}
+
+struct Sides {
+    #[allow(dead_code)] // owns the folders: dropping it deletes them
+    sb: Sandbox,
+    command: PathBuf,
+    native: PathBuf,
+    command_root: PathBuf,
+    native_root: PathBuf,
+}
+
+fn sides(name: &str, setup: &dyn Fn(&Path)) -> Sides {
+    let sb = Sandbox::new(name);
+    let (command_root, native_root) = (sb.path("command"), sb.path("native"));
+    let (command, native) = (command_root.join("repo"), native_root.join("repo"));
+    for dir in [&command, &native] {
+        fixture(dir);
+        setup(dir);
+    }
+    Sides { sb, command, native, command_root, native_root }
+}
+
+/// The first difference of the two sides (the Git folders, every file, the status, the index), or "SAME".
+fn compare(s: &Sides) -> String {
+    let plain = |text: String| -> String {
+        text.lines().filter(|line| !line.starts_with("ext TREE")).collect::<Vec<_>>().join("\n")
+    };
+    let (c, n) = (plain(dump::dump(&s.command, &s.command_root)), plain(dump::dump(&s.native, &s.native_root)));
+    let mut out = String::new();
+    if c != n {
+        let (cl, nl): (Vec<&str>, Vec<&str>) = (c.lines().collect(), n.lines().collect());
+        let at = cl.iter().zip(nl.iter()).position(|(a, b)| a != b).unwrap_or(cl.len().min(nl.len()));
+        let from = at.saturating_sub(2);
+        out.push_str(&format!(
+            "DUMP DIFFERS at line {at}\n  --- git\n  {}\n  --- ours\n  {}\n",
+            cl[from..(at + 6).min(cl.len())].join("\n  "),
+            nl[from..(at + 6).min(nl.len())].join("\n  ")
+        ));
+    }
+    let status = |dir: &Path| git_try(dir, &["status", "--porcelain=v2", "--untracked-files=all"]).stdout;
+    let (sc, sn) = (status(&s.command), status(&s.native));
+    if sc != sn {
+        out.push_str(&format!("STATUS DIFFERS\n  git: {}\n  ours: {}\n", sc.trim(), sn.trim()));
+    }
+    let stage = |dir: &Path| git_try(dir, &["ls-files", "--stage"]).stdout;
+    let (ic, inn) = (stage(&s.command), stage(&s.native));
+    if ic != inn {
+        out.push_str(&format!("INDEX DIFFERS\n  git: {}\n  ours: {}\n", ic.trim(), inn.trim()));
+    }
+    if out.is_empty() { "SAME".to_string() } else { out }
+}
+
+fn shown<T: std::fmt::Debug>(r: &anyhow::Result<T>) -> String {
+    match r {
+        Ok(v) => format!("Ok({v:?})"),
+        Err(e) => format!("Err({:#})", e).replace('\n', " / "),
+    }
+}
+
+fn say(topic: &str, text: impl std::fmt::Display) {
+    eprintln!("RVS {topic}: {text}");
+}
+
+/// Both sides ended the same way, left the same repository, and this engine started no Git program.
+fn judge(what: &str, git_ok: bool, ours_ok: bool, s: &Sides, attempts: usize) {
+    assert_eq!(git_ok, ours_ok, "{what}: Git ok {git_ok}, ours ok {ours_ok}");
+    assert_eq!(attempts, 0, "{what}: started a Git program");
+    assert_eq!(compare(s), "SAME", "{what}");
+}
+
+fn conflicted(d: &Path, ours: &dyn Fn(&Path), theirs: &dyn Fn(&Path)) {
+    git_ok(d, &["switch", "-q", "-c", "theirs"]);
+    theirs(d);
+    git_ok(d, &["add", "-A"]);
+    git_dated_ok(d, T0 + 60, &["commit", "-q", "-m", "theirs"]);
+    git_ok(d, &["switch", "-q", "main"]);
+    ours(d);
+    git_ok(d, &["add", "-A"]);
+    git_dated_ok(d, T0 + 120, &["commit", "-q", "-m", "ours"]);
+    let merged = git_dated_try(d, T0 + 180, &["merge", "theirs"]);
+    assert!(!merged.ok(), "the fixture must conflict: {}", merged.text());
+}
+
+fn take_pair(label: &str, setup: &dyn Fn(&Path), path: &str, side: ConflictSide) -> Sides {
+    let s = sides(&format!("rvs_take_{}", label.replace(' ', "_")), setup);
+    let e = oracle(T0 + 800).take_conflict_side(&location(&s.command), path, side, &Cancel::new());
+    let ours = native_dated(T0 + 800);
+    let a = ours.take_conflict_side(&location(&s.native), path, side, &Cancel::new());
+    say(
+        &format!("take {label} {side:?}"),
+        format!("git {} | ours {} | attempts {:?}", shown(&e), shown(&a), ours.cli_attempts()),
+    );
+    judge(&format!("take {label} {side:?}"), e.is_ok(), a.is_ok(), &s, ours.cli_attempts().len());
+    s
+}
+
+/// What Git does with each attribute line, whatever `core.autocrlf` says: `ours` holds CRLF, `theirs` does not.
+fn attribute_case(attributes: &str, autocrlf: &str) {
+    for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+        take_pair(
+            &format!("{} autocrlf {autocrlf}", attributes.trim().replace(|c: char| !c.is_ascii_alphanumeric(), "_")),
+            &|d: &Path| {
+                conflicted(d, &|d| write(d, "a.txt", "ours\r\nline\r\n"), &|d| write(d, "a.txt", "theirs\nline\n"));
+                git_ok(d, &["config", "core.autocrlf", autocrlf]);
+                write(d, ".git/info/attributes", attributes);
+            },
+            "a.txt",
+            side,
+        );
+    }
+}
+
+#[test]
+fn a_text_value_git_does_not_know_is_unspecified() {
+    for attributes in
+        ["*.txt text=foo\n", "*.txt text=AUTO\n", "*.txt text=Input\n", "*.txt text=auto\n", "*.txt text=input\n"]
+    {
+        for autocrlf in ["true", "false"] {
+            attribute_case(attributes, autocrlf);
+        }
+    }
+}
+
+#[test]
+fn a_crlf_value_git_does_not_know_is_unspecified() {
+    for attributes in ["*.txt crlf=foo\n", "*.txt crlf=auto\n"] {
+        for autocrlf in ["true", "false"] {
+            attribute_case(attributes, autocrlf);
+        }
+    }
+}
+
+#[test]
+fn an_eol_value_git_does_not_know_is_unspecified() {
+    for attributes in ["*.txt eol=foo\n", "*.txt eol=LF\n", "*.txt text=foo eol=crlf\n", "*.txt text=auto eol=foo\n"] {
+        for autocrlf in ["true", "false"] {
+            attribute_case(attributes, autocrlf);
+        }
+    }
+}
+
+#[test]
+fn an_attribute_from_a_macro_is_read_as_git_reads_it() {
+    for attributes in [
+        "[attr]mytext text=auto\n*.txt mytext\n",
+        "[attr]mytext text=foo\n*.txt mytext\n",
+        "[attr]mytext -text\n*.txt mytext\n",
+    ] {
+        for autocrlf in ["true", "false"] {
+            attribute_case(attributes, autocrlf);
+        }
+    }
+}
+
+/// `.gitattributes` differs between the working folder and the index: `git add` reads the working file first and the
+/// index's copy only where the working folder has none.
+#[test]
+fn a_gitattributes_file_that_differs_between_the_worktree_and_the_index_is_read_as_git_reads_it() {
+    let cases: [(&str, Option<&str>); 3] =
+        [("*.txt text=auto\n", Some("*.txt text=input\n")), ("*.txt text=auto\n", None), ("*.txt -text\n", None)];
+    for (committed, worktree) in cases {
+        for autocrlf in ["true"] {
+            for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+                take_pair(
+                    &format!(
+                        "gitattributes {} then {} autocrlf {autocrlf}",
+                        committed.trim().replace([' ', '*', '='], "_"),
+                        worktree.map_or("none".to_string(), |w| w.trim().replace([' ', '*', '='], "_"))
+                    ),
+                    &|d: &Path| {
+                        conflicted(
+                            d,
+                            &|d| {
+                                write(d, ".gitattributes", committed);
+                                write(d, "a.txt", "ours\r\nline\r\n");
+                            },
+                            &|d| write(d, "a.txt", "theirs\nline\n"),
+                        );
+                        git_ok(d, &["config", "core.autocrlf", autocrlf]);
+                        match worktree {
+                            Some(text) => write(d, ".gitattributes", text),
+                            None => std::fs::remove_file(d.join(".gitattributes")).unwrap(),
+                        }
+                    },
+                    "a.txt",
+                    side,
+                );
+            }
+        }
+    }
+}

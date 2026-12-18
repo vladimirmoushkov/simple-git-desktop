@@ -268,3 +268,89 @@ fn i2_the_record_of_written_files_is_left_only_where_something_was_written() {
         }
     }
 }
+
+/// N2: Git reads only the first word of `sequencer/todo` (after any white space), and only when a space or a tab
+/// follows it. Hand-edited files are switched over or refused as Git does, with its words for the verb.
+#[test]
+fn a_hand_edited_todo_is_read_as_gits_first_word_rule() {
+    let cases: [(&str, &str); 16] = [
+        ("pick", "pick abc subject\n"),
+        ("p", "p abc subject\n"),
+        ("revert", "revert abc s\n"),
+        ("reword is not revert", "r abc s\n"),
+        ("reword word", "reword abc s\n"),
+        ("comment first", "# c\npick abc s\n"),
+        ("comment first revert", "# c\nrevert abc s\n"),
+        ("blank first", "\npick abc\n"),
+        ("indented", "  pick abc\n"),
+        ("tab", "pick\tabc\n"),
+        ("revert alone", "revert\n"),
+        ("pick alone", "pick\n"),
+        ("word then newline then more", "pick\n abc\n"),
+        ("word with more", "pickx abc\n"),
+        ("capital", "Pick abc\n"),
+        ("crlf blank first", "\r\npick abc\n"),
+    ];
+    for (name, todo) in cases {
+        let sb = Sandbox::new("r2_n2");
+        let pair = Pair::new(&sb);
+        pair.both(|d| {
+            git_ok(d, &["branch", "-q", "other-n2"]);
+            std::fs::create_dir_all(git_dir(d).join("sequencer")).unwrap();
+            std::fs::write(git_dir(d).join("sequencer/todo"), todo).unwrap();
+        });
+        let oracle = git_try(&pair.git, &["switch", "-q", "other-n2"]);
+        let ours = switch_branch(&native(), &pair.location(), "other-n2", &Cancel::new());
+        match (oracle.code, ours) {
+            (0, Ok(())) => {}
+            (128, Err(error)) => assert_eq!(format!("{error:#}").trim(), oracle.stderr.trim(), "{name}"),
+            (code, ours) => panic!("{name}: git {code} {}, ours {ours:?}", oracle.text()),
+        }
+    }
+}
+
+/// N4: where the branch has a file and the disk has a folder with untracked files in it, Git names the folder ("directories
+/// would lose untracked files in them"), with an untracked file of its own listed after it.
+#[test]
+fn a_folder_with_untracked_files_where_the_branch_has_a_file_is_named_as_the_folder() {
+    for (name, extra_file) in [("folder_only", false), ("folder_and_file", true)] {
+        let sb = Sandbox::new("r2_n4");
+        let pair = Pair::new(&sb);
+        pair.both(|d| {
+            git_ok(d, &["switch", "-q", "-c", "filey", "main"]);
+            write(d, "d", "d is a file here\n");
+            write(d, "e", "e is a file here\n");
+            commit_all(d, T0 + 200, "d and e are files");
+            git_ok(d, &["switch", "-q", "main"]);
+            write(d, "d/sub/x", "untracked\n");
+            write(d, "d/y", "untracked too\n");
+            if extra_file {
+                write(d, "e", "untracked e\n");
+            }
+        });
+        let oracle = git_try(&pair.git, &["switch", "filey"]);
+        assert!(!oracle.ok(), "{name}: {}", oracle.text());
+        let before = snapshot(&pair.native);
+        let ours = switch_branch(&native(), &pair.location(), "filey", &Cancel::new()).expect_err(name);
+        assert_eq!(format!("{ours:#}").trim(), oracle.stderr.trim(), "{name}");
+        assert_eq!(snapshot(&pair.native), before, "{name}: nothing changed");
+    }
+}
+
+/// N3: a switch whose HEAD cannot be replaced says what Git says for a symbolic reference (`create_symref`), not the
+/// words of a detach.
+#[cfg(windows)]
+#[test]
+fn n3_a_head_that_cannot_be_pointed_at_the_branch_is_named_in_gits_words() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let sb = Sandbox::new("r2_n3");
+    let pair = Pair::new(&sb);
+    let admin = git_dir(&pair.native);
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(admin.join("HEAD")).unwrap();
+    let error = switch_branch(&native(), &pair.location(), "other", &Cancel::new()).expect_err("HEAD is held");
+    drop(held);
+    let text = format!("{error:#}");
+    assert!(text.contains("error: couldn't set 'HEAD'"), "{text}");
+    assert!(text.contains("fatal: unable to update HEAD"), "{text}");
+    assert!(!text.contains("update_ref failed") && !text.contains("os error"), "{text}");
+}

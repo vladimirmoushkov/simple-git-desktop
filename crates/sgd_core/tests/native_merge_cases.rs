@@ -483,6 +483,13 @@ fn lines_of(tag: &str) -> String {
 
 /// `merge.renames=false` or `diff.renames=false`: Git 2.46's `merge` and `merge-tree` still detect renames (the answer
 /// depends on the Git), so the engine refuses rather than guess.
+///
+/// Checked against Git 2.46.2.windows.1 only (2026-12-17): with `merge.renames=false` in the repository's configuration,
+/// `merge-tree --write-tree`, `merge --no-commit` and `-X no-renames` all still report a rename (`R a.txt -> b.txt`) and
+/// merge this history cleanly, with an exact rename and with a rename that also edits the file, with and without the
+/// system configuration; the manual says the setting turns detection off. Why is not known (Git's source is not on this
+/// machine). A Git that follows the manual would conflict here, so what the engine would answer differs by Git
+/// version: it refuses, and the test prints Git's answer and version as evidence so a newer Git's behaviour is visible.
 #[test]
 fn a_setting_that_turns_rename_detection_off_is_refused() {
     let edited = LINES.replace("zeta six", "zeta SIX");
@@ -495,6 +502,15 @@ fn a_setting_that_turns_rename_detection_off_is_refused() {
         );
         set_config(&dir, key, "false");
         assert_eq!(answer(&dir, &o, &t), Err(format!("settings: {key}")));
+        let git_says = git_try(&dir, &["merge-tree", "--write-tree", &o.to_string(), &t.to_string()]);
+        evidence(
+            "merge.renames off",
+            format!(
+                "{key}=false: {} says {} (the engine refuses either way)",
+                git_ok(&dir, &["--version"]).trim(),
+                if git_says.ok() { "clean, renames still detected" } else { "conflicts, renames not detected" }
+            ),
+        );
         set_config(&dir, key, "true");
         assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"), "{key}=true");
     }
@@ -747,8 +763,29 @@ fn show_the_layouts_of_kind_changes() {
 #[test]
 #[ignore = "a measurement, not a check"]
 fn merge_speed_against_git_merge_tree() {
+    let sizes: Vec<usize> = std::env::var("SGD_SPEED_CHANGED")
+        .ok()
+        .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![10, 1_000, 5_000]);
+    measure_merge_speed("merge_speed", &sizes, None);
+}
+
+/// The limit of the plan: the engine's merge, with the objects loose, takes at most 1.5 times what `git merge-tree
+/// --write-tree` takes (both timed in turns, medians of five). Asserted only in an optimised build (`dev-opt`,
+/// `release`): an unoptimised one is far slower and says nothing. Loose objects are the case that was slower
+/// (every folder's tree was written again, which costs a file operation each).
+#[test]
+fn a_merge_with_loose_objects_timing_is_at_most_one_and_a_half_times_merge_tree() {
+    if cfg!(debug_assertions) {
+        eprintln!("not measured: this build is not optimised");
+        return;
+    }
+    measure_merge_speed("merge_speed_limit", &[1_000], Some(1.5));
+}
+
+fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
     use std::time::Instant;
-    let sandbox = Sandbox::new("merge_speed");
+    let sandbox = Sandbox::new(name);
     let dir = sandbox.path("r");
     std::fs::create_dir_all(&dir).unwrap();
     git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
@@ -767,11 +804,7 @@ fn merge_speed_against_git_merge_tree() {
     println!(
         "files 10000; per side changed; git merge-tree ms; engine ms (open + merge + write tree); engine merge only ms"
     );
-    let sizes: Vec<usize> = std::env::var("SGD_SPEED_CHANGED")
-        .ok()
-        .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
-        .unwrap_or_else(|| vec![10, 1_000, 5_000]);
-    for changed in sizes {
+    for &changed in sizes {
         let mut tips = Vec::new();
         for (name, first) in [("ours", 0usize), ("theirs", 5_000)] {
             git_ok(&dir, &["switch", "-q", "-c", &format!("{name}{changed}"), "main"]);
@@ -817,13 +850,19 @@ fn merge_speed_against_git_merge_tree() {
                 run_git(&mut git_ms);
             }
         }
+        let (git_median, engine_median) = (median(git_ms), median(engine_ms));
         println!(
-            "SPEED|files 10000|changed per side {changed}|git merge-tree {:.0} ms|engine {:.0} ms|engine merge only {:.0} ms|writing the tree {:.0} ms",
-            median(git_ms),
-            median(engine_ms),
+            "SPEED|files 10000|changed per side {changed}|git merge-tree {git_median:.0} ms|engine {engine_median:.0} ms|engine merge only {:.0} ms|writing the tree {:.0} ms",
             median(merge_ms),
             median(write_ms)
         );
+        if let Some(limit) = limit {
+            assert!(
+                engine_median <= git_median * limit,
+                "the merge took {engine_median:.0} ms, {:.2} times git merge-tree's {git_median:.0} ms (the limit is {limit})",
+                engine_median / git_median
+            );
+        }
     }
 }
 

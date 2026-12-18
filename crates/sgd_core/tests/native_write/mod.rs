@@ -83,6 +83,14 @@ pub fn git_try(dir: &Path, args: &[&str]) -> Out {
     git_try_env(dir, &[], args)
 }
 
+/// The exit code of a Git that did not finish in [`GIT_TIMEOUT`]: it was killed by its process ID.
+pub const TIMED_OUT: i32 = -9999;
+
+/// How long one Git call of these tests may take. A call that waits for something that never comes (the built-in
+/// fsmonitor daemon of a loaded machine, a lock nobody holds any more) is killed and fails the test with a message
+/// instead of hanging it.
+pub const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub fn git_try_env(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> Out {
     let mut command = Command::new(common::git_executable());
     command
@@ -100,11 +108,44 @@ pub fn git_try_env(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> Out {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let output = command.output().expect("start git");
+    let mut child = command.spawn().expect("start git");
+    let (mut out_pipe, mut err_pipe) = (child.stdout.take().expect("stdout"), child.stderr.take().expect("stderr"));
+    let read_out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut out_pipe, &mut bytes);
+        bytes
+    });
+    let read_err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut err_pipe, &mut bytes);
+        bytes
+    });
+    let started = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait().expect("wait for git") {
+            Some(status) => break Some(status),
+            None if started.elapsed() > GIT_TIMEOUT => {
+                // by its own process ID, never by name
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    let (stdout, mut stderr) = (read_out.join().unwrap_or_default(), read_err.join().unwrap_or_default());
+    if timed_out {
+        stderr.extend_from_slice(
+            format!("\nTIMEOUT: git {} did not finish in {} s and was killed", args.join(" "), GIT_TIMEOUT.as_secs())
+                .as_bytes(),
+        );
+    }
     Out {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        code: if timed_out { TIMED_OUT } else { status.and_then(|s| s.code()).unwrap_or(-1) },
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     }
 }
 

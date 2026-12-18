@@ -58,6 +58,11 @@ impl Git {
         branch: &str,
         expected_head: &str,
     ) -> Result<UndoCommitResult> {
+        if self.is_native() {
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_write::undo_commit(self, location, branch, expected_head, &Cancel::new())
+            });
+        }
         self.in_write_lock(location, &Cancel::new(), None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
             let message = self.read_messages(location, &[expected_head.to_string()], &Cancel::new())?.remove(0);
@@ -231,6 +236,22 @@ impl Git {
         }
         for id in commits {
             ensure_object_id(id)?;
+        }
+        if self.is_native() {
+            return self
+                .in_write_lock(location, &Cancel::new(), None, || {
+                    crate::native_write::squash_commits(
+                        self,
+                        location,
+                        branch,
+                        expected_head,
+                        commits,
+                        message,
+                        identity,
+                        &Cancel::new(),
+                    )
+                })
+                .map(|_| ());
         }
         self.in_write_lock(location, &Cancel::new(), None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
@@ -409,6 +430,11 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        if self.is_native() {
+            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+                crate::native_write::merge_branch(self, location, branch, expected_head, source, progress, cancel)
+            });
+        }
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
             let mut args = strings(&["merge"]);

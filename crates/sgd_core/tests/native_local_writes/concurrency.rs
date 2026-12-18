@@ -145,7 +145,7 @@ fn a_waiting_writer_gets_the_lock_when_it_is_released() {
 }
 
 #[test]
-fn case_folding_is_ascii_only_and_scales() {
+fn case_folding_is_ascii_only_and_its_timing_scales() {
     let sb = Sandbox::new("conc_fold");
     let pair = Pair::empty(&sb);
     let dir = &pair.native;

@@ -335,7 +335,8 @@ pub fn render_conflict(
         uid: 0,
         gid: 0,
         file_size: 0,
-        id: Oid::from_bytes(&[0; 20])?,
+        // an ancestor that does not exist is the empty file (written, so that libgit2 can read it)
+        id: repo.blob(b"").map_err(|e| super::fatal(&e))?,
         flags: 0,
         flags_extended: 0,
         path: ours.path.clone(),

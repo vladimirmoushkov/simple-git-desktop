@@ -21,7 +21,9 @@ pub(crate) fn now_line(old: Oid, new: Oid, who: &Ident, message: &str) -> String
     );
     let offset = now.offset_minutes();
     let zone = format!("{}{:02}{:02}", if offset < 0 { '-' } else { '+' }, offset.abs() / 60, offset.abs() % 60);
-    format!("{old} {new} {} <{}> {} {zone}\t{message}\n", who.name, who.email, now.seconds())
+    // Git writes the tab only before a message
+    let tab = if message.is_empty() { "" } else { "\t" };
+    format!("{old} {new} {} <{}> {} {zone}{tab}{message}\n", who.name, who.email, now.seconds())
 }
 
 /// What goes into HEAD's reflog.
@@ -90,7 +92,9 @@ impl HeadLock {
         if self.content() == format!("ref: {target}") { Ok(()) } else { Err(moved("HEAD")) }
     }
 
-    fn replace(&mut self, text: &str) -> Result<()> {
+    /// `symref`: HEAD is pointed at a branch (Git: `create_symref`), otherwise detached (`update_ref`); the two fail in
+    /// different words.
+    fn replace(&mut self, text: &str, symref: bool) -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -100,8 +104,13 @@ impl HeadLock {
             .and_then(|()| file.sync_all())
             .map_err(|e| git_error(format!("fatal: cannot write HEAD.lock: {e}"), 128))?;
         drop(file);
-        super::index_txn::rename_with_retry(&self.lock, &self.head, Duration::from_millis(300))
-            .map_err(|_| git_error("fatal: update_ref failed for ref 'HEAD': couldn't set 'HEAD'", 128))?;
+        super::index_txn::rename_with_retry(&self.lock, &self.head, Duration::from_millis(300)).map_err(|_| {
+            if symref {
+                git_error("error: couldn't set 'HEAD'\nfatal: unable to update HEAD", 128)
+            } else {
+                git_error("fatal: update_ref failed for ref 'HEAD': couldn't set 'HEAD'", 128)
+            }
+        })?;
         self.done = true;
         Ok(())
     }
@@ -124,7 +133,7 @@ impl HeadLock {
 
     /// HEAD becomes `ref: refs/heads/<branch>`; the reflog line is appended when given.
     pub fn write_symref(mut self, branch: &str, entry: Option<LogEntry<'_>>) -> Result<()> {
-        self.replace(&format!("ref: refs/heads/{branch}\n"))?;
+        self.replace(&format!("ref: refs/heads/{branch}\n"), true)?;
         if let Some(entry) = entry {
             self.log(&entry);
         }
@@ -135,7 +144,7 @@ impl HeadLock {
     /// appended when given. The same lock, the same rename and the same failures as [`HeadLock::write_symref`]; `HEAD`
     /// is left as it was when any of them fails.
     pub fn write_detached(mut self, id: Oid, entry: Option<LogEntry<'_>>) -> Result<()> {
-        self.replace(&format!("{id}\n"))?;
+        self.replace(&format!("{id}\n"), false)?;
         if let Some(entry) = entry {
             self.log(&entry);
         }

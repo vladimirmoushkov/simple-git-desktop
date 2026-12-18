@@ -82,6 +82,9 @@ pub struct Wording {
     /// What was going on, for the notice about a file that changed under the writer: "<file> changed while <this> and
     /// was left as it is" ("the branch was being switched").
     pub during: &'static str,
+    /// Why a submodule's folder is going: "the folder of the submodule X <this>, and it holds files" ("is not part of
+    /// the branch you are switching to").
+    pub submodule_gone: &'static str,
     /// A refusal for local changes or untracked files is one sentence that names the working folder
     /// (`fatal: '<folder>' contains modified or untracked files, use --force to delete it`), as `git worktree remove`
     /// says it, not Git's lists of files.
@@ -94,6 +97,7 @@ impl Wording {
         keep_advice: "Please commit your changes or stash them before you switch branches.",
         move_advice: "Please move or remove them before you switch branches.",
         during: "the branch was being switched",
+        submodule_gone: "is not part of the branch you are switching to",
         whole_folder: false,
     };
 
@@ -104,6 +108,7 @@ impl Wording {
         keep_advice: "Please commit your changes or stash them before you remove the worktree.",
         move_advice: "Please move or remove them before you remove the worktree.",
         during: "the worktree was being removed",
+        submodule_gone: "belongs to the worktree you are removing",
         whole_folder: true,
     };
 }
@@ -127,6 +132,10 @@ struct Found {
     ignored: Vec<String>,
     /// Untracked or ignored: told apart at the end, by the ignore reader, for the wording only (both refuse).
     unknown: Vec<String>,
+    /// A folder on the disk where the branch brings a file, with what it holds that is not tracked: untracked or ignored
+    /// is told apart at the end, and untracked files make Git name the folder ("directories would lose untracked
+    /// files in them"), not the files.
+    folders_unknown: Vec<(String, Vec<String>)>,
     shape: Vec<String>,
     swap: Vec<String>,
     gone_swap: Vec<String>,
@@ -152,6 +161,7 @@ impl Found {
             && self.bytes.is_empty()
             && self.ignored.is_empty()
             && self.unknown.is_empty()
+            && self.folders_unknown.is_empty()
             && self.shape.is_empty()
             && self.swap.is_empty()
             && self.gone_swap.is_empty()
@@ -558,7 +568,7 @@ fn content_id(
         let bytes = match std::fs::read_link(&full) {
             // a link made on Windows may be written with `\`: the repository always has `/`
             Ok(target) if symlinks => target.to_string_lossy().replace('\\', "/").into_bytes(),
-            _ => std::fs::read(&full).map_err(|e| e.to_string())?,
+            _ => std::fs::read(&full).map_err(|e| super::path_removal::reason(&e))?,
         };
         return Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());
     }
@@ -578,7 +588,7 @@ fn content_id(
         .ok()
         .filter(|meta| meta.len() > writer::LARGE_FILE)
         .map(|_| LARGE_READS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&full).map_err(|e| super::path_removal::reason(&e))?;
     let mut quiet = *converter;
     quiet.safecrlf = crate::native_patch::convert::SafeCrlf::Off;
     let id = entry.id;
@@ -698,7 +708,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     // the checks that need no look at the disk
     checkout_guards::refuse_unmerged(index)?;
     guards::refuse_attribute_files_naming_filters(repo, operation, changes)?;
-    checkout_guards::refuse_submodule_removal(workdir, operation, changes)?;
+    checkout_guards::refuse_submodule_removal(workdir, operation, request.wording.submodule_gone, changes)?;
 
     let git_dir = repo.path().to_path_buf();
     let record = writer::load_record(&git_dir);
@@ -959,13 +969,17 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
             } else {
                 let mut listed = Vec::new();
                 uncovered_below(&workdir.join(path), path, &removed, &mut listed, &mut found.unreadable, &stale);
+                let mut loose = Vec::new();
                 for (listed_path, repository) in listed {
                     // an embedded repository is somebody's work whatever an ignore rule says
                     if repository {
                         found.untracked.push(listed_path);
                     } else {
-                        found.unknown.push(listed_path);
+                        loose.push(listed_path);
                     }
+                }
+                if !loose.is_empty() {
+                    found.folders_unknown.push((path.to_string(), loose));
                 }
             }
             jobs.push(Job {
@@ -1247,6 +1261,21 @@ fn refusal_with_ignore(request: &MoveRequest<'_>, mut found: Found) -> anyhow::E
                 IgnoreAnswer::NotIgnored => found.untracked.push(path),
                 IgnoreAnswer::Ignored => found.ignored.push(path),
                 IgnoreAnswer::CannotTell(_) => found.undecided.push(path),
+            }
+        }
+    }
+    if !found.folders_unknown.is_empty() {
+        let folders = std::mem::take(&mut found.folders_unknown);
+        let all: Vec<&str> = folders.iter().flat_map(|(_, files)| files.iter().map(String::as_str)).collect();
+        let mut answers = request.git.paths_ignored(request.location, &all).into_iter();
+        for (folder, files) in folders {
+            let answers: Vec<IgnoreAnswer> = answers.by_ref().take(files.len()).collect();
+            if answers.iter().any(|a| matches!(a, IgnoreAnswer::NotIgnored)) {
+                found.untracked_dirs.push(folder);
+            } else if answers.iter().any(|a| matches!(a, IgnoreAnswer::CannotTell(_))) {
+                found.undecided.extend(files);
+            } else {
+                found.ignored.extend(files);
             }
         }
     }

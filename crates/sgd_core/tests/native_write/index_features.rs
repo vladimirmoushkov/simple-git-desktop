@@ -339,14 +339,28 @@ fn untracked_cache_is_dropped_and_git_rebuilds_it() {
 
 // ------------------------------------------------------------------- FSMN
 
-/// Stops the built-in daemon of a fixture when the test ends, even when it fails.
+/// Stops the built-in daemon of a fixture when the test ends, whether it passed, failed or panicked, and before the
+/// fixture's folder is removed (it is declared after the sandbox, so it drops first). A stop that does not finish is
+/// killed by its process ID (see [`GIT_TIMEOUT`]) and asked again, a few times.
 struct Daemon(Vec<std::path::PathBuf>);
 impl Drop for Daemon {
     fn drop(&mut self) {
         for dir in &self.0 {
-            let _ = git_try(dir, &["fsmonitor--daemon", "stop"]);
+            for _ in 0..3 {
+                let stopped = git_try(dir, &["fsmonitor--daemon", "stop"]);
+                let running = git_try(dir, &["fsmonitor--daemon", "status"]);
+                if stopped.code != TIMED_OUT && running.code != 0 && running.code != TIMED_OUT {
+                    break;
+                }
+            }
         }
     }
+}
+
+/// A Git call of this test that must have finished: a timeout fails the test with Git's name and arguments.
+fn finished(out: Out) -> Out {
+    assert!(out.code != TIMED_OUT, "{}", out.text());
+    out
 }
 
 #[test]
@@ -365,8 +379,8 @@ fn fsmonitor_extension_is_dropped_and_git_rescans() {
     }
     pair.both(|d| {
         git_ok(d, &["config", "core.fsmonitor", "true"]);
-        git_try_default_locks(d, &["status", "--porcelain"]);
-        git_try_default_locks(d, &["update-index", "--refresh"]);
+        finished(git_try_default_locks(d, &["status", "--porcelain"]));
+        finished(git_try_default_locks(d, &["update-index", "--refresh"]));
     });
     let before = raw(&pair.git);
     assert!(
@@ -385,7 +399,7 @@ fn fsmonitor_extension_is_dropped_and_git_rescans() {
     pair.both(|d| write(d, "d.txt", "delta changed after the write\n"));
     assert_eq!(status(&pair.git), status(&pair.native));
     assert!(status(&pair.native).contains(" M d.txt"), "Git did not see a change after libgit2 dropped FSMN");
-    git_try_default_locks(&pair.native, &["status", "--porcelain"]);
+    finished(git_try_default_locks(&pair.native, &["status", "--porcelain"]));
     evidence(
         "index-feature",
         format!("FSMN re-created by the next git status: {}", raw(&pair.native).has_extension("FSMN")),

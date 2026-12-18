@@ -260,10 +260,10 @@ fn a_rebase_or_cherry_pick_in_progress_is_refused() {
     let pair = Pair::new(&sb);
     stage_both(&pair, "s.txt", "s\n");
     let sha = git_ok(&pair.native, &["rev-parse", "HEAD"]).trim().to_string();
-    write(&git_dir(&pair.native), "CHERRY_PICK_HEAD", &format!("{sha}\n"));
-    // several commits to pick: the sequencer folder
+    // (a cherry-pick of several commits that stopped on one is committed like a single one: see t5d_pick)
+    write(&git_dir(&pair.native), "REVERT_HEAD", &format!("{sha}\n"));
     std::fs::create_dir_all(git_dir(&pair.native).join("sequencer")).unwrap();
-    write(&git_dir(&pair.native).join("sequencer"), "todo", "pick 0123456 later\n");
+    write(&git_dir(&pair.native).join("sequencer"), "todo", "revert 0123456 later\n");
     let before = snapshot(&pair.native);
     let request = CommitRequest { message: "x".into(), default_identity: None };
     let error = commit(&native_dated(T0), &pair.location(), &request, &Cancel::new()).expect_err("cherry-pick");

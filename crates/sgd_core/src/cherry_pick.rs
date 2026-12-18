@@ -49,6 +49,9 @@ impl Git {
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it first."), -1));
             }
+            if self.is_native() {
+                return crate::native_write::pick::cherry_pick(self, location, commits, options, progress, cancel);
+            }
             let head = self.resolve_tip(location)?;
             let mut args: Vec<String> = vec!["cherry-pick".into()];
             args.extend(options.arguments());
@@ -107,6 +110,10 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            if self.is_native() {
+                require_worktree(location)?;
+                return crate::native_write::pick::abort_cherry_pick(self, location, progress, cancel);
+            }
             let directory = require_worktree(location)?;
             let result = self.run_local(&directory, &["cherry-pick".into(), "--abort".into()], progress)?;
             result.ensure_success(&[])
@@ -125,6 +132,13 @@ impl Git {
             let Some(before) = read_sequencer_files(&location.git_directory) else {
                 return Err(git_error("No cherry-pick is in progress.", -1));
             };
+            if self.is_native() {
+                return if step == "--skip" {
+                    crate::native_write::pick::skip_cherry_pick(self, location, progress, cancel)
+                } else {
+                    crate::native_write::pick::continue_cherry_pick(self, location, progress, cancel)
+                };
+            }
             let head = self.resolve_tip(location)?;
             let result = self.run_local(&directory, &["cherry-pick".into(), step.to_string()], progress)?;
             let state = self.read_cherry_pick_state(location)?;

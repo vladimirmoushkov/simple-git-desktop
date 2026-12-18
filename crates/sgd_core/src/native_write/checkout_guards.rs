@@ -140,8 +140,9 @@ pub fn staged_conflicts(index: &Index, changes: &[Change]) -> Vec<String> {
 }
 
 /// A submodule folder the branch being entered does not have: libgit2 removes the folder with its files, ignored
-/// files and uncommitted work; Git keeps it. Refused while the folder holds anything.
-pub fn refuse_submodule_removal(workdir: &Path, operation: &str, changes: &[Change]) -> Result<()> {
+/// files and uncommitted work; Git keeps it. Refused while the folder holds anything. `gone` says why the folder is
+/// going, in the caller's words (`Wording::submodule_gone`).
+pub fn refuse_submodule_removal(workdir: &Path, operation: &str, gone: &str, changes: &[Change]) -> Result<()> {
     let mut held = Vec::new();
     for change in changes {
         let leaves = matches!(change.old, Some((_, mode)) if mode == GITLINK)
@@ -164,7 +165,7 @@ pub fn refuse_submodule_removal(workdir: &Path, operation: &str, changes: &[Chan
     Err(unsupported_error(
         operation,
         format!(
-            "the folder of the submodule {} is not part of the branch you are switching to, and it holds files; Git \
+            "the folder of the submodule {} {gone}, and it holds files; Git \
              leaves such a folder in place, and this engine would remove it with everything in it. Nothing was changed",
             held.join(", ")
         ),

@@ -55,7 +55,7 @@ pub const ALL_HOOKS: [&str; 6] =
     ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-index-change", "reference-transaction"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Cleanup {
+pub(super) enum Cleanup {
     Whitespace,
     Strip,
     Verbatim,
@@ -75,7 +75,7 @@ fn cleanup_mode(repo: &Repository) -> Result<Cleanup> {
 }
 
 /// `strbuf_stripspace`, with comment lines removed for `Strip`.
-fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
+pub(super) fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
     match mode {
         Cleanup::Verbatim => Ok(text.to_string()),
         Cleanup::Whitespace => git2::message_prettify(text, None).map_err(|e| super::fatal(&e)),
@@ -87,7 +87,7 @@ fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
     }
 }
 
-fn complete_line(text: &str) -> String {
+pub(super) fn complete_line(text: &str) -> String {
     if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}\n") }
 }
 
@@ -394,6 +394,17 @@ pub fn commit(
     }
 
     // 6. merge state, post-commit
+    // a commit made while a cherry-pick of several commits is stopped on its last commit ends the pick, as Git's
+    // `sequencer_post_commit_cleanup` does: the folder goes with the pick head. Git's test is on the bytes of the todo
+    // list: no line feed, or only one that ends the file (a blank line after it, or a todo that cannot be read, keeps
+    // the folder)
+    if repo.path().join("CHERRY_PICK_HEAD").is_file() && repo.path().join("sequencer").is_dir() {
+        let finished = std::fs::read(repo.path().join("sequencer").join("todo"))
+            .is_ok_and(|todo| todo.iter().position(|byte| *byte == b'\n').is_none_or(|eol| eol + 1 == todo.len()));
+        if finished {
+            let _ = std::fs::remove_dir_all(repo.path().join("sequencer"));
+        }
+    }
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
         let _ = std::fs::remove_file(repo.path().join(name));
     }

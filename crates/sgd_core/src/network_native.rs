@@ -413,6 +413,14 @@ impl<'a> Engine<'a> {
         // value-less setting stops here, before anything is sent.
         let merges_of = self.merges_of(&name)?;
         let typed_address = self.repo.find_remote(&name).is_err() && is_anonymous_remote(&name);
+        // A `reference-transaction` hook sees every reference the fetch writes, as Git runs it (a clone's engine is the
+        // person's own new repository, which has none yet: no hook runs for it).
+        let mut hooks = (!self.all_tags.get())
+            .then(|| HookSet::locate(self.git, &self.repo))
+            .filter(|hooks| hooks.is_active("reference-transaction"));
+        if let Some(hooks) = hooks.as_mut() {
+            hooks.ensure_runnable("fetch", &["reference-transaction"])?;
+        }
         let (url, specs): (String, Vec<String>) = match self.repo.find_remote(&name) {
             Ok(remote) => {
                 // Git fetches from the first address of the remote (libgit2 reports the last one).
@@ -584,7 +592,38 @@ impl<'a> Engine<'a> {
             Vec::new()
         };
         let label = self.action.clone().unwrap_or_else(|| format!("fetch {name}"));
-        let applied = apply(&self.repo, &label, &plan.updates, &deletes)?;
+        // what FETCH_HEAD gets, in the order Git writes it and updates the references
+        let shown = if typed_address {
+            crate::network_conn::anonymize_url(&name)
+        } else {
+            crate::network_conn::anonymize_url(&written)
+        };
+        let write_head = self.config.get_bool("fetch.writeFetchHEAD").unwrap_or(true);
+        let entries = fetch_head_entries(&shown, &plan, &merges_of);
+        let applied = match hooks.as_mut() {
+            Some(hooks) => {
+                let order: Vec<&str> = entries.iter().map(|(source, _)| source.as_str()).collect();
+                match network_refs::apply_with_hooks(
+                    &self.repo,
+                    &label,
+                    &plan.updates,
+                    &deletes,
+                    &order,
+                    hooks,
+                    self.cancel,
+                ) {
+                    Ok(applied) => applied,
+                    Err(stopped) => {
+                        // Git has truncated FETCH_HEAD by now, and written an entry before it updated its reference
+                        if write_head {
+                            self.write_fetch_head_entries(&entries, stopped.entries_written)?;
+                        }
+                        return Err(stopped.error);
+                    }
+                }
+            }
+            None => apply(&self.repo, &label, &plan.updates, &deletes)?,
+        };
         if !applied.unkept.is_empty() {
             let text = format!(
                 "{} not kept, because a reference whose name differs only in capitals already has the file: {}.",
@@ -598,14 +637,8 @@ impl<'a> Engine<'a> {
             self.report(Progress { detail: Some(format!("warning: {text}")), ..Progress::phase("Fetching", true) });
             self.notices.borrow_mut().push(text);
         }
-        if self.config.get_bool("fetch.writeFetchHEAD").unwrap_or(true) {
-            // an anonymous remote is written as it was typed (`.`, a path), a named one by its address
-            let shown = if typed_address {
-                crate::network_conn::anonymize_url(&name)
-            } else {
-                crate::network_conn::anonymize_url(&written)
-            };
-            self.write_fetch_head(&shown, &plan, &merges_of)?;
+        if write_head {
+            self.write_fetch_head_entries(&entries, entries.len())?;
         }
         Ok(())
     }
@@ -762,36 +795,9 @@ impl<'a> Engine<'a> {
     }
 
     /// FETCH_HEAD in Git's format: one line per fetched reference, those the current branch follows first.
-    fn write_fetch_head(&self, url: &str, plan: &Plan, merges: &[String]) -> Result<()> {
-        // Git writes the address without trailing slashes and without a final `.git`
-        let url = url.trim_end_matches('/');
-        let url = if url.len() > 5 { url.strip_suffix(".git").unwrap_or(url) } else { url };
-        let mut lines: Vec<(bool, String)> = Vec::new();
-        let mut marked: Vec<&str> = Vec::new();
-        for fetched in &plan.fetched {
-            // a reference asked for twice (the upstream is a tag, and the tag was followed too) is marked for merge once:
-            // Git writes the merge line, and the followed tag after it as `not-for-merge`
-            let merges =
-                merges.iter().any(|merge| merge == &fetched.source) && !marked.contains(&fetched.source.as_str());
-            if merges {
-                marked.push(&fetched.source);
-            }
-            let what = match fetched.source.as_str() {
-                name if name.starts_with("refs/heads/") => {
-                    format!("branch '{}' of {url}", &name["refs/heads/".len()..])
-                }
-                name if name.starts_with("refs/tags/") => format!("tag '{}' of {url}", &name["refs/tags/".len()..]),
-                name if name.starts_with("refs/remotes/") => {
-                    format!("remote-tracking branch '{}' of {url}", &name["refs/remotes/".len()..])
-                }
-                "HEAD" => url.to_string(),
-                name => format!("'{name}' of {url}"),
-            };
-            let flag = if merges { "" } else { "not-for-merge" };
-            lines.push((merges, format!("{}\t{flag}\t{what}\n", fetched.oid)));
-        }
-        lines.sort_by_key(|(merges, _)| !*merges);
-        let text: String = lines.into_iter().map(|(_, line)| line).collect();
+    /// The first `count` entries of FETCH_HEAD.
+    fn write_fetch_head_entries(&self, entries: &[(String, String)], count: usize) -> Result<()> {
+        let text: String = entries.iter().take(count).map(|(_, line)| line.as_str()).collect();
         let path = self.repo.path().join("FETCH_HEAD");
         std::fs::write(&path, text)
             .map_err(|error| git_error(format!("error: cannot write {}: {error}", path.display()), 1))
@@ -1315,6 +1321,39 @@ impl Git {
             git_error(format!("The repository was cloned to {} but checkout failed.\n\n{error}", path.display()), -1)
         })
     }
+}
+
+/// The entries of FETCH_HEAD as (the remote reference, the line), in the order Git writes them: the references marked for
+/// merge first.
+fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(String, String)> {
+    // Git writes the address without trailing slashes and without a final `.git`
+    let url = url.trim_end_matches('/');
+    let url = if url.len() > 5 { url.strip_suffix(".git").unwrap_or(url) } else { url };
+    let mut lines: Vec<(bool, String, String)> = Vec::new();
+    let mut marked: Vec<&str> = Vec::new();
+    for fetched in &plan.fetched {
+        // a reference asked for twice (the upstream is a tag, and the tag was followed too) is marked for merge once:
+        // Git writes the merge line, and the followed tag after it as `not-for-merge`
+        let merges = merges.iter().any(|merge| merge == &fetched.source) && !marked.contains(&fetched.source.as_str());
+        if merges {
+            marked.push(&fetched.source);
+        }
+        let what = match fetched.source.as_str() {
+            name if name.starts_with("refs/heads/") => {
+                format!("branch '{}' of {url}", &name["refs/heads/".len()..])
+            }
+            name if name.starts_with("refs/tags/") => format!("tag '{}' of {url}", &name["refs/tags/".len()..]),
+            name if name.starts_with("refs/remotes/") => {
+                format!("remote-tracking branch '{}' of {url}", &name["refs/remotes/".len()..])
+            }
+            "HEAD" => url.to_string(),
+            name => format!("'{name}' of {url}"),
+        };
+        let flag = if merges { "" } else { "not-for-merge" };
+        lines.push((merges, fetched.source.clone(), format!("{}\t{flag}\t{what}\n", fetched.oid)));
+    }
+    lines.sort_by_key(|(merges, _, _)| !*merges);
+    lines.into_iter().map(|(_, source, line)| (source, line)).collect()
 }
 
 /// The address a clone remembers: a local path made absolute (relative ones are read from `base`), anything else as typed.

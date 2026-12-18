@@ -641,8 +641,8 @@ fn install_hook_log(clone: &Path) {
 }
 
 /// The hook events of a clone in the order they happened, each with the lines it read. Git also announces and removes the
-/// pseudo reference AUTO_MERGE; the engine, which merges nothing, does not. And Git's fetch announces the remote-tracking
-/// branch, which the built-in fetch does not yet (the fetch's hooks are a topic of their own).
+/// pseudo reference AUTO_MERGE; the engine, which merges nothing, does not. The fetch's announcements of the
+/// remote-tracking branches are compared too (`native_fetch_hooks.rs` has their twins).
 fn hook_events(clone: &Path) -> Vec<String> {
     let log = std::fs::read_to_string(clone.join(".git/hooklog")).unwrap_or_default();
     let mut events: Vec<String> = Vec::new();
@@ -653,7 +653,7 @@ fn hook_events(clone: &Path) -> Vec<String> {
             last.push_str(&format!(" | {line}"));
         }
     }
-    events.retain(|event| !event.contains("AUTO_MERGE") && !event.contains("refs/remotes/"));
+    events.retain(|event| !event.contains("AUTO_MERGE"));
     events
 }
 

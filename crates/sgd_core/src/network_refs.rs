@@ -2,6 +2,8 @@
 //! (`fetch.c` of Git: `get_ref_map`, `update_local_ref`, `prune_refs`), and the one atomic transaction that applies
 //! them. libgit2 only downloads the objects; this is the part that decides what the references become.
 
+use crate::cancel::Cancel;
+use crate::native_write::hooks::{HookSet, Strength};
 use anyhow::Result;
 use git2::{Oid, Repository, Signature};
 use std::collections::HashSet;
@@ -471,16 +473,7 @@ pub(crate) fn apply(repo: &Repository, label: &str, updates: &[Update], deletes:
         }
     }
     if !refused.is_empty() {
-        let mut text = String::new();
-        for (update, reason) in &refused {
-            let why = match reason {
-                Refusal::NonFastForward => "non-fast-forward",
-                Refusal::ClobbersTag => "would clobber existing tag",
-            };
-            text.push_str(&format!(" ! [rejected]        {} -> {} ({why})\n", update.source, update.local));
-        }
-        text.push_str("error: some local refs could not be updated; try running\n 'git remote prune' to remove any old, conflicting branches");
-        return Err(crate::process::git_error(text, 1));
+        return Err(rejected(&refused));
     }
     for name in &delete_by_libgit2 {
         transaction.remove(name).map_err(lock_error)?;
@@ -524,6 +517,22 @@ pub(crate) fn apply(repo: &Repository, label: &str, updates: &[Update], deletes:
     Ok(Applied { unkept })
 }
 
+/// What Git says when some references are not updated.
+fn rejected(refused: &[(&Update, Refusal)]) -> anyhow::Error {
+    let mut text = String::new();
+    for (update, reason) in refused {
+        let why = match reason {
+            Refusal::NonFastForward => "non-fast-forward",
+            Refusal::ClobbersTag => "would clobber existing tag",
+        };
+        text.push_str(&format!(" ! [rejected]        {} -> {} ({why})\n", update.source, update.local));
+    }
+    text.push_str(
+        "error: some local refs could not be updated; try running\n 'git remote prune' to remove any old, conflicting branches",
+    );
+    crate::process::git_error(text, 1)
+}
+
 fn lock_error(error: git2::Error) -> anyhow::Error {
     crate::process::git_error(
         format!(
@@ -532,6 +541,196 @@ fn lock_error(error: git2::Error) -> anyhow::Error {
         ),
         1,
     )
+}
+
+// ---- with a reference-transaction hook ------------------------------------------------------------------------------
+
+/// A fetch that ended before every reference was written: the error, and how many FETCH_HEAD entries (in the order of
+/// `fetched_order`) Git has written by then. Git writes an entry just before it updates that entry's reference.
+pub(crate) struct Stopped {
+    pub error: anyhow::Error,
+    pub entries_written: usize,
+}
+
+const ZERO: &str = "0000000000000000000000000000000000000000";
+
+/// One `reference-transaction` call for a line, `state` being prepared, committed or aborted.
+fn announce(hooks: &mut HookSet, state: &str, lines: &str, strength: Strength, cancel: &Cancel) -> Result<()> {
+    hooks.run("reference-transaction", &[state.to_string()], Some(lines.as_bytes()), &[], strength, cancel).map(|_| ())
+}
+
+/// One reference as its own transaction: `prepared` (a refusal gets `aborted` and stops), the write, `committed`.
+#[allow(clippy::too_many_arguments)]
+fn announce_one(
+    repo: &Repository,
+    label: &str,
+    signature: &Signature<'_>,
+    hooks: &mut HookSet,
+    cancel: &Cancel,
+    update: &Update,
+    change: Change,
+    old: Option<Oid>,
+) -> Result<()> {
+    cancel.check()?;
+    let line = format!(
+        "{} {} {}\n",
+        old.map(|id| id.to_string()).unwrap_or_else(|| ZERO.to_string()),
+        update.oid,
+        update.local
+    );
+    if let Err(error) = announce(hooks, "prepared", &line, Strength::Aborts, cancel) {
+        let _ = announce(hooks, "aborted", &line, Strength::Reports, &Cancel::new());
+        return Err(error);
+    }
+    let message = reflog_message(label, &update.local, change);
+    let write = (|| -> std::result::Result<(), git2::Error> {
+        let mut transaction = repo.transaction()?;
+        transaction.lock_ref(&update.local)?;
+        transaction.set_target(&update.local, update.oid, Some(signature), &message)?;
+        transaction.commit()
+    })();
+    if let Err(error) = write {
+        let _ = announce(hooks, "aborted", &line, Strength::Reports, &Cancel::new());
+        return Err(lock_error(error));
+    }
+    let _ = announce(hooks, "committed", &line, Strength::Reports, &Cancel::new());
+    Ok(())
+}
+
+/// A fetch with an active `reference-transaction` hook, as Git runs it: the references Git prunes go first, in one
+/// transaction (its hook calls differ with whether a pruned reference is in `packed-refs`: Git also runs the transaction
+/// of `packed-refs`); then each reference in the order of `fetched_order` is its own transaction: `prepared` (a hook that
+/// exits non-zero stops the fetch, with `aborted` after it; the references before it stay as they were written),
+/// the write, `committed`. A reference that is already up to date is not announced. Names that cannot be files here are
+/// declined by name, before anything is written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_with_hooks(
+    repo: &Repository,
+    label: &str,
+    updates: &[Update],
+    deletes: &[String],
+    fetched_order: &[&str],
+    hooks: &mut HookSet,
+    cancel: &Cancel,
+) -> std::result::Result<Applied, Stopped> {
+    use crate::network_packed as packed;
+    let stop = |error: anyhow::Error, entries_written: usize| Stopped { error, entries_written };
+    let common = repo.commondir().to_path_buf();
+    let folds = packed::ignores_case(repo);
+    let mut names: Vec<&str> = updates.iter().map(|update| update.local.as_str()).collect();
+    names.extend(deletes.iter().map(String::as_str));
+    if let Some(name) = names.iter().find(|name| packed::is_not_a_file_name(name)) {
+        return Err(stop(
+            crate::process::unsupported_error(
+                "fetch",
+                format!(
+                    "the reference {name} cannot be a file name on this system, and a reference-transaction hook is active, \
+                     which Git's announcement of such a reference this engine does not reproduce; nothing was changed"
+                ),
+            ),
+            0,
+        ));
+    }
+    if folds {
+        let mut seen: std::collections::HashMap<String, String> = Default::default();
+        let mut note = |name: &str| -> bool {
+            match seen.insert(name.to_lowercase(), name.to_string()) {
+                Some(other) => other != name,
+                None => false,
+            }
+        };
+        let mut clash = names.iter().any(|name| note(name));
+        if !clash && let Ok(references) = repo.references() {
+            clash = references.flatten().any(|reference| {
+                reference
+                    .name()
+                    .is_ok_and(|name| names.iter().any(|ours| ours.eq_ignore_ascii_case(name) && *ours != name))
+            });
+        }
+        if clash {
+            return Err(stop(
+                crate::process::unsupported_error(
+                    "fetch",
+                    "two references differ only in capitals and a reference-transaction hook is active, which this engine \
+                     does not announce as Git does; nothing was changed",
+                ),
+                0,
+            ));
+        }
+    }
+    let signature = committer(repo)
+        .map_err(|error| stop(crate::process::git_error(format!("fatal: {}", error.message()), 128), 0))?;
+    // what each reference is now, and what would change
+    let mut refused = Vec::new();
+    let mut writes: Vec<(&Update, Change, Option<Oid>)> = Vec::new();
+    for update in updates {
+        let old = repo.refname_to_id(&update.local).ok();
+        match classify(repo, update, old) {
+            Ok(Change::Unchanged) => {}
+            Ok(change) => writes.push((update, change, old)),
+            Err(reason) => refused.push((update, reason)),
+        }
+    }
+    if !refused.is_empty() {
+        return Err(stop(rejected(&refused), 0));
+    }
+    // the pruned references: one transaction, its references in the order of their names (as Git lists them)
+    let mut sorted_deletes: Vec<String> = deletes.to_vec();
+    sorted_deletes.sort();
+    let deletes = &sorted_deletes[..];
+    if !deletes.is_empty() {
+        let lines: String = deletes.iter().map(|name| format!("{ZERO} {ZERO} {name}\n")).collect();
+        let any_packed = deletes.iter().any(|name| packed::read_packed(&common, name).is_some());
+        let result = (|| -> Result<()> {
+            if any_packed {
+                // Git runs the transaction of `packed-refs` inside this one: each call comes twice
+                announce(hooks, "prepared", &lines, Strength::Aborts, cancel)?;
+                if let Err(error) = announce(hooks, "prepared", &lines, Strength::Aborts, cancel) {
+                    let _ = announce(hooks, "aborted", &lines, Strength::Reports, &Cancel::new());
+                    return Err(error);
+                }
+            } else {
+                let _ = announce(hooks, "aborted", &lines, Strength::Reports, &Cancel::new());
+                announce(hooks, "prepared", &lines, Strength::Aborts, cancel)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = announce(hooks, "aborted", &lines, Strength::Reports, &Cancel::new());
+            return Err(stop(error, 0));
+        }
+        let mut transaction = repo.transaction().map_err(|error| stop(lock_error(error), 0))?;
+        for name in deletes {
+            transaction.lock_ref(name).map_err(|error| stop(lock_error(error), 0))?;
+        }
+        for name in deletes {
+            transaction.remove(name).map_err(|error| stop(lock_error(error), 0))?;
+        }
+        transaction.commit().map_err(|error| stop(lock_error(error), 0))?;
+        let _ = announce(hooks, "committed", &lines, Strength::Reports, &Cancel::new());
+        if any_packed {
+            let _ = announce(hooks, "committed", &lines, Strength::Reports, &Cancel::new());
+        }
+    }
+    // every other reference in turn
+    let mut done = vec![false; writes.len()];
+    for (at, source) in fetched_order.iter().enumerate() {
+        for (index, (update, change, old)) in writes.iter().enumerate() {
+            if !done[index] && update.source == *source {
+                done[index] = true;
+                announce_one(repo, label, &signature, hooks, cancel, update, *change, *old)
+                    .map_err(|e| stop(e, at + 1))?;
+            }
+        }
+    }
+    // a reference whose entry is not among the ordered ones (not expected) is written last
+    for (index, (update, change, old)) in writes.iter().enumerate() {
+        if !done[index] {
+            announce_one(repo, label, &signature, hooks, cancel, update, *change, *old)
+                .map_err(|e| stop(e, fetched_order.len()))?;
+        }
+    }
+    Ok(Applied { unkept: Vec::new() })
 }
 
 #[cfg(test)]

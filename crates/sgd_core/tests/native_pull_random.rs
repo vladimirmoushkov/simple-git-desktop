@@ -486,9 +486,8 @@ fn hook_events(clone: &Path) -> Vec<String> {
             last.push_str(&format!(" | {line}"));
         }
     }
-    // The fetch inside Git's pull announces the update of the remote-tracking branch as well; the built-in fetch does not
-    // run `reference-transaction` yet (and Git's AUTO_MERGE, which a merge makes, is not made by a fast-forward here).
-    events.retain(|event| !event.contains("refs/remotes/") && !event.contains("AUTO_MERGE"));
+    // Git's AUTO_MERGE, which a merge makes, is not made by a fast-forward here.
+    events.retain(|event| !event.contains("AUTO_MERGE"));
     // in the order they happened, but for the one known move (see `native_pull.rs`, `in_git_order`): Git announces
     // `prepared` for HEAD and the branch after the files and the index were written, this engine before the first file
     let mut at = 0;

@@ -131,10 +131,7 @@ fn a_folder_that_the_commit_did_not_touch_is_not_read() {
         for id in [tree.trim(), blob.trim()] {
             let object = dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
             if object.exists() {
-                let mut permissions = std::fs::metadata(&object).unwrap().permissions();
-                permissions.set_readonly(false);
-                std::fs::set_permissions(&object, permissions).unwrap();
-                std::fs::remove_file(&object).unwrap();
+                remove_object(&object);
                 removed += 1;
             }
         }
@@ -143,10 +140,7 @@ fn a_folder_that_the_commit_did_not_touch_is_not_read() {
         let tree = git_ok(&dir, &["rev-parse", &format!("HEAD:big{folder}")]);
         let id = tree.trim();
         let object = dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
-        let mut permissions = std::fs::metadata(&object).unwrap().permissions();
-        permissions.set_readonly(false);
-        std::fs::set_permissions(&object, permissions).unwrap();
-        std::fs::remove_file(&object).unwrap();
+        remove_object(&object);
         removed += 1;
     }
     assert!(removed >= 10, "objects removed: {removed}");
@@ -318,6 +312,15 @@ fn a_name_that_is_not_text_is_listed_as_git_lists_it() {
     assert_eq!(shown(&ours), shown(&git_files));
 }
 
+/// Deletes a loose object (Git writes them read-only; on Windows that stops the delete).
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_object(object: &Path) {
+    let mut permissions = std::fs::metadata(object).unwrap().permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(object, permissions).unwrap();
+    std::fs::remove_file(object).unwrap();
+}
+
 /// Git with `input` on its standard input (`fast-import`, `mktree`).
 fn git_input(dir: &Path, args: &[&str], input: &[u8]) -> String {
     let mut command = std::process::Command::new(common::git_executable());
@@ -362,11 +365,12 @@ fn deep_repository(sb: &Sandbox, depth: usize) -> (PathBuf, String) {
 
 /// H1: the comparison of two trees does not use the stack for every level of folders. History reads on a pool thread with
 /// 1 MiB of stack, where a stack that overflows ends the whole program: a tree at Git's own depth limit is read on
-/// such a thread, and one past the limit is refused as Git refuses it.
+/// such a thread, and one past the limit is refused as Git refuses it: Git reads a file under 2,048 folders and stops at
+/// 2,049 (`fatal: exceeded maximum allowed tree depth`, checked against it below).
 #[test]
 fn a_tree_as_deep_as_git_reads_is_compared_on_a_small_stack() {
     let sb = Sandbox::new("cft_deep");
-    let (dir, head) = deep_repository(&sb, 2_040);
+    let (dir, head) = deep_repository(&sb, 2_048);
     let expected = git_ok(&dir, &["diff-tree", "-r", "--name-status", "HEAD~1", "HEAD"]);
     assert_eq!(expected.lines().count(), 1, "{expected}");
     let git = native();
@@ -382,7 +386,16 @@ fn a_tree_as_deep_as_git_reads_is_compared_on_a_small_stack() {
     assert!(listed[0].starts_with("M d/d/"), "{}", &listed[0][..20]);
 
     let sb = Sandbox::new("cft_too_deep");
-    let (dir, head) = deep_repository(&sb, 2_100);
+    let (dir, head) = deep_repository(&sb, 2_049);
+    // Git itself refuses this one
+    let refused = std::process::Command::new(common::git_executable())
+        .current_dir(&dir)
+        .args(["diff-tree", "-r", "--name-status", "HEAD~1", "HEAD"])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("exceeded maximum allowed tree depth"));
     let git = native();
     let place = location(&dir);
     let error = std::thread::Builder::new()
@@ -476,10 +489,7 @@ fn a_missing_object_is_named_and_is_not_blamed_on_renames() {
     let head = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
     let tree = git_ok(&dir, &["rev-parse", "HEAD:d/inner"]).trim().to_string();
     let object = dir.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
-    let mut permissions = std::fs::metadata(&object).unwrap().permissions();
-    permissions.set_readonly(false);
-    std::fs::set_permissions(&object, permissions).unwrap();
-    std::fs::remove_file(&object).unwrap();
+    remove_object(&object);
     let error = native().commit_files(&location(&dir), &head, None).expect_err("a tree is missing");
     let text = error.to_string();
     assert!(text.contains(&tree), "the missing object is named: {text}");

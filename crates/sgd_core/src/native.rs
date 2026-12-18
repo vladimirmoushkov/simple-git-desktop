@@ -2129,7 +2129,9 @@ pub(crate) struct TreeDelta {
     pub new: Option<(Oid, u32)>,
 }
 
-/// How deep Git reads a tree (`core.maxTreeDepth`'s default): past it Git stops with an error, and so does this read.
+/// How many folders deep Git reads (`core.maxTreeDepth`'s default): a file under 2,048 folders is read, one under 2,049
+/// stops Git with an error, and so it does this read. The limit is Git's default: a `core.maxTreeDepth` setting is not
+/// read (a deeper limit is refused here; a lower one is not applied).
 const MAX_TREE_DEPTH: usize = 2048;
 
 /// The changed files between two trees (`before` None: an empty one), sorted by path, as libgit2's tree comparison with
@@ -2193,7 +2195,7 @@ pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) ->
     let mut out: Vec<TreeDelta> = Vec::new();
     let mut pending: Vec<Pair> = Vec::new();
     if before != Some(after) {
-        pending.push(Pair { prefix: Vec::new(), old: before, new: Some(after), depth: 1 });
+        pending.push(Pair { prefix: Vec::new(), old: before, new: Some(after), depth: 0 });
     }
     while let Some(Pair { prefix, old, new, depth }) = pending.pop() {
         if depth > MAX_TREE_DEPTH {

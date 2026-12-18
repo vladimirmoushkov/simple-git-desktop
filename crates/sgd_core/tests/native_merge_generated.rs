@@ -703,7 +703,7 @@ fn end_to_end(
     };
     // a third of the rounds change what surrounds the merge: where the branches start, what the person has changed,
     // the hooks and the settings that touch the message
-    let variant = if number % 3 == 0 { 1 + (number / 3) % 9 } else { 0 };
+    let variant = if number.is_multiple_of(3) { 1 + (number / 3) % 9 } else { 0 };
     let base = git_try(dir, &["merge-base", ours, theirs]);
     let base = base.ok().then(|| base.stdout.trim().to_string()).filter(|id| !id.is_empty());
     let (variant, name) = match (variant, &base) {

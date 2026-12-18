@@ -176,7 +176,6 @@ pub(super) fn worked_tree(
 /// What a move did.
 pub(super) struct Landed {
     pub rewritten: bool,
-    pub notices: Vec<String>,
 }
 
 /// Brings the working folder and the index from HEAD's tree to `worked`, the tree of what the merge leaves in the
@@ -278,12 +277,12 @@ pub(super) fn land_changes(
             });
         }
     };
-    let applied = match worktree_writer::apply_with_progress(
+    match worktree_writer::apply_with_progress(
         token,
         &mut txn.index,
         progress.map(|_| &files_done as &dyn Fn(usize, usize)),
     ) {
-        Ok(applied) => applied,
+        Ok(_) => {}
         Err(stopped) => {
             return Err(if stopped.changed {
                 super::partial_error(
@@ -314,7 +313,7 @@ pub(super) fn land_changes(
         }
     };
     worktree_writer::forget_record(&git_dir);
-    Ok(Landed { rewritten, notices: applied.notices })
+    Ok(Landed { rewritten })
 }
 
 /// The conflicted paths hold stages 1 to 3 and no stage 0.
@@ -493,7 +492,6 @@ fn merge_branch_run(
     cancel.check()?;
     let comment = merge_state::comment_character(&repo);
     let message = merge_state::merge_message(&their_ref, Some(branch));
-    let git_dir = repo.path().to_path_buf();
     let landed = land(
         git,
         location,
@@ -664,7 +662,7 @@ fn finish_merge(
             Strength::Aborts,
             cancel,
         )?;
-        hooks.run("commit-msg", &[shown.clone()], None, &environment, Strength::Aborts, cancel)?;
+        hooks.run("commit-msg", std::slice::from_ref(&shown), None, &environment, Strength::Aborts, cancel)?;
         let raw = std::fs::read(git_dir.join("MERGE_MSG")).map_err(|e| io_failure("could not read MERGE_MSG", &e))?;
         let Ok(raw) = String::from_utf8(raw) else {
             return Err(unsupported_error(

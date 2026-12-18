@@ -639,12 +639,10 @@ mod folder_walk_tests {
             "a/file.txt",
             true,
             &|folder| {
-                if made.get() { std::fs::symlink_metadata(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) }.map(
-                    |m| {
+                if made.get() { std::fs::symlink_metadata(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) }
+                    .inspect(|_| {
                         let _ = folder;
-                        m
-                    },
-                )
+                    })
             },
             &|_| {
                 made.set(true);

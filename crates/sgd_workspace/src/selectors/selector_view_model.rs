@@ -207,8 +207,17 @@ impl<T: SelectorRow> SelectorViewModel<T> {
         cx.notify();
     }
 
-    /// The user highlighted a row (a click or hover): it stays on its row when the rows are re-read.
+    /// The user highlighted a row (the pointer entered it): it stays on its row when the rows are re-read, until the
+    /// filter changes or the flyout opens again.
     pub fn set_highlighted(&mut self, item: Option<&Arc<T>>, cx: &mut Context<Self>) {
+        let same = match (&self.highlighted, item) {
+            (Some(now), Some(item)) => Arc::ptr_eq(now, item),
+            (None, None) => true,
+            _ => false,
+        };
+        if same && self.highlight_chosen {
+            return;
+        }
         self.highlight_chosen = true;
         self.highlighted = item.cloned();
         cx.notify();
@@ -327,7 +336,7 @@ impl<T: SelectorRow> SelectorViewModel<T> {
             .ok();
         });
         let worker_cancel = cancel.clone();
-        let read = cx.background_spawn(async move {
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
             let stamp = match stamp_job {
                 Some(job) => Some(job(&worker_cancel)?),
                 None => None,
@@ -337,7 +346,7 @@ impl<T: SelectorRow> SelectorViewModel<T> {
             }
             let items = read_job(&worker_cancel)?;
             anyhow::Ok(Loaded { items: Some(items), stamp })
-        });
+        }));
         self.load_task = cx.spawn(async move |this, cx| {
             let result = read.await;
             crate::latency::draw_main_soon();

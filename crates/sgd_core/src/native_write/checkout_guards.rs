@@ -17,8 +17,13 @@ pub struct Change {
     pub new: Option<(Oid, u32)>,
 }
 
-/// The files that differ between `from` (None: nothing) and `to`.
+/// The files that differ between `from` (None: nothing) and `to`, for a branch switch.
 pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Result<Vec<Change>> {
+    changes_for(repo, from, to, "switch branches")
+}
+
+/// [`changes`] for another operation: `operation` names it in the refusal for a path that is not text ("pull").
+pub fn changes_for(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>, operation: &str) -> Result<Vec<Change>> {
     let diff = repo.diff_tree_to_tree(from, Some(to), None).map_err(|e| super::fatal(&e))?;
     let side = |file: git2::DiffFile<'_>| -> Option<(Oid, u32)> {
         (!file.id().is_zero()).then(|| (file.id(), i32::from(file.mode()) as u32))
@@ -29,7 +34,7 @@ pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Res
         let raw = delta.new_file().path_bytes().or_else(|| delta.old_file().path_bytes());
         let Some(path) = raw.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
             return Err(unsupported_error(
-                "switch branches",
+                operation,
                 "a path that is not valid UTF-8 text is in the way; this engine cannot look after such files; nothing was changed"
                     .to_string(),
             ));
@@ -71,6 +76,22 @@ pub fn would_be_overwritten_with(paths: &[String], verb: &str, advice: &str) -> 
     )
 }
 
+/// Git's wording when staged files and files changed in the working folder both stand in the way: one list for each
+/// kind, each with its verb and advice (Git prints the staged ones first), under one "Aborting". Empty lists are left
+/// out; with one kind it is [`would_be_overwritten_with`].
+pub fn would_be_overwritten_lists(lists: &[&[String]], verb: &str, advice: &str) -> anyhow::Error {
+    let mut text = String::new();
+    for paths in lists.iter().filter(|paths| !paths.is_empty()) {
+        text.push_str(&format!("error: Your local changes to the following files would be overwritten by {verb}:\n"));
+        for path in *paths {
+            text.push_str(&format!("\t{path}\n"));
+        }
+        text.push_str(&format!("{advice}\n"));
+    }
+    text.push_str("Aborting");
+    git_error(text, 1)
+}
+
 /// The stage-0 entry of exactly this path. With `core.ignorecase` libgit2's `get_path` finds `K.log` when the index
 /// holds `k.log`, which is another path to Git's checkout (a capitals-only rename is a removal and an addition); a
 /// different spelling found is looked for again among all entries, which only happens for such names.
@@ -99,6 +120,14 @@ pub fn refuse_unmerged(index: &Index) -> Result<()> {
 /// being left has (a clean path) or what the branch being entered has (already staged the same way). Anything else is
 /// a staged change the checkout would overwrite, whatever the working file looks like.
 pub fn refuse_staged_changes(index: &Index, changes: &[Change]) -> Result<()> {
+    let found = staged_conflicts(index, changes);
+    if found.is_empty() { Ok(()) } else { Err(would_be_overwritten(&found)) }
+}
+
+/// The paths of `changes` whose index entry is neither what the move leaves nor what it brings: staged changes the move
+/// would overwrite. The caller words the refusal: Git lists them apart from the files changed in the working folder
+/// (see [`would_be_overwritten_lists`]), under the operation's own verb.
+pub fn staged_conflicts(index: &Index, changes: &[Change]) -> Vec<String> {
     let mut found = Vec::new();
     for change in changes {
         let staged = exact_entry(index, &change.path).map(|entry| (entry.id, entry.mode));
@@ -107,7 +136,7 @@ pub fn refuse_staged_changes(index: &Index, changes: &[Change]) -> Result<()> {
         }
         found.push(change.path.clone());
     }
-    if found.is_empty() { Ok(()) } else { Err(would_be_overwritten(&found)) }
+    found
 }
 
 /// A submodule folder the branch being entered does not have: libgit2 removes the folder with its files, ignored

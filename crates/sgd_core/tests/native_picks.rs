@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 /// Git, allowed to fail (a conflicting cherry-pick stops with a non-zero exit).
@@ -342,4 +342,72 @@ fn the_attribute_check_of_line_staging_equals_gits() {
     }
     assert_eq!(blocked, 3, "the quoted pattern, the textconv driver and the subfolder rule block");
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}
+
+/// G2 recheck N2: two branches change one binary file differently. libgit2 gives both commits one patch ID (their
+/// text is "Binary files differ"), and the binary flag it reads is not set until the patch is loaded, so the commit
+/// was reported as already contained. Git tells the two apart and lists it. The built-in answer is Git's, or a
+/// refusal that names the binary file; it is never a wrong list.
+#[test]
+fn n2_two_changes_of_one_binary_file_are_not_the_same_change() {
+    let sandbox = Sandbox::new("picks_binary");
+    let path = sandbox.init("repo");
+    sandbox.write_bytes(&path, "logo.png", b"\x89PNG\r\n\x1a\n\0base\0\0");
+    sandbox.write(&path, "readme.txt", "r\n");
+    sandbox.commit(&path, "base");
+    run(&path, &["checkout", "--quiet", "-b", "other"]);
+    sandbox.write_bytes(&path, "logo.png", b"\x89PNG\r\n\x1a\n\0other\0\0");
+    sandbox.commit(&path, "other logo");
+    run(&path, &["checkout", "--quiet", "main"]);
+    sandbox.write_bytes(&path, "logo.png", b"\x89PNG\r\n\x1a\n\0main-\0\0");
+    sandbox.commit(&path, "main logo");
+    let main = run(&path, &["rev-parse", "main"]).trim().to_string();
+    let other = run(&path, &["rev-parse", "other"]).trim().to_string();
+    let oracle = common::git();
+    let want = missing_of(&oracle, &path, Some(&main), &other);
+    assert_eq!(want.len(), 1, "Git lists the other branch's logo commit: {want:?}");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    match built_in.list_missing_commits(&location, Some(&main), &other, &Cancel::new()) {
+        Ok(found) => assert_eq!(found.missing.into_iter().collect::<BTreeSet<_>>(), want, "a wrong list"),
+        Err(error) => assert!(format!("{error:#}").contains("binary"), "{error:#}"),
+    }
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}
+
+/// G2 recheck N5: with several `branch.<name>.merge` values Git tracks the first it reads, libgit2 answers with the
+/// last. The status's upstream and its counts equal Git's, for values in one file and in two.
+#[test]
+fn n5_the_first_merge_value_names_the_upstream() {
+    let sandbox = Sandbox::new("picks_merge_values");
+    let path = sandbox.init("repo");
+    sandbox.write(&path, "a.txt", "a\n");
+    sandbox.commit(&path, "one");
+    run(&path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    sandbox.write(&path, "b.txt", "b\n");
+    sandbox.commit(&path, "two");
+    run(&path, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+    sandbox.write(&path, "c.txt", "c\n");
+    sandbox.commit(&path, "three");
+    run(&path, &["config", "remote.origin.url", "https://example.com/none.git"]);
+    run(&path, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    run(&path, &["config", "branch.main.remote", "origin"]);
+    run(&path, &["config", "branch.main.merge", "refs/heads/main"]);
+    run(&path, &["config", "--add", "branch.main.merge", "refs/heads/dev"]);
+    let describe =
+        |status: &sgd_core::RepositoryStatus| format!("{:?} {} {}", status.upstream, status.ahead, status.behind);
+    let oracle = common::git();
+    let want = describe(&oracle.status_recursive(&oracle.open(&path).unwrap()).unwrap());
+    assert!(want.contains("origin/main"), "Git tracks the first value: {want}");
+    let built_in = native();
+    let got = describe(&built_in.status(&built_in.open(&path).unwrap()).unwrap());
+    assert_eq!(want, got);
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+    // The value of the global file comes before the local one (Git reads the global file first).
+    let global = sandbox.path(&["global-config"]);
+    std::fs::write(&global, "[branch \"main\"]\n\tmerge = refs/heads/dev\n").unwrap();
+    run(&path, &["config", "include.path", global.to_str().unwrap()]);
+    let want = describe(&oracle.status_recursive(&oracle.open(&path).unwrap()).unwrap());
+    let got = describe(&built_in.status(&built_in.open(&path).unwrap()).unwrap());
+    assert_eq!(want, got, "a value from an included file");
 }

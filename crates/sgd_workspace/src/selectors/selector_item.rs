@@ -138,11 +138,21 @@ impl SelectorRowAction {
     }
 }
 
-/// Filtering for selector flyouts: every word must match; title matches rank first. C#: `SelectorFilter`.
+/// Filtering for selector flyouts and searchable drop-down lists: every word must match; title matches rank first.
+/// C#: `SelectorFilter`.
 pub struct SelectorFilter;
 
 impl SelectorFilter {
     pub fn apply<T: Clone>(items: &[T], filter: Option<&str>, item_of: impl Fn(&T) -> &SelectorItem) -> Vec<T> {
+        Self::apply_by(items, filter, |item| {
+            let item = item_of(item);
+            (item.title.as_str(), item.search_text.as_str())
+        })
+    }
+
+    /// The same rules for any rows: `texts` gives a row's title and the text searched, which includes the title. The
+    /// matches come in rank order, rows of one rank in their order.
+    pub fn apply_by<T: Clone>(items: &[T], filter: Option<&str>, texts: impl Fn(&T) -> (&str, &str)) -> Vec<T> {
         let text = filter.map(str::trim).unwrap_or("");
         if text.is_empty() {
             return items.to_vec();
@@ -150,27 +160,26 @@ impl SelectorFilter {
         let tokens: Vec<&str> = text.split_whitespace().collect();
         let mut matches: Vec<(usize, usize)> = Vec::new();
         for (index, item) in items.iter().enumerate() {
-            let item = item_of(item);
-            if !tokens.iter().all(|token| contains_ignore_case(&item.search_text, token)) {
+            let (title, search_text) = texts(item);
+            if !tokens.iter().all(|token| contains_ignore_case(search_text, token)) {
                 continue;
             }
-            matches.push((Self::rank(item, text, &tokens), index));
+            matches.push((Self::rank(title, text, &tokens), index));
         }
         matches.sort();
         matches.into_iter().map(|(_, index)| items[index].clone()).collect()
     }
 
-    /// 0: title starts with the filter; 1: a title word starts with it; 2: the title has every word; 3: elsewhere.
-    fn rank(item: &SelectorItem, text: &str, tokens: &[&str]) -> usize {
-        let title = &item.title;
+    /// 0: title starts with the filter; 1: a title word starts with it (after a `/`, `-`, space or the like; any
+    /// occurrence counts); 2: the title has every word; 3: elsewhere.
+    fn rank(title: &str, text: &str, tokens: &[&str]) -> usize {
         let (lower_title, lower_text) = (title.to_lowercase(), text.to_lowercase());
         if lower_title.starts_with(&lower_text) {
             return 0;
         }
-        if let Some(at) = lower_title.find(&lower_text)
-            && at > 0
-            && lower_title[..at].chars().next_back().is_some_and(|previous| !previous.is_alphanumeric())
-        {
+        if lower_title.match_indices(&lower_text).any(|(at, _)| {
+            at > 0 && lower_title[..at].chars().next_back().is_some_and(|previous| !previous.is_alphanumeric())
+        }) {
             return 1;
         }
         if tokens.iter().all(|token| contains_ignore_case(title, token)) {

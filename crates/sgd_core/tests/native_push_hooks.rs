@@ -27,7 +27,7 @@ fn engine() -> Git {
     let empty = std::env::temp_dir().join(format!("simplegit-hooks-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     // %ProgramFiles% stays the machine's (where `sh` is); the per-user place is empty
-    Git::native(vec![("LOCALAPPDATA".to_string(), empty.display().to_string())])
+    common::native(vec![("LOCALAPPDATA".to_string(), empty.display().to_string())])
 }
 
 fn setup(sandbox: &Sandbox) -> (PathBuf, PathBuf) {

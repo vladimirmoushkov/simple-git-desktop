@@ -10,7 +10,9 @@
 //! UI-thread commit), and resolves "next presented frame" waits.
 //!
 //! Scenarios ported: cold-launch (`cold-first-diff`), history (`history-enter-return`), select-file
-//! (`file-select`), refresh (`refresh-unchanged`) and large-diff (`history-large-diff`). Others end with an error.
+//! (`file-select`), refresh (`refresh-unchanged`) and large-diff (`history-large-diff`). `select-staged` (`staged-select`,
+//! added for the performance checkpoint, tools/nogit/run-perf-checkpoint.ps1) selects the files of the staged list one
+//! after the other, the staged half of `file-select`. Others end with an error.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -450,6 +452,7 @@ fn normalize(scenario: &str) -> &str {
         "history" => "history-enter-return",
         "tabs" => "tab-switch",
         "select-file" => "file-select",
+        "select-staged" => "staged-select",
         "large-diff" if sgd_trace::option("file").is_some() => "large-diff-scroll",
         "large-diff" => "history-large-diff",
         "refresh" => "refresh-unchanged",
@@ -497,6 +500,7 @@ impl Driver {
             "cold-first-diff" => self.check_window_frame(cx),
             "history-enter-return" => self.history_enter_return(cx).await,
             "file-select" => self.file_select(cx).await,
+            "staged-select" => self.staged_select(cx).await,
             "refresh-unchanged" => self.refresh_unchanged(cx).await,
             "history-large-diff" => self.history_large_diff(cx).await,
             other => bail!("Bench scenario '{other}' is not ported to the GPUI build."),
@@ -834,6 +838,22 @@ impl Driver {
         let files = self.read(cx, |workspace, cx| workspace.commit_file_paths(cx).len());
         for index in 1..files.min(11) {
             self.select_file("history.selectFile", "file", index, Pane::History, cx).await?;
+        }
+        Ok(())
+    }
+
+    /// Clicks the files of the staged list in turn (`--set stagedClicks=N`, default 6; the two files of a short list
+    /// alternate, so every click changes the selection): the staged diff's first rows, as `file_select` times the
+    /// unstaged ones. The action is `changes.selectStaged`.
+    async fn staged_select(&mut self, cx: &mut AsyncApp) -> Result<()> {
+        let staged = self.read(cx, |workspace, cx| workspace.staged_paths(cx).len());
+        let clicks = sgd_trace::option("stagedClicks").and_then(|v| v.parse::<usize>().ok()).unwrap_or(6);
+        if staged == 0 {
+            sgd_trace::write("note", json!({ "text": "no staged files: nothing to select" }));
+            return Ok(());
+        }
+        for step in 0..(if staged == 1 { clicks.min(1) } else { clicks }) {
+            self.select_file("changes.selectStaged", "staged", step % staged, Pane::Changes, cx).await?;
         }
         Ok(())
     }

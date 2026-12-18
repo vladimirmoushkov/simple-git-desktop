@@ -39,6 +39,8 @@ impl Git {
     /// The repository's stashes, newest first (`git stash list`; C#: `ListStashesAsync`). Empty for a bare
     /// repository.
     pub fn stashes(&self, location: &RepositoryLocation) -> Result<Vec<StashEntry>> {
+        // a named step where a test makes the read fail or panic (`native_write::set_failpoint`)
+        crate::native_write::failpoint("read:stashes")?;
         let Some(directory) = &location.worktree_path else { return Ok(vec![]) };
         // Git lists the stash from its reflog. With the files backend and no reflog there is nothing to list (Git prints
         // nothing even when refs/stash itself exists), so no process is needed: the common case of a repository that
@@ -132,6 +134,10 @@ impl Git {
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before stashing."), 1));
             }
+            if self.is_native() {
+                let message = message.map(str::trim).filter(|m| !m.is_empty());
+                return crate::native_stash_push::push(self, location, message, include_untracked, cancel);
+            }
             let before = self.stash_tip(&directory)?;
             let mut args: Vec<String> = vec!["stash".into(), "push".into()];
             if include_untracked {
@@ -168,6 +174,9 @@ impl Git {
             let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
+            }
+            if self.is_native() {
+                return crate::native_stash_apply::apply(self, location, stash, drop, cancel);
             }
             self.verify_stash(&directory, stash)?;
             if !self.unmerged_paths(&directory)?.is_empty() {
@@ -215,6 +224,10 @@ impl Git {
 
     /// Check the exact snapshot used for verification. A separate earlier lookup can already be stale.
     fn drop_if_current(&self, directory: &Path, stash: &StashEntry) -> Result<bool> {
+        if self.is_native() {
+            let location = self.open(directory)?;
+            return crate::native_stash::drop_entry(self, &location, stash.index, &stash.id);
+        }
         let Some(expected) = remaining_stashes(self.stash_id_list(directory)?, stash.index, &stash.id) else {
             return Ok(false);
         };

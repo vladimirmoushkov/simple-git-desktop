@@ -22,14 +22,15 @@
 //! What is declined (the whole status, with the reason): a `.gitignore` that is a link or a folder, a file with a NUL
 //! byte or above 16 MiB (Git skips a large one with a warning), `core.excludesFile` in a form Git resolves elsewhere.
 
-use crate::native_patch::attributes::{Pattern, match_basename, match_pathname, named_file};
-use crate::process::Decline;
 use crate::Git;
-use crate::index::IndexFile;
+use crate::index::{IndexEntry, IndexFile};
 use crate::model::RepositoryLocation;
+use crate::native_patch::attributes::{Pattern, match_basename, match_pathname, named_file};
+use crate::native_stale::{Stale, StatRules};
+use crate::process::Decline;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Larger than any real `.gitignore`; Git itself reads up to 100 MB.
 const FILE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -170,18 +171,25 @@ impl Ignore {
     /// system, so a checkout of 10,000 folders is walked in a fraction of the time (and beside libgit2's own walk).
     pub(crate) fn walk(&self, tracked: &Tracked<'_>, threads: usize) -> Result<Walked, Decline> {
         struct Work {
-            queue: Vec<String>,
+            /// A folder, whether only its tracked files are looked at (an ignored folder that holds some), and whether
+            /// a junction lies on the way to it (Git reads through it as through a folder).
+            queue: Vec<(String, bool, bool)>,
             busy: usize,
             found: Walked,
             failed: Option<Decline>,
         }
-        let work = Mutex::new(Work { queue: vec![String::new()], busy: 0, found: Walked::default(), failed: None });
+        let work = Mutex::new(Work {
+            queue: vec![(String::new(), false, false)],
+            busy: 0,
+            found: Walked::default(),
+            failed: None,
+        });
         let wake = Condvar::new();
         std::thread::scope(|scope| {
             for _ in 0..threads.max(1) {
                 scope.spawn(|| {
                     loop {
-                        let directory = {
+                        let (directory, only_tracked, through) = {
                             let mut state = work.lock().expect("the walk state is not poisoned");
                             loop {
                                 if state.failed.is_some() || (state.queue.is_empty() && state.busy == 0) {
@@ -197,7 +205,14 @@ impl Ignore {
                         };
                         let mut local = Walked::default();
                         let mut below = Vec::new();
-                        let outcome = self.list(&directory, tracked, &mut local, &mut below);
+                        // A panic in one folder must not leave `busy` raised: the other workers would wait for it for
+                        // ever (and `thread::scope` with them). It ends the walk as a refusal, like any other failure.
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.list(&directory, only_tracked, through, tracked, &mut local, &mut below)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(Decline::new("a folder of the working tree could not be listed (an internal error)"))
+                        });
                         let mut state = work.lock().expect("the walk state is not poisoned");
                         state.busy -= 1;
                         match outcome {
@@ -206,6 +221,8 @@ impl Ignore {
                                 state.found.files.extend(local.files);
                                 state.found.nested.extend(local.nested);
                                 state.found.unread.extend(local.unread);
+                                state.found.stale.extend(local.stale);
+                                state.found.through_links.extend(local.through_links);
                             }
                             Err(decline) => {
                                 state.failed.get_or_insert(decline);
@@ -224,14 +241,21 @@ impl Ignore {
     }
 
     /// One folder of the walk: its untracked files and nested repositories go to `found`, the folders to enter next to
-    /// `below`.
+    /// `below`. The tracked files whose stat data no longer fits the index (`Tracked::with_stat`) go to `found.stale`;
+    /// `only_tracked` is a folder a rule ignores that holds tracked files, where nothing else is looked at.
     fn list(
         &self,
         directory: &str,
+        only_tracked: bool,
+        through: bool,
         tracked: &Tracked<'_>,
         found: &mut Walked,
-        below: &mut Vec<String>,
+        below: &mut Vec<(String, bool, bool)>,
     ) -> Result<(), Decline> {
+        #[cfg(test)]
+        if tests::PANIC_IN_FOLDER.lock().unwrap().as_deref() == Some(directory) {
+            panic!("a test makes the listing of {directory} fail");
+        }
         let folder = if directory.is_empty() { self.worktree.clone() } else { self.worktree.join(directory) };
         let entries = std::fs::read_dir(&folder)
             .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
@@ -240,6 +264,9 @@ impl Ignore {
                 .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
+                if only_tracked {
+                    continue;
+                }
                 let shown = format!("{directory}/{}", name.to_string_lossy());
                 found.unread.push((shown.trim_start_matches('/').to_string(), crate::native::NOT_TEXT.to_string()));
                 continue;
@@ -248,25 +275,47 @@ impl Ignore {
                 continue;
             }
             let path = if directory.is_empty() { name.to_string() } else { format!("{directory}/{name}") };
-            let kind = entry
-                .file_type()
-                .map_err(|error| Decline::transient(format!("{path} could not be read ({error})")))?;
-            if cfg!(windows) && kind.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
-                // A junction (or a link to a folder) is a folder to Git, which then applies the folder patterns to it.
+            let kind =
+                entry.file_type().map_err(|error| Decline::transient(format!("{path} could not be read ({error})")))?;
+            if only_tracked && kind.is_symlink() {
+                continue;
+            }
+            // A junction (or a link to a folder) is a folder to Git, which reads through it and applies the folder
+            // patterns to it. Where it stands in the place of a tracked folder it is read as a folder here too.
+            let link_folder = cfg!(windows)
+                && kind.is_symlink()
+                && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir())
+                && !tracked.has_file(&path);
+            let replaces_tracked = link_folder && tracked.holds_files_below(&path);
+            if link_folder && !replaces_tracked {
                 found.unread.push((
                     path,
                     "it is a link to a folder, which Git may read as a folder and libgit2 as a file".to_string(),
                 ));
-            } else if kind.is_dir() {
-                if tracked.is_gitlink(&path) || self.is_ignored(&path, true)? {
+            } else if kind.is_dir() || replaces_tracked {
+                if tracked.is_gitlink(&path) {
+                    continue;
+                }
+                if only_tracked || self.is_ignored(&path, true)? {
+                    // Not listed, but a tracked file below it can still have changed.
+                    if (tracked.stat_wanted() || replaces_tracked) && tracked.holds_files_below(&path) {
+                        below.push((path, true, through || replaces_tracked));
+                    }
                     continue;
                 }
                 if entry.path().join(".git").exists() && !tracked.holds_files_below(&path) {
                     found.nested.push(format!("{path}/"));
                     continue;
                 }
-                below.push(path);
-            } else if !tracked.has_file(&path) && !self.is_ignored(&path, false)? {
+                below.push((path, false, through || replaces_tracked));
+            } else if tracked.has_file(&path) {
+                if through {
+                    found.through_links.push(path.clone());
+                }
+                if let Some(stale) = tracked.stale(&path, &entry) {
+                    found.stale.push(stale);
+                }
+            } else if !only_tracked && !self.is_ignored(&path, false)? {
                 found.files.push(path);
             }
         }
@@ -279,8 +328,12 @@ impl Ignore {
 pub(crate) struct Tracked<'a> {
     index: Option<&'a IndexFile>,
     fold: bool,
-    /// Lower-case names of every entry (only when folding).
-    folded: HashSet<String>,
+    /// Lower-case names of every entry and the place of its first one (only when folding).
+    folded: HashMap<String, usize>,
+    /// The lower-case names sorted, for the question of a folder (made when it is first asked, when folding).
+    folded_sorted: OnceLock<Vec<String>>,
+    /// How the stat data of the entries are compared, when the walk is to name the files that no longer fit them.
+    stat: Option<StatRules>,
     /// The submodules (gitlinks), as `folded` is.
     gitlinks: HashSet<String>,
 }
@@ -288,22 +341,55 @@ pub(crate) struct Tracked<'a> {
 impl<'a> Tracked<'a> {
     pub(crate) fn new(index: Option<&'a IndexFile>, fold: bool) -> Tracked<'a> {
         let entries = index.map(|index| index.entries.as_slice()).unwrap_or_default();
-        let mut folded = HashSet::with_capacity(if fold { entries.len() } else { 0 });
+        let mut folded = HashMap::with_capacity(if fold { entries.len() } else { 0 });
         let mut gitlinks = HashSet::new();
-        for entry in entries {
+        for (place, entry) in entries.iter().enumerate() {
             if entry.mode == 0o160000 {
                 gitlinks.insert(if fold { entry.path.to_ascii_lowercase() } else { entry.path.clone() });
             }
             if fold {
-                folded.insert(entry.path.to_ascii_lowercase());
+                folded.entry(entry.path.to_ascii_lowercase()).or_insert(place);
             }
         }
-        Tracked { index, fold, folded, gitlinks }
+        Tracked { index, fold, folded, folded_sorted: OnceLock::new(), gitlinks, stat: None }
+    }
+
+    /// The walk also names the tracked files that look other than their entry says.
+    pub(crate) fn with_stat(mut self, rules: StatRules) -> Tracked<'a> {
+        self.stat = Some(rules);
+        self
+    }
+
+    fn stat_wanted(&self) -> bool {
+        self.stat.is_some()
+    }
+
+    /// The stage-0 entry of a tracked file the walk found (with `core.ignorecase`, whatever its case).
+    fn entry(&self, path: &str) -> Option<&IndexEntry> {
+        let index = self.index?;
+        if self.fold {
+            let place = *self.folded.get(&path.to_ascii_lowercase())?;
+            index.entries.get(place).filter(|entry| entry.stage == 0)
+        } else {
+            index.find(path)
+        }
+    }
+
+    /// The file when its stat data no longer fits its entry (see `native_stale`).
+    fn stale(&self, path: &str, found: &std::fs::DirEntry) -> Option<Stale> {
+        let rules = self.stat.as_ref()?;
+        let entry = self.entry(path)?;
+        if !entry.is_regular_file() {
+            return None;
+        }
+        let metadata = found.metadata().ok()?;
+        let resized = crate::native_stale::check(rules, entry, &metadata)?;
+        Some(Stale { path: entry.path.clone(), resized })
     }
 
     pub(crate) fn has_file(&self, path: &str) -> bool {
         if self.fold {
-            self.folded.contains(&path.to_ascii_lowercase())
+            self.folded.contains_key(&path.to_ascii_lowercase())
         } else {
             self.index.is_some_and(|index| index.find(path).is_some())
         }
@@ -320,9 +406,14 @@ impl<'a> Tracked<'a> {
     fn holds_files_below(&self, path: &str) -> bool {
         let Some(index) = self.index else { return false };
         if self.fold {
-            // A rare question (a nested repository), so the entries are read through rather than indexed.
+            let sorted = self.folded_sorted.get_or_init(|| {
+                let mut names: Vec<String> = self.folded.keys().cloned().collect();
+                names.sort_unstable();
+                names
+            });
             let prefix = format!("{}/", path.to_ascii_lowercase());
-            return index.entries.iter().any(|entry| entry.path.to_ascii_lowercase().starts_with(&prefix));
+            let at = sorted.partition_point(|name| name.as_bytes() < prefix.as_bytes());
+            return sorted.get(at).is_some_and(|name| name.starts_with(&prefix));
         }
         let prefix = format!("{path}/");
         let at = index.entries.partition_point(|entry| entry.path.as_bytes() < prefix.as_bytes());
@@ -336,12 +427,18 @@ pub(crate) struct Walked {
     pub files: Vec<String>,
     pub nested: Vec<String>,
     pub unread: Vec<(String, String)>,
+    /// Tracked files that look other than their index entry says (only when the walk was asked for them).
+    pub stale: Vec<Stale>,
+    /// Tracked files found below a junction that stands where a tracked folder was: Git reads through the junction, so
+    /// they are there, whatever libgit2 (which does not) says.
+    pub through_links: Vec<String>,
 }
 
 /// A file Git reads for patterns: None when it is missing. `no_follow` is a `.gitignore` of the checkout, which Git
 /// opens without following links (and skips with a warning); it is declined here, as `.gitattributes` are.
 fn read_file(file: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, Decline> {
-    let transient = |error: std::io::Error| Decline::transient(format!("{} could not be read ({error})", file.display()));
+    let transient =
+        |error: std::io::Error| Decline::transient(format!("{} could not be read ({error})", file.display()));
     let metadata = match std::fs::symlink_metadata(file) {
         Ok(metadata) => metadata,
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
@@ -500,7 +597,9 @@ impl IgnoreSetup {
         if bare.is_empty()
             || bare.starts_with('/')
             || bare.contains('\\')
-            || bare.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git"))
+            || bare
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git"))
         {
             return IgnoreAnswer::CannotTell(format!("{path} is not a path inside the working folder"));
         }
@@ -514,5 +613,44 @@ impl IgnoreSetup {
             Ok(false) => IgnoreAnswer::NotIgnored,
             Err(decline) => IgnoreAnswer::CannotTell(decline.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A folder (of the walk) whose listing panics, for the test below only (the product has no such switch).
+    pub(super) static PANIC_IN_FOLDER: Mutex<Option<String>> = Mutex::new(None);
+
+    /// H1 of the review of the guards: a panic in one folder left `busy` raised, so the other workers waited for it for
+    /// ever and every later status read of the checkout with them. It ends the walk with a refusal now.
+    #[test]
+    fn a_panic_in_a_folder_ends_the_walk_with_a_refusal_and_does_not_hang() {
+        let root = std::env::temp_dir().join(format!("sgd-walk-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["one", "two", "sgd-panic-here", "three/inside"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("f.txt"), "x").unwrap();
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let walked_root = root.clone();
+        std::thread::spawn(move || {
+            let config = git2::Config::new().unwrap();
+            let ignore = Ignore::new(&config, None, &walked_root.join(".git"), &walked_root).unwrap();
+            let tracked = Tracked::new(None, false);
+            *PANIC_IN_FOLDER.lock().unwrap() = Some("sgd-panic-here".to_string());
+            let first = ignore.walk(&tracked, 4).map(|walked| walked.files.len());
+            *PANIC_IN_FOLDER.lock().unwrap() = None;
+            let second = ignore.walk(&tracked, 4).map(|walked| walked.files.len());
+            let _ = sender.send((first, second));
+        });
+        let (first, second) = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the walk must end, not wait for the panicked worker");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(first.is_err(), "a panic in a folder is a refusal, never a list of files");
+        assert_eq!(second.unwrap(), 4, "the next walk works");
     }
 }

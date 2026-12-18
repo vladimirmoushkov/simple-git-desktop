@@ -969,3 +969,131 @@ fn cancel_stops_a_running_commit_hook_and_leaves_the_repository_as_it_was(cx: &m
     assert!(!repo.join(".git/index.lock").exists() && !repo.join(".git/HEAD.lock").exists());
     assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
+
+/// M1 of the review of the guards: a drafts file that could not be read at the start was taken for "no drafts", and the
+/// first edit replaced it with this session's message alone: the unsent messages of the other checkouts were gone. The
+/// error shows, nothing is written while the file is unknown, and the next refresh reads it again and merges it.
+#[cfg(windows)]
+#[gpui::test]
+fn drafts_that_could_not_be_read_are_not_overwritten_and_come_back_with_the_next_refresh(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let sandbox = Sandbox::new("drafts_locked");
+    let main = sandbox.repository("drafts-locked", &[("a.txt", "a\n")]);
+    let linked = sandbox.path(&["drafts-locked-linked"]);
+    run(&main, &["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()]);
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Main draft");
+    open_checkout(&app, cx, &linked);
+    app.type_message(cx, "Linked draft");
+    app.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let file = app.settings_folder.path(&["settings.drafts.json"]);
+    assert!(file.exists());
+
+    // the file is held (no sharing), as an antivirus scan or a backup does
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let restarted = app.restart(cx, &main);
+    let blocked = restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked());
+    assert!(blocked, "the unreadable file must stop the saving");
+    let error = restarted
+        .operations
+        .read_with(cx, |operations, _| operations.error().map(|error| format!("{} {}", error.summary, error.details)));
+    assert!(error.is_some_and(|text| text.contains("could not be read")), "the failed read is reported");
+    restarted.type_message(cx, "Typed meanwhile");
+    restarted.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    drop(held);
+
+    // the next refresh reads the file again: saving starts and the other checkout's message is still in the file
+    restarted.refresh(cx);
+    assert!(pump(cx, |cx| !restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked())));
+    restarted.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("Linked draft"), "the other checkout's message is lost: {saved}");
+    assert!(saved.contains("Typed meanwhile"), "{saved}");
+}
+
+/// F2: a copy of unsaved messages that an earlier session left is told once, also when the first read of the file
+/// failed and the retry (the next refresh) is the one that finds it.
+#[cfg(windows)]
+#[gpui::test]
+fn a_copy_left_by_an_earlier_session_is_told_when_the_retry_finds_it(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let sandbox = Sandbox::new("drafts_copy_retry");
+    let main = sandbox.repository("drafts-copy-retry", &[("a.txt", "a\n")]);
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Saved before");
+    app.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let file = app.settings_folder.path(&["settings.drafts.json"]);
+    let copy = app.settings_folder.path(&["settings.drafts.unsaved-1700000000.json"]);
+    std::fs::write(&copy, "{}").unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let restarted = app.restart(cx, &main);
+    assert!(restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked()));
+    assert!(
+        restarted.operations.read_with(cx, |operations, _| operations.notice().is_none_or(|n| !n.contains("unsaved")))
+    );
+    drop(held);
+    restarted.refresh(cx);
+    assert!(pump(cx, |cx| !restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked())));
+    let notice = restarted
+        .operations
+        .read_with(cx, |operations, _| operations.notice().map(|n| n.to_string()))
+        .unwrap_or_default();
+    assert!(notice.contains("settings.drafts.unsaved-1700000000.json.kept"), "{notice}");
+    assert!(!copy.exists());
+}
+
+/// N3 of the recheck: after a panic in the read of the saved messages the person is told, in the same words, that what
+/// they type is not saved; typing reads the file again, and when that works the block is lifted although no refresh came.
+#[gpui::test]
+fn a_panic_in_the_read_of_the_drafts_says_that_nothing_is_saved_and_typing_lifts_the_block(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("drafts_panic");
+    let main = sandbox.repository("drafts-panic", &[("a.txt", "a\n")]);
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Saved before");
+    app.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let file = app.settings_folder.path(&["settings.drafts.json"]);
+    assert!(file.exists());
+
+    sgd_workspace::workflow::draft_test_hooks::panic_reading(&file, true);
+    let restarted = app.restart(cx, &main);
+    let text = restarted.operations.read_with(cx, |operations, _| {
+        operations.error().map(|error| format!("{} {}", error.summary, error.details)).unwrap_or_default()
+    });
+    assert!(text.contains("could not be read") && text.contains("not saved"), "the panic is not told as such: {text}");
+    assert!(text.contains("internal error"), "{text}");
+    assert!(restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked()));
+
+    // typing while it is still failing reads again and says so again (after the pause between tries)
+    std::thread::sleep(sgd_workspace::shell::ComposerViewModel::DRAFTS_RETRY + std::time::Duration::from_millis(200));
+    restarted.operations.update(cx, |operations, cx| operations.dismiss_error(cx));
+    restarted.type_message(cx, "Typed during the failure");
+    assert!(pump(cx, |cx| restarted.operations.read_with(cx, |operations, _| operations.error().is_some())));
+    let again = restarted
+        .operations
+        .read_with(cx, |operations, _| operations.error().map(|error| error.details.clone()).unwrap_or_default());
+    assert!(again.contains("not saved"), "a later failed read is silent: {again}");
+
+    // the read works again: typing lifts the block, without a refresh, and what was typed is saved with the old message
+    sgd_workspace::workflow::draft_test_hooks::panic_reading(&file, false);
+    std::thread::sleep(sgd_workspace::shell::ComposerViewModel::DRAFTS_RETRY + std::time::Duration::from_millis(200));
+    restarted.type_message(cx, "Typed after the failure");
+    assert!(pump(cx, |cx| !restarted.composer.read_with(cx, |composer, _| composer.drafts().is_saving_blocked())));
+    restarted.composer.read_with(cx, |composer, _| composer.drafts().flush());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("Typed after the failure"), "{saved}");
+}
+
+/// N1 of the recheck (the part that was never wired): the app's quit writes what was typed in the last moments, which
+/// the pause before a save would otherwise lose.
+#[gpui::test]
+fn the_app_quitting_writes_the_message_typed_a_moment_ago(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("drafts_quit");
+    let main = sandbox.repository("drafts-quit", &[("a.txt", "a\n")]);
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Typed just before the quit");
+    let file = app.settings_folder.path(&["settings.drafts.json"]);
+    assert!(!file.exists(), "the save pause has not passed yet");
+    cx.update(|cx| cx.shutdown());
+    let saved = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(saved.contains("Typed just before the quit"), "the quit did not write the message: {saved:?}");
+}

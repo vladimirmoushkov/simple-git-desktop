@@ -138,9 +138,11 @@ impl WorktreeRules {
         Self::is_linked(tree) && tree.is_locked
     }
 
-    /// Delete: a linked, unlocked, present worktree (Git also refuses one with changes).
+    /// Delete: a linked, unlocked, present worktree (Git also refuses one with changes), or a Missing one whose folder
+    /// an earlier removal of ours deleted before it stopped (`removal_pending`, read by the worker that lists): Delete
+    /// finishes it. Every other Missing row has no Delete.
     pub fn can_delete(tree: &Worktree) -> bool {
-        !tree.is_main && !tree.is_bare && !tree.is_locked && !tree.is_prunable
+        !tree.is_main && !tree.is_bare && !tree.is_locked && (!tree.is_prunable || tree.removal_pending)
     }
 
     /// Where Git runs, and what opens afterwards, when the open worktree itself is deleted: the main checkout if it

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 fn describe(status: &RepositoryStatus) -> String {
@@ -28,7 +28,7 @@ fn describe(status: &RepositoryStatus) -> String {
 fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     let oracle = common::git();
     let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_recursive(&location).expect("git status");
+    let want = oracle.status_command(&location).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =
@@ -73,7 +73,7 @@ fn describe_without(status: &RepositoryStatus, except: &[&str]) -> String {
 fn assert_same_but(checkout: &Path, unread: &[&str], what: &str) -> RepositoryStatus {
     let oracle = common::git();
     let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_recursive(&location).expect("git status");
+    let want = oracle.status_command(&location).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =
@@ -220,8 +220,13 @@ fn d2_an_attribute_rule_concerns_the_files_it_matches() {
     assert_same(&path, "a filter rule that matches no file, and a rule that switches the filter off");
     run(&path, &["config", "filter.up.clean", "cat"]);
     run(&path, &["config", "filter.up.smudge", "cat"]);
-    sandbox.write(&path, "c.up", "edited under a filter\n");
+    // The same size, another time: Git reads the file through the filter, which only Git runs.
+    sandbox.write(&path, "c.up", "LOWER\n");
     assert_same_but(&path, &["c.up"], "a file a configured filter applies to");
+    // Another size: Git calls it modified without reading it (so without running the filter), as the built-in status.
+    sandbox.write(&path, "c.up", "edited under a filter\n");
+    assert_same(&path, "a file of another size under a configured filter");
+    sandbox.write(&path, "c.up", "LOWER\n");
     // The filter is not configured: Git does nothing with the attribute.
     run(&path, &["config", "--unset", "filter.up.clean"]);
     run(&path, &["config", "--unset", "filter.up.smudge"]);
@@ -263,6 +268,46 @@ fn d7_names_that_differ_only_in_case_are_refused_for_those_files() {
     sandbox.write(&path, "Readme.md", "readme\n");
     sandbox.write(&path, "other.txt", "edited\n");
     assert_same_but(&path, &["Readme.md", "readme.md"], "two names in two cases");
+}
+
+/// A junction in the place of a tracked folder (Windows): Git reads through it, so the tracked files that are there
+/// are compared, the missing ones are deleted and a new one is untracked. libgit2 does not read through it and
+/// called every tracked file below it deleted.
+#[cfg(windows)]
+#[test]
+fn a_junction_in_the_place_of_a_tracked_folder_is_read_through_as_git_reads_it() {
+    let sandbox = Sandbox::new("g2_junction_tracked");
+    let path = repo(
+        &sandbox,
+        &[
+            ("dir/a.txt", "one\n"),
+            ("dir/b.txt", "two\n"),
+            ("dir/d.txt", "same\n"),
+            ("dir/sub/e.txt", "deeper\n"),
+            ("top.txt", "t\n"),
+        ],
+    );
+    let target = sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(target.join("sub")).unwrap();
+    std::fs::write(target.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(target.join("d.txt"), "same\n").unwrap();
+    std::fs::write(target.join("c.txt"), "new\n").unwrap();
+    std::fs::write(target.join("sub/e.txt"), "deeper, changed\n").unwrap();
+    std::fs::remove_dir_all(path.join("dir")).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(path.join("dir"))
+        .arg(&target)
+        .output()
+        .expect("mklink");
+    assert!(made.status.success(), "{made:?}");
+    let got = assert_same(&path, "a junction where a tracked folder was");
+    let rows: Vec<String> =
+        got.changes.iter().map(|c| format!("{}{} {}", c.index_code, c.worktree_code, c.path)).collect();
+    assert!(
+        rows.iter().any(|r| r.ends_with("M dir/a.txt")) && rows.iter().any(|r| r.ends_with("D dir/b.txt")),
+        "{rows:?}"
+    );
 }
 
 //@@ D9

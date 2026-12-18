@@ -252,11 +252,22 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        self.switch_noticing(location, branch, progress, cancel).map(|_| ())
+    }
+
+    /// As `switch`; also returns the notices of files the built-in engine could not write as the branch has them (Git
+    /// prints them as warnings and goes on): each names a file that shows as changed afterwards. Empty with Git.
+    pub fn switch_noticing(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
         if self.is_native() {
-            return Err(crate::process::unsupported_error(
-                "switch branches",
-                "switching branches is not built into Simple Git Desktop yet",
-            ));
+            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+                crate::native_write::switch_branch_with_progress(self, location, branch, progress, cancel)
+            });
         }
         let mut args = strings(&["switch"]);
         if progress.is_some() {
@@ -266,6 +277,7 @@ impl Git {
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
             self.run_local_write(location, &require_worktree(location)?, &args, progress, &[])
         })
+        .map(|()| Vec::new())
     }
 
     /// A write of the local operations (switch, merge, commit, add worktree) in `directory`, inside the write lock:
@@ -332,6 +344,13 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         ensure_branch_name(branch)?;
+        if self.is_native() {
+            crate::native_worktrees::refuse_unmakeable_name(path)?;
+            let folder = full_path(path);
+            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+                crate::native_worktrees::add(self, location, &folder, branch, start_point, cancel)
+            });
+        }
         let path = text(&full_path(path));
         let args = match start_point {
             Some(start) => strings(&["worktree", "add", "-b", branch, "--", &path, start]),
@@ -344,6 +363,13 @@ impl Git {
 
     /// `git worktree move`. C#: `MoveWorktreeAsync`.
     pub fn move_worktree(&self, location: &RepositoryLocation, worktree: &Worktree, destination: &Path) -> Result<()> {
+        if self.is_native() {
+            linked_path(worktree)?;
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                self.release_readers(location);
+                crate::native_worktrees::relocate(self, location, worktree, &full_path(destination))
+            });
+        }
         let args = strings(&["worktree", "move", "--", &linked_path(worktree)?, &text(&full_path(destination))]);
         self.relocate_worktree(location, worktree, &args, false)
     }
@@ -356,6 +382,12 @@ impl Git {
         reason: Option<&str>,
     ) -> Result<()> {
         let path = linked_path(worktree)?;
+        if self.is_native() {
+            let reason = reason.filter(|r| !r.trim().is_empty());
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_worktrees::lock(self, location, worktree, reason)
+            });
+        }
         let args = match reason.filter(|r| !r.trim().is_empty()) {
             None => strings(&["worktree", "lock", "--", &path]),
             Some(reason) => strings(&["worktree", "lock", "--reason", reason, "--", &path]),
@@ -365,14 +397,67 @@ impl Git {
 
     /// `git worktree unlock`. C#: `UnlockWorktreeAsync`.
     pub fn unlock_worktree(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<()> {
+        if self.is_native() {
+            linked_path(worktree)?;
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_worktrees::unlock(self, location, worktree)
+            });
+        }
         let args = strings(&["worktree", "unlock", "--", &linked_path(worktree)?]);
         self.mutate(location, &args, false, false, None)
     }
 
     /// `git worktree remove`. C#: `RemoveWorktreeAsync`.
     pub fn remove_worktree(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<()> {
-        let args = strings(&["worktree", "remove", "--", &linked_path(worktree)?]);
+        self.remove_worktree_with(location, worktree, 0)
+    }
+
+    /// `git worktree remove` with `--force` given `force` times (0, 1: a worktree with changes or submodules, 2: also
+    /// a locked one). The app asks for 0 only: it explains a worktree with changes instead.
+    pub fn remove_worktree_with(&self, location: &RepositoryLocation, worktree: &Worktree, force: u8) -> Result<()> {
+        let path = linked_path(worktree)?;
+        if self.is_native() {
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                let from = self.checkout_outside(location, worktree)?;
+                self.release_readers(location);
+                crate::native_worktree_remove::remove(self, &from, worktree, force)
+            });
+        }
+        let mut args = strings(&["worktree", "remove"]);
+        for _ in 0..force.min(2) {
+            args.push("--force".to_string());
+        }
+        args.push("--".to_string());
+        args.push(path);
         self.relocate_worktree(location, worktree, &args, true)
+    }
+
+    /// Whether a removal of this worktree by this engine stopped halfway and left its marker, and HEAD and the entries
+    /// of the index are still as it left them: the committed files that are missing are the removal's own. The
+    /// removal itself still proves every file that is there. Always `false` for the command route.
+    pub fn worktree_removal_pending(&self, location: &RepositoryLocation, worktree: &Worktree) -> bool {
+        if !self.is_native() || linked_path(worktree).is_err() {
+            return false;
+        }
+        match self.checkout_outside(location, worktree) {
+            Ok(from) => crate::native_worktree_remove::removal_pending(self, &from, worktree),
+            Err(_) => false,
+        }
+    }
+
+    /// The checkout a removal runs from: the open one, unless it is the worktree itself (then another one that is
+    /// present, as `relocate_worktree` picks it).
+    fn checkout_outside(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<RepositoryLocation> {
+        if !same_text(&text(location.command_directory()), &text(&worktree.path)) {
+            return Ok(location.clone());
+        }
+        let other = self
+            .worktrees(location)?
+            .into_iter()
+            .find(|candidate| candidate.path != worktree.path && !candidate.is_prunable && candidate.path.is_dir())
+            .map(|candidate| candidate.path)
+            .ok_or_else(|| git_error("Open another checkout before moving or removing this worktree.", -1))?;
+        self.open(&other)
     }
 
     /// C#: `RelocateWorktreeAsync`: a move or removal runs from another checkout when the open one is the worktree

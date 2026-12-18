@@ -33,7 +33,71 @@ fn windows_probe() -> FakeProbe {
     FakeProbe::new(OsFamily::Windows).with_files([WIN_KEY]).with_pipes(["openssh-ssh-agent"])
 }
 
+/// A machine whose file check fails (panics) the next time it is asked, as a fault in the platform code would.
+struct PanicOnce {
+    inner: FakeProbe,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::platform::SystemProbe for PanicOnce {
+    fn os(&self) -> OsFamily {
+        self.inner.os()
+    }
+    fn file_exists(&self, path: &str) -> bool {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("the probe failed");
+        }
+        self.inner.file_exists(path)
+    }
+    fn directory_exists(&self, path: &str) -> bool {
+        self.inner.directory_exists(path)
+    }
+    fn directories(&self, path: &str, pattern: &str) -> Vec<String> {
+        self.inner.directories(path, pattern)
+    }
+    fn environment(&self, name: &str) -> Option<String> {
+        self.inner.environment(name)
+    }
+    fn folder(&self, folder: crate::platform::KnownFolder) -> String {
+        self.inner.folder(folder)
+    }
+    fn named_pipes(&self) -> Vec<String> {
+        self.inner.named_pipes()
+    }
+}
+
 // ---------------------------------------------------------------------- authentication fields
+
+#[gpui::test]
+async fn a_path_check_that_panics_is_a_problem_never_no_problem_and_the_next_check_works(cx: &mut TestAppContext) {
+    let host = TestHost::new(cx);
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe = PanicOnce { inner: windows_probe(), armed: armed.clone() };
+    let picker = host.picker.clone();
+    let fields = cx.new(|_| AuthenticationFields::new(Arc::new(ToolDiscovery::new(Arc::new(probe))), Some(picker)));
+    fields.update(cx, |fields, cx| fields.set_mode(AuthenticationMode::OPEN_SSH_KEY, cx));
+    cx.run_until_parked();
+
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    fields.update(cx, |fields, cx| fields.set_key_path(WIN_KEY, cx));
+    cx.run_until_parked();
+    let problem = fields.read_with(cx, |fields, _| fields.validation_error());
+    assert!(
+        problem.as_deref().is_some_and(|text| text.starts_with("An internal error stopped this read.")),
+        "{problem:?}"
+    );
+
+    // The save-time check of the same fields is an error too, not "nothing to say".
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cancel = Cancel::new();
+    let checked = fields.update(cx, |fields, cx| fields.check(&cancel, cx)).await;
+    assert!(checked.is_err(), "{checked:?}");
+
+    // The next check asks again and finds the key: the problem goes.
+    let again = fields.update(cx, |fields, cx| fields.check(&cancel, cx)).await.unwrap();
+    assert_eq!(again, None);
+    assert_eq!(fields.read_with(cx, |fields, _| fields.validation_error()), None);
+}
 
 #[gpui::test]
 async fn choosing_the_agent_needs_no_client_and_no_key(cx: &mut TestAppContext) {

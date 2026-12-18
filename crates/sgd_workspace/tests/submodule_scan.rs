@@ -108,6 +108,12 @@ impl Scan {
         })
     }
 
+    fn tooltips(&self, cx: &mut TestAppContext) -> Vec<(String, String)> {
+        self.app.changes.read_with(cx, |changes, _| {
+            changes.unstaged().iter().map(|item| (item.path.clone(), item.tooltip.to_string())).collect()
+        })
+    }
+
     fn reads_started(&self, cx: &mut TestAppContext) -> usize {
         let scan = self.app.controller.read_with(cx, |controller, _| controller.submodules().clone());
         scan.read_with(cx, |scan, _| scan.reads_started())
@@ -247,4 +253,47 @@ fn a_staged_submodule_commit_with_changes_inside_also_shows_unstaged() {
         merged[0],
         Change { index_code: 'M', worktree_code: 'M', changed_inside: true, ..tracked("libs/a", true) }
     );
+}
+
+/// M3 of the review of the guards: a count of the changes inside a submodule that panics or fails was read as "nothing
+/// changed inside", and a submodule whose only changes are inside it left Changes. It is shown as changed inside
+/// (without a number) and the next scan reads it again.
+#[gpui::test]
+fn a_count_that_fails_or_panics_shows_the_submodule_as_changed_inside_not_as_clean(cx: &mut TestAppContext) {
+    for (label, panic) in [("a panic", true), ("an error", false)] {
+        // the fixture's own reads run first: the failure is set for the counts of the scan after F5
+        let scan = open(cx);
+        assert!(scan.rows(cx).contains(&row("libs/lib-a", true, "M")));
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+            (name == "read:submodule-count").then_some(panic)
+        })));
+        scan.app.refresh(cx);
+        scan.settled(cx);
+        sgd_core::native_write::set_failpoint(None);
+        let rows = scan.rows(cx);
+        // every submodule's count failed: all three are shown as changed inside, none is missing
+        for path in ["libs/lib-a", "libs/lib-b", "libs/lib-c"] {
+            assert!(rows.iter().any(|row| row.0 == path && row.1), "{label}: {path} is not shown ({rows:?})");
+        }
+        // I1 of the recheck: the tooltip does not claim modified files; it says that it is not known
+        for (path, tooltip) in scan.tooltips(cx).iter().filter(|(path, _)| path.starts_with("libs/")) {
+            assert!(
+                tooltip.contains("not known") && !tooltip.contains("The submodule has modified"),
+                "{label}: {path}: {tooltip}"
+            );
+        }
+        // the next scan, without the failure, reads again and shows the truth
+        scan.app.refresh(cx);
+        scan.settled(cx);
+        let rows = scan.rows(cx);
+        assert!(rows.contains(&row("libs/lib-a", true, "M")), "{label}: {rows:?}");
+        assert!(!rows.iter().any(|row| row.0 == "libs/lib-b"), "{label}: a clean submodule stays out ({rows:?})");
+        let tooltips = scan.tooltips(cx);
+        assert!(
+            tooltips.iter().any(
+                |(path, tip)| path == "libs/lib-a" && tip.contains("The submodule has modified or untracked files")
+            ),
+            "{label}: a read count says what it found ({tooltips:?})"
+        );
+    }
 }

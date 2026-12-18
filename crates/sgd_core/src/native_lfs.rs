@@ -6,7 +6,8 @@
 //! matches `filter=lfs` and that filter is configured and there is no `lfs.extension.*` (the caller decides this,
 //! `Conversion::Lfs`); the indexed blob is a canonical pointer (anything else is a file the clean filter would turn into
 //! a pointer, so it is modified); the size is compared first, then a streamed, cancellable SHA-256, cached by the file's
-//! path, size and modification time; an empty file against a pointer is modified (the clean filter passes it through as
+//! path, size, modification time and change time (a write moves the change time, which no program can set back, where
+//! a same-size edit with the modification time restored kept the old digest); an empty file against a pointer is modified (the clean filter passes it through as
 //! an empty blob), and so is a file that holds pointer text, even its own pointer (measured against git-lfs 3.5.1: Git
 //! shows it modified); an empty file against the empty blob is unchanged. Staging and the diffs of an unstaged LFS file stay refused: they need the clean filter's output.
 
@@ -60,10 +61,40 @@ fn canonical_pointer(bytes: &[u8]) -> Option<Pointer> {
     (format!("{VERSION}\noid sha256:{}\nsize {}\n", pointer.oid, pointer.size) == text).then_some(pointer)
 }
 
-/// Digests of working files already computed, by path, size and modification time. Bounded.
+/// The time the file's metadata last changed (a write moves it, and no program can set it back): nanoseconds since
+/// the system's epoch. None where it cannot be read, and then nothing is cached.
+#[cfg(unix)]
+fn change_stamp(_file: &Path, metadata: &std::fs::Metadata) -> Option<i128> {
+    use std::os::unix::fs::MetadataExt;
+    Some(i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()))
+}
+
+#[cfg(windows)]
+fn change_stamp(file: &Path, _metadata: &std::fs::Metadata) -> Option<i128> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx};
+    let handle = std::fs::File::open(file).ok()?;
+    // SAFETY: `info` is a plain struct of integers, and the call writes at most its size.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let size = u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>()).ok()?;
+    let read = unsafe {
+        GetFileInformationByHandleEx(handle.as_raw_handle().cast(), FileBasicInfo, (&raw mut info).cast(), size)
+    };
+    (read != 0).then_some(i128::from(info.ChangeTime))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn change_stamp(_file: &Path, _metadata: &std::fs::Metadata) -> Option<i128> {
+    None
+}
+
+/// What a cached digest was computed from.
+type Stamp = (u64, SystemTime, i128);
+
+/// Digests of working files already computed, by path, size, modification time and change time. Bounded.
 #[derive(Default)]
 pub(crate) struct LfsCache {
-    digests: Mutex<HashMap<String, (u64, SystemTime, String)>>,
+    digests: Mutex<HashMap<String, (Stamp, String)>>,
 }
 
 impl std::fmt::Debug for LfsCache {
@@ -73,18 +104,18 @@ impl std::fmt::Debug for LfsCache {
 }
 
 impl LfsCache {
-    fn get(&self, path: &str, size: u64, modified: SystemTime) -> Option<String> {
+    fn get(&self, path: &str, stamp: Stamp) -> Option<String> {
         let digests = self.digests.lock().unwrap();
-        digests.get(path).filter(|(s, m, _)| *s == size && *m == modified).map(|(_, _, digest)| digest.clone())
+        digests.get(path).filter(|(known, _)| *known == stamp).map(|(_, digest)| digest.clone())
     }
 
-    fn put(&self, path: &str, size: u64, modified: SystemTime, digest: String) {
+    fn put(&self, path: &str, stamp: Stamp, digest: String) {
         let mut digests = self.digests.lock().unwrap();
         if digests.len() >= CACHE_ENTRIES && !digests.contains_key(path) {
             // A bounded table: when it is full the oldest knowledge is as good as none, so start again.
             digests.clear();
         }
-        digests.insert(path.to_string(), (size, modified, digest));
+        digests.insert(path.to_string(), (stamp, digest));
     }
 
     /// Entries held (tests).
@@ -111,16 +142,20 @@ impl LfsCache {
             return Some(Verdict::Modified);
         }
         let modified = metadata.modified().ok()?;
-        let digest = match self.get(key, size, modified) {
+        let stamp = change_stamp(file, &metadata).map(|changed| (size, modified, changed));
+        let digest = match stamp.and_then(|stamp| self.get(key, stamp)) {
             Some(digest) => digest,
             None => {
                 let digest = sha256(file, stop)?;
                 // The file may have been written while it was read: remember only what the stamps vouch for.
-                if std::fs::metadata(file)
-                    .ok()
-                    .is_some_and(|after| after.len() == size && after.modified().ok() == Some(modified))
+                if let Some(stamp) = stamp
+                    && std::fs::metadata(file).ok().is_some_and(|after| {
+                        after.len() == size
+                            && after.modified().ok() == Some(modified)
+                            && change_stamp(file, &after) == Some(stamp.2)
+                    })
                 {
-                    self.put(key, size, modified, digest.clone());
+                    self.put(key, stamp, digest.clone());
                 }
                 digest
             }
@@ -222,12 +257,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// G2 recheck N6: a same-size edit with the modification time put back must not be answered from the cache.
+    #[test]
+    fn an_edit_that_keeps_the_size_and_restores_the_modification_time_is_seen() {
+        let dir = folder("restored-time");
+        let content = b"the same size, edited in place".repeat(200);
+        let pointer = pointer_text(&content);
+        let file = dir.join("f.bin");
+        std::fs::write(&file, &content).unwrap();
+        let cache = LfsCache::default();
+        let never = || false;
+        assert_eq!(cache.compare("f.bin", &file, pointer.as_bytes(), &never), Some(Verdict::Unchanged));
+        assert_eq!(cache.len(), 1);
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let mut edited = content.clone();
+        edited[100] ^= 1;
+        std::fs::write(&file, &edited).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), modified, "the time is back");
+        assert_eq!(cache.compare("f.bin", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_cache_is_bounded() {
         let cache = LfsCache::default();
         let now = SystemTime::now();
         for i in 0..CACHE_ENTRIES + 10 {
-            cache.put(&format!("f{i}"), 1, now, "d".into());
+            cache.put(&format!("f{i}"), (1, now, 0), "d".into());
         }
         assert!(cache.len() <= CACHE_ENTRIES);
     }

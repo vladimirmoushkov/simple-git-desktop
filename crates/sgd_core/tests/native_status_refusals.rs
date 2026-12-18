@@ -10,11 +10,14 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 fn describe(status: &RepositoryStatus) -> String {
-    let mut text = format!("{:?}|{:?}|{}|{}", status.head, status.branch, status.ahead, status.behind);
+    let mut text = format!(
+        "{:?}|{:?}|{}|{}|{}",
+        status.head, status.branch, status.ahead, status.behind, status.submodule_content
+    );
     for change in &status.changes {
         text.push_str(&format!("\n{change:?}"));
     }
@@ -24,7 +27,7 @@ fn describe(status: &RepositoryStatus) -> String {
 fn oracle_status(checkout: &Path) -> RepositoryStatus {
     let oracle = common::git();
     let location = oracle.open(checkout).expect("open (oracle)");
-    oracle.status_recursive(&location).expect("git status")
+    oracle.status_command(&location).expect("git status")
 }
 
 fn native_status(checkout: &Path) -> RepositoryStatus {

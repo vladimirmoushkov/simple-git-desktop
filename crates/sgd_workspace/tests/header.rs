@@ -105,7 +105,12 @@ impl Header {
         Header::new_over(cx, common::git())
     }
 
-    /// As `new`, over `git` (the built-in engine, for the tests of the in-process writes).
+    /// As `new`, over `git` (the built-in engine, for the tests of the in-process writes and the tests that must start
+    /// no Git program).
+    fn with_git(cx: &mut TestAppContext, git: Git) -> Header {
+        Header::new_over(cx, git)
+    }
+
     fn new_over(cx: &mut TestAppContext, git: Git) -> Header {
         let folder = Sandbox::new("header-settings");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
@@ -1288,6 +1293,138 @@ fn delete_worktree_confirms_at_once_and_its_check_refuses_a_dirty_worktree_insid
     assert!(linked.is_dir());
 }
 
+/// A removal of the built-in engine that stopped after it deleted committed files leaves a worktree that shows those
+/// files as changes. The dialog must not take them for the person's: it passes, and "Delete" finishes the removal.
+#[gpui::test]
+fn deleting_a_worktree_whose_removal_stopped_halfway_is_offered_and_finishes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("halfway");
+    let main = init(&sandbox, "halfway");
+    let linked = sibling(&main, "halfway-linked");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "side", &text_of(&linked)]);
+    let git = sgd_core::Git::native(Vec::new());
+    let location = git.open(&main).unwrap();
+    let tree = git
+        .worktrees(&location)
+        .unwrap()
+        .into_iter()
+        .find(|tree| name_of(&tree.path) == "halfway-linked")
+        .expect("the worktree");
+    // the first removal stops right after the committed files went
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:files-gone").then_some(false))));
+    let stopped = git.remove_worktree_with(&location, &tree, 0);
+    sgd_core::native_write::set_failpoint(None);
+    let error = stopped.expect_err("the removal stops");
+    assert!(format!("{error:#}").contains("Delete the worktree again to finish"), "{error:#}");
+    assert!(linked.is_dir() && !linked.join("README.md").exists(), "the committed files are gone");
+
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+    let row = header.worktree_row(cx, &linked);
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.shown_at_once::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.is_checked())));
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().error.clone()), None);
+    assert!(dialog.read_with(cx, |d, cx| d.can_accept(cx)));
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    header.settle(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+    assert!(!linked.exists(), "the removal was finished");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+/// F3: a removal that stopped after the folder was gone leaves the registration (the worktree reads as prunable). The
+/// Delete dialog, asked from the row it was opened on, does not call it "no longer a worktree Git can delete": it
+/// passes, and "Delete" finishes the removal.
+#[gpui::test]
+fn deleting_a_worktree_whose_removal_stopped_after_its_folder_went_is_offered_and_finishes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("folder_gone");
+    let main = init(&sandbox, "folder_gone");
+    let linked = sibling(&main, "folder_gone-linked");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "side", &text_of(&linked)]);
+    let git = sgd_core::Git::native(Vec::new());
+    let location = git.open(&main).unwrap();
+    let tree = git
+        .worktrees(&location)
+        .unwrap()
+        .into_iter()
+        .find(|tree| name_of(&tree.path) == "folder_gone-linked")
+        .expect("the worktree");
+    // the window is open on the worktree list as it was; the stop happens behind its back
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+    let row = header.worktree_row(cx, &linked);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:folder-gone").then_some(false))));
+    let stopped = git.remove_worktree_with(&location, &tree, 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(stopped.is_err());
+    assert!(!linked.exists(), "the folder is gone");
+
+    // the dialog is opened from the row read before the stop: the worktree is not prunable there
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.shown_at_once::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.is_checked())));
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().error.clone()), None);
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    header.settle(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+    let remaining = git.worktrees(&git.open(&main).unwrap()).unwrap();
+    assert!(remaining.iter().all(|tree| name_of(&tree.path) != "folder_gone-linked"), "{remaining:?}");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+/// F3, the fresh row: the rows are read after a stop at `folder-gone`. The Missing row has Delete (its tooltip says why),
+/// and Delete finishes the removal. A Missing row that no removal of ours left has none.
+#[gpui::test]
+fn a_missing_row_left_by_a_stopped_removal_has_delete_and_another_missing_row_does_not(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("missing_rows");
+    let main = init(&sandbox, "missing_rows");
+    let stopped = sibling(&main, "missing_rows-stopped");
+    let lost = sibling(&main, "missing_rows-lost");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "one", &text_of(&stopped)]);
+    cli(&main, &["worktree", "add", "--quiet", "-b", "two", &text_of(&lost)]);
+    let git = sgd_core::Git::native(Vec::new());
+    let location = git.open(&main).unwrap();
+    let tree = git
+        .worktrees(&location)
+        .unwrap()
+        .into_iter()
+        .find(|tree| name_of(&tree.path) == "missing_rows-stopped")
+        .expect("the worktree");
+    sgd_core::native_write::set_failpoint(Some(Box::new(|at| (at == "worktree-remove:folder-gone").then_some(false))));
+    let result = git.remove_worktree_with(&location, &tree, 0);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(result.is_err());
+    // the other one was deleted by hand
+    std::fs::remove_dir_all(&lost).unwrap();
+
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+    let rows = git.worktrees(&git.open(&main).unwrap()).unwrap();
+    let stopped_tree = rows.iter().find(|tree| name_of(&tree.path) == "missing_rows-stopped").unwrap();
+    let lost_tree = rows.iter().find(|tree| name_of(&tree.path) == "missing_rows-lost").unwrap();
+    assert!(stopped_tree.is_prunable && stopped_tree.removal_pending, "{stopped_tree:?}");
+    assert!(lost_tree.is_prunable && !lost_tree.removal_pending, "{lost_tree:?}");
+    assert!(sgd_workspace::header::WorktreeRules::can_delete(stopped_tree));
+    assert!(!sgd_workspace::header::WorktreeRules::can_delete(lost_tree));
+    let item = sgd_workspace::selectors::WorktreeItem::new(stopped_tree.clone(), false);
+    assert_eq!(item.item.tooltip.as_deref(), Some("A removal of this worktree stopped partway; Delete finishes it."));
+
+    let row = header.worktree_row(cx, &stopped);
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.shown_at_once::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.is_checked())));
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().error.clone()), None);
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    header.settle(cx);
+    let remaining = git.worktrees(&git.open(&main).unwrap()).unwrap();
+    assert!(remaining.iter().all(|tree| name_of(&tree.path) != "missing_rows-stopped"), "{remaining:?}");
+    assert!(remaining.iter().any(|tree| name_of(&tree.path) == "missing_rows-lost"));
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
 #[gpui::test]
 fn confirming_a_delete_before_its_check_ends_waits_for_the_check(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("instant-clean");
@@ -1608,9 +1745,9 @@ fn a_new_branch_keeps_the_changes_without_asking_in_process(cx: &mut TestAppCont
 // ------------------------------------------------------------------------------------ the built-in engine (T5a)
 
 /// New branch and Delete run in process with Git's outcomes (the name already taken is refused in the dialog, an
-/// unmerged branch by Git's own sentence and it stays), and Switch is refused by name, before anything changes.
+/// unmerged branch by Git's own sentence and it stays). Switching runs in process too (native_switch tests).
 #[gpui::test]
-fn new_and_delete_branches_run_in_process_and_switching_is_refused_by_name(cx: &mut TestAppContext) {
+fn new_and_delete_branches_run_in_process(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("branches_native");
     let main = init(&sandbox, "branches");
     cli(&main, &["branch", "merged"]);
@@ -1631,14 +1768,6 @@ fn new_and_delete_branches_run_in_process_and_switching_is_refused_by_name(cx: &
     assert_eq!(cli(&main, &["branch", "--show-current"]), "topic");
     assert_eq!(header.notice(cx).as_deref(), Some("Switched to topic"));
     assert_eq!(cli(&main, &["rev-parse", "topic"]), cli(&main, &["rev-parse", "main"]));
-
-    // Switching waits for the writer that proves nothing is lost: refused by name, nothing changed.
-    let row = header.branch_row(cx, "main");
-    assert!(header.row_action(cx, ids::SWITCH_BRANCH, RowTarget::Branch(row)));
-    header.settle(cx);
-    assert_eq!(cli(&main, &["branch", "--show-current"]), "topic");
-    let details = header.error_details(cx);
-    assert!(details.contains("switch branches") && details.contains("not built into"), "{details}");
 
     // Delete: a merged branch goes; an unmerged one is refused with Git's words and stays.
     let row = header.branch_row(cx, "merged");
@@ -1680,3 +1809,62 @@ fn a_new_branch_in_an_empty_repository_moves_only_head(cx: &mut TestAppContext) 
 // The registry's rules (names from URLs, branch names) are in header_rules.rs.
 #[allow(dead_code)]
 fn _uses(_: Option<&Worktree>, _: Option<&RepositoryItem>, _: Option<&RepositoryRegistry>) {}
+
+// ---------------------------------------------------------------------------------------------- the built-in engine
+
+/// The title bar's branch switch over `Git::native`: no Git program is asked for, the files move, the status row says
+/// "Switched to ..." and a refusal reads as Git's.
+#[gpui::test]
+fn the_built_in_engine_switches_branches_without_a_git_program(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("native_switch");
+    let main = init(&sandbox, "native_switch");
+    cli(&main, &["switch", "--quiet", "-c", "feature/n"]);
+    commit(&sandbox, &main, "extra.txt", "extra\n", "Extra");
+    cli(&main, &["switch", "--quiet", "main"]);
+    let git = sgd_core::Git::native(Vec::new());
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+
+    switch_to(&header, cx, "feature/n");
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "feature/n");
+    assert!(main.join("extra.txt").exists());
+    assert_eq!(cli(&main, &["status", "--porcelain"]), "");
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to feature/n"));
+    assert_eq!(header.error_summary(cx), "");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+
+    switch_to(&header, cx, "main");
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert!(!main.join("extra.txt").exists());
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+/// Bringing changes along over a file the target changes: the engine refuses as Git does, names the file, and the
+/// dialog offers to stash and switch.
+#[gpui::test]
+fn the_built_in_engine_refuses_an_overwrite_like_git_and_offers_to_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("native_overwrite");
+    let main = init(&sandbox, "native_overwrite");
+    cli(&main, &["switch", "--quiet", "-c", "other"]);
+    commit(&sandbox, &main, "README.md", "# other\n", "Other readme");
+    cli(&main, &["switch", "--quiet", "main"]);
+    sandbox.write(&main, "README.md", "# local edit\n");
+    let git = sgd_core::Git::native(Vec::new());
+    let header = Header::with_git(cx, git.clone());
+    header.open(cx, &main);
+
+    switch_to(&header, cx, "other");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    accept_secondary(&header, cx, &dialog);
+    let offer = header.dialog::<ConfirmationDialog>(cx);
+    offer.read_with(cx, |d, _| {
+        assert_eq!(d.dialog().title.as_ref(), "Git did not switch to other");
+        assert_eq!(d.target.as_deref(), Some("README.md"));
+        assert_eq!(d.dialog().primary_text.as_ref(), "Stash and switch");
+    });
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert_eq!(std::fs::read_to_string(main.join("README.md")).unwrap(), "# local edit\n");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}

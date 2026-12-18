@@ -408,6 +408,8 @@ fn cancelling_a_clone_preserves_files_added_during_the_transfer() {
 
 #[test]
 fn a_clone_into_an_empty_folder_checks_out_the_original_branch() {
+    // the command route clones under the installed system configuration (`core.autocrlf=true` on Windows): so does the status
+    common::keep_system_config();
     let sandbox = Sandbox::new("clone_existing");
     let remote = sandbox.init("remote");
     sandbox.write(&remote, "src/main.txt", "original\n");

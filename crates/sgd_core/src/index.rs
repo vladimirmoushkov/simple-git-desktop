@@ -18,6 +18,22 @@ pub(crate) struct IndexEntry {
     pub intent_to_add: bool,
     /// The name is not valid UTF-8: `path` holds it with U+FFFD for the bytes that are not text.
     pub invalid_text: bool,
+    /// What the file looked like when the entry was written (`struct stat_data`): the seconds of the change and
+    /// modification times, the size (modulo 2^32), and the numbers Git also compares on Unix.
+    pub stat: StatData,
+}
+
+/// The stat fields of an index entry, as Git keeps them (seconds only: Git's default compares no nanoseconds).
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(unix), allow(dead_code))] // dev, ino, uid and gid are compared on Unix only
+pub(crate) struct StatData {
+    pub ctime: u32,
+    pub mtime: u32,
+    pub dev: u32,
+    pub ino: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u32,
 }
 
 impl IndexEntry {
@@ -33,6 +49,9 @@ pub(crate) struct IndexFile {
     pub entries: Vec<IndexEntry>,
     /// Four-letter signatures of the extensions after the entries (TREE, link, sdir, UNTR ...).
     pub extensions: Vec<String>,
+    /// The seconds of the index file's own modification time when it was read (0 when unknown): an entry whose file
+    /// changed in that second or later is "racy", and Git compares its content.
+    pub timestamp: i64,
 }
 
 impl IndexFile {
@@ -108,7 +127,13 @@ pub(crate) fn read_index(path: &Path) -> Option<IndexFile> {
     {
         return None;
     }
-    parse(&data)
+    let mut index = parse(&data)?;
+    index.timestamp = before
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs() as i64);
+    Some(index)
 }
 
 fn parse(data: &[u8]) -> Option<IndexFile> {
@@ -131,6 +156,16 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
             return None;
         }
         let mode = u32::from_be_bytes(data[offset + 24..offset + 28].try_into().ok()?);
+        let word = |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let stat = StatData {
+            ctime: word(offset),
+            mtime: word(offset + 8),
+            dev: word(offset + 16),
+            ino: word(offset + 20),
+            uid: word(offset + 28),
+            gid: word(offset + 32),
+            size: word(offset + 36),
+        };
         let mut id = [0u8; ID];
         id.copy_from_slice(&data[offset + 40..offset + 40 + ID]);
         offset += 40 + ID;
@@ -179,6 +214,7 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
             skip_worktree: extended & 0x4000 != 0,
             intent_to_add: extended & 0x2000 != 0,
             invalid_text,
+            stat,
         });
     }
     let mut extensions = Vec::new();
@@ -191,7 +227,7 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
         }
         offset += 8 + size;
     }
-    (offset == end).then_some(IndexFile { version, entries, extensions })
+    (offset == end).then_some(IndexFile { version, entries, extensions, timestamp: 0 })
 }
 
 type Stamp = (u64, SystemTime);

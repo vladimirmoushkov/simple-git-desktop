@@ -315,11 +315,10 @@ fn a_checkout_without_submodules_lists_none() {
     assert!(git.status_command(&open(&git, &bare)).unwrap().submodule_content);
 }
 
-/// The in-process read answers only where there is nothing to look inside (it declines checkouts it cannot answer
-/// for), so it reports the whole status; the command route of the same checkout leaves the submodules' content out.
+/// The in-process read of a command Git's instance reports what the command route reports for the same checkout.
 #[test]
-fn the_in_process_status_reports_the_whole_status() {
-    let sandbox = Sandbox::new("the_in_process_status_reports_the_whole_status");
+fn the_in_process_status_reports_what_the_command_route_reports() {
+    let sandbox = Sandbox::new("the_in_process_status_reports_what_the_command_route_reports");
     let repo = sandbox.init("repo");
     sandbox.write(
         &repo, "a.txt", "a
@@ -338,8 +337,8 @@ fn the_in_process_status_reports_the_whole_status() {
     let location = open(&git, &repo);
     let read = git.status(&location).unwrap();
     assert_eq!(git.last_route("status"), Some("native"), "the in-process read answered");
-    assert!(read.submodule_content);
-    assert!(!git.status_command(&location).unwrap().submodule_content);
+    assert_eq!(read.submodule_content, git.status_command(&location).unwrap().submodule_content);
+    assert!(!read.submodule_content);
 }
 
 /// The status record's `<sub>` field and object IDs become `changed_inside`, `commit_moved`, `head_object` and
@@ -386,4 +385,42 @@ fn the_status_record_says_what_is_inside_and_what_moved() {
         staged_row.index_object.as_deref(),
         Some(run(&sup.join("libs").join("lib-c"), &["rev-parse", "HEAD"]).trim())
     );
+}
+
+/// G2 recheck N4: a file inside a submodule that the built-in status cannot read (here: one a configured filter would
+/// convert, which only Git runs) counts as a change inside, because the number decides whether removing the submodule
+/// loses work.
+#[test]
+fn a_file_inside_a_submodule_that_cannot_be_read_counts_as_a_change() {
+    let sandbox = Sandbox::new("n4_unread_inside");
+    let sup = superproject(&sandbox);
+    let library = sup.join("libs").join("lib-a");
+    run(&library, &["config", "filter.up.clean", "cat"]);
+    sandbox.write(&library, ".gitattributes", "*.txt filter=up\n");
+    sandbox.commit(&library, "Filter the text files");
+    // The files were written in the second the index was: Git reads such "racy" files again, through the filter. An
+    // index stamped later than they are makes the first read below a plain one.
+    let index = std::fs::File::options().write(true).open(library.join(".git").join("index")).unwrap();
+    index.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+    drop(index);
+    let git = {
+        common::git_executable(); // the shared test environment is in place first
+        common::native(Vec::new())
+    };
+    let location = open(&git, &sup);
+    let cancel = Cancel::new();
+    let find = || {
+        git.list_submodule_checkouts(&location)
+            .unwrap()
+            .into_iter()
+            .find(|submodule| submodule.path == "libs/lib-a")
+            .unwrap()
+    };
+    assert!(!git.has_changes_inside(&find(), &cancel).unwrap(), "clean to begin with");
+    // The same size as it was (10 bytes), so that Git has to read the file through the filter.
+    sandbox.write(&sup, "libs/lib-a/src/one.txt", "LIB-A ONE\n");
+    let submodule = find();
+    assert!(git.has_changes_inside(&submodule, &cancel).unwrap(), "an unreadable file is not a clean one");
+    assert_eq!(git.count_changes_inside(&submodule, 100, &cancel).unwrap(), 1);
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }

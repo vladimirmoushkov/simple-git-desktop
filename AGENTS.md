@@ -231,7 +231,16 @@ Git behavior:
   `Core/GitProgress.cs`); before, a cancellation could kill Git while it held `refs/…/*.lock`.
 - Reads have an in-process route and a command route (`GitReadOptions`, `ReadRoute`). A test that should cover the
   command route sets it explicitly (see `SyncCommitsTests`).
-- Keep every index write with `git.exe`, so Git's own index extensions (the untracked cache, fsmonitor data) stay intact.
+- **C# edition:** keep every index write with `git.exe`, so Git's own index extensions (the untracked cache, fsmonitor data) stay intact.
+- **Rust edition (native engine):** no index write uses a Git program. Every one goes through `IndexTxn`
+  (`crates/sgd_core/src/native_write/index_txn.rs`): it takes `index.lock` with an exclusive create, edits a private copy
+  and renames it over `index`, so a competing Git fails cleanly. It reads index versions 2 to 4. It keeps the entry flags,
+  the cache tree (`TREE`, invalidated as Git does) and the resolve-undo data (`REUC`). It **drops** `UNTR` (untracked
+  cache), `FSMN` (fsmonitor), `EOIE` and `IEOT`: Git rebuilds them at its next index write, and a drop changes no entry
+  (worktree remove ignores such a rewrite when it compares the index). It **refuses**, before creating any file, a split
+  index (`link`) and a sparse index (`sdir`). Tests against real Git in disposable repositories guard each of these:
+  `crates/sgd_core/tests/native_write/index_features.rs` (every extension and version), `index_txn.rs`, `owned_lock.rs`
+  and `locks.rs`. A change to what `IndexTxn` keeps or drops needs a case there first.
 
 Tests:
 - Never set process-wide environment variables in a test. xUnit runs classes in parallel and they leak. Pass the

@@ -801,8 +801,9 @@ impl TitleBarViewModel {
             self.cache.forget_inventory();
         }
         let (git, location, cache) = (session.git.clone(), session.location.clone(), self.cache.clone());
-        let read = cx
-            .background_spawn(async move { cache.read_inventory(&git, &location).map(|inventory| inventory.remotes) });
+        let read = cx.background_spawn(crate::threading::guarded_read(async move {
+            cache.read_inventory(&git, &location).map(|inventory| inventory.remotes)
+        }));
         self.remote_task = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
             crate::latency::draw_main_soon();
@@ -823,7 +824,12 @@ impl TitleBarViewModel {
                     // Unknown remotes must not leave the button pending forever: treat as none (Add remote… then
                     // explains).
                     Err(error) => {
-                        if this.cache.remotes(&common).is_none() {
+                        if let Some(internal) = error.downcast_ref::<crate::threading::InternalError>() {
+                            // A read that panicked does not say "no remotes": the button stays pending and the error shows.
+                            this.operations.update(cx, |tracker, cx| {
+                                tracker.report_error(internal.operation_error(Some("Reading the remotes")), cx)
+                            });
+                        } else if this.cache.remotes(&common).is_none() {
                             log::warn!("reading the remotes failed: {error:#}");
                             this.cache.set_remotes(&common, Arc::default());
                             this.apply_sync(Some(current), Some(&[]), cx);
@@ -908,9 +914,9 @@ impl TitleBarViewModel {
         let (git, location) = (session.git.clone(), session.location.clone());
         let worktrees = cx.background_spawn({
             let (git, location) = (git.clone(), location.clone());
-            async move { git.worktrees(&location) }
+            crate::threading::guarded_read(async move { git.worktrees(&location) })
         });
-        let branches = cx.background_spawn(async move { git.branches(&location) });
+        let branches = cx.background_spawn(crate::threading::guarded_read(async move { git.branches(&location) }));
         self.reading = true;
         self.read_task = Some(cx.spawn(async move |this, cx| {
             let worktrees = worktrees.await;

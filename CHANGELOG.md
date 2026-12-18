@@ -6,9 +6,19 @@
 
 - Remote operations ask when they need something instead of failing: an unknown SSH server (trust it or cancel), a key's passphrase, a user name and password or token, the Windows account for a server that asks for it, and an untrusted certificate. A dialog opens over the clone, fetch, pull, push or connection check, the operation runs again with your answer, and Cancel ends it as cancelled. A changed SSH host key is explained and cannot be accepted. Secrets are typed into a masked field that offers no copy, undo or reveal, is cleared when the dialog closes, and is never written to the settings, the logs or the accessibility tree.
 - Settings lists the servers you approved for your Windows account and the certificates you trusted, with Remove.
+- History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
 
 ### Fixed
 
+- A tracked file that was touched, or whose line endings or attributes changed, is judged as `git status` judges it: another size is modified without reading it, otherwise it is read through the same conversion Git applies and compared with the index. A file a filter converts, or one whose attributes cannot be read, is named as unread instead of guessed.
+- Ignored files are decided by the app's own reader of `.gitignore`, `info/exclude` and the global ignore files (negations, ignored folders, omitted files), so a file inside an ignored folder that is tracked is still seen.
+- Files the status could not read never count as "nothing changed" where something is deleted afterwards: Remove submodule, Delete worktree and the stash command say how many files could not be read and why.
+- A commit in a character set the engine cannot convert (for example ISO-8859-15) no longer stops the whole History page: it is listed with replacement characters and a note on its subject. Searching the messages still refuses by name.
+- `includeIf "hasconfig:remote.*.url:…"` matches as Git matches (`**/` may match no folder, `*` stays inside a path part).
+- The first `branch.<name>.merge` value names the upstream, as Git reads it, and an LFS file whose mode changed is shown as modified.
+- A failed refresh scan no longer blocks the next one, and an LFS file edited without changing its size or modification time is noticed.
+- A worktree added from the app leaves the same files as `git worktree add` (including the empty `refs` folder and the index's cache-tree order). If adding fails, the branch it created is removed as well: a deliberate difference from Git, which leaves it behind.
+- Adding a remote or changing its address rewrites the configuration file as Git does, also when the entry is written on its section's header line.
 - A clone that was killed or lost to a crash left a hidden `.sgd-…` folder beside its destination. The next clone into the same folder removes it, but only when the app can be certain the folder is its own: the name and a marker file beside it match, and no running clone holds the marker. Folders from earlier versions have no marker; they are left, and the clone's notice names them.
 - Cloning a repository whose server has a branch or tag with a name that is not valid text no longer fails: those references are left out, the clone is made, and the notice after "Repository cloned" names them. A fetch says the same after "Fetch completed" (it only showed in the progress before). If the default branch is one of them, no branch is checked out, and the notice says so.
 - A sign-in you ticked "Save" for is saved only after the server answered a request that carried it with a success, as Git does. After a 500, a 403 or a lost connection nothing is saved, and the notice says so.
@@ -31,6 +41,8 @@
 - A commit's comparison in a linked worktree uses that worktree's `.gitattributes`, not the main checkout's. Links and submodules get no diff attributes, as in Git.
 - A submodule that moved without changing is shown as a rename, and `diff.submodule=log` no longer stops a submodule's comparison. Export patch declines where a multi-pack index could make Git print a longer object id.
 - The diff of a file that an antivirus scan or an editor holds for a moment is read again for up to one second (the longest hold measured with Windows Defender on was 113 ms) before it says the file is in use; it used to give up after 120 ms.
+- A long repository, worktree or branch list in the title bar opens on the current one, whole and only as far down as needed. It could open scrolled with the current branch cut off at the top and the first branches hidden.
+- The repository, worktree and branch lists of the title bar keep a row's buttons while the pointer goes to them. The row under the pointer is highlighted, as in a menu, and keeps its buttons until the pointer enters another row, the arrows move on or the list closes; a click on a button never chooses the row. The row's tooltip no longer stays over its buttons.
 
 ### Changed
 
@@ -47,6 +59,8 @@
 - Copy diagnostics names the Git engine instead of the Git version and path.
 - Speed up Git is not offered with the built-in engine: Repository settings and Clone show no box for it, Add existing applies nothing, and the one-time offer is not made. A repository's own settings are left as they are.
 - The built-in engine reads the status (renames, conflicts and operations in progress, type changes, submodules, nested repositories, large and version 3 or 4 indexes, `core.excludesFile` and `core.attributesFile`), History pages of any depth, message search, commit files, ranges, unpushed commits and submodule details itself; no Git program or helper process is started for them. On Windows it reads Git for Windows' system settings from `%ProgramFiles%\Git` or `%LOCALAPPDATA%\Programs\Git` (no PATH or registry search). A repository that another Git program is writing to (a held `index.lock`) still opens; a read that raced with another program says to try again instead of "can't … yet". An open that meets such a race is read once more before it fails. The "dubious ownership" message names the top-level folder and no longer shows a command to run.
+- Built on GPUI 0.3.0, GPUI's first release from crates.io, instead of an unreleased revision of its repository.
+- The comparison's layout buttons, view options and its More button show the same tooltips as every other button. The app no longer uses Zed's `ui`, `theme`, `icons` and `menu` crates, so their licences leave the packages.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

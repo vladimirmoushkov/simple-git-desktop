@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 fn oracle() -> Git {
@@ -111,19 +111,36 @@ fn d10_commits_in_other_encodings_are_listed_as_git_lists_them() {
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
-/// D10: an encoding the built-in engine cannot convert is refused by name for that read, never shown wrongly.
+/// D9/D10: a commit in an encoding the built-in engine cannot convert (Git uses iconv) does not refuse the page: it
+/// is listed with its text as it is (replacement characters for bytes that are not UTF-8) and a note on its subject;
+/// the other commits are listed as Git lists them. A search of the messages, which would match on text that is not
+/// converted, is refused by name.
 #[test]
-fn d10_an_encoding_it_cannot_convert_is_refused_by_name() {
+fn d10_an_encoding_it_cannot_convert_is_shown_with_a_note_and_not_searched() {
     let sandbox = Sandbox::new("g2_d10_other");
     let path = sandbox.init("repo");
-    fast_import(&path, &commit(1, 1_700_000_000, b"Ada Example", b"\x82\xa0 Shift JIS", Some("Shift_JIS"), false));
+    let mut stream = Vec::new();
+    stream.extend(commit(1, 1_700_000_000, b"Ada Example", b"First, plain", None, false));
+    stream.extend(commit(2, 1_700_000_100, b"Ada Example", b"Euro \xa4 sign", Some("ISO-8859-15"), true));
+    stream.extend(commit(3, 1_700_000_200, b"Ada Example", b"Last, plain", None, true));
+    fast_import(&path, &stream);
     run(&path, &["checkout", "--quiet", "-f", "main"]);
     let built_in = native();
     let location = built_in.open(&path).expect("open");
-    let error = built_in
+    let page = built_in
         .history_page(&location, run(&path, &["rev-parse", "main"]).trim(), 0, 50)
-        .expect_err("an unknown encoding is refused");
-    assert!(format!("{error:#}").contains("encoding"), "{error:#}");
+        .expect("one commit in another encoding does not refuse the page");
+    let subjects: Vec<&str> = page.items.iter().map(|commit| commit.subject.as_str()).collect();
+    assert_eq!(subjects.len(), 3, "{subjects:?}");
+    assert_eq!(subjects[0], "Last, plain");
+    assert_eq!(subjects[2], "First, plain");
+    assert!(subjects[1].starts_with("Euro \u{fffd} sign "), "{subjects:?}");
+    assert!(subjects[1].contains("ISO-8859-15") && subjects[1].contains("replacement"), "{subjects:?}");
+    let error = built_in
+        .history_search_page(&location, run(&path, &["rev-parse", "main"]).trim(), "sign", 0, 50)
+        .expect_err("a search over text that is not converted is refused");
+    assert!(format!("{error:#}").contains("encoding") || format!("{error:#}").contains("character set"), "{error:#}");
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
 fn remote_tracking(sandbox: &Sandbox) -> PathBuf {

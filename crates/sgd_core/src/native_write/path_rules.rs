@@ -248,6 +248,15 @@ pub fn too_long_for(base_len: usize, path: &str, system: System, longpaths: bool
     path.rfind('/').is_some_and(|at| base_len + 1 + units(&path[..at]) >= 248)
 }
 
+/// Why the writer and the removal must not act on `path` on this system, whatever the repository's settings say: a
+/// name this system reads as another name (a part ending in a dot or a space, `GIT~1`, a device name, a `:`), or any
+/// spelling of `.git`. The guard's rule follows `core.protectNTFS`; this one never does, since a delete or a write by
+/// such a name would reach Git's own folder or another file.
+pub fn alias_problem(path: &str) -> Option<&'static str> {
+    let system = System::here();
+    refuse_path_with(path, 0o100644, system, Protect { ntfs: true, hfs: system == System::Mac })
+}
+
 /// The paths of a move are parts that all mean "one name in one folder": nothing but plain components, in this
 /// operating system's own reading. The writer's own lock, whatever `refuse_path` said.
 pub fn only_plain_components(path: &str) -> bool {

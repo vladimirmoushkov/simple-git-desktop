@@ -11,13 +11,19 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 fn describe(status: &RepositoryStatus) -> String {
     let mut text = format!(
-        "{:?}|{:?}|{:?}|{}|{}|{:?}",
-        status.head, status.branch, status.upstream, status.ahead, status.behind, status.operation
+        "{:?}|{:?}|{:?}|{}|{}|{:?}|{}",
+        status.head,
+        status.branch,
+        status.upstream,
+        status.ahead,
+        status.behind,
+        status.operation,
+        status.submodule_content
     );
     for change in &status.changes {
         text.push_str(&format!("\n{change:?}"));
@@ -42,7 +48,7 @@ fn attempt(directory: &Path, args: &[&str]) -> bool {
 fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     let oracle = common::git();
     let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_recursive(&location).expect("git status");
+    let want = oracle.status_command(&location).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =
@@ -349,7 +355,9 @@ fn excludes_and_attributes_files_from_the_configuration_are_followed() {
     sandbox.write(&path, "z.txt", "kept\n");
     sandbox.write(&path, "a.txt", "one\r\ntwo changed\r\n");
     assert_same(&path, "core.excludesFile and core.attributesFile");
-    // A filter in the attributes file is Git's to apply: the file it converts is named as unread.
+    // A filter in the attributes file is Git's to apply: the file it converts is named as unread (a file of the same
+    // size as it was, which Git reads; one of another size is modified to Git without being read, and a row here).
+    sandbox.write(&path, "a.txt", "uno\r\ntwo\r\n");
     run(&path, &["config", "filter.shout.clean", "tr a-z A-Z"]);
     std::fs::write(&attributes, "*.txt filter=shout\n").unwrap();
     let built_in = native();
@@ -377,6 +385,8 @@ fn binary_and_other_harmless_attributes_no_longer_decline() {
     sandbox.write(&path, "c.txt", "text\r\nchanged\r\n");
     assert_same(&path, "binary, -diff and linguist attributes");
     // A filter only Git applies: the file it converts is named as unread, the status stays (see `native_status_g2`).
+    // The file has the size it was committed with, so Git has to read it.
+    sandbox.write(&path, "c.txt", "TEXT\n");
     run(&path, &["config", "filter.shout.clean", "tr a-z A-Z"]);
     run(&path, &["config", "filter.shout.smudge", "cat"]);
     sandbox.write(&path, ".gitattributes", "*.txt filter=shout\n");

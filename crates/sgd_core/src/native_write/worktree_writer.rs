@@ -17,6 +17,7 @@
 //! same move, tried again, accepts the files that already hold the target's content.
 
 use super::index_txn::Settings;
+use super::path_removal::reason;
 use super::path_rules;
 use crate::native_patch::convert::{Converter, Plan};
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
@@ -114,6 +115,8 @@ pub(super) struct Prepared {
     /// What an earlier stopped move may have left (see [`record_temps`]): hidden from the comparison, swept when the move
     /// goes ahead.
     pub stale_temps: Vec<String>,
+    /// What the caller was doing, as [`Wording::during`](super::worktree_guard::Wording::during) words it.
+    pub during: &'static str,
 }
 
 /// The proof of a move: only [`worktree_guard::prove_move`](super::worktree_guard::prove_move) makes one.
@@ -229,7 +232,7 @@ fn entry_from(path: &str, mode: u32, id: Oid, stat: Option<&Stat>) -> IndexEntry
 }
 
 #[cfg(windows)]
-fn clear_readonly(path: &Path) {
+pub(super) fn clear_readonly(path: &Path) {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         let mut permissions = meta.permissions();
         if permissions.readonly() {
@@ -241,7 +244,7 @@ fn clear_readonly(path: &Path) {
 }
 
 #[cfg(not(windows))]
-fn clear_readonly(_: &Path) {}
+pub(super) fn clear_readonly(_: &Path) {}
 
 /// What `can_replace` says when another program holds the file open: the one answer that is not a refusal of rights.
 pub(super) const HELD_OPEN: &str = "another program holds it open";
@@ -533,6 +536,8 @@ struct Worker<'a> {
     repo: Option<Repository>,
     /// Paths of the move that another path of the move equals but for ASCII capitals.
     twins: &'a HashSet<String>,
+    /// How many jobs of the move are finished (a removal or a write, whatever came of it).
+    finished: &'a AtomicUsize,
 }
 
 /// The write paths that share their spelling, but for ASCII capitals, with another write path of the same move.
@@ -585,9 +590,11 @@ impl Worker<'_> {
                         Ok(()) => {}
                         // another worker made it: look again
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(error) => return Err(format!("{}: {error}", rel(&self.prepared.workdir, &current))),
+                        Err(error) => {
+                            return Err(format!("{}: {}", rel(&self.prepared.workdir, &current), reason(&error)));
+                        }
                     },
-                    Err(error) => return Err(format!("{}: {error}", rel(&self.prepared.workdir, &current))),
+                    Err(error) => return Err(format!("{}: {}", rel(&self.prepared.workdir, &current), reason(&error))),
                 }
             }
         }
@@ -599,6 +606,18 @@ impl Worker<'_> {
     }
 
     fn remove(&mut self, job: &Job) -> Outcome {
+        let outcome = self.remove_job(job);
+        self.finished.fetch_add(1, Ordering::Relaxed);
+        outcome
+    }
+
+    fn write(&mut self, job: &Job) -> Outcome {
+        let outcome = self.write_job(job);
+        self.finished.fetch_add(1, Ordering::Relaxed);
+        outcome
+    }
+
+    fn remove_job(&mut self, job: &Job) -> Outcome {
         let path = self.target(job);
         // a folder above may have been replaced by a link (or moved away) since the proof: never remove through one
         match self.walk_parents(&job.path, false) {
@@ -617,10 +636,7 @@ impl Worker<'_> {
             return Outcome::Removed;
         }
         if now != job.seen {
-            return Outcome::Kept(format!(
-                "{} changed while the branch was being switched and was left as it is",
-                job.path
-            ));
+            return Outcome::Kept(format!("{} changed while {} and was left as it is", job.path, self.prepared.during));
         }
         clear_readonly(&path);
         let removed = match now.kind {
@@ -632,12 +648,14 @@ impl Worker<'_> {
         };
         match removed {
             Ok(()) => Outcome::Removed,
-            Err(error) if disk_full(&error) => Outcome::Full(error.to_string()),
-            Err(error) => Outcome::Kept(format!("{} could not be removed ({error}) and was left as it is", job.path)),
+            Err(error) if disk_full(&error) => Outcome::Full(reason(&error)),
+            Err(error) => {
+                Outcome::Kept(format!("{} could not be removed ({}) and was left as it is", job.path, reason(&error)))
+            }
         }
     }
 
-    fn write(&mut self, job: &Job) -> Outcome {
+    fn write_job(&mut self, job: &Job) -> Outcome {
         let (id, mode) = job.new.expect("a write has a target");
         let path = self.target(job);
         if job.already {
@@ -645,13 +663,13 @@ impl Worker<'_> {
             // would be recorded as unchanged
             if see(&path) != job.seen {
                 return Outcome::Kept(format!(
-                    "{} changed while the branch was being switched and was left as it is; it shows as changed",
-                    job.path
+                    "{} changed while {} and was left as it is; it shows as changed",
+                    job.path, self.prepared.during
                 ));
             }
             return match std::fs::symlink_metadata(&path) {
                 Ok(meta) => Outcome::Wrote(entry_from(&job.path, mode, id, Some(&stat_of(&meta)))),
-                Err(error) => Outcome::Failed(format!("{} could not be looked at ({error})", job.path)),
+                Err(error) => Outcome::Failed(format!("{} could not be looked at ({})", job.path, reason(&error))),
             };
         }
         let parent = match self.parent(&job.path) {
@@ -664,7 +682,7 @@ impl Worker<'_> {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     Outcome::Wrote(entry_from(&job.path, mode, id, None))
                 }
-                Err(error) => Outcome::Failed(format!("{} was not made ({error})", job.path)),
+                Err(error) => Outcome::Failed(format!("{} was not made ({})", job.path, reason(&error))),
             };
         }
         let temporary = parent.join(temp_name_for(std::process::id(), &job.path));
@@ -676,7 +694,7 @@ impl Worker<'_> {
                 return if disk_full(&error) {
                     Outcome::Full(error.to_string())
                 } else {
-                    Outcome::Failed(format!("{} was not written ({error})", job.path))
+                    Outcome::Failed(format!("{} was not written ({})", job.path, reason(&error)))
                 };
             }
         };
@@ -695,8 +713,8 @@ impl Worker<'_> {
                     ));
                 }
                 return Outcome::Kept(format!(
-                    "{} changed while the branch was being switched and was left as it is; it shows as changed",
-                    job.path
+                    "{} changed while {} and was left as it is; it shows as changed",
+                    job.path, self.prepared.during
                 ));
             }
         }
@@ -949,6 +967,19 @@ pub(super) fn parallel_with<T: Sync, R: Send, S>(
     init: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, &T) -> R + Sync,
 ) -> Vec<Option<R>> {
+    parallel_ticking(items, stop, init, work, &|| {})
+}
+
+/// The same; the calling thread runs `tick` while the workers are busy (when one of them finishes a job, at the latest
+/// 50 ms after it) and once more when they are done. With a single worker the work is the calling thread's, and `tick`
+/// runs after each item.
+pub(super) fn parallel_ticking<T: Sync, R: Send, S>(
+    items: &[T],
+    stop: &AtomicBool,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+    tick: &dyn Fn(),
+) -> Vec<Option<R>> {
     let workers = worker_count(items.len());
     let next = AtomicUsize::new(0);
     let mut out: Vec<Option<R>> = Vec::with_capacity(items.len());
@@ -969,13 +1000,34 @@ pub(super) fn parallel_with<T: Sync, R: Send, S>(
         done
     };
     if workers <= 1 {
-        for (at, answer) in run(&next) {
-            out[at] = Some(answer);
+        let mut state = init();
+        for (at, item) in items.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            out[at] = Some(work(&mut state, item));
+            tick();
         }
         return out;
     }
+    let caller = std::thread::current();
+    let busy = AtomicUsize::new(workers);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(|| run(&next))).collect();
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&next)));
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                    caller.unpark();
+                    done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+            })
+            .collect();
+        while busy.load(Ordering::SeqCst) > 0 {
+            std::thread::park_timeout(std::time::Duration::from_millis(50));
+            tick();
+        }
+        tick();
         for handle in handles {
             for (at, answer) in handle.join().expect("a worker does not panic") {
                 out[at] = Some(answer);
@@ -1043,22 +1095,64 @@ fn order_links<'a>(repo: Option<&Repository>, links: &[&'a Job]) -> Vec<&'a Job>
 /// Carries out the move of `token` in the working folder and in `index` (the locked copy), without saving the index.
 /// Removals come first (then the folders they leave empty), then the writes.
 pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
+    apply_with_progress(token, index, None)
+}
+
+/// [`apply`] that reports how far it is: with `progress` the counts `(finished, total)` of the jobs are reported from
+/// the calling thread each time more of them are finished, and once at the start; nothing waits for a timer longer
+/// than 50 ms.
+pub fn apply_with_progress(
+    token: Token,
+    index: &mut Index,
+    progress: Option<&dyn Fn(usize, usize)>,
+) -> Result<Applied, Stopped> {
+    let finished = AtomicUsize::new(0);
+    let total = token.0.jobs.len();
+    let last = AtomicUsize::new(usize::MAX);
+    let tick = || {
+        if let Some(report) = progress {
+            let now = finished.load(Ordering::Relaxed).min(total);
+            if last.swap(now, Ordering::Relaxed) != now {
+                report(now, total);
+            }
+        }
+    };
+    tick();
+    // The record is for a move that stopped with something already changed (a later try accepts the files it wrote). A
+    // stop where nothing was changed has nothing to be recorded, so the record this try made goes again; one an
+    // earlier try left stays, since its files are still there.
+    let git_dir = token.0.git_dir.clone();
+    let had_record = git_dir.join(RECORD).exists();
+    let result = apply_counting(token, index, &finished, &tick);
+    if matches!(&result, Err(stopped) if !stopped.changed) && !had_record {
+        forget_record(&git_dir);
+    }
+    result
+}
+
+fn apply_counting(
+    token: Token,
+    index: &mut Index,
+    finished: &AtomicUsize,
+    tick: &dyn Fn(),
+) -> Result<Applied, Stopped> {
     let prepared = token.0;
     let stop = AtomicBool::new(false);
     let mut notices: Vec<String> = Vec::new();
     let mut changed = false;
     let writes: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_some()).collect();
     let removals: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_none()).collect();
-    if prepared.jobs.iter().any(|job| !path_rules::only_plain_components(&job.path)) {
-        // the writer's own lock, whatever the proof said: a path that is not one plain name below another leaves
-        let bad = prepared
-            .jobs
-            .iter()
-            .find(|job| !path_rules::only_plain_components(&job.path))
-            .map(|job| job.path.escape_debug().to_string());
+    // the writer's own lock, whatever the proof said: a path that is not one plain name below another leaves, and so
+    // does one that this system reads as another name (a trailing dot or space, `GIT~1`: a write or a delete by such a
+    // name reaches Git's own folder or another file)
+    if let Some(job) = prepared
+        .jobs
+        .iter()
+        .find(|job| !path_rules::only_plain_components(&job.path) || path_rules::alias_problem(&job.path).is_some())
+    {
         return Err(Stopped {
             notices,
-            cause: format!("{} is not a plain name inside the working folder", bad.unwrap_or_default()),
+            cause: format!("{} is not a plain name inside the working folder", job.path.escape_debug()),
             changed: false,
         });
     }
@@ -1070,25 +1164,31 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
     {
         return Err(Stopped {
             notices,
-            cause: format!("the record of the files to write could not be saved ({error})"),
+            cause: format!("the record of the files to write could not be saved ({})", reason(&error)),
             changed: false,
         });
     }
     let twins = fold_twins(&writes);
-    let make_worker = || Worker { prepared: &prepared, repo: None, twins: &twins };
+    let make_worker = || Worker { prepared: &prepared, repo: None, twins: &twins, finished };
     let injected = |name: &str, changed: bool, notices: Vec<String>| -> Result<(), Stopped> {
         super::failpoint(name).map_err(|error| Stopped { notices, cause: error.to_string(), changed })
     };
 
     // 1. removals
     injected("worktree:removals", changed, notices.clone())?;
-    let answers = parallel_with(&removals, &stop, make_worker, |worker, job| {
-        let outcome = worker.remove(job);
-        if matches!(outcome, Outcome::Full(_)) {
-            stop.store(true, Ordering::Relaxed);
-        }
-        outcome
-    });
+    let answers = parallel_ticking(
+        &removals,
+        &stop,
+        make_worker,
+        |worker, job| {
+            let outcome = worker.remove(job);
+            if matches!(outcome, Outcome::Full(_)) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            outcome
+        },
+        tick,
+    );
     let mut removed_paths: Vec<&str> = Vec::new();
     let mut dropped: Vec<&str> = Vec::new();
     let mut full: Option<String> = None;
@@ -1137,13 +1237,19 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
         writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
-        let answers = parallel_with(group, &stop, make_worker, |worker, job| {
-            let outcome = worker.write(job);
-            if matches!(outcome, Outcome::Full(_)) {
-                stop.store(true, Ordering::Relaxed);
-            }
-            outcome
-        });
+        let answers = parallel_ticking(
+            group,
+            &stop,
+            make_worker,
+            |worker, job| {
+                let outcome = worker.write(job);
+                if matches!(outcome, Outcome::Full(_)) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                outcome
+            },
+            tick,
+        );
         answers.into_iter().enumerate().collect()
     };
     let mut done: Vec<(&Job, Option<Outcome>)> = Vec::new();
@@ -1162,6 +1268,7 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
                 stop.store(true, Ordering::Relaxed);
             }
             done.push((job, Some(outcome)));
+            tick();
         }
     }
     if !stop.load(Ordering::Relaxed) {
@@ -1178,6 +1285,7 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
                     stop.store(true, Ordering::Relaxed);
                 }
                 done.push((job, Some(outcome)));
+                tick();
             }
         } else {
             for (job, (_, answer)) in ordered.iter().zip(run(&ordered)) {

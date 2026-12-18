@@ -252,6 +252,7 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                 lock_reason: None,
                 is_prunable: false,
                 prune_reason: None,
+                removal_pending: false,
             },
             head_ref: read_head_ref(&common.join("HEAD")),
         });
@@ -269,6 +270,7 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                 lock_reason: None,
                 is_prunable: false,
                 prune_reason: None,
+                removal_pending: false,
             },
             head_ref: main.reference,
         });
@@ -317,6 +319,8 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                     lock_reason: if locked { lock_reason } else { None },
                     is_prunable: prunable,
                     prune_reason: prunable.then(|| "gitdir file points to non-existent location".to_string()),
+                    // a removal of ours that stopped after it deleted the folder (this runs on the worker that lists)
+                    removal_pending: prunable && crate::native_worktree_remove::marker_matches_gone(&entry, &state.id),
                 },
                 head_ref: state.reference,
             });

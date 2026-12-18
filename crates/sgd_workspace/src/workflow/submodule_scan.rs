@@ -46,10 +46,16 @@ struct Entry {
     /// How many changes inside (0: none), up to `INSIDE_LIMIT`; `None` while unknown.
     inside: Option<usize>,
     done: bool,
+    /// The count failed (a panic or an error that is not a cancellation): what is inside is not known, so the
+    /// submodule counts as changed inside, without a number, rather than as clean; the next scan reads it again.
+    failed: bool,
 }
 
 impl Entry {
     fn changed_inside(&self) -> Option<bool> {
+        if self.failed {
+            return Some(true);
+        }
         self.inside.map(|count| count > 0)
     }
 }
@@ -72,6 +78,8 @@ pub struct SubmoduleScan {
     list_task: Option<Task<()>>,
     changed_inside: HashSet<String>,
     inside_counts: HashMap<String, usize>,
+    /// The submodules whose count failed: their changes inside are not known.
+    unknown_inside: HashSet<String>,
 }
 
 impl EventEmitter<SubmoduleScanEvent> for SubmoduleScan {}
@@ -119,6 +127,12 @@ impl SubmoduleScan {
         &self.inside_counts
     }
 
+    /// The submodules of `location`'s checkout whose changes inside could not be read (a failed or panicked count).
+    pub fn unknown_inside_for(&self, location: &RepositoryLocation) -> &HashSet<String> {
+        static EMPTY: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
+        if self.is_scanned(location) { &self.unknown_inside } else { &EMPTY }
+    }
+
     fn is_scanned(&self, location: &RepositoryLocation) -> bool {
         self.checkout
             .as_deref()
@@ -164,7 +178,7 @@ impl SubmoduleScan {
         let lifetime = self.lifetime.clone();
         let list = cx.background_spawn({
             let git = git.clone();
-            async move { git.list_submodule_checkouts(&location).unwrap_or_default() }
+            crate::threading::caught(async move { git.list_submodule_checkouts(&location) })
         });
         self.list_task = Some(cx.spawn(async move |this, cx| {
             let submodules = list.await;
@@ -174,7 +188,13 @@ impl SubmoduleScan {
                 }
                 this.listing = false;
                 this.list_task = None;
-                this.reconcile(&git, submodules, force, cx);
+                match submodules {
+                    Ok(Some(submodules)) => this.reconcile(&git, submodules, force, cx),
+                    // A list that could not be read or panicked is not an empty list: what is known stays, nothing is
+                    // marked as gone, and the next scan asks again.
+                    Ok(None) => log::error!("the submodules could not be listed"),
+                    Err(error) => log::error!("listing the submodules failed: {}", error.detail()),
+                }
             })
             .ok();
         }));
@@ -210,6 +230,7 @@ impl SubmoduleScan {
                     known.submodule.stamp == submodule.stamp
                         && sequence.is_some()
                         && known.sequence == sequence
+                        && !known.failed
                         && (!known.done || known.changed_inside().is_some())
                 })
             {
@@ -228,6 +249,7 @@ impl SubmoduleScan {
                 cancel: self.lifetime.child(),
                 inside: replaced.as_ref().and_then(|replaced| replaced.inside),
                 done: false,
+                failed: false,
             };
             self.queue.push_back((submodule.path.clone(), entry.id));
             self.reads_started += 1;
@@ -253,7 +275,9 @@ impl SubmoduleScan {
             let (submodule, cancel) = (entry.submodule.clone(), entry.cancel.token().clone());
             let read = cx.background_spawn({
                 let (git, cancel) = (git.clone(), cancel.clone());
-                async move { git.count_changes_inside(&submodule, INSIDE_LIMIT, &cancel) }
+                crate::threading::guarded_read(
+                    async move { git.count_changes_inside(&submodule, INSIDE_LIMIT, &cancel) },
+                )
             });
             let git = git.clone();
             // Not stored: dropping the task of a replaced entry would leave its slot taken.
@@ -272,10 +296,16 @@ impl SubmoduleScan {
                     if cancelled {
                         return;
                     }
-                    // A broken submodule shows no caption; the next scan asks again.
+                    // A count that failed is not "nothing inside": the submodule is shown as changed inside without a
+                    // number, and the next scan asks again.
+                    let failed = outcome.is_err();
+                    if let Err(error) = &outcome {
+                        log::error!("counting the changes inside {path} failed: {error:#}");
+                    }
                     let answer = outcome.ok();
                     let Some(current) = this.entries.get_mut(&path).filter(|entry| entry.id == id) else { return };
                     current.inside = answer;
+                    current.failed = failed;
                     current.done = true;
                     this.publish(cx);
                     if !this.is_busy() {
@@ -300,11 +330,14 @@ impl SubmoduleScan {
             .values()
             .filter_map(|entry| entry.inside.map(|count| (entry.submodule.path.clone(), count)))
             .collect();
-        if next == self.changed_inside && counts == self.inside_counts {
+        let unknown: HashSet<String> =
+            self.entries.values().filter(|entry| entry.failed).map(|entry| entry.submodule.path.clone()).collect();
+        if next == self.changed_inside && counts == self.inside_counts && unknown == self.unknown_inside {
             return;
         }
         self.changed_inside = next;
         self.inside_counts = counts;
+        self.unknown_inside = unknown;
         cx.emit(SubmoduleScanEvent::Changed);
         cx.notify();
     }

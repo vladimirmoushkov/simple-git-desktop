@@ -28,10 +28,6 @@ sgd_workspace.workspace = true
 sgd_selfcheck_macros = { path = "../sgd_selfcheck_macros" }
 gpui.workspace = true
 gpui_platform.workspace = true
-ui.workspace = true
-theme.workspace = true
-icons.workspace = true
-menu.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 serde_json.workspace = true

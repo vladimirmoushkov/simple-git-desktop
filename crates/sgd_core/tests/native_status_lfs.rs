@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    common::native(Vec::new())
 }
 
 fn describe(status: &RepositoryStatus) -> String {
@@ -221,18 +221,32 @@ fn quoted_patterns_notes_and_negations_in_attribute_files_are_read_as_git_reads_
     assert_eq!(got.changes.len(), 3, "{got:?}");
 }
 
+/// Sets a file's modification time to `seconds` ago.
+fn age(path: &std::path::Path, seconds: u64) {
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+    std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(when).unwrap();
+}
+
 /// `attr.tree` names a tree Git reads attributes from: the status keeps its rows, and the files that would have to be
 /// converted to be compared say why they are not read.
+///
+/// The files are written ten seconds before the commit, so that the index the commit writes is newer than they are:
+/// an unchanged file is then clean by its stat alone and is not read. (A file written in the same clock tick as the
+/// index is "racily clean" and has to be read; see the next test. This test used to depend on the clock.)
 #[test]
 fn attr_tree_refuses_the_files_that_need_conversion_only() {
     let sandbox = Sandbox::new("g2_lfs_attr_tree");
     let path = sandbox.init("repo");
     sandbox.write(&path, "a.txt", "one\n");
     sandbox.write(&path, "b.txt", "two\n");
+    age(&path.join("a.txt"), 10);
+    age(&path.join("b.txt"), 10);
     sandbox.commit(&path, "base");
     run(&path, &["config", "attr.tree", "HEAD"]);
     std::thread::sleep(std::time::Duration::from_millis(60));
-    sandbox.write(&path, "a.txt", "changed\n");
+    // The same size as before (4 bytes): Git reads such a file, with the attributes of `attr.tree`; a file of another
+    // size is modified to Git without being read, and a row here too.
+    sandbox.write(&path, "a.txt", "uno\n");
     sandbox.write(&path, "c.txt", "new\n");
     let built_in = native();
     let location = built_in.open(&path).expect("open");
@@ -242,4 +256,79 @@ fn attr_tree_refuses_the_files_that_need_conversion_only() {
     assert!(status.unread[0].reason.contains("attr.tree"), "{status:?}");
     assert!(status.changes.iter().any(|c| c.path == "c.txt" && c.is_untracked), "{status:?}");
     assert!(built_in.cli_attempts().is_empty());
+}
+
+/// A file written in the same clock tick as the index is racily clean: its stat equals the index's, but the stat cannot
+/// prove it unchanged, so it has to be read, and under `attr.tree` it cannot be. It is reported as unread, never as
+/// clean. The index file is aged here so that every entry is racy, whatever the clock did.
+#[test]
+fn a_racily_clean_file_is_unread_under_attr_tree_never_clean() {
+    let sandbox = Sandbox::new("g2_lfs_attr_tree_racy");
+    let path = sandbox.init("repo");
+    sandbox.write(&path, "a.txt", "one\n");
+    sandbox.write(&path, "b.txt", "two\n");
+    sandbox.commit(&path, "base");
+    run(&path, &["config", "attr.tree", "HEAD"]);
+    // the index is older than the files it records: every entry is racy
+    age(&path.join(".git").join("index"), 60);
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("a status, not a refusal");
+    assert!(status.refused.is_none(), "{status:?}");
+    let mut unread: Vec<&str> = status.unread.iter().map(|u| u.path.as_str()).collect();
+    unread.sort();
+    assert_eq!(unread, ["a.txt", "b.txt"], "{status:?}");
+    assert!(status.changes.is_empty(), "a racy file is not shown as changed: {status:?}");
+    assert!(status.unread.iter().all(|u| u.reason.contains("attr.tree")), "{status:?}");
+    assert!(built_in.cli_attempts().is_empty());
+}
+
+/// G2 recheck N3: an LFS file whose content is its pointer's but whose executable bit differs from the index is a
+/// change to Git (`core.filemode`), as it is for any file.
+#[test]
+fn n3_an_lfs_file_with_a_changed_mode_is_modified() {
+    let sandbox = Sandbox::new("g2_lfs_mode");
+    let path = lfs_repository(&sandbox);
+    run(&path, &["config", "core.filemode", "true"]);
+    // Windows has no executable bit: there the index says executable and the file cannot be.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = path.join("assets/big.bin");
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        run(&path, &["update-index", "--chmod=+x", "assets/big.bin"]);
+        run(&path, &["commit", "--quiet", "-m", "executable"]);
+    }
+    let got = assert_same(&path, "an LFS file with another mode");
+    assert!(got.changes.iter().any(|c| c.path == "assets/big.bin" && c.worktree_code == 'M'), "{got:?}");
+}
+
+/// F11 of the review of T5c: a file committed as plain text, and a rule that makes it an LFS file afterwards. Its
+/// stat data no longer fit the entry once it is rewritten (the same bytes), and Git's clean filter then gives a
+/// pointer, which is not the blob in the index: ` M`. The built-in status read only the rows libgit2 reported, so it
+/// said nothing.
+#[test]
+fn f11_a_stale_lfs_entry_is_compared_with_its_pointer_too() {
+    let sandbox = Sandbox::new("g2_lfs_stale");
+    let path = lfs_repository(&sandbox);
+    sandbox.write(&path, "a.dat", "committed as plain text\n");
+    run(&path, &["add", "a.dat"]);
+    run(&path, &["commit", "--quiet", "-m", "plain data"]);
+    sandbox.write(
+        &path,
+        ".gitattributes",
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n*.dat filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    run(&path, &["add", ".gitattributes"]);
+    run(&path, &["commit", "--quiet", "-m", "dat files are LFS files now"]);
+    assert_same(&path, "nothing rewritten yet");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    sandbox.write(&path, "a.dat", "committed as plain text\n");
+    let got = assert_same(&path, "the same bytes rewritten");
+    assert!(got.changes.iter().any(|c| c.path == "a.dat" && c.worktree_code == 'M'), "{got:?}");
 }

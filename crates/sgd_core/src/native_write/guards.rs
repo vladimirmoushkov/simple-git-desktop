@@ -163,7 +163,14 @@ pub fn refuse_state_for_commit(repo: &Repository) -> Result<()> {
 /// mailbox apply is in progress. A bisect does not stop it.
 pub fn refuse_state_for_switch(repo: &Repository) -> Result<()> {
     let (doing, quit) = match repo.state() {
-        RepositoryState::Clean | RepositoryState::Bisect => return Ok(()),
+        // libgit2 says Clean when only `sequencer/` is left (a cherry-pick or revert of several commits whose current
+        // step was committed): Git reads the first step of `sequencer/todo` and refuses by what that is
+        RepositoryState::Clean => match sequencer_action(repo) {
+            Some(Sequenced::Pick) => ("cherry-picking", "git cherry-pick --quit"),
+            Some(Sequenced::Revert) => ("reverting", "git revert --quit"),
+            None => return Ok(()),
+        },
+        RepositoryState::Bisect => return Ok(()),
         RepositoryState::Merge => ("merging", "git merge --quit"),
         RepositoryState::Revert | RepositoryState::RevertSequence => ("reverting", "git revert --quit"),
         RepositoryState::CherryPick | RepositoryState::CherryPickSequence => {
@@ -178,6 +185,27 @@ pub fn refuse_state_for_switch(repo: &Repository) -> Result<()> {
         format!("fatal: cannot switch branch while {doing}\nConsider \"{quit}\" or \"git worktree add\"."),
         128,
     ))
+}
+
+/// What the sequencer folder is doing.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Sequenced {
+    Pick,
+    Revert,
+}
+
+/// The kind of the steps left in `sequencer/todo`, read as Git's `sequencer_get_last_command` reads it: the first line
+/// that is not a comment starts with the step's word (`pick`, `revert`, or their short letters). `None` when there is
+/// no todo file or it names no step.
+pub fn sequencer_action(repo: &Repository) -> Option<Sequenced> {
+    let todo = std::fs::read_to_string(repo.path().join("sequencer").join("todo")).ok()?;
+    let line = todo.lines().map(str::trim_start).find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    let word = line.split_whitespace().next()?;
+    match word {
+        "pick" | "p" => Some(Sequenced::Pick),
+        "revert" | "r" => Some(Sequenced::Revert),
+        _ => None,
+    }
 }
 
 /// Where a branch is in use. `place` is "main worktree" or the worktree's folder name under `worktrees/`.
@@ -431,6 +459,37 @@ pub(crate) fn refuse_filtered_staging(
 ) -> Result<()> {
     let check = FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?;
     refuse_named(operation, &check.named(operation, paths.iter().copied(), &IndexView::new(repo, index))?)
+}
+
+/// A switch: the files it writes are converted by the rules of the target (read the way checkout reads them: the index
+/// the switch is building first, then the working file), and the files it replaces or removes are compared with the
+/// rules the index has now. Any of them naming a conversion, or any attribute that cannot be read, refuses the switch.
+/// (The branch switch has the writer's own proof, `worktree_guard`; worktree add still asks this.)
+pub(crate) fn refuse_filtered_switch(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    operation: &str,
+    changes: &[Change],
+) -> Result<()> {
+    let regular = |entry: Option<(Oid, u32)>| entry.is_some_and(|(_, mode)| mode & 0o170000 == 0o100000);
+    let written = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    let mut found = written.named(
+        operation,
+        changes.iter().filter(|change| regular(change.new)).map(|change| change.path.as_str()),
+        &IndexView::after_switch(repo, index, changes),
+    )?;
+    let replaced = FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?;
+    for path in replaced.named(
+        operation,
+        changes.iter().filter(|change| regular(change.old)).map(|change| change.path.as_str()),
+        &IndexView::new(repo, index),
+    )? {
+        if !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    refuse_named(operation, &found)
 }
 
 /// For a switch: a `.gitattributes` the move changes whose old or new text names a `filter` or a

@@ -48,6 +48,7 @@ pub(crate) fn parse_worktrees(output: &str) -> Vec<Worktree> {
                     lock_reason: get("locked"),
                     is_prunable: has("prunable"),
                     prune_reason: get("prunable"),
+                    removal_pending: false,
                 });
             }
             fields.clear();

@@ -344,3 +344,44 @@ fn include_if_hasconfig_is_declined_not_ignored() {
     assert_eq!(git.configured_author(None).expect("a global-only read").identity.name, "Core Tests");
     assert!(git.cli_attempts().is_empty());
 }
+
+/// G2 recheck N8: `**` between slashes may match no folder (wildmatch.c with WM_PATHNAME), and a single `*` stays inside
+/// one. The pattern of a `hasconfig:remote.*.url:` include is evaluated as Git evaluates it: an include that applies is
+/// declined (libgit2 does not follow it), one that does not is ignored; deciding "does not apply" for one that does
+/// would give a wrong e-mail address.
+#[test]
+fn include_if_hasconfig_patterns_are_evaluated_as_git_evaluates_them() {
+    let files = GlobalFiles::take();
+    let cases = [
+        ("https://example.com/**/work.git", "https://example.com/work.git"),
+        ("https://example.com/**/work.git", "https://example.com/a/b/work.git"),
+        ("https://*/work.git", "https://example.com/work.git"),
+        ("https://*/work.git", "https://example.com/team/work.git"),
+        ("**/work.git", "https://example.com/work.git"),
+        ("https://example.com/*", "https://example.com/team/work.git"),
+        ("https://example.com/**", "https://example.com/team/work.git"),
+        ("git@example.com:*.git", "git@example.com:team/work.git"),
+        ("https://example.com/te?m/work.git", "https://example.com/team/work.git"),
+        ("https://example.com/[tu]eam/work.git", "https://example.com/team/work.git"),
+        ("https://example.com/\\*/work.git", "https://example.com/team/work.git"),
+    ];
+    for (number, (pattern, url)) in cases.into_iter().enumerate() {
+        let sandbox = Sandbox::new(&format!("config_hasconfig_pattern_{number}"));
+        let (path, _) = repo(&sandbox, "work");
+        run(&path, &["remote", "add", "origin", url]);
+        let extra = sandbox.write(&sandbox.root, "by-remote.cfg", "[user]\n\tname = By Remote\n");
+        files.set_xdg("");
+        files.set_home(&format!(
+            "[user]\n\tname = Plain\n[includeIf \"hasconfig:remote.*.url:{pattern}\"]\n\tpath = {}\n",
+            forward(&extra)
+        ));
+        let included = git_value(&path, "user.name", false).unwrap().0 == "By Remote";
+        let git = native();
+        let opened = git.open(&path);
+        assert_eq!(opened.is_err(), included, "{pattern} against {url}: Git includes it: {included}");
+        if !included {
+            let location = opened.expect("an include that applies to no remote is ignored");
+            assert_eq!(git.configured_author(Some(&location)).unwrap().identity.name, "Plain", "{pattern} {url}");
+        }
+    }
+}

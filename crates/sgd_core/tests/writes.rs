@@ -584,11 +584,7 @@ fn take_conflict_side_resolves_with_ours_theirs_or_the_deletion() {
     run(&repo, &["rm", "--quiet", "ours-deleted.txt"]);
     sandbox.write(&repo, "theirs-deleted.txt", "ours changed\n");
     sandbox.commit(&repo, "main");
-    let merge = std::process::Command::new(common::git_executable())
-        .current_dir(&repo)
-        .args(["merge", "--no-edit", "side"])
-        .output()
-        .unwrap();
+    let merge = common::command().current_dir(&repo).args(["merge", "--no-edit", "side"]).output().unwrap();
     assert!(!merge.status.success(), "the merge conflicts");
     let location = open(&git, &repo);
     assert_eq!(git.status(&location).unwrap().changes.iter().filter(|c| c.is_unmerged).count(), 3);
@@ -643,9 +639,10 @@ fn remotes_are_read_without_credentials_and_saved_with_their_account() {
     let remote =
         |name: &str, url: &str, account: &str| Remote { name: name.into(), url: url.into(), account: account.into() };
     git.save_remote(&location, &remote("origin", "https://Example.com/team/app.git", "casey"), true).unwrap();
-    assert_eq!(run(&repo, &["remote", "get-url", "origin"]).trim(), "https://casey@example.com/team/app.git");
+    // stored as typed, like `git remote add` (it keeps the host's case)
+    assert_eq!(run(&repo, &["remote", "get-url", "origin"]).trim(), "https://casey@Example.com/team/app.git");
     let read = git.get_remote(&location, "origin").unwrap();
-    assert_eq!((read.url.as_str(), read.account.as_str()), ("https://example.com/team/app.git", "casey"));
+    assert_eq!((read.url.as_str(), read.account.as_str()), ("https://Example.com/team/app.git", "casey"));
 
     git.save_remote(&location, &remote("origin", "https://example.com/team/other.git", ""), false).unwrap();
     assert_eq!(run(&repo, &["remote", "get-url", "origin"]).trim(), "https://example.com/team/other.git");

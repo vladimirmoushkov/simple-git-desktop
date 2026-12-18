@@ -30,6 +30,7 @@ use super::worktree_writer::{HELD_OPEN, clear_readonly};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The names of the folders looked at in one call, to tell a part that is spelled exactly from one that only means it.
 type Listings = HashMap<PathBuf, HashSet<OsString>>;
@@ -50,6 +51,13 @@ const NOTICES_PER_PATH: usize = 8;
 /// Removes `paths` (relative to `workdir`, `/` between parts) as described in the module's text. Nothing here fails as
 /// a whole: the answer says path by path what happened.
 pub fn remove_untracked(workdir: &Path, paths: &[String]) -> Removal {
+    remove_untracked_in(workdir, paths, None)
+}
+
+/// [`remove_untracked`] for a working folder the caller has already looked at: `identity` is what
+/// [`lock_owner::file_identity`](super::lock_owner::file_identity) answered for it. A folder that answers otherwise (a
+/// plain folder that was renamed into its name, which a canonical path does not show) is not deleted in.
+pub fn remove_untracked_in(workdir: &Path, paths: &[String], identity: Option<&str>) -> Removal {
     // A working folder that is itself a link (a junction put under its name after the caller looked at it) is not
     // somewhere to delete in: canonicalizing it below would make its target the root, and every listed name there
     // would go. The caller's own path is looked at before it is resolved.
@@ -64,6 +72,16 @@ pub fn remove_untracked(workdir: &Path, paths: &[String]) -> Removal {
     }
     let workdir = super::resolved_folder(workdir);
     let root = std::fs::canonicalize(&workdir);
+    let anchor = Rc::new(Anchor { path: workdir.clone(), identity: super::lock_owner::file_identity(&workdir) });
+    if identity.is_some() && anchor.identity.as_deref() != identity {
+        return Removal {
+            removed: Vec::new(),
+            notices: paths
+                .iter()
+                .map(|path| format!("{path} was left as it is (the working folder was replaced by another one)"))
+                .collect(),
+        };
+    }
     let mut out = Removal::default();
     let mut listings = Listings::new();
     for path in paths {
@@ -71,8 +89,9 @@ pub fn remove_untracked(workdir: &Path, paths: &[String]) -> Removal {
             out.notices.push(format!("{path} was left as it is (the working folder cannot be looked at)"));
             continue;
         };
-        let attempt =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remove_one(&workdir, root, path, &mut listings)));
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            remove_one(&workdir, root, &anchor, path, &mut listings)
+        }));
         match attempt {
             Ok(Ok(())) => out.removed.push(path.clone()),
             Ok(Err(notes)) => out.notices.extend(notes),
@@ -113,16 +132,37 @@ impl Notes {
 struct Folder {
     path: PathBuf,
     canonical: PathBuf,
+    anchor: Rc<Anchor>,
 }
 
-impl Folder {
-    /// The folder still resolves to the place it did when it was looked at.
-    fn unchanged(&self) -> bool {
-        std::fs::canonicalize(&self.path).is_ok_and(|now| now == self.canonical)
+/// The working folder as it was when the removal began: its file id tells it from another plain folder that was
+/// renamed into its name (the canonical path of the two is the same).
+struct Anchor {
+    path: PathBuf,
+    identity: Option<String>,
+}
+
+impl Anchor {
+    fn holds(&self) -> bool {
+        super::lock_owner::file_identity(&self.path) == self.identity
     }
 }
 
-fn remove_one(workdir: &Path, root: &Path, rel: &str, listings: &mut Listings) -> Result<(), Vec<String>> {
+impl Folder {
+    /// The folder still resolves to the place it did when it was looked at, and the working folder is still the one
+    /// the removal began in.
+    fn unchanged(&self) -> bool {
+        std::fs::canonicalize(&self.path).is_ok_and(|now| now == self.canonical) && self.anchor.holds()
+    }
+}
+
+fn remove_one(
+    workdir: &Path,
+    root: &Path,
+    anchor: &Rc<Anchor>,
+    rel: &str,
+    listings: &mut Listings,
+) -> Result<(), Vec<String>> {
     let alone = |text: String| vec![text];
     if !super::path_rules::only_plain_components(rel) {
         return Err(alone(format!("{rel} was left as it is (it is not a name inside the working folder)")));
@@ -141,7 +181,7 @@ fn remove_one(workdir: &Path, root: &Path, rel: &str, listings: &mut Listings) -
         return Err(alone(format!("{rel} was left as it is ({error})")));
     }
     let (name, folders) = parts.split_last().expect("a path has a part");
-    let Some(parent) = verified_folder(workdir, root, folders, rel, listings)? else { return Ok(()) };
+    let Some(parent) = verified_folder(workdir, root, anchor, folders, rel, listings)? else { return Ok(()) };
     if let Err(note) = spelled_exactly(listings, &parent.path, name, rel) {
         return Err(alone(note));
     }
@@ -165,6 +205,7 @@ fn remove_one(workdir: &Path, root: &Path, rel: &str, listings: &mut Listings) -
 fn verified_folder(
     workdir: &Path,
     root: &Path,
+    anchor: &Rc<Anchor>,
     folders: &[&str],
     rel: &str,
     listings: &mut Listings,
@@ -210,7 +251,7 @@ fn verified_folder(
     if !canonical.starts_with(root) || before.as_deref() != Some(root) {
         return Err(vec![format!("{rel} was left as it is (a folder above it leads out of the working folder)")]);
     }
-    Ok(Some(Folder { path: current, canonical }))
+    Ok(Some(Folder { path: current, canonical, anchor: Rc::clone(anchor) }))
 }
 
 /// Removes `name` inside `parent`; whether it is gone. What stays is told in `notes`.
@@ -267,7 +308,7 @@ fn delete_folder(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &m
         notes.add(format!("{rel} was left as it is (it leads out of the folder that holds it)"));
         return false;
     }
-    let folder = Folder { path: wide(path), canonical };
+    let folder = Folder { path: wide(path), canonical, anchor: Rc::clone(&parent.anchor) };
     let entries = match std::fs::read_dir(&folder.path) {
         Ok(entries) => entries,
         Err(error) => {

@@ -1226,6 +1226,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         prints,
         stale_temps: stale.into_iter().collect(),
         during: request.wording.during,
+        root_identity: super::lock_owner::file_identity(workdir),
     }))
 }
 

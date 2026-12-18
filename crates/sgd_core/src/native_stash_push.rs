@@ -1,0 +1,501 @@
+//! `git stash push [--include-untracked] [--message <m>]` without a Git program.
+//!
+//! What Git does (`builtin/stash.c`): the changes of the tracked files, staged and not, become a commit `W` whose
+//! tree is the working files as `git add -u` would record them, with the parents HEAD, an *index commit* `I` (the
+//! index as it was) and, with `--include-untracked`, an *untracked-files commit* `U` (a root commit of the untracked,
+//! not ignored files). `refs/stash` moves to `W` with a reflog line whose message is the stash message. Then
+//! the untracked files go (`git clean -d`) and the checkout is reset to HEAD (`git reset --hard`).
+//!
+//! Here the files are never removed or rewritten by this module. The reset is a *move* from `W` to HEAD, and the
+//! untracked files are removals of paths that the index (the locked copy) holds as `U` has them. That is exactly what
+//! the proof of a move needs ([`prove_move`](crate::native_write::worktree_guard::prove_move)): every path the move
+//! changes must hold, on the disk, what the index says, and now the index says what the stash commits will hold. So a
+//! file is only ever overwritten or removed when the stash has its exact content, and the writer
+//! ([`apply`](crate::native_write::worktree_writer::apply)) looks at each file once more before it writes.
+//!
+//! The order, and what each stop leaves:
+//! 1. Everything that can refuse, and the proof of the move: nothing is changed.
+//! 2. The stash objects, then `refs/stash` and its reflog. A stop here leaves unreachable objects, or the stash
+//!    without any file having been touched (the next push makes a second stash, as with Git).
+//! 3. The files. A stop before a file changed takes the stash entry back. A stop after it keeps the stash (its
+//!    commits hold what was reverted) and says so.
+//! 4. The index is saved (HEAD's entries). A stop here keeps the stash and says that the index was not saved.
+//!
+//! Refused by name, before anything changes: no commit yet (Git says so as well), a conflicted index, a submodule
+//! with changes (Git records its commit, and `reset` leaves its files), files that name a filter, an assume-unchanged
+//! or skip-worktree file, a checkout with sparse rules, names that are not text, an active `reference-transaction`
+//! hook, and a status that could not be read exactly.
+
+use crate::Git;
+use crate::cancel::Cancel;
+use crate::model::{RepositoryLocation, StashPushResult};
+use crate::native_write::checkout_guards::{self, Change};
+use crate::native_write::guards;
+use crate::native_write::hooks::HookSet;
+use crate::native_write::identity::{self, Ident, Role};
+use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::refs::HeadState;
+use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
+use crate::native_write::worktree_writer;
+use crate::native_write::{self, failpoint, partial_error};
+use crate::process::{git_error, unsupported_error};
+use anyhow::Result;
+use git2::{Index, IndexEntry, IndexTime, Oid, Repository, Signature};
+use std::path::Path;
+
+const OP: &str = "create a stash";
+const WORDING: Wording =
+    Wording { verb: "stash", keep_advice: "", move_advice: "", during: "the stash was being made", ..Wording::SWITCH };
+
+fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {
+    git_error(format!("fatal: {cause}; nothing was changed"), 128)
+}
+
+/// A named step: an injected failure (or death) before anything changed is a failure that changed nothing.
+fn step(name: &str) -> Result<()> {
+    failpoint(name).map_err(nothing_changed)
+}
+
+/// The commit message line Git builds: "<branch>: <abbreviated HEAD> <subject>" (the subject is the first paragraph of
+/// HEAD's message, in one line).
+fn subject_of(message: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for line in message.lines() {
+        // Git trims the end of each line only (the start keeps its spaces), and a line of white space is blank
+        let line = line.trim_end();
+        if line.trim_start().is_empty() {
+            if parts.is_empty() {
+                continue;
+            }
+            break;
+        }
+        parts.push(line);
+    }
+    parts.join(" ")
+}
+
+/// Git's identity for a stash: each part as for a commit, and where there is none, `git stash` and `git@stash` (Git
+/// does not guess from the account here, and does not stop).
+pub(crate) fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Ident {
+    let (prefix, variable) = match role {
+        Role::Author => ("author", "AUTHOR"),
+        Role::Committer => ("committer", "COMMITTER"),
+    };
+    let pick = |part: &str| -> Option<String> {
+        git.variable(&format!("GIT_{variable}_{}", part.to_ascii_uppercase()))
+            .filter(|v| !v.is_empty())
+            .or_else(|| config.get_string(&format!("{prefix}.{part}")).ok())
+            .or_else(|| config.get_string(&format!("user.{part}")).ok())
+            .or_else(|| (part == "email").then(|| git.variable("EMAIL")).flatten().filter(|v| !v.is_empty()))
+            .map(|v| identity::clean(&v))
+            .filter(|v| !v.is_empty())
+    };
+    Ident {
+        name: pick("name").unwrap_or_else(|| "git stash".into()),
+        email: pick("email").unwrap_or_else(|| "git@stash".into()),
+    }
+}
+
+/// Whether Git makes HEAD's reflog when there is none: unless `core.logAllRefUpdates` says false/never (a log that
+/// exists is appended to even then: see [`record_reset_to_head`]).
+pub(crate) fn logs_head(setting: &Option<String>) -> bool {
+    !matches!(setting.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("false" | "no" | "off" | "0" | "never"))
+}
+
+/// What `git reset` leaves of a move to HEAD: ORIG_HEAD at HEAD, and a line "reset: moving to HEAD" in HEAD's log. A
+/// log that exists is appended to whatever `core.logAllRefUpdates` says; one that does not exist is made only where the
+/// setting lets Git make it. A detached HEAD that does not move gets no line (Git skips an update that changes
+/// nothing there).
+pub(crate) fn record_reset_to_head(
+    git_directory: &Path,
+    head_id: Oid,
+    on_branch: bool,
+    setting: &Option<String>,
+    committer: &Signature<'_>,
+) {
+    let _ = std::fs::write(git_directory.join("ORIG_HEAD"), format!("{head_id}\n"));
+    let log = git_directory.join("logs").join("HEAD");
+    if !on_branch || !(log.is_file() || logs_head(setting)) {
+        return;
+    }
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
+        let _ = writeln!(file, "{head_id} {head_id} {}\treset: moving to HEAD", log_identity(committer));
+    }
+}
+
+/// A line of a reflog's identity: "name <email> seconds +hhmm".
+pub(crate) fn log_identity(who: &Signature<'_>) -> String {
+    let when = who.when();
+    let offset = when.offset_minutes();
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!(
+        "{} <{}> {} {}{:02}{:02}",
+        who.name().unwrap_or_default(),
+        who.email().unwrap_or_default(),
+        when.seconds(),
+        sign,
+        offset.abs() / 60,
+        offset.abs() % 60
+    )
+}
+
+/// The index entry for a path of a tree that `Index::add` takes: the id and mode, no stat.
+fn entry_of(path: &str, id: Oid, mode: u32) -> IndexEntry {
+    IndexEntry {
+        ctime: IndexTime::new(0, 0),
+        mtime: IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id,
+        flags: 0,
+        flags_extended: 0,
+        path: path.as_bytes().to_vec(),
+    }
+}
+
+/// `git stash push`, under the repository's write lock. `message` is the caller's, already trimmed.
+pub(crate) fn push(
+    git: &Git,
+    location: &RepositoryLocation,
+    message: Option<&str>,
+    include_untracked: bool,
+    cancel: &Cancel,
+) -> Result<StashPushResult> {
+    cancel.check()?;
+    let repo = native_write::open_for_write(git, location, OP)?;
+    guards::refuse_sparse_checkout(&repo, OP)?;
+    let head = HeadState::read(&repo)?;
+    let Some(head_id) = head.commit() else {
+        return Err(git_error("You do not have the initial commit yet", 1));
+    };
+    let head_commit = repo.find_commit(head_id).map_err(|e| native_write::fatal(&e))?;
+    let head_tree = head_commit.tree().map_err(|e| native_write::fatal(&e))?;
+
+    let repo_config_flag = repo.config().ok().and_then(|c| c.get_string("core.logallrefupdates").ok());
+    // what there is to save, as the status says it (a status that is not exact is refused, never guessed)
+    let opened = git.open(location.worktree_path.as_deref().expect("checked by open_for_write"))?;
+    let status = git.status(&opened)?;
+    if let Some(reason) = &status.refused {
+        return Err(unsupported_error(OP, format!("the status could not be read ({reason}); nothing was changed")));
+    }
+    if let Some(first) = status.unread.first() {
+        return Err(unsupported_error(
+            OP,
+            format!(
+                "{} could not be read ({}), so what to save is not known; nothing was changed",
+                first.path, first.reason
+            ),
+        ));
+    }
+    if status.changes.iter().any(|c| c.is_unmerged) {
+        return Err(git_error("error: could not write index; resolve the conflicts first (needs merge)", 1));
+    }
+    if status.changes.iter().any(|c| c.is_submodule) {
+        return Err(unsupported_error(
+            OP,
+            "a submodule has changes, and Git records its commit in the stash while its files stay; this engine does \
+             not do that yet; nothing was changed",
+        ));
+    }
+    let tracked: Vec<&crate::model::Change> = status.changes.iter().filter(|c| !c.is_untracked).collect();
+    let untracked: Vec<&str> = if include_untracked {
+        status.changes.iter().filter(|c| c.is_untracked).map(|c| c.path.as_str()).collect()
+    } else {
+        Vec::new()
+    };
+    if untracked.iter().any(|path| path.ends_with('/')) {
+        return Err(unsupported_error(
+            OP,
+            "an untracked folder holds another repository, which Git leaves alone and this engine does not look into; \
+             nothing was changed",
+        ));
+    }
+    if tracked.is_empty() && untracked.is_empty() {
+        return Ok(StashPushResult { created: false, id: None });
+    }
+
+    // the names of the commits
+    let config = repo.config().map_err(|e| native_write::fatal(&e))?;
+    let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory);
+    let mut abbreviation =
+        abbreviation.map_err(|d| unsupported_error(OP, format!("{}; nothing was changed", d.reason())))?;
+    match config.get_entry("core.abbrev") {
+        Ok(_) => {
+            return Err(unsupported_error(
+                OP,
+                "core.abbrev is set, and the name of HEAD in the stash message follows it; nothing was changed",
+            ));
+        }
+        Err(_) if doubling => {
+            return Err(unsupported_error(
+                OP,
+                "the length of an abbreviation depends on how Git counts a multi-pack index; nothing was changed",
+            ));
+        }
+        Err(_) => {}
+    }
+    let short = crate::patchformat::abbreviate(
+        &location.common_directory,
+        &abbreviation.1,
+        &head_id.to_string(),
+        abbreviation.0,
+    )
+    .ok_or_else(|| unsupported_error(OP, "the abbreviation of HEAD could not be worked out; nothing was changed"))?;
+    abbreviation.0 = short.len();
+    let branch = match &head {
+        HeadState::Branch { name, .. } => name.clone(),
+        HeadState::Detached(_) => "(no branch)".to_string(),
+    };
+    let head_message =
+        head_commit.message().map_err(|_| unsupported_error(OP, "HEAD's message is not text; nothing was changed"))?;
+    let place = format!("{branch}: {short} {}", subject_of(head_message));
+    let stash_message = match message {
+        Some(text) => format!("On {branch}: {text}"),
+        None => format!("WIP on {place}"),
+    };
+    let author = identity::signature(git, Role::Author, &stash_ident(git, &config, Role::Author))?;
+    let committer = identity::signature(git, Role::Committer, &stash_ident(git, &config, Role::Committer))?;
+    drop(config);
+    if HookSet::locate(git, &repo).is_active("reference-transaction") {
+        return Err(unsupported_error(
+            OP,
+            "the reference-transaction hook is active, and Git would announce the stash to it; nothing was changed",
+        ));
+    }
+    if location.common_directory.join("reftable").is_dir() {
+        return Err(unsupported_error(OP, "the repository uses the reftable format; nothing was changed"));
+    }
+    cancel.check()?;
+
+    // the index lock, and in it the working files as the stash will hold them
+    let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
+    let mut txn = IndexTxn::begin(&workdir, OP)?;
+    if txn.index.has_conflicts() {
+        return Err(git_error("error: could not write index; resolve the conflicts first (needs merge)", 1));
+    }
+    for entry in txn.index.iter() {
+        // assume-unchanged and skip-worktree files are not looked at by Git, so what it would save is not what the
+        // working folder holds
+        if entry.flags & 0x8000 != 0 || entry.flags_extended & 0x4000 != 0 || entry.flags_extended & 0x2000 != 0 {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "{} is marked assume-unchanged, skip-worktree or intent-to-add, which Git treats in its own way; nothing was changed",
+                    String::from_utf8_lossy(&entry.path)
+                ),
+            ));
+        }
+    }
+    let index_tree = txn.index.write_tree_to(&txn.repo).map_err(|e| native_write::fatal(&e))?;
+    // what Git's `diff-index HEAD` names: the paths where HEAD and the working folder differ. A path taken out of the
+    // index (`git rm --cached`) and still on the disk is one of them, and its bytes go into the stash. A path that is
+    // in the index but not in HEAD and is gone from the disk is not (HEAD and the folder agree), so the stash keeps it
+    // at its staged content.
+    let on_disk = |path: &str| std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| !meta.is_dir());
+    let head_has = |path: &str| head_tree.get_path(Path::new(path)).is_ok();
+    let changed: Vec<&str> = tracked
+        .iter()
+        .filter(|c| {
+            (c.worktree_code != '.' && c.worktree_code != ' ' && c.worktree_code != 'D')
+                || (c.index_code == 'D' && c.worktree_code == '.' && on_disk(&c.path))
+        })
+        .map(|c| c.path.as_str())
+        .collect();
+    txn.stage_paths(git, OP, &changed)?;
+    let mut kept_missing: Vec<String> = Vec::new();
+    for change in tracked.iter().filter(|c| c.worktree_code == 'D') {
+        if head_has(&change.path) {
+            txn.stage_delete(&change.path).map_err(|e| native_write::fatal(&e))?;
+        } else {
+            kept_missing.push(change.path.clone());
+        }
+    }
+    let work_tree = txn.index.write_tree_to(&txn.repo).map_err(|e| native_write::fatal(&e))?;
+    // the untracked files: staged into the same copy, so that the proof sees them as tracked, and then taken out of
+    // the tree of the stash itself (they are in `U`)
+    let mut taken: Vec<Change> = Vec::new();
+    let mut untracked_tree: Option<Oid> = None;
+    // with --include-untracked the commit of the untracked files is made even when there are none (an empty tree)
+    if include_untracked {
+        txn.stage_paths(git, OP, &untracked)?;
+        let mut only = Index::new().map_err(|e| native_write::fatal(&e))?;
+        for path in &untracked {
+            let Some(entry) = txn.index.get_path(Path::new(path), 0) else {
+                return Err(nothing_changed(format!("{path} could not be read")));
+            };
+            // a path HEAD has is put back by the reset (and the untracked-file clean finds nothing to remove)
+            if !head_has(path) {
+                taken.push(Change { path: (*path).to_string(), old: Some((entry.id, entry.mode)), new: None });
+            }
+            only.add(&entry_of(path, entry.id, entry.mode)).map_err(|e| native_write::fatal(&e))?;
+        }
+        untracked_tree = Some(only.write_tree_to(&txn.repo).map_err(|e| native_write::fatal(&e))?);
+    }
+
+    // the move that follows the stash, and the proof of it before anything is written
+    let work_tree_object = txn.repo.find_tree(work_tree).map_err(|e| native_write::fatal(&e))?;
+    let head_tree_in_txn = txn.repo.find_tree(head_tree.id()).map_err(|e| native_write::fatal(&e))?;
+    let mut moves: Vec<Change> = checkout_guards::changes(&txn.repo, Some(&work_tree_object), &head_tree_in_txn)?;
+    moves.extend(taken);
+    // a path that is in the stash but gone from the disk has nothing to remove there; the index loses it afterwards
+    moves.retain(|change| !kept_missing.contains(&change.path));
+    drop((work_tree_object, head_tree_in_txn));
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(twice) = moves.iter().find(|change| !seen.insert(change.path.as_str())) {
+        return Err(unsupported_error(
+            OP,
+            format!("{} would be changed twice by the same stash; nothing was changed", twice.path),
+        ));
+    }
+    let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves };
+    let token = prove_move(&request, &txn.repo, &txn.index)?;
+    step("stash:proved")?;
+    cancel.check()?;
+
+    // the stash: objects, then the reference
+    let repo = &txn.repo;
+    let commit = |tree: Oid, parents: &[Oid], text: &str| -> Result<Oid> {
+        let tree = repo.find_tree(tree).map_err(|e| native_write::fatal(&e))?;
+        let parents: Vec<git2::Commit<'_>> = parents
+            .iter()
+            .map(|id| repo.find_commit(*id))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| native_write::fatal(&e))?;
+        let parents: Vec<&git2::Commit<'_>> = parents.iter().collect();
+        repo.commit(None, &author, &committer, text, &tree, &parents).map_err(|e| native_write::fatal(&e))
+    };
+    step("stash:objects")?;
+    let index_commit = commit(index_tree, &[head_id], &format!("index on {place}\n"))?;
+    let mut parents = vec![head_id, index_commit];
+    if let Some(tree) = untracked_tree {
+        parents.push(commit(tree, &[], &format!("untracked files on {place}\n"))?);
+    }
+    let work_commit = commit(work_tree, &parents, &stash_message)?;
+    step("stash:ref")?;
+    let expected = repo.refname_to_id("refs/stash").ok();
+    crate::native_stash::push_entry(
+        &location.common_directory,
+        expected,
+        work_commit,
+        &log_identity(&committer),
+        &stash_message,
+    )?;
+    let taken_back = |error: anyhow::Error| -> anyhow::Error {
+        // nothing of the working folder changed: the stash is taken out again, so that a second push is not a copy
+        let _ = crate::native_stash::drop_entry(git, &opened, 0, &work_commit.to_string());
+        error
+    };
+
+    // the files: HEAD's, and the untracked ones gone
+    if let Err(error) = step("stash:files") {
+        return Err(taken_back(error));
+    }
+    let applied = match worktree_writer::apply(token, &mut txn.index) {
+        Ok(applied) => applied,
+        Err(stopped) => {
+            if stopped.changed {
+                return Err(partial_error(
+                    OP,
+                    format!(
+                        "{}. The stash was made and holds everything that was reverted (it is the newest one); the \
+                         files that are left are as they were. Look at the stash, then stash again to finish.",
+                        stopped.cause
+                    ),
+                ));
+            }
+            return Err(taken_back(nothing_changed(stopped.cause)));
+        }
+    };
+    // `reset --hard` leaves the index with its cache tree primed (HEAD's tree), which Git's own next read uses
+    if include_untracked && applied.notices.is_empty() {
+        remove_empty_untracked_folders(&txn.repo, &workdir);
+    }
+    for path in &kept_missing {
+        // the index becomes HEAD's, which does not have the path
+        let _ = txn.stage_delete(path);
+    }
+    let saved = failpoint("stash:index").map_err(|e| e.to_string()).and_then(|()| {
+        txn.index.write_tree_to(&txn.repo).map_err(|e| e.message().to_string())?;
+        txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
+    });
+    if let Err(cause) = saved {
+        return Err(partial_error(
+            OP,
+            format!(
+                "The files are HEAD's and the stash holds the changes (it is the newest one), but the index could not \
+                 be saved ({cause}). Run the same command again or reset the index."
+            ),
+        ));
+    }
+    worktree_writer::forget_record(location.git_directory.as_path());
+    // `git reset --hard` leaves the commit it moved from in ORIG_HEAD, and a line in HEAD's reflog (the checkout's own:
+    // a linked worktree has its own HEAD log)
+    record_reset_to_head(
+        &location.git_directory,
+        head_id,
+        matches!(head, HeadState::Branch { .. }),
+        &repo_config_flag,
+        &committer,
+    );
+    if !applied.notices.is_empty() {
+        return Err(partial_error(
+            OP,
+            format!(
+                "The stash was made (it is the newest one), but these files could not be reverted and were left as they \
+                 are: {}. If they were changed while the stash was made, the stash holds the earlier version.",
+                applied.notices.join("; ")
+            ),
+        ));
+    }
+    Ok(StashPushResult { created: true, id: Some(work_commit.to_string()) })
+}
+
+/// `git clean -d` after the reset: the untracked folders that hold nothing (the ones an untracked file left empty, and
+/// the ones that were empty) are removed, the deepest first. Ignored folders, links and other repositories stay, and
+/// a folder that is not empty is never touched (`remove_dir` fails on it).
+fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path) {
+    fn walk(repo: &Repository, base: &Path, relative: &str) {
+        let at = if relative.is_empty() { base.to_path_buf() } else { base.join(relative) };
+        let Ok(entries) = std::fs::read_dir(&at) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if relative.is_empty() && name == ".git" {
+                continue;
+            }
+            let child = if relative.is_empty() { name.to_string() } else { format!("{relative}/{name}") };
+            let path = base.join(&child);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if !meta.is_dir() || meta.file_type().is_symlink() || crate::native::is_reparse_point(&path) {
+                continue;
+            }
+            if path.join(".git").exists() {
+                continue;
+            }
+            // a folder that is ignored as a whole stays as it is, and nothing in it is looked at (Git's clean does not
+            // enter it either: an ignored folder can hold any number of files)
+            if repo.status_should_ignore(Path::new(&format!("{child}/"))).unwrap_or(true) {
+                continue;
+            }
+            let _ = crate::native_write::failpoint(&format!("stash:folder:{child}"));
+            walk(repo, base, &child);
+            let empty = std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none());
+            if empty {
+                let _ = std::fs::remove_dir(&path);
+            }
+        }
+    }
+    walk(repo, workdir, "");
+}
+
+/// The Git folder `forget_record` takes, for a caller that has a repository.
+#[allow(dead_code)]
+fn git_dir_of(repo: &Repository) -> &Path {
+    repo.path()
+}

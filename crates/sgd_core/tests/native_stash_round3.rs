@@ -19,13 +19,6 @@ fn oracle(time: i64) -> Git {
     Git::with_environment(PathBuf::from("git"), variables)
 }
 
-fn oracle_dates_only(time: i64) -> Git {
-    let mut variables = base_variables();
-    variables.push(("GIT_AUTHOR_DATE".into(), format!("{time} +0000")));
-    variables.push(("GIT_COMMITTER_DATE".into(), format!("{time} +0000")));
-    Git::with_environment(PathBuf::from("git"), variables)
-}
-
 fn native_dates_only(time: i64) -> Git {
     let date = format!("{time} +0000");
     native_with(&[("GIT_AUTHOR_DATE", date.as_str()), ("GIT_COMMITTER_DATE", date.as_str())])
@@ -47,6 +40,7 @@ fn fixture(dir: &Path) {
 }
 
 struct Sides {
+    #[allow(dead_code)] // owns the folders: dropping it deletes them
     sb: Sandbox,
     command: PathBuf,
     native: PathBuf,
@@ -184,22 +178,6 @@ fn take_pair(label: &str, setup: &dyn Fn(&Path), path: &str, side: ConflictSide)
     );
     judge(&format!("take {label} {side:?}"), e.is_ok(), a.is_ok(), &s, ours.cli_attempts().len());
     s
-}
-
-#[cfg(windows)]
-fn junction(link: &Path, target: &Path) {
-    let status = std::process::Command::new("cmd")
-        .args([
-            "/C",
-            "mklink",
-            "/J",
-            &link.display().to_string().replace('/', "\\"),
-            &target.display().to_string().replace('/', "\\"),
-        ])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
 }
 
 // ------------------------------------------------------------------------------------------------------------- S1

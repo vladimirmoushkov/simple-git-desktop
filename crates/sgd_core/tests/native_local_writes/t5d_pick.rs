@@ -709,3 +709,270 @@ fn an_abort_after_the_person_committed_by_hand_warns_and_ends_the_sequence_like_
     assert_eq!(without_editmsg(state_files(&pair.git)), without_editmsg(state_files(&pair.native)));
     assert!(!git_dir(&pair.native).join("sequencer").exists(), "the sequencer folder must go");
 }
+
+// ------------------------------------------------------------------------------ the recheck of T5d (N1, N2, N3, N4, N5)
+
+/// Everything that tells two copies apart after a step: the answers, the commits, the files, the state files.
+fn compared(what: &str, pair: &Pair, o: &Answer, n: &Answer) {
+    assert_eq!(describe(o, false), describe(n, false), "{what}: the answers differ");
+    assert_eq!(history_text(&pair.git), history_text(&pair.native), "{what}: the commits differ");
+    assert_same(what, pair);
+    // (`git commit` leaves its editor template in COMMIT_EDITMSG, the engine's commit the message)
+    assert_eq!(
+        without_editmsg(state_files(&pair.git)),
+        without_editmsg(state_files(&pair.native)),
+        "{what}: the state files differ"
+    );
+    assert!(lock_files(&pair.native).is_empty(), "{what}: lock files left: {:?}", lock_files(&pair.native));
+}
+
+#[test]
+fn a_continue_whose_first_remaining_pick_is_refused_leaves_gits_todo_and_the_next_one_goes_on_like_git() {
+    // "edit b" is picked, "add c" is refused for somebody's untracked c.txt (a stop with "edit a" still to do)
+    let sb = Sandbox::new("t5dn_n1");
+    let pair = history(&sb, false);
+    pair.both(|d| write(d, "c.txt", "my own c\n"));
+    let (o, n) = pick_both(&pair, &["side", "side~1", "side~2"], &options(true), T0 + 300);
+    assert!(matches!(&o, Ok(r) if r.stop == Some(sgd_core::CherryPickStop::Other)), "git stops: {o:?}");
+    same("refused at the second pick", &pair, &o, &n, false);
+    // Continue drops "add c"; "edit a" is refused for a local change in a.txt, which Git saves as the todo
+    pair.both(|d| write(d, "a.txt", "my change\n"));
+    let (o, n) = step_both(&pair, "continue", T0 + 400);
+    assert!(o.is_err(), "git refuses the pick: {o:?}");
+    compared("continue, refused at its first pick", &pair, &o, &n);
+    assert_eq!(state_files(&pair.native).matches("pick ").count(), 1, "{}", state_files(&pair.native));
+    // a second Continue with the change still there: Git drops "edit a" and ends the sequence
+    let (o, n) = step_both(&pair, "continue", T0 + 500);
+    compared("a second continue", &pair, &o, &n);
+    // and when the person had cleared the change after the first refusal, the same picks follow
+    let sb = Sandbox::new("t5dn_n1_cleared");
+    let pair = history(&sb, false);
+    pair.both(|d| write(d, "c.txt", "my own c\n"));
+    let (o, n) = pick_both(&pair, &["side", "side~1", "side~2"], &options(true), T0 + 300);
+    same("refused again", &pair, &o, &n, false);
+    pair.both(|d| write(d, "a.txt", "my change\n"));
+    let (o, n) = step_both(&pair, "continue", T0 + 400);
+    compared("refused again at its first pick", &pair, &o, &n);
+    pair.both(|d| {
+        git_ok(d, &["checkout", "--", "a.txt"]);
+        std::fs::remove_file(d.join("c.txt")).unwrap();
+    });
+    let (o, n) = step_both(&pair, "continue", T0 + 500);
+    assert_eq!(describe(&o, false), describe(&n, false), "continue after the change was cleared");
+    assert_eq!(history_text(&pair.git), history_text(&pair.native), "the commits differ");
+    assert_same("cleared", &pair);
+    assert_eq!(state_files(&pair.git), state_files(&pair.native));
+}
+
+/// A post-commit hook that takes `index.lock`, as another program would between two picks.
+fn lock_after_each_commit(pair: &Pair) {
+    pair.both(|d| {
+        let folder = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("post-commit"), "#!/bin/sh\n: > .git/index.lock\n").unwrap();
+    });
+}
+
+fn release_locks(pair: &Pair) {
+    pair.both(|d| {
+        let _ = std::fs::remove_file(git_dir(d).join("index.lock"));
+        let _ = std::fs::remove_file(git_dir(d).join("hooks").join("post-commit"));
+    });
+}
+
+#[test]
+fn a_later_pick_stopped_by_a_lock_after_a_commit_is_a_stop_that_says_so_and_leaves_gits_state() {
+    let sb = Sandbox::new("t5dn_n2_lock");
+    let pair = history(&sb, false);
+    lock_after_each_commit(&pair);
+    let (o, n) = pick_both(&pair, &["side~1", "side"], &options(true), T0 + 300);
+    release_locks(&pair);
+    let message = match &n {
+        Ok(r) => r.message.clone(),
+        Err(error) => panic!("the branch moved, so this must be a stop, not an error: {error}"),
+    };
+    assert!(!message.contains("nothing was changed"), "{message}");
+    assert!(message.contains("in progress"), "{message}");
+    assert_eq!(describe(&o, false), describe(&n, false), "the answers differ");
+    assert_eq!(history_text(&pair.git), history_text(&pair.native), "the commits differ");
+    assert_same("stopped by a lock", &pair);
+    assert_eq!(state_files(&pair.git), state_files(&pair.native), "the state files differ");
+    // what the banner then offers: Abort goes back to where the picking began
+    let (o, n) = abort_both(&pair, T0 + 400);
+    assert_eq!(o.is_ok(), n.is_ok(), "{o:?} / {n:?}");
+    assert_same("aborted", &pair);
+    assert_eq!(state_files(&pair.git), state_files(&pair.native));
+}
+
+#[test]
+fn a_root_commit_among_several_is_declined_before_anything_is_picked() {
+    let sb = Sandbox::new("t5dn_n2_root");
+    let pair = history(&sb, false);
+    pair.both(|d| {
+        git_ok(d, &["switch", "-q", "--orphan", "lone"]);
+        write(d, "r.txt", "root\n");
+        git_ok(d, &["add", "r.txt"]);
+        git_dated_ok(d, T0 + 50, &["commit", "-q", "-m", "lone root"]);
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    let before = snapshot(&pair.native);
+    let state = state_files(&pair.native);
+    let ids: Vec<String> =
+        ["side~1", "lone"].iter().map(|n| git_ok(&pair.git, &["rev-parse", n]).trim().into()).collect();
+    let error = native_dated(T0 + 300)
+        .cherry_pick(&pair.location(), &ids, &options(true), None, &Cancel::new())
+        .expect_err("a root commit among several is not picked here");
+    assert!(error.to_string().contains("nothing was changed"), "{error}");
+    assert_eq!(before, snapshot(&pair.native), "the branch must not have moved");
+    assert_eq!(state, state_files(&pair.native), "no state file may be written");
+    assert!(!git_dir(&pair.native).join("sequencer").exists());
+}
+
+#[test]
+fn a_later_pick_declined_by_name_after_a_commit_is_a_stop_with_the_rest_to_do() {
+    // "edit b" is picked; "add k" adds a file where main has a folder `k`, which the engine does not pick yet
+    let sb = Sandbox::new("t5dn_n2_name");
+    let pair = history(&sb, false);
+    pair.both(|d| {
+        git_ok(d, &["switch", "-q", "side"]);
+        write(d, "k", "a file\n");
+        commit_all(d, T0 + 130, "add file k");
+        git_ok(d, &["switch", "-q", "main"]);
+        std::fs::create_dir_all(d.join("k")).unwrap();
+        write(d, "k/z", "z\n");
+        commit_all(d, T0 + 210, "main adds folder k");
+    });
+    let original = head_id(&pair.native);
+    let ids: Vec<String> =
+        ["side~1", "side"].iter().map(|n| git_ok(&pair.native, &["rev-parse", n]).trim().into()).collect();
+    let result = native_dated(T0 + 300)
+        .cherry_pick(&pair.location(), &ids, &options(true), None, &Cancel::new())
+        .expect("the branch moved, so this is a stop, not an error");
+    assert_eq!(result.stop, Some(sgd_core::CherryPickStop::Other), "{result:?}");
+    assert!(!result.message.contains("nothing was changed"), "{}", result.message);
+    assert!(result.message.contains("in progress") && result.message.contains("kind"), "{}", result.message);
+    // the first pick is exactly what `git cherry-pick` makes of it, the rest is in the todo, Abort is possible
+    git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "-x", "side~1"]);
+    assert_eq!(head_id(&pair.git), head_id(&pair.native), "the first pick differs");
+    let todo = read(&git_dir(&pair.native).join("sequencer"), "todo");
+    assert_eq!(todo.lines().count(), 1, "{todo}");
+    assert!(todo.contains("add file k"), "{todo}");
+    assert_eq!(read(&git_dir(&pair.native).join("sequencer"), "head").trim(), original);
+    assert_eq!(read(&git_dir(&pair.native).join("sequencer"), "abort-safety").trim(), head_id(&pair.native));
+    native_dated(T0 + 400).abort_cherry_pick(&pair.location(), None, &Cancel::new()).expect("abort");
+    assert_eq!(head_id(&pair.native), original);
+    assert!(!git_dir(&pair.native).join("sequencer").exists());
+}
+
+/// `side` has two commits (edit a, edit b and remove x; then add y) over `base`; `main` edits a too.
+fn sequence_with_removal(sb: &Sandbox, name: &str) -> Pair {
+    let pair = Pair::empty(sb);
+    pair.both(|d| {
+        let lines: String = (1..=8).map(|n| format!("line {n}\n")).collect();
+        write(d, "a.txt", &lines);
+        write(d, "b.txt", "b\n");
+        write(d, "x.txt", "x\n");
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        replace_line(d, "a.txt", "line 2", "side two");
+        write(d, "b.txt", "b changed on side\n");
+        git_ok(d, &["rm", "-q", "x.txt"]);
+        commit_all(d, T0 + 100, "edit a and b, remove x");
+        write(d, "y.txt", "y\n");
+        commit_all(d, T0 + 110, "add y");
+        git_ok(d, &["switch", "-q", "main"]);
+        replace_line(d, "a.txt", "line 2", "main two");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 200, &["commit", "-q", "-m", "main work"]);
+    });
+    let (o, n) = pick_both(&pair, &["side~1", "side"], &options(true), T0 + 300);
+    assert!(matches!(&o, Ok(r) if !r.completed()), "{name}: git must stop: {o:?}");
+    same(name, &pair, &o, &n, false);
+    pair.both(|d| write(d, "a.txt", "half of my own resolution\n"));
+    pair
+}
+
+#[test]
+fn an_abort_of_a_sequence_that_is_refused_ends_with_gits_last_line_and_a_folder_in_the_way_has_gits_words() {
+    // an untracked x.txt where the pick removed it; a folder where the conflicted a.txt is
+    for (case, single) in
+        [("untracked_sequence", false), ("untracked_single", true), ("folder_sequence", false), ("folder_single", true)]
+    {
+        for what in ["skip", "abort"] {
+            let sb = Sandbox::new(&format!("t5dn_n3_{case}_{what}"));
+            let pair = if single { history_with_removal(&sb) } else { sequence_with_removal(&sb, case) };
+            if case.starts_with("untracked") {
+                pair.both(|d| write(d, "x.txt", "my own x\n"));
+            } else {
+                pair.both(|d| {
+                    std::fs::remove_file(d.join("a.txt")).unwrap();
+                    std::fs::create_dir(d.join("a.txt")).unwrap();
+                    write(d, "a.txt/inner.txt", "inside\n");
+                });
+            }
+            let (o, n) = if what == "skip" {
+                let (o, n) = step_both(&pair, "skip", T0 + 400);
+                (o.map(|_| ok_result()), n.map(|_| ok_result()))
+            } else {
+                let (o, n) = abort_both(&pair, T0 + 400);
+                (o.map(|()| ok_result()), n.map(|()| ok_result()))
+            };
+            assert!(o.is_err(), "{case} {what}: git must refuse: {o:?}");
+            assert_eq!(describe(&o, false), describe(&n, false), "{case} {what}: the words");
+            assert_eq!(history_text(&pair.git), history_text(&pair.native), "{case} {what}: the commits differ");
+            assert_same(&format!("{case} {what}"), &pair);
+            assert_eq!(state_files(&pair.git), state_files(&pair.native), "{case} {what}: the state files differ");
+        }
+    }
+}
+
+#[test]
+fn a_skip_with_nothing_to_skip_is_gits_answer() {
+    // the person committed the stopped pick by hand (sequence and single), and a pick that was refused is no stop on a pick
+    for (name, ids) in [("sequence", vec!["side~2", "side~1", "side"]), ("single", vec!["side~2"])] {
+        let sb = Sandbox::new(&format!("t5dn_n5_skip_{name}"));
+        let pair = history(&sb, true);
+        let (o, n) = pick_both(&pair, &ids, &options(true), T0 + 300);
+        same(name, &pair, &o, &n, false);
+        resolve(&pair);
+        commit_in_pick(&pair, T0 + 400);
+        let (o, n) = step_both(&pair, "skip", T0 + 500);
+        assert!(o.is_err(), "{name}: git has nothing to skip: {o:?}");
+        compared(&format!("{name}: skip after a commit by hand"), &pair, &o, &n);
+    }
+    let sb = Sandbox::new("t5dn_n5_skip_refused");
+    let pair = history(&sb, false);
+    pair.both(|d| write(d, "c.txt", "my own c\n"));
+    let (o, n) = pick_both(&pair, &["side", "side~1", "side~2"], &options(true), T0 + 300);
+    same("refused at the second pick", &pair, &o, &n, false);
+    let (o, n) = step_both(&pair, "skip", T0 + 400);
+    compared("skip after a refused pick", &pair, &o, &n);
+}
+
+#[test]
+fn the_last_pick_test_reads_bytes_like_gits_have_finished_the_last_pick() {
+    // a hand-edited todo: a line feed with something after it keeps the folder, one that ends the file (or none) ends it
+    for (name, tail, folder_stays) in
+        [("blank_line_after", "\n", true), ("no_line_feed", "", false), ("two_lines", "pick 1234567 more\n", true)]
+    {
+        let sb = Sandbox::new(&format!("t5dn_n4_{name}"));
+        let pair = history(&sb, true);
+        let (o, n) = pick_both(&pair, &["side~1", "side~2"], &options(true), T0 + 300);
+        assert!(matches!(&o, Ok(r) if !r.completed()), "{name}: git must stop: {o:?}");
+        same(name, &pair, &o, &n, false);
+        pair.both(|d| {
+            let path = git_dir(d).join("sequencer").join("todo");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = if tail.is_empty() { text.trim_end().to_string() } else { format!("{text}{tail}") };
+            std::fs::write(&path, text).unwrap();
+        });
+        resolve(&pair);
+        commit_in_pick(&pair, T0 + 400);
+        assert_eq!(head_id(&pair.git), head_id(&pair.native), "{name}: the commit differs");
+        assert_eq!(git_dir(&pair.git).join("sequencer").exists(), folder_stays, "{name}: git's folder");
+        assert_eq!(git_dir(&pair.native).join("sequencer").exists(), folder_stays, "{name}: the engine's folder");
+        assert_same(name, &pair);
+        assert_eq!(without_editmsg(state_files(&pair.git)), without_editmsg(state_files(&pair.native)), "{name}");
+    }
+}

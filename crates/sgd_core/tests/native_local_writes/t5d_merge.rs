@@ -444,3 +444,42 @@ fn a_merge_refused_for_local_changes_leaves_auto_merge_like_git_and_an_untracked
         same_text(name, &pair, &o, &n);
     }
 }
+
+// ---------------------------------------------------------------------------------------- the recheck of T5d (N5)
+
+#[test]
+fn the_cleanup_refusal_applies_only_where_a_message_is_cleaned() {
+    // a fast-forward and an up-to-date branch make no message: any commit.cleanup is Git's answer
+    for value in ["strip", "scissors", "verbatim", "default", "whitespace"] {
+        for (name, side_only, main_edits) in [("fast_forward", true, false), ("up_to_date", false, true)] {
+            let sb = Sandbox::new(&format!("t5dm_n5_{name}_{value}"));
+            let pair = history(
+                &sb,
+                |d| {
+                    if side_only {
+                        write(d, "c.txt", "c\n");
+                        commit_all(d, T0 + 100, "side work");
+                    }
+                },
+                |d| {
+                    if main_edits {
+                        write(d, "b.txt", "b changed on main\n");
+                        commit_all(d, T0 + 200, "main work");
+                    }
+                },
+            );
+            pair.both(|d| git_ok(d, &["config", "commit.cleanup", value]));
+            let (o, n) = merge_both(&pair, "side", T0 + 300);
+            assert!(o.is_ok(), "{name} {value}: {o:?}");
+            same_text(&format!("{name} with {value}"), &pair, &o, &n);
+        }
+    }
+    // `default` is what a merge without an editor does anyway: white space only
+    let sb = Sandbox::new("t5dm_n5_default_true_merge");
+    let pair = clean_merge_history(&sb);
+    pair.both(|d| git_ok(d, &["config", "commit.cleanup", "default"]));
+    install_hook(&pair, "prepare-commit-msg", "printf '\\n\\n# comment\\nextra line   \\n\\n\\n' >> \"$1\"");
+    let (o, n) = merge_both(&pair, "side", T0 + 300);
+    assert!(o.is_ok(), "{o:?}");
+    same_text("a true merge with commit.cleanup=default", &pair, &o, &n);
+}

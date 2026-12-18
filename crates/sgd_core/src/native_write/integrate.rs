@@ -397,17 +397,6 @@ fn merge_branch_run(
     guards::refuse_sparse_checkout(&repo, OP)?;
     merge_state::refuse_unreproduced_settings(&repo, OP, Some(branch))?;
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
-    // the message is cleaned of white space only; `strip`, `scissors` and `verbatim` are not done here
-    if let Ok(value) = repo.config()?.get_string("commit.cleanup")
-        && !value.eq_ignore_ascii_case("whitespace")
-    {
-        return Err(unsupported_error(
-            OP.to_string(),
-            format!(
-                "commit.cleanup is {value}, and only the default cleaning of a merge message is done here; nothing was changed"
-            ),
-        ));
-    }
     let their_ref = format!("refs/heads/{source}");
     let theirs = repo
         .refname_to_id(&their_ref)
@@ -433,6 +422,20 @@ fn merge_branch_run(
         return fast_forward(
             git, location, &repo, &mut hooks, branch, head_id, theirs, &their_ref, &who, progress, cancel,
         );
+    }
+    // the message of a merge commit is cleaned of white space only (what Git does without an editor, and what
+    // `default` means then); `strip`, `scissors` and `verbatim` are not done here. A fast-forward and an up-to-date
+    // branch make no message, so they are not asked
+    if let Ok(value) = repo.config()?.get_string("commit.cleanup")
+        && !value.eq_ignore_ascii_case("whitespace")
+        && !value.eq_ignore_ascii_case("default")
+    {
+        return Err(unsupported_error(
+            OP.to_string(),
+            format!(
+                "commit.cleanup is {value}, and only the default cleaning of a merge message is done here; nothing was changed"
+            ),
+        ));
     }
     // ORIG_HEAD is there before anything else is checked, and stays when the merge is refused
     *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());

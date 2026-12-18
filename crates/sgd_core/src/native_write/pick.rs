@@ -329,24 +329,34 @@ impl<'a> Run<'a> {
     /// Picks `todo` in order. `sequenced`: a `sequencer/` folder is kept for a stop (several commits).
     /// `committed_before`: a commit of this call (the resolved pick that Continue commits) already exists, so a pick that
     /// is refused is a stop with the rest still to do, not an error.
+    /// `dropped_first`: Continue or Skip took the item that stopped off the todo list; Git saves the list without it
+    /// before it picks, so a pick refused first leaves the shorter list (and the answer stays the error).
     fn run_picks(
         &mut self,
         original_head: Oid,
         todo: &[Oid],
         sequenced: bool,
         committed_before: bool,
+        dropped_first: bool,
     ) -> Result<Outcome> {
         for (at, id) in todo.iter().enumerate() {
             let step = match self.pick_step(*id) {
                 Ok(step) => step,
                 Err(error) => {
-                    if sequenced && (at > 0 || committed_before) {
+                    let after_commit = at > 0 || committed_before;
+                    let own = error.downcast_ref::<crate::Unsupported>().is_some()
+                        || super::partial_write(&error).is_some()
+                        || super::lock_held(&error).is_some();
+                    if sequenced && (after_commit || (dropped_first && !own)) {
                         let _ = write_sequencer(&self.repo, original_head, &todo[at..], self.record_origin, self.head);
+                    }
+                    if sequenced && after_commit {
                         // what the command line does: Git fails after its first commit, a pick is in progress, and the
-                        // app is told it stopped (with Git's words), not that nothing was done
-                        let own = error.downcast_ref::<crate::Unsupported>().is_some()
-                            || super::partial_write(&error).is_some()
-                            || super::lock_held(&error).is_some();
+                        // app is told it stopped (with Git's words, or the engine's own for what it declines), not
+                        // that nothing was done
+                        if let Some(message) = stopped_after_commit(&error) {
+                            return Ok(Outcome::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message });
+                        }
                         if !own {
                             return Ok(Outcome::Stopped {
                                 kind: CherryPickStop::Other,
@@ -404,6 +414,26 @@ fn short_id(repo: &Repository, id: Oid) -> String {
         .and_then(|object| object.short_id().ok())
         .and_then(|buf| buf.as_str().ok().map(str::to_string))
         .unwrap_or_else(|| id.to_string()[..7].to_string())
+}
+
+/// What the app is told when a pick that the engine declines by name, or a lock another program holds, comes after a
+/// commit of the same call: the branch has moved and a cherry-pick is in progress, which "nothing was changed" would
+/// deny. `None` for every other error (a Git error stands in its own words, a partial write says it stopped halfway).
+fn stopped_after_commit(error: &anyhow::Error) -> Option<String> {
+    const TAIL: &str = " The commits before it are picked and the cherry-pick is in progress. Continue goes on with the \
+                        rest without this one, and Abort goes back to where the picking began.";
+    if let Some(unsupported) = crate::unsupported(error) {
+        let reason = unsupported.requirement.trim_end_matches('.');
+        let reason = reason.strip_suffix("; nothing was changed").unwrap_or(reason);
+        return Some(format!("Simple Git Desktop can't {} yet: {reason}.{TAIL}", unsupported.operation));
+    }
+    let held = super::lock_held(error)?;
+    let (verb, what) = if held.lock.contains(" and ") { ("exist", "those files") } else { ("exists", "that file") };
+    Some(format!(
+        "Another program is using this repository ({} {verb}), so the next pick did not go ahead.{TAIL} To pick it, \
+         abort and start again in a moment. If no Git program is running, remove {what}.",
+        held.lock
+    ))
 }
 
 /// Git's words for a pick that was refused, with its last line.
@@ -491,8 +521,15 @@ pub fn cherry_pick(
             "a merge commit among several is not done here yet; nothing was changed".to_string(),
         ));
     }
+    if picked.len() > 1 && picked.iter().any(|id| run.repo.find_commit(*id).is_ok_and(|c| c.parent_count() == 0)) {
+        // Git picks it; here it is declined before anything is picked, so that nothing is left half done
+        return Err(unsupported_error(
+            OP.to_string(),
+            "a root commit among several is not done here yet; nothing was changed".to_string(),
+        ));
+    }
     let original = run.head;
-    let outcome = run.run_picks(original, &picked, picked.len() > 1, false)?;
+    let outcome = run.run_picks(original, &picked, picked.len() > 1, false, false)?;
     let summary = run.summary();
     let created = run.created_texts();
     run.result(outcome, created, summary)
@@ -547,7 +584,10 @@ fn step(
         .iter()
         .filter_map(|step| run.repo.revparse_single(&step.id).ok().map(|object| object.id()))
         .collect();
-    if stopped_on_pick {
+    // a pick that was refused before it began leaves no pick head, but HEAD where the sequence left it and the item
+    // first in the list: skipping it is a `reset --merge` to HEAD, and the item goes (below)
+    let refused_pick = skip && !stopped_on_pick && sequenced && sequencer_is_at_head(&git_dir, run.head);
+    if stopped_on_pick || refused_pick {
         if skip {
             reset_merge(&mut run, before).map_err(|error| {
                 if error.downcast_ref::<crate::Unsupported>().is_some()
@@ -577,10 +617,17 @@ fn step(
             clear_pick_files(&git_dir);
         }
     } else if skip {
-        return Err(unsupported_error(
-            OP.to_string(),
-            "--skip without a pick that stopped is not done here yet; nothing was changed".to_string(),
-        ));
+        // the person committed the pick: HEAD is not where the sequence left it, or there is no sequence; Git has
+        // nothing to skip
+        let config = run.repo.config()?;
+        let hint = config.get_bool("advice.resolveConflict").unwrap_or(true);
+        drop(config);
+        let mut text = "error: there is nothing to skip".to_string();
+        if hint {
+            text.push_str("\nhint: have you committed already?\nhint: try \"git cherry-pick --continue\"");
+        }
+        text.push_str("\nfatal: cherry-pick failed");
+        return Err(git_error(text, 128));
     } else {
         // the person committed the pick themselves; what is staged now must be nothing
         let head_tree = run.head_tree()?;
@@ -593,14 +640,15 @@ fn step(
         }
     }
     // the item that stopped is the first of the todo; it is done (committed or skipped)
-    if sequenced && !remaining.is_empty() {
+    let dropped = sequenced && !remaining.is_empty();
+    if dropped {
         remaining.remove(0);
     }
     let start = original.unwrap_or(before);
     let outcome = if remaining.is_empty() {
         Outcome::Done
     } else {
-        run.run_picks(start, &remaining, true, stopped_on_pick || !run.created.is_empty())?
+        run.run_picks(start, &remaining, true, stopped_on_pick || !run.created.is_empty(), dropped)?
     };
     if matches!(outcome, Outcome::Done) {
         let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
@@ -608,6 +656,14 @@ fn step(
     let created = created_since(&run.repo, Some(start), run.head);
     let summary = run.summary();
     run.result(outcome, created, summary)
+}
+
+/// Whether `sequencer/abort-safety` names `head`: nothing was committed since the sequence last did.
+fn sequencer_is_at_head(git_dir: &Path, head: Oid) -> bool {
+    std::fs::read_to_string(git_dir.join("sequencer").join("abort-safety"))
+        .ok()
+        .and_then(|text| Oid::from_str(text.trim()).ok())
+        == Some(head)
 }
 
 fn clear_pick_files(git_dir: &Path) {
@@ -653,7 +709,8 @@ pub fn abort_cherry_pick(
     } else {
         run.head
     };
-    reset_merge(&mut run, target)?;
+    // a sequence ends with Git's `fatal: cherry-pick failed` when it cannot go back; a single pick's abort has no such line
+    reset_merge(&mut run, target).map_err(|error| if sequenced { pick_failed(error) } else { error })?;
     clear_pick_state(&git_dir);
     Ok(())
 }
@@ -731,17 +788,34 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         {
             return error;
         }
+        // Git's plumbing words each path on a line of its own, in the order of the paths
         let text = error.to_string();
-        let path = text.lines().find_map(|line| line.strip_prefix('\t')).unwrap_or("");
-        if path.is_empty() {
+        let mut lines: Vec<(String, String)> = Vec::new();
+        let mut kind = 0;
+        for line in text.lines() {
+            if line.starts_with("error: ") {
+                kind = if line.contains("untracked working tree files would be overwritten") {
+                    1
+                } else if line.contains("directories would lose untracked files") {
+                    2
+                } else {
+                    0
+                };
+            } else if let Some(path) = line.strip_prefix('\t') {
+                let said = match kind {
+                    1 => format!("error: Untracked working tree file '{path}' would be overwritten by merge."),
+                    2 => format!("error: Updating '{path}' would lose untracked files in it"),
+                    _ => format!("error: Entry '{path}' not uptodate. Cannot merge."),
+                };
+                lines.push((path.to_string(), said));
+            }
+        }
+        if lines.is_empty() {
             return error;
         }
-        let first = if text.contains("untracked working tree files would be overwritten") {
-            format!("error: Untracked working tree file '{path}' would be overwritten by merge.")
-        } else {
-            format!("error: Entry '{path}' not uptodate. Cannot merge.")
-        };
-        git_error(format!("{first}\nfatal: Could not reset index file to revision '{label}'."), 128)
+        lines.sort();
+        let first: Vec<String> = lines.into_iter().map(|(_, said)| said).collect();
+        git_error(format!("{}\nfatal: Could not reset index file to revision '{label}'.", first.join("\n")), 128)
     })?;
     if landed.rewritten || !unmerged.is_empty() {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);

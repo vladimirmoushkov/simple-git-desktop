@@ -45,7 +45,7 @@ pub(crate) struct Written {
 }
 
 fn announce(hooks: &mut HookSet, state: &str, line: &[u8], cancel: &Cancel, strength: Strength) -> Result<()> {
-    hooks.run("reference-transaction", &[state.into()], Some(line), &[], strength, cancel).map(|_| ())
+    crate::network_refs::announce_bytes(hooks, state, line, strength, cancel)
 }
 
 /// A state in which Git's checkout would still go on but this engine does not look after (a rebase, a merge, a pick).
@@ -164,9 +164,12 @@ pub(crate) fn check_out_detached(
     // Git's checkout updates HEAD without naming its old value, so the hooks read zeros there, detached or not (the
     // reflog line has the real one)
     let line = transaction_line(None, Some(target), "HEAD");
-    if let Err(error) = announce(&mut hooks, "prepared", &line, cancel, Strength::Aborts) {
-        let _ = announce(&mut hooks, "aborted", &line, &Cancel::new(), Strength::Reports);
-        return Err(error);
+    // Git 2.56 opens every transaction with `preparing`
+    for state in ["preparing", "prepared"] {
+        if let Err(error) = announce(&mut hooks, state, &line, cancel, Strength::Aborts) {
+            let _ = announce(&mut hooks, "aborted", &line, &Cancel::new(), Strength::Reports);
+            return Err(error);
+        }
     }
     let stop = |hooks: &mut HookSet, error: anyhow::Error| -> anyhow::Error {
         let _ = announce(hooks, "aborted", &line, &Cancel::new(), Strength::Reports);

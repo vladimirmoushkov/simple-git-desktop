@@ -99,6 +99,58 @@ pub fn git_executable() -> PathBuf {
     environment().git.clone()
 }
 
+/// The version of the test's Git, as (major, minor).
+pub fn git_version() -> (u32, u32) {
+    let output = std::process::Command::new(git_executable()).arg("--version").output().expect("run git --version");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut parts = text.trim().trim_start_matches("git version ").split('.').map(|part| part.parse::<u32>().ok());
+    (parts.next().flatten().unwrap_or(0), parts.next().flatten().unwrap_or(0))
+}
+
+/// The one difference in the order of hook calls that is known (and on the owner's list): Git 2.56 announces `preparing`
+/// for HEAD and `prepared` after the files and the index were written (after `post-index-change 1 0`); this engine
+/// announces them before the first file, so that a hook that refuses leaves everything as it was. The two calls (the
+/// `preparing` whose line ends in ` HEAD` and the `prepared` right after it) are put where Git has them; nothing else
+/// moves, and nothing is sorted. `stop_at` ends the search for the index change (a later event that is not part of this
+/// move, such as `post-merge`).
+pub fn in_git_order(mut events: Vec<String>, stop_at: &str) -> Vec<String> {
+    let mut at = 0;
+    while at + 1 < events.len() {
+        let opens = events[at].starts_with("reference-transaction preparing")
+            && events[at].ends_with(" HEAD")
+            && events[at + 1].starts_with("reference-transaction prepared");
+        let later = events[at + 2..]
+            .iter()
+            .take_while(|event| stop_at.is_empty() || !event.starts_with(stop_at))
+            .position(|event| event.starts_with("post-index-change"));
+        match (opens, later) {
+            (true, Some(offset)) => {
+                let first = events.remove(at);
+                let second = events.remove(at);
+                // right after the index change, which moved up by two
+                events.insert(at + offset + 1, first);
+                events.insert(at + offset + 2, second);
+                at += offset + 3;
+            }
+            _ => at += 1,
+        }
+    }
+    events
+}
+
+/// A twin that holds only for the newest Git (CI's: 2.56): a test Git that is older fails with the way to get the right
+/// one. It never skips silently.
+pub fn require_git_at_least(major: u32, minor: u32) {
+    let (found_major, found_minor) = git_version();
+    assert!(
+        (found_major, found_minor) >= (major, minor),
+        "this twin needs Git {major}.{minor} or newer as its oracle (CI's Git), but the test Git is \
+         {found_major}.{found_minor} ({}): set SIMPLE_GIT_DESKTOP_TEST_GIT to the full path of a newer git.exe \
+         (and put its folder first in PATH, because some tests start a bare `git`)",
+        git_executable().display()
+    );
+}
+
 /// A Core instance for the test's Git (C#: `TestEnvironment.CoreAsync`). Each call gives a new instance with its own
 /// caches and helpers, like `new GitRepository(..)`.
 pub fn git() -> Git {

@@ -115,6 +115,7 @@ fn up_to_date_is_not_an_error() {
 
 #[test]
 fn a_diverged_branch_is_refused_in_git_s_words() {
+    common::require_git_at_least(2, 56); // the advice names `git config set` from 2.56
     let sandbox_files = |sandbox: &Sandbox, server: &Path| commit_on(sandbox, server, "s.txt", "server two");
     let (worked, said, ours, both) = case("pull_diverged", sandbox_files, |clone| {
         std::fs::write(clone.join("l.txt"), "local\n").unwrap();
@@ -657,27 +658,8 @@ fn hook_events(clone: &Path) -> Vec<String> {
     events
 }
 
-/// The one difference in order that is known (and on the owner's list): Git announces `prepared` for HEAD and the branch
-/// after the files and the index were written (after `post-index-change 1 0`); this engine announces it before the first
-/// file, so that a hook that refuses leaves everything as it was. The events are put in Git's order for that one event;
-/// nothing else moves, and nothing is sorted.
-fn in_git_order(mut events: Vec<String>) -> Vec<String> {
-    let mut at = 0;
-    while at < events.len() {
-        let prepared = events[at].starts_with("reference-transaction prepared") && events[at].contains(" HEAD | ");
-        let later = events[at + 1..]
-            .iter()
-            .take_while(|event| !event.starts_with("post-merge"))
-            .position(|event| event.starts_with("post-index-change 1 0"));
-        match (prepared, later) {
-            (true, Some(offset)) => {
-                let event = events.remove(at);
-                events.insert(at + offset + 1, event); // right after the index change, which moved up by one
-            }
-            _ => at += 1,
-        }
-    }
-    events
+fn in_git_order(events: Vec<String>) -> Vec<String> {
+    common::in_git_order(events, "post-merge")
 }
 
 fn assert_same_hooks(name: &str, oracle: &Path, ours: &Path) {
@@ -689,6 +671,7 @@ fn assert_same_hooks(name: &str, oracle: &Path, ours: &Path) {
 /// `post-index-change` and `post-merge`.
 #[test]
 fn the_hooks_of_a_fast_forward_are_those_of_git() {
+    common::require_git_at_least(2, 56); // the hook calls are those of Git 2.56 (`preparing` first)
     let pair = pair("pull_ff_hooks", move_ahead, install_hook_log);
     let (worked, said) = git_pull_stderr(&pair.oracle);
     assert!(worked, "{said}");
@@ -913,6 +896,7 @@ fn an_up_to_date_pull_writes_orig_head_and_announces_it_as_git_does() {
 /// A second pull: ORIG_HEAD exists, and Git announces its update with no old value.
 #[test]
 fn a_second_pull_announces_orig_head_as_git_does() {
+    common::require_git_at_least(2, 56); // the hook calls are those of Git 2.56 (`preparing` first)
     let pair = pair("pull_second_orig", move_ahead, install_hook_log);
     let again = |sandbox: &Sandbox, server: &Path| {
         sandbox.write(server, "b.txt", "b\n");
@@ -935,6 +919,7 @@ fn a_second_pull_announces_orig_head_as_git_does() {
 /// A fast-forward to a commit with the same tree: Git rewrites the index and tells `post-index-change`.
 #[test]
 fn a_fast_forward_to_a_commit_with_the_same_tree_runs_the_index_hook_as_git_does() {
+    common::require_git_at_least(2, 56); // the hook calls are those of Git 2.56 (`preparing` first)
     let pair = pair(
         "pull_same_tree",
         |_, server| drop(run(server, &["commit", "--quiet", "--allow-empty", "-m", "same tree"])),
@@ -1153,9 +1138,10 @@ fn a_panic_while_orig_head_is_written_tells_the_hook_aborted() {
     assert!(outcome.is_err(), "the panic was swallowed");
     let events = hook_events(&pair.ours);
     let orig: Vec<&String> = events.iter().filter(|event| event.contains("ORIG_HEAD")).collect();
-    assert_eq!(orig.len(), 2, "{events:#?}");
-    assert!(orig[0].starts_with("reference-transaction prepared"), "{events:#?}");
-    assert!(orig[1].starts_with("reference-transaction aborted"), "{events:#?}");
+    assert_eq!(orig.len(), 3, "{events:#?}");
+    assert!(orig[0].starts_with("reference-transaction preparing"), "{events:#?}");
+    assert!(orig[1].starts_with("reference-transaction prepared"), "{events:#?}");
+    assert!(orig[2].starts_with("reference-transaction aborted"), "{events:#?}");
     assert_eq!(
         before,
         (run(&pair.ours, &["rev-parse", "HEAD"]), files_of(&pair.ours), run(&pair.ours, &["ls-files", "--stage"]))

@@ -113,17 +113,21 @@ fn line_of(old: Option<Oid>, new: Oid, name: &str) -> Vec<u8> {
 }
 
 fn announce(hooks: &mut HookSet, state: &str, line: &[u8], cancel: &Cancel, strength: Strength) -> Result<()> {
-    hooks.run("reference-transaction", &[state.into()], Some(line), &[], strength, cancel).map(|_| ())
+    crate::network_refs::announce_bytes(hooks, state, line, strength, cancel)
 }
 
-/// `prepared` for each line; one that refuses stops the pull, and the others are told `aborted`.
-fn prepare(hooks: &mut HookSet, lines: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
-    for (at, line) in lines.iter().enumerate() {
-        if let Err(error) = announce(hooks, "prepared", line, cancel, Strength::Aborts) {
-            for done in &lines[..=at] {
-                let _ = announce(hooks, "aborted", done, &Cancel::new(), Strength::Reports);
+/// The calls that open a transaction (Git 2.56): `preparing` with the lines of `first`, then `prepared` with those of
+/// `then`; one that refuses stops the pull, and that call's lines are told `aborted`. For HEAD's move `first` is the line
+/// of HEAD and `then` that of the branch (Git announces `preparing` for HEAD and `prepared` for the branch only).
+fn prepare(hooks: &mut HookSet, first: &[Vec<u8>], then: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
+    for (state, lines) in [("preparing", first), ("prepared", then)] {
+        for line in lines {
+            if let Err(error) = announce(hooks, state, line, cancel, Strength::Aborts) {
+                for done in lines {
+                    let _ = announce(hooks, "aborted", done, &Cancel::new(), Strength::Reports);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     }
     Ok(())
@@ -158,7 +162,7 @@ fn with_updating(repo: &Repository, m: &Move<'_>, error: anyhow::Error) -> anyho
 fn write_orig_head(repo: &Repository, hooks: &mut HookSet, who: &Ident, head: Oid, cancel: &Cancel) -> Result<()> {
     let before = repo.refname_to_id("ORIG_HEAD").ok();
     let line = line_of(None, head, "ORIG_HEAD");
-    prepare(hooks, std::slice::from_ref(&line), cancel)?;
+    prepare(hooks, std::slice::from_ref(&line), std::slice::from_ref(&line), cancel)?;
     let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         native_write::failpoint("pull:orig-head")
             .map_err(|e| git_error(format!("fatal: cannot write ORIG_HEAD: {e}"), 128))
@@ -270,13 +274,11 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     if repo.refname_to_id(&branch_ref).ok() != Some(m.head) {
         return Err(moved(&branch_ref));
     }
-    // HEAD and the branch are one transaction, and Git shows the old value of HEAD (a symbolic reference's log) as zeros
-    let update_lines = vec![{
-        let mut lines = line_of(None, m.target, "HEAD");
-        lines.extend(line_of(Some(m.head), m.target, &branch_ref));
-        lines
-    }];
-    prepare(&mut hooks, &update_lines, cancel)?;
+    // HEAD and the branch are one transaction: Git announces `preparing` for HEAD (its old value is the branch's) and
+    // `prepared`, `committed` and `aborted` for the branch only
+    let head_lines = vec![line_of(Some(m.head), m.target, "HEAD")];
+    let update_lines = vec![line_of(Some(m.head), m.target, &branch_ref)];
+    prepare(&mut hooks, &head_lines, &update_lines, cancel)?;
     let stop = |hooks: &mut HookSet, error: anyhow::Error| -> anyhow::Error {
         finish(hooks, "aborted", &update_lines);
         error

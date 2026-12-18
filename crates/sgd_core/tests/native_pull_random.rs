@@ -490,21 +490,7 @@ fn hook_events(clone: &Path) -> Vec<String> {
     events.retain(|event| !event.contains("AUTO_MERGE"));
     // in the order they happened, but for the one known move (see `native_pull.rs`, `in_git_order`): Git announces
     // `prepared` for HEAD and the branch after the files and the index were written, this engine before the first file
-    let mut at = 0;
-    while at < events.len() {
-        let prepared = events[at].starts_with("reference-transaction prepared") && events[at].contains(" HEAD | ");
-        let later = events[at + 1..]
-            .iter()
-            .take_while(|event| !event.starts_with("post-merge"))
-            .position(|event| event.starts_with("post-index-change 1 0"));
-        match (prepared, later) {
-            (true, Some(offset)) => {
-                let event = events.remove(at);
-                events.insert(at + offset + 1, event); // right after the index change, which moved up by one
-            }
-            _ => at += 1,
-        }
-    }
+    let events = common::in_git_order(events, "post-merge");
     events
 }
 
@@ -736,6 +722,7 @@ fn one(
 
 #[test]
 fn the_fast_forward_equals_git_for_random_repositories_and_local_states() {
+    common::require_git_at_least(2, 56); // the hook calls are those of Git 2.56 (`preparing` first)
     let seeds: u64 = std::env::var("SGD_RANDOM_SEEDS").ok().and_then(|text| text.parse().ok()).unwrap_or(9);
     let sandbox = Sandbox::new("pull_random");
     let home = PathBuf::from(std::env::var_os("HOME").expect("the test home"));

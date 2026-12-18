@@ -389,7 +389,7 @@ impl<'a> Engine<'a> {
             && self.config.get_bool("advice.default").unwrap_or(true);
         let hint = if advice {
             "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: \
-             or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config advice.diverging false\"\n"
+             or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config set advice.diverging false\"\n"
         } else {
             ""
         };
@@ -540,7 +540,7 @@ impl<'a> Engine<'a> {
             if let Some(head) = heads.iter().find(|head| &head.name == merge)
                 && !plan.fetched.iter().any(|fetched| fetched.source == head.name)
             {
-                plan.fetched.push(network_refs::Fetched { source: head.name.clone(), oid: head.oid });
+                plan.fetched.push(network_refs::Fetched { source: head.name.clone(), oid: head.oid, local: None });
             }
         }
         if tags == TagMode::Auto {
@@ -563,7 +563,11 @@ impl<'a> Engine<'a> {
                 self.download(&mut anonymous, &link, &missing, AutotagOption::None)?;
             }
             for update in followed {
-                plan.fetched.push(network_refs::Fetched { source: update.source.clone(), oid: update.oid });
+                plan.fetched.push(network_refs::Fetched {
+                    source: update.source.clone(),
+                    oid: update.oid,
+                    local: Some(update.local.clone()),
+                });
                 plan.updates.push(update);
             }
         }
@@ -606,21 +610,25 @@ impl<'a> Engine<'a> {
         };
         let write_head = self.config.get_bool("fetch.writeFetchHEAD").unwrap_or(true);
         let entries = fetch_head_entries(&shown, &plan, &merges_of);
+        // the Fetch is `git fetch --atomic`; the fetch inside a pull is Git's plain fetch
+        let batching =
+            if self.action.is_some() { network_refs::Batching::Plain } else { network_refs::Batching::Atomic };
         let applied = match hooks.as_mut() {
             Some(hooks) => {
-                let order: Vec<&str> = entries.iter().map(|(source, _)| source.as_str()).collect();
+                let order: Vec<Option<&str>> = entries.iter().map(|(local, _)| local.as_deref()).collect();
                 match network_refs::apply_with_hooks(
                     &self.repo,
                     &label,
                     &plan.updates,
                     &deletes,
                     &order,
+                    batching,
                     hooks,
                     self.cancel,
                 ) {
                     Ok(applied) => applied,
                     Err(stopped) => {
-                        // Git has truncated FETCH_HEAD by now, and written an entry before it updated its reference
+                        // Git has truncated FETCH_HEAD by now, and wrote what its stop left of it
                         if write_head {
                             self.write_fetch_head_entries(&entries, stopped.entries_written)?;
                         }
@@ -628,7 +636,17 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            None => apply(&self.repo, &label, &plan.updates, &deletes)?,
+            None => match apply(&self.repo, &label, &plan.updates, &deletes, batching == network_refs::Batching::Plain)
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // Git has truncated FETCH_HEAD when it starts: a fetch that writes nothing leaves it empty
+                    if write_head {
+                        self.write_fetch_head_entries(&entries, 0)?;
+                    }
+                    return Err(error);
+                }
+            },
         };
         if !applied.unkept.is_empty() {
             let text = format!(
@@ -645,6 +663,29 @@ impl<'a> Engine<'a> {
         }
         if write_head {
             self.write_fetch_head_entries(&entries, entries.len())?;
+        }
+        if let Some(error) = applied.rejected {
+            return Err(error);
+        }
+        // `refs/remotes/<name>/HEAD` follows the remote's HEAD branch (a saved remote's fetch of its own branches)
+        if !self.all_tags.get()
+            && !typed_address
+            && self.repo.find_remote(&name).is_ok()
+            && let Some(branch) = heads
+                .iter()
+                .find(|head| head.name == "HEAD")
+                .and_then(|head| head.symref_target.as_deref())
+                .and_then(|target| target.strip_prefix("refs/heads/"))
+            && let Some(local) = specs.iter().find_map(|spec| spec.local_name(&format!("refs/heads/{branch}")))
+        {
+            network_refs::follow_remote_head(
+                &self.repo,
+                hooks.as_mut(),
+                &name,
+                &local,
+                network_refs::FollowHead::of(&self.config, &name),
+                self.cancel,
+            )?;
         }
         Ok(())
     }
@@ -802,7 +843,7 @@ impl<'a> Engine<'a> {
 
     /// FETCH_HEAD in Git's format: one line per fetched reference, those the current branch follows first.
     /// The first `count` entries of FETCH_HEAD.
-    fn write_fetch_head_entries(&self, entries: &[(String, String)], count: usize) -> Result<()> {
+    fn write_fetch_head_entries(&self, entries: &[(Option<String>, String)], count: usize) -> Result<()> {
         let text: String = entries.iter().take(count).map(|(_, line)| line.as_str()).collect();
         let path = self.repo.path().join("FETCH_HEAD");
         std::fs::write(&path, text)
@@ -1329,13 +1370,13 @@ impl Git {
     }
 }
 
-/// The entries of FETCH_HEAD as (the remote reference, the line), in the order Git writes them: the references marked for
-/// merge first.
-fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(String, String)> {
+/// The entries of FETCH_HEAD as (the local reference the entry updates, if any, and the line), in the order Git writes
+/// them: the references marked for merge first.
+fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(Option<String>, String)> {
     // Git writes the address without trailing slashes and without a final `.git`
     let url = url.trim_end_matches('/');
     let url = if url.len() > 5 { url.strip_suffix(".git").unwrap_or(url) } else { url };
-    let mut lines: Vec<(bool, String, String)> = Vec::new();
+    let mut lines: Vec<(bool, Option<String>, String)> = Vec::new();
     let mut marked: Vec<&str> = Vec::new();
     for fetched in &plan.fetched {
         // a reference asked for twice (the upstream is a tag, and the tag was followed too) is marked for merge once:
@@ -1356,10 +1397,10 @@ fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(String,
             name => format!("'{name}' of {url}"),
         };
         let flag = if merges { "" } else { "not-for-merge" };
-        lines.push((merges, fetched.source.clone(), format!("{}\t{flag}\t{what}\n", fetched.oid)));
+        lines.push((merges, fetched.local.clone(), format!("{}\t{flag}\t{what}\n", fetched.oid)));
     }
     lines.sort_by_key(|(merges, _, _)| !*merges);
-    lines.into_iter().map(|(_, source, line)| (source, line)).collect()
+    lines.into_iter().map(|(_, local, line)| (local, line)).collect()
 }
 
 /// The address a clone remembers: a local path made absolute (relative ones are read from `base`), anything else as typed.

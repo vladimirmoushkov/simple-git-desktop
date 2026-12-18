@@ -224,3 +224,104 @@ fn a_gitattributes_file_that_differs_between_the_worktree_and_the_index_is_read_
         }
     }
 }
+
+/// S1: when the conflicted path is a `.gitattributes` itself, Git has unlinked its working copy (the markers file) before it
+/// reads the attributes, so the index decides: stage 0, else stage 2 (ours), whichever side is taken.
+#[test]
+fn a_conflicted_gitattributes_is_written_by_the_index_copy_of_itself() {
+    let cases = [
+        ("/.gitattributes eol=crlf\na.txt -text\n", "/.gitattributes eol=lf\na.txt -text\n"),
+        ("/.gitattributes eol=lf\nb.txt -text\n", "/.gitattributes eol=crlf\nb.txt -text\n"),
+        ("* text eol=crlf\n", "* text eol=lf\n"),
+        ("* text eol=lf\n", "* text eol=crlf\n"),
+    ];
+    for (ours, theirs) in cases {
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(
+                &format!(
+                    "gitattributes itself {} vs {}",
+                    ours.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                    theirs.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+                ),
+                &|d: &Path| {
+                    conflicted(d, &|d| write(d, ".gitattributes", ours), &|d| write(d, ".gitattributes", theirs));
+                },
+                ".gitattributes",
+                side,
+            );
+        }
+    }
+}
+
+/// P2: `ident` collapses the `$Id: ... $` the checkout expanded, also when the "ours" copy keeps its CRLF.
+#[test]
+fn an_ident_keyword_is_collapsed_when_a_taken_side_is_staged() {
+    for attributes in ["*.txt ident\n", "*.txt ident text=auto\n"] {
+        attribute_case_with(attributes, "true", "ident $Id$\r\nline\r\n", "theirs $Id$\nline\n");
+    }
+}
+
+/// P3: an "ours" copy with a control character looks binary to Git, so its CRLF does not keep the staged copy as it is.
+#[test]
+fn an_ours_copy_that_looks_binary_does_not_keep_its_crlf() {
+    attribute_case_with("*.txt text=auto\n", "true", "ours\u{1}\u{1}\u{1}\r\nline\r\n", "theirs\nline\n");
+    attribute_case_with("", "true", "ours\u{7f}\u{7f}\u{7f}\r\nline\r\n", "theirs\nline\n");
+}
+
+fn attribute_case_with(attributes: &str, autocrlf: &str, ours: &'static str, theirs: &'static str) {
+    for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+        take_pair(
+            &format!(
+                "{} autocrlf {autocrlf} {}",
+                attributes.trim().replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                ours.len()
+            ),
+            &|d: &Path| {
+                conflicted(d, &|d| write(d, "a.txt", ours), &|d| write(d, "a.txt", theirs));
+                git_ok(d, &["config", "core.autocrlf", autocrlf]);
+                write(d, ".git/info/attributes", attributes);
+            },
+            "a.txt",
+            side,
+        );
+    }
+}
+
+/// P1: a conflicted `.gitattributes` that is not in the working folder: Git reads stage 2 of it for the other files, and
+/// so does this engine, both for the file it writes and for the file it replaces.
+#[test]
+fn a_conflicted_gitattributes_missing_from_the_working_folder_decides_for_the_other_files() {
+    let cases = [
+        ("*.txt eol=crlf\n", "*.txt eol=lf\n"),
+        ("*.txt text=auto\n", "*.txt eol=lf\n"),
+        ("*.txt eol=lf\n", "*.txt text=auto eol=crlf\n"),
+    ];
+    for (ours, theirs) in cases {
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(
+                &format!(
+                    "missing gitattributes {} vs {}",
+                    ours.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                    theirs.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+                ),
+                &|d: &Path| {
+                    conflicted(
+                        d,
+                        &|d| {
+                            write(d, ".gitattributes", ours);
+                            write(d, "a.txt", "ours\r\nline\r\n");
+                        },
+                        &|d| {
+                            write(d, ".gitattributes", theirs);
+                            write(d, "a.txt", "theirs\nline\n");
+                        },
+                    );
+                    git_ok(d, &["config", "core.autocrlf", "true"]);
+                    std::fs::remove_file(d.join(".gitattributes")).unwrap();
+                },
+                "a.txt",
+                side,
+            );
+        }
+    }
+}

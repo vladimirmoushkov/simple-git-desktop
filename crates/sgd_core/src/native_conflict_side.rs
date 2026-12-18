@@ -21,11 +21,11 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::{ConflictSide, RepositoryLocation};
 use crate::native_patch::attributes::ReadOrder;
-use crate::native_patch::convert::{Converter, Crlf};
+use crate::native_patch::convert::{Converter, Stopped};
 use crate::native_write::checkout_guards::Change;
 use crate::native_write::guards::{self, FilterCheck, IndexView};
 use crate::native_write::index_txn::IndexTxn;
-use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
+use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_with};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::process::{git_error, unsupported_error};
@@ -43,6 +43,11 @@ const WORDING: Wording = Wording {
     ..Wording::SWITCH
 };
 const GITLINK: u32 = 0o160000;
+
+/// A regular file (not a link, not a folder).
+fn meta_is_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
 
 fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {
     git_error(format!("fatal: {cause}; nothing was changed"), 128)
@@ -70,11 +75,6 @@ pub(crate) fn take(
         Ok(conflict) => conflict,
         Err(_) => return Err(git_error(format!("{path} has no conflict to resolve."), -1)),
     };
-    // Git's `git add` leaves the line endings of an automatically converted file as they are when the index already
-    // holds a CRLF copy of it, and in a conflict that copy is stage 2 (ours): the staged content is then the file's own
-    // bytes (libgit2 would still normalize them, as it reads stage 0 only)
-    let keeps_crlf = ours_copy_has_crlf(&txn.repo, conflict.our.as_ref())
-        && converts_automatically(git, &txn.repo, &txn.index, path)?;
     // the entry `git add` takes the mode of a file from when the platform cannot say (`core.filemode`,
     // `core.symlinks`): stage 2, else 1, else 3 (a conflicted path has no stage 0)
     let reference_mode =
@@ -95,6 +95,10 @@ pub(crate) fn take(
     // a private copy of the index in which the path holds what is on the disk now (and no other path is conflicted),
     // so that the proof sees a path whose file is what the index says and the move is the choice of a side
     let mut scratch = Index::open(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
+    // the index as it is now, conflicts and all: what Git reads the attributes and the "ours" copy from
+    let conflicted = Index::open(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
+    let reader = native_write::open_for_write(git, location, OP)?;
+    let cleaner = Cleaner::new(git, &reader, &conflicted)?;
     let paths: Vec<Vec<u8>> = scratch
         .conflicts()
         .map_err(|e| native_write::fatal(&e))?
@@ -123,7 +127,12 @@ pub(crate) fn take(
             // the file as it is now, as `git add` would record it (the transaction's index has the repository's
             // rules; it is only edited in memory and is written only at the end)
             txn.index.add_path(Path::new(path)).map_err(|e| native_write::fatal(&e))?;
-            if let Some(entry) = txn.index.get_path(Path::new(path), 0) {
+            if let Some(mut entry) = txn.index.get_path(Path::new(path), 0) {
+                // libgit2 cleaned it by what stage 0 says; Git, by the conflicted index
+                if meta_is_file(&on_disk) {
+                    let id = cleaner.blob(path, std::fs::read(&on_disk).map_err(|e| nothing_changed(e))?)?;
+                    entry.id = id;
+                }
                 current = Some((entry.id, entry.mode));
                 let _ = scratch.remove_path(Path::new(path));
                 scratch.add(&entry).map_err(|e| native_write::fatal(&e))?;
@@ -139,7 +148,7 @@ pub(crate) fn take(
         if current == target { Vec::new() } else { vec![Change { path: path.to_string(), old: current, new: target }] };
     let opened = git.open(&workdir)?;
     let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves };
-    let token = prove_move(&request, &txn.repo, &scratch)?;
+    let token = prove_move_with(&request, &txn.repo, &scratch, Some(&cleaner.view()))?;
     step("conflict:proved")?;
     cancel.check()?;
 
@@ -177,9 +186,10 @@ pub(crate) fn take(
             // `git add` of the file `git checkout` wrote: the cleaned bytes (line endings, attributes) and the mode the
             // configuration keeps, not the side's blob and mode as they are
             txn.stage_paths(git, OP, &[path]).map_err(|e| format!("{e:#}"))?;
-            if keeps_crlf {
+            // the file `git checkout` wrote, cleaned as `git add` cleans it
+            if meta_is_file(&workdir.join(path)) {
                 let bytes = std::fs::read(workdir.join(path)).map_err(|e| e.to_string())?;
-                let id = txn.repo.blob(&bytes).map_err(|e| e.message().to_string())?;
+                let id = cleaner.blob(path, bytes).map_err(|e| format!("{e:#}"))?;
                 if let Some(mut entry) = txn.index.get_path(Path::new(path), 0)
                     && entry.id != id
                 {
@@ -212,14 +222,6 @@ pub(crate) fn take(
     Ok(())
 }
 
-/// convert.c `has_crlf_in_index` for the "ours" copy: it has a CRLF and does not look binary.
-fn ours_copy_has_crlf(repo: &git2::Repository, ours: Option<&IndexEntry>) -> bool {
-    let Some(blob) = ours.and_then(|entry| repo.find_blob(entry.id).ok()) else { return false };
-    let content = blob.content();
-    let lone_cr = content.iter().enumerate().any(|(at, b)| *b == b'\r' && content.get(at + 1) != Some(&b'\n'));
-    content.windows(2).any(|pair| pair == b"\r\n") && !content.contains(&0) && !lone_cr
-}
-
 /// Git's `ce_mode_from_stat` for a regular file: with `core.symlinks` off it stays a link where the entry it replaces is
 /// one, and with `core.filemode` off it takes the entry's mode (100644 where there is none).
 fn mode_like_git(repo: &git2::Repository, reference: Option<u32>, from_disk: u32) -> u32 {
@@ -239,23 +241,56 @@ fn mode_like_git(repo: &git2::Repository, reference: Option<u32>, from_disk: u32
     from_disk
 }
 
-/// Whether a file is converted only "automatically" (convert.c `convert_attrs` settled on one of the `auto` kinds:
-/// `text=auto`, or no `text`, `crlf` or `eol` and `core.autocrlf` true or input), the case in which an index copy with
-/// a CRLF stops the conversion on its way in. The decision is the shared converter's, from the attributes read as `git
-/// add` reads them (the working file's `.gitattributes`, then the index's).
-fn converts_automatically(git: &Git, repo: &git2::Repository, index: &Index, path: &str) -> Result<bool> {
-    let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| native_write::fatal(&e))?;
-    let converter = Converter::from_config(&config).map_err(|why| unsupported_error(OP.to_string(), why))?;
-    let check = FilterCheck::new(git, repo, OP, ReadOrder::FileThenIndex)?;
-    let resolved =
-        check.resolve(path, &IndexView::new(repo, index)).map_err(|decline| guards::undecided(OP, &decline))?;
-    match converter.plan(&resolved) {
-        Ok(plan) => Ok(matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf)),
-        // a filter or an encoding applies: Git runs it, and this engine does not
-        Err(_) => {
-            guards::refuse_named(OP, &[path.to_string()])?;
-            Ok(false)
-        }
+/// What `git add` records for a working file: its bytes through the shared converter (line ends, `ident`), with the
+/// attributes and the "index copy that has a CRLF" read as Git reads them, from the conflicted index as it was when the
+/// side was asked for (stage 0, else stage 2: the copy of "ours"). libgit2's own `add_path` reads stage 0 only.
+struct Cleaner<'a> {
+    repo: &'a git2::Repository,
+    conflicted: &'a Index,
+    converter: Converter,
+    check: FilterCheck,
+}
+
+impl<'a> Cleaner<'a> {
+    fn new(git: &Git, repo: &'a git2::Repository, conflicted: &'a Index) -> Result<Cleaner<'a>> {
+        let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| native_write::fatal(&e))?;
+        let converter = Converter::from_config(&config).map_err(|why| unsupported_error(OP.to_string(), why))?;
+        let check = FilterCheck::new(git, repo, OP, ReadOrder::FileThenIndex)?;
+        Ok(Cleaner { repo, conflicted, converter, check })
+    }
+
+    /// The index as the attribute files are read from it.
+    fn view(&self) -> IndexView<'_> {
+        IndexView::new(self.repo, self.conflicted)
+    }
+
+    /// The blob of `bytes`, the content of the working file `path`.
+    fn blob(&self, path: &str, bytes: Vec<u8>) -> Result<Oid> {
+        let resolved = self.check.resolve(path, &self.view()).map_err(|decline| guards::undecided(OP, &decline))?;
+        let plan = match self.converter.plan(&resolved) {
+            Ok(plan) => plan,
+            // a filter or an encoding applies: Git runs it, and this engine does not
+            Err(_) => {
+                guards::refuse_named(OP, &[path.to_string()])?;
+                return Err(unsupported_error(OP.to_string(), format!("{path} names a filter; nothing was changed")));
+            }
+        };
+        let mut index_copy = || -> std::result::Result<Option<Vec<u8>>, String> {
+            let Some(entry) =
+                self.conflicted.get_path(Path::new(path), 0).or_else(|| self.conflicted.get_path(Path::new(path), 2))
+            else {
+                return Ok(None);
+            };
+            if entry.mode & 0o170000 != 0o100000 {
+                return Ok(None);
+            }
+            self.repo.find_blob(entry.id).map(|blob| Some(blob.content().to_vec())).map_err(|e| e.message().to_string())
+        };
+        let converted = self.converter.to_git(plan, path, bytes, &mut index_copy).map_err(|stopped| match stopped {
+            Stopped::Safecrlf(text) => git_error(format!("fatal: {text}"), 128),
+            Stopped::Cannot(text) => unsupported_error(OP.to_string(), text),
+        })?;
+        self.repo.blob(&converted).map_err(|e| native_write::fatal(&e))
     }
 }
 

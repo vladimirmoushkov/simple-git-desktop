@@ -287,37 +287,48 @@ fn attribute_case_with(attributes: &str, autocrlf: &str, ours: &'static str, the
     }
 }
 
-/// P1: a conflicted `.gitattributes` that is not in the working folder: Git reads stage 2 of it for the other files, and
-/// so does this engine, both for the file it writes and for the file it replaces.
+/// P1: `.gitattributes` is itself conflicted (or deleted by one side) and its working copy is gone: Git reads stage 2 of it,
+/// else stage 0, for the other files, both for the file it writes and for the file it replaces; libgit2 read stage 0 only.
 #[test]
 fn a_conflicted_gitattributes_missing_from_the_working_folder_decides_for_the_other_files() {
-    let cases = [
-        ("*.txt eol=crlf\n", "*.txt eol=lf\n"),
-        ("*.txt text=auto\n", "*.txt eol=lf\n"),
-        ("*.txt eol=lf\n", "*.txt text=auto eol=crlf\n"),
+    let crlf = Some("*.txt eol=crlf\n");
+    let lf = Some("*.txt eol=lf\n");
+    let cases: [(Option<&str>, Option<&str>, &str); 5] = [
+        (crlf, lf, "deleted"),
+        (lf, crlf, "deleted"),
+        (None, crlf, "deleted"),
+        (crlf, None, "deleted"),
+        (crlf, lf, "markers"),
     ];
-    for (ours, theirs) in cases {
+    for (ours_attr, theirs_attr, worktree) in cases {
         for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            let name = |a: Option<&str>| {
+                a.map_or("deleted".to_string(), |t| t.trim().replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+            };
             take_pair(
-                &format!(
-                    "missing gitattributes {} vs {}",
-                    ours.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
-                    theirs.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-                ),
+                &format!("conflicted gitattributes ours {} theirs {} {worktree}", name(ours_attr), name(theirs_attr)),
                 &|d: &Path| {
+                    write(d, ".gitattributes", "*.txt text\n");
+                    git_ok(d, &["add", "-A"]);
+                    git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "attributes"]);
+                    let put = |d: &Path, text: Option<&str>| match text {
+                        Some(t) => write(d, ".gitattributes", t),
+                        None => std::fs::remove_file(d.join(".gitattributes")).unwrap(),
+                    };
                     conflicted(
                         d,
                         &|d| {
-                            write(d, ".gitattributes", ours);
-                            write(d, "a.txt", "ours\r\nline\r\n");
+                            put(d, ours_attr);
+                            write(d, "a.txt", "ours\nline\n");
                         },
                         &|d| {
-                            write(d, ".gitattributes", theirs);
+                            put(d, theirs_attr);
                             write(d, "a.txt", "theirs\nline\n");
                         },
                     );
-                    git_ok(d, &["config", "core.autocrlf", "true"]);
-                    std::fs::remove_file(d.join(".gitattributes")).unwrap();
+                    if worktree == "deleted" {
+                        let _ = std::fs::remove_file(d.join(".gitattributes"));
+                    }
                 },
                 "a.txt",
                 side,

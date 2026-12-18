@@ -1,7 +1,7 @@
 //! `Git::commit`, `Git::initialize`, `Git::create_branch` and `Git::delete_branch` of the built-in engine (the entry
 //! points the application calls, not `native_write` itself) against real Git as the oracle: the same action in two
-//! copies of a disposable repository, then everything a write can change is compared (`snapshot`). Switching a branch
-//! is refused by name and starts no Git program. Isolation as in `native_local_writes`.
+//! copies of a disposable repository, then everything a write can change is compared (`snapshot`). `Git::switch` runs in
+//! process too, since the wire-switch merge. Isolation as in `native_local_writes`.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -271,14 +271,13 @@ fn initialize_creates_main_and_opens_it_and_a_second_call_opens_what_is_there() 
 }
 
 #[test]
-fn switching_is_refused_by_name_without_starting_a_git_program() {
+fn switching_through_the_application_entry_point_matches_git_switch() {
     let sb = Sandbox::new("wiring_switch");
     let pair = Pair::new(&sb);
-    let before = snapshot(&pair.native);
+    git_ok(&pair.git, &["switch", "-q", "other"]);
     let git = native();
-    let error = git.switch(&pair.location(), "other", None, &Cancel::new()).unwrap_err();
-    let unsupported = sgd_core::unsupported(&error).expect("an Unsupported");
-    assert_eq!(unsupported.operation, "switch branches");
-    assert_eq!(snapshot(&pair.native), before);
+    git.switch(&pair.location(), "other", None, &Cancel::new()).unwrap();
+    assert_eq!(head_id(&pair.git), head_id(&pair.native));
+    assert_same("switch", &pair);
     no_program(&git);
 }

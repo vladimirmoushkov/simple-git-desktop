@@ -25,7 +25,7 @@ struct Sides {
 fn oracle(time: i64) -> Git {
     let mut variables = base_variables();
     variables.extend(dated(time));
-    Git::with_environment(PathBuf::from("git"), variables)
+    Git::with_environment(common::git_executable(), variables)
 }
 
 /// The oracle and the engine with fixed dates and no names (Git then says `git stash`).
@@ -33,7 +33,7 @@ fn oracle_dates_only(time: i64) -> Git {
     let mut variables = base_variables();
     variables.push(("GIT_AUTHOR_DATE".into(), format!("{time} +0000")));
     variables.push(("GIT_COMMITTER_DATE".into(), format!("{time} +0000")));
-    Git::with_environment(PathBuf::from("git"), variables)
+    Git::with_environment(common::git_executable(), variables)
 }
 
 fn native_dates_only(time: i64) -> Git {

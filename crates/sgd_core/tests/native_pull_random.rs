@@ -277,13 +277,13 @@ fn advance(case: &mut Case) {
         store_gitlink(server, "mod1", head.trim());
         added.push("mod1".to_string());
     }
-    if names.iter().any(|name| name == "mod0") || run(server, &["ls-files", "--stage", "--", "mod0"]).contains("160000")
+    if (names.iter().any(|name| name == "mod0")
+        || run(server, &["ls-files", "--stage", "--", "mod0"]).contains("160000"))
+        && rng.chance(60)
     {
-        if rng.chance(60) {
-            let head = run(server, &["rev-parse", "HEAD"]);
-            store_gitlink(server, "mod0", head.trim());
-            modified.push("mod0".to_string());
-        }
+        let head = run(server, &["rev-parse", "HEAD"]);
+        store_gitlink(server, "mod0", head.trim());
+        modified.push("mod0".to_string());
     }
     if rng.chance(8) && !untouched.is_empty() {
         // a file's place becomes a folder

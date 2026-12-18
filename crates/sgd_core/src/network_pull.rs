@@ -36,6 +36,7 @@ const MERGE: Wording = Wording {
     keep_advice: "Please commit your changes or stash them before you merge.",
     move_advice: "Please move or remove them before you merge.",
     during: "the branch was being brought up to date",
+    whole_folder: false,
 };
 
 /// What is moved: the checked-out branch `branch`, from `head` to `target`, which descends from it.

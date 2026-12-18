@@ -92,3 +92,69 @@ fn pushing_a_stash_is_not_much_slower_than_git() {
     }
     assert!(worst <= limit, "ours is {worst:.2} times Git's, the limit is {limit}");
 }
+
+/// A large ignored folder next to a push with `--include-untracked`: Git does not walk into a folder that is ignored as a
+/// whole, and the cleanup of the empty untracked folders after the push must not either. `SGD_SPEED_IGNORED` sets the
+/// number of ignored files (50,000, ten in each folder), `SGD_SPEED_REPS` the turns (3). The files are written into the
+/// test's temporary folder only (a few bytes each: the size is printed).
+#[test]
+#[ignore = "a measurement, not a check: run it with --ignored"]
+fn pushing_with_untracked_files_does_not_walk_a_large_ignored_folder() {
+    let ignored = env_usize("SGD_SPEED_IGNORED", 50_000);
+    let reps = env_usize("SGD_SPEED_REPS", 3);
+    let limit: f64 = std::env::var("SGD_SPEED_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5);
+    let sb = Sandbox::new("sp_ignored");
+    let (git_repo, our_repo) = (sb.path("git/repo"), sb.path("ours/repo"));
+    for dir in [&git_repo, &our_repo] {
+        build(dir, 200);
+        write(dir, ".gitignore", "node_modules/\n");
+        git_ok(dir, &["add", ".gitignore"]);
+        git_dated_ok(dir, T0 + 10, &["commit", "-q", "-m", "ignore"]);
+        for file in 0..ignored {
+            write(dir, &format!("node_modules/pkg{:05}/f{}.js", file / 10, file % 10), "x\n");
+        }
+    }
+    let size: u64 = {
+        fn walk(at: &Path) -> u64 {
+            std::fs::read_dir(at)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| match e.metadata() {
+                    Ok(m) if m.is_dir() => walk(&e.path()),
+                    Ok(m) => m.len(),
+                    Err(_) => 0,
+                })
+                .sum()
+        }
+        walk(&our_repo.join("node_modules"))
+    };
+    let mut git_times: Vec<Duration> = Vec::new();
+    let mut our_times: Vec<Duration> = Vec::new();
+    for turn in 0..reps {
+        for dir in [&git_repo, &our_repo] {
+            write(dir, &format!("fresh{turn}/new.txt"), "fresh\n");
+            std::fs::create_dir_all(dir.join(format!("empty{turn}/inner"))).unwrap();
+        }
+        let started = Instant::now();
+        git_dated_ok(&git_repo, T0 + 100 + turn as i64, &["stash", "push", "-q", "--include-untracked"]);
+        git_times.push(started.elapsed());
+        let git = native_dated(T0 + 100 + turn as i64);
+        let location = location(&our_repo);
+        let started = Instant::now();
+        let result = git.stash(&location, None, true, &Cancel::new()).expect("the push");
+        our_times.push(started.elapsed());
+        assert!(result.created);
+        assert!(git_ok(&our_repo, &["status", "--porcelain"]).trim().is_empty());
+    }
+    git_times.sort();
+    our_times.sort();
+    let (g, o) = (git_times[reps / 2], our_times[reps / 2]);
+    let ratio = o.as_secs_f64() / g.as_secs_f64();
+    println!(
+        "EVIDENCE|speed stash-push-u-ignored ignored_files={ignored} ignored_bytes={size} git_ms={} ours_ms={} ratio={ratio:.2}",
+        g.as_millis(),
+        o.as_millis()
+    );
+    assert!(ratio <= limit, "ours is {ratio:.2} times Git's, the limit is {limit}");
+}

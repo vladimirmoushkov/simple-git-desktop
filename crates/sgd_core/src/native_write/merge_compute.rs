@@ -10,7 +10,8 @@
 //! **Refused** ([`Refusal::reason`] names the rule; every one of them is counted by the generated comparison):
 //! - `unrelated`: the commits have no common ancestor (Git refuses too, without `--allow-unrelated-histories`).
 //! - `settings`: a setting that changes how Git merges and is not reproduced: `merge.renormalize`,
-//!   `merge.directoryRenames`, `merge.renames` or `diff.renames` other than yes, `merge.renameLimit`, `diff.renameLimit`.
+//!   `merge.directoryRenames`, `merge.renames` or `diff.renames` other than a boolean (a false value switches rename
+//!   detection off, as in Git 2.56), `merge.renameLimit`, `diff.renameLimit`.
 //! - `attributes`: a `merge` attribute anywhere (a merge driver, `union` and `-merge`), when a file has to be merged by
 //!   content (changed on both sides, or moved and met by a change).
 //! - `directory rename`: one side moved a whole folder and the other side added a file to it (Git relocates the file or
@@ -209,13 +210,15 @@ fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settin
             _ => gate!(skip, "settings: merge.directoryRenames", format!("merge.directoryRenames is {v}")),
         }
     }
-    // Whether these two switch rename detection off depends on the Git (2.46's `merge` and `merge-tree` ignore a false
-    // `merge.renames`, which the manual says they follow), so a merge that depends on either being false is not computed.
-    for (key, reason) in [("merge.renames", "settings: merge.renames"), ("diff.renames", "settings: diff.renames")] {
+    // Git 2.56 follows `merge.renames`, else `diff.renames`: false switches rename detection off (a rename met by an
+    // edit is then a modify/delete conflict), as `merge`, `merge-tree` and `cherry-pick` do alike (probed). Git 2.46's
+    // `merge` and `merge-tree` ignored a false value; the engine follows the newest Git, the one CI uses. A value that
+    // is not a boolean (`copies`) is not reproduced.
+    for (key, reason) in [("diff.renames", "settings: diff.renames"), ("merge.renames", "settings: merge.renames")] {
         if let Some(v) = read(key) {
             match git_bool(&v) {
-                Some(true) => {}
-                _ => gate!(skip, reason, format!("{key} is {v}")),
+                Some(on) => settings.renames = on,
+                None => gate!(skip, reason, format!("{key} is {v}")),
             }
         }
     }

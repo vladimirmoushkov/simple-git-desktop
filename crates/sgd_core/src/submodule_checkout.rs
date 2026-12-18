@@ -29,6 +29,7 @@ use git2::{Oid, Repository, RepositoryState};
 use std::path::PathBuf;
 
 const OP: &str = "update submodules";
+const GITLINK: u32 = 0o160000;
 
 /// `git checkout -q <commit>` words its refusals as a branch switch does.
 const CHECKOUT: Wording = Wording { during: "the submodule was being updated", ..Wording::SWITCH };
@@ -39,6 +40,8 @@ const HOOKS: [&str; 3] = ["reference-transaction", "post-checkout", "post-index-
 #[derive(Default)]
 pub(crate) struct Written {
     pub files: Vec<PathBuf>,
+    /// The empty folders of the submodules inside the new one (a gitlink is a folder, never a file).
+    pub folders: Vec<PathBuf>,
 }
 
 fn announce(hooks: &mut HookSet, state: &str, line: &[u8], cancel: &Cancel, strength: Strength) -> Result<()> {
@@ -81,8 +84,13 @@ pub(crate) fn write_new_files(
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
     let changes = changes_between(&repo, None, commit)?;
     for change in &changes {
-        if change.new.is_some() {
-            written.files.push(workdir.join(&change.path));
+        if let Some((_, mode)) = change.new {
+            let path = workdir.join(&change.path);
+            if mode == GITLINK {
+                written.folders.push(path);
+            } else {
+                written.files.push(path);
+            }
         }
     }
     let request = MoveRequest { git, location, operation: OP, wording: CHECKOUT, changes: &changes };
@@ -167,74 +175,81 @@ pub(crate) fn check_out_detached(
     if let Err(error) = cancel.check() {
         return Err(stop(&mut hooks, error.into()));
     }
-    let mut txn = match IndexTxn::begin(
-        &native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write")),
-        OP,
-    ) {
-        Ok(txn) => txn,
-        Err(error) => return Err(stop(&mut hooks, error)),
-    };
-    if let Err(error) = owner.locked_index(&repo.path().join("index.lock")) {
-        return Err(stop(&mut hooks, error));
-    }
-    let token = if first.still_valid(&txn.index) {
-        first
-    } else {
-        match worktree_guard::prove_move(&request, &txn.repo, &txn.index) {
-            Ok(token) => token,
-            Err(error) => return Err(stop(&mut hooks, error)),
-        }
-    };
-    let git_dir = repo.path().to_path_buf();
-    let old_label = head.reflog_name();
-    let halfway = |cause: String| -> anyhow::Error {
-        native_write::partial_error(
+    // A hook that was told `prepared` is always told how it ended: a panic until HEAD is moved is `aborted` too.
+    let moved_on = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<String>> {
+        let mut txn = match IndexTxn::begin(
+            &native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write")),
             OP,
-            format!(
-                "Some files already belong to {target}, but the submodule's HEAD ('{old_label}') and its saved index \
-                 were not changed. Cause: {cause}. Update again: the files that were written are accepted when they \
-                 hold what the commit says."
-            ),
-        )
-    };
-    let applied = match worktree_writer::apply(token, &mut txn.index) {
-        Ok(applied) => applied,
-        Err(stopped) => {
-            let error = if stopped.changed {
-                halfway(stopped.cause)
-            } else {
-                git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
-            };
+        ) {
+            Ok(txn) => txn,
+            Err(error) => return Err(stop(&mut hooks, error)),
+        };
+        if let Err(error) = owner.locked_index(&repo.path().join("index.lock")) {
             return Err(stop(&mut hooks, error));
         }
-    };
-    let rewritten = match txn.commit_if_changed() {
-        Ok(rewritten) => rewritten,
-        Err(error) => {
-            return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
-        }
-    };
-    worktree_writer::forget_record(&git_dir);
-    if rewritten {
-        let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
-    }
-    let message = format!("checkout: moving from {old_label} to {target}");
-    let entry = LogEntry { old: from.unwrap_or(Oid::ZERO_SHA1), new: target, who: &who, message: &message };
-    let moved = native_write::failpoint("submodule:head")
-        .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))
-        .and_then(|()| lock.write_detached(target, Some(entry)));
-    if let Err(error) = moved {
-        return Err(stop(
-            &mut hooks,
+        let token = if first.still_valid(&txn.index) {
+            first
+        } else {
+            match worktree_guard::prove_move(&request, &txn.repo, &txn.index) {
+                Ok(token) => token,
+                Err(error) => return Err(stop(&mut hooks, error)),
+            }
+        };
+        let git_dir = repo.path().to_path_buf();
+        let old_label = head.reflog_name();
+        let halfway = |cause: String| -> anyhow::Error {
             native_write::partial_error(
                 OP,
                 format!(
-                    "The files and the index of the submodule are now those of {target}, but its HEAD still names \
-                     '{old_label}'. Cause: {error}. Update again to finish."
+                    "Some files already belong to {target}, but the submodule's HEAD ('{old_label}') and its saved index \
+                 were not changed. Cause: {cause}. Update again: the files that were written are accepted when they \
+                 hold what the commit says."
                 ),
-            ),
-        ));
-    }
+            )
+        };
+        let applied = match worktree_writer::apply(token, &mut txn.index) {
+            Ok(applied) => applied,
+            Err(stopped) => {
+                let error = if stopped.changed {
+                    halfway(stopped.cause)
+                } else {
+                    git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
+                };
+                return Err(stop(&mut hooks, error));
+            }
+        };
+        if let Err(error) = txn.commit_if_changed() {
+            return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
+        }
+        worktree_writer::forget_record(&git_dir);
+        // Git writes its index for every checkout, a move to a commit with the same tree too, and says so to the hook
+        let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
+        let message = format!("checkout: moving from {old_label} to {target}");
+        let entry = LogEntry { old: from.unwrap_or(Oid::ZERO_SHA1), new: target, who: &who, message: &message };
+        let moved = native_write::failpoint("submodule:head")
+            .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))
+            .and_then(|()| lock.write_detached(target, Some(entry)));
+        if let Err(error) = moved {
+            return Err(stop(
+                &mut hooks,
+                native_write::partial_error(
+                    OP,
+                    format!(
+                        "The files and the index of the submodule are now those of {target}, but its HEAD still names \
+                     '{old_label}'. Cause: {error}. Update again to finish."
+                    ),
+                ),
+            ));
+        }
+        Ok(applied.notices)
+    }));
+    let notices = match moved_on {
+        Ok(result) => result?,
+        Err(payload) => {
+            let _ = announce(&mut hooks, "aborted", &line, &Cancel::new(), Strength::Reports);
+            std::panic::resume_unwind(payload);
+        }
+    };
     let _ = announce(&mut hooks, "committed", &line, &Cancel::new(), Strength::Reports);
     let _ = hooks.run(
         "post-checkout",
@@ -244,5 +259,5 @@ pub(crate) fn check_out_detached(
         Strength::Reports,
         &Cancel::new(),
     );
-    Ok(applied.notices)
+    Ok(notices)
 }

@@ -24,6 +24,8 @@ pub(crate) struct Created {
     /// Folders this call moved into place whole: everything in them is ours, also what was written there afterwards (the
     /// repository's index, its logs).
     trees: Vec<PathBuf>,
+    /// What the file writer could not do in the new submodule's first checkout (a file left unwritten), named.
+    pub(crate) notices: Vec<String>,
 }
 
 /// `remove_file` removes a read-only file by itself (Windows 10 and later). The attribute is never cleared first: the file
@@ -434,9 +436,22 @@ impl Git {
         let Some(commit) = repo.head().ok().and_then(|head| head.target()) else { return Ok(()) };
         let location = self.open_submodule(folder)?;
         let mut written = crate::submodule_checkout::Written::default();
-        let result = crate::submodule_checkout::write_new_files(self, &location, commit, &mut written, cancel);
+        // A panic is an error here: the folder and the repository of this submodule are taken back like those of any
+        // failure. Left alone it would unwind past the take-back, and the next initialize would find a submodule that
+        // looks populated (its HEAD is at the recorded commit) and write nothing.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::submodule_checkout::write_new_files(self, &location, commit, &mut written, cancel)
+        }))
+        .unwrap_or_else(|payload| {
+            let said = payload
+                .downcast_ref::<&str>()
+                .map(|text| text.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            Err(git_error(format!("fatal: the checkout of the new submodule stopped unexpectedly ({said})"), 128))
+        });
         // recorded before the result is looked at: a move that stopped halfway has written some of them
-        for path in written.files {
+        let note_dirs = |path: &Path, created: &mut Created| {
             let mut at = path.parent();
             while let Some(parent) = at {
                 if parent == folder || created.dirs.iter().any(|d| d == parent) {
@@ -445,9 +460,19 @@ impl Git {
                 created.dirs.push(parent.to_path_buf());
                 at = parent.parent();
             }
+        };
+        for path in written.files {
+            note_dirs(&path, created);
             created.files.push(path);
         }
-        result.map(|_| ())
+        // the empty folders of the submodules inside it: folders, not files
+        for path in written.folders {
+            note_dirs(&path, created);
+            if !created.dirs.contains(&path) {
+                created.dirs.push(path);
+            }
+        }
+        result.map(|notices| created.notices.extend(notices))
     }
 
     /// A submodule repository that was left behind by `deinit` may have a staged change in its index; checking out

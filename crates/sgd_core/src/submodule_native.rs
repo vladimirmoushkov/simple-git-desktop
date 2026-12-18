@@ -34,6 +34,44 @@ struct Call<'a> {
     cancel: &'a Cancel,
     /// `update --init`: register what is not registered, and clone it.
     init: bool,
+    /// What the file writer could not do (a file that is left unwritten), named for the person: Git prints them and
+    /// goes on, and so does the update; they are the update's last word.
+    notices: std::cell::RefCell<Vec<String>>,
+}
+
+impl<'a> Call<'a> {
+    fn new(progress: Option<&'a dyn Fn(Progress)>, cancel: &'a Cancel, init: bool) -> Call<'a> {
+        Call { progress, cancel, init, notices: std::cell::RefCell::new(Vec::new()) }
+    }
+
+    fn note(&self, notices: Vec<String>) {
+        self.notices.borrow_mut().extend(notices);
+    }
+}
+
+/// Where a submodule's superproject is going while the pre-walk looks at what is below it: nowhere (the index says what
+/// is recorded), to a commit (its tree says), or to a commit that is not here yet (nothing says).
+#[derive(Clone, Copy)]
+enum Moving {
+    No,
+    To(Oid),
+    Unknown,
+}
+
+/// An error that Git reports for one submodule and goes on past (`git submodule update` ends with exit code 1 after the
+/// others were done), as opposed to a fatal one (128: a missing commit, a lock) that stops it.
+fn keeps_going(error: &anyhow::Error) -> bool {
+    crate::process::unsupported(error).is_some()
+        || error.downcast_ref::<crate::process::GitError>().is_some_and(|git| git.exit_code == 1)
+}
+
+/// The errors of the submodules that failed, as one: the single one as it is, several as the lines of exit code 1.
+fn failed(mut failures: Vec<anyhow::Error>) -> Result<()> {
+    match failures.len() {
+        0 => Ok(()),
+        1 => Err(failures.remove(0)),
+        _ => Err(git_error(failures.iter().map(|error| format!("{error:#}")).collect::<Vec<_>>().join("\n"), 1)),
+    }
 }
 
 /// A gitlink of the index.
@@ -96,9 +134,20 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         cancel.check()?;
-        let call = Call { progress, cancel, init };
-        self.refuse_what_needs_files(location, paths, &call)?;
-        self.update_in(location, paths, &call)
+        let call = Call::new(progress, cancel, init);
+        self.refuse_what_needs_files(location, paths, &call, Moving::No)?;
+        let result = self.update_in(location, paths, &call);
+        let notices = call.notices.take();
+        match result {
+            Ok(()) if !notices.is_empty() => Err(git_error(
+                format!(
+                    "{}\nThe update is done, except for the files named above, which could not be written.",
+                    notices.join("\n")
+                ),
+                1,
+            )),
+            other => other,
+        }
     }
 
     /// `update --remote -- <path>`: fetches in the submodule and checks out the tip of the branch `.gitmodules` names for it
@@ -111,7 +160,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         cancel.check()?;
-        let call = Call { progress, cancel, init: false };
+        let call = Call::new(progress, cancel, false);
         let path = submodule_path(path)?;
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
@@ -179,7 +228,17 @@ impl Git {
             drop(nested_repo);
             self.bring_to(&nested, &link.path, tip, &call)?;
         }
-        Ok(())
+        let notices = call.notices.take();
+        if notices.is_empty() {
+            return Ok(());
+        }
+        Err(git_error(
+            format!(
+                "{}\nThe update is done, except for the files named above, which could not be written.",
+                notices.join("\n")
+            ),
+            1,
+        ))
     }
 
     /// `sync --recursive -- <path>`.
@@ -329,8 +388,16 @@ impl Git {
     // ---- the refusals that come before the first write --------------------------------------------------------------
 
     /// Walks what the call will touch without writing: a populated submodule at another commit than the recorded one
-    /// needs files of its folder changed, and a strategy the engine does not do needs a command.
-    fn refuse_what_needs_files(&self, location: &RepositoryLocation, paths: &[String], call: &Call<'_>) -> Result<()> {
+    /// needs files of its folder changed, and a strategy the engine does not do needs a command. `moving` says whether
+    /// the repository at `location` is itself going to another commit by this call: then the commits its submodules are
+    /// recorded at are those of the tree it is going to, which the index does not tell yet.
+    fn refuse_what_needs_files(
+        &self,
+        location: &RepositoryLocation,
+        paths: &[String],
+        call: &Call<'_>,
+        moving: Moving,
+    ) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
@@ -338,6 +405,10 @@ impl Git {
         let (links, all) = Self::index_links(&repo)?;
         let selected = Self::select(links, &all, paths)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
+        let target_tree = match moving {
+            Moving::To(commit) => repo.find_commit(commit).and_then(|commit| commit.tree()).ok(),
+            _ => None,
+        };
         for link in selected {
             let Some(entry) = modules.by_path(&link.path) else { continue };
             if !call.init && !Self::is_active(&config, &entry.name) {
@@ -351,10 +422,21 @@ impl Git {
             if !Self::is_populated(&folder) {
                 continue;
             }
+            // the commit this submodule is recorded at when the update gets to it (None: not known)
+            let recorded = match (moving, &target_tree) {
+                (Moving::No, _) => Some(link.recorded),
+                (Moving::To(_), Some(tree)) => match tree.get_path(Path::new(&link.path)) {
+                    Ok(found) if found.filemode() as u32 == GITLINK => Some(found.id()),
+                    // not a submodule any more in the tree it moves to: the update leaves it alone
+                    _ => continue,
+                },
+                _ => None,
+            };
+            let head = Self::head_of(&folder)?;
             // populated: at another commit it is checked out there, which is `git checkout`; the other strategies would
             // rebase or merge, which this engine does not do
             if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge))
-                && Self::head_of(&folder)? != Some(link.recorded)
+                && recorded.is_none_or(|at| head != Some(at))
             {
                 return Err(unsupported(
                     "update submodules",
@@ -366,13 +448,20 @@ impl Git {
                 ));
             }
             let nested = self.open_submodule(&folder)?;
-            self.refuse_what_needs_files(&nested, &[], call)?;
+            let nested_moving = match recorded {
+                Some(at) if head == Some(at) => Moving::No,
+                Some(at) => Moving::To(at),
+                None => Moving::Unknown,
+            };
+            self.refuse_what_needs_files(&nested, &[], call, nested_moving)?;
         }
         Ok(())
     }
 
     // ---- update ---------------------------------------------------------------------------------------------------
 
+    /// Git goes on to the next submodule when one is refused (a changed file in the way, a setting this engine does not
+    /// follow) and ends with exit code 1; only a fatal error (128) stops it.
     fn update_in(&self, location: &RepositoryLocation, paths: &[String], call: &Call<'_>) -> Result<()> {
         let repo = self.open_for_submodules(location)?;
         let modules = Self::modules_of(location)?;
@@ -389,50 +478,85 @@ impl Git {
         }
         // 2. update each one
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+        let mut failures = Vec::new();
         for link in &selected {
             call.cancel.check()?;
-            let Some(entry) = modules.by_path(&link.path) else { continue };
-            if !Self::is_active(&config, &entry.name) {
-                continue;
+            match self.update_one(location, &repo, &modules, &config, link, call) {
+                Ok(()) => {}
+                Err(error) if keeps_going(&error) => failures.push(error),
+                Err(error) => return Err(error),
             }
-            let Some(url) =
-                config.get_string(&format!("submodule.{}.url", entry.name)).ok().or_else(|| entry.url.clone())
-            else {
-                continue;
-            };
-            let strategy = Self::strategy_of(&config, entry)?;
-            if strategy == Some(Strategy::None) {
-                continue;
-            }
-            let worktree = location.worktree_path.clone().unwrap_or_default();
-            let folder = worktree.join(&link.path);
-            let nested_location = if Self::is_populated(&folder) {
-                let nested = self.open_submodule(&folder)?;
-                self.bring_to(&nested, &link.path, link.recorded, call)?;
-                nested
-            } else {
-                let mut notes = Vec::new();
-                let address = if is_relative_url(&url) {
-                    Self::resolve_relative(location, &repo, &config, &url, None, &mut notes)?
-                } else {
-                    url.clone()
-                };
-                let place = Place {
-                    name: &entry.name,
-                    path: &link.path,
-                    url: &address,
-                    recorded: Some(link.recorded),
-                    branch: None,
-                };
-                let mut created = Created::default();
-                match self.place_submodule(location, &place, call.progress, call.cancel, None, &mut created) {
-                    Ok((folder, _)) => self.open_submodule(&folder)?,
-                    Err(error) => return Err(created.undo_after(error)),
-                }
-            };
-            self.update_in(&nested_location, &[], call)?;
         }
-        Ok(())
+        failed(failures)
+    }
+
+    /// The update of one submodule, and of the ones inside it.
+    fn update_one(
+        &self,
+        location: &RepositoryLocation,
+        repo: &Repository,
+        modules: &Modules,
+        config: &Config,
+        link: &Link,
+        call: &Call<'_>,
+    ) -> Result<()> {
+        let Some(entry) = modules.by_path(&link.path) else { return Ok(()) };
+        if !Self::is_active(config, &entry.name) {
+            return Ok(());
+        }
+        let Some(url) = config.get_string(&format!("submodule.{}.url", entry.name)).ok().or_else(|| entry.url.clone())
+        else {
+            return Ok(());
+        };
+        let strategy = Self::strategy_of(config, entry)?;
+        if strategy == Some(Strategy::None) {
+            return Ok(());
+        }
+        let worktree = location.worktree_path.clone().unwrap_or_default();
+        let folder = worktree.join(&link.path);
+        let nested_location = if Self::is_populated(&folder) {
+            let nested = self.open_submodule(&folder)?;
+            // decided here, after the superproject moved: the commit it recorded is the one of the tree it is at now
+            if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge)) {
+                let nested_repo = self.open_for_submodules(&nested)?;
+                let at = nested_repo.head().ok().and_then(|head| head.target());
+                if at != Some(link.recorded) {
+                    return Err(unsupported(
+                        "update submodules",
+                        format!(
+                            "the submodule '{}' is not at the recorded commit and its update setting rebases or merges, \
+                             which this engine does not do. Its repository was not changed",
+                            link.path
+                        ),
+                    ));
+                }
+            }
+            self.bring_to(&nested, &link.path, link.recorded, call)?;
+            nested
+        } else {
+            let mut notes = Vec::new();
+            let address = if is_relative_url(&url) {
+                Self::resolve_relative(location, repo, config, &url, None, &mut notes)?
+            } else {
+                url.clone()
+            };
+            let place = Place {
+                name: &entry.name,
+                path: &link.path,
+                url: &address,
+                recorded: Some(link.recorded),
+                branch: None,
+            };
+            let mut created = Created::default();
+            match self.place_submodule(location, &place, call.progress, call.cancel, None, &mut created) {
+                Ok((folder, _)) => {
+                    call.note(std::mem::take(&mut created.notices));
+                    self.open_submodule(&folder)?
+                }
+                Err(error) => return Err(created.undo_after(error)),
+            }
+        };
+        self.update_in(&nested_location, &[], call)
     }
 
     /// `git checkout -q <commit>` in the populated submodule, after a fetch when it does not have the commit (Git's
@@ -453,12 +577,14 @@ impl Git {
                 return Err(crate::submodule_clone::missing_commit(path, commit));
             }
         }
-        crate::submodule_checkout::check_out_detached(self, nested, commit, call.cancel).map(|_| ()).map_err(|error| {
-            if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
-                return error;
-            }
-            git_error(format!("{error:#}\nfatal: Unable to checkout '{commit}' in submodule path '{path}'"), 1)
-        })
+        crate::submodule_checkout::check_out_detached(self, nested, commit, call.cancel)
+            .map(|notices| call.note(notices))
+            .map_err(|error| {
+                if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
+                    return error;
+                }
+                git_error(format!("{error:#}\nfatal: Unable to checkout '{commit}' in submodule path '{path}'"), 1)
+            })
     }
 
     /// Git's `init_submodule` for one path.

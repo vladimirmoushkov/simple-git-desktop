@@ -117,6 +117,16 @@ pub(super) struct Prepared {
     pub stale_temps: Vec<String>,
     /// What the caller was doing, as [`Wording::during`](super::worktree_guard::Wording::during) words it.
     pub during: &'static str,
+    /// What the system calls the working folder when the proof was made (its volume and file id): a plain folder that is
+    /// renamed into its name has the same canonical path and another id. None where it could not be read.
+    pub root_identity: Option<String>,
+}
+
+impl Prepared {
+    /// The working folder is still the one the proof saw.
+    fn root_holds(&self) -> bool {
+        self.root_identity.is_none() || super::lock_owner::file_identity(&self.workdir) == self.root_identity
+    }
 }
 
 /// The proof of a move: only [`worktree_guard::prove_move`](super::worktree_guard::prove_move) makes one.
@@ -525,6 +535,8 @@ enum Outcome {
     Failed(String),
     /// The disk is full: the move stops.
     Full(String),
+    /// The working folder was replaced by another one: the move stops, nothing more is removed.
+    Replaced,
 }
 
 struct Worker<'a> {
@@ -534,7 +546,12 @@ struct Worker<'a> {
     twins: &'a HashSet<String>,
     /// How many jobs of the move are finished (a removal or a write, whatever came of it).
     finished: &'a AtomicUsize,
+    /// How many removals this worker made since it looked at the working folder's identity.
+    since_root_look: u32,
 }
+
+/// How many removals a worker makes between two looks at the working folder's identity.
+const ROOT_LOOK_EVERY: u32 = 32;
 
 /// The write paths that share their spelling, but for ASCII capitals, with another write path of the same move.
 fn fold_twins(writes: &[&Job]) -> HashSet<String> {
@@ -614,6 +631,10 @@ impl Worker<'_> {
     }
 
     fn remove_job(&mut self, job: &Job) -> Outcome {
+        if self.since_root_look.is_multiple_of(ROOT_LOOK_EVERY) && !self.prepared.root_holds() {
+            return Outcome::Replaced;
+        }
+        self.since_root_look = self.since_root_look.wrapping_add(1);
         let path = self.target(job);
         // a folder above may have been replaced by a link (or moved away) since the proof: never remove through one
         match self.walk_parents(&job.path, false) {
@@ -1165,20 +1186,31 @@ fn apply_counting(
         });
     }
     let twins = fold_twins(&writes);
-    let make_worker = || Worker { prepared: &prepared, repo: None, twins: &twins, finished };
+    let make_worker = || Worker { prepared: &prepared, repo: None, twins: &twins, finished, since_root_look: 0 };
     let injected = |name: &str, changed: bool, notices: Vec<String>| -> Result<(), Stopped> {
         super::failpoint(name).map_err(|error| Stopped { notices, cause: error.to_string(), changed })
     };
 
     // 1. removals
     injected("worktree:removals", changed, notices.clone())?;
+    let replaced = |changed: bool, notices: Vec<String>| Stopped {
+        notices,
+        cause: format!(
+            "the folder was replaced by another one while {}; what was removed before this was noticed is gone",
+            prepared.during
+        ),
+        changed,
+    };
+    if !prepared.root_holds() {
+        return Err(replaced(changed, notices));
+    }
     let answers = parallel_ticking(
         &removals,
         &stop,
         make_worker,
         |worker, job| {
             let outcome = worker.remove(job);
-            if matches!(outcome, Outcome::Full(_)) {
+            if matches!(outcome, Outcome::Full(_) | Outcome::Replaced) {
                 stop.store(true, Ordering::Relaxed);
             }
             outcome
@@ -1188,8 +1220,10 @@ fn apply_counting(
     let mut removed_paths: Vec<&str> = Vec::new();
     let mut dropped: Vec<&str> = Vec::new();
     let mut full: Option<String> = None;
+    let mut swapped = false;
     for (job, answer) in removals.iter().zip(answers) {
         match answer {
+            Some(Outcome::Replaced) => swapped = true,
             Some(Outcome::Removed) => {
                 changed = true;
                 removed_paths.push(&job.path);
@@ -1202,6 +1236,9 @@ fn apply_counting(
             Some(Outcome::Full(text)) => full = Some(text),
             _ => {}
         }
+    }
+    if swapped {
+        return Err(replaced(changed, notices));
     }
     // the folders the removals left empty
     let mut folders: Vec<String> = Vec::new();
@@ -1229,6 +1266,9 @@ fn apply_counting(
     // whole file and its converted copy), then the links, which Windows must make as links to a file or to a folder
     // and can only decide once the targets are there, a link to another link last
     injected("worktree:writes", changed, notices.clone())?;
+    if !prepared.root_holds() {
+        return Err(replaced(changed, notices));
+    }
     let (links, files): (Vec<&Job>, Vec<&Job>) =
         writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
@@ -1307,7 +1347,7 @@ fn apply_counting(
                 entries.push(entry_from(&job.path, mode, id, None));
             }
             Some(Outcome::Full(text)) => full = Some(text),
-            Some(Outcome::Removed) => {}
+            Some(Outcome::Removed) | Some(Outcome::Replaced) => {}
             None => {}
         }
     }

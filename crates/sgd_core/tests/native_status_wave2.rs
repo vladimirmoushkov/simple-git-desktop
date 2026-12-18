@@ -235,6 +235,39 @@ fn submodules_report_what_changed_inside_as_git_does() {
     assert_same(&path, "the pointer committed");
 }
 
+/// B3 (reviewer A): with a rule that shows everything (`submodule.<name>.ignore = none`) the built-in status is the whole
+/// status, and it equals `git status` that looks inside every submodule (`status_recursive`): this keeps one comparison
+/// with Git's full status for what changed inside a submodule, which the tests above no longer make.
+#[test]
+fn a_rule_that_shows_everything_gives_the_whole_status_git_gives() {
+    let sandbox = Sandbox::new("w2_submodules_whole");
+    let (path, _origin) = submodule_fixture(&sandbox);
+    run(&path, &["config", "submodule.sub.ignore", "none"]);
+    let same = |what: &str| {
+        let oracle = common::git();
+        let location = oracle.open(&path).expect("open (oracle)");
+        let want = oracle.status_recursive(&location).expect("git status");
+        let built_in = native();
+        let location = built_in.open(&path).expect("open");
+        let got = built_in.status(&location).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        assert_eq!(describe(&want), describe(&got), "{what}");
+        assert!(got.submodule_content, "{what}: the whole status was not read");
+        assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
+    };
+    same("a clean submodule");
+    let sub = path.join("sub");
+    sandbox.write(&sub, "untracked.txt", "u\n");
+    same("an untracked file inside");
+    sandbox.write(&sub, "lib.txt", "modified inside\n");
+    same("a modified file inside");
+    run(&sub, &["checkout", "--quiet", "--", "lib.txt"]);
+    std::fs::remove_file(sub.join("untracked.txt")).unwrap();
+    run(&sub, &["checkout", "--quiet", "HEAD~1"]);
+    same("the checked-out commit moved");
+    sandbox.write(&sub, "lib.txt", "moved and modified\n");
+    same("moved and modified");
+}
+
 #[test]
 fn a_submodule_added_removed_or_not_checked_out_matches_git() {
     let sandbox = Sandbox::new("w2_submodule_kinds");

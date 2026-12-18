@@ -1339,6 +1339,61 @@ fn a_folder_put_under_the_worktrees_name_before_the_deletes_is_not_emptied() {
     }
 }
 
+/// B1 (reviewer A): a plain folder renamed into the worktree's name AFTER the last identity check, at a step inside the
+/// bulk delete: the canonical path is the same, but the folder is another one. Nothing more is deleted in it, and the
+/// answer says that what was deleted before is gone.
+#[cfg(windows)]
+#[test]
+fn a_plain_folder_renamed_into_the_worktrees_name_during_the_deletes_is_not_emptied() {
+    for (at, force) in [
+        ("remove-untracked:notes.log", 0u8),
+        ("remove-untracked:entry:notes.log", 0),
+        ("worktree:removals", 0),
+        ("remove-untracked:a.txt", 1),
+        ("remove-untracked:entry:a.txt", 1),
+    ] {
+        let s = sides(&format!("rm_b1_{}_{force}", at.replace([':', '.'], "_")), &["wts/one"]);
+        let wt = s.native_root.join("wts/one");
+        append(&wt, "notes.log", "ignored notes\n");
+        let other = s.native_root.join("elsewhere");
+        for (path, text) in [
+            ("notes.log", "the person's own log, not a copy\n"),
+            ("a.txt", "the person's own a.txt\n"),
+            ("sub/mine.txt", "a file only the other folder has\n"),
+            ("other.txt", "a name the worktree does not have\n"),
+        ] {
+            append(&other, path, text);
+        }
+        let before = rv7_files(&other);
+        let contents_before: Vec<String> =
+            before.iter().map(|f| std::fs::read_to_string(other.join(f)).unwrap_or_default()).collect();
+        let aside = s.native_root.join("wts/one-aside");
+        let (wt2, other2, aside2) = (wt.clone(), other.clone(), aside.clone());
+        let swapped = std::sync::atomic::AtomicBool::new(false);
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+            // the first time the step is reached: the folder is renamed away and another plain folder takes its name
+            if name == at && !swapped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::fs::rename(&wt2, &aside2).unwrap();
+                std::fs::rename(&other2, &wt2).unwrap();
+            }
+            None
+        })));
+        let outcome = native_side(&s, "wts/one", force);
+        sgd_core::native_write::set_failpoint(None);
+        let label = format!("swap at {at} force {force}: {outcome:?}");
+        let after = rv7_files(&wt);
+        let lost: Vec<&String> = before.iter().filter(|f| !after.contains(f)).collect();
+        assert!(lost.is_empty(), "{label}: lost in the folder under the name: {lost:?}");
+        let now: Vec<String> = before.iter().map(|f| std::fs::read_to_string(wt.join(f)).unwrap_or_default()).collect();
+        assert_eq!(now, contents_before, "{label}: a file in the folder under the name changed");
+        let Outcome::Partial(text) = &outcome else { panic!("{label}: the removal did not say it stopped") };
+        assert!(
+            text.contains("replaced") || text.contains("changed while"),
+            "{label}: the answer does not say the folder was replaced: {text}"
+        );
+    }
+}
+
 /// `remove_untracked` given a working folder that is itself a link deletes nothing in its target.
 #[cfg(windows)]
 #[test]

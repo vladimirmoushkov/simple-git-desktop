@@ -485,13 +485,18 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     }
     // through the writer's removal of untracked paths: the folder that holds each one is looked at again right before
     // the delete, a link goes as a link, and what is held or changed is named and kept
-    let removal = native_write::remove_untracked(&resolved, &plan.ignored);
+    let removal = native_write::remove_untracked_in(&resolved, &plan.ignored, Some(&identity.0));
     if !removal.notices.is_empty() {
+        let already = if removal.removed.is_empty() {
+            String::new()
+        } else {
+            format!(" {} of the ignored paths were already removed before this stopped.", removal.removed.len())
+        };
         return Err(partial_error(
             REMOVAL,
             format!(
-                "{}. The committed files are untouched and the worktree was kept; if another program holds these, \
-                 close it, then delete the worktree again.",
+                "{}.{already} The committed files are untouched and the worktree was kept; if another program holds \
+                 these, close it, then delete the worktree again.",
                 removal.notices.join("; ")
             ),
         ));
@@ -597,7 +602,9 @@ fn replaced_folder() -> anyhow::Error {
     partial_error(
         REMOVAL,
         "The folder of the worktree was replaced by another one while it was being removed, so nothing more was \
-         deleted in it. The worktree stays registered; look at the folder, then delete the worktree again.",
+         deleted in it. What was deleted before this was noticed is gone, and a file of the same name in the folder \
+         that took its place may be among it. The worktree stays registered; look at the folder, then delete the \
+         worktree again.",
     )
 }
 
@@ -831,8 +838,11 @@ fn remove_everything(folder: &Path) -> Result<()> {
             "the folder of the worktree was replaced by another one while it was being looked at",
         ));
     }
-    let removal = native_write::remove_untracked(&resolved, &names);
+    let removal = native_write::remove_untracked_in(&resolved, &names, Some(&identity.0));
     let mut failed = removal.notices;
+    if !failed.is_empty() && !removal.removed.is_empty() {
+        failed.push(format!("{} of the other paths were already removed before this stopped", removal.removed.len()));
+    }
     failed.extend(not_text.iter().map(|name| format!("'{name}' has a name that is not text and was left as it is")));
     if !failed.is_empty() {
         return Err(partial_error(

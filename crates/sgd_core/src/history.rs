@@ -117,12 +117,16 @@ impl Git {
             None => None,
         };
         let options = self.read_options();
-        if options.commit_files != ReadRoute::Command
-            && commit.len() == 40
-            && let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref())
-        {
-            self.used("commit_files", true);
-            return Ok(files);
+        if options.commit_files != ReadRoute::Command && commit.len() == 40 {
+            match native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
+                Ok(Some(files)) => {
+                    self.used("commit_files", true);
+                    return Ok(files);
+                }
+                // an object that cannot be read is an error of the read, named, and not a reason to ask another route
+                Err(message) => return Err(git_error(message, 128)),
+                Ok(None) => {}
+            }
         }
         self.used("commit_files", false);
         self.no_command_route("read the files of a commit", || {

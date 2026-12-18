@@ -93,44 +93,95 @@ pub fn remove_branch_sections(text: &str, name: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// What a call that set a branch's settings puts back when it fails: the whole file as it was before (`before`) when only
-/// this branch's sections differ from it, so that settings the branch had before (a description, say) come back exactly;
-/// else, because somebody else changed the file meanwhile, only this branch's sections go. None: nothing to change.
+/// What a call that set a branch's settings puts back when it fails. `before` is the file as it was before our settings
+/// and `after` the file right after them. When the file is still `after`, nobody else touched it: `before` comes back
+/// exactly. Otherwise somebody else changed it meanwhile (in any section, this branch's included), and only what we
+/// added goes: our settings are taken out, a value of the same key that the branch had before comes back in its place,
+/// and everything else stays. None: nothing to change.
 pub fn restore_branch_sections(
     text: &str,
     before: &Option<String>,
+    after: &Option<String>,
     name: &str,
     ours: &[(&str, &str)],
 ) -> Option<String> {
-    let Some(before) = before else { return remove_branch_settings(text, name, ours) };
-    let ours_only = remove_branch_sections(text, name).unwrap_or_else(|| text.to_string())
-        == remove_branch_sections(before, name).unwrap_or_else(|| before.clone());
-    if ours_only { (text != before).then(|| before.clone()) } else { remove_branch_settings(text, name, ours) }
+    if let (Some(before), Some(after)) = (before, after)
+        && text == after
+    {
+        return (text != before).then(|| before.clone());
+    }
+    let previous: Vec<Option<String>> =
+        ours.iter().map(|(key, _)| before.as_deref().and_then(|before| branch_value(before, name, key))).collect();
+    remove_branch_settings_with(text, name, ours, &previous)
+}
+
+/// The settings of ours that are still in `text` with another value (somebody else changed them): named by the caller.
+pub fn changed_by_others(text: &str, name: &str, ours: &[(&str, &str)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (key, value) in ours {
+        if let Some(now) = branch_value(text, name, key)
+            && now != *value
+        {
+            found.push(format!("branch.{name}.{key} = {now}"));
+        }
+    }
+    found
+}
+
+/// The last value of `key` in the `[branch "<name>"]` sections of `text`.
+fn branch_value(text: &str, name: &str, key: &str) -> Option<String> {
+    let mut inside = false;
+    let mut found = None;
+    for line in text.split_inclusive('\n') {
+        if is_header(line) {
+            inside = matches_branch(line, name).is_some();
+            continue;
+        }
+        if inside
+            && let Some((k, v)) = line.trim().split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            found = Some(v.trim().to_string());
+        }
+    }
+    found
 }
 
 /// `text` without the settings `ours` (`key`, `value`) of the `[branch "<name>"]` sections, and without a section that
 /// has nothing else left in it: what somebody else wrote there since (a description, a value of another key, another
 /// value of the same key) stays. None when nothing matched.
 pub fn remove_branch_settings(text: &str, name: &str, ours: &[(&str, &str)]) -> Option<String> {
+    remove_branch_settings_with(text, name, ours, &[])
+}
+
+/// `remove_branch_settings`, where a setting of ours that replaced a value the branch had before (`previous`, one
+/// entry for each of `ours`) puts that value back in its place.
+fn remove_branch_settings_with(
+    text: &str,
+    name: &str,
+    ours: &[(&str, &str)],
+    previous: &[Option<String>],
+) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
     // the section being read: its header, the lines that stay, and whether a line of ours went from it
     let mut header: Option<String> = None;
-    let mut kept: Vec<&str> = Vec::new();
+    let mut kept: Vec<std::borrow::Cow<'_, str>> = Vec::new();
     let mut took = false;
-    let flush = |out: &mut String, header: &mut Option<String>, kept: &mut Vec<&str>, took: &mut bool| {
-        if let Some(header) = header.take() {
-            let empty = kept.iter().all(|line| line.trim().is_empty());
-            if !(*took && empty) {
-                out.push_str(&header);
+    let flush =
+        |out: &mut String, header: &mut Option<String>, kept: &mut Vec<std::borrow::Cow<'_, str>>, took: &mut bool| {
+            if let Some(header) = header.take() {
+                let empty = kept.iter().all(|line| line.trim().is_empty());
+                if !(*took && empty) {
+                    out.push_str(&header);
+                    kept.iter().for_each(|line| out.push_str(line));
+                }
+            } else {
                 kept.iter().for_each(|line| out.push_str(line));
             }
-        } else {
-            kept.iter().for_each(|line| out.push_str(line));
-        }
-        kept.clear();
-        *took = false;
-    };
+            kept.clear();
+            *took = false;
+        };
     for line in text.split_inclusive('\n') {
         if is_header(line) {
             flush(&mut out, &mut header, &mut kept, &mut took);
@@ -146,13 +197,18 @@ pub fn remove_branch_settings(text: &str, name: &str, ours: &[(&str, &str)]) -> 
             continue;
         }
         let setting = line.trim().split_once('=').map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim()));
-        let is_ours =
-            setting.as_ref().is_some_and(|(key, value)| ours.iter().any(|(k, v)| key.as_str() == *k && *value == *v));
-        if is_ours {
+        let matched =
+            setting.as_ref().and_then(|(key, value)| ours.iter().position(|(k, v)| key.as_str() == *k && *value == *v));
+        if let Some(at) = matched {
             took = true;
             changed = true;
+            if let Some(Some(value)) = previous.get(at) {
+                let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+                let key = line.trim().split_once('=').map(|(key, _)| key.trim()).unwrap_or(ours[at].0);
+                kept.push(std::borrow::Cow::Owned(format!("\t{key} = {value}{eol}")));
+            }
         } else {
-            kept.push(line);
+            kept.push(std::borrow::Cow::Borrowed(line));
         }
     }
     flush(&mut out, &mut header, &mut kept, &mut took);
@@ -291,22 +347,72 @@ mod tests {
     fn an_undo_after_another_writer_changed_the_file_takes_out_only_our_settings() {
         let before = "[core]\n\tbare = false\n[branch \"x\"]\n\tdescription = keep me\n".to_string();
         let now = "[core]\n\tbare = false\n\tfileMode = true\n[branch \"x\"]\n\tdescription = keep me\n\tremote = origin\n\tmerge = refs/heads/topic\n";
-        let undone = restore_branch_sections(now, &Some(before), "x", &OURS).unwrap();
+        let after = "[core]\n\tbare = false\n[branch \"x\"]\n\tdescription = keep me\n\tremote = origin\n\tmerge = refs/heads/topic\n";
+        let undone = restore_branch_sections(now, &Some(before.clone()), &Some(after.to_string()), "x", &OURS).unwrap();
         assert_eq!(undone, "[core]\n\tbare = false\n\tfileMode = true\n[branch \"x\"]\n\tdescription = keep me\n");
+        // nobody else wrote: the file is exactly what it was
+        assert_eq!(
+            restore_branch_sections(after, &Some(before.clone()), &Some(after.to_string()), "x", &OURS).unwrap(),
+            before
+        );
+    }
+
+    /// N4 of the recheck: the undo compared the files with every `[branch "x"]` section removed, so a change inside the
+    /// branch's own section counted as ours. F2a, F2b, F2d, F2e.
+    #[test]
+    fn an_undo_takes_out_only_what_we_added_also_inside_the_branchs_own_section() {
+        let ours = |text: &str| text.to_string();
+        // F2a: another writer adds a key to our new section
+        let before = "[core]\n\tbare = false\n".to_string();
+        let after =
+            "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n".to_string();
+        let now = ours(
+            "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n\tdescription = theirs\n",
+        );
+        assert_eq!(
+            restore_branch_sections(&now, &Some(before), &Some(after), "x", &OURS).unwrap(),
+            "[core]\n\tbare = false\n[branch \"x\"]\n\tdescription = theirs\n"
+        );
+        // F2b: another writer changes a key the section had before
+        let before = "[branch \"x\"]\n\tdescription = keep me\n".to_string();
+        let after =
+            "[branch \"x\"]\n\tdescription = keep me\n\tremote = origin\n\tmerge = refs/heads/topic\n".to_string();
+        let now = "[branch \"x\"]\n\tdescription = changed by them\n\tremote = origin\n\tmerge = refs/heads/topic\n";
+        assert_eq!(
+            restore_branch_sections(now, &Some(before), &Some(after), "x", &OURS).unwrap(),
+            "[branch \"x\"]\n\tdescription = changed by them\n"
+        );
+        // F2d: another writer changes one of our values: it stays, and is named
+        let before = "[core]\n\tbare = false\n".to_string();
+        let after =
+            "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n".to_string();
+        let now = "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = upstream\n\tmerge = refs/heads/topic\n";
+        let undone = restore_branch_sections(now, &Some(before), &Some(after), "x", &OURS).unwrap();
+        assert_eq!(undone, "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = upstream\n");
+        assert_eq!(changed_by_others(&undone, "x", &OURS), vec!["branch.x.remote = upstream".to_string()]);
+        // F2e: a section left over from before, plus another writer elsewhere: the old value comes back in its place
+        let before = "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = old\n".to_string();
+        let after =
+            "[core]\n\tbare = false\n[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n".to_string();
+        let now = "[core]\n\tbare = false\n\tfileMode = true\n[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n";
+        assert_eq!(
+            restore_branch_sections(now, &Some(before), &Some(after), "x", &OURS).unwrap(),
+            "[core]\n\tbare = false\n\tfileMode = true\n[branch \"x\"]\n\tremote = old\n"
+        );
     }
 
     #[test]
     fn an_undo_keeps_what_another_writer_put_in_a_section_that_did_not_exist_before() {
         let now = "[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n\tdescription = theirs\n[branch \"y\"]\n\tremote = origin\n";
-        let undone = restore_branch_sections(now, &None, "x", &OURS).unwrap();
+        let undone = restore_branch_sections(now, &None, &None, "x", &OURS).unwrap();
         assert_eq!(undone, "[branch \"x\"]\n\tdescription = theirs\n[branch \"y\"]\n\tremote = origin\n");
         // with nothing else in the section, the section goes too, and a value of ours that somebody changed stays
         let now = "[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/other\n";
         assert_eq!(
-            restore_branch_sections(now, &None, "x", &OURS).unwrap(),
+            restore_branch_sections(now, &None, &None, "x", &OURS).unwrap(),
             "[branch \"x\"]\n\tmerge = refs/heads/other\n"
         );
         let now = "[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n";
-        assert_eq!(restore_branch_sections(now, &None, "x", &OURS).unwrap(), "");
+        assert_eq!(restore_branch_sections(now, &None, &None, "x", &OURS).unwrap(), "");
     }
 }

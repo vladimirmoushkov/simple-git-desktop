@@ -117,6 +117,8 @@ pub struct ComposerViewModel {
     after_comparison: Option<Task<()>>,
     after_comparison_generation: u64,
     drafts_task: Option<Task<()>>,
+    /// When the drafts file was last read again after a failure (a retry is made at most every two seconds).
+    drafts_tried_at: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -147,25 +149,15 @@ impl ComposerViewModel {
                 Ok(Err(reason)) => {
                     this.drafts_task = None;
                     this.drafts.block_saving();
-                    operations_for_drafts.update(cx, |tracker, cx| {
-                        tracker.report_error(
-                            crate::operations::OperationError::from_text(
-                                &format!(
-                                    "The saved commit messages could not be read ({reason}). Messages you type are not \
-                                     saved until they can be read again."
-                                ),
-                                Some("Reading the saved commit messages"),
-                            ),
-                            cx,
-                        )
-                    });
+                    this.drafts_tried_at = Some(Instant::now());
+                    operations_for_drafts.update(cx, |tracker, cx| tracker.report_error(not_saved(&reason), cx));
                 }
                 Err(error) => {
                     this.drafts_task = None;
                     this.drafts.block_saving();
-                    operations_for_drafts.update(cx, |tracker, cx| {
-                        tracker.report_error(error.operation_error(Some("Reading the saved commit messages")), cx)
-                    });
+                    this.drafts_tried_at = Some(Instant::now());
+                    let reason = format!("an internal error: {}", error.detail());
+                    operations_for_drafts.update(cx, |tracker, cx| tracker.report_error(not_saved(&reason), cx));
                 }
             })
             .ok();
@@ -180,11 +172,14 @@ impl ComposerViewModel {
             cx.observe(&workspace, |this, _, cx| this.on_workspace_changed(cx)),
             cx.subscribe(&workspace, |this, _, event: &WorkspaceEvent, cx| match event {
                 // After the first comparison of a newly opened checkout (R32 defers these reads behind the preview too).
-                WorkspaceEvent::Opened => this.after_first_comparison(cx),
+                WorkspaceEvent::Opened => {
+                    this.after_first_comparison(cx);
+                    this.read_drafts_again(false, cx);
+                }
                 WorkspaceEvent::Refreshed { .. } => {
                     this.read_author(false, cx);
                     this.update_pending(cx);
-                    this.read_drafts_again(cx);
+                    this.read_drafts_again(false, cx);
                 }
                 _ => {}
             }),
@@ -193,6 +188,15 @@ impl ComposerViewModel {
                 cx.notify();
             }),
             cx.subscribe(&operations, |_, _, _: &OperationEvent, cx| cx.notify()),
+            // The app is closing (the last window closed, or Quit): what was typed in the last moments is written now,
+            // GPUI waits for this up to its shutdown time. A store that could not read its file reads it again first.
+            cx.on_app_quit({
+                let drafts = drafts.clone();
+                move |_, cx| {
+                    let drafts = drafts.clone();
+                    cx.background_spawn(async move { drafts.flush() })
+                }
+            }),
         ];
         ComposerViewModel {
             workspace,
@@ -221,11 +225,15 @@ impl ComposerViewModel {
             after_comparison: None,
             after_comparison_generation: 0,
             drafts_task,
+            drafts_tried_at: None,
             _subscriptions: subscriptions,
         }
     }
 
     /// The commit message drafts (the shell flushes them when the window closes).
+    /// How often typing may read the drafts file again while it could not be read.
+    pub const DRAFTS_RETRY: Duration = Duration::from_secs(2);
+
     pub fn drafts(&self) -> &Arc<DraftStore> {
         &self.drafts
     }
@@ -251,6 +259,8 @@ impl ComposerViewModel {
         if let Some(key) = &self.draft_key {
             self.drafts.set(key, &self.message);
         }
+        // typing while the saved messages cannot be read: look again (the lock may be gone), and say so if not
+        self.read_drafts_again(true, cx);
         self.raise_message_state(cx);
     }
 
@@ -342,21 +352,39 @@ impl ComposerViewModel {
 
     /// After a read of the drafts file failed, the next refresh tries again (quietly): once it succeeds the saved drafts
     /// are merged in and saving starts.
-    fn read_drafts_again(&mut self, cx: &mut Context<Self>) {
+    fn read_drafts_again(&mut self, by_typing: bool, cx: &mut Context<Self>) {
         if !self.drafts.is_saving_blocked() || self.drafts_task.is_some() {
             return;
         }
+        // a refresh or an opening asks rarely; typing asks at most every two seconds
+        if by_typing && self.drafts_tried_at.is_some_and(|at| at.elapsed() < Self::DRAFTS_RETRY) {
+            return;
+        }
+        self.drafts_tried_at = Some(Instant::now());
         let drafts = self.drafts.clone();
+        let operations = self.operations.clone();
         let load = cx.background_spawn(crate::threading::caught(async move { drafts.load() }));
         self.drafts_task = Some(cx.spawn(async move |this, cx| {
             let loaded = load.await;
             this.update(cx, |this, cx| {
                 this.drafts_task = None;
-                if matches!(loaded, Ok(Ok(()))) {
-                    this.on_drafts_loaded(cx);
-                    this.drafts.flush();
-                } else {
-                    this.drafts.block_saving();
+                match loaded {
+                    Ok(Ok(())) => {
+                        this.on_drafts_loaded(cx);
+                        let drafts = this.drafts.clone();
+                        cx.background_spawn(async move { drafts.flush() }).detach();
+                    }
+                    // still not readable (or a panic): said again, so the notice is not gone while the messages are
+                    // still not saved
+                    Ok(Err(reason)) => {
+                        this.drafts.block_saving();
+                        operations.update(cx, |tracker, cx| tracker.report_error(not_saved(&reason), cx));
+                    }
+                    Err(error) => {
+                        this.drafts.block_saving();
+                        let reason = format!("an internal error: {}", error.detail());
+                        operations.update(cx, |tracker, cx| tracker.report_error(not_saved(&reason), cx));
+                    }
                 }
             })
             .ok();
@@ -365,6 +393,13 @@ impl ComposerViewModel {
 
     fn on_drafts_loaded(&mut self, cx: &mut Context<Self>) {
         self.drafts_task = None;
+        // an earlier session could not save what was typed at its close: say where it went, once (the start's read and
+        // the retry's both come here)
+        let copies = self.drafts.take_recovered_copies();
+        if !copies.is_empty() {
+            self.operations
+                .update(cx, |tracker, cx| tracker.show_notice(Some(recovered_copies(&copies).into()), Vec::new(), cx));
+        }
         // The checkout opened before the drafts file was read: show its draft unless the user has typed already.
         if let Some(key) = self.draft_key.clone()
             && self.message.is_empty()
@@ -975,6 +1010,27 @@ impl ComposerViewModel {
 }
 
 /// C#: `ComposerViewModel.Empty`.
+/// The notice that the saved messages cannot be read and that what is typed is not saved (also after a panic).
+fn not_saved(reason: &str) -> OperationError {
+    OperationError::from_text(
+        &format!(
+            "The saved commit messages could not be read ({reason}). Messages you type are not saved until they can be \
+             read again. If the app closes before then, they may be lost: copy anything you want to keep."
+        ),
+        Some("Reading the saved commit messages"),
+    )
+}
+
+/// The notice for the copies of commit messages that the last session saved beside the drafts file.
+fn recovered_copies(copies: &[std::path::PathBuf]) -> String {
+    let names: Vec<String> = copies.iter().map(|path| path.display().to_string()).collect();
+    format!(
+        "Commit messages typed when the app last closed could not be saved in the usual place. They are in {}. To get \
+         a message back, open that file in a text editor and copy it; the file stays until you delete it.",
+        names.join(", ")
+    )
+}
+
 fn empty_author() -> ConfiguredGitAuthor {
     ConfiguredGitAuthor::new(GitIdentity::new("", ""), None, None)
 }

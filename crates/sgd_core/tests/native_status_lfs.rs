@@ -221,14 +221,26 @@ fn quoted_patterns_notes_and_negations_in_attribute_files_are_read_as_git_reads_
     assert_eq!(got.changes.len(), 3, "{got:?}");
 }
 
+/// Sets a file's modification time to `seconds` ago.
+fn age(path: &std::path::Path, seconds: u64) {
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+    std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(when).unwrap();
+}
+
 /// `attr.tree` names a tree Git reads attributes from: the status keeps its rows, and the files that would have to be
 /// converted to be compared say why they are not read.
+///
+/// The files are written ten seconds before the commit, so that the index the commit writes is newer than they are:
+/// an unchanged file is then clean by its stat alone and is not read. (A file written in the same clock tick as the
+/// index is "racily clean" and has to be read; see the next test. This test used to depend on the clock.)
 #[test]
 fn attr_tree_refuses_the_files_that_need_conversion_only() {
     let sandbox = Sandbox::new("g2_lfs_attr_tree");
     let path = sandbox.init("repo");
     sandbox.write(&path, "a.txt", "one\n");
     sandbox.write(&path, "b.txt", "two\n");
+    age(&path.join("a.txt"), 10);
+    age(&path.join("b.txt"), 10);
     sandbox.commit(&path, "base");
     run(&path, &["config", "attr.tree", "HEAD"]);
     std::thread::sleep(std::time::Duration::from_millis(60));
@@ -243,6 +255,31 @@ fn attr_tree_refuses_the_files_that_need_conversion_only() {
     assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["a.txt"], "{status:?}");
     assert!(status.unread[0].reason.contains("attr.tree"), "{status:?}");
     assert!(status.changes.iter().any(|c| c.path == "c.txt" && c.is_untracked), "{status:?}");
+    assert!(built_in.cli_attempts().is_empty());
+}
+
+/// A file written in the same clock tick as the index is racily clean: its stat equals the index's, but the stat cannot
+/// prove it unchanged, so it has to be read, and under `attr.tree` it cannot be. It is reported as unread, never as
+/// clean. The index file is aged here so that every entry is racy, whatever the clock did.
+#[test]
+fn a_racily_clean_file_is_unread_under_attr_tree_never_clean() {
+    let sandbox = Sandbox::new("g2_lfs_attr_tree_racy");
+    let path = sandbox.init("repo");
+    sandbox.write(&path, "a.txt", "one\n");
+    sandbox.write(&path, "b.txt", "two\n");
+    sandbox.commit(&path, "base");
+    run(&path, &["config", "attr.tree", "HEAD"]);
+    // the index is older than the files it records: every entry is racy
+    age(&path.join(".git").join("index"), 60);
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("a status, not a refusal");
+    assert!(status.refused.is_none(), "{status:?}");
+    let mut unread: Vec<&str> = status.unread.iter().map(|u| u.path.as_str()).collect();
+    unread.sort();
+    assert_eq!(unread, ["a.txt", "b.txt"], "{status:?}");
+    assert!(status.changes.is_empty(), "a racy file is not shown as changed: {status:?}");
+    assert!(status.unread.iter().all(|u| u.reason.contains("attr.tree")), "{status:?}");
     assert!(built_in.cli_attempts().is_empty());
 }
 

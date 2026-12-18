@@ -83,6 +83,7 @@ fn worktree(path: &str, branch: &str) -> Worktree {
         lock_reason: None,
         is_prunable: false,
         prune_reason: None,
+        removal_pending: false,
     }
 }
 

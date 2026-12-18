@@ -30,6 +30,10 @@ pub struct Worktree {
     pub lock_reason: Option<String>,
     pub is_prunable: bool,
     pub prune_reason: Option<String>,
+    /// The folder is gone because a removal by this engine stopped after it deleted it: the registration holds that
+    /// removal's marker, still matching its HEAD and index. Read where the worktrees are listed (on a worker); a
+    /// Missing row gets "Delete" only then, and it finishes the removal.
+    pub removal_pending: bool,
 }
 
 impl Worktree {

@@ -16,8 +16,14 @@ fn native() -> Git {
 
 fn describe(status: &RepositoryStatus) -> String {
     let mut text = format!(
-        "{:?}|{:?}|{:?}|{}|{}|{:?}",
-        status.head, status.branch, status.upstream, status.ahead, status.behind, status.operation
+        "{:?}|{:?}|{:?}|{}|{}|{:?}|{}",
+        status.head,
+        status.branch,
+        status.upstream,
+        status.ahead,
+        status.behind,
+        status.operation,
+        status.submodule_content
     );
     for change in &status.changes {
         text.push_str(&format!("\n{change:?}"));
@@ -42,7 +48,7 @@ fn attempt(directory: &Path, args: &[&str]) -> bool {
 fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
     let oracle = common::git();
     let location = oracle.open(checkout).expect("open (oracle)");
-    let want = oracle.status_recursive(&location).expect("git status");
+    let want = oracle.status_command(&location).expect("git status");
     let built_in = native();
     let location = built_in.open(checkout).expect("open");
     let got =

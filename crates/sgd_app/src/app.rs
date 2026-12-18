@@ -8,46 +8,18 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{
-    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, WindowBounds, WindowOptions, font, px, size,
-};
+use gpui::{App, AppContext as _, Bounds, QuitMode, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
 use sgd_workspace::platform::{OsInfo, PackagedApp, ThemeChanged, ThemeService, ToolDiscovery};
 use sgd_workspace::settings::{ReleaseVersion, SettingsLocation, SettingsStore};
 use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
 use sgd_workspace::workflow::StartupRead;
-use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
 
 use crate::assets::{self, Assets};
 use crate::dialogs::DialogPlatform;
 use crate::palette::Palette;
 use crate::platform::{UreqFetcher, create_platform_services};
 use crate::workspace::Workspace;
-
-/// Fonts and sizes for Zed's `ui` components (their typography asks the theme for them); the shell itself does not
-/// use `ui`, but a pane or later work that does would panic without this.
-struct AppFonts {
-    ui: Font,
-    buffer: Font,
-}
-
-impl ThemeSettingsProvider for AppFonts {
-    fn ui_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
-        &self.ui
-    }
-    fn buffer_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
-        &self.buffer
-    }
-    fn ui_font_size(&self, _cx: &App) -> Pixels {
-        px(13.)
-    }
-    fn buffer_font_size(&self, _cx: &App) -> Pixels {
-        px(12.)
-    }
-    fn ui_density(&self, _cx: &App) -> UiDensity {
-        UiDensity::Default
-    }
-}
 
 const MIN_SIZE: (f32, f32) = (1040., 608.);
 
@@ -143,15 +115,10 @@ impl log::Log for FileLog {
     fn flush(&self) {}
 }
 
-/// What every start sets up before a window opens: the embedded fonts, the theme and its font provider, the colours
-/// and the key bindings. The headless renders (`selfcheck::shots`) call it too.
+/// What every start sets up before a window opens: the embedded fonts, the colours and the key bindings. The headless
+/// renders (`selfcheck::shots`) call it too.
 pub fn init_globals(cx: &mut App) {
     assets::register_fonts(cx);
-    theme::init(LoadThemes::JustBase, cx);
-    theme::set_theme_settings_provider(
-        Box::new(AppFonts { ui: font(assets::UI_FONT), buffer: font(assets::MONO_FONT) }),
-        cx,
-    );
     let dark = theme_override().unwrap_or_else(|| crate::platform::theme_service::is_dark(cx.window_appearance()));
     cx.set_global(palette(dark));
     crate::text_input::bind_keys(cx);

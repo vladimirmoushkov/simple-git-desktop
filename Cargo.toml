@@ -1,10 +1,8 @@
-# Simple Git Desktop on GPUI: proof of concept (read-only), measured against the Avalonia app.
+# Simple Git Desktop 1.0, the Rust and GPUI edition (docs/RUST.md).
 #
-# Pins: GPUI and Zed's crates move together. ZED_REV is a Zed commit whose own Cargo.toml pins GPUI at GPUI_REV, so
-# the build holds exactly one GPUI (`cargo tree -i gpui` shows one source). Zed's `[patch.crates-io]` is copied below
-# because Cargo applies only the root workspace's patches. Cargo.lock was seeded from Zed's lockfile at ZED_REV.
-#   GPUI_REV = 72729192efec27c9f1072f5fba3c272dc38ee2fa
-#   ZED_REV  = 1ca4abb38f24eff690db1e896ed4df6d9ffd041d (2026-12-09)
+# GPUI is the only UI dependency: the GPUI 0.3.0 release from crates.io (github.com/zed-industries/gpui, tag v0.3.0).
+# The app draws its own controls (crates/sgd_app/src/controls) and no longer uses Zed's `ui`, `theme`, `icons` or `menu`
+# crates, so moving GPUI is our own decision. Cargo.lock was first seeded from Zed's lockfile (2026-12-09).
 
 [workspace]
 resolver = "3"
@@ -22,13 +20,8 @@ sgd_model = { path = "crates/sgd_model" }
 sgd_trace = { path = "crates/sgd_trace" }
 sgd_workspace = { path = "crates/sgd_workspace" }
 
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", features = ["font-kit", "wayland", "x11"] }
-
-ui = { git = "https://github.com/zed-industries/zed", rev = "1ca4abb38f24eff690db1e896ed4df6d9ffd041d" }
-theme = { git = "https://github.com/zed-industries/zed", rev = "1ca4abb38f24eff690db1e896ed4df6d9ffd041d" }
-icons = { git = "https://github.com/zed-industries/zed", rev = "1ca4abb38f24eff690db1e896ed4df6d9ffd041d" }
-menu = { git = "https://github.com/zed-industries/zed", rev = "1ca4abb38f24eff690db1e896ed4df6d9ffd041d" }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
 
 tree-sitter = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
 tree-sitter-c = "0.24"
@@ -116,7 +109,6 @@ tree-sitter-embedded-template = "0.25"
 tree-sitter-elisp = "1.7"
 
 anyhow = "1"
-# Zed's `ui` uses `chrono::Local`, which needs `clock`; Zed's workspace enables it elsewhere.
 chrono = { version = "0.4", features = ["clock"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -134,10 +126,13 @@ libgit2-sys = { path = "third_party/libgit2-sys" }
 # git2 0.21.0 as published, with changes so that text from a server that is not UTF-8 no longer panics in a callback
 # (third_party/git2/PATCHED.md). Cargo applies only the root workspace's patches.
 git2 = { path = "third_party/git2" }
-# Copied from Zed's Cargo.toml at ZED_REV (livekit, libwebrtc, webrtc-sys, notify and crash-context left out: not used here).
+# The grammar crates' `tree-sitter-language` from the tree-sitter revision above.
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
-async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
-windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
+# GPUI 0.3.0's README, "Optional Dependency Patches": fixes GPUI cannot apply itself (Cargo ignores a dependency's
+# patches). Linux: idle callbacks are limited to about 10 ms per event-loop dispatch, so a flood of them cannot starve
+# input and display events (not in any calloop release); an EGL call that fails while eglGetError reports EGL_SUCCESS
+# (some drivers) returns an error instead of panicking. Its `windows-capture` patch is only for the `screen-capture`
+# feature, which the app does not use.
 calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
 
@@ -149,9 +144,8 @@ codegen-units = 16
 debug = "limited"
 
 [profile.dev.package]
-gpui_macros = { opt-level = 3 }
-derive_refineable = { opt-level = 3 }
-ui_macros = { opt-level = 3 }
+gpui-macros = { opt-level = 3 }
+gpui_derive_refineable = { opt-level = 3 }
 quote = { opt-level = 3 }
 syn = { opt-level = 3 }
 proc-macro2 = { opt-level = 3 }

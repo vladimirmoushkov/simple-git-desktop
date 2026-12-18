@@ -59,6 +59,10 @@ impl FileItem {
     /// The row's tooltip adds what the caption means.
     pub const CHANGED_INSIDE_TOOLTIP: &'static str =
         "The submodule has modified or untracked files in its own checkout.";
+    /// `inside_count` of a submodule whose changes inside could not be read.
+    pub const INSIDE_UNKNOWN: i32 = -1;
+    /// What the tooltip says then: nothing is claimed about the files.
+    pub const INSIDE_UNKNOWN_TOOLTIP: &'static str = "It is not known whether the submodule has modified or untracked files in its own checkout: reading them failed.";
 
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -288,7 +292,11 @@ fn submodule_tooltip(change: &Change, staged: bool, inside_count: Option<i32>) -
     let inside = if !change.changed_inside {
         String::new()
     } else {
-        let mut text = FileItem::CHANGED_INSIDE_TOOLTIP.to_string();
+        let mut text = if inside_count == Some(FileItem::INSIDE_UNKNOWN) {
+            FileItem::INSIDE_UNKNOWN_TOOLTIP.to_string()
+        } else {
+            FileItem::CHANGED_INSIDE_TOOLTIP.to_string()
+        };
         if let Some(count) = inside_count.filter(|count| *count > 0) {
             text.push_str(&format!(" ({} change{})", super::group(count as usize), if count == 1 { "" } else { "s" }));
         }

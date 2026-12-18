@@ -290,7 +290,10 @@ fn w7_a_large_unchanged_file_is_recognised_and_a_changed_one_is_not() {
     assert!(git && ours);
     let (git, ours) = switch_both("W7 large unchanged, back", &pair, "main");
     assert!(git && ours);
-    // the same size, one byte different on the disk, the date put back: the content decides
+    // the same size, one byte different on the disk, the date put back. Whether the stat is trusted depends on the
+    // second the file was written and the second the index was (an entry is "racily clean" when the index is not
+    // newer): a matter of the wall clock that differs between the two copies under load. So the index's own time is
+    // set for both copies, and each answer is certain.
     for dir in [&pair.git, &pair.native] {
         let file = dir.join("big.bin");
         let times = std::fs::metadata(&file).unwrap().modified().unwrap();
@@ -300,7 +303,20 @@ fn w7_a_large_unchanged_file_is_recognised_and_a_changed_one_is_not() {
         std::fs::write(&file, bytes).unwrap();
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(times).unwrap();
     }
-    let (git, ours) = switch_both("W7 large edited", &pair, "t");
+    let index_at = |seconds: u64| {
+        pair.both(|d| {
+            let file = std::fs::metadata(d.join("big.bin")).unwrap().modified().unwrap();
+            let index = std::fs::File::options().write(true).open(git_dir(d).join("index")).unwrap();
+            index.set_modified(file + std::time::Duration::from_secs(seconds)).unwrap();
+        });
+    };
+    // the index is no newer than the file: racily clean, so the content decides, and it differs: both refuse
+    index_at(0);
+    let (git, ours) = switch_both("W7 large edited, racy", &pair, "t");
+    assert!(!git && !ours, "git {git}, ours {ours}: the content decides, and it differs");
+    // the index is newer by seconds: both trust the stat, which says unchanged
+    index_at(10);
+    let (git, ours) = switch_both("W7 large edited, not racy", &pair, "t");
     assert_eq!(git, ours, "git {git}, ours {ours}");
 }
 

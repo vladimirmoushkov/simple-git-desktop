@@ -310,8 +310,8 @@ disposable repository (private desktop on Windows, Xvfb on Linux, the desktop of
 `end` in the trace. Before that start, the scripts run `--selfcheck --area all` from the packaged executable (the view
 tests' own steps, on GPUI's test platform with real Git: no window, temporary settings, a private Git configuration; see
 docs/RUST.md, "Headless self-checks and renders") and, on Windows and macOS, `--shots --area shell` (PNG files of
-windows that are never shown; a missing PNG fails the step). On Linux the render is skipped with a note: GPUI at its
-pin cannot read a Linux window back as an image. `-WithSelfCheck` / `--with-selfcheck` are accepted and do nothing
+windows that are never shown; a missing PNG fails the step). On Linux the render is skipped with a note: GPUI 0.3.0
+cannot read a Linux window back as an image. `-WithSelfCheck` / `--with-selfcheck` are accepted and do nothing
 (the self-check always runs; `--quick` on Linux skips it). The release workflow (`release-smoke.yml`) runs these
 steps on a published Rust release (see "Publishing a release").
 

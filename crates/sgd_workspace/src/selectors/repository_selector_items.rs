@@ -126,7 +126,9 @@ impl WorktreeItem {
             tags.push("Missing".to_string());
         }
         item.tags = tags;
-        item.tooltip = Some(if tree.is_prunable {
+        item.tooltip = Some(if tree.is_prunable && tree.removal_pending {
+            "A removal of this worktree stopped partway; Delete finishes it.".to_string()
+        } else if tree.is_prunable {
             format!("Missing: {}", tree.prune_reason.clone().unwrap_or_else(|| path.clone()))
         } else if let (true, Some(reason)) = (tree.is_locked, tree.lock_reason.as_deref().filter(|r| !r.is_empty())) {
             format!("Locked: {reason}\n{path}")

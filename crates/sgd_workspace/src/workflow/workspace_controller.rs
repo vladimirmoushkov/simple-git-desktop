@@ -879,6 +879,7 @@ impl WorkspaceController {
                 &session.status,
                 inside,
                 scan.inside_counts_for(&session.location),
+                scan.unknown_inside_for(&session.location),
             );
         }
     }

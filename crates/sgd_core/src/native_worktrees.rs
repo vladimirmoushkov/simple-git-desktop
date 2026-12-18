@@ -43,7 +43,7 @@ fn io_fatal(error: &std::io::Error) -> anyhow::Error {
 }
 
 /// The folder as Git writes it into its own files: resolved, `/` as the separator, no verbatim prefix.
-fn real_text(path: &Path) -> String {
+pub(crate) fn real_text(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| resolve_existing_prefix(path));
     let text = resolved.to_string_lossy().into_owned();
     let text = match text.strip_prefix(r"\\?\UNC\") {
@@ -71,20 +71,20 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
     full
 }
 
-fn same_place(left: &str, right: &str, ignorecase: bool) -> bool {
+pub(crate) fn same_place(left: &str, right: &str, ignorecase: bool) -> bool {
     if ignorecase { left.to_lowercase() == right.to_lowercase() } else { left == right }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // the repository's side
 
-struct Context {
-    repo: Repository,
-    common: PathBuf,
-    ignorecase: bool,
+pub(crate) struct Context {
+    pub(crate) repo: Repository,
+    pub(crate) common: PathBuf,
+    pub(crate) ignorecase: bool,
 }
 
-fn context(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<Context> {
+pub(crate) fn context(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<Context> {
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(operation, reason.reason().to_string()));
     }
@@ -100,13 +100,13 @@ fn context(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<
 }
 
 /// One registered worktree: its admin folder, the folder it says it is at, and whether it is the main one.
-struct Registered {
-    admin: PathBuf,
-    path: String,
-    main: bool,
+pub(crate) struct Registered {
+    pub(crate) admin: PathBuf,
+    pub(crate) path: String,
+    pub(crate) main: bool,
 }
 
-fn registered(ctx: &Context) -> Vec<Registered> {
+pub(crate) fn registered(ctx: &Context) -> Vec<Registered> {
     let main_path = ctx.common.parent().map(real_text).unwrap_or_default();
     let mut found = vec![Registered { admin: ctx.common.clone(), path: main_path, main: true }];
     if let Ok(entries) = std::fs::read_dir(ctx.common.join("worktrees")) {
@@ -122,14 +122,25 @@ fn registered(ctx: &Context) -> Vec<Registered> {
     found
 }
 
-fn find<'a>(ctx: &Context, all: &'a [Registered], arg: &str) -> Option<&'a Registered> {
+pub(crate) fn find<'a>(ctx: &Context, all: &'a [Registered], arg: &str) -> Option<&'a Registered> {
     let wanted = real_text(Path::new(arg));
     all.iter().find(|r| same_place(&real_text(Path::new(&r.path)), &wanted, ctx.ignorecase))
 }
 
-fn lock_reason(admin: &Path) -> Option<String> {
-    let bytes = std::fs::read(admin.join("locked")).ok()?;
-    Some(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string())
+/// Why the worktree is locked: `None` when it is not (the `locked` file is not there). A file that is there and cannot
+/// be read is not "not locked": Git dies there (`failed to read '…/locked'`), and so does this.
+pub(crate) fn lock_reason(admin: &Path) -> Result<Option<String>> {
+    let file = admin.join("locked");
+    match std::fs::read(&file) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            let id = admin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let in_git = admin.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == ".git");
+            let shown = if in_git { format!(".git/worktrees/{id}/locked") } else { real_text(&file) };
+            Err(git_error(format!("fatal: failed to read '{shown}': {}", clean_os(&error)), 128))
+        }
+    }
 }
 
 /// Git's `check_candidate_path`, after "already exists": `path` is the folder of a registered worktree (whose folder is
@@ -139,7 +150,7 @@ fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command
     if known.main {
         return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
     }
-    Err(match lock_reason(&known.admin) {
+    Err(match lock_reason(&known.admin)? {
         Some(_) => git_error(
             format!(
                 "fatal: '{path_text}' is a missing but locked worktree;\nuse '{command} -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear"
@@ -176,7 +187,7 @@ pub(crate) fn lock(git: &Git, location: &RepositoryLocation, worktree: &Worktree
     if found.main {
         return Err(git_error("fatal: The main working tree cannot be locked or unlocked", 128));
     }
-    if let Some(existing) = lock_reason(&found.admin) {
+    if let Some(existing) = lock_reason(&found.admin)? {
         return Err(lock_error_text("is already locked", &arg, &existing));
     }
     let content = reason.map(|r| format!("{r}\n")).unwrap_or_default();
@@ -193,7 +204,7 @@ pub(crate) fn unlock(git: &Git, location: &RepositoryLocation, worktree: &Worktr
     if found.main {
         return Err(git_error("fatal: The main working tree cannot be locked or unlocked", 128));
     }
-    if lock_reason(&found.admin).is_none() {
+    if lock_reason(&found.admin)?.is_none() {
         return Err(git_error(format!("fatal: '{arg}' is not locked"), 128));
     }
     std::fs::remove_file(found.admin.join("locked")).map_err(|e| io_fatal(&e))
@@ -247,7 +258,7 @@ pub(crate) fn relocate(
             128,
         ));
     }
-    if let Some(reason) = lock_reason(&found.admin) {
+    if let Some(reason) = lock_reason(&found.admin)? {
         let tail = if reason.is_empty() {
             "cannot move a locked working tree;\nuse 'move -f -f' to override or unlock first".to_string()
         } else {
@@ -283,7 +294,7 @@ pub(crate) fn relocate(
     Ok(())
 }
 
-fn clean_os(error: &std::io::Error) -> String {
+pub(crate) fn clean_os(error: &std::io::Error) -> String {
     let text = error.to_string();
     // "No such file or directory (os error 2)" -> Git's strerror text
     text.split(" (os error").next().unwrap_or(&text).to_string()
@@ -294,7 +305,7 @@ fn clean_os(error: &std::io::Error) -> String {
 /// Git looks at `<admin>/modules` first (the Git directories of the submodules, kept after a deinitialisation too), then
 /// at the index. An index that is there but that this engine cannot read does not say "no submodules": the move is
 /// refused, with nothing changed. No index at all has none.
-fn refuse_submodules(admin: &Path, folder: &Path, operation: &str) -> Result<()> {
+pub(crate) fn refuse_submodules(admin: &Path, folder: &Path, operation: &str) -> Result<()> {
     const MESSAGE: &str = "fatal: working trees containing submodules cannot be moved or removed";
     if admin.join("modules").is_dir() {
         return Err(git_error(MESSAGE, 128));
@@ -387,13 +398,18 @@ struct Journal {
     config_section_of: Option<String>,
     /// The config file as it was before the branch's settings were set.
     config_before: Option<String>,
+    /// The config file right after our settings were set: when an undo finds the file still so, nobody else touched it.
+    config_after: Option<String>,
     /// The settings this call wrote (`remote`, `merge`, and their values): all that an undo may take out of a file
     /// somebody else has changed since.
     config_set: Vec<(String, String)>,
 }
 
 impl Journal {
-    fn undo(&mut self, ctx: &Context, common_config: &Path) {
+    /// Takes back what this call made. Returns what it could not take back because somebody else changed it since
+    /// (named for the error that is shown).
+    fn undo(&mut self, ctx: &Context, common_config: &Path) -> Vec<String> {
+        let mut notes = Vec::new();
         if let Some(root) = self.emptied.take()
             && let Ok(entries) = std::fs::read_dir(&root)
         {
@@ -419,15 +435,18 @@ impl Journal {
         }
         if let Some(name) = self.config_section_of.take() {
             let before = self.config_before.take();
+            let after = self.config_after.take();
+            let ours: Vec<(&str, &str)> =
+                self.config_set.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
             let _ = crate::native_write::config_text::edit_config(
                 common_config.parent().unwrap_or(common_config),
                 ADD,
-                |text| {
-                    let ours: Vec<(&str, &str)> =
-                        self.config_set.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
-                    crate::native_write::config_text::restore_branch_sections(text, &before, &name, &ours)
-                },
+                |text| crate::native_write::config_text::restore_branch_sections(text, &before, &after, &name, &ours),
             );
+            // a value of ours that somebody else changed was kept: say so
+            if let Ok(now) = std::fs::read_to_string(common_config) {
+                notes.extend(crate::native_write::config_text::changed_by_others(&now, &name, &ours));
+            }
         }
         if let Some((full, id)) = self.branch.take() {
             if ctx.repo.find_reference(&full).ok().and_then(|r| r.target()) == Some(id) {
@@ -444,6 +463,15 @@ impl Journal {
                 at = folder.parent().map(Path::to_path_buf);
             }
         }
+        notes
+    }
+}
+
+/// `error` with a sentence added to what is shown (a Git-worded error keeps its exit code).
+fn with_note(error: anyhow::Error, note: &str) -> anyhow::Error {
+    match error.downcast_ref::<crate::GitError>() {
+        Some(git) => git_error(format!("{}\n\n{note}", git.message), git.exit_code),
+        None => error.context(note.to_string()),
     }
 }
 
@@ -708,8 +736,15 @@ pub(crate) fn add(
     let (admin, work) = match outcome {
         Ok(done) => done,
         Err(error) => {
-            journal.undo(&ctx, &common_config);
-            return Err(error);
+            let notes = journal.undo(&ctx, &common_config);
+            return Err(if notes.is_empty() {
+                error
+            } else {
+                with_note(
+                    error,
+                    &format!("Left in the configuration, because another program changed it: {}.", notes.join("; ")),
+                )
+            });
         }
     };
     // post-checkout, in the new folder, as Git runs it
@@ -756,7 +791,7 @@ fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change]) -> Resul
         }
     }
     let index = git2::Index::new().map_err(|e| crate::native_write::fatal(&e))?;
-    guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
+    crate::native_write::guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
 }
 
 /// `branch.autoSetupMerge`: what the new branch follows when it starts at a remote-tracking branch.
@@ -926,6 +961,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
             journal.config_set = vec![("remote".into(), remote.to_string()), ("merge".into(), merge.to_string())];
             config.set_str(&format!("branch.{branch}.remote"), remote).map_err(|e| crate::native_write::fatal(&e))?;
             config.set_str(&format!("branch.{branch}.merge"), merge).map_err(|e| crate::native_write::fatal(&e))?;
+            journal.config_after = std::fs::read_to_string(ctx.common.join("config")).ok();
         }
     }
     cancel.check()?;

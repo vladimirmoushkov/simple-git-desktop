@@ -317,9 +317,9 @@ struct Side {
     /// path, (old mode, new mode)
     modified: BTreeMap<Vec<u8>, (u32, u32)>,
     typechanged: BTreeSet<Vec<u8>>,
-    /// The modified paths whose old or new blob has a NUL byte (libgit2 does not merge a binary file whose mode and
-    /// content were changed on different sides).
-    binary: BTreeSet<Vec<u8>>,
+    /// The old and new blob of each modified path (read only for a path whose mode changed, to see if it is binary:
+    /// libgit2 does not merge a binary file whose mode and content both changed as Git does).
+    blobs: BTreeMap<Vec<u8>, (Oid, Oid)>,
     /// (old, new) pairs that Git or libgit2 may see as a rename: identical blobs, or a score of 35 percent or more
     /// by Git's own measure, or a pair libgit2 finds at 30 percent
     renames: Vec<(Vec<u8>, Vec<u8>)>,
@@ -397,7 +397,7 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
         deleted: BTreeMap::new(),
         modified: BTreeMap::new(),
         typechanged: BTreeSet::new(),
-        binary: BTreeSet::new(),
+        blobs: BTreeMap::new(),
         renames: Vec::new(),
         ambiguous: false,
         firm: BTreeSet::new(),
@@ -417,11 +417,7 @@ fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Res
                 out.typechanged.insert(new);
             }
             _ => {
-                let has_nul = |id: Oid| repo.find_blob(id).is_ok_and(|blob| blob.content().contains(&0));
-                // the other side's edit of a file whose mode changed may be a binary one: every edit is looked at
-                if has_nul(delta.old_file().id()) || has_nul(delta.new_file().id()) {
-                    out.binary.insert(new.clone());
-                }
+                out.blobs.insert(new.clone(), (delta.old_file().id(), delta.new_file().id()));
                 out.modified.insert(new, (old_mode, new_mode));
             }
         }
@@ -645,7 +641,18 @@ fn refuse_renormalized_changes(
 ///
 /// Answers the renames that met an edit of their source (`(source, destination)`), which are merged, but whose conflicts
 /// are laid out by Git at the destination: [`relocate_conflicts`] does that after the merge.
-fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::result::Result<RenamePairs, Refusal> {
+fn refuse_known_differences(
+    repo: &Repository,
+    mine: &Side,
+    theirs: &Side,
+    skip: &[&str],
+) -> std::result::Result<RenamePairs, Refusal> {
+    // whether either blob of a modified path has a NUL byte
+    let binary = |side: &Side, path: &[u8]| {
+        side.blobs.get(path).is_some_and(|(old, new)| {
+            [old, new].iter().any(|id| repo.find_blob(**id).is_ok_and(|blob| blob.content().contains(&0)))
+        })
+    };
     let mut lifted: RenamePairs = Vec::new();
     if mine.ambiguous || theirs.ambiguous {
         gate!(skip, "similar files", "a file could be the rename of more than one other file");
@@ -737,7 +744,7 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
         for (path, (old, new)) in &a.modified {
             if old != new
                 && (b.renames.iter().any(|(src, dst)| src == path || dst == path)
-                    || (touched(b, path) && (a.binary.contains(path) || b.binary.contains(path))))
+                    || (touched(b, path) && (binary(a, path) || binary(b, path))))
             {
                 gate!(
                     skip,
@@ -770,10 +777,11 @@ fn renamed_alike(a: &Side, b: &Side, src: &[u8], dst: &[u8]) -> bool {
         return false;
     }
     if dst == other.as_slice() {
-        // one place: libgit2 does not merge the content when both sides edited the file as they moved it
+        // one place: only when neither side changed the file as it moved it. With one edit libgit2 agrees with Git while
+        // the edit is a small part of the file (one line in eight), and does not take the two for one move when it is
+        // a large part (one line in four); with two edits it does not merge them
         let id = |side: &Side| side.added.get(dst).map(|(_, id)| *id);
-        let was = a.deleted.get(src).map(|(_, id)| *id);
-        return id(a) == id(b) || id(a) == was || id(b) == was;
+        return id(a) == id(b);
     }
     let exact = |side: &Side, to: &[u8]| matches!((side.deleted.get(src), side.added.get(to)), (Some((_, was)), Some((_, now))) if was == now);
     exact(a, dst) && exact(b, other) && !touched(b, dst) && !touched(a, other)
@@ -913,7 +921,19 @@ fn entries_of(index: &Index) -> Vec<MergedEntry> {
 
 /// Merges `theirs` into `ours` in memory. The outer error is a failure of the repository; the inner one is a refusal.
 pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_without(repo, ours, theirs, &[])
+    compute_inner(repo, None, ours, theirs, &[])
+}
+
+/// [`compute`] with the merge base given instead of found (`git merge-tree --write-tree --merge-base=<base>`): the same
+/// rules and the same refusals. A cherry-pick merges with the picked commit's parent as the base, a stash apply with
+/// the stash's first parent.
+pub fn compute_with_base(
+    repo: &Repository,
+    base: Oid,
+    ours: Oid,
+    theirs: Oid,
+) -> Result<std::result::Result<Computed, Refusal>> {
+    compute_inner(repo, Some(base), ours, theirs, &[])
 }
 
 /// [`compute`] without the rules named in `skip`: for measuring, in the generated comparison, what each rule costs and
@@ -925,9 +945,22 @@ pub fn compute_without(
     theirs: Oid,
     skip: &[&str],
 ) -> Result<std::result::Result<Computed, Refusal>> {
+    compute_inner(repo, None, ours, theirs, skip)
+}
+
+fn compute_inner(
+    repo: &Repository,
+    given_base: Option<Oid>,
+    ours: Oid,
+    theirs: Oid,
+    skip: &[&str],
+) -> Result<std::result::Result<Computed, Refusal>> {
     let our_commit = repo.find_commit(ours)?;
     let their_commit = repo.find_commit(theirs)?;
-    let bases: Vec<Oid> = repo.merge_bases(ours, theirs).map(|b| b.iter().copied().collect()).unwrap_or_default();
+    let bases: Vec<Oid> = match given_base {
+        Some(base) => vec![base],
+        None => repo.merge_bases(ours, theirs).map(|b| b.iter().copied().collect()).unwrap_or_default(),
+    };
     if bases.is_empty() {
         return Ok(refuse("unrelated", "the two histories have no commit in common"));
     }
@@ -1006,7 +1039,7 @@ pub fn compute_without(
         {
             return Ok(Err(refusal));
         }
-        match refuse_known_differences(&mine, &theirs_side, skip) {
+        match refuse_known_differences(repo, &mine, &theirs_side, skip) {
             Ok(found) => lifted = found,
             Err(refusal) => return Ok(Err(refusal)),
         }
@@ -1055,7 +1088,11 @@ pub fn compute_without(
 
     let mut options = MergeOptions::new();
     options.find_renames(detect_renames).rename_threshold(50);
-    let mut index = repo.merge_commits(&our_commit, &their_commit, Some(&options))?;
+    let mut index = match given_base {
+        // the base is the caller's, not the history's: merge the trees as they are
+        Some(_) => repo.merge_trees(&base_tree, &our_tree, &their_tree, Some(&options))?,
+        None => repo.merge_commits(&our_commit, &their_commit, Some(&options))?,
+    };
     if !lifted.is_empty()
         && (index.has_conflicts() || lifted.iter().any(|l| l.2))
         && !relocate_conflicts(&mut index, &lifted)

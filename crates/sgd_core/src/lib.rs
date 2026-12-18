@@ -35,6 +35,7 @@ mod native_remote_config;
 mod native_renames;
 mod native_stale;
 mod native_stash;
+mod native_worktree_remove;
 mod native_worktrees;
 pub mod native_write;
 mod network;

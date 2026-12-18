@@ -203,7 +203,7 @@ fn a_path_longer_than_the_old_limit_is_removed() {
     put(&p.work, &rel, "x");
     let top = deep[0].to_string();
     assert!(p.work.join(&rel).to_string_lossy().len() > 400);
-    let out = remove_untracked(&p.work, &[top.clone()]);
+    let out = remove_untracked(&p.work, std::slice::from_ref(&top));
     assert_eq!(out.removed, vec![top], "{:?}", out.notices);
     assert!(!p.work.join(&part).exists());
 }

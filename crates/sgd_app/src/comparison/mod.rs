@@ -32,7 +32,6 @@ use sgd_model::Status;
 use sgd_workspace::commands::history_commands;
 use sgd_workspace::settings::{SettingsChanged, SettingsStore};
 use sgd_workspace::workflow::{ComparisonEvent as WorkflowEvent, ComparisonWorkflow, LineStaging};
-use ui::Tooltip;
 
 pub use self::view::ViewProbe;
 use self::view::{DiffEvent, DiffView};
@@ -750,7 +749,7 @@ impl ComparisonPane {
                     .child(icons::icon(icon, if checked { palette.accent } else { palette.text_muted }, 15.0))
                     .relative()
                     .child(crate::kit::probe(format!("layout:{id}")))
-                    .tooltip(Tooltip::text(tip_text))
+                    .tooltip(tip(tip_text))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.pick_layout(layout, cx);
                     }))
@@ -771,7 +770,7 @@ impl ComparisonPane {
                     .child(icons::icon(icon, if checked { palette.accent } else { palette.text_muted }, 15.0))
                     .relative()
                     .child(crate::kit::probe(format!("toolbar:{id}")))
-                    .tooltip(Tooltip::text(tip_text))
+                    .tooltip(tip(tip_text))
             };
         // The change buttons are the commands' (tooltip with the gesture, name, help text); the pane decides whether
         // there is a change to go to.
@@ -913,7 +912,7 @@ impl ComparisonPane {
                     .child(icons::icon(icons::MORE, palette.text_muted, 15.0))
                     .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().size_full())
                     .child(crate::kit::probe("toolbar:more"))
-                    .when(!self.menu.read(cx).is_open(), |d| d.tooltip(Tooltip::text("More actions for this file")))
+                    .when(!self.menu.read(cx).is_open(), |d| d.tooltip(tip("More actions for this file")))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_more_menu(window, cx))),
             );
 

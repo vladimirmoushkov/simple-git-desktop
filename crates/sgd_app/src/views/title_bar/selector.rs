@@ -1,14 +1,18 @@
 //! The flyout of the repository, worktree and branch chips. Port of `Controls/SelectorPanel.axaml(.cs)` (`SelectorPanel`
 //! and `SelectorFlyout`) over `sgd_workspace::selectors::SelectorViewModel`: a filter field that has the focus (typing
 //! filters, Down and Up move the highlight, Page Down and Page Up eight rows, Enter accepts, Escape closes), rows with
-//! a title, a muted detail, tags and a secondary line, row actions on hover and on the highlighted row, labelled
-//! footer commands, and the empty, loading and error message.
+//! a title, a muted detail, tags and a secondary line, row actions on the highlighted row, labelled footer commands,
+//! and the empty, loading and error message.
 //!
 //! - Generic over the row type through `FlyoutRow` (what a row action runs on: `HeaderActions::run_row_action`).
 //! - Rows are fixed-height (35 px, 46 px with a second line) so the rows below one never move when its actions show,
 //!   and only the rows near the viewport are built (C#: the virtualized `ListBox`).
+//! - One active row: the pointer entering a row highlights it, as in a native menu, and the highlighted row is the one
+//!   whose actions show. Leaving it for its own buttons, the gaps, the filter or outside the flyout changes nothing,
+//!   so the buttons stay until the pointer enters another row, the keyboard moves the highlight or the flyout closes.
+//!   A keyboard move under a resting pointer keeps the keyboard's row (GPUI reports no hover after keyboard input).
 //! - Deviations: the title, detail and tags share a row by flex shrink (C#'s `ShrinkPanel` narrows the longest
-//!   first); hover does not move the highlight (it does not in C# either: hover has its own surface).
+//!   first); C# showed a hovered row's actions on a surface of its own, which vanished on the way to them.
 
 use std::sync::Arc;
 
@@ -72,6 +76,8 @@ impl FlyoutRow for BranchItem {
 pub const ROW_HEIGHT: f32 = 35.;
 /// A row with a second line (the path, where a branch is checked out).
 pub const TWO_LINE_ROW_HEIGHT: f32 = 46.;
+/// A row action button's square.
+const ACTION_SIZE: f32 = 22.;
 /// The most the flyout is high (C#: `MaxHeight` 420).
 pub const MAX_HEIGHT: f32 = 420.;
 /// How far past the viewport rows are built.
@@ -98,9 +104,8 @@ pub struct SelectorPanel<T: FlyoutRow> {
     focus: FocusHandle,
     /// The key of the row the list last scrolled to.
     revealed: Option<String>,
-    /// The row under the pointer: its action buttons show, and only then are they in the accessibility tree (C#: the
-    /// row-actions button is `IsVisible` on hover and highlight only).
-    hovered: Option<usize>,
+    /// The highlight moved to another row: the next frame scrolls it into view.
+    reveal_pending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -154,7 +159,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             scroll: ScrollHandle::new(),
             focus,
             revealed: None,
-            hovered: None,
+            reveal_pending: false,
             _subscriptions: subscriptions,
         };
         this.reveal_highlight(cx);
@@ -170,35 +175,16 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         &self.model
     }
 
-    /// Scrolls the highlighted row into view when the highlight moved to another row.
+    /// Asks the next frame to scroll the highlighted row into view when the highlight moved to another row. Only a
+    /// frame knows the list's height: it grows when the rows arrive behind the cached ones, and the last frame's
+    /// height once scrolled the current branch out of view at the top of a long list.
     fn reveal_highlight(&mut self, cx: &mut Context<Self>) {
-        let model = self.model.read(cx);
-        let key = model.highlighted().map(|item| base(item).key.clone());
+        let key = self.model.read(cx).highlighted().map(|item| base(item).key.clone());
         if key == self.revealed {
             return;
         }
         self.revealed = key;
-        let Some(index) = model.highlighted_index() else { return };
-        let (top, bottom) = {
-            let mut top = 0.;
-            for item in &model.visible()[..index] {
-                top += row_height(base(item));
-            }
-            (top, top + row_height(base(&model.visible()[index])))
-        };
-        let viewport = {
-            let height: f32 = self.scroll.bounds().size.height.into();
-            if height > 0. { height } else { MAX_HEIGHT - 80. }
-        };
-        let current = -f32::from(self.scroll.offset().y);
-        let target = if top < current {
-            top
-        } else if bottom > current + viewport {
-            bottom - viewport
-        } else {
-            return;
-        };
-        self.scroll.set_offset(point(px(0.), px(-target)));
+        self.reveal_pending = true;
     }
 
     fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
@@ -235,18 +221,22 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         let model = self.model.clone();
         let chosen = item.clone();
         let muted_title = !data.is_enabled;
-        // The buttons are laid out (so the row keeps its height and width) but known to a screen reader only while the
-        // row is highlighted or hovered.
-        let announced = highlighted || self.hovered == Some(position);
-        let actions: Vec<AnyElement> = registry
-            .map(|registry| self.row_actions(position, item, registry, announced, &palette, cx))
-            .unwrap_or_default();
+        // Only the highlighted row has its buttons (in the accessibility tree too). The other rows keep their room
+        // with empty boxes of the same size, so a row's text never moves when its buttons come, and nothing there
+        // catches the pointer: entering a row anywhere, its buttons' room included, highlights it.
+        let actions: Vec<AnyElement> = match registry {
+            Some(registry) if highlighted => self.row_actions(position, item, registry, &palette, cx),
+            Some(_) => {
+                data.actions.iter().map(|_| div().flex_none().size(px(ACTION_SIZE)).into_any_element()).collect()
+            }
+            None => Vec::new(),
+        };
         let has_actions = !actions.is_empty();
+        let entered = item.clone();
         let tooltip = data.tooltip.clone();
         let row = div()
             .id(("selector-row", position))
             .a11y(A11y::option(data.accessible_name(), position, count, highlighted))
-            .group("selector-row")
             .relative()
             .flex_none()
             .h(px(height))
@@ -261,20 +251,15 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             .items_center()
             .cursor_pointer()
             .when(highlighted, |d| d.bg(palette.row_selected_inactive))
-            .when(!highlighted, |d| d.hover(move |s| s.bg(palette.row_hover)))
-            .when_some(tooltip, |d, text| d.tooltip(tip(text)))
             .on_click(move |_, _, cx| SelectorViewModel::accept(&model, Some(chosen.clone()), cx))
+            // Entering highlights; leaving does nothing (the row stays active until another row is entered). The
+            // highlighted row's buttons occlude it, so moving onto them reports a leave, which must not hide them.
+            // The row is under the pointer already, so the list does not scroll to it (a row cut at an edge would
+            // otherwise move under a resting pointer).
             .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
-                let now = if *hover {
-                    Some(position)
-                } else if this.hovered == Some(position) {
-                    None
-                } else {
-                    this.hovered
-                };
-                if now != this.hovered {
-                    this.hovered = now;
-                    cx.notify();
+                if *hover {
+                    this.revealed = Some(base(&entered).key.clone());
+                    this.model.update(cx, |model, cx| model.set_highlighted(Some(&entered), cx));
                 }
             }))
             .when(highlighted, |d| {
@@ -292,12 +277,17 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             .child(probe(format!("selector:{}:row:{position}", self.kind)))
             .child(
                 div()
+                    .id(("selector-row-text", position))
                     .flex_1()
                     .min_w(px(0.))
+                    .h_full()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .justify_center()
+                    // The row's tooltip is on its text, not on the row: GPUI keeps a shown tooltip while the pointer is
+                    // inside its element, so on the row's buttons the row's tooltip would stay over them.
+                    .when_some(tooltip, |d, text| d.tooltip(tip(text)))
                     .child(
                         div()
                             .flex()
@@ -333,18 +323,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                     })),
             )
             .when(has_actions, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(2.))
-                        .flex_none()
-                        .ml(px(8.))
-                        .invisible()
-                        .when(highlighted, |a| a.visible())
-                        .group_hover("selector-row", |a| a.visible())
-                        .children(actions),
-                )
+                d.child(div().flex().flex_row().gap(px(2.)).flex_none().ml(px(8.)).children(actions))
             });
         row.into_any_element()
     }
@@ -355,7 +334,6 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         position: usize,
         item: &Arc<T>,
         registry: &Entity<CommandRegistry>,
-        announced: bool,
         palette: &Palette,
         cx: &App,
     ) -> Vec<AnyElement> {
@@ -385,14 +363,15 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                     ("selector-action", position * 8 + n),
                     path,
                     14.,
-                    22.,
+                    ACTION_SIZE,
                     fg,
                     if enabled { palette.row_selected } else { gpui::transparent_black() },
                     hover_fg,
                     4.,
                 )
+                // The row's tooltip and click stay off the buttons.
                 .occlude()
-                .when(announced, |d| d.a11y(A11y::button(name).disabled(!enabled)))
+                .a11y(A11y::button(name).disabled(!enabled))
                 .tooltip(tip(tooltip))
                 .child(probe(format!("selector:{}:action:{position}:{n}", self.kind)))
                 .on_click(move |_, _, cx| {
@@ -426,10 +405,21 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
         // The rows near the viewport; the others are one spacer above and one below.
         let heights: Vec<f32> = visible.iter().map(|item| row_height(base(item))).collect();
         let total: f32 = heights.iter().sum();
-        let viewport = {
-            let height: f32 = self.scroll.bounds().size.height.into();
-            if height > 0. { height } else { MAX_HEIGHT }
-        };
+        // The list is never taller than the flyout. The last frame's height is no guide: the list grows when the rows
+        // arrive behind the cached ones, and an empty list's few pixels once made the current branch look far away.
+        let viewport = MAX_HEIGHT;
+        // A highlighted row far outside the rows drawn below: jump near it first, so that it is drawn.
+        if self.reveal_pending
+            && let Some(index) = highlighted.filter(|index| *index < count)
+        {
+            let top: f32 = heights[..index].iter().sum();
+            let bottom = top + heights[index];
+            let scrolled = -f32::from(self.scroll.offset().y);
+            if bottom < scrolled - OVERDRAW || top > scrolled + viewport + OVERDRAW {
+                let target = if top < scrolled { top } else { (bottom - viewport).max(0.) };
+                self.scroll.set_offset(point(px(0.), px(-target)));
+            }
+        }
         let scrolled = -f32::from(self.scroll.offset().y);
         let (mut first, mut last, mut above) = (0, count, 0.);
         if total > viewport + 2. * OVERDRAW {
@@ -447,6 +437,14 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
             (first, above) = start.unwrap_or((0, 0.));
         }
         let below = total - above - heights[first.min(count)..last.min(count)].iter().sum::<f32>();
+        // GPUI scrolls the least that shows the whole row, with this frame's heights (the list's first child is the
+        // spacer above the rows).
+        if self.reveal_pending {
+            self.reveal_pending = false;
+            if let Some(index) = highlighted.filter(|index| (first..last.min(count)).contains(index)) {
+                self.scroll.scroll_to_item(index - first + 1);
+            }
+        }
         let rows: Vec<AnyElement> = (first..last.min(count))
             .map(|position| {
                 self.row(

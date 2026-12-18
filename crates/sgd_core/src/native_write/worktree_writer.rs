@@ -17,6 +17,7 @@
 //! same move, tried again, accepts the files that already hold the target's content.
 
 use super::index_txn::Settings;
+use super::path_removal::reason;
 use super::path_rules;
 use crate::native_patch::convert::{Converter, Plan};
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
@@ -585,9 +586,11 @@ impl Worker<'_> {
                         Ok(()) => {}
                         // another worker made it: look again
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(error) => return Err(format!("{}: {error}", rel(&self.prepared.workdir, &current))),
+                        Err(error) => {
+                            return Err(format!("{}: {}", rel(&self.prepared.workdir, &current), reason(&error)));
+                        }
                     },
-                    Err(error) => return Err(format!("{}: {error}", rel(&self.prepared.workdir, &current))),
+                    Err(error) => return Err(format!("{}: {}", rel(&self.prepared.workdir, &current), reason(&error))),
                 }
             }
         }
@@ -641,8 +644,10 @@ impl Worker<'_> {
         };
         match removed {
             Ok(()) => Outcome::Removed,
-            Err(error) if disk_full(&error) => Outcome::Full(error.to_string()),
-            Err(error) => Outcome::Kept(format!("{} could not be removed ({error}) and was left as it is", job.path)),
+            Err(error) if disk_full(&error) => Outcome::Full(reason(&error)),
+            Err(error) => {
+                Outcome::Kept(format!("{} could not be removed ({}) and was left as it is", job.path, reason(&error)))
+            }
         }
     }
 
@@ -660,7 +665,7 @@ impl Worker<'_> {
             }
             return match std::fs::symlink_metadata(&path) {
                 Ok(meta) => Outcome::Wrote(entry_from(&job.path, mode, id, Some(&stat_of(&meta)))),
-                Err(error) => Outcome::Failed(format!("{} could not be looked at ({error})", job.path)),
+                Err(error) => Outcome::Failed(format!("{} could not be looked at ({})", job.path, reason(&error))),
             };
         }
         let parent = match self.parent(&job.path) {
@@ -673,7 +678,7 @@ impl Worker<'_> {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     Outcome::Wrote(entry_from(&job.path, mode, id, None))
                 }
-                Err(error) => Outcome::Failed(format!("{} was not made ({error})", job.path)),
+                Err(error) => Outcome::Failed(format!("{} was not made ({})", job.path, reason(&error))),
             };
         }
         let temporary = parent.join(temp_name_for(std::process::id(), &job.path));
@@ -685,7 +690,7 @@ impl Worker<'_> {
                 return if disk_full(&error) {
                     Outcome::Full(error.to_string())
                 } else {
-                    Outcome::Failed(format!("{} was not written ({error})", job.path))
+                    Outcome::Failed(format!("{} was not written ({})", job.path, reason(&error)))
                 };
             }
         };
@@ -1109,7 +1114,16 @@ pub fn apply_with_progress(
         }
     };
     tick();
-    apply_counting(token, index, &finished, &tick)
+    // The record is for a move that stopped with something already changed (a later try accepts the files it wrote). A
+    // stop where nothing was changed has nothing to be recorded, so the record this try made goes again; one an
+    // earlier try left stays, since its files are still there.
+    let git_dir = token.0.git_dir.clone();
+    let had_record = git_dir.join(RECORD).exists();
+    let result = apply_counting(token, index, &finished, &tick);
+    if matches!(&result, Err(stopped) if !stopped.changed) && !had_record {
+        forget_record(&git_dir);
+    }
+    result
 }
 
 fn apply_counting(
@@ -1124,16 +1138,17 @@ fn apply_counting(
     let mut changed = false;
     let writes: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_some()).collect();
     let removals: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_none()).collect();
-    if prepared.jobs.iter().any(|job| !path_rules::only_plain_components(&job.path)) {
-        // the writer's own lock, whatever the proof said: a path that is not one plain name below another leaves
-        let bad = prepared
-            .jobs
-            .iter()
-            .find(|job| !path_rules::only_plain_components(&job.path))
-            .map(|job| job.path.escape_debug().to_string());
+    // the writer's own lock, whatever the proof said: a path that is not one plain name below another leaves, and so
+    // does one that this system reads as another name (a trailing dot or space, `GIT~1`: a write or a delete by such a
+    // name reaches Git's own folder or another file)
+    if let Some(job) = prepared
+        .jobs
+        .iter()
+        .find(|job| !path_rules::only_plain_components(&job.path) || path_rules::alias_problem(&job.path).is_some())
+    {
         return Err(Stopped {
             notices,
-            cause: format!("{} is not a plain name inside the working folder", bad.unwrap_or_default()),
+            cause: format!("{} is not a plain name inside the working folder", job.path.escape_debug()),
             changed: false,
         });
     }
@@ -1145,7 +1160,7 @@ fn apply_counting(
     {
         return Err(Stopped {
             notices,
-            cause: format!("the record of the files to write could not be saved ({error})"),
+            cause: format!("the record of the files to write could not be saved ({})", reason(&error)),
             changed: false,
         });
     }

@@ -830,3 +830,73 @@ fn parent_two_with_ordinary_commits_is_refused_in_the_dialog(cx: &mut TestAppCon
         assert_eq!(dialog.command_line(), "git cherry-pick -x -m 2 dddddddd aaaaaaaa");
     });
 }
+
+// -------------------------------------------------------------------------- the recheck of T5d: after "Stash and cherry-pick"
+
+/// The text the status row and the Details dialog show when the engine declines a pick by name (or a lock another
+/// program holds, or Git refuses) after the changes went to the stash: the stash is named first, then the reason.
+#[test]
+fn a_failure_after_the_stash_says_the_changes_are_in_it_whatever_the_failure() {
+    use sgd_workspace::workflow::CherryPickActions;
+    let stash = "Before cherry-picking 2 commits from main";
+    let declined = anyhow::Error::new(sgd_core::Unsupported {
+        operation: "cherry-pick".into(),
+        requirement: "a commit is a root commit, which is not picked here yet; nothing was changed".into(),
+    });
+    let text = CherryPickActions::after_stash(declined, stash).to_string();
+    assert!(
+        text.starts_with(&format!("The cherry-pick was not done. Your changes are safe in the stash “{stash}”.\n\n"))
+    );
+    assert!(text.contains("can't cherry-pick yet"), "{text}");
+
+    let held = anyhow::Error::new(sgd_core::native_write::LockHeld {
+        operation: "cherry-pick".into(),
+        lock: "index.lock".into(),
+    });
+    let text = CherryPickActions::after_stash(held, stash).to_string();
+    assert!(text.contains(&format!("safe in the stash “{stash}”")), "{text}");
+    assert!(text.contains("index.lock"), "{text}");
+
+    let refused = anyhow::Error::new(sgd_core::GitError { message: "fatal: refused".into(), exit_code: 128 });
+    let wrapped = CherryPickActions::after_stash(refused, stash);
+    assert_eq!(
+        wrapped.to_string(),
+        format!("Git did not cherry-pick. Your changes are safe in the stash “{stash}”.\n\nfatal: refused")
+    );
+    assert_eq!(wrapped.downcast_ref::<sgd_core::GitError>().map(|e| e.exit_code), Some(128));
+}
+
+/// A pick that stops after the first commit, once the changes were stashed: the status row says so.
+#[gpui::test]
+fn a_pick_that_stops_after_a_commit_once_the_changes_are_stashed_says_where_they_are(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_stop_after_stash");
+    let checkout = repository(&sandbox, "stopafter");
+    sandbox.write(&checkout, "README.md", "# work in progress\n");
+    // the second commit of the pick is refused by a hook: the first one passes
+    let hook = checkout.join(".git").join("hooks").join("prepare-commit-msg");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nn=$(cat .git/hook-count 2>/dev/null || echo 0)\necho $((n+1)) > .git/hook-count\n[ \"$n\" -ge 1 ] && exit 1\nexit 0\n",
+    )
+    .unwrap();
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Log the sensor that timed out", "Add g.txt"]);
+    let _dialog = open_dialog(&h, cx);
+    accept_open(&h, cx);
+    assert!(
+        pump(cx, |cx| h.operations.read_with(cx, |operations, _| operations.has_error())),
+        "no error; notice {:?}",
+        h.notice(cx)
+    );
+    let error = h.operations.read_with(cx, |operations, _| operations.error().cloned()).unwrap();
+    let stash = "Before cherry-picking 2 commits from main";
+    assert!(
+        error.details.contains(&format!("Your changes are safe in the stash “{stash}”")),
+        "{} / {}",
+        error.summary,
+        error.details
+    );
+    assert_eq!(run(&checkout, &["stash", "list"]).trim(), format!("stash@{{0}}: On feature: {stash}"));
+}

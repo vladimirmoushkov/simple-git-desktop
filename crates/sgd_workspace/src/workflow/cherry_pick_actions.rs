@@ -59,6 +59,24 @@ impl CherryPickActions {
         format!("Before cherry-picking {} from {}", plan.count_text(), plan.source)
     }
 
+    /// What the person is told when the cherry-pick fails after "Stash and cherry-pick" stashed their changes: whether
+    /// Git refused it, or this app declines it by name, or another program holds a lock, the changes are in the stash.
+    /// The explanation first, the reason after a blank line: the status row shows the first paragraph.
+    pub fn after_stash(error: anyhow::Error, stash_message: &str) -> anyhow::Error {
+        match error.downcast_ref::<GitError>() {
+            Some(git_error) => anyhow::Error::new(GitError {
+                message: format!(
+                    "Git did not cherry-pick. Your changes are safe in the stash “{stash_message}”.\n\n{}",
+                    git_error.message
+                ),
+                exit_code: git_error.exit_code,
+            }),
+            None => anyhow::anyhow!(
+                "The cherry-pick was not done. Your changes are safe in the stash “{stash_message}”.\n\n{error}"
+            ),
+        }
+    }
+
     /// Git refused because changes would be overwritten: the same words for staged changes ("your local changes would be
     /// overwritten by cherry-pick"), modified files and untracked files in the way (Git 2.39 too).
     pub fn would_be_overwritten(message: &str) -> bool {
@@ -254,20 +272,11 @@ impl CherryPickActions {
                 let report = |value: Progress| progress.report(value);
                 match git.cherry_pick(&location, &ids, &work_options, Some(&report), handle.cancel()) {
                     Ok(result) => Ok(Outcome::Done { result: Box::new(result), stashed }),
+                    // Whatever stopped it after the changes were stashed: they are in the stash
+                    Err(error) if stashed && !sgd_core::is_cancelled(&error) => Err(Self::after_stash(error, &message)),
                     Err(error) => match error.downcast_ref::<GitError>() {
-                        Some(git_error) if !stashed && Self::would_be_overwritten(&git_error.message) => {
+                        Some(git_error) if Self::would_be_overwritten(&git_error.message) => {
                             Ok(Outcome::Refused(git_error.message.clone()))
-                        }
-                        Some(git_error) if stashed => {
-                            // The explanation first, Git's output after a blank line: the status row shows the first
-                            // paragraph.
-                            Err(anyhow::Error::new(GitError {
-                                message: format!(
-                                    "Git did not cherry-pick. Your changes are safe in the stash “{message}”.\n\n{}",
-                                    git_error.message
-                                ),
-                                exit_code: git_error.exit_code,
-                            }))
                         }
                         _ => Err(error),
                     },
@@ -282,7 +291,8 @@ impl CherryPickActions {
                     match outcome {
                         Some(Outcome::Refused(refused)) => Some(this.offer_stash(session, plan, options, refused, cx)),
                         Some(Outcome::Done { result, stashed }) => {
-                            this.report(&result, &plan.target, options.no_commit, stashed, cx);
+                            let stash = stashed.then(|| Self::stash_message(&plan));
+                            this.report(&result, &plan.target, options.no_commit, stash.as_deref(), cx);
                             None
                         }
                         None => None,
@@ -389,10 +399,10 @@ impl CherryPickActions {
         result: &CherryPickResult,
         target: &str,
         no_commit: bool,
-        stashed: bool,
+        stash: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let suffix = if stashed { " · changes stashed" } else { "" };
+        let suffix = if stash.is_some() { " · changes stashed" } else { "" };
         if result.completed() {
             let created = &result.created;
             let text = if no_commit {
@@ -421,7 +431,15 @@ impl CherryPickActions {
                 cx,
             ),
             _ => {
-                let error = OperationError::from_text(&result.message, Some("Cherry-pick"));
+                // the changes went to the stash first: whatever stopped the pick, they are there
+                let text = match stash {
+                    Some(stash) => format!(
+                        "The cherry-pick stopped. Your changes are safe in the stash “{stash}”.\n\n{}",
+                        result.message
+                    ),
+                    None => result.message.clone(),
+                };
+                let error = OperationError::from_text(&text, Some("Cherry-pick"));
                 self.operations.update(cx, |tracker, cx| tracker.report_error(error, cx));
             }
         }
@@ -462,7 +480,7 @@ impl CherryPickActions {
             this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
                 if let Some(result) = result {
-                    this.report(&result, &target, no_commit, false, cx);
+                    this.report(&result, &target, no_commit, None, cx);
                 }
             })
             .ok();

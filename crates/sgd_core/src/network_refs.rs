@@ -161,11 +161,10 @@ pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::r
     let left_out = |name: &str| negatives.iter().any(|spec| spec.excludes(name));
     let mut plan = Plan::default();
     let mut seen_local = HashSet::new();
-    let mut seen_source = HashSet::new();
-    let mut add_fetched = |plan: &mut Plan, head: &RemoteRef| {
-        if seen_source.insert(head.name.clone()) {
-            plan.fetched.push(Fetched { source: head.name.clone(), oid: head.oid });
-        }
+    // one entry per refspec that asks for the reference, as Git's reference map has: FETCH_HEAD holds a reference once for
+    // each refspec that matches it (the later ones as `not-for-merge`)
+    let add_fetched = |plan: &mut Plan, head: &RemoteRef| {
+        plan.fetched.push(Fetched { source: head.name.clone(), oid: head.oid });
     };
     for spec in specs.iter().filter(|spec| !spec.negative) {
         let mut matched = false;
@@ -715,12 +714,11 @@ pub(crate) fn apply_with_hooks(
     // every other reference in turn
     let mut done = vec![false; writes.len()];
     for (at, source) in fetched_order.iter().enumerate() {
-        for (index, (update, change, old)) in writes.iter().enumerate() {
-            if !done[index] && update.source == *source {
-                done[index] = true;
-                announce_one(repo, label, &signature, hooks, cancel, update, *change, *old)
-                    .map_err(|e| stop(e, at + 1))?;
-            }
+        // one update for each entry: a reference that two refspecs ask for has two entries and two local names
+        if let Some(index) = (0..writes.len()).find(|&index| !done[index] && writes[index].0.source == *source) {
+            let (update, change, old) = &writes[index];
+            done[index] = true;
+            announce_one(repo, label, &signature, hooks, cancel, update, *change, *old).map_err(|e| stop(e, at + 1))?;
         }
     }
     // a reference whose entry is not among the ordered ones (not expected) is written last

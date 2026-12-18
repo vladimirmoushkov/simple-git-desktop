@@ -335,7 +335,13 @@ impl<'a> Engine<'a> {
             return Err(git_error("fatal: Cannot fast-forward to multiple branches.", 128));
         }
         crate::network_pull::refuse_cherry_pick(&self.repo)?;
-        let target = heads[0];
+        // an annotated tag as the upstream is merged as the commit it points at
+        let target = self
+            .repo
+            .find_object(heads[0], None)
+            .and_then(|object| object.peel_to_commit())
+            .map(|commit| commit.id())
+            .unwrap_or(heads[0]);
         let head = self.repo.head().ok().and_then(|head| head.target());
         let Some(head) = head else {
             return Err(unsupported_error(

@@ -841,7 +841,8 @@ fn a_pull_in_a_sparse_checkout_is_declined_by_name() {
 #[test]
 fn branch_mergeoptions_are_declined_by_name_unless_the_command_line_overrides_them() {
     // (name, the setting, whether the engine goes on, what Git does instead)
-    let cases: [(&str, &str, bool, fn(&Path, bool, &str) -> bool); 6] = [
+    type Check = fn(&Path, bool, &str) -> bool;
+    let cases: [(&str, &str, bool, Check); 6] = [
         ("ff", "--ff", true, |_, _, _| true),
         ("noff", "--no-ff", true, |_, _, _| true),
         ("squash", "--squash", false, |git, worked, server_head| {
@@ -966,7 +967,7 @@ fn the_cherry_pick_refusal_leaves_out_its_advice_when_git_does() {
     drop(pair.sandbox);
 }
 
-/// The upstream is a tag (a lightweight one: with an annotated tag Git's own pull says "Diverging branches" here): the tag is
+/// The upstream is a tag (a lightweight one; the annotated one is the next test): the tag is
 /// merged and FETCH_HEAD is Git's (review L5: the followed tag was written a second time, also marked for merge, and the
 /// pull said "Cannot fast-forward to multiple branches"; whether the tag arrives twice depends on the run, so a single run
 /// may pass without the fix).
@@ -989,6 +990,59 @@ fn a_tag_as_the_upstream_is_fast_forwarded_to_and_written_once_to_fetch_head() {
     let fetch_head = |clone: &Path| std::fs::read_to_string(clone.join(".git/FETCH_HEAD")).unwrap();
     assert_eq!(fetch_head(&pair.oracle), fetch_head(&pair.ours), "{name}");
     drop(pair.sandbox);
+}
+
+/// P1 of the second review: an annotated tag as the upstream. The tag object is not the commit it points at: the engine
+/// refused "Diverging branches" where Git fast-forwards to the tagged commit.
+#[test]
+fn an_annotated_tag_as_the_upstream_is_fast_forwarded_to_the_tagged_commit_as_git_does() {
+    let name = "pull_annotated_tag_upstream";
+    let pair = pair(
+        name,
+        |sandbox, server| {
+            move_ahead(sandbox, server);
+            run(server, &["tag", "-a", "-m", "release one", "v1"]);
+        },
+        |clone| drop(run(clone, &["config", "branch.main.merge", "refs/tags/v1"])),
+    );
+    let (worked, said) = git_pull_stderr(&pair.oracle);
+    assert!(worked, "{name}: Git did not fast-forward: {said}");
+    let (_, outcome) = engine_pull(&pair.ours);
+    outcome.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    assert_same_clones(name, &pair.oracle, &pair.ours);
+    assert_eq!(run(&pair.ours, &["rev-parse", "HEAD"]), run(&pair.ours, &["rev-parse", "v1^{commit}"]), "{name}");
+    let fetch_head = |clone: &Path| std::fs::read_to_string(clone.join(".git/FETCH_HEAD")).unwrap();
+    assert_eq!(fetch_head(&pair.oracle), fetch_head(&pair.ours), "{name}");
+    drop(pair.sandbox);
+}
+
+/// P2 of the second review: a reference that two refspecs fetch is in FETCH_HEAD once for each refspec, the later ones
+/// `not-for-merge`, in either order of the refspecs.
+#[test]
+fn a_reference_fetched_by_two_refspecs_is_written_to_fetch_head_once_for_each_as_git_does() {
+    for (label, first) in [("mirror_after", false), ("mirror_first", true)] {
+        let name = format!("pull_two_refspecs_{label}");
+        let pair = pair(&name, move_ahead, |clone| {
+            let mirror = "+refs/heads/*:refs/remotes/mirror/*";
+            if first {
+                run(clone, &["config", "--unset-all", "remote.origin.fetch"]);
+                run(clone, &["config", "--add", "remote.origin.fetch", mirror]);
+                run(clone, &["config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+            } else {
+                run(clone, &["config", "--add", "remote.origin.fetch", mirror]);
+            }
+        });
+        let (worked, said) = git_pull_stderr(&pair.oracle);
+        assert!(worked, "{name}: {said}");
+        let (_, outcome) = engine_pull(&pair.ours);
+        outcome.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        assert_same_clones(&name, &pair.oracle, &pair.ours);
+        let fetch_head = |clone: &Path| std::fs::read_to_string(clone.join(".git/FETCH_HEAD")).unwrap();
+        let (oracle, ours) = (fetch_head(&pair.oracle), fetch_head(&pair.ours));
+        assert_eq!(oracle, ours, "{name}");
+        assert!(oracle.matches("branch 'main' of").count() >= 2, "{name}: Git wrote main once: {oracle}");
+        drop(pair.sandbox);
+    }
 }
 
 /// A refspec that writes the checked-out branch: Git's pull passes --update-head-ok and goes on; the engine says so by

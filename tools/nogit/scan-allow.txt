@@ -52,3 +52,6 @@
 ^sgd_core/src/native_write/guards\.rs$|^\("rebasing",\ "git\ rebase\ --quit"\)$
 # Lane C, path_rules.rs: the NTFS rule that protects the repository folder name (".git" and its 8.3 short name GIT~1); a name test, not a launch.
 ^sgd_core/src/native_write/path_rules\.rs$|^if\ protect\.ntfs\ &&\ \(ntfs_same\(part,\ "\.git"\)\ \|\|\ ntfs_short\(part,\ "git"\)\)\ \{$
+# Lane D (merge of nogit/main): text shown to the person (what to run in a terminal); nothing is launched.
+^sgd_core/src/native_write/branches\.rs$|^You\ can\ run\ \\"git\ stash\ pop\\"\ or\ \\"git\ stash\ drop\\"\ at\ any\ time\.";$
+^sgd_core/src/native_write/guards\.rs$|^Some\(Sequenced::Pick\)\ =>\ \("cherry\-picking",\ "git\ cherry\-pick\ \-\-quit"\),$

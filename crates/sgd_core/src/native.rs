@@ -2113,36 +2113,45 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     })
 }
 
+impl TreeDelta {
+    /// The path as text.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.path).into_owned()
+    }
+}
+
 /// One changed path of a comparison of two trees.
 pub(crate) struct TreeDelta {
     pub status: Delta,
-    pub path: String,
+    /// The path's bytes (a name need not be text).
+    pub path: Vec<u8>,
     pub old: Option<(Oid, u32)>,
     pub new: Option<(Oid, u32)>,
 }
 
 /// The changed files between two trees (`before` None: an empty one), sorted by path, as libgit2's tree comparison with
 /// type changes lists them, but opening only the folders whose tree id differs: a commit that touches one file of a
-/// tree with a hundred thousand reads the trees on the way to it, not all of them. None for a name that is not text.
+/// tree with a hundred thousand reads the trees on the way to it, not all of them. A name that is not text is shown with
+/// the replacement character, as it was before (`TreeDelta::text`).
 pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) -> Option<Vec<TreeDelta>> {
     use std::collections::BTreeMap;
-    type Entries = BTreeMap<String, (Oid, u32)>;
+    type Entries = BTreeMap<Vec<u8>, (Oid, u32)>;
     const TREE: u32 = 0o040_000;
     const KIND: u32 = 0o170_000;
     fn entries(repo: &Repository, id: Option<Oid>) -> Option<Entries> {
         let mut out = Entries::new();
         let Some(id) = id else { return Some(out) };
         for entry in repo.find_tree(id).ok()?.iter() {
-            out.insert(entry.name()?.to_string(), (entry.id(), entry.filemode_raw() as u32));
+            out.insert(entry.name_bytes().to_vec(), (entry.id(), entry.filemode_raw() as u32));
         }
         Some(out)
     }
-    fn join(prefix: &str, name: &str) -> String {
-        if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") }
+    fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+        if prefix.is_empty() { name.to_vec() } else { [prefix, b"/", name].concat() }
     }
     fn side(
         repo: &Repository,
-        path: String,
+        path: Vec<u8>,
         (id, mode): (Oid, u32),
         status: Delta,
         out: &mut Vec<TreeDelta>,
@@ -2161,7 +2170,7 @@ pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) ->
     }
     fn walk(
         repo: &Repository,
-        prefix: &str,
+        prefix: &[u8],
         old: Option<Oid>,
         new: Option<Oid>,
         out: &mut Vec<TreeDelta>,
@@ -2197,9 +2206,9 @@ pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) ->
     }
     let mut out = Vec::new();
     if before != Some(after) {
-        walk(repo, "", before, Some(after), &mut out)?;
+        walk(repo, b"", before, Some(after), &mut out)?;
     }
-    out.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     Some(out)
 }
 
@@ -2240,10 +2249,10 @@ pub(crate) fn try_list_commit_files(
     for (index, delta) in deltas.iter().enumerate() {
         match (delta.status, delta.old, delta.new) {
             (Delta::Deleted, Some((id, mode)), _) => {
-                sources.push((index, Candidate { path: delta.path.clone(), id, mode }));
+                sources.push((index, Candidate { path: delta.text(), id, mode }));
             }
             (Delta::Added, _, Some((id, mode))) => {
-                targets.push((index, Candidate { path: delta.path.clone(), id, mode }));
+                targets.push((index, Candidate { path: delta.text(), id, mode }));
             }
             _ => {}
         }
@@ -2268,7 +2277,7 @@ pub(crate) fn try_list_commit_files(
         }
         let (code, old_path) = match delta.status {
             Delta::Added => match renamed.get(&index) {
-                Some(source) => ('R', Some(deltas[*source].path.clone())),
+                Some(source) => ('R', Some(deltas[*source].text())),
                 None => ('A', None),
             },
             Delta::Modified => ('M', None),
@@ -2276,7 +2285,7 @@ pub(crate) fn try_list_commit_files(
             Delta::Typechange => ('T', None),
             _ => return None,
         };
-        files.push(CommitFile { path: delta.path.clone(), old_path, code });
+        files.push(CommitFile { path: delta.text(), old_path, code });
     }
     Some(files)
 }

@@ -708,10 +708,7 @@ fn warm_up(workdir: &Path, entries: &[IndexEntry]) {
         for _ in 0..threads {
             scope.spawn(|| {
                 let mut buffer = vec![0u8; 64 * 1024];
-                loop {
-                    let Some(entry) = entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else {
-                        break;
-                    };
+                while let Some(entry) = entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     let path = workdir.join(String::from_utf8_lossy(&entry.path).as_ref());
                     if let Some((Some(mut file), meta)) = open_itself(&path)
                         && meta.is_file()
@@ -1010,6 +1007,21 @@ mod link_tests {
         assert!(top.join("real").join(".git").join("index.lock").exists());
         drop(txn);
         assert!(!top.join("real").join(".git").join("index.lock").exists());
+        unlink_folder(&link);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// `open_for_write` opens the checkout by the folder a link leads to too: the handle's working folder, and so every
+    /// file a write makes through it, has no link in its path.
+    #[test]
+    fn open_resolved_opens_the_checkout_by_the_folder_a_link_leads_to() {
+        let Some((top, link)) = linked("open-resolved") else { return };
+        let repo = super::super::open_resolved(&link).expect("open through the link");
+        let git_directory = repo.path().to_path_buf();
+        assert!(!git_directory.components().any(|c| c.as_os_str() == "jn"), "{}", git_directory.display());
+        let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
+        assert!(!workdir.components().any(|c| c.as_os_str() == "jn"), "{}", workdir.display());
+        drop(repo);
         unlink_folder(&link);
         let _ = std::fs::remove_dir_all(&top);
     }

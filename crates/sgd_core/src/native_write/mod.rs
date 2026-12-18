@@ -134,6 +134,11 @@ pub(crate) fn resolved_folder(folder: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// The checkout at `workdir` opened by the folder it really is in (see [`resolved_folder`]).
+pub(crate) fn open_resolved(workdir: &std::path::Path) -> Result<Repository> {
+    Repository::open(resolved_folder(workdir)).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))
+}
+
 /// A fresh libgit2 handle for one write: the search paths come from the engine's configuration context (never from
 /// anything of our own), the checkout is opened at its working folder so that HEAD and the index are the
 /// worktree's own, and nothing is cached between writes.
@@ -148,8 +153,7 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     // The checkout is opened by its resolved path: libgit2 (like every program that asks the system for an exclusive new
     // file) is refused "exists" for a file it makes through a junction or a folder link in some environments, and
     // everything below is derived from what the handle says.
-    let workdir = resolved_folder(workdir);
-    let repo = Repository::open(&workdir).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))?;
+    let repo = open_resolved(workdir)?;
     let config = repo
         .config()
         .map_err(|e| unsupported_error(operation.to_string(), format!("the configuration cannot be read ({e})")))?;

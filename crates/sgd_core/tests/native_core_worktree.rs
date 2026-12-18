@@ -306,6 +306,83 @@ fn a_core_worktree_in_config_worktree_is_read_as_git_reads_it() {
     assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
 
+/// With `extensions.worktreeConfig` on, Git reads `core.worktree` from the shared `config` in a linked worktree too (it
+/// ignores it there when the extension is off). A linked worktree whose shared configuration names another folder is
+/// worked in at that folder by Git: the engine must not open (and stage in) the linked folder.
+#[test]
+fn a_shared_core_worktree_reaches_a_linked_worktree_only_when_the_extension_is_on() {
+    let sandbox = Sandbox::new("cwt_shared_extension");
+    let git = native();
+    let elsewhere = sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let make = |name: &str, extension: bool| {
+        let main = sandbox.init(name);
+        sandbox.write(&main, "a.txt", "one\n");
+        sandbox.commit(&main, "first");
+        let linked = sandbox.path(&[&format!("{name}-linked")]);
+        run(&main, &["worktree", "add", "--quiet", "-b", &format!("{name}-side"), linked.to_str().unwrap()]);
+        if extension {
+            run(&main, &["config", "extensions.worktreeConfig", "true"]);
+        }
+        run(&main, &["config", "core.worktree", elsewhere.to_str().unwrap()]);
+        (main, linked)
+    };
+    // the extension is on: Git works in the folder the shared configuration names
+    let (_main, linked) = make("on", true);
+    let expected = oracle(&[], &linked).expect("Git works in the named folder");
+    assert!(same(Path::new(&expected[4]), &elsewhere), "Git's top level is the named folder: {expected:?}");
+    match git.open(&linked) {
+        Ok(location) => assert_same_as_git(&location, &expected, "a shared core.worktree, extension on"),
+        Err(error) => assert!(
+            unsupported(&error).is_some() && reason(&error).contains("another folder"),
+            "a named decline, not a failure: {error:#}"
+        ),
+    }
+    // the extension is off: Git ignores the shared entry in a linked worktree and works in the linked folder
+    let (_main, linked) = make("off", false);
+    let expected = oracle(&[], &linked).expect("Git opens the linked worktree");
+    assert!(same(Path::new(&expected[4]), &linked), "{expected:?}");
+    let location = git.open(&linked).unwrap_or_else(|error| panic!("a linked worktree, extension off: {error:#}"));
+    assert_same_as_git(&location, &expected, "a shared core.worktree, extension off");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+/// The same rule for `core.bare`: a linked worktree of a bare repository, with the extension on and the shared
+/// `core.bare=true`, is bare to Git (a work-tree command fails there); with the extension off, or `core.bare=false` in the
+/// worktree's own file, Git works in the linked folder.
+#[test]
+fn a_shared_core_bare_reaches_a_linked_worktree_only_when_the_extension_is_on() {
+    let sandbox = Sandbox::new("cwt_shared_bare");
+    let git = native();
+    let make = |name: &str| {
+        let source = sandbox.init(&format!("{name}-source"));
+        sandbox.write(&source, "a.txt", "one\n");
+        sandbox.commit(&source, "first");
+        let bare = sandbox.path(&[&format!("{name}.git")]);
+        run(&source, &["clone", "--quiet", "--bare", source.to_str().unwrap(), bare.to_str().unwrap()]);
+        let linked = sandbox.path(&[&format!("{name}-linked")]);
+        run(&bare, &["worktree", "add", "--quiet", "-b", &format!("{name}-side"), linked.to_str().unwrap()]);
+        (bare, linked)
+    };
+    // extension on, nothing in the worktree's own file: bare to Git
+    let (bare, linked) = make("on");
+    run(&bare, &["config", "extensions.worktreeConfig", "true"]);
+    assert!(oracle(&[], &linked).is_none(), "Git cannot work in a work tree there");
+    let error = git.open(&linked).expect_err("a linked worktree that is bare to Git is not opened");
+    assert!(reason(&error).contains("must be run in a work tree"), "{error:#}");
+    // extension on, `core.bare=false` in the worktree's own file: Git works in the linked folder
+    run(&linked, &["config", "--worktree", "core.bare", "false"]);
+    let expected = oracle(&[], &linked).expect("Git works in the linked worktree");
+    let location = git.open(&linked).unwrap_or_else(|error| panic!("{error:#}"));
+    assert_same_as_git(&location, &expected, "core.bare=false in config.worktree");
+    // extension off: the linked folder
+    let (_bare, linked) = make("off");
+    let expected = oracle(&[], &linked).expect("Git works in the linked worktree");
+    let location = git.open(&linked).unwrap_or_else(|error| panic!("{error:#}"));
+    assert_same_as_git(&location, &expected, "extension off");
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
 /// The reason an `Unsupported` carries.
 fn reason(error: &anyhow::Error) -> String {
     format!("{error:#}")

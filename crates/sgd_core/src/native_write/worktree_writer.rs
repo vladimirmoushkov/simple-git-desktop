@@ -631,7 +631,7 @@ impl Worker<'_> {
     }
 
     fn remove_job(&mut self, job: &Job) -> Outcome {
-        if self.since_root_look % ROOT_LOOK_EVERY == 0 && !self.prepared.root_holds() {
+        if self.since_root_look.is_multiple_of(ROOT_LOOK_EVERY) && !self.prepared.root_holds() {
             return Outcome::Replaced;
         }
         self.since_root_look = self.since_root_look.wrapping_add(1);

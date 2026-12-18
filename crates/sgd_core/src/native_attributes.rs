@@ -166,7 +166,7 @@ impl Sources {
         if config.get_entry("attr.tree").is_ok() {
             return Err(Decline::new("attr.tree names another source of attributes, which is not read"));
         }
-        let ignore_case = config.get_bool("core.ignorecase").unwrap_or(cfg!(windows));
+        let ignore_case = config.get_bool("core.ignorecase").unwrap_or(false);
         let global = global_file(config, xdg)?;
         Ok(Sources { system, global, info, worktree, ignore_case, fallback, order: ReadOrder::FileThenIndex })
     }

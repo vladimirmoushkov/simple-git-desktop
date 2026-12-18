@@ -307,3 +307,23 @@ fn safecrlf_stops_where_git_stops() {
         }
     }
 }
+
+/// A `.gitattributes` that is a folder, a link or too large is named as the reason, not a generic sentence.
+#[test]
+fn an_unreadable_attribute_file_is_named_as_the_reason() {
+    let case = case();
+    let repo = git2::Repository::open(&case.root).expect("open");
+    let snapshot = repo.config().and_then(|mut c| c.snapshot()).expect("snapshot");
+    let reason = |case: &Case| {
+        let matcher =
+            Attributes::new(Sources::new(&snapshot, None, None, None, case.root.clone(), IndexFallback::Use).unwrap());
+        action_for(&matcher, &NoIndex, &snapshot, "c00/f.txt").expect_err("declined").reason().to_string()
+    };
+    std::fs::create_dir(case.root.join(".gitattributes")).unwrap();
+    assert!(reason(&case).contains(".gitattributes") && reason(&case).contains("is not a file"), "{}", reason(&case));
+    std::fs::remove_dir(case.root.join(".gitattributes")).unwrap();
+    std::fs::write(case.root.join(".gitattributes"), vec![b'#'; 70 * 1024]).unwrap();
+    assert!(reason(&case).contains("is larger than 64 KiB"), "{}", reason(&case));
+    std::fs::write(case.root.join(".gitattributes"), "*.txt ident\n").unwrap();
+    assert!(reason(&case).contains("`ident` attribute applies to c00/f.txt"), "{}", reason(&case));
+}

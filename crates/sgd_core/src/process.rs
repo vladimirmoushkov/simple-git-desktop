@@ -75,7 +75,7 @@ impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Another Git program is using this repository, so {} could not be read ({}). Try again in a moment.",
+            "Another program is using the repository or one of its files, so {} could not be read ({}). Press F5 to read it again.",
             self.operation, self.reason
         )
     }

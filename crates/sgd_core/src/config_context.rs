@@ -358,10 +358,22 @@ enum Plan {
     Refuse(&'static str),
 }
 
+/// Every level `wanted` names is the same in `current` (a level it leaves out, `None`, is not compared).
+fn covers(current: &SearchPaths, wanted: &SearchPaths) -> bool {
+    let same = |have: &Option<PathBuf>, want: &Option<PathBuf>| want.is_none() || have == want;
+    same(&current.system, &wanted.system)
+        && same(&current.global, &wanted.global)
+        && same(&current.xdg, &wanted.xdg)
+        && same(&current.programdata, &wanted.programdata)
+}
+
 fn plan(active: Option<&(SearchPaths, Owner)>, wanted: &SearchPaths, owner: Owner) -> Plan {
     match active {
         None => Plan::Set,
         Some((current, _)) if current == wanted => Plan::Keep,
+        // A command Git's alignment names three levels and leaves the program-data one alone (None); the built-in engine
+        // points that one at nothing. The same three folders are the same configuration, whoever set them first.
+        Some((current, _)) if owner == Owner::Command && covers(current, wanted) => Plan::Keep,
         // The built-in engine's configuration is the app's: it replaces what a command Git's alignment set, so it never
         // fails because a command Git ran first in the same process.
         Some((_, Owner::Command)) if owner == Owner::Native => Plan::Set,
@@ -513,6 +525,24 @@ mod tests {
 
     fn paths(tag: &str) -> SearchPaths {
         SearchPaths { global: Some(PathBuf::from(tag)), ..Default::default() }
+    }
+
+    #[test]
+    fn a_command_gits_alignment_agrees_with_the_built_in_engines_paths_that_name_the_same_folders() {
+        // The built-in engine points the program-data level at nothing; a command Git's alignment names three levels
+        // and leaves that one out. Before, those two were "other paths" and every parity read after a built-in engine's
+        // first use in the same process declined with "configuration folders differ" (12 tests, in a parallel run).
+        let engine = SearchPaths {
+            system: Some(PathBuf::from("sys")),
+            global: Some(PathBuf::from("home")),
+            xdg: Some(PathBuf::from("xdg")),
+            programdata: Some(PathBuf::from("nothing")),
+        };
+        let command = SearchPaths { programdata: None, ..engine.clone() };
+        assert_eq!(plan(Some(&(engine.clone(), Owner::Native)), &command, Owner::Command), Plan::Keep);
+        // A named level that differs is still refused.
+        let other = SearchPaths { xdg: Some(PathBuf::from("elsewhere")), ..command };
+        assert!(matches!(plan(Some(&(engine, Owner::Native)), &other, Owner::Command), Plan::Refuse(_)));
     }
 
     #[test]

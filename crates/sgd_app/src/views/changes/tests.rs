@@ -2,13 +2,15 @@
 //! belong to the lists, the composer and the conflict tools (the stash and submodule parts are agent C's). Each test
 //! drives the real window with real pointer and key input over a disposable checkout.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, TestAppContext};
 use sgd_workspace::commands::changes_commands;
 use sgd_workspace::shell::ComposerViewModel;
-use sgd_workspace::workflow::{ChangeSection, ChangesWorkflow, FileItem};
+use sgd_workspace::workflow::{ChangeSection, ChangesWorkflow, ComparisonEvent, FileItem};
 
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::test_support::{Sandbox, ViewHarness, common, primary};
@@ -331,6 +333,56 @@ fn primary_enter_commits_from_the_message_box_and_undo_returns_the_message(cx: &
     assert!(view.command(changes_commands::UNDO_LAST_COMMIT));
     let dialog = view.read(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open());
     assert!(dialog, "undo asks for confirmation");
+}
+
+/// The same keyboard commit over the built-in engine: a hook that refuses keeps the message and the staged file and
+/// says why; the retry makes the commit, with no Git program asked for.
+#[sgd_selfcheck_macros::view_test]
+fn primary_enter_commits_in_process_and_a_refusing_hook_keeps_the_message(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_commit_native");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "a.txt", "two\n");
+    common::run(&checkout, &["add", "a.txt"]);
+    let hook = sandbox.write(
+        &checkout,
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\nif [ -e .git/refuse ]; then echo 'blocked by the hook' >&2; exit 1; fi\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = hook;
+    sandbox.write(&checkout, ".git/refuse", "");
+    let before = common::run(&checkout, &["rev-parse", "HEAD"]);
+    let mut view = ViewHarness::open_native(cx, &checkout);
+    let composer_model = composer(&mut view);
+    let ready = composer_model.clone();
+    assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
+    view.settle();
+    composer_model.update(&mut view.cx, |composer, cx| composer.request_message_focus(cx));
+    view.settle();
+    view.cx.simulate_input("Committed in process");
+    view.cx.run_until_parked();
+
+    view.press(&format!("{}-enter", primary()));
+    wait_idle(&mut view);
+    assert_eq!(common::run(&checkout, &["rev-parse", "HEAD"]), before, "the hook refused: no commit");
+    assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "Committed in process");
+    let details = view.read(|workspace, cx| {
+        workspace.shell().read(cx).operations().read(cx).error().map(|error| error.details.clone()).unwrap_or_default()
+    });
+    assert!(details.contains("blocked by the hook"), "{details}");
+    assert_eq!(staged(&mut view).len(), 1, "the file is still staged");
+
+    std::fs::remove_file(checkout.join(".git/refuse")).unwrap();
+    view.press(&format!("{}-enter", primary()));
+    wait_idle(&mut view);
+    assert_eq!(common::run(&checkout, &["log", "-1", "--format=%s"]).trim(), "Committed in process");
+    assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "");
+    assert!(staged(&mut view).is_empty());
+    assert_eq!(sgd_core::Git::cli_attempts_total(), 0, "a Git program was asked for");
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -673,4 +725,89 @@ fn a_submodule_changed_only_inside_has_a_disabled_stage_button_with_its_reason(c
         .shell
         .read_with(&view.cx, |shell, cx| shell.operations().read(cx).notice().map(|notice| notice.to_string()));
     assert_eq!(notice.as_deref(), Some(reason.as_str()));
+}
+
+/// T2.6, built-in engine, no Git program: three rows clicked in quick succession end on the last one's document
+/// (the earlier reads never replace it), and F5 after an edit re-reads that file and keeps the scrolled viewport. It runs
+/// under 20 scheduler seeds (`SEED` and `ITERATIONS` in the environment change that), because one seed orders the reads
+/// one way only.
+#[sgd_selfcheck_macros::view_test(iterations = 20)]
+fn native_rapid_selection_ends_on_the_latest_document_and_f5_keeps_the_viewport(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_native_rapid");
+    let lines: String = (0..600).map(|n| format!("    var line{n} = {n};\n")).collect();
+    let checkout = sandbox.repository("repo", &[("Large.cs", &lines), ("b.txt", "one\n"), ("c.txt", "one\n")]);
+    let edited: String =
+        (0..600).map(|n| format!("    var line{n} = {};\n", if n % 2 == 0 { n + 1 } else { n })).collect();
+    sandbox.write(&checkout, "Large.cs", &edited);
+    sandbox.write(&checkout, "b.txt", "two\n");
+    sandbox.write(&checkout, "c.txt", "three\n");
+    let mut view = ViewHarness::open_native(cx, &checkout);
+    let at = |view: &mut ViewHarness, path: &str| unstaged(view).iter().position(|item| item.path == path).unwrap();
+    let pane = view.read(|workspace, _| workspace.changes_comparison().unwrap().clone());
+    // Every document the comparison shows, in order: none of the earlier selections may ever appear.
+    let shown_paths = Rc::new(RefCell::new(Vec::<String>::new()));
+    let _subscription = {
+        let shown_paths = shown_paths.clone();
+        let workflow = pane.read_with(&view.cx, |pane, _| pane.workflow().clone());
+        view.cx.update(|_window, cx| {
+            cx.subscribe(&workflow, move |workflow, event: &ComparisonEvent, cx| {
+                if let ComparisonEvent::DocumentChanged { .. } = event
+                    && let Some(document) = workflow.read(cx).document()
+                {
+                    shown_paths.borrow_mut().push(document.request.path.clone());
+                }
+            })
+        })
+    };
+    // Large, b, c with nothing run between them (a click would let the reads finish first), then F5 in the middle of
+    // the last read.
+    let changes_entity = changes(&mut view);
+    for path in ["Large.cs", "b.txt", "c.txt"] {
+        let item = unstaged(&mut view).into_iter().find(|item| item.path == path).unwrap();
+        changes_entity.update(&mut view.cx, |changes, cx| changes.select(Some(&item), cx));
+    }
+    view.press("f5");
+    view.settle();
+    assert!(view.wait_until({
+        let pane = pane.clone();
+        move |_, cx| {
+            let probe = pane.read(cx).probe(cx);
+            probe.document != 0 && !probe.loading
+        }
+    }));
+    view.settle();
+    assert_eq!(selection(&mut view).2.as_deref(), Some("c.txt"));
+    let paths = shown_paths.borrow().clone();
+    assert!(!paths.is_empty() && paths.iter().all(|path| path == "c.txt"), "documents shown: {paths:?}");
+    let shown = pane.read_with(&view.cx, |pane, cx| pane.document_rows(cx));
+    assert!(shown.is_some(), "the comparison shows rows");
+    // Back to the large file: scroll, edit, F5, and the viewport stays.
+    let index = at(&mut view, "Large.cs");
+    view.click(&format!("unstaged:{index}"));
+    assert!(view.wait_until({
+        let pane = pane.clone();
+        move |_, cx| pane.read(cx).probe(cx).document != 0 && !pane.read(cx).probe(cx).loading
+    }));
+    view.settle();
+    pane.update(&mut view.cx, |pane, cx| pane.scroll_to(300., None, cx));
+    view.settle();
+    let (shown, offset) = pane.read_with(&view.cx, |pane, cx| {
+        let probe = pane.probe(cx);
+        (probe.document, probe.view.offset.1)
+    });
+    assert!(offset > 0., "the diff scrolled");
+    sandbox.write(&checkout, "Large.cs", &(edited.clone() + "    var extra = 1;\n"));
+    view.press("f5");
+    assert!(view.wait_until({
+        let pane = pane.clone();
+        move |_, cx| {
+            let probe = pane.read(cx).probe(cx);
+            probe.document != shown && probe.document != 0 && !probe.loading
+        }
+    }));
+    view.settle();
+    let kept = pane.read_with(&view.cx, |pane, cx| pane.probe(cx).view.offset.1);
+    assert!((kept - offset).abs() < 1., "the viewport moved from {offset} to {kept}");
+    assert_eq!(selection(&mut view).2.as_deref(), Some("Large.cs"));
+    assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }

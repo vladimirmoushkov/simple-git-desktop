@@ -298,9 +298,7 @@ impl Git {
             self.locations().current().or_decline("where this Git reads its configuration is not known yet")?;
         let system =
             locations.attributes_system.clone().or_decline("this Git's system attributes file is not known")?;
-        if !align_search_paths(&locations) {
-            return Err(Decline::new("this Git's configuration folders differ from what libgit2 searches"));
-        }
+        align_search_paths(&locations)?;
         let mut files = vec![system];
         files.extend(locations.attributes_global.clone());
         // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
@@ -334,22 +332,26 @@ pub(crate) struct AttributeLocations {
 /// Keeps libgit2's process-wide configuration search paths equal to the selected Git's (C#: `LibGit2Search.TryAlign`):
 /// the system file is named `gitconfig` and the global files are exactly `<home>/.gitconfig` and
 /// `<xdg>/git/config`. A second Git that needs other folders is refused: the first one stays.
-fn align_search_paths(locations: &crate::locations::GitLocations) -> bool {
+pub(crate) fn align_search_paths(locations: &crate::locations::GitLocations) -> Result<(), Decline> {
+    const DIFFER: &str = "this Git's configuration folders differ from what libgit2 searches";
     let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
     let Some(system) = locations.config_system.as_deref().filter(|path| name(path).as_deref() == Some("gitconfig"))
     else {
-        return false;
+        return Err(Decline::new(DIFFER));
     };
     let home = locations.config_global.iter().find(|path| name(path).as_deref() == Some(".gitconfig"));
     let xdg = locations.config_global.iter().find(|path| {
         name(path).as_deref() == Some("config")
             && path.parent().and_then(|parent| parent.file_name()).is_some_and(|folder| folder == "git")
     });
-    let (Some(home), Some(xdg)) = (home, xdg) else { return false };
+    let (Some(home), Some(xdg)) = (home, xdg) else { return Err(Decline::new(DIFFER)) };
     if locations.config_global.len() != 2 {
-        return false;
+        return Err(Decline::new(DIFFER));
     }
-    let (Some(system), Some(home), Some(xdg)) = (system.parent(), home.parent(), xdg.parent()) else { return false };
+    let (Some(system), Some(home), Some(xdg)) = (system.parent(), home.parent(), xdg.parent()) else {
+        return Err(Decline::new(DIFFER));
+    };
+    // (the reason says which: the folders are not Git's, or another configuration already owns libgit2 in this process)
     crate::config_context::set_search_paths(
         crate::config_context::SearchPaths {
             system: Some(system.to_path_buf()),
@@ -359,7 +361,6 @@ fn align_search_paths(locations: &crate::locations::GitLocations) -> bool {
         },
         crate::config_context::Owner::Command,
     )
-    .is_ok()
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -91,6 +91,18 @@ fn complete_line(text: &str) -> String {
     if text.is_empty() || text.ends_with('\n') { text.to_string() } else { format!("{text}\n") }
 }
 
+/// What Git writes to `COMMIT_EDITMSG` before it runs the hooks: the message with its whitespace cleaned up (trailing
+/// blanks and blank lines at either end stripped, runs of blank lines made one) unless the cleanup is `verbatim`.
+/// Comment lines stay: `strip` takes them out only of the commit's own message.
+fn editmsg_text(text: &str, mode: Cleanup) -> String {
+    match mode {
+        Cleanup::Verbatim => complete_line(text),
+        Cleanup::Whitespace | Cleanup::Strip => {
+            git2::message_prettify(text, None).map_or_else(|_| complete_line(text), |cleaned| complete_line(&cleaned))
+        }
+    }
+}
+
 /// How a path inside the Git folder is written in a hook's arguments: relative (`.git/COMMIT_EDITMSG`) in an
 /// ordinary checkout, absolute in a linked worktree, as Git shows them.
 pub(crate) fn git_path(repo: &Repository, name: &str) -> String {
@@ -196,10 +208,13 @@ pub fn commit(
         if !has_intent_to_add(&txn.index) {
             txn.index.write_tree().map_err(|e| super::fatal(&e))?;
         }
+        // racily clean entries are compared with their files as `git add` would read them (line-end conversion included),
+        // not as the bytes are: a converted file that did not change keeps its size, as in Git's index
+        super::staging::smudge_racy_entries(&mut txn, git, "commit").map_err(|e| super::fatal(&e))?;
         txn.commit_if_changed().map_err(|e| super::fatal(&e))?
     };
     cancel.check()?;
-    let repo = Repository::open(&workdir).map_err(|e| super::fatal(&e))?;
+    let repo = Repository::open(super::resolved_folder(&workdir)).map_err(|e| super::fatal(&e))?;
     if rewritten
         && let Some(run) =
             hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, cancel)?
@@ -227,38 +242,42 @@ pub fn commit(
         }
         tree_without_intent_to_add(&repo, &mut index)?
     };
-    let empty_tree = Oid::from_str("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
-    let head_tree = head_commit.as_ref().map(|c| c.tree_id()).unwrap_or(empty_tree);
-    if tree_id == head_tree && merge_heads.is_empty() {
-        let place = match &head {
-            HeadState::Branch { name, .. } => format!("On branch {name}\n"),
-            HeadState::Detached(_) => "HEAD detached\n".to_string(),
-        };
-        if let Some(picked) = &pick {
-            return Err(git_error(
-                format!(
-                    "{place}You are currently cherry-picking commit {}.\n  (all conflicts fixed: run \"git cherry-pick --continue\")\n  \
-                     (use \"git cherry-pick --skip\" to skip this patch)\n  \
-                     (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)\n\nnothing to commit\n\
-                     The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
-                     If you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n\
-                     Otherwise, please use 'git cherry-pick --skip'",
-                    &picked.id.to_string()[..7]
-                ),
-                1,
-            ));
-        }
-        return Err(git_error(format!("{place}nothing to commit"), 1));
-    }
-
-    // 4. the message file and its hooks
-    let message_path = repo.path().join("COMMIT_EDITMSG");
+    // the text Git starts the message from: the caller's, or the one it kept (`MERGE_MSG`)
     let start_text = if from_merge_msg {
         String::from_utf8_lossy(&std::fs::read(repo.path().join("MERGE_MSG")).unwrap_or_default()).into_owned()
     } else {
         request.message.clone()
     };
-    std::fs::write(&message_path, complete_line(&start_text))
+    let empty_tree = Oid::from_str("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
+    let head_tree = head_commit.as_ref().map(|c| c.tree_id()).unwrap_or(empty_tree);
+    if tree_id == head_tree && merge_heads.is_empty() {
+        let place = match &head {
+            HeadState::Branch { name, .. } => format!("On branch {name}\n"),
+            HeadState::Detached(id) => format!("{}\n", detached_place(&repo, *id)),
+        };
+        // Git has written the message file by the time it finds that there is nothing to commit
+        let _ = std::fs::write(repo.path().join("COMMIT_EDITMSG"), editmsg_text(&start_text, mode));
+        if let Some(picked) = &pick {
+            return Err(git_error(
+                format!(
+                    "{place}You are currently cherry-picking commit {}.\n  (all conflicts fixed: run \"git cherry-pick --continue\")\n  \
+                     (use \"git cherry-pick --skip\" to skip this patch)\n  \
+                     (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)\n\n{}\n\
+                     The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
+                     If you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n\
+                     Otherwise, please use 'git cherry-pick --skip'",
+                    &picked.id.to_string()[..7],
+                    nothing_staged(&repo)
+                ),
+                1,
+            ));
+        }
+        return Err(git_error(format!("{place}{}", nothing_staged(&repo)), 1));
+    }
+
+    // 4. the message file and its hooks
+    let message_path = repo.path().join("COMMIT_EDITMSG");
+    std::fs::write(&message_path, editmsg_text(&start_text, mode))
         .map_err(|e| git_error(format!("fatal: could not write COMMIT_EDITMSG: {e}"), 128))?;
     let shown = git_path(&repo, "COMMIT_EDITMSG");
     hooks.run(
@@ -453,4 +472,126 @@ fn merge_heads(repo: &Repository) -> Vec<Oid> {
 #[allow(dead_code)]
 fn author_for_tests(ident: &Ident) -> String {
     format!("{} <{}>", ident.name, ident.email)
+}
+
+/// What `git commit` prints below the "On branch" line when nothing is staged: the files that changed or are new, and the
+/// closing sentence that says which of the three cases it is (a clean tree, only new files, changes not staged).
+fn nothing_staged(repo: &Repository) -> String {
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(true).include_ignored(false).exclude_submodules(false).renames_index_to_workdir(false);
+    let Ok(statuses) = repo.statuses(Some(&mut options)) else { return "nothing to commit".to_string() };
+    if statuses.is_empty() {
+        return "nothing to commit, working tree clean".to_string();
+    }
+    let mut changed: Vec<(String, &str)> = Vec::new();
+    let mut untracked: Vec<String> = Vec::new();
+    let mut known = true;
+    for entry in statuses.iter() {
+        let Ok(path) = entry.path().map(str::to_owned) else {
+            known = false;
+            continue;
+        };
+        let status = entry.status();
+        if status.contains(git2::Status::WT_NEW) && !status.intersects(git2::Status::INDEX_NEW) {
+            untracked.push(path);
+        } else if status.contains(git2::Status::WT_DELETED) {
+            changed.push((path, "deleted:    "));
+        } else if status.contains(git2::Status::WT_TYPECHANGE) {
+            changed.push((path, "typechange: "));
+        } else if status.contains(git2::Status::WT_MODIFIED) {
+            changed.push((path, "modified:   "));
+        } else {
+            // intent-to-add, a submodule or something else Git words differently: say less, not something wrong
+            known = false;
+        }
+    }
+    if !known {
+        return "nothing to commit".to_string();
+    }
+    let mut text = String::new();
+    if !changed.is_empty() {
+        let removal = changed.iter().any(|(_, label)| label.starts_with("deleted"));
+        text.push_str(&format!(
+            "Changes not staged for commit:\n  (use \"git add{} <file>...\" to update what will be committed)\n  \
+             (use \"git restore <file>...\" to discard changes in working directory)\n",
+            if removal { "/rm" } else { "" }
+        ));
+        for (path, label) in &changed {
+            text.push_str(&format!("\t{label}{path}\n"));
+        }
+        text.push('\n');
+    }
+    if !untracked.is_empty() {
+        text.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n");
+        for path in &untracked {
+            text.push_str(&format!("\t{path}\n"));
+        }
+        text.push('\n');
+    }
+    if changed.is_empty() {
+        text.push_str("nothing added to commit but untracked files present (use \"git add\" to track)");
+    } else {
+        text.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")");
+    }
+    text
+}
+
+/// Git's "HEAD detached at <name>" (the head is where the last `checkout` put it) or "HEAD detached from <name>" (it has
+/// moved since), as `wt_status_get_detached_from` finds it in the reflog of HEAD. The name is the branch or tag that was
+/// checked out when it still names that commit, else the abbreviated id. Without a `checkout` entry Git says "Not
+/// currently on any branch.".
+fn detached_place(repo: &Repository, head: Oid) -> String {
+    let Some((target, checked_out)) = last_checkout(repo) else { return "Not currently on any branch.".to_string() };
+    let abbreviated = |id: Oid| {
+        repo.find_object(id, None)
+            .and_then(|object| object.short_id())
+            .ok()
+            .and_then(|buffer| buffer.as_str().map(str::to_owned).ok())
+            .unwrap_or_else(|| id.to_string()[..7].to_string())
+    };
+    let name = named_commit(repo, &target, checked_out).unwrap_or_else(|| abbreviated(checked_out));
+    format!("HEAD detached {} {name}", if head == checked_out { "at" } else { "from" })
+}
+
+/// The newest "checkout: moving from <a> to <b>" entry of the reflog of HEAD: `<b>`, and the commit it left HEAD at.
+fn last_checkout(repo: &Repository) -> Option<(String, Oid)> {
+    let reflog = repo.reflog("HEAD").ok()?;
+    reflog.iter().find_map(|entry| {
+        let message = entry.message().ok()??;
+        let target = message.strip_prefix("checkout: moving from ")?.split_once(" to ")?.1;
+        Some((target.to_string(), entry.id_new()))
+    })
+}
+
+/// `target` as Git's `dwim_ref` reads it when exactly one reference answers to it and that reference is `commit`
+/// (a tag peeled).
+fn named_commit(repo: &Repository, target: &str, commit: Oid) -> Option<String> {
+    let rules = [
+        target.to_string(),
+        format!("refs/{target}"),
+        format!("refs/tags/{target}"),
+        format!("refs/heads/{target}"),
+        format!("refs/remotes/{target}"),
+        format!("refs/remotes/{target}/HEAD"),
+    ];
+    let mut found: Vec<git2::Reference> = Vec::new();
+    for rule in &rules {
+        if let Ok(reference) = repo.find_reference(rule) {
+            found.push(reference);
+        }
+    }
+    let [reference] = found.as_slice() else { return None };
+    if reference.peel_to_commit().ok()?.id() != commit {
+        return None;
+    }
+    // (`dwim_ref` gives the name of the reference a symbolic one leads to: `origin` is `refs/remotes/origin/main`)
+    let resolved = reference.resolve().ok()?;
+    let full = resolved.name().ok()?;
+    // as `wt_status_get_detached_from` writes it: a tag or a remote-tracking branch without its prefix, a local branch
+    // (`refs/heads/side`) as it is; `HEAD` itself names nothing
+    if !full.starts_with("refs/") {
+        return None;
+    }
+    let name = full.strip_prefix("refs/tags/").or_else(|| full.strip_prefix("refs/remotes/")).unwrap_or(full);
+    Some(name.to_string())
 }

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{AppContext as _, Entity, Task, TestAppContext};
-use sgd_core::Worktree;
+use sgd_core::{Git, Worktree};
 use sgd_workspace::commands::{CommandRegistry, repository_commands as ids};
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel, DialogService, FieldId, FormModel};
@@ -102,11 +102,16 @@ fn name_of(path: &Path) -> String {
 impl Header {
     /// The shell with nothing open (the welcome screen).
     fn new(cx: &mut TestAppContext) -> Header {
-        Header::with_git(cx, common::git())
+        Header::new_over(cx, common::git())
     }
 
-    /// The same over `git` (the built-in engine, for the tests that must start no Git program).
-    fn with_git(cx: &mut TestAppContext, git: sgd_core::Git) -> Header {
+    /// As `new`, over `git` (the built-in engine, for the tests of the in-process writes and the tests that must start
+    /// no Git program).
+    fn with_git(cx: &mut TestAppContext, git: Git) -> Header {
+        Header::new_over(cx, git)
+    }
+
+    fn new_over(cx: &mut TestAppContext, git: Git) -> Header {
         let folder = Sandbox::new("header-settings");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
         settings.load();
@@ -163,6 +168,22 @@ impl Header {
         let header = Header::new(cx);
         header.open(cx, checkout);
         header
+    }
+
+    /// `opened` over the built-in engine (`native`) or over the Git program: the same cases run on both routes.
+    fn opened_on(cx: &mut TestAppContext, checkout: &Path, native: bool) -> (Header, Option<Git>) {
+        let (header, git) = Header::new_on(cx, native);
+        header.open(cx, checkout);
+        (header, git)
+    }
+
+    fn new_on(cx: &mut TestAppContext, native: bool) -> (Header, Option<Git>) {
+        if native {
+            let git = Git::native(Vec::<(String, String)>::new());
+            (Header::new_over(cx, git.clone()), Some(git))
+        } else {
+            (Header::new(cx), None)
+        }
     }
 
     /// C#: `Open`.
@@ -955,18 +976,32 @@ fn cancelling_a_clone_preserves_a_destination_created_after_dialog_validation(cx
     assert_eq!(std::fs::read(destination.join("keep.txt")).unwrap(), b"mine\n");
 }
 
-#[gpui::test]
-fn initialize_creates_a_repository_or_opens_an_existing_one(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("init");
+fn initialize_creates_a_repository_or_opens_an_existing_one_on(cx: &mut TestAppContext, native: bool) {
+    let sandbox = Sandbox::new(if native { "init_native" } else { "init" });
     let folder = sandbox.path(&["fresh"]);
     std::fs::create_dir_all(&folder).unwrap();
-    let header = Header::new(cx);
+    let (header, git) = Header::new_on(cx, native);
     header.files.folders.borrow_mut().push_back(Some(text_of(&folder)));
     assert!(header.execute(cx, ids::INITIALIZE));
     header.settle(cx);
     header.wait_for_checkout(cx, &folder);
     assert!(folder.join(".git").is_dir());
     assert_eq!(header.notice(cx).as_deref(), Some("Repository initialized"));
+    assert_eq!(cli(&folder, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(cli(&folder, &["status", "--porcelain"]), "");
+    if let Some(git) = git {
+        assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+    }
+}
+
+#[gpui::test]
+fn initialize_creates_a_repository_or_opens_an_existing_one(cx: &mut TestAppContext) {
+    initialize_creates_a_repository_or_opens_an_existing_one_on(cx, false);
+}
+
+#[gpui::test]
+fn initialize_creates_a_repository_in_process(cx: &mut TestAppContext) {
+    initialize_creates_a_repository_or_opens_an_existing_one_on(cx, true);
 }
 
 #[gpui::test]
@@ -1669,12 +1704,12 @@ fn a_failed_switch_after_stashing_says_the_changes_are_safe_in_the_stash(cx: &mu
     assert_eq!(cli(&main, &["stash", "list"]), "stash@{0}: On main: Before switching to target");
 }
 
-#[gpui::test]
-fn a_new_branch_keeps_the_changes_without_asking(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("newbranch");
+fn a_new_branch_keeps_the_changes_without_asking_on(cx: &mut TestAppContext, native: bool) {
+    let sandbox = Sandbox::new(if native { "newbranch_native" } else { "newbranch" });
     let main = init(&sandbox, "newbranch");
     sandbox.write(&main, "README.md", "# local edit\n");
-    let header = Header::opened(cx, &main);
+    sandbox.write(&main, "new.txt", "untracked\n");
+    let (header, git) = Header::opened_on(cx, &main, native);
     assert!(header.execute(cx, ids::NEW_BRANCH));
     let create = header.dialog::<NewBranchDialog>(cx);
     let name = create.read_with(cx, |d, _| d.name);
@@ -1688,8 +1723,87 @@ fn a_new_branch_keeps_the_changes_without_asking(cx: &mut TestAppContext) {
             cli(&main, &["status", "--porcelain"]),
             cli(&main, &["stash", "list"])
         ),
-        ("topic".to_string(), "M README.md".to_string(), String::new())
+        ("topic".to_string(), "M README.md\n?? new.txt".to_string(), String::new())
     );
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to topic"));
+    assert_eq!(cli(&main, &["reflog", "-1", "--format=%gs"]), "checkout: moving from main to topic");
+    if let Some(git) = git {
+        assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+    }
+}
+
+#[gpui::test]
+fn a_new_branch_keeps_the_changes_without_asking(cx: &mut TestAppContext) {
+    a_new_branch_keeps_the_changes_without_asking_on(cx, false);
+}
+
+#[gpui::test]
+fn a_new_branch_keeps_the_changes_without_asking_in_process(cx: &mut TestAppContext) {
+    a_new_branch_keeps_the_changes_without_asking_on(cx, true);
+}
+
+// ------------------------------------------------------------------------------------ the built-in engine (T5a)
+
+/// New branch and Delete run in process with Git's outcomes (the name already taken is refused in the dialog, an
+/// unmerged branch by Git's own sentence and it stays). Switching runs in process too (native_switch tests).
+#[gpui::test]
+fn new_and_delete_branches_run_in_process(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("branches_native");
+    let main = init(&sandbox, "branches");
+    cli(&main, &["branch", "merged"]);
+    cli(&main, &["switch", "--quiet", "-c", "unmerged"]);
+    commit(&sandbox, &main, "u.txt", "u", "Unmerged work");
+    cli(&main, &["switch", "--quiet", "main"]);
+    let (header, git) = Header::opened_on(cx, &main, true);
+    let git = git.expect("the built-in engine");
+
+    assert!(header.execute(cx, ids::NEW_BRANCH));
+    let create = header.dialog::<NewBranchDialog>(cx);
+    let name = create.read_with(cx, |d, _| d.name);
+    header.set_text(cx, &create, name, "main");
+    assert!(!create.read_with(cx, |d, cx| d.can_accept(cx)));
+    header.set_text(cx, &create, name, "topic");
+    header.accept(cx, &create);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "topic");
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to topic"));
+    assert_eq!(cli(&main, &["rev-parse", "topic"]), cli(&main, &["rev-parse", "main"]));
+
+    // Delete: a merged branch goes; an unmerged one is refused with Git's words and stays.
+    let row = header.branch_row(cx, "merged");
+    assert!(header.row_action(cx, ids::DELETE_BRANCH, RowTarget::Branch(row)));
+    let confirm = header.dialog::<ConfirmationDialog>(cx);
+    header.accept(cx, &confirm);
+    header.settle(cx);
+    let branches = cli(&main, &["branch", "--format=%(refname:short)"]);
+    assert!(!branches.lines().any(|line| line == "merged"), "{branches}");
+    assert_eq!(header.notice(cx).as_deref(), Some("Deleted merged"));
+    let row = header.branch_row(cx, "unmerged");
+    assert!(header.row_action(cx, ids::DELETE_BRANCH, RowTarget::Branch(row)));
+    let confirm = header.dialog::<ConfirmationDialog>(cx);
+    header.accept(cx, &confirm);
+    header.settle(cx);
+    let branches = cli(&main, &["branch", "--format=%(refname:short)"]);
+    assert!(branches.lines().any(|line| line == "unmerged"), "{branches}");
+    assert!(header.error_details(cx).contains("not fully merged"), "{}", header.error_details(cx));
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+}
+
+/// Before the first commit "New branch" only points HEAD at the new name, as Git does.
+#[gpui::test]
+fn a_new_branch_in_an_empty_repository_moves_only_head(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("newbranch_unborn");
+    let empty = sandbox.repository("empty", &[]);
+    let (header, git) = Header::opened_on(cx, &empty, true);
+    assert!(header.execute(cx, ids::NEW_BRANCH));
+    let create = header.dialog::<NewBranchDialog>(cx);
+    let name = create.read_with(cx, |d, _| d.name);
+    header.set_text(cx, &create, name, "topic");
+    header.accept(cx, &create);
+    header.settle(cx);
+    assert_eq!(cli(&empty, &["symbolic-ref", "HEAD"]), "refs/heads/topic");
+    assert_eq!(cli(&empty, &["for-each-ref"]), "");
+    assert_eq!(git.expect("native").cli_attempts(), Vec::<String>::new());
 }
 
 // The registry's rules (names from URLs, branch names) are in header_rules.rs.

@@ -13,6 +13,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// A `core.worktree` that names the very folder the checkout was opened at (a submodule's) changes nothing the
+/// inventory reads: references and configuration are in the Git directory.
+fn core_worktree_names_the_checkout(config: &git2::Config, location: &RepositoryLocation) -> bool {
+    location.worktree_path.as_deref().is_some_and(|folder| {
+        crate::native_open::core_worktree_is(config, &location.git_directory, &location.common_directory, folder)
+    })
+}
+
 impl Git {
     /// Branches, worktrees and remotes, equal to `branches`, `worktrees` and the remote names. Read in-process (no Git
     /// process) when the repository's layout and configuration are ones whose answer this library reproduces
@@ -80,7 +88,7 @@ impl Git {
         let repo = lease.repository();
         let config = repo.config().ok()?;
         if !same_path(repo.path(), &location.common_directory)
-            || config_has(&config, "core.worktree")
+            || (config_has(&config, "core.worktree") && !core_worktree_names_the_checkout(&config, location))
             || crate::native::unreadable_include(&config).is_some()
             || has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
@@ -154,7 +162,7 @@ impl Git {
         let repo = lease.repository();
         let config = repo.config().ok()?;
         if !same_path(repo.path(), &location.common_directory)
-            || config_has(&config, "core.worktree")
+            || (config_has(&config, "core.worktree") && !core_worktree_names_the_checkout(&config, location))
             || crate::native::unreadable_include(&config).is_some()
             || has_link_in_path(&location.common_directory)
         {

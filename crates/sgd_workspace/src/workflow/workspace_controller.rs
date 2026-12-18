@@ -1091,7 +1091,7 @@ mod open_retry_tests {
         );
         let error = read.unwrap_err();
         assert!(sgd_core::busy(&error).is_some(), "{error:#}");
-        assert!(format!("{error:#}").contains("Try again"), "{error:#}");
+        assert!(format!("{error:#}").contains("Press F5 to read it again"), "{error:#}");
         assert_eq!(again.get(), 1, "one retry, not a loop");
     }
 

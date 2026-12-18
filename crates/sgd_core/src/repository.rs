@@ -41,7 +41,7 @@ fn linked_path(worktree: &Worktree) -> Result<String> {
 }
 
 /// C#: `FilePathspec`: the NUL-separated paths of `files` (a renamed file's old path too), without duplicates.
-fn file_pathspec(files: &[Change], indexed: bool) -> Result<String> {
+pub(crate) fn file_pathspec(files: &[Change], indexed: bool) -> Result<String> {
     if files.is_empty() {
         anyhow::bail!("Choose at least one file.");
     }
@@ -134,6 +134,9 @@ impl Git {
 
     /// `git init --initial-branch=main` in `directory`, then opens it. C#: `InitializeAsync`.
     pub fn initialize(&self, directory: &Path) -> Result<RepositoryLocation> {
+        if self.is_native() {
+            return crate::native_write::init(self, directory, "main");
+        }
         let path = full_path(directory);
         let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone());
         let args = vec!["init".to_string(), "--initial-branch=main".to_string(), "--".to_string(), text(&path)];
@@ -141,11 +144,25 @@ impl Git {
         self.open(&path)
     }
 
-    /// `git add -A` for the files (a renamed file's old path too). C#: `StageAsync`.
+    /// `git add -A` for the files (a renamed file's old path too). C#: `StageAsync`. The built-in engine stages in
+    /// process (`native_write::staging`).
     pub fn stage(&self, location: &RepositoryLocation, files: &[Change]) -> Result<()> {
+        self.stage_cancellable(location, files, &Cancel::new())
+    }
+
+    /// `stage`, which the built-in engine stops (nothing staged, no lock left) when `cancel` is cancelled, also while
+    /// it works through a large selection. A Git program cannot be stopped half-way: with one, `cancel` only ends the
+    /// wait for another write.
+    pub fn stage_cancellable(&self, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
+        if self.is_native() {
+            return self.in_write_lock(location, cancel, None, || {
+                crate::native_write::staging::stage(self, location, files, cancel)
+            });
+        }
         let selection = file_pathspec(files, false)?;
-        self.mutate(
+        self.mutate_cancellable(
             location,
+            cancel,
             &strings(&["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]),
             true,
             true,
@@ -155,8 +172,18 @@ impl Git {
 
     /// `git restore --staged` for the files, or `git rm --cached` before the first commit. C#: `UnstageAsync`.
     pub fn unstage(&self, location: &RepositoryLocation, files: &[Change]) -> Result<()> {
+        self.unstage_cancellable(location, files, &Cancel::new())
+    }
+
+    /// `unstage`, with `cancel` as in [`Git::stage_cancellable`].
+    pub fn unstage_cancellable(&self, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
+        if self.is_native() {
+            return self.in_write_lock(location, cancel, None, || {
+                crate::native_write::staging::unstage(self, location, files, cancel)
+            });
+        }
         let selection = file_pathspec(files, true)?;
-        self.in_write_lock(location, &Cancel::new(), None, || {
+        self.in_write_lock(location, cancel, None, || {
             let tip = self.resolve_tip(location)?;
             let args = if tip.is_none() {
                 strings(&["rm", "--cached", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"])
@@ -199,6 +226,16 @@ impl Git {
             .collect(),
             None => Vec::new(),
         };
+        if self.is_native() {
+            // In process: `cancel` also ends a hook that is running and stops the commit before its branch moves.
+            let request = crate::native_write::CommitRequest {
+                message: message.to_string(),
+                default_identity: default_identity.cloned(),
+            };
+            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+                crate::native_write::commit(self, location, &request, cancel).map(drop)
+            });
+        }
         let args: Vec<String> = ["commit".to_string(), "--message".to_string(), message.to_string()].into();
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
             self.run_local_write(location, &require_worktree(location)?, &args, progress, &identity_environment)
@@ -276,11 +313,22 @@ impl Git {
     /// `git switch --create <name>`. C#: `CreateBranchAsync`.
     pub fn create_branch(&self, location: &RepositoryLocation, name: &str) -> Result<()> {
         ensure_branch_name(name)?;
+        if self.is_native() {
+            // The branch at HEAD and HEAD on it: no file changes, so nothing can be left half-done.
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_write::create_branch(self, location, name, &Cancel::new())
+            });
+        }
         self.mutate(location, &strings(&["switch", "--create", name]), true, false, None)
     }
 
     /// `git branch --delete -- <name>`. C#: `DeleteBranchAsync`.
     pub fn delete_branch(&self, location: &RepositoryLocation, name: &str) -> Result<()> {
+        if self.is_native() {
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_write::delete_branch(self, location, name, false, &Cancel::new()).map(drop)
+            });
+        }
         self.mutate(location, &strings(&["branch", "--delete", "--", name]), false, false, None)
     }
 

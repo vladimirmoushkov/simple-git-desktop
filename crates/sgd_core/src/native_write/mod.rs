@@ -34,6 +34,7 @@ pub mod hooks;
 pub mod identity;
 pub mod index_txn;
 pub mod init;
+pub mod leading_link;
 pub mod lock_file;
 pub mod lock_owner;
 pub mod merge_compute;
@@ -42,6 +43,7 @@ pub mod path_removal;
 pub mod path_rules;
 pub mod refs;
 pub mod rewrite;
+pub mod staging;
 pub mod worktree_guard;
 pub mod worktree_writer;
 
@@ -80,6 +82,42 @@ pub fn enable_flush_to_disk(enabled: bool) {
     }
 }
 
+/// While alive, the objects libgit2 writes are not flushed one by one (the setting `enable_flush_to_disk` makes is
+/// switched off, and back on when the last guard goes). Git's own default does not flush loose objects either
+/// (`core.fsync` is `committed,-loose-object`), and a flush per object costs about 10 ms: staging 5,000 files took
+/// 50 s with it. Used only for a bulk `stage`, before the index itself is written with the setting back on; a
+/// concurrent write in another thread of the process has the same relaxed rule meanwhile.
+pub(crate) struct ObjectsWithoutFlush;
+
+#[doc(hidden)]
+pub fn relaxed_for_tests() -> impl Drop {
+    ObjectsWithoutFlush::begin()
+}
+
+static RELAXED: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+impl ObjectsWithoutFlush {
+    pub fn begin() -> Self {
+        flush_to_disk_once();
+        let mut count = RELAXED.lock().unwrap_or_else(|e| e.into_inner());
+        if *count == 0 {
+            enable_flush_to_disk(false);
+        }
+        *count += 1;
+        Self
+    }
+}
+
+impl Drop for ObjectsWithoutFlush {
+    fn drop(&mut self) {
+        let mut count = RELAXED.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            enable_flush_to_disk(true);
+        }
+    }
+}
+
 fn flush_to_disk_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| enable_flush_to_disk(true));
@@ -96,6 +134,11 @@ pub(crate) fn resolved_folder(folder: &std::path::Path) -> std::path::PathBuf {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
         _ => canonical,
     }
+}
+
+/// The checkout at `workdir` opened by the folder it really is in (see [`resolved_folder`]).
+pub(crate) fn open_resolved(workdir: &std::path::Path) -> Result<Repository> {
+    Repository::open(resolved_folder(workdir)).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))
 }
 
 fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -142,7 +185,7 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     // file) is refused "exists" for a file it makes through a junction or a folder link in some environments, and
     // everything below is derived from what the handle says.
     let workdir = resolved_folder(workdir);
-    let repo = Repository::open(&workdir).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))?;
+    let repo = open_resolved(&workdir)?;
     let repo = reopened_through_resolved_folders(repo, &workdir);
     let config = repo
         .config()

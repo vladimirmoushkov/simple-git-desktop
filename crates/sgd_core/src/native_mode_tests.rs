@@ -87,7 +87,7 @@ fn busy_is_its_own_error_never_unsupported() {
     let found = busy(&error).expect("busy");
     assert_eq!(found.operation, "status");
     let text = found.to_string();
-    assert!(text.contains("Try again") && !text.contains("can't"), "{text}");
+    assert!(text.contains("F5") && !text.contains("Git program") && !text.contains("can't"), "{text}");
     assert!(busy(&unsupported_error("status", "x")).is_none());
     assert!(busy(&git_error("fatal", 128)).is_none());
 }
@@ -151,4 +151,29 @@ fn the_ownership_message_names_the_top_folder_and_is_no_command() {
 #[test]
 fn the_engine_is_described_for_settings_and_diagnostics() {
     assert!(engine_description().starts_with("built-in (libgit2 1."), "{}", engine_description());
+}
+
+#[test]
+fn the_built_in_engines_configuration_context_never_reads_the_owners_home() {
+    // Alone, this test is the first thing in the process to build a context. The unit tests share libgit2's search
+    // paths: a context built before the test environment was in place (the owner's real HOME) claimed them for the
+    // whole run, and every later command-route alignment declined ("configuration folders differ"): twelve parity tests
+    // failed in a parallel run and passed alone.
+    let git = Git::native(Vec::new());
+    let found = git.config_context().locations().config_global;
+    assert!(
+        found.iter().any(|file| file.to_string_lossy().contains("simplegit-core-tests")),
+        "the context reads {found:?}, not the private test home"
+    );
+}
+
+#[test]
+fn a_command_gits_alignment_works_after_the_built_in_engine_took_the_search_paths() {
+    let engine = Git::native(Vec::new());
+    if engine.config_context().activate().is_err() {
+        return; // an unsupported variable in this environment: nothing is claimed
+    }
+    let git = crate::index_tests::common::git();
+    let locations = git.locations().current().expect("known locations");
+    crate::native::align_search_paths(&locations).expect("the same folders are the same configuration");
 }

@@ -1111,6 +1111,62 @@ fn attr_tree_is_declined() {
     );
 }
 
+/// Holds `path` open without sharing (a read of it fails with a sharing violation) for `hold`, on a thread of its own;
+/// returns when the hold is in place.
+#[cfg(windows)]
+fn hold_file(path: &Path, hold: std::time::Duration) -> std::thread::JoinHandle<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (held, wait) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    let thread = std::thread::spawn(move || {
+        let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).expect("hold the file");
+        held.send(()).expect("say so");
+        std::thread::sleep(hold);
+        drop(file);
+    });
+    wait.recv().expect("the hold is in place");
+    thread
+}
+
+/// A file an antivirus scan or an editor holds for a moment is read a little later, as Git reads it, not shown as "in
+/// use": the pauses between the tries cover 300 ms.
+#[cfg(windows)]
+#[test]
+fn a_working_file_held_for_300_ms_is_still_diffed() {
+    let repo = Repo::new("held-300");
+    repo.write("held.txt", b"one\ntwo\nthree\n");
+    repo.commit_all();
+    repo.write("held.txt", b"one\n2\nthree\n");
+    let request = repo.request(DiffKind::Worktree, "held.txt");
+    let thread = hold_file(&repo.root.join("held.txt"), std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let text = try_patch(&repo.git, &repo.location(), &request).expect("the diff answers after the hold ends");
+    thread.join().unwrap();
+    assert!(text.contains("-two") && text.contains("+2"), "{text}");
+    assert!(started.elapsed() < std::time::Duration::from_millis(1500), "{:?}", started.elapsed());
+}
+
+/// A file that stays held is `Busy` after about a second, never a hang and never "not supported".
+#[cfg(windows)]
+#[test]
+fn a_working_file_that_stays_held_is_busy_after_about_a_second() {
+    let repo = Repo::new("held-long");
+    repo.write("held.txt", b"one\ntwo\n");
+    repo.commit_all();
+    repo.write("held.txt", b"one\n2\n");
+    let request = repo.request(DiffKind::Worktree, "held.txt");
+    let thread = hold_file(&repo.root.join("held.txt"), std::time::Duration::from_millis(2500));
+    let started = std::time::Instant::now();
+    let result = try_patch(&repo.git, &repo.location(), &request);
+    let waited = started.elapsed();
+    thread.join().unwrap();
+    assert!(matches!(result, Err(Stop::Busy(_))), "{result:?}");
+    assert!(
+        waited >= std::time::Duration::from_millis(900) && waited < std::time::Duration::from_millis(2400),
+        "{waited:?}"
+    );
+}
+
 #[path = "native_patch_g2_tests.rs"]
 mod g2;
 

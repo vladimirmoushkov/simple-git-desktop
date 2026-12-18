@@ -593,3 +593,111 @@ fn with_whitespace_ignored_the_gutter_picks_nothing_and_the_menu_says_why(cx: &m
         .read_with(&view.cx, |commands, _| commands.command(changes_commands::STAGE_LINES).tooltip().to_string());
     assert_eq!(reason, "Turn off Ignore whitespace changes to stage single lines");
 }
+
+// ------------------------------------------------- T2.6: the same surfaces over the built-in engine, no Git program
+
+fn open_native(cx: &mut TestAppContext, name: &str) -> (Sandbox, PathBuf, String, ViewHarness) {
+    let sandbox = Sandbox::new(name);
+    let (checkout, base) = fixture(&sandbox);
+    let mut view = ViewHarness::open_native(cx, &checkout);
+    wait_rows(&mut view);
+    (sandbox, checkout, base, view)
+}
+
+fn no_program_was_asked(view: &ViewHarness) {
+    assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn native_both_gutters_the_staged_marks_and_the_menu_write_the_lines_they_name(cx: &mut TestAppContext) {
+    let (_sandbox, checkout, base, mut view) = open_native(cx, "view_native_lines");
+    // The before gutter picks the removal, the after gutter the addition; together they are the replacement.
+    let row = row_of(&mut view, 1, "line three");
+    let (before, after) = (gutter(&mut view, 0, row), gutter(&mut view, 1, row));
+    click(&mut view, after, Modifiers::none());
+    assert_eq!((picked(&mut view, 0, row), picked(&mut view, 1, row)), (Some(false), Some(true)));
+    click(&mut view, before, Modifiers::none());
+    assert_eq!((picked(&mut view, 0, row), picked(&mut view, 1, row)), (Some(true), Some(true)));
+    assert_eq!(index(&checkout), base, "picking writes nothing");
+    view.click("lines:apply");
+    wait_written(&mut view);
+    assert_eq!(index(&checkout), base.replace("line 3\n", "line three\n"));
+    assert_eq!(lists(&mut view), (vec![FILE.to_string()], vec![FILE.to_string()]));
+    // What was staged is no longer a change of the unstaged comparison: it shows only the other hunk.
+    let lines = lines(&mut view);
+    assert!(view.wait_until(|_, cx| !lines.read(cx).reading_staged_lines()));
+    wait_rows(&mut view);
+    let tree = A11yTree::of(&mut view.cx);
+    assert!(tree.find(Role::Label, "Staged line 3").is_none());
+    assert!(tree.find(Role::CheckBox, "Added line 3").is_none());
+    tree.expect(Role::CheckBox, "Added line 51");
+
+    // The context menu, opened on the added line of the second hunk, stages just that line.
+    let row = row_of(&mut view, 1, "line fifty-one");
+    let at = cell(&mut view, 1, row, 2);
+    view.cx.simulate_mouse_move(at, None, Modifiers::none());
+    view.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    view.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    view.cx.run_until_parked();
+    view.draw();
+    view.click(&format!("menu:{}", changes_commands::STAGE_LINE));
+    wait_written(&mut view);
+    let expected = base.replace("line 3\n", "line three\n").replace("line 50\n", "line 50\nline fifty-one\n");
+    assert_eq!(index(&checkout), expected);
+    // The staged list's comparison names the staged changes, and a click on a staged number takes one back.
+    view.click("staged:0");
+    wait_rows(&mut view);
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Label, "Staged removal, line 3");
+    tree.expect(Role::Label, "Staged addition, line 3");
+    let row = row_of(&mut view, 1, "line fifty-one");
+    let at = number(&mut view, 1, row);
+    click(&mut view, at, Modifiers::none());
+    wait_written(&mut view);
+    assert_eq!(index(&checkout), base.replace("line 3\n", "line three\n"));
+    // The oracle: the file itself was never touched, and Git agrees with what the lists say.
+    let changed = base.replace("line 3\n", "line three\n").replace("line 50\n", "line fifty\nline fifty-one\n");
+    assert_eq!(std::fs::read_to_string(checkout.join(FILE)).unwrap(), changed);
+    assert_eq!(common::run(&checkout, &["status", "--porcelain=v1"]).trim(), format!("MM {FILE}"));
+    no_program_was_asked(&view);
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn native_a_file_with_staged_and_unstaged_edits_marks_each_part_and_a_pick_is_independent(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_native_staged_marks");
+    let checkout = sandbox.repository("orchard", &[(FILE, "first\nold\nlast\n")]);
+    sandbox.write(&checkout, FILE, "first\nstaged\nlast\n");
+    common::run(&checkout, &["add", "--", FILE]);
+    sandbox.write(&checkout, FILE, "first\nstaged\nchanged\n");
+    let mut view = ViewHarness::open_native(cx, &checkout);
+    wait_rows(&mut view);
+    let lines = lines(&mut view);
+    view.advance(std::time::Duration::from_millis(150));
+    assert!(view.wait_until(|_, cx| !lines.read(cx).reading_staged_lines()));
+    assert_eq!(lists(&mut view), (vec![FILE.to_string()], vec![FILE.to_string()]));
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Label, "Staged line 2");
+    assert!(tree.find(Role::Label, "Staged line 3").is_none());
+    view.click("staged:0");
+    wait_rows(&mut view);
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Label, "Staged removal, line 2");
+    tree.expect(Role::Label, "Staged addition, line 2");
+    // A pick in the staged comparison writes nothing and does not touch the other list.
+    let row = row_of(&mut view, 1, "staged");
+    let check = gutter(&mut view, 1, row);
+    click(&mut view, check, Modifiers::none());
+    assert_eq!(count(&mut view), 1);
+    assert_eq!(index(&checkout), "first\nstaged\nlast\n");
+    assert_eq!(lists(&mut view), (vec![FILE.to_string()], vec![FILE.to_string()]));
+    // Back in the unstaged list the pick is gone with the comparison; staging its change stages only that change.
+    view.click("unstaged:0");
+    wait_rows(&mut view);
+    assert_eq!(count(&mut view), 0);
+    let row = row_of(&mut view, 1, "changed");
+    let at = number(&mut view, 1, row);
+    click(&mut view, at, Modifiers::none());
+    wait_written(&mut view);
+    assert_eq!(index(&checkout), "first\nstaged\nlast\nchanged\n");
+    no_program_was_asked(&view);
+}

@@ -106,11 +106,26 @@ fn a_pick_resolved_to_no_changes_is_refused_like_git_and_nothing_changes() {
     let before = (snapshot(&pair.native), state_files(&pair.native));
     let oracle = git_commit_in_pick(&pair.git, T0 + 900, &[]);
     assert_eq!(oracle.code, 1, "{}", oracle.text());
+    // with a message of the caller's, Git writes it to COMMIT_EDITMSG before it finds that there is nothing to commit
+    let oracle_with_message = git_commit_in_pick(&pair.git, T0 + 900, &["-m", "words"]);
+    assert_eq!(oracle_with_message.code, 1, "{}", oracle_with_message.text());
+    let git_message = std::fs::read(git_dir(&pair.git).join("COMMIT_EDITMSG")).unwrap();
     for message in ["", "words"] {
         let request = CommitRequest { message: message.into(), default_identity: None };
         let error = commit(&native_dated(T0 + 900), &pair.location(), &request, &Cancel::new()).expect_err("empty");
         let text = format!("{error}");
         assert!(text.contains("nothing to commit") && text.contains("git commit --allow-empty"), "{text}");
+        // the whole refusal is Git's: the status sentence ("nothing to commit, working tree clean") included
+        // (the oracle's text is its exit code and both of its streams, joined by a blank)
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            words(&text),
+            words(oracle.text().trim_start_matches("exit 1:")),
+            "the refusal of the pick that came out empty"
+        );
+        if message == "words" {
+            assert_eq!(std::fs::read(git_dir(&pair.native).join("COMMIT_EDITMSG")).unwrap(), git_message);
+        }
         assert!(oracle.text().contains("The previous cherry-pick is now empty"), "{}", oracle.text());
         assert!(
             oracle.text().contains("--allow-empty") && oracle.text().contains("cherry-pick --skip"),

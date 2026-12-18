@@ -49,6 +49,8 @@ pub struct ViewHarness {
     /// The shell's clock: advance it for the shell's timed waits (debounces, retries).
     pub clock: Arc<ManualClock>,
     pub cx: VisualTestContext,
+    /// The Git the shell runs on (`cli_attempts` says which programs the built-in engine was asked to start).
+    pub git: sgd_core::Git,
     _settings: Sandbox,
 }
 
@@ -64,6 +66,12 @@ impl ViewHarness {
         assert!(opened, "the checkout did not open");
         harness.settle();
         harness
+    }
+
+    /// As [`ViewHarness::open`], over the built-in Git engine: no Git program is ever started (the test checks
+    /// `cli_attempts_total`).
+    pub fn open_native(cx: &mut TestAppContext, checkout: &Path) -> ViewHarness {
+        Self::open_with_git(cx, checkout, sgd_core::Git::native(Vec::new()))
     }
 
     /// As [`ViewHarness::open`], over `git` (the built-in engine, to see what it does without a Git program).
@@ -100,6 +108,7 @@ impl ViewHarness {
             crate::dialogs::bind_keys(cx);
         });
         let clock = ManualClock::new();
+        let shell_git = git.clone();
         let shell = cx.update(|cx| {
             let services = crate::platform::create_platform_services(ThemePreference::System, cx);
             cx.set_global(crate::dialogs::DialogPlatform { files: services.files.clone() });
@@ -132,7 +141,8 @@ impl ViewHarness {
             let handle = visual.update(|window, _| window.window_handle());
             visual.simulate_window_decorations_change(handle, gpui::Decorations::Client { tiling: Default::default() });
         }
-        let harness = ViewHarness { workspace, shell, clock, cx: visual.clone(), _settings: settings_folder };
+        let harness =
+            ViewHarness { workspace, shell, clock, cx: visual.clone(), git: shell_git, _settings: settings_folder };
         harness.cx.simulate_resize(gpui::size(gpui::px(1270.), gpui::px(810.)));
         harness
     }

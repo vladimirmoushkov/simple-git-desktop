@@ -11,6 +11,7 @@
 //! an unconverted side as if it were the converted one.
 
 use crate::index::IndexFile;
+use crate::process::Decline;
 use git2::{Oid, Repository};
 use std::borrow::Cow;
 
@@ -67,26 +68,31 @@ pub(super) fn safecrlf_is_valid(config: &git2::Config) -> bool {
     }
 }
 
-/// The conversion Git applies to `path` (convert.c `convert_attrs`, to-repository direction). None for an attribute
-/// value or a configuration the in-process routes do not reproduce, and for attributes that could not be read.
+/// The conversion Git applies to `path` (convert.c `convert_attrs`, to-repository direction). A `Decline` says why not,
+/// for an attribute value or a configuration the in-process routes do not reproduce, and for attributes that could not
+/// be read (an attribute file that is a folder, a link in the index or larger than the limit is named by the reader).
 pub(super) fn action_for(
     attributes: &super::attributes::Attributes,
     index: &dyn super::attributes::IndexBlobs,
     config: &git2::Config,
     path: &str,
-) -> Option<Action> {
+) -> Result<Action, Decline> {
     use super::attributes::Setting;
-    let resolved = attributes.resolve(path, index).ok()?;
+    let resolved = attributes.resolve(path, index)?;
     // `ident` and `filter` (and `working-tree-encoding`) change the content when they are set to something; unset
     // (`-ident`, which the `binary` macro does not set) is the same as absent.
     for name in ["ident", "filter", "working-tree-encoding"] {
         if !matches!(resolved.get(name), Setting::Unspecified | Setting::Unset) {
-            return None;
+            return Err(Decline::new(format!(
+                "the `{name}` attribute applies to {path}: Git converts the file with it, which this reading does not"
+            )));
         }
     }
     // The historical `crlf` attribute counts only where `text` says nothing (convert.c `convert_attrs`).
     if matches!(resolved.get("text"), Setting::Unspecified) && !matches!(resolved.get("crlf"), Setting::Unspecified) {
-        return None;
+        return Err(Decline::new(format!(
+            "the `crlf` attribute applies to {path} and this reading does not follow it"
+        )));
     }
     let mut action = match resolved.get("text") {
         Setting::Set => Some(Action::Text),
@@ -94,7 +100,11 @@ pub(super) fn action_for(
         Setting::Unspecified => None,
         Setting::Value(value) if value == "auto" => Some(Action::Auto),
         Setting::Value(value) if value == "input" => Some(Action::Text),
-        Setting::Value(_) => return None,
+        Setting::Value(value) => {
+            return Err(Decline::new(format!(
+                "the `text` attribute of {path} has a value Git does not read ({value})"
+            )));
+        }
     };
     if action != Some(Action::Verbatim)
         && let Setting::Value(eol) = resolved.get("eol")
@@ -102,9 +112,9 @@ pub(super) fn action_for(
     {
         action = Some(if action == Some(Action::Auto) { Action::Auto } else { Action::Text });
     }
-    Some(match action {
+    Ok(match action {
         Some(action) => action,
-        None => match autocrlf(config)? {
+        None => match autocrlf(config).ok_or_else(|| Decline::new("core.autocrlf has a value Git would reject"))? {
             AutoCrlf::False => Action::Verbatim,
             AutoCrlf::True | AutoCrlf::Input => Action::Auto,
         },
@@ -233,16 +243,17 @@ pub(super) fn index_blob_has_cr(index: &IndexFile, repo: &Repository, path: &str
 // `.gitattributes` is never asked. The caller resolves the attributes with `Attributes` in the direction of its command
 // (`ReadOrder::FileThenIndex` to add and compare, `IndexThenFile` to check out) and hands the result to `plan`.
 
-/// convert.c `enum convert_crlf_action`, after `convert_attrs` has settled it (`text` has become `TextCrlf` or
-/// `TextInput`, an undefined action has become `Binary` or one of the `Auto` kinds by `core.autocrlf`).
+/// convert.c `enum convert_crlf_action` (`CRLF_TEXT_CRLF` is `TextToWindows`, `CRLF_AUTO_CRLF` is `AutoToWindows`),
+/// after `convert_attrs` has settled it (`text` has become `TextToWindows` or `TextInput`, an undefined action has
+/// become `Binary` or one of the `Auto` kinds by `core.autocrlf`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Crlf {
     Binary,
     TextInput,
-    TextCrlf,
+    TextToWindows,
     Auto,
     AutoInput,
-    AutoCrlf,
+    AutoToWindows,
 }
 
 /// What Git does to the content of one path: line ends, and the `ident` keyword.
@@ -250,6 +261,13 @@ pub(crate) enum Crlf {
 pub(crate) struct Plan {
     pub crlf: Crlf,
     pub ident: bool,
+}
+
+impl Plan {
+    /// Content passes through untouched in both directions.
+    pub(crate) fn is_identity(&self) -> bool {
+        self.crlf == Crlf::Binary && !self.ident
+    }
 }
 
 /// A `filter` or a `working-tree-encoding` that applies: something this converter does not do.
@@ -348,6 +366,11 @@ impl Converter {
         Ok(Converter { autocrlf, eol_is_crlf, safecrlf })
     }
 
+    /// The same settings with `core.safecrlf` off: for a caller that has checked the round trip itself.
+    pub(crate) fn without_safecrlf(self) -> Converter {
+        Converter { safecrlf: SafeCrlf::Off, ..self }
+    }
+
     /// convert.c `convert_attrs`, for attributes already resolved. Err when a `filter` or a
     /// `working-tree-encoding` applies (named, so the caller can say which).
     pub(crate) fn plan(&self, resolved: &super::attributes::Resolved) -> Result<Plan, Unconverted> {
@@ -370,21 +393,21 @@ impl Converter {
         let crlf = match (state, eol) {
             (Said::Binary, _) => Crlf::Binary,
             (Said::Auto, Some(false)) => Crlf::AutoInput,
-            (Said::Auto, Some(true)) => Crlf::AutoCrlf,
+            (Said::Auto, Some(true)) => Crlf::AutoToWindows,
             (Said::Auto, None) => Crlf::Auto,
             (_, Some(false)) => Crlf::TextInput,
-            (_, Some(true)) => Crlf::TextCrlf,
+            (_, Some(true)) => Crlf::TextToWindows,
             (Said::TextInput, None) => Crlf::TextInput,
             (Said::Text, None) => {
                 if self.eol_is_crlf {
-                    Crlf::TextCrlf
+                    Crlf::TextToWindows
                 } else {
                     Crlf::TextInput
                 }
             }
             (Said::Undefined, None) => match self.autocrlf {
                 AutoCrlf::False => Crlf::Binary,
-                AutoCrlf::True => Crlf::AutoCrlf,
+                AutoCrlf::True => Crlf::AutoToWindows,
                 AutoCrlf::Input => Crlf::AutoInput,
             },
         };
@@ -396,7 +419,7 @@ impl Converter {
     /// only when the answer decides (`text=auto`, with a CRLF in the content): `Some(content)`, or None when the path
     /// has no regular entry; Err when it could not be read.
     pub(crate) fn to_git(
-        &self,
+        self,
         plan: Plan,
         path: &str,
         mut bytes: Vec<u8>,
@@ -404,7 +427,7 @@ impl Converter {
     ) -> Result<Vec<u8>, Stopped> {
         if plan.crlf != Crlf::Binary && !bytes.is_empty() {
             let stats = gather(&bytes);
-            let automatic = matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf);
+            let automatic = matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoToWindows);
             let mut drop_cr = stats.crlf > 0;
             let mut stop = false;
             if automatic {
@@ -436,14 +459,14 @@ impl Converter {
     /// convert.c `check_global_conv_flags_eol` for `core.safecrlf=true`: "git add" and then "git checkout" must give
     /// the file back.
     fn check_round_trip(&self, crlf: Crlf, path: &str, stats: &Stats, drop_cr: bool) -> Result<(), Stopped> {
-        let automatic = matches!(crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf);
+        let automatic = matches!(crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoToWindows);
         let (mut new_crlf, mut new_lonelf) = (stats.crlf, stats.lonelf);
         if drop_cr {
             new_lonelf += new_crlf;
             new_crlf = 0;
         }
         let output_crlf = match crlf {
-            Crlf::TextCrlf | Crlf::AutoCrlf => true,
+            Crlf::TextToWindows | Crlf::AutoToWindows => true,
             Crlf::Auto => self.eol_is_crlf,
             _ => false,
         };
@@ -462,7 +485,8 @@ impl Converter {
 
     /// Blob content on its way out to the working folder (`convert_to_working_tree`: `ident`, then line ends).
     /// `id` is the blob's object id, which `ident` writes into the file.
-    pub(crate) fn to_worktree<'a>(&self, plan: Plan, content: &'a [u8], id: Oid) -> Cow<'a, [u8]> {
+    #[allow(dead_code)] // the switch, the clone and the status of other lanes call it
+    pub(crate) fn to_worktree<'a>(self, plan: Plan, content: &'a [u8], id: Oid) -> Cow<'a, [u8]> {
         let mut out = Cow::Borrowed(content);
         if plan.ident
             && let Some(expanded) = ident_to_worktree(&out, id)
@@ -471,7 +495,7 @@ impl Converter {
         }
         let output_crlf = match plan.crlf {
             Crlf::Binary | Crlf::TextInput | Crlf::AutoInput => false,
-            Crlf::TextCrlf | Crlf::AutoCrlf => true,
+            Crlf::TextToWindows | Crlf::AutoToWindows => true,
             Crlf::Auto => self.eol_is_crlf,
         };
         if !output_crlf || out.is_empty() {
@@ -481,7 +505,7 @@ impl Converter {
         if stats.lonelf == 0 {
             return out;
         }
-        if matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoCrlf)
+        if matches!(plan.crlf, Crlf::Auto | Crlf::AutoInput | Crlf::AutoToWindows)
             && (stats.lonecr > 0 || stats.crlf > 0 || is_binary(&stats))
         {
             return out;
@@ -551,6 +575,7 @@ fn ident_to_git(bytes: Vec<u8>) -> Vec<u8> {
 
 /// convert.c `ident_to_worktree`: `$Id$` and `$Id: ... $` on one line become `$Id: <blob id> $`. None when there is
 /// nothing to expand.
+#[allow(dead_code)] // reached through `to_worktree`
 fn ident_to_worktree(bytes: &[u8], id: Oid) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = 0;

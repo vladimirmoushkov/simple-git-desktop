@@ -438,6 +438,44 @@ fn s7_empty_untracked_folders_go_with_include_untracked() {
     assert_eq!(s.command.join("emptydir/inner").exists(), s.native.join("emptydir/inner").exists());
 }
 
+/// S7 speed: a folder that is ignored as a whole is never entered by the cleanup of the empty folders (an ignored
+/// `node_modules` can hold fifty thousand files), while the untracked empty folders next to it still go.
+#[test]
+fn s7_the_cleanup_does_not_enter_an_ignored_folder() {
+    let sb = Sandbox::new("s7_ignored_folder");
+    let dir = sb.path("repo");
+    fixture(&dir);
+    write(&dir, ".gitignore", "node_modules/\n*.log\n");
+    git_ok(&dir, &["add", ".gitignore"]);
+    git_dated_ok(&dir, T0 + 10, &["commit", "-q", "-m", "ignore"]);
+    for n in 0..20 {
+        write(&dir, &format!("node_modules/pkg{n}/deep/f.js"), "x\n");
+    }
+    std::fs::create_dir_all(dir.join("node_modules/empty/inner")).unwrap();
+    std::fs::create_dir_all(dir.join("emptydir/inner")).unwrap();
+    write(&dir, "a.txt", "changed\n");
+    let entered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = std::sync::Arc::clone(&entered);
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
+        if let Some(folder) = at.strip_prefix("stash:folder:") {
+            seen.lock().unwrap().push(folder.to_string());
+        }
+        None
+    })));
+    let git = native_dates_only(T0 + 100);
+    let result = git.stash(&location(&dir), None, true, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    result.expect("the push");
+    let entered = entered.lock().unwrap().clone();
+    assert!(entered.iter().all(|folder| !folder.starts_with("node_modules")), "entered: {entered:?}");
+    assert!(
+        entered.iter().any(|folder| folder == "emptydir"),
+        "the untracked folders are still looked at: {entered:?}"
+    );
+    assert!(!dir.join("emptydir").exists(), "the empty untracked folder goes");
+    assert!(dir.join("node_modules/empty/inner").exists(), "an ignored folder is left as it is");
+}
+
 // ------------------------------------------------------------------------------------------------------------- S8
 
 /// S8: "take ours / theirs" stages what `git add` makes of the file `git checkout` wrote: the cleaned bytes, and the

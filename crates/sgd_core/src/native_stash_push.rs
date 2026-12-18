@@ -478,9 +478,15 @@ fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path) {
             if path.join(".git").exists() {
                 continue;
             }
+            // a folder that is ignored as a whole stays as it is, and nothing in it is looked at (Git's clean does not
+            // enter it either: an ignored folder can hold any number of files)
+            if repo.status_should_ignore(Path::new(&format!("{child}/"))).unwrap_or(true) {
+                continue;
+            }
+            let _ = crate::native_write::failpoint(&format!("stash:folder:{child}"));
             walk(repo, base, &child);
             let empty = std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none());
-            if empty && !repo.status_should_ignore(Path::new(&format!("{child}/"))).unwrap_or(true) {
+            if empty {
                 let _ = std::fs::remove_dir(&path);
             }
         }

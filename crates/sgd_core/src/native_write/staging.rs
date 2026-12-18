@@ -206,7 +206,7 @@ fn finish(mut txn: IndexTxn, git: &Git, operation: &str, hooks: &mut HookSet) ->
 
 /// Git's racily-clean smudge (`IndexTxn::smudge_racy`), with the content of a file read as `git add` reads it. What cannot
 /// be set up (the attributes could not be read) leaves the bytes-as-they-are comparison, which smudges more.
-pub(super) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str) -> Result<(), git2::Error> {
+pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str) -> Result<(), git2::Error> {
     let Ok(names) = ConversionNames::new(git, &txn.repo, operation) else { return Ok(()) };
     let Ok(converter) = names.converter(operation) else { return Ok(()) };
     let converter = converter.without_safecrlf();

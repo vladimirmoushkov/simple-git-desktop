@@ -372,6 +372,7 @@ fn racy_rounds(rig: &Rig, names: &[String], count: usize, made_by: &str, file_ti
     let git_location = location(&rig.pair.git);
     let native_location = location(&rig.pair.native);
     let mut rows = Vec::new();
+    let mut slow = Vec::new();
     for pass in ["git first", "native first"] {
         let extra = format!("extra-{}.txt", pass.replace(' ', "-"));
         rig.both(|d| write(d, &extra, "one more file\n"));
@@ -426,15 +427,13 @@ fn racy_rounds(rig: &Rig, names: &[String], count: usize, made_by: &str, file_ti
             native_time.as_secs_f64() / git_time.as_secs_f64()
         ));
         assert_eq!(git_ok(&rig.pair.git, &["ls-files", "-s"]), git_ok(&rig.pair.native, &["ls-files", "-s"]));
-        assert!(
-            native_time.as_secs_f64() <= 1.5 * git_time.as_secs_f64() + 1.0,
-            "{}: the engine takes {native_time:?}, Git {git_time:?}",
-            rows.last().unwrap()
-        );
+        slow.push(native_time.as_secs_f64() > 1.5 * git_time.as_secs_f64() + 1.0);
     }
-    for row in rows {
+    // both orders are reported (and printed with the failure) before the bound is judged
+    for row in &rows {
         evidence("staging-timing", row);
     }
+    assert!(!slow.contains(&true), "the engine is over the bound (1.5x Git + 1 s):\n{}", rows.join("\n"));
 }
 
 #[test]

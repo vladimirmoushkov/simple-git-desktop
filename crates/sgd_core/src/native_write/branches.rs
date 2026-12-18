@@ -1062,6 +1062,11 @@ pub fn switch_branch_with_notices(
         }
     };
     txn.mark_fresh(applied.written.iter().cloned());
+    // the entries the write did not stat: a racy file is compared as `git add` reads it (a converted one keeps its size)
+    if let Err(error) = super::staging::smudge_racy_entries(&mut txn, git, OP) {
+        take_back();
+        return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
+    }
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {

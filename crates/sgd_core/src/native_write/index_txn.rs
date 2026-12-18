@@ -681,6 +681,8 @@ impl IndexTxn {
 }
 
 const INTENT_TO_ADD: u16 = 0x2000;
+/// (Git's smudge looks at no flag but intent-to-add; the tests name this one to show it.)
+#[cfg(test)]
 const SKIP_WORKTREE: u16 = 0x4000;
 
 /// More racy files than this are read once by several threads before the one-by-one comparison.
@@ -978,6 +980,24 @@ mod link_tests {
         link_folder(&link, &real).then_some((top, link))
     }
 
+    /// The folder every write opens is the one a link leads to, in the plain form (no `\\?\`), whether the link is the folder
+    /// or a folder above it; a folder that is not there is given back as it was.
+    #[test]
+    fn resolved_folder_leads_through_a_link_in_the_plain_form() {
+        let Some((top, link)) = linked("resolved-link") else { return };
+        let real = std::fs::canonicalize(top.join("real")).unwrap();
+        for folder in [link.clone(), link.join(".git")] {
+            let resolved = super::super::resolved_folder(&folder);
+            assert!(!resolved.components().any(|c| c.as_os_str() == "jn"), "{}", resolved.display());
+            assert!(!resolved.to_string_lossy().starts_with(r"\\?\"), "{}", resolved.display());
+            assert!(std::fs::canonicalize(&resolved).unwrap().starts_with(&real), "{}", resolved.display());
+        }
+        let missing = link.join("not-there");
+        assert_eq!(super::super::resolved_folder(&missing), missing);
+        unlink_folder(&link);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
     /// The checkout is opened by the folder the link leads to: libgit2 and every file made in the repository's folder
     /// see no link.
     #[test]
@@ -1111,6 +1131,26 @@ mod smudge_tests {
         txn.index.add(&entry).unwrap();
         assert_eq!(smudge(&mut txn), 1);
         assert_eq!(size_of(&txn, "a.txt"), 0);
+        drop(txn);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// `ce_match_stat_basic` also compares the creation (change) time's whole second (`trust_ctime`): a racy entry whose
+    /// file has the same size and modification time but another creation second is left alone, with nothing read, even
+    /// though the content differs (Git for Windows, a file replaced by a copy that kept its times).
+    #[test]
+    fn a_racy_entry_whose_creation_second_differs_is_not_read() {
+        let (top, ahead) = racy_repository("smudge-ctime", &[("a.txt", "aaaa")]);
+        std::fs::write(top.join("a.txt"), "bbbb").unwrap();
+        set_time(&top.join("a.txt"), ahead);
+        let mut txn = IndexTxn::begin(&top, "test").unwrap();
+        let mut entry = txn.index.get_path(Path::new("a.txt"), 0).unwrap();
+        // the entry's creation second is long before the file's own
+        entry.ctime = git2::IndexTime::new(1_000_000, 0);
+        txn.index.add(&entry).unwrap();
+        assert_eq!(smudge(&mut txn), 0, "the stat data differ: Git returns before it reads the file");
+        assert_eq!(size_of(&txn, "a.txt"), 4, "the entry keeps its stat data");
+        // the same entry with the file's own creation second is read and smudged, as the test before this one shows
         drop(txn);
         let _ = std::fs::remove_dir_all(&top);
     }

@@ -583,7 +583,9 @@ fn named_commit(repo: &Repository, target: &str, commit: Oid) -> Option<String> 
     if reference.peel_to_commit().ok()?.id() != commit {
         return None;
     }
-    let full = reference.name().ok()?;
+    // (`dwim_ref` gives the name of the reference a symbolic one leads to: `origin` is `refs/remotes/origin/main`)
+    let resolved = reference.resolve().ok()?;
+    let full = resolved.name().ok()?;
     // as `wt_status_get_detached_from` writes it: a tag or a remote-tracking branch without its prefix, a local branch
     // (`refs/heads/side`) as it is; `HEAD` itself names nothing
     if !full.starts_with("refs/") {

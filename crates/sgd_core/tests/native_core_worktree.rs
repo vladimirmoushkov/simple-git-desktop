@@ -254,6 +254,58 @@ fn the_changes_inside_a_submodule_are_counted_as_git_lists_them() {
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
+/// `core.worktree` in a worktree's own `config.worktree` (with `extensions.worktreeConfig`) is read after `config` and
+/// wins, in the main checkout and in a linked worktree (there it is the only place the setting is read from). What the
+/// engine does is Git's: open at the folder Git works in, or decline by name; never open at a folder Git does not use.
+#[test]
+fn a_core_worktree_in_config_worktree_is_read_as_git_reads_it() {
+    let sandbox = Sandbox::new("cwt_config_worktree");
+    let git = native();
+    let elsewhere = sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let make = |name: &str| {
+        let main = sandbox.init(name);
+        sandbox.write(&main, "a.txt", "one\n");
+        sandbox.commit(&main, "first");
+        run(&main, &["config", "extensions.worktreeConfig", "true"]);
+        let linked = sandbox.path(&[&format!("{name}-linked")]);
+        run(&main, &["worktree", "add", "--quiet", "-b", &format!("{name}-side"), linked.to_str().unwrap()]);
+        (main, linked)
+    };
+    // the linked worktree's own file names another folder: Git works there (its top level), not in the linked folder
+    let (main, linked) = make("lw-other");
+    run(&linked, &["config", "--worktree", "core.worktree", elsewhere.to_str().unwrap()]);
+    let expected = oracle(&[], &linked).expect("Git opens the linked worktree");
+    assert!(same(Path::new(&expected[4]), &elsewhere), "Git's top level is the named folder: {expected:?}");
+    match git.open(&linked) {
+        Ok(location) => assert_same_as_git(&location, &expected, "a linked worktree naming another folder"),
+        Err(error) => assert!(
+            unsupported(&error).is_some() && reason(&error).contains("another folder"),
+            "a named decline, not a failure: {error:#}"
+        ),
+    }
+    // the linked worktree's own file names the linked folder: Git opens it there, so does the engine
+    let (_main, linked) = make("lw-own");
+    run(&linked, &["config", "--worktree", "core.worktree", linked.to_str().unwrap()]);
+    let expected = oracle(&[], &linked).expect("Git opens the linked worktree");
+    let location = git.open(&linked).unwrap_or_else(|error| panic!("a linked worktree naming itself: {error:#}"));
+    assert_same_as_git(&location, &expected, "a linked worktree naming its own folder");
+    // the main checkout's `config.worktree` names the checkout itself: Git opens it, so does the engine
+    let (main_own, _linked) = make("mw-own");
+    run(&main_own, &["config", "--worktree", "core.worktree", main_own.to_str().unwrap()]);
+    let expected = oracle(&[], &main_own).expect("Git opens the checkout");
+    let location = git.open(&main_own).unwrap_or_else(|error| panic!("the checkout naming itself: {error:#}"));
+    assert_same_as_git(&location, &expected, "the main checkout naming its own folder");
+    // the main checkout's `config.worktree` names another folder: a named decline in its own words
+    let (main_other, _linked) = make("mw-other");
+    run(&main_other, &["config", "--worktree", "core.worktree", elsewhere.to_str().unwrap()]);
+    let error = git.open(&main_other).expect_err("another folder is declined");
+    assert!(unsupported(&error).is_some() && reason(&error).contains("another folder"), "{error:#}");
+    assert!(!reason(&error).contains("user or system"), "{error:#}");
+    let _ = main;
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
 /// The reason an `Unsupported` carries.
 fn reason(error: &anyhow::Error) -> String {
     format!("{error:#}")

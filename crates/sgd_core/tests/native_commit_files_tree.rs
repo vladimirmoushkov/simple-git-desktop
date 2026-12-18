@@ -317,3 +317,171 @@ fn a_name_that_is_not_text_is_listed_as_git_lists_it() {
     assert_eq!(git_files.len(), 2, "{:?}", shown(&git_files));
     assert_eq!(shown(&ours), shown(&git_files));
 }
+
+/// Git with `input` on its standard input (`fast-import`, `mktree`).
+fn git_input(dir: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut command = std::process::Command::new(common::git_executable());
+    command
+        .current_dir(dir)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().expect("start git");
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A repository with two commits that change the file at `depth` folders down, made with `fast-import` (no file system).
+fn deep_repository(sb: &Sandbox, depth: usize) -> (PathBuf, String) {
+    let dir = repository(sb, "repo");
+    let path = format!("{}f.txt", "d/".repeat(depth));
+    let mut stream = Vec::new();
+    for (mark, seconds, text) in [(1, 1_700_000_000, "one\n"), (2, 1_700_000_060, "two\n")] {
+        stream.extend_from_slice(
+            format!("commit refs/heads/main\nmark :{mark}\ncommitter A <a@example.com> {seconds} +0000\ndata 1\nx\n")
+                .as_bytes(),
+        );
+        if mark == 2 {
+            stream.extend_from_slice(b"from :1\n");
+        }
+        stream.extend_from_slice(format!("M 100644 inline {path}\ndata {}\n{text}\n", text.len()).as_bytes());
+    }
+    git_input(&dir, &["fast-import", "--quiet"], &stream);
+    let head = git_ok(&dir, &["rev-parse", "main"]).trim().to_string();
+    (dir, head)
+}
+
+/// H1: the comparison of two trees does not use the stack for every level of folders. History reads on a pool thread with
+/// 1 MiB of stack, where a stack that overflows ends the whole program: a tree at Git's own depth limit is read on
+/// such a thread, and one past the limit is refused as Git refuses it.
+#[test]
+fn a_tree_as_deep_as_git_reads_is_compared_on_a_small_stack() {
+    let sb = Sandbox::new("cft_deep");
+    let (dir, head) = deep_repository(&sb, 2_040);
+    let expected = git_ok(&dir, &["diff-tree", "-r", "--name-status", "HEAD~1", "HEAD"]);
+    assert_eq!(expected.lines().count(), 1, "{expected}");
+    let git = native();
+    let place = location(&dir);
+    let listed = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || git.commit_files(&place, &head, None).map(|files| shown(&files)))
+        .unwrap()
+        .join()
+        .expect("the read ended without a crash")
+        .expect("the files are listed");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].starts_with("M d/d/"), "{}", &listed[0][..20]);
+
+    let sb = Sandbox::new("cft_too_deep");
+    let (dir, head) = deep_repository(&sb, 2_100);
+    let git = native();
+    let place = location(&dir);
+    let error = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || git.commit_files(&place, &head, None).map(|files| files.len()))
+        .unwrap()
+        .join()
+        .expect("the read ended without a crash")
+        .expect_err("past the depth limit Git stops, so does the read");
+    assert!(error.to_string().contains("exceeded maximum allowed tree depth"), "{error}");
+}
+
+/// A tree made with `git mktree` (any mode, any name): `entries` are `mode type id<TAB>name`.
+fn mktree(dir: &Path, entries: &[String]) -> String {
+    git_input(dir, &["mktree"], format!("{}\n", entries.join("\n")).as_bytes())
+}
+
+/// A commit of `tree` after `parent`.
+fn commit_tree(dir: &Path, tree: &str, parent: Option<&str>, time: i64) -> String {
+    let mut args = vec!["commit-tree".to_string(), tree.to_string(), "-m".to_string(), "c".to_string()];
+    if let Some(parent) = parent {
+        args.extend(["-p".to_string(), parent.to_string()]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    git_dated_ok(dir, time, &args).trim().to_string()
+}
+
+/// H2 and H3: a file stored with the legacy mode 100664 is a plain file (Git's `canon_mode`): it pairs as a rename with
+/// a 100644 file, and a change of the mode bits that canonicalize alike is no change at all.
+#[test]
+fn a_legacy_file_mode_is_read_as_git_reads_it() {
+    let sb = Sandbox::new("cft_legacy_mode");
+    let dir = repository(&sb, "repo");
+    let blob = |text: &str| {
+        write(&dir, "object.tmp", text);
+        let id = git_ok(&dir, &["hash-object", "-w", "object.tmp"]).trim().to_string();
+        std::fs::remove_file(dir.join("object.tmp")).unwrap();
+        id
+    };
+    let (one, two, three) = (
+        blob("a text long enough to be a rename source\nline two\nline three\nline four\nline five\n"),
+        blob("another text long enough to be a source\nsecond\nthird\nfourth\nfifth\nsixth\n"),
+        blob("same\n"),
+    );
+    let entry = |mode: &str, id: &str, name: &str| format!("{mode} blob {id}\t{name}");
+    let folder = |entries: &[String]| format!("040000 tree {}\tPLACE", mktree(&dir, entries));
+    // 100664 -> 100644, an exact rename and a rename with a changed line
+    let old_src = folder(&[entry("100664", &one, "one.txt"), entry("100664", &two, "two.txt")]).replace("PLACE", "src");
+    let new_dst = folder(&[
+        entry("100644", &one, "one.txt"),
+        entry(
+            "100644",
+            &blob(&format!(
+                "{}\nadded\n",
+                "another text long enough to be a source\nsecond\nthird\nfourth\nfifth\nsixth"
+            )),
+            "two.txt",
+        ),
+    ])
+    .replace("PLACE", "dst");
+    let keep = entry("100664", &three, "legacy");
+    let first_tree = mktree(&dir, &[old_src.clone(), keep.clone()]);
+    let second_tree = mktree(&dir, &[new_dst, entry("100644", &three, "legacy")]);
+    let first = commit_tree(&dir, &first_tree, None, T0);
+    let second = commit_tree(&dir, &second_tree, Some(&first), T0 + 60);
+    let ours = native().commit_files(&location(&dir), &second, None).unwrap();
+    let git_files = oracle().commit_files(&location(&dir), &second, None).unwrap();
+    assert_eq!(shown(&ours), shown(&git_files));
+    assert!(ours.iter().filter(|f| f.code == 'R').count() == 2, "{:?}", shown(&ours));
+    // only the mode bits differ (100664 to 100644, the same blob): nothing is listed, as Git lists nothing
+    let third_tree = mktree(&dir, &[old_src, entry("100644", &three, "legacy")]);
+    let third = commit_tree(&dir, &third_tree, Some(&first), T0 + 120);
+    let ours = native().commit_files(&location(&dir), &third, None).unwrap();
+    let git_files = oracle().commit_files(&location(&dir), &third, None).unwrap();
+    assert_eq!(shown(&ours), shown(&git_files));
+    assert!(ours.is_empty(), "{:?}", shown(&ours));
+}
+
+/// H4: an object that cannot be read is named, and is not blamed on renames or a setting.
+#[test]
+fn a_missing_object_is_named_and_is_not_blamed_on_renames() {
+    let sb = Sandbox::new("cft_missing_tree");
+    let dir = repository(&sb, "repo");
+    write(&dir, "d/inner/a.txt", "one\n");
+    write(&dir, "b.txt", "bee\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "first"]);
+    write(&dir, "d/inner/a.txt", "two\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0 + 60, &["commit", "-q", "-m", "second"]);
+    let head = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    let tree = git_ok(&dir, &["rev-parse", "HEAD:d/inner"]).trim().to_string();
+    let object = dir.join(".git/objects").join(&tree[..2]).join(&tree[2..]);
+    let mut permissions = std::fs::metadata(&object).unwrap().permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&object, permissions).unwrap();
+    std::fs::remove_file(&object).unwrap();
+    let error = native().commit_files(&location(&dir), &head, None).expect_err("a tree is missing");
+    let text = error.to_string();
+    assert!(text.contains(&tree), "the missing object is named: {text}");
+    assert!(!text.contains("renames"), "{text}");
+}

@@ -2129,60 +2129,84 @@ pub(crate) struct TreeDelta {
     pub new: Option<(Oid, u32)>,
 }
 
+/// How deep Git reads a tree (`core.maxTreeDepth`'s default): past it Git stops with an error, and so does this read.
+const MAX_TREE_DEPTH: usize = 2048;
+
 /// The changed files between two trees (`before` None: an empty one), sorted by path, as libgit2's tree comparison with
 /// type changes lists them, but opening only the folders whose tree id differs: a commit that touches one file of a
 /// tree with a hundred thousand reads the trees on the way to it, not all of them. A name that is not text is shown with
-/// the replacement character, as it was before (`TreeDelta::text`).
-pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) -> Option<Vec<TreeDelta>> {
+/// the replacement character, as it was before (`TreeDelta::text`). Modes are Git's canonical ones (`canon_mode`: a
+/// regular file is 100644 or 100755, whatever bits an old Git stored). The folders are walked with a list of pending
+/// pairs, not by recursion: a tree a thousand folders deep must not use the thread's stack (History runs on a pool thread
+/// with 1 MiB). Err is what could not be read, named.
+pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) -> Result<Vec<TreeDelta>, String> {
     use std::collections::BTreeMap;
     type Entries = BTreeMap<Vec<u8>, (Oid, u32)>;
     const TREE: u32 = 0o040_000;
     const KIND: u32 = 0o170_000;
-    fn entries(repo: &Repository, id: Option<Oid>) -> Option<Entries> {
-        let mut out = Entries::new();
-        let Some(id) = id else { return Some(out) };
-        for entry in repo.find_tree(id).ok()?.iter() {
-            out.insert(entry.name_bytes().to_vec(), (entry.id(), entry.filemode_raw() as u32));
+    /// Git's `canon_mode`.
+    fn canonical(mode: u32) -> u32 {
+        match mode & KIND {
+            0o100_000 => 0o100_000 | if mode & 0o100 != 0 { 0o755 } else { 0o644 },
+            0o120_000 => 0o120_000,
+            TREE => TREE,
+            _ => 0o160_000,
         }
-        Some(out)
+    }
+    fn entries(repo: &Repository, id: Option<Oid>) -> Result<Entries, String> {
+        let mut out = Entries::new();
+        let Some(id) = id else { return Ok(out) };
+        let tree = repo.find_tree(id).map_err(|e| format!("the tree {id} could not be read: {}", e.message()))?;
+        for entry in tree.iter() {
+            out.insert(entry.name_bytes().to_vec(), (entry.id(), canonical(entry.filemode_raw() as u32)));
+        }
+        Ok(out)
     }
     fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
         if prefix.is_empty() { name.to_vec() } else { [prefix, b"/", name].concat() }
     }
-    fn side(
-        repo: &Repository,
-        path: Vec<u8>,
-        (id, mode): (Oid, u32),
-        status: Delta,
-        out: &mut Vec<TreeDelta>,
-    ) -> Option<()> {
-        if mode & KIND == TREE {
-            return if status == Delta::Added {
-                walk(repo, &path, None, Some(id), out)
-            } else {
-                walk(repo, &path, Some(id), None, out)
-            };
-        }
-        let value = Some((id, mode));
-        let (old, new) = if status == Delta::Added { (None, value) } else { (value, None) };
-        out.push(TreeDelta { status, path, old, new });
-        Some(())
-    }
-    fn walk(
-        repo: &Repository,
-        prefix: &[u8],
+    // pending pairs of folders: where they are, the old tree, the new tree, how deep
+    struct Pair {
+        prefix: Vec<u8>,
         old: Option<Oid>,
         new: Option<Oid>,
+        depth: usize,
+    }
+    // a folder that exists on one side only: everything in it is added or deleted
+    fn one_sided(
+        pending: &mut Vec<Pair>,
+        depth: usize,
         out: &mut Vec<TreeDelta>,
-    ) -> Option<()> {
+        path: Vec<u8>,
+        (id, mode): (Oid, u32),
+        added: bool,
+    ) {
+        if mode & KIND == TREE {
+            let (old, new) = if added { (None, Some(id)) } else { (Some(id), None) };
+            pending.push(Pair { prefix: path, old, new, depth: depth + 1 });
+        } else {
+            let status = if added { Delta::Added } else { Delta::Deleted };
+            let (old, new) = if added { (None, Some((id, mode))) } else { (Some((id, mode)), None) };
+            out.push(TreeDelta { status, path, old, new });
+        }
+    }
+    let mut out: Vec<TreeDelta> = Vec::new();
+    let mut pending: Vec<Pair> = Vec::new();
+    if before != Some(after) {
+        pending.push(Pair { prefix: Vec::new(), old: before, new: Some(after), depth: 1 });
+    }
+    while let Some(Pair { prefix, old, new, depth }) = pending.pop() {
+        if depth > MAX_TREE_DEPTH {
+            return Err("fatal: exceeded maximum allowed tree depth".to_string());
+        }
         let (before, after) = (entries(repo, old)?, entries(repo, new)?);
         for name in before.keys().chain(after.keys().filter(|name| !before.contains_key(*name))) {
-            let path = join(prefix, name);
+            let path = join(&prefix, name);
             match (before.get(name).copied(), after.get(name).copied()) {
                 (Some(a), Some(b)) => match (a.1 & KIND == TREE, b.1 & KIND == TREE) {
                     (true, true) => {
                         if a.0 != b.0 {
-                            walk(repo, &path, Some(a.0), Some(b.0), out)?;
+                            pending.push(Pair { prefix: path, old: Some(a.0), new: Some(b.0), depth: depth + 1 });
                         }
                     }
                     (false, false) => {
@@ -2193,23 +2217,18 @@ pub(crate) fn tree_deltas(repo: &Repository, before: Option<Oid>, after: Oid) ->
                         out.push(TreeDelta { status, path, old: Some(a), new: Some(b) });
                     }
                     _ => {
-                        side(repo, path.clone(), a, Delta::Deleted, out)?;
-                        side(repo, path, b, Delta::Added, out)?;
+                        one_sided(&mut pending, depth, &mut out, path.clone(), a, false);
+                        one_sided(&mut pending, depth, &mut out, path, b, true);
                     }
                 },
-                (Some(a), None) => side(repo, path, a, Delta::Deleted, out)?,
-                (None, Some(b)) => side(repo, path, b, Delta::Added, out)?,
+                (Some(a), None) => one_sided(&mut pending, depth, &mut out, path, a, false),
+                (None, Some(b)) => one_sided(&mut pending, depth, &mut out, path, b, true),
                 (None, None) => {}
             }
         }
-        Some(())
-    }
-    let mut out = Vec::new();
-    if before != Some(after) {
-        walk(repo, b"", before, Some(after), &mut out)?;
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Some(out)
+    Ok(out)
 }
 
 /// Files changed by a commit, as `git diff --name-status -z -M -l500` (or `diff-tree --root -r` for a root commit)
@@ -2222,22 +2241,30 @@ pub(crate) fn try_list_commit_files(
     location: &RepositoryLocation,
     commit: &str,
     parent: Option<&str>,
-) -> Option<Vec<CommitFile>> {
-    git.standard_attribute_files()?;
-    let lease = git.engine().open(git, &object_directory(location), location)?;
+) -> Result<Option<Vec<CommitFile>>, String> {
+    let declined = Ok(None);
+    if git.standard_attribute_files().is_none() {
+        return declined;
+    }
+    let Some(lease) = git.engine().open(git, &object_directory(location), location) else { return declined };
     let repo = lease.repository();
-    let config = repo.config().ok()?;
+    let Ok(config) = repo.config() else { return declined };
+    let Ok(mut submodule_rules) = config.entries(Some("^submodule\\..*\\.ignore$")) else { return declined };
     if !can_read_objects(repo, location, true)
         || config_has(&config, "diff.orderFile")
         || config.get_bool("diff.relative").unwrap_or(false)
         || config_has(&config, "diff.ignoreSubmodules")
-        || config.entries(Some("^submodule\\..*\\.ignore$")).ok()?.next().is_some()
+        || submodule_rules.next().is_some()
     {
-        return None;
+        return declined;
     }
-    let after = repo.find_commit(Oid::from_str(commit).ok()?).ok()?;
+    let commit_of = |name: &str| {
+        let id = Oid::from_str(name).map_err(|_| format!("{name} is not a commit id"))?;
+        repo.find_commit(id).map_err(|e| format!("the commit {name} could not be read: {}", e.message()))
+    };
+    let after = commit_of(commit)?;
     let before = match parent {
-        Some(parent) => Some(repo.find_commit(Oid::from_str(parent).ok()?).ok()?.tree_id()),
+        Some(parent) => Some(commit_of(parent)?.tree_id()),
         None => after.parents().next().map(|first_parent| first_parent.tree_id()),
     };
     // Only the folders that differ are opened (as Git's own tree comparison does): the files of a large tree that the
@@ -2265,7 +2292,8 @@ pub(crate) fn try_list_commit_files(
         let to: Vec<Candidate> =
             targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
         let mut read = blob_reader(repo);
-        for pair in pair_renames(&from, &to, 500, &mut read).ok()? {
+        let Ok(pairs) = pair_renames(&from, &to, 500, &mut read) else { return declined };
+        for pair in pairs {
             renamed.insert(targets[pair.target].0, sources[pair.source].0);
             paired_sources.insert(sources[pair.source].0);
         }
@@ -2283,11 +2311,11 @@ pub(crate) fn try_list_commit_files(
             Delta::Modified => ('M', None),
             Delta::Deleted => ('D', None),
             Delta::Typechange => ('T', None),
-            _ => return None,
+            _ => return declined,
         };
         files.push(CommitFile { path: delta.text(), old_path, code });
     }
-    Some(files)
+    Ok(Some(files))
 }
 
 /// `open` without a process, for the common case of the checkout's own folder with a `.git` directory (C#:

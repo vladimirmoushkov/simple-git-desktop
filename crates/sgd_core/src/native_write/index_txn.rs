@@ -322,9 +322,8 @@ impl IndexTxn {
         self.stage_paths_with(git, operation, paths, &crate::Cancel::new())
     }
 
-    /// [`IndexTxn::stage_paths`] that stops between files when `cancel` is cancelled: the entries made so far are in
-    /// the transaction's memory only, so dropping it leaves the index file and the lock as they were.
-    /// What [`IndexTxn::stage_paths_with`] would refuse, with nothing staged.
+    /// What [`IndexTxn::stage_paths_with`] would refuse, with nothing staged (filters, encodings, `core.safecrlf=true`
+    /// round trips): for an operation that must fail on a later group of files before it stages an earlier one.
     pub fn check_paths(
         &mut self,
         git: &crate::Git,
@@ -338,6 +337,8 @@ impl IndexTxn {
         super::staging::check_files(self, git, operation, &workdir, paths, cancel)
     }
 
+    /// [`IndexTxn::stage_paths`] that stops between files when `cancel` is cancelled: the entries made so far are in
+    /// the transaction's memory only, so dropping it leaves the index file and the lock as they were.
     pub fn stage_paths_with(
         &mut self,
         git: &crate::Git,

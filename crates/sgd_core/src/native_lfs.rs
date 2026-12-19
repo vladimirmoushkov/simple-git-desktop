@@ -88,6 +88,26 @@ fn change_stamp(_file: &Path, _metadata: &std::fs::Metadata) -> Option<i128> {
     None
 }
 
+/// How much older than the moment of hashing the file's times must be for the digest to be remembered (Git's racy rule:
+/// a file written in the same clock tick as the stamp can be written again without the stamp moving; NTFS takes its times
+/// from a tick of about 15.6 ms, other file systems keep 1 or 2 s). 2 s is safe on every file system.
+const RACY_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a change stamp (see `change_stamp`) is older than `started` by the margin.
+fn change_is_settled(changed: i128, started: SystemTime) -> bool {
+    let Ok(since_epoch) = started.duration_since(SystemTime::UNIX_EPOCH) else { return false };
+    let limit = i128::try_from(since_epoch.saturating_sub(RACY_MARGIN).as_nanos()).unwrap_or(0);
+    #[cfg(windows)]
+    {
+        // 100 ns ticks since 1601-01-01
+        changed <= limit / 100 + 116_444_736_000_000_000
+    }
+    #[cfg(not(windows))]
+    {
+        changed <= limit
+    }
+}
+
 /// What a cached digest was computed from.
 type Stamp = (u64, SystemTime, i128);
 
@@ -146,9 +166,14 @@ impl LfsCache {
         let digest = match stamp.and_then(|stamp| self.get(key, stamp)) {
             Some(digest) => digest,
             None => {
+                let started = SystemTime::now();
                 let digest = sha256(file, stop)?;
-                // The file may have been written while it was read: remember only what the stamps vouch for.
+                // The file may have been written while it was read, or again within the same clock tick as its stamps
+                // (Git's racy rule): remember only what the stamps vouch for, that is, times older than the hashing
+                // by the margin.
                 if let Some(stamp) = stamp
+                    && modified.checked_add(RACY_MARGIN).is_some_and(|settled| settled <= started)
+                    && change_is_settled(stamp.2, started)
                     && std::fs::metadata(file).ok().is_some_and(|after| {
                         after.len() == size
                             && after.modified().ok() == Some(modified)
@@ -217,6 +242,7 @@ mod tests {
         let pointer = pointer_text(&content);
         let file = dir.join("big.bin");
         std::fs::write(&file, &content).unwrap();
+        std::thread::sleep(RACY_MARGIN + std::time::Duration::from_millis(200)); // the stamps must be settled to be cached
         let cache = LfsCache::default();
         let never = || false;
         assert_eq!(cache.compare("big.bin", &file, pointer.as_bytes(), &never), Some(Verdict::Unchanged));
@@ -265,6 +291,7 @@ mod tests {
         let pointer = pointer_text(&content);
         let file = dir.join("f.bin");
         std::fs::write(&file, &content).unwrap();
+        std::thread::sleep(RACY_MARGIN + std::time::Duration::from_millis(200)); // the stamps must be settled to be cached
         let cache = LfsCache::default();
         let never = || false;
         assert_eq!(cache.compare("f.bin", &file, pointer.as_bytes(), &never), Some(Verdict::Unchanged));
@@ -276,6 +303,29 @@ mod tests {
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
         assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), modified, "the time is back");
         assert_eq!(cache.compare("f.bin", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rewrite of the same size within the clock tick of the first read (no wait at all) is seen: nothing is cached from a
+    /// file whose times are not older than the hashing by the margin (Git's racy rule).
+    #[test]
+    fn a_rewrite_in_the_same_tick_is_seen_and_nothing_racy_is_cached() {
+        let dir = folder("same-tick");
+        let content = b"the same size, rewritten at once".repeat(100);
+        let pointer = pointer_text(&content);
+        let file = dir.join("f.bin");
+        let cache = LfsCache::default();
+        let never = || false;
+        for round in 0..20 {
+            let mut now = content.clone();
+            if round % 2 == 1 {
+                now[7] ^= 1;
+            }
+            std::fs::write(&file, &now).unwrap();
+            let expected = if round % 2 == 1 { Verdict::Modified } else { Verdict::Unchanged };
+            assert_eq!(cache.compare("f.bin", &file, pointer.as_bytes(), &never), Some(expected), "round {round}");
+        }
+        assert_eq!(cache.len(), 0, "a file this fresh is not remembered");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -30,6 +30,7 @@ use super::integrate::{
 use super::merge_compute::{MergedEntry, compute_with_base};
 use super::merge_state::{self, Labels};
 use super::refs::{HeadState, subject};
+use super::worktree_guard;
 use crate::cherry_pick::read_sequencer_files;
 use crate::model::{CherryPickOptions, CherryPickResult, CherryPickStop, RepositoryLocation};
 use crate::process::{git_error, unsupported_error};
@@ -734,6 +735,33 @@ pub fn abort_cherry_pick(
     Ok(())
 }
 
+/// The paths a refused move names, each with the words of Git's plumbing for it (`reset --merge`'s
+/// `Untracked working tree file ... would be overwritten by merge.`, `Updating ... would lose untracked files in it`
+/// or `Entry ... not uptodate. Cannot merge.`), as `(path, line)`.
+fn blockers(error: &anyhow::Error) -> Vec<(String, String)> {
+    let mut lines: Vec<(String, String)> = Vec::new();
+    let mut kind = 0;
+    for line in error.to_string().lines() {
+        if line.starts_with("error: ") {
+            kind = if line.contains("untracked working tree files would be overwritten") {
+                1
+            } else if line.contains("directories would lose untracked files") {
+                2
+            } else {
+                0
+            };
+        } else if let Some(path) = line.strip_prefix('\t') {
+            let said = match kind {
+                1 => format!("error: Untracked working tree file '{path}' would be overwritten by merge."),
+                2 => format!("error: Updating '{path}' would lose untracked files in it"),
+                _ => format!("error: Entry '{path}' not uptodate. Cannot merge."),
+            };
+            lines.push((path.to_string(), said));
+        }
+    }
+    lines
+}
+
 /// `git reset --merge <target>`: HEAD's branch moves to `target`, the index is `target`'s, and the files of the paths the
 /// index differed on go back to `target`'s: an unmerged path whatever its working file holds, a staged one only if the
 /// working file is still what the index has (otherwise Git refuses before it writes anything, and so does this).
@@ -779,10 +807,24 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
             .filter(|d| d.status() != git2::Delta::Deleted)
             .find_map(|d| d.new_file().path().map(|p| p.to_string_lossy().into_owned()));
         if let Some(path) = dirty {
+            // Git stops at the first path in path order that blocks, whatever the reason: an untracked file in the way
+            // can sort before the changed one (the proof is read-only)
+            let mut first = (path.clone(), format!("error: Entry '{path}' not uptodate. Cannot merge."));
+            let request = worktree_guard::MoveRequest {
+                git: run.git,
+                location: run.location,
+                operation: OP,
+                wording: MERGE_WORDING,
+                changes: &all,
+            };
+            if let Err(error) = worktree_guard::prove_move(&request, repo, &settled)
+                && let Some(other) = blockers(&error).into_iter().min()
+                && other.0 < first.0
+            {
+                first = other;
+            }
             return Err(git_error(
-                format!(
-                    "error: Entry '{path}' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision '{label}'."
-                ),
+                format!("{}\nfatal: Could not reset index file to revision '{label}'.", first.1),
                 128,
             ));
         }
@@ -807,34 +849,13 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         {
             return error;
         }
-        // Git's plumbing words each path on a line of its own, in the order of the paths
-        let text = error.to_string();
-        let mut lines: Vec<(String, String)> = Vec::new();
-        let mut kind = 0;
-        for line in text.lines() {
-            if line.starts_with("error: ") {
-                kind = if line.contains("untracked working tree files would be overwritten") {
-                    1
-                } else if line.contains("directories would lose untracked files") {
-                    2
-                } else {
-                    0
-                };
-            } else if let Some(path) = line.strip_prefix('\t') {
-                let said = match kind {
-                    1 => format!("error: Untracked working tree file '{path}' would be overwritten by merge."),
-                    2 => format!("error: Updating '{path}' would lose untracked files in it"),
-                    _ => format!("error: Entry '{path}' not uptodate. Cannot merge."),
-                };
-                lines.push((path.to_string(), said));
+        // Git's plumbing stops at the first path, in path order, that blocks the move, and names only that one
+        match blockers(&error).into_iter().min() {
+            Some((_, said)) => {
+                git_error(format!("{said}\nfatal: Could not reset index file to revision '{label}'."), 128)
             }
+            None => error,
         }
-        if lines.is_empty() {
-            return error;
-        }
-        lines.sort();
-        let first: Vec<String> = lines.into_iter().map(|(_, said)| said).collect();
-        git_error(format!("{}\nfatal: Could not reset index file to revision '{label}'.", first.join("\n")), 128)
     })?;
     if landed.rewritten || !unmerged.is_empty() {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);

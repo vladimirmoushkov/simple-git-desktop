@@ -191,6 +191,48 @@ fn a_rename_tells_the_hook_the_old_name_with_the_id_it_had_as_git_does() {
     assert!(differences.is_empty(), "hooks saw different things than under Git:\n{}", differences.join("\n"));
 }
 
+/// A hook that refuses the HEAD move of a rename. Git renames the branch first (the old name goes, the new one is
+/// there) and moves each HEAD afterwards, in a transaction of its own; a refusal in `preparing` or `prepared` stops there:
+/// exit 128, HEAD still names the old (now missing) branch. A refusal in `committed` changes nothing (it cannot). The
+/// engine ends in the same state, for the current branch and for a branch checked out in a linked worktree.
+#[test]
+fn a_hook_that_refuses_the_head_move_of_a_rename_leaves_what_git_leaves() {
+    if !git_announces_preparing() {
+        eprintln!("skipped: this Git does not run reference-transaction in its preparing state");
+        return;
+    }
+    for state in ["preparing", "prepared", "committed"] {
+        for (case, from, to, linked) in [("current", "main", "trunk", false), ("linked", "wt", "wt2", true)] {
+            let sb = Sandbox::new(&format!("hooks_rename_refuse_{state}_{case}"));
+            let pair = Pair::new(&sb);
+            for (dir, tag) in [(&pair.git, "g"), (&pair.native, "n")] {
+                if linked {
+                    git_ok(dir, &["branch", "wt"]);
+                    let folder = sb.path(&format!("{tag}_linked/wt"));
+                    git_ok(dir, &["worktree", "add", "-q", &forward(&folder), "wt"]);
+                }
+                install(
+                    dir,
+                    "reference-transaction",
+                    &format!(
+                        "input=$(cat)\nif [ \"$1\" = {state} ]; then case \"$input\" in *' HEAD'*) echo 'hook says no' >&2; exit 1;; esac; fi\nexit 0"
+                    ),
+                );
+            }
+            let oracle = git_try(&pair.git, &["branch", "-m", from, to]);
+            let ours = rename_branch(&native(), &pair.location(), from, to, &Cancel::new());
+            let what = format!("rename {case} refused at {state}");
+            assert_eq!(oracle.ok(), ours.is_ok(), "{what}: Git `{}`, engine {ours:?}", oracle.text());
+            if let Err(error) = &ours {
+                assert!(oracle.text().contains("hook says no"), "{what}: {}", oracle.text());
+                assert!(format!("{error:#}").contains("hook says no"), "{what}: {error:#}");
+                assert!(hook_failed(error).is_some(), "{what}: {error:#}");
+            }
+            assert_same(&what, &pair);
+        }
+    }
+}
+
 /// Git 2.56 runs `reference-transaction` in a `preparing` state before it locks anything, and a hook that refuses there
 /// stops the update; the engine follows it. (Older Git has no such state, so there is nothing to compare with.)
 #[test]

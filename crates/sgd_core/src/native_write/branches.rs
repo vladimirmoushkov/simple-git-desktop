@@ -528,12 +528,8 @@ fn admin_folder(repo: &Repository, place: &str) -> PathBuf {
 }
 
 /// Re-points one worktree's HEAD (its `HEAD.lock` already held) to the new name, and logs it.
-fn repoint_head(lock: HeadLock, is_own: bool, new: &str, tip: Oid, who: &Ident, message: &str) -> Result<()> {
+fn repoint_head(lock: HeadLock, new: &str, tip: Oid, who: &Ident, message: &str) -> Result<()> {
     super::failpoint("rename:head").map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))?;
-    // The worktree Git runs in also logs the removal of the old name on its HEAD, before the new one.
-    if is_own {
-        lock.append_log(&LogEntry { old: tip, new: Oid::ZERO_SHA1, who, message });
-    }
     // Git re-points each HEAD with a symbolic-ref update whose old value is unknown: zeros in every worktree's log
     lock.write_symref(new, Some(LogEntry { old: Oid::ZERO_SHA1, new: tip, who, message }))
 }
@@ -751,22 +747,6 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
         drop(config);
     }
 
-    // 3. every worktree that has the old name checked out
-    let mut repointed = 0usize;
-    for (lock, is_own) in head_locks {
-        if let Err(error) = repoint_head(lock, is_own, new, tip, &who, &message) {
-            if !old_gone {
-                return Err(report(false, &format!("the HEAD of a working folder could not be moved to it ({error})")));
-            }
-            problems.push(format!("the HEAD of a working folder could not be moved to it ({error})"));
-        } else {
-            repointed += 1;
-        }
-    }
-    if !problems.is_empty() {
-        return Err(report(true, &problems.join("; ")));
-    }
-
     // 4. the old name, only if it is still where it was (already gone when a temporary name was used)
     if !conflict
         && let Err(error) = super::failpoint("rename:old-ref")
@@ -775,13 +755,30 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     {
         return Err(report(false, &format!("the old name could not be removed ({error})")));
     }
-    // Git then moves the symbolic HEAD of each working folder that had the branch, one transaction each with no old
-    // value; the files are written already, so a hook can only be told
+    // 3. Git then moves the symbolic HEAD of each working folder that had the branch, after the ref itself was renamed:
+    // one transaction each, with no old value, announced before the write. A hook that refuses `preparing` or `prepared`
+    // stops here with the branch renamed and that HEAD (and the ones after it) still naming the old name, as it does in
+    // Git (the lock of each HEAD was taken before anything changed, so what is refused is only the hook).
     let moved = format!("{} ref:{} HEAD\n", Oid::ZERO_SHA1, new_ref);
-    for _ in 0..repointed {
-        for state in ["preparing", "prepared", "committed"] {
-            ended(&mut hooks, state, moved.as_bytes());
+    // The worktree Git runs in also logs the removal of the old name on its HEAD, with the removal itself (so it is there
+    // even when a hook refuses the HEAD move that follows).
+    for (lock, is_own) in &head_locks {
+        if *is_own {
+            lock.append_log(&LogEntry { old: tip, new: Oid::ZERO_SHA1, who: &who, message: &message });
         }
+    }
+    for (lock, _) in head_locks {
+        prepared(&mut hooks, moved.as_bytes(), cancel)?;
+        match repoint_head(lock, new, tip, &who, &message) {
+            Ok(()) => ended(&mut hooks, "committed", moved.as_bytes()),
+            Err(error) => {
+                ended(&mut hooks, "aborted", moved.as_bytes());
+                problems.push(format!("the HEAD of a working folder could not be moved to it ({error})"));
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(report(true, &problems.join("; ")));
     }
     Ok(())
 }
@@ -1430,7 +1427,10 @@ pub fn finish_interrupted_rename(
             }
             let lock = HeadLock::take_in(&admin, OP, log_all)?;
             lock.verify_symref(&branch_ref(old))?;
-            repoint_head(lock, admin.components().eq(repo.path().components()), new, tip, &who, &message)?;
+            if admin.components().eq(repo.path().components()) {
+                lock.append_log(&LogEntry { old: tip, new: Oid::ZERO_SHA1, who: &who, message: &message });
+            }
+            repoint_head(lock, new, tip, &who, &message)?;
         }
     } else if let Some(kept) = &kept {
         let _ = std::fs::remove_file(kept);

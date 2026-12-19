@@ -490,8 +490,7 @@ fn hook_events(clone: &Path) -> Vec<String> {
     events.retain(|event| !event.contains("AUTO_MERGE"));
     // in the order they happened, but for the one known move (see `native_pull.rs`, `in_git_order`): Git announces
     // `prepared` for HEAD and the branch after the files and the index were written, this engine before the first file
-    let events = common::in_git_order(events, "post-merge");
-    events
+    common::in_git_order(events, "post-merge")
 }
 
 /// Gives the clone a stat state that does not depend on when it was made: every tracked file's time is a minute in the past

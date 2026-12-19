@@ -895,7 +895,7 @@ pub(crate) fn follow_remote_head(
         .reference_symbolic(&name, target, true, "fetch: the remote's HEAD")
         .map(|_| ())
         .map_err(|error| crate::process::git_error(format!("error: cannot update {name}: {}", error.message()), 1));
-    if let Some(hooks) = hooks.as_deref_mut() {
+    if let Some(hooks) = hooks {
         match &written {
             Ok(()) => free(hooks, "committed", &line),
             Err(_) => free(hooks, "aborted", &line),

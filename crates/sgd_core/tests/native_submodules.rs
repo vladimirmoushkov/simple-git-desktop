@@ -660,8 +660,7 @@ fn hook_events(git_dir: &Path) -> Vec<String> {
     }
     // Git's checkout also announces and removes the pseudo reference AUTO_MERGE; the engine, which merges nothing, does not
     events.retain(|event| !event.contains("AUTO_MERGE"));
-    let events = common::in_git_order(events, "");
-    events
+    common::in_git_order(events, "")
 }
 
 #[test]

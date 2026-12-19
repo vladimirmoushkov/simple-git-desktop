@@ -44,11 +44,6 @@ const WORDING: Wording = Wording {
 };
 const GITLINK: u32 = 0o160000;
 
-/// A regular file (not a link, not a folder).
-fn meta_is_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
-}
-
 fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {
     git_error(format!("fatal: {cause}; nothing was changed"), 128)
 }
@@ -123,16 +118,19 @@ pub(crate) fn take(
                 format!("{path} is a folder on the disk, which this engine does not replace; nothing was changed"),
             ));
         }
-        Ok(_) => {
+        Ok(meta) => {
             // the file as it is now, as `git add` would record it (the transaction's index has the repository's
-            // rules; it is only edited in memory and is written only at the end)
-            txn.index.add_path(Path::new(path)).map_err(|e| native_write::fatal(&e))?;
-            if let Some(mut entry) = txn.index.get_path(Path::new(path), 0) {
-                // libgit2 cleaned it by what stage 0 says; Git, by the conflicted index
-                if meta_is_file(&on_disk) {
-                    let id = cleaner.blob_before_checkout(path, std::fs::read(&on_disk).map_err(nothing_changed)?)?;
-                    entry.id = id;
-                }
+            // rules; it is only edited in memory and is written only at the end): the bytes cleaned by what the
+            // conflicted index says (the Cleaner), never hashed by libgit2's `add_path`, which reads stage 0 only and
+            // made `core.safecrlf=true` refuse a file the Cleaner converts
+            if meta.is_file() {
+                let bytes = std::fs::read(&on_disk).map_err(nothing_changed)?;
+                let id = cleaner.blob_before_checkout(path, bytes)?;
+                txn.stage_stored(path, id, &meta).map_err(|e| native_write::fatal(&e))?;
+            } else {
+                txn.index.add_path(Path::new(path)).map_err(|e| native_write::fatal(&e))?;
+            }
+            if let Some(entry) = txn.index.get_path(Path::new(path), 0) {
                 current = Some((entry.id, entry.mode));
                 let _ = scratch.remove_path(Path::new(path));
                 scratch.add(&entry).map_err(|e| native_write::fatal(&e))?;
@@ -183,19 +181,18 @@ pub(crate) fn take(
         txn.index.conflict_remove(Path::new(path)).map_err(|e| e.message().to_string())?;
         let _ = txn.index.remove_path(Path::new(path));
         if chosen.is_some() {
-            // `git add` of the file `git checkout` wrote: the cleaned bytes (line endings, attributes) and the mode the
-            // configuration keeps, not the side's blob and mode as they are
-            txn.stage_paths(git, OP, &[path]).map_err(|e| format!("{e:#}"))?;
-            // the file `git checkout` wrote, cleaned as `git add` cleans it
-            if meta_is_file(&workdir.join(path)) {
-                let bytes = std::fs::read(workdir.join(path)).map_err(|e| e.to_string())?;
-                let id = cleaner.blob(path, bytes).map_err(|e| format!("{e:#}"))?;
-                if let Some(mut entry) = txn.index.get_path(Path::new(path), 0)
-                    && entry.id != id
-                {
-                    entry.id = id;
-                    txn.index.add(&entry).map_err(|e| e.message().to_string())?;
+            // `git add` of the file `git checkout` wrote: the cleaned bytes (line endings, attributes, read from the
+            // conflicted index as Git reads them) stored through the Cleaner, and the entry made with the file's own
+            // stat data and the mode the configuration keeps. libgit2's `add_path` never looks at the file: it would
+            // hash the bytes by the rules of stage 0, and `core.safecrlf=true` stopped a take on a file the Cleaner
+            // converts fine.
+            match std::fs::symlink_metadata(workdir.join(path)) {
+                Ok(meta) if meta.is_file() => {
+                    let bytes = std::fs::read(workdir.join(path)).map_err(|e| e.to_string())?;
+                    let id = cleaner.blob(path, bytes).map_err(|e| format!("{e:#}"))?;
+                    txn.stage_stored(path, id, &meta).map_err(|e| e.message().to_string())?;
                 }
+                _ => txn.stage(path).map_err(|e| e.message().to_string())?,
             }
             if let Some(mut entry) = txn.index.get_path(Path::new(path), 0) {
                 let wanted = mode_like_git(&txn.repo, reference_mode, entry.mode);

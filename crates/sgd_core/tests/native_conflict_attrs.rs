@@ -261,6 +261,27 @@ fn an_ident_keyword_is_collapsed_when_a_taken_side_is_staged() {
     }
 }
 
+/// O2: taking a side under `core.safecrlf=true` (and `warn`) with an "ours" copy of mixed line endings. Git never cleans the
+/// file that holds the markers (`git checkout --ours` only overwrites it); libgit2's `add_path` hashed it and stopped the
+/// take with a refusal Git does not make. The file is now cleaned only by the Cleaner, so the two end the same.
+#[test]
+fn core_safecrlf_does_not_stop_a_take_over_a_marker_file_as_git_does_not() {
+    for safecrlf in ["true", "warn"] {
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(
+                &format!("o2 safecrlf {safecrlf}"),
+                &|d: &Path| {
+                    conflicted(d, &|d| write(d, "a.txt", "ours\r\nline\r\n"), &|d| write(d, "a.txt", "theirs\nline\n"));
+                    git_ok(d, &["config", "core.autocrlf", "true"]);
+                    git_ok(d, &["config", "core.safecrlf", safecrlf]);
+                },
+                "a.txt",
+                side,
+            );
+        }
+    }
+}
+
 /// P3: an "ours" copy with a control character looks binary to Git, so its CRLF does not keep the staged copy as it is.
 #[test]
 fn an_ours_copy_that_looks_binary_does_not_keep_its_crlf() {

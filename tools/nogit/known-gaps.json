@@ -1,0 +1,35 @@
+{
+  "about": "Failing self-checks that need engine work not built yet. Reported by run-gate.ps1 as 'failing, known gap'; the verdict stays FAIL. A check leaves this list only when it passes with no Git program and an empty cli_attempts().",
+  "checks": {
+    "views::stash::apply_apply_and_delete_and_delete_work_from_the_stash_pane": {
+      "gap": "apply_stash: verify_stash/has_staged_changes ask `rev-parse`, apply asks `stash apply`",
+      "owner": "lane A, nogit/stash-wip",
+      "closedBy": null
+    },
+    "views::cherry_pick_banner::continue_waits_for_the_conflict_and_finishes_the_cherry_pick": {
+      "gap": "cherry-pick --continue is a Git program",
+      "owner": "lane C, T5d",
+      "closedBy": null
+    },
+    "views::cherry_pick_banner::abort_asks_first_and_returns_the_branch_to_where_it_was": {
+      "gap": "cherry-pick --abort is a Git program",
+      "owner": "lane C, T5d",
+      "closedBy": null
+    },
+    "views::submodules::initialize_works_from_the_detail_the_row_and_the_keyboard": {
+      "gap": "native submodule writes are switched off until reviewed (UNREVIEWED_SUBMODULE_WRITES in sgd_core/src/submodule_update.rs): Initialize and Update all refuse with 'not built into Simple Git Desktop yet'",
+      "owner": "waiting on review: our own review gate (native writes merge after their Opus review); opens when lane D's submodule step passes it. core.worktree no longer blocks it",
+      "closedBy": null
+    },
+    "views::submodules::the_list_shows_rows_by_attention_and_the_detail_follows_the_selection": {
+      "gap": "the native status answers with submodule_content=true where the command route does not, so the submodule scan is skipped (sgd_workspace submodule_scan.rs:151) and the row shows '1 changed inside' (the flag) where the count is 2 (Git::count_changes_inside answers 2, also from 8 threads). The native status must report submodule_content the way the command route does (restores BUILD004)",
+      "owner": "lane A, status read (on nogit/boundary)",
+      "closedBy": null
+    },
+    "views::submodules::update_all_asks_first_and_the_menu_lists_the_submodule_commands": {
+      "gap": "native submodule writes are switched off until reviewed (UNREVIEWED_SUBMODULE_WRITES in sgd_core/src/submodule_update.rs): Initialize and Update all refuse with 'not built into Simple Git Desktop yet'",
+      "owner": "waiting on review: our own review gate (native writes merge after their Opus review); opens when lane D's submodule step passes it. core.worktree no longer blocks it",
+      "closedBy": null
+    }
+  }
+}

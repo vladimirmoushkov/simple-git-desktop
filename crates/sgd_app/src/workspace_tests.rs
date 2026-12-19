@@ -399,7 +399,7 @@ fn the_welcome_view_never_mentions_git_being_required_and_runs_no_git_program(cx
     tree.expect(gpui::Role::Button, "Add existing…");
     tree.expect(gpui::Role::Button, "Clone…");
     tree.expect(gpui::Role::Button, "Initialize…");
-    assert_eq!(sgd_core::Git::cli_attempts_total(), 0, "a Git program was started");
+    assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was started");
 }
 
 // ------------------------------------------------------------------------------------------------ access keys

@@ -211,13 +211,8 @@ async fn render(
     };
     let handle: WindowHandle<Workspace> = cx
         .open_window(options, move |window, cx| {
-            // A scene with a fixture checkout renders over the test tooling's command Git (the fixtures' other lanes
-            // are not native yet); the scenes without one (Welcome, Settings) use the app's own built-in engine.
-            let git = if checkout.is_some() {
-                sgd_core::Git::find().unwrap_or_else(|_| sgd_core::Git::native(Vec::new()))
-            } else {
-                sgd_core::Git::native(Vec::new())
-            };
+            // Every scene renders over the app's own built-in engine, as the app runs: no Git program is started.
+            let git = sgd_core::Git::native(Vec::new());
             let (shell, _theme) = crate::app::build_shell_with_git(settings, None, git, cx);
             cx.new(|cx| Workspace::new(shell, checkout, window, cx))
         })

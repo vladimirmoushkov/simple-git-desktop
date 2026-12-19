@@ -32,14 +32,17 @@
   repository with the settings and caches the first one left, then close; the driver must honour the option idleSeconds,
   see README "Trace contract the gate needs"), refresh | history | select-file (the longer trace scenarios: they first do
   the cold launch, then keep the app up longer; they need the Windows input injector), selfcheck:<area> (the headless
-  --selfcheck --area <area> of the executable), version (--version). settings: not available, see README; it exits 2.
+  --selfcheck --area <area> of the executable, `all` included: allow its child processes with -AllowChild), shots:<area> (the
+  headless --shots <folder> --area <area>, on the private desktop; the renders are written to <logs>\\shots-<lane>), version (--version). settings: not available, see README; it exits 2.
 
 .EXAMPLE
   pwsh -NoProfile -File tools/nogit/run-gate.ps1 -App C:\x\simple-git-desktop.exe -Fixture C:\x\fixtures\marker -Scenario startup
 #>
 param(
     [Parameter(Mandatory)] [string] $App,
-    [Parameter(Mandatory)] [string] $Fixture,
+    # The checkout of a trace scenario. The scenarios that open none (selfcheck:<area>, shots:<area>, version) need no
+    # fixture and run in an empty folder.
+    [string] $Fixture = '',
     [string] $Scenario = 'startup',
     [ValidateSet('all', 'both', 'absent', 'tripwire', 'seeded')] [string] $Lane = 'all',
     [string] $ProbeTools = (Join-Path $PSScriptRoot '..\..\artifacts\nogit\proof\probe-tools'),
@@ -48,10 +51,15 @@ param(
     [int] $TimeoutSec = 120,
     [string[]] $AllowChild = @(),
     # idle scenario: how long the driver is asked to keep the app up after "usable" (the gate requires 10 s)
-    [int] $IdleSeconds = 12
+    [int] $IdleSeconds = 12,
+    # selfcheck:<area> scenarios: the failing checks that are known engine gaps (tools/nogit/known-gaps.json). They are
+    # reported apart ("failing, known gap"); the verdict and the exit code stay FAIL while any check fails.
+    [string] $KnownGaps = (Join-Path $PSScriptRoot 'known-gaps.json')
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\Gate.ps1')
+# `pwsh -File` passes -AllowChild a,b,c as one string: both spellings work
+$AllowChild = @($AllowChild | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $ProbeTools = [IO.Path]::GetFullPath($ProbeTools)
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 
@@ -60,6 +68,10 @@ if ($Scenario -eq 'settings') {
     exit 2
 }
 $App = (Resolve-Path -LiteralPath $App).Path
+if (-not $Fixture) {
+    if ($Scenario -match '^(startup|idle|refresh|history|select-file)$') { throw "-Fixture is required for the scenario '$Scenario'." }
+    $Fixture = (New-Item -ItemType Directory -Force (Join-Path $OutDir '.no-fixture')).FullName
+}
 $Fixture = (Resolve-Path -LiteralPath $Fixture).Path
 $expectation = Read-FixtureExpectation $Fixture
 
@@ -74,6 +86,7 @@ switch -Regex ($Scenario) {
     }
     '^(?<name>refresh|history|select-file)$' { $arguments = '"' + $Fixture + '"'; $trace = $true; $desktop = $true; $traceScenario = $Matches['name'] }
     '^selfcheck:(?<area>[a-z]+)$' { $arguments = '--selfcheck --area ' + $Matches['area']; $trace = $false; $desktop = $false; $traceScenario = '' }
+    '^shots:(?<area>[a-z]+)$' { $arguments = '--shots "{root}\shots-{lane}" --area ' + $Matches['area']; $trace = $false; $desktop = $true; $traceScenario = '' }
     '^version$' { $arguments = '--version'; $trace = $false; $desktop = $false; $traceScenario = '' }
     default { throw "Unknown scenario '$Scenario'." }
 }
@@ -88,7 +101,7 @@ $complete = $Lane -in 'all', 'both'
 $registry = Get-GitForWindowsRegistry
 $lines = [System.Collections.Generic.List[string]]::new()
 function Say([string] $Text) { Write-Host $Text; $lines.Add($Text) }
-Say "gate: app=$(Split-Path $App -Leaf)  scenario=$Scenario  fixture=$(Split-Path $Fixture -Leaf) ($(if ($expectation) { $expectation.kind } else { 'NO EXPECTATION FILE' }))  logs=$root"
+Say "gate: app=$(Split-Path $App -Leaf)  scenario=$Scenario  fixture=$(if ($trace) { "$(Split-Path $Fixture -Leaf) ($(if ($expectation) { $expectation.kind } else { 'NO EXPECTATION FILE' }))" } else { 'none' })  logs=$root"
 $present = @($registry | Where-Object { $_.InstallLocation })
 Say ("libgit2 registry probe on this machine: " + $(if ($present) { ($present | ForEach-Object { "$($_.Key.Substring(0, 4)) -> $($_.InstallLocation)" }) -join '; ' } else { 'no Git_is1 key' }) + ' (cannot be removed from the launched process; only its USE is checked)')
 
@@ -96,13 +109,13 @@ $overall = $true
 $summaries = @()
 foreach ($name in $lanes) {
     $laneReasons = [System.Collections.Generic.List[string]]::new()
-    if (-not $expectation) {
+    if ($trace -and -not $expectation) {
         $laneReasons.Add("no <fixture>.sgd-fixture.json beside $(Split-Path $Fixture -Leaf): the trace result cannot be checked against an expectation (make the fixture with new-fixture.ps1)")
     }
     $launches = @(@{ Phase = 1; Options = $traceOptions; Idle = $minIdle })
     if ($reopen) { $launches += @{ Phase = 2; Options = @{}; Idle = 0 } }
     foreach ($launch in $launches) {
-        $result = Invoke-GateLane -Lane $name -Exe $App -Arguments $arguments -RunDir (Join-Path $root $name) -ProbeTools $ProbeTools `
+        $result = Invoke-GateLane -Lane $name -Exe $App -Arguments $arguments.Replace('{root}', $root).Replace('{lane}', $name) -RunDir (Join-Path $root $name) -ProbeTools $ProbeTools `
             -Trace:$trace -Scenario $traceScenario -TraceOptions $launch.Options -Phase $launch.Phase -Repo $Fixture -PrivateDesktop:$desktop `
             -TimeoutSec $TimeoutSec -AllowChild $AllowChild -WorkingDirectory $Fixture
         $reasons = [System.Collections.Generic.List[string]]::new()
@@ -132,12 +145,26 @@ foreach ($name in $lanes) {
             $label, $verdict, $result.ProcessesCreated, $result.Children, $result.GitLike, $result.TripwireHits, $result.Unreadable,
             $result.OtherChildren, $result.ProcessesCreated, $result.Accounted, $traceText, $result.Seconds)
         foreach ($reason in $reasons) { Say "           - $reason" }
+        $gapFacts = $null
+        if ($Scenario -like 'selfcheck:*' -and $result.RunDir -and (Test-Path -LiteralPath (Join-Path $result.RunDir 'stdout.txt'))) {
+            $known = if (Test-Path -LiteralPath $KnownGaps) { Get-Content -Raw -LiteralPath $KnownGaps | ConvertFrom-Json } else { $null }
+            $output = Get-Content -LiteralPath (Join-Path $result.RunDir 'stdout.txt')
+            $failed = @($output | Where-Object { $_ -match '^FAILED: ' } | ForEach-Object { $_.Substring(8).Trim() })
+            $passed = @($output | Where-Object { $_ -match '^PASS  ' } | ForEach-Object { ($_.Substring(6) -split '\s{2,}')[0].Trim() })
+            $inList = @($failed | Where-Object { $known -and $known.checks.PSObject.Properties.Name -contains $_ })
+            $notKnown = @($failed | Where-Object { $inList -notcontains $_ })
+            $stale = @($passed | Where-Object { $known -and $known.checks.PSObject.Properties.Name -contains $_ })
+            foreach ($check in $inList) { Say "           failing, known gap: $check ($($known.checks.$check.gap); owner $($known.checks.$check.owner))" }
+            foreach ($check in $notKnown) { Say "           failing, NOT a known gap: $check" }
+            foreach ($check in $stale) { Say "           known gap now PASSES (take it out of known-gaps.json once it also passes with an empty cli_attempts): $check" }
+            $gapFacts = [pscustomobject]@{ knownGap = $inList; notKnown = $notKnown; nowPassing = $stale }
+        }
         foreach ($record in @($result.Records | Where-Object { -not $_.IsRoot })) { Say "           child: $(Format-RecordLine $record)" }
         foreach ($hit in $result.Tripwire) { Say "           tripwire: ppid=$($hit.ppid) args=$($hit.args)" }
         $summaries += [pscustomobject]@{
             lane = $name; launch = $launch.Phase; verdict = $verdict; reasons = @($reasons); processes = $result.ProcessesCreated; children = $result.Children
             git = $result.GitLike; tripwire = $result.TripwireHits; unreadable = $result.Unreadable; other = $result.OtherChildren
-            accounted = $result.Accounted; rootExitCode = $result.RootExitCode; timedOut = $result.TimedOut; trace = $traceFacts
+            accounted = $result.Accounted; gaps = $gapFacts; rootExitCode = $result.RootExitCode; timedOut = $result.TimedOut; trace = $traceFacts
             runDir = $result.RunDir; removedFromPath = $result.PathFoldersRemoved; environmentOverrides = $result.EnvironmentOverrides
         }
     }

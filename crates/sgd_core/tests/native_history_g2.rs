@@ -25,7 +25,7 @@ fn oracle() -> Git {
 
 /// Feeds raw bytes to `git fast-import` (messages in another encoding are not text).
 fn fast_import(checkout: &Path, stream: &[u8]) {
-    let mut command = std::process::Command::new(common::git_executable());
+    let mut command = common::command();
     command
         .current_dir(checkout)
         .args(["fast-import", "--quiet"])

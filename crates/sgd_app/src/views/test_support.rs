@@ -36,9 +36,17 @@ use crate::palette::Palette;
 use crate::views::probe::UiBounds;
 use crate::workspace::Workspace;
 
-#[allow(clippy::all, unused_imports)]
+#[allow(clippy::all, unused_imports, dead_code)]
 #[path = "../../../sgd_workspace/tests/common/mod.rs"]
-pub mod common;
+pub(crate) mod shared;
+
+/// What the view tests and the self-checks take from the harness. Only the Git-free parts of sgd_workspace's harness
+/// (the pump and the folder cleanup) come from it; the repositories are made and read by `minigit`, which never starts
+/// a Git program, so `--selfcheck` and `--shots` run on a machine without one.
+pub mod common {
+    pub use super::shared::{drain, pump, try_delete};
+    pub use crate::views::minigit::{Sandbox, head, root, run, try_run};
+}
 
 pub use common::Sandbox;
 
@@ -49,23 +57,17 @@ pub struct ViewHarness {
     /// The shell's clock: advance it for the shell's timed waits (debounces, retries).
     pub clock: Arc<ManualClock>,
     pub cx: VisualTestContext,
-    /// The Git the shell runs on (`cli_attempts` says which programs the built-in engine was asked to start).
+    /// The Git the shell runs on: always the built-in engine (`cli_attempts` says which programs it was asked to start).
     pub git: sgd_core::Git,
     _settings: Sandbox,
 }
 
 impl ViewHarness {
-    /// Opens `checkout` in a new window (1270 × 810, light) and waits until it is open, its reads have settled and
-    /// the window has drawn them.
+    /// Opens `checkout` in a new window (1270 × 810, light) over the built-in Git engine, and waits until it is open,
+    /// its reads have settled and the window has drawn them. No Git program is ever started (a check that wants to be
+    /// sure looks at `cli_attempts`).
     pub fn open(cx: &mut TestAppContext, checkout: &Path) -> ViewHarness {
-        let mut harness = Self::build(cx, Some(checkout), common::git());
-        let opened = harness.wait_until(|workspace, cx| {
-            let controller = workspace.shell().read(cx).workspace().read(cx);
-            controller.has_session() && !controller.is_opening()
-        });
-        assert!(opened, "the checkout did not open");
-        harness.settle();
-        harness
+        Self::open_native(cx, checkout)
     }
 
     /// As [`ViewHarness::open`], over the built-in Git engine: no Git program is ever started (the test checks
@@ -76,6 +78,8 @@ impl ViewHarness {
 
     /// As [`ViewHarness::open`], over `git` (the built-in engine, to see what it does without a Git program).
     pub fn open_with_git(cx: &mut TestAppContext, checkout: &Path, git: sgd_core::Git) -> ViewHarness {
+        // (the private configuration first: the engine takes libgit2's search paths once, from the first environment it sees)
+        let _ = super::minigit::root();
         let mut harness = Self::build(cx, Some(checkout), git);
         let opened = harness.wait_until(|workspace, cx| {
             let controller = workspace.shell().read(cx).workspace().read(cx);
@@ -88,6 +92,7 @@ impl ViewHarness {
 
     /// The window with nothing to open: the welcome view, over the app's own built-in Git engine.
     pub fn open_welcome(cx: &mut TestAppContext) -> ViewHarness {
+        let _ = super::minigit::root();
         let mut harness = Self::build(cx, None, sgd_core::Git::native(Vec::new()));
         harness.settle();
         harness

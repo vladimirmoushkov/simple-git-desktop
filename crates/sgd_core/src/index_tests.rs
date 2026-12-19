@@ -76,15 +76,41 @@ fn conflict_stages_are_reported_and_have_no_stage_zero_entry() {
     run(&repo, &["checkout", "--quiet", "main"]);
     sandbox.write(&repo, "c.txt", "main\n");
     sandbox.commit(&repo, "main");
-    let merge = std::process::Command::new(common::git_executable())
-        .current_dir(&repo)
-        .args(["merge", "--quiet", "other"])
-        .env("LC_ALL", "C")
-        .output()
-        .unwrap();
+    let merge =
+        common::command().current_dir(&repo).args(["merge", "--quiet", "other"]).env("LC_ALL", "C").output().unwrap();
     assert!(!merge.status.success(), "the merge conflicts");
     let parsed = read_index(&repo.join(".git").join("index")).unwrap();
     let stages: Vec<u8> = parsed.entries.iter().filter(|e| e.path == "c.txt").map(|e| e.stage).collect();
     assert_eq!(stages, [1, 2, 3]);
     assert!(parsed.find("c.txt").is_none());
+}
+
+/// A Git started by hand (`common::command`) reads the test's own configuration and nothing of the machine's: the
+/// system file of Git for Windows has `core.autocrlf=true`, which turned a line-ending case of the parity tests into
+/// a different case on every machine that has it.
+#[test]
+fn a_hand_started_git_reads_only_the_private_configuration() {
+    let sandbox = Sandbox::new("hand_started_git_configuration");
+    let repo = sandbox.init("repo");
+    let output = common::command()
+        .current_dir(&repo)
+        .args(["config", "--show-origin", "--list"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let root = sandbox.root.to_string_lossy().replace('\\', "/").to_lowercase();
+    let temp_root = root.rsplit_once('/').map_or(root.clone(), |(parent, _)| parent.to_string());
+    for line in text.lines() {
+        let origin = line.split('\t').next().unwrap_or("").replace('\\', "/").to_lowercase();
+        // (the repository's own file is named relative to the folder Git runs in)
+        let inside = origin.starts_with("command line:")
+            || origin.starts_with("file:.git/")
+            || origin.contains(&temp_root)
+            || origin.contains("simplegit-core-tests-");
+        assert!(inside, "a setting from outside the test's own files reaches a hand-started Git: {line}");
+    }
+    assert!(!text.contains("core.autocrlf=true"), "{text}");
 }

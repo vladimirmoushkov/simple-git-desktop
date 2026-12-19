@@ -230,11 +230,8 @@ fn commit_encoding_needs_a_raw_commit_object() {
     let message = "caf\u{e9} au lait";
     git_dated_ok(&pair.git, T0 + 300, &["commit", "-q", "--allow-empty", "-m", message]);
     let raw_git = {
-        let out = std::process::Command::new(crate::common::git_executable())
-            .current_dir(&pair.git)
-            .args(["cat-file", "commit", "HEAD"])
-            .output()
-            .unwrap();
+        let out =
+            crate::common::command().current_dir(&pair.git).args(["cat-file", "commit", "HEAD"]).output().unwrap();
         out.stdout
     };
     assert!(raw_git.windows(20).any(|w| w == b"encoding ISO-8859-1\n"), "Git writes an encoding header");

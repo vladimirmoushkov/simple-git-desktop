@@ -81,10 +81,13 @@ fn open(cx: &mut TestAppContext, name: &str) -> (Fixture, ViewHarness, Entity<Su
 fn open_list(view: &mut ViewHarness, list: &Entity<SubmodulesWorkflow>) {
     view.click("submodules-row");
     assert!(view.wait_until(|_, cx| list.read(cx).is_open()), "the list did not open");
-    assert!(
-        view.wait_until(|_, cx| list.read(cx).items().iter().any(|item| item.state_text == "moved +3")),
-        "the distances were not counted"
-    );
+    let counted = view.wait_until(|_, cx| list.read(cx).items().iter().any(|item| item.state_text == "moved +3"));
+    if !counted {
+        let rows = list.read_with(&view.cx, |list, _| {
+            list.items().iter().map(|item| format!("{}: {:?}", item.path(), item.state_text)).collect::<Vec<_>>()
+        });
+        panic!("the distances were not counted: {rows:?}");
+    }
     view.settle();
 }
 

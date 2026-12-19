@@ -290,6 +290,13 @@ fn is_repository_variable(key: &str) -> bool {
     )
 }
 
+/// Whether the `sh` that hooks run with can be found for `git` (the lookup the engine itself makes when a hook is active:
+/// `/bin/sh`, or the Git for Windows folders its environment names). A check that depends on a hook asks this first.
+pub fn shell_available(git: &Git) -> bool {
+    let roots = crate::config_context::git_for_windows_roots_in(&|name| git.variable(name));
+    find_shell(&roots).is_some()
+}
+
 fn find_shell(roots: &[PathBuf]) -> Option<PathBuf> {
     if !cfg!(windows) {
         let sh = PathBuf::from("/bin/sh");

@@ -27,7 +27,7 @@ use sgd_core::native_write::merge_compute::{Computed, compute, compute_with_base
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use support::*;
 
@@ -354,7 +354,7 @@ fn fast_import(dir: &Path, specs: &[Spec]) -> Vec<String> {
         }
         stream.push(b'\n');
     }
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(dir).args(["fast-import", "--quiet"]).env("LC_ALL", "C");
     for (k, v) in base_variables() {
         command.env(k, v);
@@ -388,7 +388,7 @@ fn run_oracle(dir: &Path, ours: &str, theirs: &str) -> Oracle {
 
 /// `git merge-tree --write-tree`, with the merge base given when `base` is.
 fn run_oracle_with_base(dir: &Path, base: Option<&str>, ours: &str, theirs: &str) -> Oracle {
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(dir).args(["merge-tree", "--write-tree", "-z", "--no-messages"]).env("LC_ALL", "C");
     if let Some(base) = base {
         command.arg(format!("--merge-base={base}"));

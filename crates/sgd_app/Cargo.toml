@@ -22,6 +22,9 @@ embed-resource = "3"
 
 [dependencies]
 sgd_core.workspace = true
+# The same patched libgit2 binding as sgd_core's (no new crate): `views/minigit` makes and reads the self-checks' repositories
+# with it, so that `--selfcheck` and `--shots` start no Git program.
+git2.workspace = true
 sgd_model.workspace = true
 sgd_trace.workspace = true
 sgd_workspace.workspace = true

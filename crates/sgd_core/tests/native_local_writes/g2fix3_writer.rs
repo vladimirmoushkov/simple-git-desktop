@@ -75,7 +75,7 @@ pub(super) fn can_make_links(_: &Path) -> bool {
 /// A tree entry for `path` (a link or a file) with `content`, staged in the index of `d`.
 pub(super) fn stage_blob(d: &Path, mode: &str, path: &str, content: &str) {
     let blob = {
-        let mut command = std::process::Command::new(super::common::git_executable());
+        let mut command = super::common::command();
         command.current_dir(d).args(["hash-object", "-w", "--stdin"]);
         for (name, value) in base_variables() {
             command.env(name, value);

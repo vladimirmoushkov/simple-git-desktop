@@ -119,7 +119,7 @@ fn null_value_case_runner() {
 
 /// What the installed Git says to the same operation: Ok, or its error text.
 fn oracle(directory: &Path, args: &[&str]) -> Result<(), String> {
-    let output = Command::new(common::git_executable())
+    let output = common::command()
         .current_dir(directory)
         .args(args)
         .env("LC_ALL", "C")

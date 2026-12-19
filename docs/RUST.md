@@ -388,11 +388,17 @@ runs them too). Run them with `cargo test -p sgd_app --profile dev-opt --lib vie
 `simple-git-desktop --selfcheck --area <name>` and `--shots <dir> --area <name>` (`crates/sgd_app/src/selfcheck`; CI and
 the package smoke tests run them on the real binary; they need the default `selfcheck` cargo feature, which every build
 has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identity: <name or none>` first and exits with
-0 (all passed), 1 (a check failed, or an area has no checks) or 2 (bad arguments, no Git).
+0 (all passed), 1 (a check failed, or an area has no checks) or 2 (bad arguments).
 
 - **Self-check.** The real window and shell run on GPUI's **test platform** (`gpui/test-support`, in the binary): no native
-  window, a deterministic dispatcher, real Git on disposable repositories, temporary settings (`CheckForUpdates` off),
-  a private Git configuration (`Isolation`, which reuses `views::test_support::common`), no HTTP client. The checks are
+  window, a deterministic dispatcher, the built-in engine only (`Git::native`) on disposable repositories, temporary
+  settings (`CheckForUpdates` off), a private Git configuration (`Isolation`, which reuses `views::test_support::common`),
+  no HTTP client. **No Git program is started and none is needed:** the repositories are made, changed and read by
+  `views::minigit` (a subset of Git's commands over libgit2, in a module that is only compiled for tests and the
+  `selfcheck` feature), and the runner fails a check during which the engine was asked for a Git program
+  (`Git::cli_attempts_total`, 0 per check). `cargo test -p sgd_app minigit_leaves` (`views/minigit_parity.rs`, needs Git)
+  runs one scenario through Git and through `minigit` and fails when what they leave differs (status, index, trees, subjects,
+  stash, worktrees, configuration, conflict files). The checks are
   the view tests: a test is written `#[sgd_selfcheck_macros::view_test]` instead of `#[gpui::test]`, which is
   `#[gpui::test]` under `cargo test` and also registers the function in `selfcheck::registry`, so the binary runs the same
   steps, one fresh `TestAppContext` each, with a failed assertion reported as `FAIL <check>` and its place. Write new view
@@ -412,7 +418,7 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
   (`shots/fixture.rs`, the port of `New-ChangesFixture.ps1` with stash and submodule variants), runs its steps and writes
   `<dir>/<area>-<scene>-<light|dark>-<w>x<h>[-<shot>].png` at 1270 × 810 and 1040 × 608. They are at the machine's display
   scale (the C# renders at 1.0, 1.5 and 2.0), and GPUI 0.3.0 cannot read a Linux window back (exit 2).
-  The Welcome and Settings-without-a-checkout scenes use the built-in engine (`Git::native`); every scene with a fixture checkout, and the shell and settings self-checks that open one, run over a test-tooling command Git (`Git::find`, `shots/mod.rs`), and so does the packaged `--selfcheck`/`--shots`, which still needs a Git installation until T8.2 replaces it. Sync uses a local tracking ref and verifies that a
+  Every scene runs over the built-in engine (`Git::native`) on `minigit` fixtures: no Git program is started. Sync uses a local tracking ref and verifies that a
   menu item is painted. Tests also simulate 100%, 150% and 200% display scales in GPUI's test window.
   A new scene is a few `Step`s. Add a new sample dialog to `dialogs::samples`.
 - **Left to the bench or to other tools:** timing budgets (dialog within 150 ms of its command, with `SlowGit`) need a

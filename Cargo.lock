@@ -5225,6 +5225,7 @@ dependencies = [
  "chrono",
  "embed-resource",
  "futures",
+ "git2",
  "gpui",
  "gpui_platform",
  "image",

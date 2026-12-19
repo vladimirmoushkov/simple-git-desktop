@@ -11,7 +11,7 @@ use sgd_core::{
     SpeedUpPlatform, status_arguments,
 };
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -73,8 +73,8 @@ impl Drop for Daemons {
 }
 
 fn try_run(directory: &Path, args: &[&str], optional_locks: bool) -> (i32, String, String) {
-    let mut command = Command::new(common::git_executable());
-    command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_CONFIG_NOSYSTEM", "1");
+    let mut command = common::command();
+    command.current_dir(directory).args(args).env("LC_ALL", "C");
     if !optional_locks {
         command.env("GIT_OPTIONAL_LOCKS", "0");
     }

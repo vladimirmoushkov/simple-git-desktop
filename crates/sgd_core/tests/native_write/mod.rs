@@ -92,7 +92,7 @@ pub const TIMED_OUT: i32 = -9999;
 pub const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub fn git_try_env(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> Out {
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command
         .current_dir(dir)
         .args(args)
@@ -291,7 +291,7 @@ pub fn truth_tree(dir: &Path) -> String {
     let _ = std::fs::remove_file(&scratch);
     let env = [("GIT_INDEX_FILE", scratch.to_str().unwrap())];
     let mut child = {
-        let mut command = Command::new(common::git_executable());
+        let mut command = common::command();
         command.current_dir(dir).args(["update-index", "--index-info"]).env("GIT_INDEX_FILE", env[0].1);
         command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
         #[cfg(windows)]

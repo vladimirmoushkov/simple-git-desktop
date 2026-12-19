@@ -37,7 +37,7 @@ fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
 /// `git check-ignore` (default: a tracked path is never ignored) for `paths`: the ones it names.
 fn check_ignore(checkout: &Path, paths: &[String], no_index: bool) -> std::collections::BTreeSet<String> {
     use std::io::Write;
-    let mut command = std::process::Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(checkout).args(["check-ignore", "--stdin"]).env("LC_ALL", "C");
     if no_index {
         command.arg("--no-index");

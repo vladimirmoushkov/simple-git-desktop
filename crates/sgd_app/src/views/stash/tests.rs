@@ -66,7 +66,13 @@ fn open_with_stashes(cx: &mut TestAppContext, name: &str) -> (Sandbox, PathBuf, 
 
 fn wait_page(view: &mut ViewHarness, wanted: StashPage) {
     let list = stashes(view);
-    assert!(view.wait_until(|_, cx| list.read(cx).page() == wanted), "the stash pane did not reach {wanted:?}");
+    let reached = view.wait_until(|_, cx| list.read(cx).page() == wanted);
+    if !reached {
+        let error = view.read(|workspace, cx| {
+            workspace.shell().read(cx).operations().read(cx).error().map(|error| error.details.clone())
+        });
+        panic!("the stash pane did not reach {wanted:?} (the status row says: {error:?})");
+    }
     view.settle();
 }
 

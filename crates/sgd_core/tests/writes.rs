@@ -584,11 +584,7 @@ fn take_conflict_side_resolves_with_ours_theirs_or_the_deletion() {
     run(&repo, &["rm", "--quiet", "ours-deleted.txt"]);
     sandbox.write(&repo, "theirs-deleted.txt", "ours changed\n");
     sandbox.commit(&repo, "main");
-    let merge = std::process::Command::new(common::git_executable())
-        .current_dir(&repo)
-        .args(["merge", "--no-edit", "side"])
-        .output()
-        .unwrap();
+    let merge = common::command().current_dir(&repo).args(["merge", "--no-edit", "side"]).output().unwrap();
     assert!(!merge.status.success(), "the merge conflicts");
     let location = open(&git, &repo);
     assert_eq!(git.status(&location).unwrap().changes.iter().filter(|c| c.is_unmerged).count(), 3);

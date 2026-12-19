@@ -16,7 +16,7 @@ fn native() -> Git {
 
 /// Git, allowed to fail (a conflicting cherry-pick stops with a non-zero exit).
 fn run_failing(directory: &Path, args: &[&str]) {
-    let mut command = std::process::Command::new(common::git_executable());
+    let mut command = common::command();
     command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_EDITOR", "true");
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]

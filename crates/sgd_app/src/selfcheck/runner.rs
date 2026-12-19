@@ -61,8 +61,20 @@ fn run_all(checks: &[&'static Check]) -> i32 {
     let mut failures = Vec::new();
     for check in checks {
         let begin = Instant::now();
-        let outcome = run_one(check);
+        let asked_before = sgd_core::Git::cli_attempts_total();
+        let mut outcome = run_one(check);
         let seconds = begin.elapsed();
+        // No check starts a Git program, or asks for one the engine cannot do yet: the checks run on a machine that has
+        // none. (`cli_attempts_total` counts every built-in engine of the process, one check at a time here.)
+        let asked = sgd_core::Git::cli_attempts_total().saturating_sub(asked_before);
+        if asked > 0 {
+            let note =
+                format!("the built-in engine was asked for a Git program {asked} time(s): see its notices above");
+            outcome = match outcome {
+                Ok(()) => Err(note),
+                Err(message) => Err(format!("{message}\n{note}")),
+            };
+        }
         let slow = if seconds > SLOW { "  (slow)" } else { "" };
         match outcome {
             Ok(()) => {

@@ -67,7 +67,7 @@ fn fill_index(dir: &Path, count: u32) -> std::time::Duration {
         }
         out.flush().unwrap();
     }
-    let status = Command::new(crate::common::git_executable())
+    let status = crate::common::command()
         .current_dir(dir)
         .args(["update-index", "--index-info"])
         .env("LC_ALL", "C")

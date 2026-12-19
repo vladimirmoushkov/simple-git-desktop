@@ -61,6 +61,8 @@ fn fixture_with(cx: &mut TestAppContext, profiles: usize, extra: &str) -> Fixtur
         crate::controls::bind_keys(cx);
         crate::dialogs::bind_keys(cx);
     });
+    // (the private configuration first: the engine takes libgit2's search paths once, from the first environment it sees)
+    let _ = crate::views::minigit::root();
     let shell = cx.update(|cx| {
         let services = crate::platform::create_platform_services(ThemePreference::System, cx);
         cx.new(|cx| {

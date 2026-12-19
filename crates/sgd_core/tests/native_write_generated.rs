@@ -297,7 +297,7 @@ fn mutate(tree: &Tree, rng: &mut Rng, counter: &mut Counter, gitlink: &str, allo
 // Git, in bulk
 
 fn git_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut command = Command::new(common::git_executable());
+    let mut command = common::command();
     command
         .current_dir(dir)
         .args(args)

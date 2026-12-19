@@ -254,7 +254,7 @@ pub(crate) fn check_out_detached(
         }
     };
     let _ = announce(&mut hooks, "committed", &line, &Cancel::new(), Strength::Reports);
-    let _ = hooks.run(
+    let hook = hooks.run(
         "post-checkout",
         &[from.unwrap_or(Oid::ZERO_SHA1).to_string(), target.to_string(), "1".into()],
         None,
@@ -262,5 +262,12 @@ pub(crate) fn check_out_detached(
         Strength::Reports,
         &Cancel::new(),
     );
+    // The submodule is moved by now. A `post-checkout` that fails makes Git's checkout exit 1 with the hook's output
+    // (and `submodule update` adds its own "Unable to checkout" line, see `bring_to`).
+    if let Ok(Some(run)) = hook
+        && run.code != 0
+    {
+        return Err(git_error(run.output.trim_end().to_string(), 1));
+    }
     Ok(notices)
 }

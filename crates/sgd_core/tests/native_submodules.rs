@@ -679,6 +679,32 @@ fn update_runs_the_hooks_of_the_move_as_git_does() {
     drop(m.fixture);
 }
 
+/// N10: a `post-checkout` hook of the submodule that fails. The move is done by then (HEAD, index and files are the new
+/// ones); Git's `submodule update` prints the hook's output and exits 1, with the submodule left moved.
+#[test]
+fn update_with_a_failing_post_checkout_hook_leaves_the_move_and_fails_as_git_does() {
+    let m = moved("sm_update_hook_fails", false, |_| {});
+    let modules = |copy: &Path| copy.join(".git/modules/libs/lib");
+    for copy in [&m.oracle, &m.ours] {
+        std::fs::create_dir_all(modules(copy).join("hooks")).unwrap();
+        std::fs::write(modules(copy).join("hooks/post-checkout"), "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 3\n")
+            .unwrap();
+    }
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    println!("Git: worked {worked}: {said}");
+    assert!(!worked, "the hook's failure fails Git's update");
+    let git = native_with_shell();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect_err("the engine fails too");
+    println!("ours: {error:#}");
+    let failed = error.downcast_ref::<sgd_core::GitError>().expect("a Git-style error");
+    assert_eq!(failed.exit_code, 1, "{error:#}");
+    assert!(format!("{error:#}").contains("post-checkout says no"), "{error:#}");
+    assert_twins(&m.oracle, &m.ours);
+    drop(m.fixture);
+}
+
 #[test]
 fn update_with_a_dirty_file_the_move_would_replace_is_refused_as_git_refuses() {
     let dirty = |copy: &Path| std::fs::write(copy.join("libs/lib/lib.txt"), "mine\n").unwrap();
@@ -1077,6 +1103,48 @@ fn a_library_commit_that_is_not_fetched_yet_is_named_as_the_reason_for_declining
     let said = format!("{error:#}");
     assert!(sgd_core::unsupported(&error).is_some() && said.contains("not fetched yet"), "{said}");
     assert_eq!(before, (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"])));
+    drop(m.fixture);
+}
+
+/// N9: the library's new commit is not fetched yet and a `reference-transaction` hook of the library refuses the fetch's
+/// reference updates. Git's `submodule update` fetches, then (when the commit is still missing) asks for the commit itself
+/// (no reference is updated by that); the engine ends the same way, with the same result in the folders.
+#[test]
+fn a_fetch_into_the_library_that_its_hook_refuses_ends_as_git_ends() {
+    for only_remote_branches in [true, false] {
+        a_hook_refuses_the_library_fetch(only_remote_branches);
+    }
+}
+
+fn a_hook_refuses_the_library_fetch(only_remote_branches: bool) {
+    let refuse = |copy: &Path| {
+        let hooks = copy.join(".git/modules/libs/lib/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("reference-transaction"),
+            format!(
+                "#!/bin/sh\ninput=$(cat)\nif [ \"$1\" = preparing ]; then {check}; fi\n",
+                check = if only_remote_branches {
+                    "case \"$input\" in *refs/remotes/*) echo 'hook says no' >&2; exit 1;; esac"
+                } else {
+                    "echo 'hook says no' >&2; exit 1"
+                }
+            ),
+        )
+        .unwrap();
+    };
+    let shape = Shape { no_recurse: true, ..Shape::default() };
+    let m = moved_with(&format!("sm_n9_hook_refuses_fetch_{only_remote_branches}"), &shape, refuse);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    println!("Git: worked {worked}: {said}");
+    let before = (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"]));
+    let git = native_with_shell();
+    let result = git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new());
+    println!("ours: {result:?}");
+    // The engine cannot ask for a commit by its id; it refuses by name, and the folders are as they were
+    let error = result.expect_err("the engine does not go on after a refused fetch");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    assert_eq!(before, (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"])), "something moved");
     drop(m.fixture);
 }
 

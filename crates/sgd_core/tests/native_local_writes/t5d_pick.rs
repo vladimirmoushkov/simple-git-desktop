@@ -976,3 +976,44 @@ fn the_last_pick_test_reads_bytes_like_gits_have_finished_the_last_pick() {
         assert_eq!(without_editmsg(state_files(&pair.git)), without_editmsg(state_files(&pair.native)), "{name}");
     }
 }
+
+#[test]
+fn a_hand_edited_todo_with_a_blank_space_or_comment_line_is_refused_by_continue_and_skip_like_git() {
+    for what in ["continue", "skip"] {
+        // what is put before, between and after the lines Git wrote
+        for (name, before, after) in [
+            ("blank_before", "\n", ""),
+            ("spaces_before", "   \n", ""),
+            ("comment_before", "# a comment\n", ""),
+            ("comment_after", "", "# a comment\n"),
+            ("blank_after", "", "\n"),
+            ("clean", "", ""),
+        ] {
+            let sb = Sandbox::new(&format!("t5dn_l2_{what}_{name}"));
+            let pair = history(&sb, true);
+            let (o, n) = pick_both(&pair, &["side~1", "side~2"], &options(true), T0 + 300);
+            assert!(matches!(&o, Ok(r) if !r.completed()), "{name}: git must stop: {o:?}");
+            same(name, &pair, &o, &n, false);
+            pair.both(|d| {
+                let path = git_dir(d).join("sequencer").join("todo");
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, format!("{before}{text}{after}")).unwrap();
+            });
+            resolve(&pair);
+            let (o, n) = step_both(&pair, what, T0 + 400);
+            if name != "clean" {
+                assert!(
+                    format!("{o:?}").contains("cannot cherry-pick during a revert"),
+                    "{what} {name}: git refuses: {o:?}"
+                );
+                assert!(git_dir(&pair.native).join("sequencer").exists(), "{what} {name}: the folder stays");
+            }
+            if let (Ok(a), Ok(b)) = (&o, &n)
+                && name != "clean"
+            {
+                assert_eq!(a.message, b.message, "{what} {name}: the words");
+            }
+            compared(&format!("{what} with a {name} line in the todo"), &pair, &o, &n);
+        }
+    }
+}

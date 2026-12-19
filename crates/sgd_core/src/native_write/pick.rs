@@ -580,6 +580,18 @@ fn step(
     let before = run.head;
     let original = files.head.as_deref().and_then(|h| Oid::from_str(h).ok());
     let stopped_on_pick = git_dir.join("CHERRY_PICK_HEAD").is_file();
+    // Git's sequencer takes only `pick` lines in a cherry-pick's todo: a hand-edited list with a blank, white-space or
+    // comment line is refused the way it words a todo of another kind. Continue stops before it commits; Skip first
+    // does its `reset --merge` (below), then stops. `sequencer/` stays.
+    let bad_todo = std::fs::read(git_dir.join("sequencer").join("todo")).is_ok_and(|bytes| {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        !text.is_empty() && text.split('\n').any(|line| line.trim().is_empty() || line.starts_with('#'))
+    });
+    let bad_todo_error = || git_error("error: cannot cherry-pick during a revert.\nfatal: cherry-pick failed", 128);
+    if bad_todo && !skip {
+        return Err(bad_todo_error());
+    }
     let mut remaining: Vec<Oid> = files
         .todo
         .iter()
@@ -607,6 +619,12 @@ fn step(
             })?;
             clear_pick_files(&git_dir);
             let _ = std::fs::remove_file(git_dir.join("AUTO_MERGE"));
+            if bad_todo {
+                // the command-line engine reports this one as a stop (the skip itself was done)
+                let message = "error: cannot cherry-pick during a revert.\nfatal: cherry-pick failed".to_string();
+                let outcome = Outcome::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message };
+                return run.result(outcome, Vec::new(), String::new());
+            }
         } else {
             // the commit of the resolved pick: Git runs `git commit`, so the engine's own commit is the answer
             let committed = super::commit::commit(git, location, &CommitRequest::default(), cancel);

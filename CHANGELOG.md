@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Staging an embedded repository that has no commit adds Git 2.56's `unable to index file` line to the error.
 - Staging an ignored file ends its hint with `git config set advice.addIgnoredFile false`, as Git 2.56 words it.
 - With Git 2.56 (the newest) the app's own commit, branch, switch, undo and squash announce their reference updates to a `reference-transaction` hook as Git does: a `preparing` call first, which can refuse the update, and `prepared` and `committed` naming the branch (older Git also listed a HEAD line).
 - A tracked file that was touched, or whose line endings or attributes changed, is judged as `git status` judges it: another size is modified without reading it, otherwise it is read through the same conversion Git applies and compared with the index. A file a filter converts, or one whose attributes cannot be read, is named as unread instead of guessed.

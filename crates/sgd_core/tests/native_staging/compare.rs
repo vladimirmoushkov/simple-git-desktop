@@ -13,9 +13,9 @@ pub fn oracle() -> Git {
     Git::with_environment(executable, base_variables())
 }
 
-/// The engine follows the newest Git's words (2.56: `git config set advice.…` in the hint). Against an older Git, which
-/// words it differently, the engine's message is put into the older words before the two are compared; against the newest
-/// it is compared as it is.
+/// The engine follows the newest Git's words (2.56: `git config set advice.…` in the hint, and an `unable to index file`
+/// line after a repository without a commit). Against an older Git, which words those differently, the engine's message
+/// is put into the older words before the two are compared; against the newest it is compared as it is.
 fn in_the_words_of(git: &Outcome, native: Outcome) -> Outcome {
     let (Outcome::Git { message: older, .. }, Outcome::Git { code, message }) = (git, &native) else {
         return native;
@@ -23,6 +23,10 @@ fn in_the_words_of(git: &Outcome, native: Outcome) -> Outcome {
     let mut message = message.clone();
     if older.contains("git config advice.") {
         message = message.replace("git config set advice.", "git config advice.");
+    }
+    if !older.contains("unable to index file") {
+        message =
+            message.lines().filter(|l| !l.starts_with("error: unable to index file")).collect::<Vec<_>>().join("\n");
     }
     Outcome::Git { code: *code, message }
 }

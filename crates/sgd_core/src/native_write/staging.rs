@@ -712,7 +712,13 @@ fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<St
 fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str) -> Result<()> {
     let inner = Repository::open(workdir.join(path)).map_err(|e| super::fatal(&e))?;
     let head = inner.head().and_then(|head| head.peel_to_commit()).map_err(|_| {
-        git_error(format!("error: '{path}/' does not have a commit checked out\nfatal: adding files failed"), 128)
+        // Git 2.56 adds the `unable to index file` line between the two
+        git_error(
+            format!(
+                "error: '{path}/' does not have a commit checked out\nerror: unable to index file '{path}/'\nfatal: adding files failed"
+            ),
+            128,
+        )
     })?;
     let mut entry = zero_entry(path, MODE_GITLINK, head.id());
     // Git records the folder's own stat data for a pointer (it changes nothing about what is staged).

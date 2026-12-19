@@ -834,8 +834,9 @@ pub(crate) fn apply_with_hooks(
     Ok(Applied { unkept: Vec::new(), rejected: rejected_error })
 }
 
-/// `remote.<name>.followRemoteHEAD`: what a fetch does with `refs/remotes/<name>/HEAD` (Git 2.56).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `remote.<name>.followRemoteHEAD` (else `fetch.followRemoteHEAD`): what a fetch does with `refs/remotes/<name>/HEAD`
+/// (Git 2.56).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FollowHead {
     /// Never touches it.
     Never,
@@ -843,53 +844,122 @@ pub(crate) enum FollowHead {
     Create,
     /// Moves it to the remote's HEAD branch whenever that differs.
     Always,
-    /// Tells the person when it differs and changes nothing (`warn` and `warn-if-not-<branch>`).
-    Warn,
+    /// Creates it when it is missing; when it differs, says so and changes nothing (`warn`, and `warn-if-not-<branch>`,
+    /// which keeps quiet while the remote's HEAD branch is `<branch>`).
+    Warn(Option<String>),
 }
 
 impl FollowHead {
-    pub(crate) fn of(config: &git2::Config, remote: &str) -> FollowHead {
-        match config.get_string(&format!("remote.{remote}.followRemoteHEAD")).ok().map(|text| text.to_lowercase()) {
-            Some(text) if text == "never" => FollowHead::Never,
-            Some(text) if text == "always" => FollowHead::Always,
-            Some(text) if text == "warn" || text.starts_with("warn-if-not-") => FollowHead::Warn,
-            _ => FollowHead::Create,
+    /// The setting and, when its value is not one Git knows (the keywords are exact, `WARN` is not `warn`), the warning
+    /// Git prints before it goes on with the default.
+    pub(crate) fn of(config: &git2::Config, remote: &str) -> (FollowHead, Option<String>) {
+        let value = config
+            .get_string(&format!("remote.{remote}.followRemoteHEAD"))
+            .ok()
+            .or_else(|| config.get_string("fetch.followRemoteHEAD").ok());
+        match value.as_deref() {
+            None => (FollowHead::Create, None),
+            Some("never") => (FollowHead::Never, None),
+            Some("create") => (FollowHead::Create, None),
+            Some("always") => (FollowHead::Always, None),
+            Some("warn") => (FollowHead::Warn(None), None),
+            Some(text) if text.starts_with("warn-if-not-") => {
+                (FollowHead::Warn(Some(text["warn-if-not-".len()..].to_string())), None)
+            }
+            Some(text) => (FollowHead::Create, Some(format!("warning: unrecognized followRemoteHEAD value '{text}' ignored"))),
         }
     }
+}
+
+/// What `warn` says when `refs/remotes/<remote>/HEAD` is not where the remote's HEAD branch is: Git's hints (unless
+/// `advice.fetchRemoteHEADWarn` is off) and the sentence.
+fn head_differs_warning(
+    repo: &Repository,
+    remote: &str,
+    remote_branch: &str,
+    current: &Option<String>,
+    advice: bool,
+) -> String {
+    let mut text = String::new();
+    if advice {
+        text.push_str(&format!(
+            "hint: Run 'git remote set-head {remote} {remote_branch}' to follow the change, or modify\n\
+             hint: either of the 'remote.{remote}.followRemoteHEAD' or 'fetch.followRemoteHEAD'\n\
+             hint: configuration variables to handle the situation differently.\n\
+             hint:\n\
+             hint: Using this specific setting\n\
+             hint:\n\
+             hint:     git config set remote.{remote}.followRemoteHEAD warn-if-not-{remote_branch}\n\
+             hint:\n\
+             hint: will suppress the warning until the remote changes HEAD to something else.\n\
+             hint: Disable this message with \"git config set advice.fetchRemoteHEADWarn false\"\n"
+        ));
+    }
+    let prefix = format!("refs/remotes/{remote}/");
+    let local = match current {
+        Some(target) => format!("we have '{}' locally", target.strip_prefix(&prefix).unwrap_or(target)),
+        None => {
+            let id = repo
+                .find_reference(&format!("refs/remotes/{remote}/HEAD"))
+                .ok()
+                .and_then(|reference| reference.target())
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            format!("we have a detached HEAD pointing to '{id}' locally")
+        }
+    };
+    text.push_str(&format!("'HEAD' at '{remote}' is '{remote_branch}', but {local}."));
+    text
 }
 
 /// After a fetch of all of a remote's branches: `refs/remotes/<remote>/HEAD` follows the remote's HEAD branch, which is
 /// `target` here (its remote-tracking branch). Git announces it to the `reference-transaction` hook as one more
 /// transaction: `preparing` with the link as the new value (the line has no old value, it reads all zeros), and, when
 /// the link is created or moved, `prepared` and `committed`; a hook that refuses stops the fetch (after FETCH_HEAD was
-/// written) with `aborted`.
+/// written) with `aborted`. Returns what `warn` has to say, if anything.
 pub(crate) fn follow_remote_head(
     repo: &Repository,
     mut hooks: Option<&mut HookSet>,
     remote: &str,
     target: &str,
-    mode: FollowHead,
+    mode: &FollowHead,
     cancel: &Cancel,
-) -> Result<()> {
-    if matches!(mode, FollowHead::Never | FollowHead::Warn) || repo.find_reference(target).is_err() {
-        return Ok(());
+) -> Result<Option<String>> {
+    if matches!(mode, FollowHead::Never) || repo.find_reference(target).is_err() {
+        return Ok(None);
     }
     let name = format!("refs/remotes/{remote}/HEAD");
     let current =
         repo.find_reference(&name).ok().map(|reference| reference.symbolic_target().ok().flatten().map(str::to_string));
+    if let FollowHead::Warn(quiet_for) = mode
+        && let Some(now) = &current
+        && now.as_deref() != Some(target)
+    {
+        // a link that points elsewhere: a word, and nothing changes; Git still asks the hook (`preparing` only)
+        let remote_branch = target.strip_prefix(&format!("refs/remotes/{remote}/")).unwrap_or(target);
+        if quiet_for.as_deref() == Some(remote_branch) {
+            return Ok(None);
+        }
+        if let Some(hooks) = hooks.as_deref_mut() {
+            let line = format!("{ZERO} ref:{target} {name}\n");
+            gate(hooks, "preparing", &line, &[line.as_str()], cancel)?;
+        }
+        let advice = repo.config().ok().and_then(|config| config.get_bool("advice.fetchRemoteHEADWarn").ok()).unwrap_or(true);
+        return Ok(Some(head_differs_warning(repo, remote, remote_branch, now, advice)));
+    }
     let needs = match mode {
-        FollowHead::Create => current.is_none(),
-        _ => current.as_ref().is_none_or(|now| now.as_deref() != Some(target)),
+        FollowHead::Always => current.as_ref().is_none_or(|now| now.as_deref() != Some(target)),
+        _ => current.is_none(),
     };
     let line = format!("{ZERO} ref:{target} {name}\n");
     if let Some(hooks) = hooks.as_deref_mut() {
         gate(hooks, "preparing", &line, &[line.as_str()], cancel)?;
         if !needs {
-            return Ok(());
+            return Ok(None);
         }
         gate(hooks, "prepared", &line, &[line.as_str()], cancel)?;
     } else if !needs {
-        return Ok(());
+        return Ok(None);
     }
     let written = repo
         .reference_symbolic(&name, target, true, "fetch: the remote's HEAD")
@@ -901,7 +971,7 @@ pub(crate) fn follow_remote_head(
             Err(_) => free(hooks, "aborted", &line),
         }
     }
-    written
+    written.map(|()| None)
 }
 
 #[cfg(test)]

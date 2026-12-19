@@ -327,3 +327,92 @@ fn a_merge_setting_without_a_value_stops_the_fetch_like_git() {
     assert_eq!(fetch_head(&ours), before, "FETCH_HEAD was left alone");
     assert_eq!(fetch_head(&theirs), before);
 }
+
+/// N11: `remote.<name>.followRemoteHEAD` and `fetch.followRemoteHEAD` (Git 2.56): `warn` and `warn-if-not-<branch>` say
+/// so when the remote's HEAD branch differs from the local `refs/remotes/<name>/HEAD` (and create it when it is missing),
+/// the keywords are exact (anything else is "unrecognized ... ignored", then the default), and the remote's own setting
+/// beats the `fetch.` one. The words and the result are Git's.
+#[test]
+fn follow_remote_head_warn_and_the_fetch_wide_setting_are_git_s() {
+    // (remote setting, fetch-wide setting, advice.fetchRemoteHEADWarn, where origin/HEAD points before: None = missing,
+    // Some("feature") a branch, Some("#") a detached id)
+    let cases: [(Option<&str>, Option<&str>, Option<&str>, Option<&str>); 13] = [
+        (Some("warn"), None, None, Some("feature")),
+        (Some("warn"), None, Some("false"), Some("feature")),
+        (Some("warn"), None, None, Some("main")),
+        (Some("warn"), None, None, None),
+        (Some("warn"), None, None, Some("#")),
+        (Some("warn-if-not-main"), None, None, Some("feature")),
+        (Some("warn-if-not-feature"), None, None, Some("feature")),
+        (Some("warn-if-not-other"), None, None, Some("feature")),
+        (None, Some("warn"), None, Some("feature")),
+        (None, Some("always"), None, Some("feature")),
+        (Some("never"), Some("always"), None, Some("feature")),
+        (Some("WARN"), None, None, Some("feature")),
+        (Some("bogus"), None, None, Some("feature")),
+    ];
+    let git = engine();
+    for (index, (remote, wide, advice, before)) in cases.into_iter().enumerate() {
+        let sandbox = Sandbox::new(&format!("fetch_follow_head_{index}"));
+        let work = layout(&sandbox);
+        let twin = sandbox.path(&["twin"]);
+        for (copy, is_twin) in [(&work, false), (&twin, true)] {
+            if is_twin {
+                copy_tree(&work, copy);
+            }
+            let set = |key: &str, value: Option<&str>| {
+                if let Some(value) = value {
+                    run(copy, &["config", key, value]);
+                }
+            };
+            set("remote.origin.followRemoteHEAD", remote);
+            set("fetch.followRemoteHEAD", wide);
+            set("advice.fetchRemoteHEADWarn", advice);
+            match before {
+                None => {
+                    let _ = try_git(copy, &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+                }
+                Some("#") => {
+                    let id = run(copy, &["rev-parse", "refs/remotes/origin/feature"]).trim().to_string();
+                    let _ = try_git(copy, &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+                    run(copy, &["update-ref", "--no-deref", "refs/remotes/origin/HEAD", &id]);
+                }
+                Some(branch) => {
+                    run(copy, &["symbolic-ref", "refs/remotes/origin/HEAD", &format!("refs/remotes/origin/{branch}")]);
+                }
+            }
+        }
+        let output = common::command()
+            .current_dir(&twin)
+            .args(["fetch"])
+            .env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run Git");
+        assert!(output.status.success(), "case {index}: Git failed");
+        let words = |text: &str| -> Vec<String> {
+            text.replace("\r\n", "\n")
+                .lines()
+                .filter(|line| {
+                    line.starts_with("hint:") || line.starts_with("'HEAD' at") || line.starts_with("warning: unrecognized")
+                })
+                .map(str::to_string)
+                .collect()
+        };
+        // the hints and the unrecognized-value warning go to standard error, the sentence to standard output
+        let theirs = words(&format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        ));
+        let location = git.open(&work).unwrap();
+        let notices = git.fetch_noticing(&location, None, &Cancel::new(), None).unwrap();
+        let ours = words(&notices.join("\n"));
+        let head = |copy: &Path| {
+            run(copy, &["for-each-ref", "--format=%(refname) %(symref) %(objectname)", "refs/remotes/origin/HEAD"])
+        };
+        assert_eq!(theirs, ours, "case {index} ({remote:?}, {wide:?}, {advice:?}, {before:?}): the words");
+        assert_eq!(head(&twin), head(&work), "case {index} ({remote:?}, {wide:?}, {advice:?}, {before:?}): the link");
+    }
+}

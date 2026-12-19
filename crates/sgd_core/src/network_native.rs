@@ -678,14 +678,13 @@ impl<'a> Engine<'a> {
                 .and_then(|target| target.strip_prefix("refs/heads/"))
             && let Some(local) = specs.iter().find_map(|spec| spec.local_name(&format!("refs/heads/{branch}")))
         {
-            network_refs::follow_remote_head(
-                &self.repo,
-                hooks.as_mut(),
-                &name,
-                &local,
-                network_refs::FollowHead::of(&self.config, &name),
-                self.cancel,
-            )?;
+            let (mode, unrecognized) = network_refs::FollowHead::of(&self.config, &name);
+            let mut said: Vec<String> = unrecognized.into_iter().collect();
+            said.extend(network_refs::follow_remote_head(&self.repo, hooks.as_mut(), &name, &local, &mode, self.cancel)?);
+            for text in said {
+                self.report(Progress { detail: Some(text.clone()), ..Progress::phase("Fetching", true) });
+                self.notices.borrow_mut().push(text);
+            }
         }
         Ok(())
     }

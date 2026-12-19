@@ -395,6 +395,34 @@ fn follow_remote_head_never_leaves_the_remote_head_and_the_hook_alone_as_git_doe
     );
 }
 
+/// N11: `warn` creates a missing link as the default does (the same transaction), and a link that points elsewhere is left
+/// alone with a word and no transaction at all.
+#[test]
+fn follow_remote_head_warn_announces_what_git_announces() {
+    for (label, before) in [("missing", None), ("elsewhere", Some("refs/remotes/origin/topic"))] {
+        both(
+            &format!("fh_follow_warn_{label}"),
+            |_| false,
+            |name| {
+                case(
+                    name,
+                    with_topic,
+                    |_, _| {},
+                    |clone| {
+                        match before {
+                            None => without_remote_head(clone),
+                            Some(target) => { run(clone, &["symbolic-ref", "refs/remotes/origin/HEAD", target]); }
+                        }
+                        run(clone, &["config", "remote.origin.followRemoteHEAD", "warn"]);
+                    },
+                    moves,
+                    &[],
+                )
+            },
+        );
+    }
+}
+
 #[test]
 fn a_committed_hook_that_exits_non_zero_changes_nothing() {
     both(

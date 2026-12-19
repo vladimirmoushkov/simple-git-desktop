@@ -821,11 +821,22 @@ fn evaluate(frames: &[Frame], path: &str, ignore_case: bool) -> Resolved {
 pub(crate) struct Attributes {
     sources: Sources,
     cache: Mutex<HashMap<String, Arc<Vec<Rule>>>>,
+    /// `.gitattributes` files whose working copy is not there to be read: `git checkout` unlinks a file before it
+    /// asks for the attributes of it, so the index decides (see [`Attributes::with_unlinked`]).
+    unlinked: Vec<String>,
 }
 
 impl Attributes {
     pub fn new(sources: Sources) -> Attributes {
-        Attributes { sources, cache: Mutex::new(HashMap::new()) }
+        Attributes { sources, cache: Mutex::new(HashMap::new()), unlinked: Vec::new() }
+    }
+
+    /// The same reader where the working copy of each of these `.gitattributes` files (paths relative to the checkout)
+    /// is treated as absent, whatever is on the disk: the index's copy (stage 0, else the "ours" stage) is read, and
+    /// when the index has none the file has no rules. Every other file is read in the order of the sources.
+    pub fn with_unlinked(mut self, paths: Vec<String>) -> Attributes {
+        self.unlinked = paths;
+        self
     }
 
     /// The attributes of a libgit2 handle's checkout, for a caller that has only the handle: the working folder, the
@@ -876,14 +887,18 @@ impl Attributes {
             if directory.is_empty() { ".gitattributes".to_string() } else { format!("{directory}/.gitattributes") };
         let file = self.sources.worktree.join(&relative);
         self.cached(&format!("dir:{directory}"), &file, || {
-            if self.sources.order == ReadOrder::IndexThenFile {
+            if self.sources.order == ReadOrder::IndexThenFile || self.unlinked.contains(&relative) {
+                let from_disk = self.sources.order == ReadOrder::IndexThenFile && !self.unlinked.contains(&relative);
                 return match index.attribute_blob(&relative)? {
                     IndexBlob::Regular(bytes) => Ok(Some((bytes, directory.is_empty()))),
                     IndexBlob::Removed => Ok(None),
                     IndexBlob::Other => Err(Decline::new(format!(
                         "{relative} is a link or a submodule in the index, which is not read"
                     ))),
-                    IndexBlob::Absent => Ok(read_checked(&file)?.map(|bytes| (bytes, directory.is_empty()))),
+                    IndexBlob::Absent if from_disk => {
+                        Ok(read_checked(&file)?.map(|bytes| (bytes, directory.is_empty())))
+                    }
+                    IndexBlob::Absent => Ok(None),
                 };
             }
             if let Some(bytes) = read_checked(&file)? {

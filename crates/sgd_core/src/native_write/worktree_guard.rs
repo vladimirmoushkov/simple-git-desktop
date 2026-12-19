@@ -89,6 +89,13 @@ pub struct Wording {
     /// (`fatal: '<folder>' contains modified or untracked files, use --force to delete it`), as `git worktree remove`
     /// says it, not Git's lists of files.
     pub whole_folder: bool,
+    /// Which `.gitattributes` decides how a file is written. A branch switch reads the index's copy first (the one
+    /// the move builds: `GIT_ATTR_CHECKOUT`); `git checkout --ours|--theirs -- <path>` reads the working file's copy
+    /// first, as `git add` does (`false`: the switch's way, `true`: the working file's). The exception is a
+    /// `.gitattributes` file that is itself being written: Git has unlinked its working copy by then, so that one copy is
+    /// read as absent and the index decides; the other attribute files are still read working-file-first (see
+    /// `prove_move_with`).
+    pub working_file_attributes_first: bool,
 }
 
 impl Wording {
@@ -99,6 +106,7 @@ impl Wording {
         during: "the branch was being switched",
         submodule_gone: "is not part of the branch you are switching to",
         whole_folder: false,
+        working_file_attributes_first: false,
     };
 
     /// Removing a worktree (`git worktree remove`): Git does not list files, it says the folder "contains modified or
@@ -110,6 +118,7 @@ impl Wording {
         during: "the worktree was being removed",
         submodule_gone: "belongs to the worktree you are removing",
         whole_folder: true,
+        working_file_attributes_first: false,
     };
 }
 
@@ -647,6 +656,18 @@ fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode:
 /// Proves the move of `request.changes` safe under `index` (the caller's locked copy) of `repo`, or refuses, and
 /// returns the token the writer needs.
 pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -> Result<Token> {
+    prove_move_with(request, repo, index, None)
+}
+
+/// [`prove_move`] where the index that the attribute files are read from is not the one being proved: `attributes` is
+/// the index Git itself would read them from (stage 0, else stage 2). "Take ours/theirs" proves a move over a private
+/// copy of the index in which the path holds what is on the disk, and Git reads the attributes from the conflicted index.
+pub(crate) fn prove_move_with(
+    request: &MoveRequest<'_>,
+    repo: &Repository,
+    index: &Index,
+    attributes: Option<&dyn IndexBlobs>,
+) -> Result<Token> {
     let operation = request.operation;
     let changes = request.changes;
     let workdir = repo.workdir().ok_or_else(|| {
@@ -1034,16 +1055,40 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
 
     // the plans: how each file the move writes is converted, by the rules of the target (the index the move builds
     // first, then the working file), and how each file it replaces is compared, by the rules the files have now
-    let written = FilterCheck::new(request.git, repo, operation, ReadOrder::IndexThenFile)?;
-    let leaving = FilterCheck::new(request.git, repo, operation, ReadOrder::FileThenIndex)?;
+    let written_order =
+        if request.wording.working_file_attributes_first { ReadOrder::FileThenIndex } else { ReadOrder::IndexThenFile };
+    let written = FilterCheck::new(request.git, repo, operation, written_order)?;
+    let mut leaving = FilterCheck::new(request.git, repo, operation, ReadOrder::FileThenIndex)?;
     let after = IndexView::after_switch(repo, index, changes);
-    let now: &dyn IndexBlobs = &IndexView::new(repo, index);
+    let own_index = IndexView::new(repo, index);
+    let now: &dyn IndexBlobs = attributes.unwrap_or(&own_index);
+    let written_view: &dyn IndexBlobs = attributes.unwrap_or(&after);
+    // `git checkout` unlinks a file before it reads the attributes of it: where the file written is a `.gitattributes`
+    // itself, its own working copy is read as absent and the index decides (stage 0, else 2, else no rules); every other
+    // `.gitattributes` is read working-file-first, as `git add` reads it
+    let own_attributes = match attributes {
+        Some(_) if request.wording.working_file_attributes_first => {
+            let own: Vec<String> = changes
+                .iter()
+                .filter(|change| change.path == ".gitattributes" || change.path.ends_with("/.gitattributes"))
+                .map(|change| change.path.clone())
+                .collect();
+            // the file replaced is compared by the same rules, so that it and the entry recorded for it agree
+            leaving = leaving.unlinked(own.clone());
+            Some(FilterCheck::new(request.git, repo, operation, ReadOrder::FileThenIndex)?.unlinked(own))
+        }
+        _ => None,
+    };
     let mut unconverted: Vec<String> = Vec::new();
     for job in jobs.iter_mut() {
         if let Some((_, mode)) = job.new
             && mode & 0o170000 == 0o100000
         {
-            let resolved = written.resolve(&job.path, &after).map_err(|d| guards::undecided(operation, &d))?;
+            let resolved = match &own_attributes {
+                Some(own) => own.resolve(&job.path, written_view),
+                None => written.resolve(&job.path, written_view),
+            }
+            .map_err(|d| guards::undecided(operation, &d))?;
             match converter.plan(&resolved) {
                 Ok(plan) => job.plan = Some(plan),
                 Err(_) => unconverted.push(job.path.clone()),

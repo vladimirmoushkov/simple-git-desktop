@@ -329,6 +329,12 @@ pub(crate) struct FilterCheck {
 }
 
 impl FilterCheck {
+    /// The same where the working copy of each of the `.gitattributes` files named is treated as absent (see
+    /// `Attributes::with_unlinked`).
+    pub(crate) fn unlinked(self, paths: Vec<String>) -> FilterCheck {
+        FilterCheck { attributes: self.attributes.with_unlinked(paths) }
+    }
+
     pub(crate) fn new(git: &Git, repo: &Repository, operation: &str, order: ReadOrder) -> Result<FilterCheck> {
         let locations = git.standard_attribute_locations().map_err(|decline| undecided(operation, &decline))?;
         FilterCheck::with_files(repo, operation, locations.system, locations.xdg, order)

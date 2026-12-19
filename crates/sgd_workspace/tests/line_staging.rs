@@ -540,10 +540,10 @@ fn a_line_request_made_before_an_index_write_by_another_program_is_refused(cx: &
     assert_eq!(index_text(&repo, "f.txt"), "one\nTWO\nthree\nfour\nfour-b\nfive\n");
 }
 
-/// Commit after line staging takes exactly the staged lines and leaves the rest as the unstaged change; Undo, which
-/// still needs a Git program, is refused by name and leaves the commit, the index and the file as they were.
+/// Commit after line staging takes exactly the staged lines and leaves the rest as the unstaged change; Undo, built in
+/// now, does what `git reset --mixed HEAD~1` does (nothing was staged besides the commit) on a copy of the repository made with Git.
 #[gpui::test]
-fn a_commit_after_line_staging_takes_the_staged_lines_and_undo_changes_nothing(cx: &mut TestAppContext) {
+fn a_commit_after_line_staging_takes_the_staged_lines_and_undo_works_like_git(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lines_native_commit");
     let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
     sandbox.write(&repo, "f.txt", FIVE_CHANGED);
@@ -562,20 +562,29 @@ fn a_commit_after_line_staging_takes_the_staged_lines_and_undo_changes_nothing(c
     // What is left is shown against the new index, and can be staged as well.
     let rest = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
     assert_eq!((rest.additions, rest.removals), (1, 1));
-    let head = common::head(&repo);
+    let before = common::head(&repo);
+
+    // The twin: the same file history made with Git, then `reset --mixed HEAD~1` (Undo returns the changes to Unstaged when nothing else is staged).
+    let twin = sandbox.repository("twin", &[("f.txt", FIVE)]);
+    sandbox.write(&twin, "f.txt", "one\nTWO\nthree\nfour\nfour-b\nfive\n");
+    run(&twin, &["add", "f.txt"]);
+    run(&twin, &["commit", "--quiet", "-m", "Two of the three changes"]);
+    sandbox.write(&twin, "f.txt", FIVE_CHANGED);
+    run(&twin, &["reset", "--quiet", "--mixed", "HEAD~1"]);
 
     let task = app.actions.update(cx, |actions, cx| actions.undo(cx));
     let undone = Slot::of(task, cx);
     if app.is_dialog_open(cx) || pump(cx, |cx| app.is_dialog_open(cx)) {
         app.accept(cx);
     }
-    assert!(!undone.wait(cx), "Undo needs a Git program and must say so");
+    assert!(undone.wait(cx), "Undo works without a Git program");
     app.when_idle(cx);
-    assert_eq!(common::head(&repo), head, "the commit is still there");
-    assert_eq!(status(&repo), [(" M".to_string(), "f.txt".to_string())]);
-    let error = app.operations.read_with(cx, |o, _| o.error().map(|e| format!("{} {}", e.summary, e.details)));
-    assert!(error.is_some_and(|error| error.contains("can't")), "the refusal names what cannot be done");
-    eprintln!("undo asked for: {:?}", git.cli_attempts());
+    assert_ne!(common::head(&repo), before, "the commit is undone");
+    assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]), run(&twin, &["rev-parse", "HEAD^{tree}"]), "HEAD's tree as Git's");
+    assert_eq!(status(&repo), status(&twin), "the status as after `git reset --mixed`");
+    assert_eq!(index_text(&repo, "f.txt"), index_text(&twin, "f.txt"), "the index as Git's");
+    assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), FIVE_CHANGED);
+    assert!(git.cli_attempts().is_empty(), "no Git program: {:?}", git.cli_attempts());
 }
 
 /// Rapid selection of three files ends on the third one's document, and F5 pressed in the middle of it and after it

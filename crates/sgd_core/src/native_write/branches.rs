@@ -185,6 +185,18 @@ fn make_ref(
     Ok(())
 }
 
+/// Creates the new name of a rename. Git (2.56.1) does not announce it to `reference-transaction`: a rename tells the hook
+/// of the old name going away (with the id it had) and, for each HEAD that follows, of the symbolic ref moving.
+fn make_ref_quiet(
+    repo: &Repository,
+    target: &str,
+    tip: Oid,
+    who: &Ident,
+    message: &str,
+) -> Result<()> {
+    identity::update_ref(repo, target, tip, None, who, message).map_err(|error| ref_error("rename a branch", repo, target, error))
+}
+
 /// Deletes `target` (still at `tip`) and its reflog, announcing it the way Git does: zeros for both values, and an
 /// `aborted` pass of that transaction before the real one (the oracle test compares the sequence).
 fn drop_ref(
@@ -195,8 +207,24 @@ fn drop_ref(
     operation: &str,
     cancel: &Cancel,
 ) -> Result<()> {
-    let line = transaction_line(None, None, target);
-    RefTransaction::new(line.clone()).prepare_deletion(hooks, cancel)?;
+    drop_ref_announcing(repo, hooks, target, tip, operation, cancel, false)
+}
+
+/// [`drop_ref`] for the old name of a rename: Git (`branch -m`) tells the hook the id the old name had, where `branch -d`
+/// gives zeros (`with_old_id`).
+fn drop_ref_announcing(
+    repo: &Repository,
+    hooks: &mut HookSet,
+    target: &str,
+    tip: Oid,
+    operation: &str,
+    cancel: &Cancel,
+    with_old_id: bool,
+) -> Result<()> {
+    let transaction =
+        if with_old_id { RefTransaction::deletion(tip, target) } else { RefTransaction::new(transaction_line(None, None, target)) };
+    let line = if with_old_id { transaction_line(Some(tip), None, target) } else { transaction_line(None, None, target) };
+    transaction.prepare_deletion(hooks, cancel)?;
     if let Err(error) = refs::delete_ref(repo, target, tip, operation) {
         ended(hooks, "aborted", &line);
         return Err(error);
@@ -690,7 +718,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     } else {
         super::failpoint("rename:new-ref")
             .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}; nothing was changed"), 128))?;
-        make_ref(&repo, &mut hooks, &new_ref, tip, &who, &message, cancel)?;
+        make_ref_quiet(&repo, &new_ref, tip, &who, &message)?;
     }
     // Once the old name is gone the rename is driven to its end whatever a step reports: HEAD must name the branch that
     // exists, so the reflog, the settings and each HEAD are all tried, and what failed is said at the end.
@@ -724,12 +752,15 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     }
 
     // 3. every worktree that has the old name checked out
+    let mut repointed = 0usize;
     for (lock, is_own) in head_locks {
         if let Err(error) = repoint_head(lock, is_own, new, tip, &who, &message) {
             if !old_gone {
                 return Err(report(false, &format!("the HEAD of a working folder could not be moved to it ({error})")));
             }
             problems.push(format!("the HEAD of a working folder could not be moved to it ({error})"));
+        } else {
+            repointed += 1;
         }
     }
     if !problems.is_empty() {
@@ -740,9 +771,17 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     if !conflict
         && let Err(error) = super::failpoint("rename:old-ref")
             .map_err(|e| git_error(format!("fatal: cannot remove a ref: {e}"), 128))
-            .and_then(|()| drop_ref(&repo, &mut hooks, &old_ref_name, tip, OP, cancel))
+            .and_then(|()| drop_ref_announcing(&repo, &mut hooks, &old_ref_name, tip, OP, cancel, true))
     {
         return Err(report(false, &format!("the old name could not be removed ({error})")));
+    }
+    // Git then moves the symbolic HEAD of each working folder that had the branch, one transaction each with no old
+    // value; the files are written already, so a hook can only be told
+    let moved = format!("{} ref:{} HEAD\n", Oid::ZERO_SHA1, new_ref);
+    for _ in 0..repointed {
+        for state in ["preparing", "prepared", "committed"] {
+            ended(&mut hooks, state, moved.as_bytes());
+        }
     }
     Ok(())
 }
@@ -779,7 +818,7 @@ fn rename_through_a_temporary_name(
     let old_there = |repo: &Repository| repo.find_reference(&old_ref).ok().and_then(|r| r.target()) == Some(tip);
     let step = super::failpoint("rename:old-ref")
         .map_err(|e| git_error(format!("fatal: cannot remove a ref: {e}"), 128))
-        .and_then(|()| drop_ref(repo, hooks, &old_ref, tip, OP, cancel));
+        .and_then(|()| drop_ref_announcing(repo, hooks, &old_ref, tip, OP, cancel, true));
     if let Err(error) = step {
         if old_there(repo) {
             drop_temporary(repo);
@@ -797,7 +836,7 @@ fn rename_through_a_temporary_name(
     }
     let made = super::failpoint("rename:new-ref")
         .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))
-        .and_then(|()| make_ref(repo, hooks, &new_ref, tip, who, message, cancel));
+        .and_then(|()| make_ref_quiet(repo, &new_ref, tip, who, message));
     if let Err(error) = made {
         // put the old name back, with its reflog, byte for byte
         let back = identity::update_ref(repo, &old_ref, tip, None, who, message)

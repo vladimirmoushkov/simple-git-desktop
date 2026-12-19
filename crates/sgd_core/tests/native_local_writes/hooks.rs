@@ -3,7 +3,9 @@
 //! code and is only used here to make a competing change.
 
 use super::support::*;
-use sgd_core::native_write::{CommitRequest, commit, create_branch, delete_branch, hook_failed, switch_branch};
+use sgd_core::native_write::{
+    CommitRequest, commit, create_branch, delete_branch, hook_failed, rename_branch, switch_branch,
+};
 use sgd_core::{Cancel, Git};
 use std::path::{Path, PathBuf};
 
@@ -162,6 +164,30 @@ fn hooks_see_what_they_see_under_git() {
     delete_branch(&native(), &location, "hooked", true, &Cancel::new()).unwrap();
     differences.extend(compare("delete branch", &take(&log_g), &take(&log_n)));
     assert_same("after the hooked operations", &pair);
+    assert!(differences.is_empty(), "hooks saw different things than under Git:\n{}", differences.join("\n"));
+}
+
+/// `git branch -m`: the hook is told of the new name and of the old one going away, and the old name goes with the id it
+/// had (a `branch -d` announces zeros). The same hooks run under Git and under the engine on two copies; a branch that is
+/// not checked out, the current one, and a rename that needs a temporary name (`x` to `x/y`) are compared.
+#[test]
+fn a_rename_tells_the_hook_the_old_name_with_the_id_it_had_as_git_does() {
+    let mut differences: Vec<String> = Vec::new();
+    for (case, from, to) in [
+        ("another", "other", "renamed/other"),
+        ("the_current", "main", "trunk"),
+        ("into_a_folder", "other", "other/deeper"),
+    ] {
+        let sb = Sandbox::new(&format!("hooks_rename_{case}"));
+        let pair = Pair::new(&sb);
+        let (log_g, log_n) = (sb.path("g.log"), sb.path("n.log"));
+        install_logging(&pair.git, &log_g);
+        install_logging(&pair.native, &log_n);
+        git_ok(&pair.git, &["branch", "-m", from, to]);
+        rename_branch(&native(), &pair.location(), from, to, &Cancel::new()).unwrap();
+        differences.extend(compare(&format!("rename {case}"), &take(&log_g), &take(&log_n)));
+        assert_same(&format!("rename {case}"), &pair);
+    }
     assert!(differences.is_empty(), "hooks saw different things than under Git:\n{}", differences.join("\n"));
 }
 

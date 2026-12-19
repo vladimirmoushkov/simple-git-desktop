@@ -271,6 +271,9 @@ static int ssh_agent_auth(LIBSSH2_SESSION *session, git_credential_ssh_key *c) {
 	rc = libssh2_agent_list_identities(agent);
 
 	if (rc != LIBSSH2_ERROR_NONE) {
+		/* Simple Git Desktop: like the connect failure, an authentication failure (the key file is tried next) and
+		 * not the agent's own error code, which ends the connection */
+		rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
 		failure = "cannot use the ssh agent";
 		goto shutdown;
 	}
@@ -278,8 +281,11 @@ static int ssh_agent_auth(LIBSSH2_SESSION *session, git_credential_ssh_key *c) {
 	while (1) {
 		rc = libssh2_agent_get_identity(agent, &curr, prev);
 
-		if (rc < 0)
+		if (rc < 0) {
+			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
+			failure = "cannot use the ssh agent";
 			goto shutdown;
+		}
 
 		/* rc is set to 1 whenever the ssh agent ran out of keys to check.
 		 * Set the error code to authentication failure rather than erroring

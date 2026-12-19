@@ -17,7 +17,7 @@ use std::path::Path;
 
 /// THE switch for the submodule writes of the built-in engine (T7b): they are not reviewed yet, and some of them write into
 /// folders that already hold files (which waits for the worktree guard). While it is off, Initialize, Check out recorded,
-/// Sync URL and Add refuse in native mode by name, before anything is looked at or written. Remove it, and
+/// Check out latest, Sync URL and Add refuse in native mode by name, before anything is looked at or written. Remove it, and
 /// `allow_unreviewed_submodule_writes`, when T7b passes its review. The engine code and its tests (which turn it on) stay.
 static UNREVIEWED_SUBMODULE_WRITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -99,8 +99,12 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        self.refuse_unreviewed_submodule_write("check out the latest commit of a submodule")?;
         let args = strings(&["submodule", "update", "--remote", "--progress", "--", path]);
         self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+            if self.is_native() {
+                return self.native_update_remote(checkout, path, progress, cancel);
+            }
             self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
         })
     }

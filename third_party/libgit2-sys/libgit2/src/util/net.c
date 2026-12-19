@@ -897,7 +897,7 @@ int git_net_url_joinpath(
  * Check for both, starting with the stripped case first,
  * since it appears to be more common.
  */
-static void remove_service_suffix(
+static bool remove_service_suffix(
 	git_net_url *url,
 	const char *service_suffix)
 {
@@ -910,7 +910,7 @@ static void remove_service_suffix(
 
 	/* Simple Git Desktop: a redirect has no query, or no path, as often as it has them */
 	if (!url->path)
-		return;
+		return false;
 
 	path_len = strlen(url->path);
 
@@ -944,7 +944,10 @@ static void remove_service_suffix(
 
 		git__free(url->query);
 		url->query = NULL;
+		return true;
 	}
+
+	return false;
 }
 
 /*
@@ -1019,6 +1022,33 @@ static int redirect_refused(const git_net_url *url, const char *location)
 	return -1;
 }
 
+static int redirect_different_tail(const char *asked, const char *location)
+{
+	git_str to = GIT_STR_INIT;
+	size_t i;
+
+	redirect_display(&to, location);
+
+	if (!git_str_oom(&to)) {
+		if (to.size > 200) {
+			git_str_truncate(&to, 200);
+			git_str_puts(&to, "...");
+		}
+
+		for (i = 0; i < to.size; i++) {
+			unsigned char c = (unsigned char)to.ptr[i];
+			if (c < 0x20 || c == 0x7f)
+				to.ptr[i] = '?';
+		}
+
+		git_error_set(GIT_ERROR_NET, "unable to update url base from redirection: asked for: %s, redirect: %s", asked,
+			to.ptr);
+	}
+
+	git_str_dispose(&to);
+	return -1;
+}
+
 /*
  * Simple Git Desktop: a redirect stays on the server the person chose. It is followed only when the request may be
  * redirected at all (the first one, `info/refs`), and then only to a path of the same server, to the same scheme, host
@@ -1034,10 +1064,24 @@ int git_net_url_apply_redirect(
 	const char *service_suffix)
 {
 	git_net_url tmp = GIT_NET_URL_INIT;
+	git_str asked = GIT_STR_INIT;
 	int error = 0;
 
 	GIT_ASSERT(url);
 	GIT_ASSERT(redirect_location);
+
+	if (service_suffix && allow_redirect) {
+		/* what was asked for, for the message (no user information) */
+		size_t path_len = url->path ? strlen(url->path) : 0;
+		const char *suffix = service_suffix;
+
+		origin_display(&asked, url);
+		if (path_len)
+			git_str_put(&asked, url->path, path_len);
+		if (path_len && url->path[path_len - 1] == '/' && suffix[0] == '/')
+			suffix++;
+		git_str_puts(&asked, suffix);
+	}
 
 	if (!allow_redirect) {
 		error = redirect_refused(url, redirect_location);
@@ -1095,11 +1139,19 @@ int git_net_url_apply_redirect(
 		tmp.password = NULL;
 	}
 
-	/* Remove the service suffix if it was given to us */
-	if (service_suffix)
-		remove_service_suffix(url, service_suffix);
+	/*
+	 * Remove the service suffix if it was given to us. Simple Git Desktop: as Git does ("unable to update url base from
+	 * redirection"), a redirect to an address that does not end with what was asked for (`/info/refs?service=...`) is
+	 * refused before anything else is sent: the rest of the address would be guessed, and the next request would go to
+	 * a wrong one.
+	 */
+	if (service_suffix && !remove_service_suffix(url, service_suffix)) {
+		error = redirect_different_tail(asked.ptr ? asked.ptr : "", redirect_location);
+		goto done;
+	}
 
 done:
+	git_str_dispose(&asked);
 	git_net_url_dispose(&tmp);
 	return error;
 }

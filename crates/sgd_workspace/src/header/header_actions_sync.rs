@@ -174,17 +174,31 @@ impl HeaderActions {
         let Some(session) = self.session(cx) else { return };
         let (Some(_), Some(upstream)) = (&session.status.branch, session.status.upstream.clone()) else { return };
         let remote = self.remote_of(&session, &upstream);
-        self.run_transport(
+        // What the fetch left out (references whose names are not text) is said beside the result, as Fetch says it.
+        let notes: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sink = notes.clone();
+        let task = self.run_transport(
             &session,
             remote,
             "Pulling…".into(),
             format!("Pulling {upstream}"),
-            Arc::new(|git, location, transport, progress, cancel| {
-                git.pull_with_progress(location, Some(progress), cancel, Some(&transport.profiles))
+            Arc::new(move |git, location, transport, progress, cancel| {
+                *sink.lock().expect("the notes are not poisoned") =
+                    git.pull_noticing(location, Some(progress), cancel, Some(&transport.profiles))?;
+                Ok(())
             }),
             "Pull completed".into(),
             cx,
-        )
+        );
+        cx.spawn(async move |this, cx| {
+            if task.await {
+                let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
+                if !notes.is_empty() {
+                    this.update(cx, |this, cx| this.show_notice(&format!("Pull completed. {}", notes.join(" ")), cx))
+                        .ok();
+                }
+            }
+        })
         .detach();
     }
 

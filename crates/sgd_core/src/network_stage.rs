@@ -92,13 +92,23 @@ impl Drop for Stage {
 /// Removes the staging folders in `root` that a killed clone left (see the module's rules). Returns the lines of a notice
 /// for those that look like ours but are not certain (no valid marker): they are left where they are.
 pub(crate) fn sweep(root: &Path) -> Vec<String> {
-    let first_look = first_look();
+    sweep_with(root, first_look())
+}
+
+/// `.sgd-<lower-case hex>`: the exact name of a staging folder (and, with the suffix, of its marker).
+fn is_stage_name(name: &str) -> bool {
+    name.strip_prefix(PREFIX).is_some_and(|id| {
+        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// `sweep` for a first look at `first_look` (the tests choose it).
+fn sweep_with(root: &Path, first_look: SystemTime) -> Vec<String> {
     let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
     let mut unsure: Vec<String> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_prefix(PREFIX) else { continue };
-        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+        if !is_stage_name(&name) {
             continue;
         }
         let folder = entry.path();
@@ -123,7 +133,7 @@ pub(crate) fn sweep(root: &Path) -> Vec<String> {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(stem) = name.strip_suffix(OWNER_SUFFIX) else { continue };
-            if stem.starts_with(PREFIX) && !root.join(stem).exists() {
+            if is_stage_name(stem) && !root.join(stem).exists() {
                 let marker = entry.path();
                 if matches!(marker_state(&marker, first_look), Some(MarkerState::Dead)) {
                     let _ = fs::remove_file(&marker);
@@ -136,11 +146,11 @@ pub(crate) fn sweep(root: &Path) -> Vec<String> {
     }
     unsure.sort();
     vec![format!(
-        "{} in {} {} left by an earlier clone that was interrupted, by a version of the app that did not mark them, \
-         so {} not removed. They can be deleted.",
+        "{} in {} {} named like the temporary folder of a clone but {} no marker of this app, so {} left alone.",
         unsure.join(", "),
         root.display(),
-        if unsure.len() == 1 { "was" } else { "were" },
+        if unsure.len() == 1 { "is" } else { "are" },
+        if unsure.len() == 1 { "has" } else { "have" },
         if unsure.len() == 1 { "it was" } else { "they were" },
     )]
 }
@@ -193,6 +203,27 @@ fn marker_state(marker: &Path, first_look: SystemTime) -> Option<MarkerState> {
     }
 }
 
+/// Runs `body` of the test `test` (its path below the crate: `module::tests::name`) in a process of its own with the
+/// private test environment. A clone makes the built-in engine claim libgit2's process-wide search paths from the
+/// environment, and no other test of the library may find them taken by another configuration (the parity tests of the
+/// command route align them to the installed Git): so a test that clones does it in a child process.
+#[cfg(test)]
+pub(crate) fn in_own_process(test: &str, body: impl FnOnce()) {
+    const CHILD: &str = "SGD_TEST_IN_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some() {
+        crate::index_tests::common::git_executable();
+        body();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success() && said.contains("running 1 test"), "{test} in its own process:\n{said}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,29 +251,6 @@ mod tests {
         sweep_with(root, SystemTime::now())
     }
 
-    fn sweep_with(root: &Path, first_look: SystemTime) -> Vec<String> {
-        // the same walk as `sweep` with another first-look time
-        let entries: Vec<_> = fs::read_dir(root).unwrap().flatten().collect();
-        let mut unsure = Vec::new();
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(id) = name.strip_prefix(PREFIX) else { continue };
-            if name.ends_with(OWNER_SUFFIX) || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            let folder = entry.path();
-            match certain_leftover(&folder, first_look) {
-                Certainty::Dead => {
-                    crate::network::remove_clone(&folder);
-                    let _ = fs::remove_file(marker_of(&folder));
-                }
-                Certainty::Alive => {}
-                Certainty::Unsure => unsure.push(name),
-            }
-        }
-        unsure
-    }
-
     #[test]
     fn a_marked_dead_folder_is_removed_and_nothing_else_is() {
         let root = root("dead");
@@ -252,10 +260,13 @@ mod tests {
         fs::create_dir_all(&other_name).unwrap();
         let theirs = root.join("project");
         fs::create_dir_all(&theirs).unwrap();
-        let unsure = sweep_later(&root);
+        let notice = sweep_later(&root);
         assert!(!ours.exists() && !marker_of(&ours).exists());
         assert!(unmarked.exists(), "a folder without a marker is left");
-        assert_eq!(unsure, [".sgd-def456"]);
+        assert_eq!(notice.len(), 1, "{notice:?}");
+        assert!(notice[0].starts_with(".sgd-def456 in "), "{notice:?}");
+        assert!(!notice[0].contains("earlier clone"), "the notice claims what it cannot know: {notice:?}");
+        assert!(notice[0].contains("named like") && notice[0].contains("left alone"), "{notice:?}");
         assert!(other_name.exists() && theirs.exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -302,6 +313,55 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// What a sweep must not do: touch anything outside the folder it removes. A hard link inside a dead folder to a
+    /// read-only file elsewhere: the link goes, the file keeps its content and its read-only attribute.
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn a_hard_link_in_a_dead_folder_does_not_change_the_file_it_leads_to() {
+        let root = root("hardlink");
+        let outside = root.join("outside.bin");
+        fs::write(&outside, "precious").unwrap();
+        let ours = leftover(&root, "abc123", true);
+        // read-only first: the link then carries the attribute in its own directory entry, which is what a listing shows
+        let mut permissions = fs::metadata(&outside).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&outside, permissions).unwrap();
+        if fs::hard_link(&outside, ours.join(".git").join("objects").join("linked")).is_err() {
+            println!("SKIPPED: no hard links here");
+            let mut permissions = fs::metadata(&outside).unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&outside, permissions).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        sweep_later(&root);
+        assert!(!ours.exists(), "the dead folder was not removed");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "precious");
+        assert!(
+            fs::metadata(&outside).unwrap().permissions().readonly(),
+            "the sweep cleared a file outside its folder"
+        );
+        let mut permissions = fs::metadata(&outside).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&outside, permissions).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A marker with the magic line and no folder is removed only when the whole name is a staging name.
+    #[test]
+    fn a_lone_marker_is_removed_only_when_the_name_is_a_staging_name() {
+        let root = root("lone-marker");
+        let (ours, theirs) =
+            (root.join(format!("{PREFIX}abc123{OWNER_SUFFIX}")), root.join(format!("{PREFIX}notours{OWNER_SUFFIX}")));
+        for marker in [&ours, &theirs] {
+            fs::write(marker, format!("{MAGIC}1\n")).unwrap();
+        }
+        sweep_later(&root);
+        assert!(!ours.exists(), "a marker of a staging name was kept");
+        assert!(theirs.exists(), "a file that is not a staging marker was removed");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The child of the test below: makes a staging folder as a clone does, puts a file in it and ends without running any
     /// destructor, as a killed process does.
     #[test]
@@ -317,6 +377,13 @@ mod tests {
     /// parent removes it (and only it), then clones.
     #[test]
     fn the_next_clone_into_the_same_parent_removes_the_folder_a_killed_one_left() {
+        in_own_process(
+            "network_stage::tests::the_next_clone_into_the_same_parent_removes_the_folder_a_killed_one_left",
+            body_the_next_clone_into_the_same_parent_removes_the_folder_a_killed_one_left,
+        );
+    }
+
+    fn body_the_next_clone_into_the_same_parent_removes_the_folder_a_killed_one_left() {
         let parent = root("killed");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "network_stage::tests::a_clone_that_is_killed_here_leaves_its_folder", "--nocapture"])
@@ -345,12 +412,10 @@ mod tests {
         let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
         let signature = git2::Signature::now("Ann", "ann@example.com").unwrap();
         repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
-        let empty = std::env::temp_dir().join(format!("simplegit-stage-empty-{}", std::process::id()));
-        fs::create_dir_all(&empty).unwrap();
-        let git = crate::Git::native(vec![
-            ("ProgramFiles".to_string(), empty.display().to_string()),
-            ("LOCALAPPDATA".to_string(), empty.display().to_string()),
-        ]);
+        // as every other library test: libgit2's search paths are process-wide, and the first test to use them decides, so
+        // the private test environment (HOME and the others of `tests/common`) is set up before the engine reads them
+        crate::index_tests::common::git_executable();
+        let git = crate::Git::native(Vec::new());
         let target = parent.join("clone");
         git.clone_repository(&source.to_string_lossy(), &target, &crate::Cancel::new(), None).unwrap();
         *FIRST_LOOK_FOR_TESTS.lock().unwrap() = None;
@@ -362,6 +427,43 @@ mod tests {
             .collect();
         assert!(names.iter().all(|name| !name.starts_with(PREFIX)), "a staging folder is left: {names:?}");
         assert!(mine.exists(), "the person's folder is gone");
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    /// The notice of the sweep (a folder that looks like ours and is not certain) reaches the person with the clone: the
+    /// clone's own notes were once set over it.
+    #[test]
+    fn a_clone_keeps_the_notice_of_the_sweep() {
+        in_own_process(
+            "network_stage::tests::a_clone_keeps_the_notice_of_the_sweep",
+            body_a_clone_keeps_the_notice_of_the_sweep,
+        );
+    }
+
+    fn body_a_clone_keeps_the_notice_of_the_sweep() {
+        let parent = root("notice");
+        let unmarked = leftover(&parent, "abc123", false);
+        let source = parent.join("source");
+        let repo = git2::Repository::init(&source).unwrap();
+        fs::write(source.join("a.txt"), "a\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Ann", "ann@example.com").unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
+        crate::index_tests::common::git_executable();
+        let git = crate::Git::native(Vec::new());
+        let target = parent.join("clone");
+        let (_, notes) = git
+            .clone_repository_noticing(&source.to_string_lossy(), &target, None, &crate::Cancel::new(), None)
+            .unwrap();
+        assert!(
+            notes.iter().any(|note| note.starts_with(".sgd-abc123 in ") && note.contains("left alone")),
+            "the notice of the sweep is lost: {notes:?}"
+        );
+        assert!(unmarked.exists(), "the folder is left where it is");
+        assert!(target.join("a.txt").exists());
         fs::remove_dir_all(&parent).unwrap();
     }
 }

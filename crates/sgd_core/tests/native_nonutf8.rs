@@ -197,7 +197,11 @@ fn a_clone_leaves_out_a_branch_whose_name_is_not_text_and_says_so() {
     .unwrap_or_else(|error| panic!("the clone failed: {error:#}"));
     let _ = location;
     assert_eq!(run_git(&target, &["symbolic-ref", "--short", "HEAD"]), "main");
-    assert_eq!(run_git(&target, &["for-each-ref", "--format=%(refname)", "refs/remotes"]), "refs/remotes/origin/main");
+    // `refs/remotes/origin/HEAD` is there as in Git's clone
+    assert_eq!(
+        run_git(&target, &["for-each-ref", "--format=%(refname)", "refs/remotes"]),
+        "refs/remotes/origin/HEAD\nrefs/remotes/origin/main"
+    );
     let text = notes.join("\n");
     assert!(text.contains("1 reference was not fetched") && text.contains("refs/heads/featu\u{fffd}e"), "{text}");
     assert!(!text.contains(".sgd-"), "{text}");
@@ -293,4 +297,53 @@ fn the_checkout_of_a_file_name_that_is_not_text() {
         }
     }
     println!("checkout probe done");
+}
+
+/// A server with a branch whose name is not text and a tag on a commit no branch reaches (NEW 2 of the fourth recheck): the
+/// clone has `refs/remotes/origin/HEAD` and that tag, and downloads the pack once (it was downloaded twice: the first
+/// try, libgit2's clone, failed after the transfer, and the fallback fetched again; and the tag was missing).
+#[test]
+fn a_clone_by_the_fetch_route_has_origin_head_and_every_tag_and_downloads_once() {
+    gated!();
+    let scratch = Scratch::new("r3_clone_tags");
+    let args = rewrite(b"feature", b"featu\xe9e");
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    let server = harness::backend("r3-clone-tags", &borrowed);
+    let bare = server.bare("r3-clone-tags");
+    let seed = scratch.work("seed");
+    run_git(&seed, &["checkout", "--quiet", "--detach"]);
+    harness::commit(&seed, "lonely.txt", "only a tag reaches this\n", "lonely");
+    run_git(&seed, &["tag", "lonely"]);
+    run_git(&seed, &["tag", "-a", "-m", "annotated", "noted"]);
+    run_git(&seed, &["checkout", "--quiet", "main"]);
+    run_git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            bare.to_str().unwrap(),
+            "main:main",
+            "main:feature",
+            "refs/tags/lonely",
+            "refs/tags/noted",
+        ],
+    );
+    run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let git = engine();
+    let target = scratch.path("clone");
+    let address = format!("http://127.0.0.1:{}/r3-clone-tags.git", server.port);
+    let (_, notes) = no_launch(|| git.clone_repository_noticing(&address, &target, None, &Cancel::new(), None))
+        .unwrap_or_else(|error| panic!("the clone failed: {error:#}"));
+    assert!(notes.join("\n").contains("refs/heads/featu\u{fffd}e"), "{notes:?}");
+    assert_eq!(run_git(&target, &["symbolic-ref", "refs/remotes/origin/HEAD"]), "refs/remotes/origin/main");
+    assert_eq!(
+        run_git(&target, &["tag", "--list"]).lines().collect::<Vec<_>>(),
+        ["lonely", "noted"],
+        "a tag is missing"
+    );
+    assert_eq!(run_git(&target, &["rev-parse", "lonely"]), run_git(&seed, &["rev-parse", "lonely"]));
+    run_git(&target, &["fsck", "--no-dangling"]);
+    let posts =
+        server.header_log().iter().filter(|line| line.starts_with("POST ") && line.contains("git-upload-pack")).count();
+    assert_eq!(posts, 1, "the pack was asked for {posts} times: {:?}", server.header_log());
 }

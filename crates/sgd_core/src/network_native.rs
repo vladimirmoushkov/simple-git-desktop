@@ -2,7 +2,8 @@
 //! or OpenSSL for HTTPS; libssh2 for SSH; its local transport for paths). No Git program is looked for or started.
 //!
 //! The pieces: [`crate::network_conn`] connects and signs in, [`crate::network_policy`] refuses what libgit2 cannot do,
-//! [`crate::network_refs`] decides what the references become. Here is the order of things.
+//! [`crate::network_refs`] decides what the references become, [`crate::network_pull`] moves the branch, the index and the
+//! working folder when a pull has to fast-forward. Here is the order of things.
 //!
 //! Fetch downloads the objects first (libgit2 `Remote::download`, cancellable through its progress callback), then
 //! checks that nothing was cancelled and changes every reference in one transaction. A cancellation before the transfer,
@@ -32,31 +33,51 @@ use git2::{AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
+/// What a transfer into a staging folder needs besides the address and the folders (see [`Git::clone_to_stage`]).
+#[derive(Clone, Copy)]
+pub(crate) struct CloneOptions<'a> {
+    pub progress: Option<&'a dyn Fn(Progress)>,
+    pub cancel: &'a Cancel,
+    pub profile: Option<&'a GitAuthentication>,
+    /// The value of `GIT_PROTOCOL_FROM_USER` for the policy: a submodule clone is not the person's own request (`Some(false)`).
+    pub from_user: Option<bool>,
+}
+
 /// The working state of one network operation.
 struct Engine<'a> {
     git: &'a Git,
     repo: Repository,
     config: Config,
     cancel: &'a Cancel,
+    location: &'a RepositoryLocation,
     progress: Option<&'a dyn Fn(Progress)>,
     /// What the operation has to say to the person when it ends (references left out): shown beside the result.
     notices: std::cell::RefCell<Vec<String>>,
     /// What the last fetch saw of the remote: its HEAD and its branches (for a clone made by this engine).
     seen: std::cell::RefCell<Option<Seen>>,
+    /// A clone's own fetch takes every tag in the first transfer, as `git clone` does (no later request for tags the pack
+    /// did not carry), whatever `remote.<name>.tagopt` says.
+    all_tags: std::cell::Cell<bool>,
+    /// Git's `GIT_REFLOG_ACTION` while a pull runs ("pull --ff-only --no-rebase"): the fetch of a pull writes it, instead of
+    /// "fetch <remote>", into the reflogs of the references it updates.
+    action: Option<String>,
 }
 
-/// The remote's HEAD and branches, as the last `fetch` read them; names that are not text are in `left_out`.
+/// The remote's HEAD and branches, as the last `fetch` read them (`total`: how many references it showed).
 struct Seen {
     head: Option<RemoteRef>,
     branches: Vec<(String, Oid)>,
-    left_out: Vec<String>,
+    total: usize,
 }
 
 fn open_repository(git: &Git, location: &RepositoryLocation) -> Result<Repository> {
     git.config_context()
         .activate()
         .map_err(|reason| unsupported_error("reach a remote", reason.reason().to_string()))?;
-    Repository::open(location.command_directory())
+    // The checkout may be reached through a junction or a link: libgit2 then creates its files (the pack of a fetch, with
+    // an exclusive create) by that path, which some systems answer with "The file exists". The resolved folder is the same
+    // folder.
+    Repository::open(crate::native_write::resolved_folder(location.command_directory()))
         .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))
 }
 
@@ -185,7 +206,7 @@ fn default_remote(repo: &Repository, config: &Config) -> Option<String> {
 impl<'a> Engine<'a> {
     fn new(
         git: &'a Git,
-        location: &RepositoryLocation,
+        location: &'a RepositoryLocation,
         cancel: &'a Cancel,
         progress: Option<&'a dyn Fn(Progress)>,
     ) -> Result<Engine<'a>> {
@@ -195,7 +216,18 @@ impl<'a> Engine<'a> {
             .and_then(|mut config| config.snapshot())
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         crate::network_policy::check_values_present(&config)?;
-        Ok(Engine { git, repo, config, cancel, progress, notices: Default::default(), seen: Default::default() })
+        Ok(Engine {
+            git,
+            repo,
+            config,
+            cancel,
+            location,
+            progress,
+            notices: Default::default(),
+            seen: Default::default(),
+            all_tags: Default::default(),
+            action: None,
+        })
     }
 
     fn report(&self, progress: Progress) {
@@ -247,6 +279,123 @@ impl<'a> Engine<'a> {
         !self.cancel.is_cancelled()
     }
 
+    // ---- pull ---------------------------------------------------------------------------------------------------
+
+    /// The merge heads the fetch recorded in FETCH_HEAD (the lines Git does not mark `not-for-merge`).
+    fn merge_heads(&self) -> Vec<Oid> {
+        let text = std::fs::read_to_string(self.repo.path().join("FETCH_HEAD")).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                let (id, flag) = (fields.next()?, fields.next()?);
+                (flag.is_empty()).then(|| Oid::from_str(id).ok()).flatten()
+            })
+            .collect()
+    }
+
+    /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
+    fn decide_pull(&self, tip_before: Option<Oid>) -> Result<Vec<String>> {
+        let branch = current_branch(&self.repo);
+        let heads = self.merge_heads();
+        if heads.is_empty() {
+            let Some(branch) = branch else {
+                return Err(git_error(
+                    "You are not currently on a branch.\nPlease specify which branch you want to merge with.\nSee git-pull(1) \
+                     for details.\n\n    git pull <remote> <branch>\n",
+                    1,
+                ));
+            };
+            if let Some(merge) = merge_values(&self.config, &branch)?.into_iter().next() {
+                return Err(git_error(
+                    format!(
+                        "Your configuration specifies to merge with the ref '{merge}'\nfrom the remote, but no such ref was \
+                         fetched."
+                    ),
+                    1,
+                ));
+            }
+            let remote = self
+                .config
+                .get_string(&format!("branch.{branch}.remote"))
+                .ok()
+                .filter(|remote| !remote.is_empty())
+                .or_else(|| default_remote(&self.repo, &self.config))
+                .unwrap_or_else(|| "<remote>".to_string());
+            return Err(git_error(
+                format!(
+                    "There is no tracking information for the current branch.\nPlease specify which branch you want to merge \
+                     with.\nSee git-pull(1) for details.\n\n    git pull <remote> <branch>\n\nIf you wish to set tracking \
+                     information for this branch you can do so with:\n\n    git branch --set-upstream-to={remote}/<branch> \
+                     {branch}\n"
+                ),
+                1,
+            ));
+        }
+        if heads.len() > 1 {
+            return Err(git_error("fatal: Cannot fast-forward to multiple branches.", 128));
+        }
+        crate::network_pull::refuse_cherry_pick(&self.repo)?;
+        // an annotated tag as the upstream is merged as the commit it points at
+        let target = self
+            .repo
+            .find_object(heads[0], None)
+            .and_then(|object| object.peel_to_commit())
+            .map(|commit| commit.id())
+            .unwrap_or(heads[0]);
+        let head = self.repo.head().ok().and_then(|head| head.target());
+        let Some(head) = head else {
+            return Err(unsupported_error(
+                "pull".to_string(),
+                "a branch with no commit yet cannot be pulled by this engine".to_string(),
+            ));
+        };
+        if tip_before != Some(head) {
+            return Err(unsupported_error(
+                "pull".to_string(),
+                "the current branch was moved while the fetch ran, which Git reports as \"fetch updated the current branch \
+                 head\" and goes on from; this engine does not. Nothing was changed beyond the fetch"
+                    .to_string(),
+            ));
+        }
+        let descends = |tip: Oid, base: Oid| tip == base || self.repo.graph_descendant_of(tip, base).unwrap_or(false);
+        if descends(head, target) {
+            // Already up to date. Git's merge still writes ORIG_HEAD
+            if branch.is_some() {
+                crate::network_pull::record_up_to_date(self.git, self.location, head, self.cancel)?;
+            }
+            return Ok(Vec::new());
+        }
+        if descends(target, head) {
+            // A fast-forward: the branch, the index and the working folder move to the fetched commit (see `network_pull`).
+            let Some(branch) = branch else {
+                return Err(unsupported_error(
+                    "pull".to_string(),
+                    "HEAD is not on a branch, and this engine moves only a branch; nothing was changed beyond the fetch"
+                        .to_string(),
+                ));
+            };
+            let action = self.action.clone().unwrap_or_else(|| "pull".to_string());
+            return crate::network_pull::fast_forward(&crate::network_pull::Move {
+                git: self.git,
+                location: self.location,
+                branch: &branch,
+                head,
+                target,
+                action: &action,
+                cancel: self.cancel,
+            });
+        }
+        let advice = self.config.get_bool("advice.diverging").unwrap_or(true)
+            && self.config.get_bool("advice.default").unwrap_or(true);
+        let hint = if advice {
+            "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: \
+             or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config set advice.diverging false\"\n"
+        } else {
+            ""
+        };
+        Err(git_error(format!("{hint}fatal: Not possible to fast-forward, aborting."), 128))
+    }
+
     // ---- fetch --------------------------------------------------------------------------------------------------
 
     fn fetch(&self, remote: Option<&str>, profiles: Option<&AuthenticationProfiles>) -> Result<()> {
@@ -270,6 +419,14 @@ impl<'a> Engine<'a> {
         // value-less setting stops here, before anything is sent.
         let merges_of = self.merges_of(&name)?;
         let typed_address = self.repo.find_remote(&name).is_err() && is_anonymous_remote(&name);
+        // A `reference-transaction` hook sees every reference the fetch writes, as Git runs it (a clone's engine is the
+        // person's own new repository, which has none yet: no hook runs for it).
+        let mut hooks = (!self.all_tags.get())
+            .then(|| HookSet::locate(self.git, &self.repo))
+            .filter(|hooks| hooks.is_active("reference-transaction"));
+        if let Some(hooks) = hooks.as_mut() {
+            hooks.ensure_runnable("fetch", &["reference-transaction"])?;
+        }
         let (url, specs): (String, Vec<String>) = match self.repo.find_remote(&name) {
             Ok(remote) => {
                 // Git fetches from the first address of the remote (libgit2 reports the last one).
@@ -301,6 +458,7 @@ impl<'a> Engine<'a> {
         let written = url.clone();
         let url = self.relative_to_worktree(url);
         let tags = match self.config.get_string(&format!("remote.{name}.tagopt")).ok().as_deref() {
+            _ if self.all_tags.get() => TagMode::All,
             Some("--tags") => TagMode::All,
             Some("--no-tags") => TagMode::No,
             _ => TagMode::Auto,
@@ -357,7 +515,7 @@ impl<'a> Engine<'a> {
                 .iter()
                 .filter_map(|head| head.name.strip_prefix("refs/heads/").map(|name| (name.to_string(), head.oid)))
                 .collect(),
-            left_out: left_out.clone(),
+            total: heads.len() + left_out.len(),
         });
         if !left_out.is_empty() {
             let text = format!(
@@ -382,7 +540,7 @@ impl<'a> Engine<'a> {
             if let Some(head) = heads.iter().find(|head| &head.name == merge)
                 && !plan.fetched.iter().any(|fetched| fetched.source == head.name)
             {
-                plan.fetched.push(network_refs::Fetched { source: head.name.clone(), oid: head.oid });
+                plan.fetched.push(network_refs::Fetched { source: head.name.clone(), oid: head.oid, local: None });
             }
         }
         if tags == TagMode::Auto {
@@ -405,7 +563,11 @@ impl<'a> Engine<'a> {
                 self.download(&mut anonymous, &link, &missing, AutotagOption::None)?;
             }
             for update in followed {
-                plan.fetched.push(network_refs::Fetched { source: update.source.clone(), oid: update.oid });
+                plan.fetched.push(network_refs::Fetched {
+                    source: update.source.clone(),
+                    oid: update.oid,
+                    local: Some(update.local.clone()),
+                });
                 plan.updates.push(update);
             }
         }
@@ -439,15 +601,91 @@ impl<'a> Engine<'a> {
         } else {
             Vec::new()
         };
-        apply(&self.repo, &name, &plan.updates, &deletes)?;
-        if self.config.get_bool("fetch.writeFetchHEAD").unwrap_or(true) {
-            // an anonymous remote is written as it was typed (`.`, a path), a named one by its address
-            let shown = if typed_address {
-                crate::network_conn::anonymize_url(&name)
-            } else {
-                crate::network_conn::anonymize_url(&written)
-            };
-            self.write_fetch_head(&shown, &plan, &merges_of)?;
+        let label = self.action.clone().unwrap_or_else(|| format!("fetch {name}"));
+        // what FETCH_HEAD gets, in the order Git writes it and updates the references
+        let shown = if typed_address {
+            crate::network_conn::anonymize_url(&name)
+        } else {
+            crate::network_conn::anonymize_url(&written)
+        };
+        let write_head = self.config.get_bool("fetch.writeFetchHEAD").unwrap_or(true);
+        let entries = fetch_head_entries(&shown, &plan, &merges_of);
+        // the Fetch is `git fetch --atomic`; the fetch inside a pull is Git's plain fetch
+        let batching =
+            if self.action.is_some() { network_refs::Batching::Plain } else { network_refs::Batching::Atomic };
+        let applied = match hooks.as_mut() {
+            Some(hooks) => {
+                let order: Vec<Option<&str>> = entries.iter().map(|(local, _)| local.as_deref()).collect();
+                match network_refs::apply_with_hooks(
+                    &self.repo,
+                    &label,
+                    &plan.updates,
+                    &deletes,
+                    &order,
+                    batching,
+                    hooks,
+                    self.cancel,
+                ) {
+                    Ok(applied) => applied,
+                    Err(stopped) => {
+                        // Git has truncated FETCH_HEAD by now, and wrote what its stop left of it
+                        if write_head {
+                            self.write_fetch_head_entries(&entries, stopped.entries_written)?;
+                        }
+                        return Err(stopped.error);
+                    }
+                }
+            }
+            None => match apply(&self.repo, &label, &plan.updates, &deletes, batching == network_refs::Batching::Plain)
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // Git has truncated FETCH_HEAD when it starts: a fetch that writes nothing leaves it empty
+                    if write_head {
+                        self.write_fetch_head_entries(&entries, 0)?;
+                    }
+                    return Err(error);
+                }
+            },
+        };
+        if !applied.unkept.is_empty() {
+            let text = format!(
+                "{} not kept, because a reference whose name differs only in capitals already has the file: {}.",
+                if applied.unkept.len() == 1 {
+                    "1 reference was".to_string()
+                } else {
+                    format!("{} references were", applied.unkept.len())
+                },
+                applied.unkept.join(", ")
+            );
+            self.report(Progress { detail: Some(format!("warning: {text}")), ..Progress::phase("Fetching", true) });
+            self.notices.borrow_mut().push(text);
+        }
+        if write_head {
+            self.write_fetch_head_entries(&entries, entries.len())?;
+        }
+        if let Some(error) = applied.rejected {
+            return Err(error);
+        }
+        // `refs/remotes/<name>/HEAD` follows the remote's HEAD branch (a saved remote's fetch of its own branches)
+        if !self.all_tags.get()
+            && !typed_address
+            && self.repo.find_remote(&name).is_ok()
+            && let Some(branch) = heads
+                .iter()
+                .find(|head| head.name == "HEAD")
+                .and_then(|head| head.symref_target.as_deref())
+                .and_then(|target| target.strip_prefix("refs/heads/"))
+            && let Some(local) = specs.iter().find_map(|spec| spec.local_name(&format!("refs/heads/{branch}")))
+        {
+            network_refs::follow_remote_head(
+                &self.repo,
+                hooks.as_mut(),
+                &name,
+                &local,
+                network_refs::FollowHead::of(&self.config, &name),
+                self.cancel,
+            )?;
         }
         Ok(())
     }
@@ -457,6 +695,11 @@ impl<'a> Engine<'a> {
     /// authentication of the form (`profile`) applies as it does to a fetch; the sign-in flow, the timeouts and Cancel
     /// are the engine's own.
     fn check(&self, name: &str, profile: Option<&GitAuthentication>) -> Result<()> {
+        self.check_heads(name, profile).map(|_| ())
+    }
+
+    /// `check`, with the references the remote advertised.
+    fn check_heads(&self, name: &str, profile: Option<&GitAuthentication>) -> Result<Vec<RemoteRef>> {
         let saved = self.repo.find_remote(name).is_ok();
         let url = if saved {
             remote_addresses(&self.config, name, false).into_iter().next().ok_or_else(|| is_missing_remote(name))?
@@ -489,9 +732,9 @@ impl<'a> Engine<'a> {
             &["refs/simple-git-desktop/no-such-reference".to_string()],
             AutotagOption::None,
         )?;
-        remote_heads(&anonymous)?;
+        let heads = remote_heads(&anonymous)?;
         let _ = anonymous.disconnect();
-        Ok(())
+        Ok(heads)
     }
 
     /// A relative local path names a place from the worktree's top folder, as Git reads it, whatever folder the app runs in.
@@ -508,6 +751,17 @@ impl<'a> Engine<'a> {
     fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
         for (reference, path) in self.checked_out_branches() {
             if plan.updates.iter().any(|update| update.local == reference) {
+                if self.action.is_some() {
+                    // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
+                    return Err(unsupported_error(
+                        "pull".to_string(),
+                        format!(
+                            "the fetch would update '{reference}', the branch checked out at '{}', which Git's pull allows and \
+                             this engine does not; nothing was changed",
+                            path.display()
+                        ),
+                    ));
+                }
                 return Err(git_error(
                     format!("fatal: refusing to fetch into branch '{reference}' checked out at '{}'", path.display()),
                     128,
@@ -588,29 +842,9 @@ impl<'a> Engine<'a> {
     }
 
     /// FETCH_HEAD in Git's format: one line per fetched reference, those the current branch follows first.
-    fn write_fetch_head(&self, url: &str, plan: &Plan, merges: &[String]) -> Result<()> {
-        // Git writes the address without trailing slashes and without a final `.git`
-        let url = url.trim_end_matches('/');
-        let url = if url.len() > 5 { url.strip_suffix(".git").unwrap_or(url) } else { url };
-        let mut lines: Vec<(bool, String)> = Vec::new();
-        for fetched in &plan.fetched {
-            let merges = merges.iter().any(|merge| merge == &fetched.source);
-            let what = match fetched.source.as_str() {
-                name if name.starts_with("refs/heads/") => {
-                    format!("branch '{}' of {url}", &name["refs/heads/".len()..])
-                }
-                name if name.starts_with("refs/tags/") => format!("tag '{}' of {url}", &name["refs/tags/".len()..]),
-                name if name.starts_with("refs/remotes/") => {
-                    format!("remote-tracking branch '{}' of {url}", &name["refs/remotes/".len()..])
-                }
-                "HEAD" => url.to_string(),
-                name => format!("'{name}' of {url}"),
-            };
-            let flag = if merges { "" } else { "not-for-merge" };
-            lines.push((merges, format!("{}\t{flag}\t{what}\n", fetched.oid)));
-        }
-        lines.sort_by_key(|(merges, _)| !*merges);
-        let text: String = lines.into_iter().map(|(_, line)| line).collect();
+    /// The first `count` entries of FETCH_HEAD.
+    fn write_fetch_head_entries(&self, entries: &[(Option<String>, String)], count: usize) -> Result<()> {
+        let text: String = entries.iter().take(count).map(|(_, line)| line.as_str()).collect();
         let path = self.repo.path().join("FETCH_HEAD");
         std::fs::write(&path, text)
             .map_err(|error| git_error(format!("error: cannot write {}: {error}", path.display()), 1))
@@ -882,6 +1116,35 @@ impl Git {
         Ok(engine.notices.take())
     }
 
+    /// Native `git pull --ff-only --no-rebase` up to the decision: fetches the branch's remote as `native_fetch` does and
+    /// then says what Git says: up to date, no merge candidate, several, diverged; or moves the branch, the index and the
+    /// working folder to the fetched commit (a fast-forward, see `network_pull`). A tracked pull (`tracked`: the one that
+    /// asks for progress) writes `pull --progress --ff-only --no-rebase` into the reflogs, as the command does. Returns the
+    /// lines the fetch has to say (see `fetch_noticing`) and those of files the move could not handle.
+    pub(crate) fn native_pull(
+        &self,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        progress: Option<&dyn Fn(Progress)>,
+        profiles: Option<&AuthenticationProfiles>,
+        tracked: bool,
+    ) -> Result<Vec<String>> {
+        require_worktree(location)?;
+        cancel.check()?;
+        let mut engine = Engine::new(self, location, cancel, progress)?;
+        // what Git checks before it fetches
+        crate::network_pull::refuse_before_fetch(&engine.repo)?;
+        engine.action = Some(format!("pull{} --ff-only --no-rebase", if tracked { " --progress" } else { "" }));
+        // Git compares the branch before and after its fetch (a fetch into the checked-out branch, or another program
+        // moving it, is "fetch updated the current branch head"); this engine does not go on in that case
+        let tip_before = engine.repo.head().ok().and_then(|head| head.target());
+        engine.fetch(None, profiles)?;
+        let mut notes = engine.notices.take();
+        cancel.check()?;
+        notes.extend(engine.decide_pull(tip_before)?);
+        Ok(notes)
+    }
+
     /// Native "Test connection" of a remote (see `Engine::check`).
     pub(crate) fn native_check_remote(
         &self,
@@ -1021,25 +1284,22 @@ impl Git {
         self.config_context().activate().map_err(|reason| unsupported_error("clone", reason.reason().to_string()))?;
         let existed = path.try_exists()?;
         let root = if existed { path } else { parent };
+        // the staging folder is made by the resolved folder (see `open_repository`)
+        let resolved_root = crate::native_write::resolved_folder(root);
         // what a killed clone left in the folder the staging folder goes in (see `network_stage`)
-        let mut clone_notes: Vec<String> = crate::network_stage::sweep(root);
+        let mut clone_notes: Vec<String> = crate::network_stage::sweep(&resolved_root);
         if existed {
             crate::network::check_empty_destination(path, None)?;
         }
-        let guard = crate::network_stage::Stage::create(root)
+        let guard = crate::network_stage::Stage::create(&resolved_root)
             .map_err(|error| git_error(format!("Could not prepare a clone in {}. {error}", root.display()), -1))?;
         let stage = guard.folder().to_path_buf();
         let outcome = (|| -> Result<()> {
-            match self.clone_to_stage(remote, parent, &stage, progress, cancel, profile, None) {
-                Ok(_) => {}
-                // A server with a reference whose name is not text: libgit2's clone cannot write it. The same transfer is
-                // made again with the engine's own fetch, which leaves such references out and says so (Git's own clone
-                // keeps them under the system's code page; this app cannot name them).
-                Err(error) if is_invalid_path(&error) && !cancel.is_cancelled() => {
-                    clone_notes = self.clone_by_fetch(remote, parent, &stage, progress, cancel, profile)?;
-                }
-                Err(error) => return Err(error),
-            }
+            // A clone is an empty repository and the engine's own fetch, as Git's clone is: one connection and one download
+            // whatever the server's reference names are (libgit2's clone cannot write a name that is not text, not a file
+            // name here, or that differs only in capitals from another, and fetching again after its failure would download
+            // the pack twice).
+            clone_notes.extend(self.clone_by_fetch(remote, parent, &stage, progress, cancel, profile)?);
             let report = |progress_value: Progress| {
                 if let Some(report) = progress {
                     report(progress_value);
@@ -1076,8 +1336,8 @@ impl Git {
 
         let checkout = (|| -> Result<(RepositoryLocation, Vec<String>)> {
             let location = self.open(path)?;
-            let repository =
-                Repository::open(path).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            let repository = Repository::open(crate::native_write::resolved_folder(path))
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             if repository.head().is_ok() {
                 let mut options = CheckoutBuilder::new();
                 options.safe().recreate_missing(true);
@@ -1110,6 +1370,39 @@ impl Git {
     }
 }
 
+/// The entries of FETCH_HEAD as (the local reference the entry updates, if any, and the line), in the order Git writes
+/// them: the references marked for merge first.
+fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(Option<String>, String)> {
+    // Git writes the address without trailing slashes and without a final `.git`
+    let url = url.trim_end_matches('/');
+    let url = if url.len() > 5 { url.strip_suffix(".git").unwrap_or(url) } else { url };
+    let mut lines: Vec<(bool, Option<String>, String)> = Vec::new();
+    let mut marked: Vec<&str> = Vec::new();
+    for fetched in &plan.fetched {
+        // a reference asked for twice (the upstream is a tag, and the tag was followed too) is marked for merge once:
+        // Git writes the merge line, and the followed tag after it as `not-for-merge`
+        let merges = merges.iter().any(|merge| merge == &fetched.source) && !marked.contains(&fetched.source.as_str());
+        if merges {
+            marked.push(&fetched.source);
+        }
+        let what = match fetched.source.as_str() {
+            name if name.starts_with("refs/heads/") => {
+                format!("branch '{}' of {url}", &name["refs/heads/".len()..])
+            }
+            name if name.starts_with("refs/tags/") => format!("tag '{}' of {url}", &name["refs/tags/".len()..]),
+            name if name.starts_with("refs/remotes/") => {
+                format!("remote-tracking branch '{}' of {url}", &name["refs/remotes/".len()..])
+            }
+            "HEAD" => url.to_string(),
+            name => format!("'{name}' of {url}"),
+        };
+        let flag = if merges { "" } else { "not-for-merge" };
+        lines.push((merges, fetched.local.clone(), format!("{}\t{flag}\t{what}\n", fetched.oid)));
+    }
+    lines.sort_by_key(|(merges, _, _)| !*merges);
+    lines.into_iter().map(|(_, local, line)| (local, line)).collect()
+}
+
 /// The address a clone remembers: a local path made absolute (relative ones are read from `base`), anything else as typed.
 fn clone_address(remote: &str, base: &Path) -> String {
     match local_path(remote) {
@@ -1121,16 +1414,11 @@ fn clone_address(remote: &str, base: &Path) -> String {
     }
 }
 
-/// Whether libgit2 refused to write a reference or file because its name is not text (the message of its clone).
-fn is_invalid_path(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("invalid path for filesystem")
-}
-
 impl Git {
-    /// A clone made of an empty repository and the engine's own fetch, for a server libgit2's clone cannot take (a
-    /// reference whose name is not text). The references that cannot be written are left out and named in the returned
-    /// notice lines; the default branch is set up as a clone does (a local branch that follows `origin`), or, when it is
-    /// one of those left out, no branch is checked out.
+    /// A clone made of an empty repository and the engine's own fetch, as Git makes it: every tag, `refs/remotes/origin/HEAD`,
+    /// and the references libgit2's clone cannot write (see `network_refs::apply`). Those that cannot be written at all (a
+    /// name that is not text) are left out and named in the returned notice lines. The default branch is set up as a clone
+    /// does (a local branch that follows `origin`), or, when it is one of those left out, no branch is checked out.
     fn clone_by_fetch(
         &self,
         remote: &str,
@@ -1140,8 +1428,6 @@ impl Git {
         cancel: &Cancel,
         profile: Option<&GitAuthentication>,
     ) -> Result<Vec<String>> {
-        // what the first try left in the folder
-        crate::network::remove_clone(&stage.join(".git"));
         let address = clone_address(remote, base);
         {
             let repo =
@@ -1150,11 +1436,15 @@ impl Git {
         }
         let location = self.open(stage)?;
         let engine = Engine::new(self, &location, cancel, progress)?;
+        engine.all_tags.set(true);
         engine.fetch_named("origin".to_string(), profile)?;
         let mut notes = engine.notices.take();
         let seen = engine.seen.take();
         let repo = &engine.repo;
-        if let Some(seen) = seen
+        // what the reflogs say, as Git's clone writes them: the commit HEAD is at, and the references that log it
+        let mut logged: Option<(Oid, Vec<String>)> = None;
+        let reason = format!("clone: from {}", crate::network_conn::anonymize_url(&address));
+        if let Some(seen) = &seen
             && let Some(head) = &seen.head
         {
             let target = head.symref_target.as_deref().and_then(|target| target.strip_prefix("refs/heads/"));
@@ -1169,10 +1459,12 @@ impl Git {
                     same.first().map(|entry| (*entry).clone())
                 }
             };
+            // a default branch that cannot be a file here (`aux`): left out like the others, and said
+            let chosen = chosen
+                .filter(|(branch, _)| !crate::network_packed::is_not_a_file_name(&format!("refs/heads/{branch}")));
             match chosen {
                 Some((branch, oid)) => {
                     let name = format!("refs/heads/{branch}");
-                    let reason = format!("clone: from {}", crate::network_conn::anonymize_url(&address));
                     repo.reference(&name, oid, false, &reason)
                         .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
                     let mut config =
@@ -1183,12 +1475,92 @@ impl Git {
                             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
                     }
                     repo.set_head(&name).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    // `refs/remotes/origin/HEAD` points at the remote's default branch, as `git clone` sets it
+                    let tracking = format!("refs/remotes/origin/{branch}");
+                    let mut logs = vec!["HEAD".to_string(), name.clone()];
+                    if repo.find_reference(&tracking).is_ok()
+                        || crate::network_packed::read_packed(repo.commondir(), &tracking).is_some()
+                    {
+                        repo.reference_symbolic("refs/remotes/origin/HEAD", &tracking, true, &reason)
+                            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                        logs.push("refs/remotes/origin/HEAD".to_string());
+                    }
+                    logged = Some((oid, logs));
                 }
                 None if target.is_some() => notes.push(format!(
                     "The default branch of the server ({}) was one of those left out, so no branch is checked out.",
                     head.symref_target.as_deref().unwrap_or_default().trim_start_matches("refs/heads/")
                 )),
-                None => {}
+                // a server whose HEAD is no branch's tip: a clone is detached at that commit
+                None => {
+                    repo.set_head_detached(head.oid)
+                        .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    logged = Some((head.oid, vec!["HEAD".to_string()]));
+                }
+            }
+        } else if let Some(seen) = &seen {
+            if seen.total == 0 {
+                // An empty repository: Git (protocol 0) keeps its own default branch, unborn, with the branch's settings.
+                // (With protocol 2 it takes the server's unborn branch; libgit2 speaks protocol 0 only.)
+                let branch = repo
+                    .find_reference("HEAD")
+                    .ok()
+                    .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
+                    .and_then(|target| target.strip_prefix("refs/heads/").map(str::to_string));
+                if let Some(branch) = branch {
+                    let mut config =
+                        repo.config().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    for (key, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
+                        config
+                            .set_str(&format!("branch.{branch}.{key}"), &value)
+                            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    }
+                }
+                notes.push("You appear to have cloned an empty repository.".to_string());
+            } else {
+                // References, but no HEAD among them (the server's HEAD names a branch that is not there). Git, with
+                // protocol 0, guesses: the branch of the default name (`init.defaultBranch`, else `master`) if the server has
+                // it, which is checked out with its settings and no `origin/HEAD`; else nothing is checked out, the unborn
+                // default branch gets the settings, and Git says so
+                let local = repo
+                    .find_reference("HEAD")
+                    .ok()
+                    .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
+                    .and_then(|target| target.strip_prefix("refs/heads/").map(str::to_string));
+                let guess = local.as_ref().and_then(|branch| {
+                    seen.branches
+                        .iter()
+                        .find(|(name, _)| name == branch)
+                        .filter(|_| !crate::network_packed::is_not_a_file_name(&format!("refs/heads/{branch}")))
+                        .map(|(_, oid)| (branch.clone(), *oid))
+                });
+                if let Some(branch) = &local {
+                    let mut config =
+                        repo.config().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    for (key, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
+                        config
+                            .set_str(&format!("branch.{branch}.{key}"), &value)
+                            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    }
+                }
+                match guess {
+                    Some((branch, oid)) => {
+                        let name = format!("refs/heads/{branch}");
+                        repo.reference(&name, oid, false, &reason)
+                            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                        repo.set_head(&name).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                        logged = Some((oid, vec!["HEAD".to_string(), name]));
+                    }
+                    None => notes.push("remote HEAD refers to nonexistent ref, unable to checkout.".to_string()),
+                }
+            }
+        }
+        match logged {
+            Some((oid, names)) => crate::network_refs::write_clone_logs(repo, &reason, oid, &names)
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?,
+            // nothing was checked out: Git's clone leaves no reflog, and the fetch's own are dropped
+            None => {
+                let _ = std::fs::remove_dir_all(repo.path().join("logs"));
             }
         }
         // a clone leaves no FETCH_HEAD
@@ -1206,11 +1578,9 @@ impl Git {
         remote: &str,
         base: &Path,
         stage: &Path,
-        progress: Option<&dyn Fn(Progress)>,
-        cancel: &Cancel,
-        profile: Option<&GitAuthentication>,
-        from_user: Option<bool>,
+        options: &CloneOptions<'_>,
     ) -> Result<String> {
+        let CloneOptions { progress, cancel, profile, from_user } = *options;
         let parent = base;
         let global = Config::open_default().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         let address = clone_address(remote, parent);
@@ -1360,5 +1730,76 @@ mod tests {
         assert!(push_outcome("refs/heads/main", &accepted).is_some(), "no line for the reference is not a success");
         assert!(push_outcome("refs/heads/main", &[]).is_some());
         assert!(push_outcome("refs/heads/main", &["refs/heads/main".to_string()]).is_none());
+    }
+}
+
+/// A checkout reached through a junction or a link is opened by its resolved folder (review L8 of recheck G2fix4: libgit2
+/// creates the pack of a fetch there with an exclusive create, which some systems answer with "The file exists" by the
+/// junction's path). The handle's working folder shows which path libgit2 was given.
+#[cfg(test)]
+mod resolved_open_tests {
+    use crate::model::RepositoryLocation;
+    use std::path::{Path, PathBuf};
+
+    fn link_folder(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let plain = |path: &Path| path.to_string_lossy().replace('/', "\\");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(plain(link))
+                .arg(plain(target))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_network_and_submodule_opens_use_the_resolved_folder() {
+        crate::network_stage::in_own_process(
+            "network_native::resolved_open_tests::the_network_and_submodule_opens_use_the_resolved_folder",
+            body,
+        );
+    }
+
+    fn body() {
+        let root = std::env::temp_dir().join(format!("simplegit-resolved-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let real = crate::native_write::resolved_folder(&root).join("real");
+        git2::Repository::init(&real).unwrap();
+        let link = crate::native_write::resolved_folder(&root).join("link");
+        link_folder(&link, &real);
+        let location = RepositoryLocation {
+            git_directory: link.join(".git"),
+            common_directory: link.join(".git"),
+            worktree_path: Some(link.clone()),
+            is_bare: false,
+        };
+        let git = crate::Git::native(Vec::new());
+        let same = |a: &Path, b: &Path| {
+            let (a, b) = (crate::native_write::resolved_folder(a), crate::native_write::resolved_folder(b));
+            a == b
+        };
+        let spelled = |workdir: Option<&Path>| -> PathBuf { workdir.expect("a working folder").to_path_buf() };
+
+        let repo = super::open_repository(&git, &location).expect("the network open");
+        let workdir = spelled(repo.workdir());
+        assert!(same(&workdir, &real), "{workdir:?}");
+        assert!(!workdir.starts_with(&link) || cfg!(unix), "the network open used the link's own path: {workdir:?}");
+
+        let repo = git.open_for_submodules(&location).expect("the submodule open");
+        let workdir = spelled(repo.workdir());
+        assert!(same(&workdir, &real), "{workdir:?}");
+        assert!(!workdir.starts_with(&link) || cfg!(unix), "the submodule open used the link's own path: {workdir:?}");
+
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

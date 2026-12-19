@@ -100,3 +100,45 @@ impl sgd_core::CredentialStore for NoSignIns {
         Ok(Vec::new())
     }
 }
+
+/// Git refuses a redirect to an address that does not end with what was asked for ("unable to update url base from
+/// redirection"), before anything else is sent. Ours guessed the rest of the address and sent the next request to a wrong
+/// one (`/r.git/info/refs/info/refs?service=...`, then a POST to `.../git-upload-pack`).
+#[test]
+fn a_redirect_to_another_tail_is_refused_before_another_request_is_sent() {
+    gated!();
+    let scratch = Scratch::new("redirect_tail");
+    init();
+    let git = Git::native(harness::engine_variables());
+    git.set_credential_store(std::sync::Arc::new(NoSignIns));
+    for (name, target) in [
+        ("no query", "/a.git/info/refs".to_string()),
+        ("another place", "/elsewhere".to_string()),
+        ("another service", "/a.git/info/refs?service=git-receive-pack".to_string()),
+    ] {
+        // for clone and fetch the service asked for is upload-pack; "another service" is wrong for them
+        let server = harness::fixture("redirect-tail", &["--mode", "redirect", "--to", &target]);
+        let address = format!("http://127.0.0.1:{}/a.git", server.port);
+        let requests = || server.log_lines().iter().filter(|line| line.starts_with("REQ ")).count();
+        let mut expected = 0;
+        let mut check = |what: &str, outcome: anyhow::Result<()>| {
+            let error = format!("{:#}", outcome.expect_err(&format!("{name}: {what} went on")));
+            assert!(error.contains("unable to update url base from redirection"), "{name}: {what}: {error}");
+            assert!(error.contains(&address), "{name}: {what}: the message does not say what was asked for: {error}");
+            expected += 1;
+            assert_eq!(requests(), expected, "{name}: {what}: more than the first request was sent");
+        };
+        let target_folder = scratch.path(&format!("clone-{}", name.replace(' ', "-")));
+        check("clone", git.clone_repository(&address, &target_folder, &Cancel::new(), None).map(|_| ()));
+        assert!(!target_folder.exists(), "{name}: the clone left its folder");
+        let work = scratch.work(&format!("work-{}", name.replace(' ', "-")));
+        run_git(&work, &["remote", "add", "origin", &address]);
+        let location = git.open(&work).unwrap();
+        check("fetch", git.fetch(&location, &Cancel::new(), None).map(|_| ()));
+        check("check remote", git.check_remote(&location, "origin", &Cancel::new(), None).map(|_| ()));
+        if name != "another service" {
+            // a push asks for receive-pack: only a location that ends with that service is the right one there
+            check("push", git.push(&location, "main", Some("origin"), None).map(|_| ()));
+        }
+    }
+}

@@ -7,12 +7,12 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
+use crate::network_native::CloneOptions;
 use crate::process::{full_path, git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::transport::GitAuthentication;
 use anyhow::Result;
-use git2::build::CheckoutBuilder;
-use git2::{CheckoutNotificationType, Oid, Repository};
+use git2::{Oid, Repository};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -21,21 +21,17 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Created {
     files: Vec<PathBuf>,
     dirs: Vec<PathBuf>,
+    /// Folders this call moved into place whole: everything in them is ours, also what was written there afterwards (the
+    /// repository's index, its logs).
+    trees: Vec<PathBuf>,
+    /// What the file writer could not do in the new submodule's first checkout (a file left unwritten), named.
+    pub(crate) notices: Vec<String>,
 }
 
+/// `remove_file` removes a read-only file by itself (Windows 10 and later). The attribute is never cleared first: the file
+/// may have another name, which that would change too.
 fn remove_file_anyway(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            if let Ok(metadata) = std::fs::symlink_metadata(path) {
-                let mut permissions = metadata.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                let _ = std::fs::set_permissions(path, permissions);
-            }
-            std::fs::remove_file(path)
-        }
-        other => other,
-    }
+    std::fs::remove_file(path)
 }
 
 impl Created {
@@ -43,6 +39,7 @@ impl Created {
         self.files.push(path);
     }
 
+    #[cfg(test)]
     pub(crate) fn dir(&mut self, path: PathBuf) {
         self.dirs.push(path);
     }
@@ -84,6 +81,7 @@ impl Created {
             }
         }
         self.dirs.push(root.to_path_buf());
+        self.trees.push(root.to_path_buf());
         walk(root, self);
     }
 
@@ -117,6 +115,13 @@ impl Created {
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 left.insert(file.display().to_string());
+            }
+        }
+        // what was written into a repository folder after it was moved in: the whole tree goes, the link-free way (a link
+        // inside is removed itself, never followed)
+        for tree in self.trees.iter().rev() {
+            if !through_a_link(tree) && !is_link(tree) {
+                let _ = std::fs::remove_dir_all(tree);
             }
         }
         let mut dirs = self.dirs;
@@ -254,6 +259,13 @@ pub(crate) fn checked_git_dir(common: &Path, name: &str) -> Result<PathBuf> {
         return Err(git_error(format!("fatal: refusing to use the submodule name '{name}'"), 128));
     }
     let modules = common.join("modules");
+    // `modules` itself replaced by a link would take the staging folder, the rename and the removal elsewhere
+    if is_link(&modules) {
+        return Err(git_error(
+            format!("fatal: refusing to create/use '{}' because it is a link", modules.display()),
+            128,
+        ));
+    }
     let mut current = modules.clone();
     let parts: Vec<&str> = name.split(['/', '\\']).collect();
     for (at, part) in parts.iter().enumerate() {
@@ -327,10 +339,26 @@ impl Git {
                 created
                     .create_dirs(&parent)
                     .map_err(|error| io("could not create the folder for the repository", error))?;
-                let stage = parent.join(format!(".sgd-{}", crate::revisions::unique_name()));
-                std::fs::create_dir(&stage).map_err(|error| io("could not prepare a clone", error))?;
+                // a short name: the clone lives at `<stage>/.git/` and a submodule of a submodule of a submodule sits deep
+                // in a long path, where every character counts
+                let stage = {
+                    let mut tries = 0;
+                    loop {
+                        let stage = parent.join(stage_name());
+                        match std::fs::create_dir(&stage) {
+                            Ok(()) => break stage,
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 20 => tries += 1,
+                            Err(error) => return Err(io("could not prepare a clone", error)),
+                        }
+                    }
+                };
                 stage_dir = Some(stage.clone());
-                self.clone_to_stage(place.url, worktree, &stage, progress, cancel, profile, Some(false))?;
+                self.clone_to_stage(
+                    place.url,
+                    worktree,
+                    &stage,
+                    &CloneOptions { progress, cancel, profile, from_user: Some(false) },
+                )?;
                 if let Some(recorded) = place.recorded {
                     let repo = Repository::open(&stage)
                         .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
@@ -398,7 +426,7 @@ impl Git {
                 config.set_str(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")).map_err(fatal)?;
                 repo.set_head(&format!("refs/heads/{branch}")).map_err(fatal)?;
             }
-            self.check_out_new_files(&repo, progress, created)
+            self.check_out_new_files(&folder, &repo, cancel, created)
         })();
         if let Some(stage) = stage_dir {
             crate::network::remove_clone(&stage.join(".git"));
@@ -407,58 +435,55 @@ impl Git {
         outcome.map(|()| (folder, gitdir))
     }
 
-    /// The files of HEAD into the folder, which is empty: new files only (`safe`), none overwritten, and the ones the
-    /// attributes change are written as Git writes them.
+    /// The files of HEAD into the folder, which is empty: new files only, written by the same guard and writer as a switch
+    /// (Git's initial checkout), with the conversions the attributes ask for.
     pub(crate) fn check_out_new_files(
         &self,
+        folder: &Path,
         repo: &Repository,
-        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
         created: &mut Created,
     ) -> Result<()> {
-        if repo.head().is_err() {
-            return Ok(());
-        }
-        let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
-        let written = std::cell::RefCell::new(Vec::<PathBuf>::new());
-        let mut options = CheckoutBuilder::new();
-        options.safe().recreate_missing(true);
-        options.notify_on(CheckoutNotificationType::UPDATED);
-        options.notify(|_, path, _, _, _| {
-            if let Some(path) = path {
-                written.borrow_mut().push(workdir.join(path));
-            }
-            true
+        let Some(commit) = repo.head().ok().and_then(|head| head.target()) else { return Ok(()) };
+        let location = self.open_submodule(folder)?;
+        let mut written = crate::submodule_checkout::Written::default();
+        // A panic is an error here: the folder and the repository of this submodule are taken back like those of any
+        // failure. Left alone it would unwind past the take-back, and the next initialize would find a submodule that
+        // looks populated (its HEAD is at the recorded commit) and write nothing.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::submodule_checkout::write_new_files(self, &location, commit, &mut written, cancel)
+        }))
+        .unwrap_or_else(|payload| {
+            let said = payload
+                .downcast_ref::<&str>()
+                .map(|text| text.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            Err(git_error(format!("fatal: the checkout of the new submodule stopped unexpectedly ({said})"), 128))
         });
-        options.progress(|_, current, total| {
-            if let Some(report) = progress {
-                report(Progress {
-                    phase: "Updating files".to_string(),
-                    percent: (total > 0).then(|| (current * 100 / total) as i32),
-                    completed: Some(current as i64),
-                    total: Some(total as i64),
-                    can_cancel: false,
-                    is_remote: false,
-                    detail: None,
-                });
-            }
-        });
-        let result = repo.checkout_head(Some(&mut options));
-        drop(options);
-        for path in written.into_inner() {
-            // the folders above a file are in `created` through `created_parents`, as they are made
+        // recorded before the result is looked at: a move that stopped halfway has written some of them
+        let note_dirs = |path: &Path, created: &mut Created| {
             let mut at = path.parent();
             while let Some(parent) = at {
-                if parent == workdir || created.dirs.iter().any(|d| d == parent) {
+                if parent == folder || created.dirs.iter().any(|d| d == parent) {
                     break;
                 }
                 created.dirs.push(parent.to_path_buf());
                 at = parent.parent();
             }
+        };
+        for path in written.files {
+            note_dirs(&path, created);
             created.files.push(path);
         }
-        result.map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
-        crate::network_clone_files::after_checkout(self, repo);
-        Ok(())
+        // the empty folders of the submodules inside it: folders, not files
+        for path in written.folders {
+            note_dirs(&path, created);
+            if !created.dirs.contains(&path) {
+                created.dirs.push(path);
+            }
+        }
+        result.map(|notices| created.notices.extend(notices))
     }
 
     /// A submodule repository that was left behind by `deinit` may have a staged change in its index; checking out
@@ -491,7 +516,12 @@ impl Git {
         Ok(())
     }
 
-    fn fetch_into_submodule(&self, folder: &Path, progress: Option<&dyn Fn(Progress)>, cancel: &Cancel) -> Result<()> {
+    pub(crate) fn fetch_into_submodule(
+        &self,
+        folder: &Path,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         let location = self.open_submodule(folder)?;
         self.native_fetch(&location, cancel, progress, None).map(|_| ())
     }
@@ -551,6 +581,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Review of `place_submodule`: the staging folder, the rename into place and the removal of the folder follow
+    /// `.git/modules`, so a link there is refused before anything is made.
+    #[cfg(windows)]
+    #[test]
+    fn a_modules_folder_that_is_a_link_is_refused() {
+        let base = std::env::temp_dir().join(format!("simplegit-modules-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (common, outside) = (base.join("common"), base.join("outside"));
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(common.join("modules").display().to_string().replace('/', "\\"))
+            .arg(outside.display().to_string().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let error = checked_git_dir(&common, "libs/web").unwrap_err();
+        assert!(format!("{error:#}").contains("is a link"), "{error:#}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "something was made outside");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn dot_git_in_any_spelling_is_refused() {
         for refused in [".git", ".GIT", ".git.", ".git ", "git~1", "GIT~1", ".git::$INDEX_ALLOCATION"] {
@@ -559,5 +612,26 @@ mod tests {
         for fine in [".gitignore", ".github", "git", "gitx", "a.git"] {
             assert!(!is_dot_git_variant(fine), "{fine}");
         }
+    }
+}
+
+/// The name of the folder a submodule's clone is made in before it is moved into place. It is short on purpose: the clone's
+/// files sit at `<name>/.git/...`, and a submodule of a submodule of a submodule is deep in a path that is long already.
+fn stage_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(".s{:x}-{:x}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod stage_name_tests {
+    use super::stage_name;
+
+    #[test]
+    fn the_staging_folder_name_is_short_and_new_every_time() {
+        let (first, second) = (stage_name(), stage_name());
+        assert_ne!(first, second);
+        // it was `.sgd-` and 24 hexadecimal digits (29 characters)
+        assert!(first.len() <= 16, "{first}");
     }
 }

@@ -14,6 +14,9 @@ Modes
               query), or to the bytes of --to-hex (any text, sent as it is).
   authstatus  a request with no `Authorization` header gets `401` + `WWW-Authenticate: Basic`; one that carries it gets
               the status --status (500, 403, ...), or, with --status 0, the connection is dropped without an answer.
+  pushauth    a push to an empty repository: `GET info/refs?service=git-receive-pack` is answered `200` with no sign-in (an
+              empty advertisement); a `POST` with no `Authorization` header gets `401` + `WWW-Authenticate: Basic`, one that
+              carries it the status --status (default 500) with no body.
   silent      accepts connections and never answers.
   certswap    TLS; a connection is served with the first --cert/--key pair until a request was answered, and
               with the next pair after each answered request (the last one stays); every request
@@ -79,6 +82,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _drain(self):
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                        pass
+                    return
+                self.rfile.read(size)
+                self.rfile.readline()
         length = int(self.headers.get("Content-Length") or 0)
         if length:
             self.rfile.read(length)
@@ -129,6 +141,24 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return
+            else:
+                self.send_response(ARGS.status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif mode == "pushauth":
+            if self.command == "GET":
+                head = b"# service=git-receive-pack\n"
+                first = b"0" * 40 + b" capabilities^{}\0report-status delete-refs ofs-delta\n"
+                body = b"%04x" % (len(head) + 4) + head + b"0000" + b"%04x" % (len(first) + 4) + first + b"0000"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-git-receive-pack-advertisement")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if not auth:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="sgd g2"')
             else:
                 self.send_response(ARGS.status)
             self.send_header("Content-Length", "0")

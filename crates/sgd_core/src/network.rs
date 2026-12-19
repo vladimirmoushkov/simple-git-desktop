@@ -96,7 +96,7 @@ impl Git {
 
     /// Fast-forward pull (C#: `PullAsync(repository, authentication)`; it has no token).
     pub fn pull(&self, location: &RepositoryLocation, authentication: Option<&AuthenticationProfiles>) -> Result<()> {
-        self.pull_flavoured(location, Flavour::Plain, &Cancel::new(), authentication)
+        self.pull_flavoured(location, Flavour::Plain, &Cancel::new(), authentication).map(|_| ())
     }
 
     /// Fast-forward pull with progress. Cancellable during the fetch; the working tree update runs to completion.
@@ -107,6 +107,17 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<()> {
+        self.pull_flavoured(location, Flavour::Tracked(progress), cancel, authentication).map(|_| ())
+    }
+
+    /// Pull with progress that also says what its fetch left out (see [`Git::fetch_noticing`]).
+    pub fn pull_noticing(
+        &self,
+        location: &RepositoryLocation,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
         self.pull_flavoured(location, Flavour::Tracked(progress), cancel, authentication)
     }
 
@@ -116,12 +127,21 @@ impl Git {
         flavour: Flavour,
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let (progress, lock_cancel) = match flavour {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
             Flavour::Plain => (None, None),
         };
         self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
+            if self.is_native() {
+                return self.native_pull(
+                    location,
+                    cancel,
+                    progress,
+                    authentication,
+                    matches!(flavour, Flavour::Tracked(_)),
+                );
+            }
             let directory = require_worktree(location)?;
             let remote = if authentication.is_some_and(|a| !a.is_empty()) {
                 self.fetch_remote(&directory, lock_cancel)?
@@ -138,7 +158,8 @@ impl Git {
                 args.push("--progress");
             }
             args.extend(["--ff-only", "--no-rebase"]);
-            self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Pull, cancel, profile)
+            self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Pull, cancel, profile)?;
+            Ok(Vec::new())
         })
     }
 
@@ -601,32 +622,12 @@ pub(crate) fn remove_clone(path: &Path) {
         if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             return;
         }
-        clear_read_only(path);
+        // `remove_dir_all` removes a read-only file by itself (Windows 10 and later, as `remove_file` does), and never
+        // changes the attribute of another name of a file that has several: no attribute is touched here.
         if fs::remove_dir_all(path).is_ok() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-}
-
-/// Git's object files are read-only on Windows: clear the attribute below `path` (links are not followed).
-pub(crate) fn clear_read_only(path: &Path) {
-    let Ok(entries) = std::fs::read_dir(path) else { return };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_symlink() {
-            continue;
-        }
-        if kind.is_dir() {
-            clear_read_only(&entry.path());
-        } else if let Ok(metadata) = entry.metadata() {
-            let mut permissions = metadata.permissions();
-            if permissions.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                let _ = std::fs::set_permissions(entry.path(), permissions);
-            }
-        }
     }
 }
 

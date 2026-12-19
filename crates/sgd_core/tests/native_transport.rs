@@ -350,6 +350,62 @@ fn http_through_a_proxy_uses_the_proxy() {
     assert!(log.len() > before && log.iter().skip(before).any(|l| l.contains("git.example.test")), "{log:?}");
 }
 
+/// Fetches through the proxy `proxy` (the clone's `http.proxy`, as typed) of a clone whose remote is `git.example.test`.
+fn fetch_through(proxy_url: &str, scratch: &Scratch) -> anyhow::Result<()> {
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.http, scratch, "a");
+    let git = engine();
+    let clone = scratch.path("clone");
+    let direct = url(&servers.http, "http", "127.0.0.1", "a");
+    let location = no_launch(|| git.clone_repository(&direct, &clone, &Cancel::new(), None)).unwrap();
+    let named = url(&servers.http, "http", "git.example.test", "a");
+    run_git(&clone, &["remote", "set-url", "origin", &named]);
+    run_git(&clone, &["config", "http.proxy", proxy_url]);
+    no_launch(|| git.fetch(&location, &Cancel::new(), None))
+}
+
+/// A proxy that wants Negotiate or NTLM must not be answered with the Windows account the program runs as: WinHTTP's
+/// automatic sign-in is off, so the proxy sees a request without any `Proxy-Authorization` and the fetch fails.
+#[test]
+fn a_proxy_that_asks_for_negotiate_never_gets_the_windows_account() {
+    gated!();
+    let scratch = Scratch::new("proxy_negotiate");
+    let proxy = harness::proxy("negotiate", &["--auth", "negotiate"]);
+    let outcome = fetch_through(&format!("http://127.0.0.1:{}", proxy.port), &scratch);
+    let log = proxy.log_lines();
+    let error = outcome.expect_err("the proxy was never signed in to");
+    assert!(log.iter().any(|line| line == "REPLY 407"), "the proxy was not asked: {log:?}");
+    assert!(!log.iter().any(|line| line.starts_with("AUTH ")), "a Proxy-Authorization was sent on its own: {log:?}");
+    assert!(!log.iter().any(|line| line.starts_with("CONNECT") && !line.contains("git.example.test")), "{log:?}");
+    let said = format!("{error:#}");
+    assert!(said.contains("407") || said.to_lowercase().contains("proxy"), "{said}");
+}
+
+/// The credentials typed in the proxy's address are sent as Basic, and the fetch goes through.
+#[test]
+fn a_proxy_that_asks_for_basic_gets_the_sign_in_of_its_address() {
+    gated!();
+    let scratch = Scratch::new("proxy_basic");
+    let proxy = harness::proxy("basic", &["--auth", "basic:carol:proxy-secret-for-tests"]);
+    let address = format!("http://carol:proxy-secret-for-tests@127.0.0.1:{}", proxy.port);
+    fetch_through(&address, &scratch).unwrap_or_else(|error| panic!("{error:#}\n{:?}", proxy.log_lines()));
+    let log = proxy.log_lines();
+    assert!(log.iter().any(|line| line == "AUTH Basic"), "{log:?}");
+    assert!(log.iter().any(|line| line.contains("git.example.test")), "{log:?}");
+    // a wrong password is refused, not retried with anything else
+    let scratch = Scratch::new("proxy_basic_wrong");
+    let wrong = format!("http://carol:not-the-password@127.0.0.1:{}", proxy.port);
+    let before = proxy.log_lines().len();
+    fetch_through(&wrong, &scratch).expect_err("a wrong proxy password is refused");
+    let log = proxy.log_lines();
+    assert!(
+        log.iter()
+            .skip(before)
+            .all(|line| !line.starts_with("GET http://git.example.test/") || line.contains("info/refs")),
+        "{log:?}"
+    );
+}
+
 #[test]
 fn a_force_with_lease_refuses_a_remote_a_second_actor_moved() {
     gated!();
@@ -604,9 +660,8 @@ fn a_host_key_alias_is_looked_up_without_the_port() {
     let again = scratch.path("clone-again");
     let error = no_launch(|| git.clone_repository(&address, &again, &Cancel::new(), Some(&profile))).unwrap_err();
     assert!(host_key_changed(&error).is_some(), "not a changed-key error: {error:#}");
-    if !reset_ssh() {
-        return;
-    }
+    // the test agent of a later test starts from the dead pipe again
+    let _ = reset_ssh();
 }
 
 #[test]
@@ -936,6 +991,30 @@ fn the_agent_key_of_a_key_file_is_tried_before_the_passphrase_is_asked() {
         assert_eq!(offered, vec![harness::fingerprint(encrypted)], "{name}: the key was offered once");
     }
     assert!(agent.log_lines().iter().any(|line| line.starts_with("sign ")));
+}
+
+#[test]
+fn an_agent_that_cannot_list_its_keys_does_not_stop_the_key_file() {
+    gated!();
+    if !reset_ssh() {
+        return;
+    }
+    let scratch = Scratch::new("ssh_agent_nolist");
+    let servers = &init().servers;
+    let _ = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let wanted = &servers.keys.ed25519;
+    let Some(agent) = harness::start_agent_with(&[wanted], None, &["--fail-list"]) else { return };
+    for (only, name) in [(true, "nolist-only"), (false, "nolist-loose")] {
+        let config = format!(
+            "Host 127.0.0.1\n  IdentityFile {}\n{}",
+            wanted.display(),
+            if only { "  IdentitiesOnly yes\n" } else { "" }
+        );
+        let (result, offered) = clone_with_config(&scratch, &servers.ssh_ed25519, &config, name);
+        result.unwrap_or_else(|e| panic!("{name}: {e:#}\n{:?}", agent.log_lines()));
+        assert_eq!(offered, vec![harness::fingerprint(wanted)], "{name}: the key file was used");
+    }
+    assert!(agent.log_lines().iter().any(|line| line == "list"), "the agent was never asked");
 }
 
 #[test]

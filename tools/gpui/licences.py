@@ -148,7 +148,7 @@ REVIEWED = [
     "libgit2 is GPL-2.0 (not 'or later') with a linking exception that allows linking into a program under "
     "other terms; the app (GPL-3.0-or-later) links it, which the exception permits. Changes to libgit2 itself "
     "stay GPL-2.0 with the same exception.",
-    "The app changes libgit2 in nine files: third_party/libgit2-sys is the published libgit2-sys 0.18.8+1.9.7 "
+    "The app changes libgit2 in ten files: third_party/libgit2-sys is the published libgit2-sys 0.18.8+1.9.7 "
     "(checksum of the .crate in its README) with a small patch to libgit2's src/libgit2/sysdir.c, so that "
     "git_win32__find_system_dirs finds no folders instead of looking for git.exe or git.cmd on PATH and in Git for "
     "Windows' registry key; patches to src/libgit2/transports/winhttp.c, src/libgit2/transports/http.c and src/util/net.c, so that WinHTTP and "
@@ -156,7 +156,8 @@ REVIEWED = [
     "never used unasked, one certificate per request, the timeouts libgit2 sets); and patches to src/libgit2/config.c "
     "and config_file.c, so that a setting without a value does not crash; and patches to src/libgit2/transports/credential.c, "
     "ssh_libssh2.c and include/git2/credential.h (with a declaration in the crate's lib.rs), so that the SSH agent can be asked for "
-    "the one key a public key file names. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
+    "the one key a public key file names; and a patch to src/libgit2/attr.c, so that an attribute lookup does not resolve the folder "
+    "of every file again (the checkout of a large tree took three times as long). The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
     "the crate's LICENSE files and libgit2/COPYING are unchanged, and the README next to it has the diff.",
     "self_cell: 'Apache-2.0 OR GPL-2.0-only': used under Apache-2.0 (GPL-2.0-only cannot be combined with GPL-3.0).",
     "ring: Apache-2.0 AND ISC; its LICENSE files (ISC, Apache-2.0 from BoringSSL, MIT for fiat) are in the bundle; "
@@ -598,11 +599,12 @@ def bundle_text(entries) -> str:
     out.append("* libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the")
     out.append("  libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,")
     out.append("  under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the")
-    out.append("  published libgit2-sys release with small changes to nine files of libgit2 (sysdir.c: no look-up of a")
+    out.append("  published libgit2-sys release with small changes to ten files of libgit2 (sysdir.c: no look-up of a")
     out.append("  Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and")
     out.append("  timeouts;")
     out.append("  config.c and config_file.c: no crash on a setting without a value; transports/credential.c, ssh_libssh2.c and")
-    out.append("  include/git2/credential.h: the SSH agent's key that a public key file names); the changed source is")
+    out.append("  include/git2/credential.h: the SSH agent's key that a public key file names; attr.c: no path resolution for every")
+    out.append("  attribute lookup); the changed source is")
     out.append("  that folder, and its README has the diffs.")
     out.append("* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.21.0 with changes to five source")
     out.append("  files (remote.rs, remote_callbacks.rs, repo.rs: text from a server that is not UTF-8 no longer ends the")

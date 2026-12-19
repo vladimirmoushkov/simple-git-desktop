@@ -79,7 +79,7 @@ fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<Ss
     let only = ssh.is_some_and(|ssh| ssh.identities_only);
     let configured = ssh.is_some_and(|ssh| ssh.identity_configured);
     let mut identities: Vec<SshMethod> = Vec::new();
-    let mut add = |method: SshMethod, list: &mut Vec<SshMethod>| {
+    let add = |method: SshMethod, list: &mut Vec<SshMethod>| {
         if !list.contains(&method) {
             list.push(method);
         }

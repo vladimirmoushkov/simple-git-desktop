@@ -54,6 +54,11 @@ struct Fixture {
 }
 
 fn fixture(name: &str) -> Fixture {
+    fixture_with(name, false)
+}
+
+/// `fixture`, and with `two`: a second library `libs/two` (a repository `two` with one file) beside `libs/lib`.
+fn fixture_with(name: &str, two: bool) -> Fixture {
     let sandbox = Sandbox::new(name);
     allow_file(&sandbox.root);
     let inner = sandbox.init("inner");
@@ -69,6 +74,13 @@ fn fixture(name: &str) -> Fixture {
     sandbox.commit(&superproject, "super one");
     run(&superproject, &["submodule", "add", "--quiet", &text(&lib), "libs/lib"]);
     sandbox.commit(&superproject, "super two");
+    if two {
+        let other = sandbox.init("two");
+        sandbox.write(&other, "two.txt", "two\n");
+        sandbox.commit(&other, "two one");
+        run(&superproject, &["submodule", "add", "--quiet", &text(&other), "libs/two"]);
+        sandbox.commit(&superproject, "super two b");
+    }
     Fixture { sandbox, superproject }
 }
 
@@ -394,10 +406,11 @@ fn add_matches_git_for_another_branch() {
 }
 
 /// What a refused add must leave alone: both configuration files, the index, the folders.
-fn snapshot(copy: &Path) -> (Vec<u8>, Vec<u8>, String, bool, bool) {
+fn snapshot(copy: &Path) -> (String, String, String, bool, bool) {
+    let text = |path: PathBuf| String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
     (
-        std::fs::read(copy.join(".git").join("config")).unwrap(),
-        std::fs::read(copy.join(".gitmodules")).unwrap(),
+        text(copy.join(".git").join("config")),
+        text(copy.join(".gitmodules")),
         run(copy, &["ls-files", "--stage"]),
         copy.join("libs").join("extra").exists(),
         copy.join(".git").join("modules").join("libs").join("extra").exists(),
@@ -467,9 +480,627 @@ fn a_failed_add_takes_back_exactly_what_it_made() {
     assert!(format!("{error:#}").contains("index.lock"), "{error:#}");
     assert!(ours.join(".git").join("index.lock").exists(), "the other writer's lock was removed");
     std::fs::remove_file(ours.join(".git").join("index.lock")).unwrap();
-    assert_eq!(snapshot(&ours), before, "the failed add left something");
+    assert_eq!(snapshot(&ours), before, "the failed add left something: {error:#}");
     assert!(!ours.join("libs").join("extra").exists());
     // and the add works once the lock is gone
     git.add_submodule(&location(&git, &ours), &inner, "libs/extra", None, None, &Cancel::new()).unwrap();
     assert!(ours.join("libs/extra/inner.txt").is_file());
+}
+
+// ---- update: a populated submodule moves to another commit ---------------------------------------------------------
+
+/// Both copies are cloned, and their submodules populated by Git (the old commits); then the libraries get a second
+/// commit and the superproject records it, in both copies by the same `git pull` (the part that is not under test).
+struct Moved {
+    fixture: Fixture,
+    oracle: PathBuf,
+    ours: PathBuf,
+}
+
+fn moved(name: &str, advance_inner: bool, prepare: impl Fn(&Path)) -> Moved {
+    moved_with(name, &Shape { advance_inner, ..Shape::default() }, prepare)
+}
+
+/// What the second commit of the libraries changes.
+#[derive(Default)]
+struct Shape {
+    /// the library's own submodule gets a second commit too
+    advance_inner: bool,
+    /// the library's second commit is empty (the same tree)
+    same_tree: bool,
+    /// a second library `libs/two` that moves as well
+    two: bool,
+    /// the library's second commit sets `update = rebase` for its own submodule in its `.gitmodules`
+    rebase_in_modules: bool,
+    /// the superproject is pulled without fetching the libraries' new commits (`--no-recurse-submodules`)
+    no_recurse: bool,
+}
+
+fn moved_with(name: &str, shape: &Shape, prepare: impl Fn(&Path)) -> Moved {
+    let (advance_inner, two) = (shape.advance_inner, shape.two);
+    let fixture = fixture_with(name, two);
+    let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+    for copy in [&oracle, &ours] {
+        run_with(
+            &NO_SYSTEM,
+            copy,
+            &["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "--quiet"],
+        );
+    }
+    let sandbox = &fixture.sandbox;
+    let inner = sandbox.path(&["inner"]);
+    let lib = sandbox.path(&["lib"]);
+    if advance_inner {
+        sandbox.write(&inner, "inner.txt", "inner changed\n");
+        sandbox.write(&inner, "more/inner2.txt", "more\n");
+        sandbox.commit(&inner, "inner two");
+        // the library's own checkout of it
+        let nested = lib.join("deep/inner");
+        run(&nested, &["pull", "--quiet"]);
+    }
+    if shape.rebase_in_modules {
+        run(&lib, &["config", "-f", ".gitmodules", "submodule.deep/inner.update", "rebase"]);
+    }
+    if shape.same_tree {
+        run(&lib, &["commit", "--quiet", "--allow-empty", "-m", "lib three, the same tree"]);
+    } else {
+        sandbox.write(&lib, "lib.txt", "lib\nsecond line\nthird line\n");
+        sandbox.write(&lib, "docs/new.txt", "new\n");
+        sandbox.commit(&lib, "lib three");
+    }
+    let library = fixture.superproject.join("libs/lib");
+    // made with the system configuration, as the fixture was, so that its files are not seen as changed
+    run(&library, &["pull", "--quiet"]);
+    run(&fixture.superproject, &["add", "libs/lib"]);
+    if two {
+        let other = sandbox.path(&["two"]);
+        sandbox.write(&other, "two.txt", "two\nmore\n");
+        sandbox.commit(&other, "two two");
+        run(&fixture.superproject.join("libs/two"), &["pull", "--quiet"]);
+        run(&fixture.superproject, &["add", "libs/two"]);
+    }
+    run(&fixture.superproject, &["commit", "--quiet", "-m", "super three"]);
+    for copy in [&oracle, &ours] {
+        let mut arguments = vec!["pull", "--quiet", "--ff-only"];
+        if shape.no_recurse {
+            arguments.push("--no-recurse-submodules");
+        }
+        run_with(&NO_SYSTEM, copy, &arguments);
+        prepare(copy);
+    }
+    Moved { fixture, oracle, ours }
+}
+
+/// Git, run in `copy` (which must be under the temporary folder): whether it worked, and what it said on standard error.
+fn try_git(copy: &Path, args: &[&str]) -> (bool, String) {
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let inside = std::fs::canonicalize(copy).is_ok_and(|path| path.starts_with(&temp));
+    assert!(inside, "{} is outside the temporary folder", copy.display());
+    let output = std::process::Command::new(common::git_executable())
+        .arg("-C")
+        .arg(copy)
+        .current_dir(copy)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CEILING_DIRECTORIES", temp.parent().unwrap_or(&temp))
+        .output()
+        .expect("run git");
+    (output.status.success(), String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n").trim().to_string())
+}
+
+fn git_update(copy: &Path, extra: &[&str]) -> (bool, String) {
+    let mut args = vec!["-c", "protocol.file.allow=always", "submodule", "update", "--recursive"];
+    args.extend_from_slice(extra);
+    try_git(copy, &args)
+}
+
+#[test]
+fn update_moves_a_populated_submodule_and_the_one_inside_it_as_git_does() {
+    let m = moved("sm_update_moves", true, |_| {});
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native();
+    git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the engine updates the submodule");
+    assert_twins(&m.oracle, &m.ours);
+    assert_eq!(
+        std::fs::read_to_string(m.ours.join("libs/lib/deep/inner/more/inner2.txt")).unwrap().trim(),
+        "more",
+        "the nested submodule moved too"
+    );
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/docs/new.txt")).unwrap().trim(), "new");
+    // HEAD's bytes and the reflog line are compared in `dump`; say what they are, so the check cannot pass on nothing
+    let head = std::fs::read(m.ours.join(".git/modules/libs/lib/HEAD")).unwrap();
+    assert_eq!(head.len(), 41, "a detached HEAD is a 40-digit id and a line end");
+    let log = std::fs::read_to_string(m.ours.join(".git/modules/libs/lib/logs/HEAD")).unwrap();
+    assert!(log.lines().last().unwrap().contains("\tcheckout: moving from "), "{log}");
+    drop(m.fixture);
+}
+
+/// The engine, with the places of Git for Windows (the hooks need its `sh`), and no system configuration file.
+fn native_with_shell() -> Git {
+    common::git_executable();
+    sgd_core::allow_unreviewed_submodule_writes(true);
+    let mut variables = vec![("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())];
+    for name in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Ok(value) = std::env::var(name) {
+            variables.push((name.to_string(), value));
+        }
+    }
+    common::native(variables)
+}
+
+/// Hooks in the submodule's own Git folder that write what they were called with, and (the reference transaction) what they
+/// read, into `hooklog` there.
+fn install_hook_log(git_dir: &Path) {
+    let log = text(&git_dir.join("hooklog"));
+    for hook in ["reference-transaction", "post-checkout", "post-index-change"] {
+        let cat = if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() };
+        let body = format!("#!/bin/sh\nprintf '%s %s\\n' '{hook}' \"$*\" >> '{log}'\n{cat}");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        std::fs::write(git_dir.join("hooks").join(hook), body).unwrap();
+    }
+}
+
+/// What the hooks logged, one entry per call with the lines it read. Git announces `prepared` for HEAD after the files and
+/// the index were written; this engine announces it before the first file, so that a hook that refuses leaves everything
+/// as it was (the one known move, on the owner's list: the event is put where Git has it, nothing else moves).
+fn hook_events(git_dir: &Path) -> Vec<String> {
+    let log = std::fs::read_to_string(git_dir.join("hooklog")).unwrap_or_default();
+    let mut events: Vec<String> = Vec::new();
+    for line in log.lines().map(str::trim) {
+        if line.starts_with("reference-transaction ") || line.starts_with("post-") {
+            events.push(line.to_string());
+        } else if let Some(last) = events.last_mut() {
+            last.push_str(&format!(" | {line}"));
+        }
+    }
+    // Git's checkout also announces and removes the pseudo reference AUTO_MERGE; the engine, which merges nothing, does not
+    events.retain(|event| !event.contains("AUTO_MERGE"));
+    common::in_git_order(events, "")
+}
+
+#[test]
+fn update_runs_the_hooks_of_the_move_as_git_does() {
+    common::require_git_at_least(2, 56); // the hook calls are those of Git 2.56 (`preparing` first)
+    let m = moved("sm_update_hooks", false, |_| {});
+    let modules = |copy: &Path| copy.join(".git/modules/libs/lib");
+    for copy in [&m.oracle, &m.ours] {
+        install_hook_log(&modules(copy));
+    }
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native_with_shell();
+    git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the engine updates the submodule");
+    let (oracle, ours) = (hook_events(&modules(&m.oracle)), hook_events(&modules(&m.ours)));
+    assert!(oracle.iter().any(|event| event.starts_with("post-checkout ")), "Git ran no post-checkout: {oracle:?}");
+    assert_eq!(oracle, ours, "the hooks differ");
+    drop(m.fixture);
+}
+
+#[test]
+fn update_with_a_dirty_file_the_move_would_replace_is_refused_as_git_refuses() {
+    let dirty = |copy: &Path| std::fs::write(copy.join("libs/lib/lib.txt"), "mine\n").unwrap();
+    let m = moved("sm_update_dirty", false, dirty);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(!worked);
+    let before = (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"]));
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .unwrap_err();
+    let ours = format!("{error:#}");
+    assert!(
+        ours.contains("Your local changes to the following files would be overwritten by checkout:\n\tlib.txt\n"),
+        "{ours}"
+    );
+    for line in ours.lines().filter(|line| !line.is_empty()) {
+        assert!(said.contains(line), "Git did not say `{line}`:\n{said}\nthe engine said\n{ours}");
+    }
+    assert_eq!(before, (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"])));
+    assert_twins(&m.oracle, &m.ours);
+    drop(m.fixture);
+}
+
+#[test]
+fn update_with_an_untracked_file_in_the_way_is_refused_as_git_refuses() {
+    let in_the_way = |copy: &Path| {
+        std::fs::create_dir_all(copy.join("libs/lib/docs")).unwrap();
+        std::fs::write(copy.join("libs/lib/docs/new.txt"), "mine\n").unwrap();
+    };
+    let m = moved("sm_update_untracked", false, in_the_way);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(!worked);
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .unwrap_err();
+    let ours = format!("{error:#}");
+    assert!(
+        ours.contains("untracked working tree files would be overwritten by checkout:\n\tdocs/new.txt\n"),
+        "{ours}"
+    );
+    for line in ours.lines().filter(|line| !line.is_empty()) {
+        assert!(said.contains(line), "Git did not say `{line}`:\n{said}\nthe engine said\n{ours}");
+    }
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/docs/new.txt")).unwrap(), "mine\n");
+    assert_twins(&m.oracle, &m.ours);
+    drop(m.fixture);
+}
+
+#[test]
+fn update_leaves_the_local_work_it_does_not_touch_and_moves_a_submodule_that_is_on_a_branch() {
+    let work = |copy: &Path| {
+        let library = copy.join("libs/lib");
+        run(&library, &["checkout", "--quiet", "-b", "local"]);
+        std::fs::write(library.join("loose.txt"), "untracked\n").unwrap();
+    };
+    let m = moved("sm_update_branch", false, work);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native();
+    git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the engine updates the submodule");
+    assert_twins(&m.oracle, &m.ours);
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/loose.txt")).unwrap(), "untracked\n");
+    assert_eq!(std::fs::read(m.ours.join(".git/modules/libs/lib/HEAD")).unwrap().len(), 41, "HEAD is detached");
+    drop(m.fixture);
+}
+
+#[test]
+fn update_remote_moves_a_submodule_to_the_tip_of_the_remote_branch_as_git_does() {
+    let m = moved("sm_update_remote", false, |_| {});
+    // the library gets a fourth commit that the superproject does not record
+    let lib = m.fixture.sandbox.path(&["lib"]);
+    m.fixture.sandbox.write(&lib, "lib.txt", "lib\nfourth\n");
+    m.fixture.sandbox.commit(&lib, "lib four");
+    let (worked, said) =
+        try_git(&m.oracle, &["-c", "protocol.file.allow=always", "submodule", "update", "--remote", "--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native();
+    git.check_out_latest_submodule(&location(&git, &m.ours), "libs/lib", None, &Cancel::new())
+        .expect("the engine updates the submodule to the latest commit");
+    assert_twins(&m.oracle, &m.ours);
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/lib.txt")).unwrap().trim(), "lib\nfourth");
+    drop(m.fixture);
+}
+
+// ---- the review of T7b2: S1 to S7 ------------------------------------------------------------------------------------
+
+/// A junction (Windows) or a symbolic link (elsewhere) at `link` that leads to the folder `target`.
+fn link_folder(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let plain = |path: &Path| PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(plain(link))
+            .arg(plain(target))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+}
+
+/// The library's own submodule is set to `update = rebase` and sits on a branch.
+fn nested_on_a_branch_that_rebases(copy: &Path) {
+    let library = copy.join("libs/lib");
+    run(&library, &["config", "submodule.deep/inner.update", "rebase"]);
+    run(&library.join("deep/inner"), &["checkout", "--quiet", "-b", "work"]);
+}
+
+/// S1: the superproject's new commit moves the library, whose new commit moves its own submodule, which is set to
+/// `update = rebase`. Git moves the library and rebases the nested submodule's branch (HEAD stays on `work`). The engine
+/// cannot rebase: it declines by name, and it does so before the library moved (what the nested submodule is recorded at
+/// is read from the tree the library moves to, not from its index, which says nothing yet), so nothing is half done.
+#[test]
+fn a_nested_submodule_that_would_be_rebased_is_declined_before_anything_moves() {
+    let m = moved("sm_s1_rebase", true, nested_on_a_branch_that_rebases);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let nested = |copy: &Path| copy.join("libs/lib/deep/inner");
+    assert_eq!(
+        run(&nested(&m.oracle), &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/work",
+        "Git rebases the branch and stays on it"
+    );
+    let state = |copy: &Path| {
+        (
+            files_of(copy),
+            run(&copy.join("libs/lib"), &["rev-parse", "HEAD"]),
+            run(&nested(copy), &["rev-parse", "HEAD", "work"]),
+            run(&nested(copy), &["symbolic-ref", "HEAD"]),
+        )
+    };
+    let before = state(&m.ours);
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect_err("the engine does not rebase");
+    let said = format!("{error:#}");
+    assert!(sgd_core::unsupported(&error).is_some() && said.contains("deep/inner"), "{said}");
+    assert_eq!(before, state(&m.ours), "something moved before the refusal");
+    drop(m.fixture);
+}
+
+/// The same setting where nothing has to move (the nested submodule is at the recorded commit already) is no reason to
+/// decline: Git does nothing for it, and so does the engine, whose result is Git's.
+#[test]
+fn a_rebasing_nested_submodule_that_is_at_its_recorded_commit_is_left_alone_as_git_leaves_it() {
+    let m = moved("sm_s1_at_recorded", false, nested_on_a_branch_that_rebases);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native();
+    git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the engine updates the library");
+    assert_twins(&m.oracle, &m.ours);
+    assert_eq!(
+        run(&m.ours.join("libs/lib/deep/inner"), &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/work",
+        "the nested submodule stays on its branch"
+    );
+    drop(m.fixture);
+}
+
+/// S2: a submodule that is refused does not stop the update. Git refuses `libs/lib` (a local change the move would
+/// replace), moves `libs/two`, and exits 1; the engine says the same and moves `libs/two` too.
+#[test]
+fn the_update_goes_on_past_a_submodule_it_refuses_as_git_does() {
+    let dirty = |copy: &Path| std::fs::write(copy.join("libs/lib/lib.txt"), "mine\n").unwrap();
+    let m = moved_with("sm_s2_goes_on", &Shape { two: true, ..Shape::default() }, dirty);
+    let (worked, said) = git_update(&m.oracle, &[]);
+    assert!(!worked, "Git refuses libs/lib: {said}");
+    let recorded = run(&m.ours, &["rev-parse", "HEAD:libs/two"]);
+    assert_eq!(
+        run(&m.oracle.join("libs/two"), &["rev-parse", "HEAD"]).trim(),
+        recorded.trim(),
+        "Git moved libs/two past the refused one"
+    );
+    let lib_before = run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"]);
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &[], None, &Cancel::new())
+        .expect_err("libs/lib is refused");
+    let ours = format!("{error:#}");
+    assert!(
+        ours.contains("Your local changes to the following files would be overwritten by checkout:\n\tlib.txt\n"),
+        "{ours}"
+    );
+    for line in ours.lines().filter(|line| !line.is_empty()) {
+        assert!(said.contains(line), "Git did not say `{line}`:\n{said}\nthe engine said\n{ours}");
+    }
+    assert_eq!(run(&m.ours.join("libs/two"), &["rev-parse", "HEAD"]).trim(), recorded.trim(), "libs/two was not moved");
+    assert_eq!(run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"]), lib_before, "the refused one moved");
+    assert_eq!(std::fs::read_to_string(m.ours.join("libs/lib/lib.txt")).unwrap(), "mine\n");
+    assert_eq!(
+        std::fs::read_to_string(m.oracle.join("libs/two/two.txt")).unwrap(),
+        std::fs::read_to_string(m.ours.join("libs/two/two.txt")).unwrap()
+    );
+    drop(m.fixture);
+}
+
+/// S3: a failed initialize of a library that has a submodule of its own takes back the nested submodule's empty folder as
+/// well, and the next initialize works (it used to stop at "destination path ... already exists and is not an empty
+/// directory").
+#[test]
+fn a_failed_initialize_of_a_library_with_a_submodule_of_its_own_takes_back_the_nested_folder() {
+    let fixture = fixture("sm_s3_nested_undo");
+    let ours = fixture.copy("ours");
+    let git = native();
+    let library = ours.join("libs/lib");
+    let entries = |path: &Path| std::fs::read_dir(path).map(|entries| entries.count()).unwrap_or(0);
+    assert_eq!(entries(&library), 0, "the folder of the submodule starts empty");
+    sgd_core::native_write::set_failpoint(Some(Box::new(|name| (name == "worktree:index").then_some(false))));
+    let outcome = git.initialize_submodules(&location(&git, &ours), &["libs/lib".to_string()], None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let error = outcome.expect_err("the checkout of the library failed at its index");
+    let said = format!("{error:#}");
+    assert!(!said.contains("left in place"), "something was left behind: {said}");
+    assert_eq!(entries(&library), 0, "the library's folder is not empty again: {said}");
+    git.initialize_submodules(&location(&git, &ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the next initialize works");
+    assert!(ours.join("libs/lib/deep/inner/inner.txt").is_file(), "the nested submodule is checked out");
+}
+
+/// S7: a panic (the process dying, here) in the first checkout of a new submodule is taken back like a failure; before, the
+/// repository stayed with its HEAD at the recorded commit and the next initialize found nothing to do.
+#[test]
+fn a_panic_in_the_first_checkout_of_a_new_submodule_is_taken_back_and_the_next_initialize_works() {
+    let fixture = fixture("sm_s7_panic");
+    let ours = fixture.copy("ours");
+    let git = native();
+    sgd_core::native_write::set_failpoint(Some(Box::new(|name| (name == "worktree:writes").then_some(true))));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        git.initialize_submodules(&location(&git, &ours), &["libs/lib".to_string()], None, &Cancel::new())
+    }));
+    sgd_core::native_write::set_failpoint(None);
+    let result = outcome.expect("the panic is an error of the call");
+    assert!(result.is_err(), "the checkout stopped");
+    assert!(!ours.join("libs/lib/.git").exists(), "the half-made submodule is still there");
+    git.initialize_submodules(&location(&git, &ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the next initialize works");
+    assert!(ours.join("libs/lib/lib.txt").is_file(), "the second initialize wrote nothing");
+    assert!(ours.join("libs/lib/deep/inner/inner.txt").is_file());
+}
+
+/// S5: a move to a commit with the same tree changes no file, but Git writes its index and runs `post-index-change`.
+#[test]
+fn a_move_to_a_commit_with_the_same_tree_runs_the_index_hook_as_git_does() {
+    common::require_git_at_least(2, 56); // the hook calls are those of Git 2.56 (`preparing` first)
+    let m = moved_with("sm_s5_same_tree", &Shape { same_tree: true, ..Shape::default() }, |_| {});
+    let modules = |copy: &Path| copy.join(".git/modules/libs/lib");
+    for copy in [&m.oracle, &m.ours] {
+        install_hook_log(&modules(copy));
+    }
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let git = native_with_shell();
+    git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect("the engine updates the submodule");
+    let (oracle, ours) = (hook_events(&modules(&m.oracle)), hook_events(&modules(&m.ours)));
+    assert!(oracle.iter().any(|event| event.starts_with("post-index-change")), "Git ran no index hook: {oracle:?}");
+    assert_eq!(oracle, ours, "the hooks differ");
+    drop(m.fixture);
+}
+
+/// S6: a hook that was told `prepared` is told `aborted` when the checkout dies after it (a panic at the move of HEAD).
+#[test]
+fn a_panic_after_prepared_tells_the_hook_aborted() {
+    let m = moved("sm_s6_panic", false, |_| {});
+    let modules = m.ours.join(".git/modules/libs/lib");
+    install_hook_log(&modules);
+    let git = native_with_shell();
+    sgd_core::native_write::set_failpoint(Some(Box::new(|name| (name == "submodule:head").then_some(true))));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+    }));
+    sgd_core::native_write::set_failpoint(None);
+    assert!(outcome.is_err(), "the panic went on");
+    let events = hook_events(&modules);
+    let transactions: Vec<&String> = events.iter().filter(|event| event.starts_with("reference-transaction")).collect();
+    assert_eq!(transactions.len(), 3, "{events:?}");
+    assert!(transactions[0].starts_with("reference-transaction preparing"), "{events:?}");
+    assert!(transactions[1].starts_with("reference-transaction prepared"), "{events:?}");
+    assert!(transactions[2].starts_with("reference-transaction aborted"), "{events:?}");
+    drop(m.fixture);
+}
+
+/// S4: a file the writer could not write (another program put a link in the way between the proof and the write) is no
+/// success: the update says which file is missing. Nothing is written through the link.
+#[test]
+fn a_file_the_update_could_not_write_is_named_and_nothing_is_written_through_a_link() {
+    let m = moved("sm_s4_notice", false, |_| {});
+    let outside = m.fixture.sandbox.path(&["outside"]);
+    std::fs::create_dir_all(&outside).unwrap();
+    let docs = m.ours.join("libs/lib/docs");
+    let (link, target) = (docs.clone(), outside.clone());
+    let mut made = false;
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+        if name == "worktree:writes" && !made {
+            made = true;
+            link_folder(&link, &target);
+        }
+        None
+    })));
+    let git = native();
+    let outcome =
+        git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let error = outcome.expect_err("a file is missing");
+    let said = format!("{error:#}");
+    assert!(said.contains("docs/new.txt") || said.contains("docs\\new.txt"), "{said}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "something was written through the link");
+    drop(m.fixture);
+}
+
+/// N4: a hook of the library that refuses `prepared` for the move of its HEAD stops the update with exit code 128, as
+/// Git's checkout dies there: `libs/two`, which comes after it, is not moved in either.
+#[test]
+fn a_hook_that_refuses_the_move_of_a_submodule_s_head_stops_the_update_with_128_as_git_does() {
+    common::require_git_at_least(2, 56);
+    let refuse = |copy: &Path| {
+        let hooks = copy.join(".git/modules/libs/lib/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("reference-transaction"), "#!/bin/sh\n[ \"$1\" = prepared ] && exit 1\nexit 0\n")
+            .unwrap();
+    };
+    let m = moved_with("sm_n4_hook_refuses", &Shape { two: true, ..Shape::default() }, refuse);
+    let (worked, said) = git_update(&m.oracle, &[]);
+    assert!(!worked, "Git: {said}");
+    let recorded = run(&m.ours, &["rev-parse", "HEAD:libs/two"]);
+    assert_ne!(
+        run(&m.oracle.join("libs/two"), &["rev-parse", "HEAD"]).trim(),
+        recorded.trim(),
+        "Git moved libs/two past the refused one"
+    );
+    let before = run(&m.ours.join("libs/two"), &["rev-parse", "HEAD"]);
+    let git = native_with_shell();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &[], None, &Cancel::new())
+        .expect_err("the hook refuses");
+    let code = error.downcast_ref::<sgd_core::GitError>().map(|git| git.exit_code);
+    assert_eq!(code, Some(128), "{error:#}");
+    assert!(sgd_core::native_write::hook_failed(&error).is_some(), "the hook is named: {error:#}");
+    assert_eq!(run(&m.ours.join("libs/two"), &["rev-parse", "HEAD"]), before, "libs/two was moved past the refusal");
+    drop(m.fixture);
+}
+
+/// N5: the library's new commit sets `update = rebase` for its own submodule, which has to move and is on a branch. Git
+/// rebases it. The engine reads the setting from the commit the library moves to, and declines before anything moves.
+#[test]
+fn an_update_setting_that_the_new_gitmodules_of_the_library_brings_is_declined_before_anything_moves() {
+    let on_a_branch = |copy: &Path| {
+        run(&copy.join("libs/lib/deep/inner"), &["checkout", "--quiet", "-b", "work"]);
+    };
+    let shape = Shape { advance_inner: true, rebase_in_modules: true, ..Shape::default() };
+    let m = moved_with("sm_n5_new_modules", &shape, on_a_branch);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(worked, "{said}");
+    let nested = |copy: &Path| copy.join("libs/lib/deep/inner");
+    let state = |copy: &Path| {
+        (
+            files_of(copy),
+            run(&copy.join("libs/lib"), &["rev-parse", "HEAD"]),
+            run(&nested(copy), &["rev-parse", "HEAD", "work"]),
+            run(&nested(copy), &["symbolic-ref", "HEAD"]),
+        )
+    };
+    let before = state(&m.ours);
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect_err("the engine does not rebase");
+    let said = format!("{error:#}");
+    assert!(sgd_core::unsupported(&error).is_some() && said.contains("deep/inner"), "{said}");
+    assert_eq!(before, state(&m.ours), "something moved before the refusal");
+    drop(m.fixture);
+}
+
+/// N6: the library's new commit is not fetched yet. What the library's submodule would be recorded at cannot be told, and
+/// the refusal says that, instead of claiming it is not at the recorded commit. Nothing moves.
+#[test]
+fn a_library_commit_that_is_not_fetched_yet_is_named_as_the_reason_for_declining() {
+    let shape = Shape { advance_inner: true, no_recurse: true, ..Shape::default() };
+    let m = moved_with("sm_n6_not_fetched", &shape, nested_on_a_branch_that_rebases);
+    let before = (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"]));
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect_err("the engine does not rebase");
+    let said = format!("{error:#}");
+    assert!(sgd_core::unsupported(&error).is_some() && said.contains("not fetched yet"), "{said}");
+    assert_eq!(before, (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"])));
+    drop(m.fixture);
+}
+
+/// N7: a refusal inside the library's own submodule names the path from the superproject and then says that the update
+/// could not recurse into the library, as Git does.
+#[test]
+fn a_nested_refusal_names_the_path_from_the_superproject_as_git_does() {
+    let dirty = |copy: &Path| std::fs::write(copy.join("libs/lib/deep/inner/inner.txt"), "mine\n").unwrap();
+    let shape = Shape { advance_inner: true, ..Shape::default() };
+    let m = moved_with("sm_n7_nested_path", &shape, dirty);
+    let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
+    assert!(!worked, "Git refuses: {said}");
+    let git = native();
+    let error = git
+        .check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new())
+        .expect_err("the nested submodule is refused");
+    let ours = format!("{error:#}");
+    assert!(ours.contains("submodule path 'libs/lib/deep/inner'"), "{ours}");
+    assert!(ours.contains("Failed to recurse into submodule path 'libs/lib'"), "{ours}");
+    for line in ours.lines().filter(|line| !line.is_empty()) {
+        assert!(said.contains(line), "Git did not say `{line}`:\n{said}\nthe engine said\n{ours}");
+    }
+    drop(m.fixture);
 }

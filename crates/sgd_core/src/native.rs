@@ -244,6 +244,14 @@ impl Git {
         Ok(locations.attributes_global.map(|file| file.with_file_name("ignore")))
     }
 
+    /// Puts libgit2's process-wide search paths in place for the built-in engine before any handle of this process reads
+    /// configuration through this instance: the first engine sets them, the same configuration again is fine, and another
+    /// configuration is refused by name (the paths are one for the whole process). A command Git has none to set here (its
+    /// alignment goes through `align_search_paths`).
+    pub(crate) fn activate_search_paths(&self) -> Result<(), Decline> {
+        if self.is_native() { self.config_context().activate() } else { Ok(()) }
+    }
+
     /// The built-in engine's: its configuration context names the files, or the variable that blocks the read.
     fn native_attribute_files(&self) -> Result<Vec<PathBuf>, Decline> {
         let context = self.config_context();
@@ -446,6 +454,7 @@ impl Native {
     /// Leases a handle for `directory` (a checkout or a Git directory). A handle is reused while the files whose
     /// contents libgit2 caches for the life of a handle are unchanged; idle handles older than 30 s are closed.
     pub(crate) fn open<'a>(&'a self, git: &Git, directory: &Path, location: &RepositoryLocation) -> Option<Lease<'a>> {
+        git.activate_search_paths().ok()?;
         let key = full_path(directory).to_string_lossy().trim_end_matches(['\\', '/']).to_string();
         let stamp = pool_stamp(git, location);
         {

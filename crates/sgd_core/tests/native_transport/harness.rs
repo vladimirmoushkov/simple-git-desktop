@@ -35,6 +35,9 @@ pub const PASSWORD: &str = "s3cret-for-tests";
 pub struct Init {
     pub root: PathBuf,
     pub git: PathBuf,
+    /// The Git that serves the fixtures' smart HTTP (`git http-backend`): the oracle, unless that install has none (a
+    /// MinGit has no `git-http-backend`), then the full Git of the machine, or `SIMPLE_GIT_DESKTOP_TEST_SERVER_GIT`.
+    pub server_git: PathBuf,
     pub ssh_keygen: PathBuf,
     pub ssh: Option<PathBuf>,
     pub python: String,
@@ -133,6 +136,16 @@ impl Drop for Server {
     }
 }
 
+/// A proxy of its own (`proxy_server.py` with `--auth basic:USER:PASSWORD` or `--auth negotiate`), which ends with the
+/// returned value or with this test binary.
+pub fn proxy(name: &str, extra: &[&str]) -> Server {
+    let init = init();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("proxy_server.py");
+    let root = init.root.join("proxies").join(name);
+    remove_all(&root);
+    start_proxy_with(&init.python, &script, &root, extra)
+}
+
 /// Starts a one-purpose server of `fixture_server.py` (`--mode negotiate|basic|redirect|silent|certswap|hang`), which
 /// ends with the returned value or with this test binary.
 pub fn fixture(name: &str, args: &[&str]) -> Server {
@@ -151,7 +164,7 @@ pub fn backend(name: &str, extra: &[&str]) -> Server {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("http_backend_server.py");
     let root = init.root.join("backends").join(name);
     remove_all(&root);
-    let git_text = init.git.to_str().unwrap().to_string();
+    let git_text = init.server_git.to_str().unwrap().to_string();
     let mut args = vec!["--git", git_text.as_str()];
     args.extend_from_slice(extra);
     start(&init.python, &script, &root, &args)
@@ -268,7 +281,8 @@ pub fn init() -> &'static Init {
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport");
         let http_script = scripts.join("http_backend_server.py");
         let ssh_script = scripts.join("ssh_server.py");
-        let git_text = git.to_str().unwrap().to_string();
+        let server_git = server_git_for(&git);
+        let git_text = server_git.to_str().unwrap().to_string();
         let authorized = [format!("{}.pub", keys.ed25519.display()), format!("{}.pub", keys.encrypted.display())];
 
         let http = start(&python, &http_script, &root.join("http"), &["--git", &git_text]);
@@ -371,6 +385,7 @@ pub fn init() -> &'static Init {
         Init {
             root,
             git,
+            server_git,
             ssh_keygen,
             ssh,
             python,
@@ -526,10 +541,15 @@ fn start(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
 
 /// The proxy script takes no `--root`: only `--log` and the names it maps to loopback.
 fn start_proxy(python: &str, script: &Path, root: &Path) -> Server {
+    start_proxy_with(python, script, root, &[])
+}
+
+/// A proxy of its own for one test (`--auth basic:USER:PASSWORD` or `--auth negotiate`), in a folder of the test's.
+pub fn start_proxy_with(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
     fs::create_dir_all(root).unwrap();
     let log = root.join("requests.log");
     let mut command = Command::new(python);
-    command.arg("-I").arg(script).arg("--log").arg(&log).args(["--map-host", "git.example.test"]);
+    command.arg("-I").arg(script).arg("--log").arg(&log).args(["--map-host", "git.example.test"]).args(extra);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -600,6 +620,11 @@ pub fn pageant_is_running() -> bool {
 /// reach the owner's agent, and if the pipe cannot be made the default pipe would be the owner's.
 #[cfg(windows)]
 pub fn start_agent(keys: &[&Path], passphrase: Option<&str>) -> Option<Agent> {
+    start_agent_with(keys, passphrase, &[])
+}
+
+/// `start_agent` with more arguments for the agent script (`--fail-list`).
+pub fn start_agent_with(keys: &[&Path], passphrase: Option<&str>, more: &[&str]) -> Option<Agent> {
     if pageant_is_running() {
         println!("SKIPPED: a Pageant window exists, and libssh2 would ask it before the test agent");
         return None;
@@ -616,6 +641,7 @@ pub fn start_agent(keys: &[&Path], passphrase: Option<&str>) -> Option<Agent> {
     if let Some(passphrase) = passphrase {
         command.args(["--passphrase", passphrase]);
     }
+    command.args(more);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     {
         use std::os::windows::process::CommandExt;
@@ -636,9 +662,31 @@ pub fn start_agent(keys: &[&Path], passphrase: Option<&str>) -> Option<Agent> {
 
 // ---- oracle Git ---------------------------------------------------------------------------------------------------
 
+/// The oracle Git for `dir`, which must be inside the harness's own temporary folder: `git -C <dir>`, the current folder
+/// is `dir` as well, and `GIT_CEILING_DIRECTORIES` keeps Git from finding a repository above the temporary folder. A
+/// folder anywhere else stops the test before Git starts (lane rules, "Git commands in scripts").
+pub fn oracle_command(dir: &Path) -> Command {
+    let init = init();
+    let inside = |path: &Path| {
+        let lower = |p: &Path| p.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_ascii_lowercase();
+        let (path, root) = (
+            lower(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())),
+            lower(&std::fs::canonicalize(&init.root).unwrap_or_else(|_| init.root.clone())),
+        );
+        path == root || path.starts_with(&format!("{root}/"))
+    };
+    assert!(dir.is_absolute() && inside(dir), "refusing to run Git outside the harness folder: {}", dir.display());
+    let mut command = Command::new(&init.git);
+    command.arg("-C").arg(dir).current_dir(dir);
+    if let Some(parent) = init.root.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    command
+}
+
 /// Runs the harness's Git (the oracle) and returns its output; panics on failure.
 pub fn run_git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new(&init().git).current_dir(dir).args(args).output().expect("run git");
+    let output = oracle_command(dir).args(args).output().expect("run git");
     assert!(
         output.status.success(),
         "git {args:?} failed ({}) in {}: stderr {:?} stdout {:?}",
@@ -652,7 +700,7 @@ pub fn run_git(dir: &Path, args: &[&str]) -> String {
 
 /// Like `run_git` but returns the exit status and the combined output.
 pub fn try_git(dir: &Path, args: &[&str]) -> (bool, String) {
-    let output = Command::new(&init().git).current_dir(dir).args(args).output().expect("run git");
+    let output = oracle_command(dir).args(args).output().expect("run git");
     let mut text = String::from_utf8_lossy(&output.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.success(), text.trim().to_string())
@@ -828,4 +876,33 @@ mod job {
         assert!(ok != 0, "QueryInformationJobObject failed");
         info.total_processes
     }
+}
+
+/// The Git whose `http-backend` serves the fixtures: `SIMPLE_GIT_DESKTOP_TEST_SERVER_GIT`, else `oracle` when its install
+/// has `git-http-backend`, else the full Git for Windows of the machine (a MinGit, which CI's newest Git can be here, has
+/// no `git-http-backend`). The server only speaks the protocol; the oracle's own behaviour is what the twins compare.
+fn server_git_for(oracle: &Path) -> PathBuf {
+    if let Some(named) = std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_SERVER_GIT").filter(|v| !v.is_empty()) {
+        return PathBuf::from(named);
+    }
+    let has_backend = |git: &Path| {
+        Command::new(git)
+            .arg("--exec-path")
+            .output()
+            .ok()
+            .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+            .is_some_and(|dir| dir.join("git-http-backend.exe").is_file() || dir.join("git-http-backend").is_file())
+    };
+    if has_backend(oracle) {
+        return oracle.to_path_buf();
+    }
+    for variable in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(root) = std::env::var_os(variable) {
+            let candidate = PathBuf::from(root).join("Git").join("cmd").join("git.exe");
+            if candidate.is_file() && has_backend(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    oracle.to_path_buf()
 }

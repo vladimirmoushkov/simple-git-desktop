@@ -47,10 +47,12 @@ mod network_clone_files;
 mod network_conn;
 mod network_error;
 mod network_native;
+mod network_packed;
 mod network_policy;
-mod network_stage;
+mod network_pull;
 mod network_refs;
 mod network_ssh;
+mod network_stage;
 pub mod operations;
 mod parse;
 mod patchformat;
@@ -69,6 +71,7 @@ mod startup;
 mod stash;
 mod state;
 mod submodule_add;
+mod submodule_checkout;
 mod submodule_clone;
 mod submodule_config;
 mod submodule_details;
@@ -105,6 +108,8 @@ pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
     SystemCredentialStore, normalize_origin, origin_of,
 };
+#[doc(hidden)]
+pub use network_clone_files::set_clone_worker_panic_for_tests;
 pub use network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,
     TimedOut, UnknownHostKey, UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase,
@@ -119,7 +124,6 @@ pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, Speed
 pub use startup::{StartupRead, StartupResult, start_read};
 pub use stash::STASH_LIST_CHANGED;
 pub use submodule_details::parse_declarations;
-#[doc(hidden)]
 pub use submodule_update::allow_unreviewed_submodule_writes;
 pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
 pub use sync_commits::SYNC_COMMIT_LIMIT;

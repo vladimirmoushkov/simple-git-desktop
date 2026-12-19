@@ -2,6 +2,8 @@
 //! (`fetch.c` of Git: `get_ref_map`, `update_local_ref`, `prune_refs`), and the one atomic transaction that applies
 //! them. libgit2 only downloads the objects; this is the part that decides what the references become.
 
+use crate::cancel::Cancel;
+use crate::native_write::hooks::{HookSet, Strength};
 use anyhow::Result;
 use git2::{Oid, Repository, Signature};
 use std::collections::HashSet;
@@ -128,6 +130,9 @@ pub(crate) struct Update {
 pub(crate) struct Fetched {
     pub source: String,
     pub oid: Oid,
+    /// The local reference this entry updates (None: it only goes to FETCH_HEAD, as a reference nothing follows). Git writes
+    /// FETCH_HEAD and updates the references entry by entry, so an entry names the write that belongs to it.
+    pub local: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -159,11 +164,10 @@ pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::r
     let left_out = |name: &str| negatives.iter().any(|spec| spec.excludes(name));
     let mut plan = Plan::default();
     let mut seen_local = HashSet::new();
-    let mut seen_source = HashSet::new();
-    let mut add_fetched = |plan: &mut Plan, head: &RemoteRef| {
-        if seen_source.insert(head.name.clone()) {
-            plan.fetched.push(Fetched { source: head.name.clone(), oid: head.oid });
-        }
+    // one entry per refspec that asks for the reference, as Git's reference map has: FETCH_HEAD holds a reference once for
+    // each refspec that matches it (the later ones as `not-for-merge`)
+    let add_fetched = |plan: &mut Plan, head: &RemoteRef, local: Option<String>| {
+        plan.fetched.push(Fetched { source: head.name.clone(), oid: head.oid, local });
     };
     for spec in specs.iter().filter(|spec| !spec.negative) {
         let mut matched = false;
@@ -172,7 +176,7 @@ pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::r
                 continue;
             }
             matched = true;
-            add_fetched(&mut plan, head);
+            add_fetched(&mut plan, head, spec.local_name(&head.name));
             if let Some(local) = spec.local_name(&head.name)
                 && seen_local.insert(local.clone())
             {
@@ -186,7 +190,7 @@ pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::r
     if tags == TagMode::All {
         for head in &visible {
             if head.name.starts_with("refs/tags/") && !left_out(&head.name) {
-                add_fetched(&mut plan, head);
+                add_fetched(&mut plan, head, Some(head.name.clone()));
                 if seen_local.insert(head.name.clone()) {
                     plan.updates.push(Update {
                         local: head.name.clone(),
@@ -269,8 +273,9 @@ pub(crate) fn classify(repo: &Repository, update: &Update, old: Option<Oid>) -> 
     if update.force { Ok(Change::Forced) } else { Err(Refusal::NonFastForward) }
 }
 
-/// The reflog text Git writes for a fetch.
-pub(crate) fn reflog_message(remote: &str, local: &str, change: Change) -> String {
+/// The reflog text Git writes for a fetch. `label` is "fetch <remote>", or the `GIT_REFLOG_ACTION` of the command that
+/// fetches ("pull --ff-only --no-rebase").
+pub(crate) fn reflog_message(label: &str, local: &str, change: Change) -> String {
     let what = match change {
         Change::FastForward => "fast-forward",
         Change::Forced => "forced-update",
@@ -278,66 +283,271 @@ pub(crate) fn reflog_message(remote: &str, local: &str, change: Change) -> Strin
         _ if local.starts_with("refs/heads/") || local.starts_with("refs/remotes/") => "storing head",
         _ => "storing ref",
     };
-    format!("fetch {remote}: {what}")
+    format!("{label}: {what}")
 }
 
-/// Sets and deletes references in one transaction: all of them, or none. Returns the changes made.
+/// Who a reflog entry is written by, as Git chooses it when it writes one (not strictly: no name is not an error):
+/// `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, then `user.name` and `user.email`, then `EMAIL` for the address, then
+/// the account the program runs as.
+pub(crate) fn committer(repo: &Repository) -> std::result::Result<Signature<'static>, git2::Error> {
+    let config = repo.config().ok();
+    let from_config = |key: &str| config.as_ref().and_then(|config| config.get_string(key).ok());
+    let (name, email) = choose_ident(
+        &|name| std::env::var(name).ok(),
+        from_config("user.name"),
+        from_config("user.email"),
+        account_ident,
+    );
+    Signature::now(&name, &email)
+}
+
+/// The rule of `committer`, with its inputs given: `env` reads a variable, `account` gives the name and address of the
+/// account the program runs as (read only when nothing else says).
+fn choose_ident(
+    env: &dyn Fn(&str) -> Option<String>,
+    config_name: Option<String>,
+    config_email: Option<String>,
+    account: fn() -> (String, String),
+) -> (String, String) {
+    let set = |value: Option<String>| value.filter(|text| !text.trim().is_empty());
+    let name = set(env("GIT_COMMITTER_NAME")).or(set(config_name));
+    let email = set(env("GIT_COMMITTER_EMAIL")).or(set(config_email)).or(set(env("EMAIL")));
+    match (name, email) {
+        (Some(name), Some(email)) => (name, email),
+        (name, email) => {
+            let (account_name, account_email) = account();
+            (name.unwrap_or(account_name), email.unwrap_or(account_email))
+        }
+    }
+}
+
+/// What Git for Windows uses with nothing configured: the display name of the account and its user principal name, and
+/// otherwise the user name and `user@host`. (Elsewhere: the login name, and `user@host`; not compiled or run here.)
+fn account_ident() -> (String, String) {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "localhost".to_string());
+    let host = if host.contains('.') { host } else { format!("{host}.(none)") };
+    #[cfg(windows)]
+    {
+        let display = windows_account_name(3).unwrap_or_else(|| user.clone());
+        let email = windows_account_name(8).unwrap_or_else(|| format!("{user}@{host}"));
+        (display, email)
+    }
+    #[cfg(not(windows))]
+    {
+        let email = format!("{user}@{host}");
+        (user, email)
+    }
+}
+
+/// `GetUserNameExW`: format 3 is the display name, 8 the user principal name.
+#[cfg(windows)]
+fn windows_account_name(format: i32) -> Option<String> {
+    #[link(name = "secur32")]
+    unsafe extern "system" {
+        fn GetUserNameExW(format: i32, buffer: *mut u16, size: *mut u32) -> u8;
+    }
+    let mut size: u32 = 512;
+    let mut buffer = vec![0u16; size as usize];
+    // SAFETY: `buffer` holds `size` UTF-16 units and the call writes at most that many, setting `size` to the count.
+    let found = unsafe { GetUserNameExW(format, buffer.as_mut_ptr(), &mut size) };
+    (found != 0).then(|| String::from_utf16_lossy(&buffer[..size as usize])).filter(|text| !text.trim().is_empty())
+}
+
+/// The reflogs of a clone, as Git writes them: one entry, `message`, for each of `names` (HEAD, the branch, and
+/// `refs/remotes/origin/HEAD`), and none for the remote branches and the tags the clone's fetch made (its own, written
+/// while it ran, are dropped).
+pub(crate) fn write_clone_logs(
+    repo: &Repository,
+    message: &str,
+    oid: Oid,
+    names: &[String],
+) -> std::result::Result<(), git2::Error> {
+    let logs = repo.path().join("logs");
+    if logs.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(&logs).map_err(|error| git2::Error::from_str(&error.to_string()))?;
+    }
+    let who = committer(repo)?;
+    for name in names {
+        let mut log = repo.reflog(name)?;
+        log.append(oid, &who, Some(message))?;
+        log.write()?;
+    }
+    Ok(())
+}
+
+/// What `apply` did.
+pub(crate) struct Applied {
+    /// References that could not be kept on this system: a loose file of the same name in another capitalisation is in
+    /// the way (`Main` beside `main`). They are named to the person, never dropped silently.
+    pub unkept: Vec<String>,
+    /// A plain fetch writes what it can and then fails for the references it refused (a branch that is not a
+    /// fast-forward): the error to return after FETCH_HEAD is written.
+    pub rejected: Option<anyhow::Error>,
+}
+
+/// Sets and deletes references: all of them, or none (but see `unkept`). References whose names are no file names here, or
+/// that differ only in capitals from another one where the files do not, are written to `packed-refs` as Git's clone
+/// writes them (see `network_packed`); the others go through one libgit2 transaction.
 pub(crate) fn apply(
     repo: &Repository,
-    remote: &str,
+    label: &str,
     updates: &[Update],
     deletes: &[String],
-) -> Result<Vec<(String, Change)>> {
+    partial: bool,
+) -> Result<Applied> {
+    use crate::network_packed as packed;
+    let common = repo.commondir().to_path_buf();
+    let folds = packed::ignores_case(repo);
+    // The names there are, by their folded form: what a new name could be confused with.
+    let mut known: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
+    if folds {
+        let mut note = |name: &str| {
+            known.entry(name.to_lowercase()).or_default().insert(name.to_string());
+        };
+        for update in updates {
+            note(&update.local);
+        }
+        if let Ok(references) = repo.references() {
+            for reference in references.flatten() {
+                if let Ok(name) = reference.name() {
+                    note(name);
+                }
+            }
+        }
+        let text = std::fs::read(common.join("packed-refs")).unwrap_or_default();
+        for line in String::from_utf8_lossy(&text).lines() {
+            if let Some((_, name)) = line.split_once(' ')
+                && !line.starts_with(['#', '^'])
+            {
+                note(name);
+            }
+        }
+    }
+    let confusable = |name: &str| folds && known.get(&name.to_lowercase()).is_some_and(|names| names.len() > 1);
+    let mut unkept: Vec<String> = Vec::new();
+    let mut by_libgit2: Vec<&Update> = Vec::new();
+    let mut by_file: Vec<&Update> = Vec::new();
+    for update in updates {
+        if packed::is_not_a_file_name(&update.local) {
+            // no file can have this name (and `aux` would reach a device): no look at the file system
+            by_file.push(update);
+        } else if !confusable(&update.local) {
+            by_libgit2.push(update);
+        } else {
+            match packed::loose_file(&common, &update.local) {
+                // its own loose file: libgit2 writes it (and the other capitalisation goes to `packed-refs`)
+                Some(true) => by_libgit2.push(update),
+                // the file of another capitalisation answers for this name: it cannot be kept here
+                Some(false) => unkept.push(update.local.clone()),
+                None => by_file.push(update),
+            }
+        }
+    }
+    let (delete_by_file, delete_by_libgit2): (Vec<&String>, Vec<&String>) = deletes.iter().partition(|name| {
+        packed::is_not_a_file_name(name) || (confusable(name) && packed::loose_file(&common, name) != Some(true))
+    });
     let mut transaction = repo.transaction().map_err(lock_error)?;
-    for name in deletes {
+    for name in &delete_by_libgit2 {
         transaction.lock_ref(name).map_err(lock_error)?;
     }
-    for update in updates {
+    for update in &by_libgit2 {
         transaction.lock_ref(&update.local).map_err(lock_error)?;
     }
-    let signature = repo
-        .signature()
-        .or_else(|_| Signature::now("Simple Git Desktop", "noreply@localhost"))
-        .map_err(|error| crate::process::git_error(format!("fatal: {}", error.message()), 128))?;
+    let signature =
+        committer(repo).map_err(|error| crate::process::git_error(format!("fatal: {}", error.message()), 128))?;
     // Decided under the locks: what each reference is now.
-    let mut changes = Vec::new();
     let mut refused = Vec::new();
     let mut writes = Vec::new();
     for update in updates {
-        let old = repo.refname_to_id(&update.local).ok();
+        if unkept.contains(&update.local) {
+            continue;
+        }
+        let old = if by_file.contains(&update) {
+            packed::read_packed(&common, &update.local)
+        } else {
+            repo.refname_to_id(&update.local).ok()
+        };
         match classify(repo, update, old) {
-            Ok(Change::Unchanged) => changes.push((update.local.clone(), Change::Unchanged)),
-            Ok(change) => {
-                writes.push((update, change));
-                changes.push((update.local.clone(), change));
-            }
+            Ok(Change::Unchanged) => {}
+            Ok(change) => writes.push((update, change)),
             Err(reason) => refused.push((update, reason)),
         }
     }
+    // a plain fetch writes the others and then fails for these (`partial`); an atomic one writes nothing
+    let mut rejected_error = None;
     if !refused.is_empty() {
-        let mut text = String::new();
-        for (update, reason) in &refused {
-            let why = match reason {
-                Refusal::NonFastForward => "non-fast-forward",
-                Refusal::ClobbersTag => "would clobber existing tag",
-            };
-            text.push_str(&format!(" ! [rejected]        {} -> {} ({why})\n", update.source, update.local));
+        if !partial {
+            return Err(rejected(&refused));
         }
-        text.push_str("error: some local refs could not be updated; try running\n 'git remote prune' to remove any old, conflicting branches");
-        return Err(crate::process::git_error(text, 1));
+        rejected_error = Some(rejected(&refused));
     }
-    for name in deletes {
+    let rejected = rejected_error;
+    for name in &delete_by_libgit2 {
         transaction.remove(name).map_err(lock_error)?;
     }
+    let mut file_sets: Vec<(String, Oid)> = Vec::new();
     for (update, change) in &writes {
-        let message = reflog_message(remote, &update.local, *change);
+        if by_file.contains(update) {
+            file_sets.push((update.local.clone(), update.oid));
+            continue;
+        }
+        let message = reflog_message(label, &update.local, *change);
         transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
     }
     transaction.commit().map_err(lock_error)?;
-    for name in deletes {
-        changes.push((name.clone(), Change::Forced));
+    let file_removes: Vec<String> = delete_by_file.iter().map(|name| (*name).clone()).collect();
+    if let Err(error) = packed::update(repo, &file_sets, &file_removes) {
+        // libgit2's transaction is committed already: say what is done and what is not, so the next fetch is understood
+        let done: Vec<&str> = writes
+            .iter()
+            .filter(|(update, _)| !by_file.contains(update))
+            .map(|(update, _)| update.local.as_str())
+            .chain(delete_by_libgit2.iter().map(|name| name.as_str()))
+            .collect();
+        let left: Vec<&str> =
+            file_sets.iter().map(|(name, _)| name.as_str()).chain(file_removes.iter().map(String::as_str)).collect();
+        let list = |names: &[&str]| match names.len() {
+            0 => "none".to_string(),
+            1..=8 => names.join(", "),
+            count => format!("{}, and {} more", names[..8].join(", "), count - 8),
+        };
+        return Err(crate::process::git_error(
+            format!(
+                "{error:#}\nThe references already written: {}.\nThe references not written (their names cannot be files on this \
+                 system, so they are kept in packed-refs): {}.\nFetch again to finish.",
+                list(&done),
+                list(&left)
+            ),
+            1,
+        ));
     }
-    Ok(changes)
+    Ok(Applied { unkept, rejected })
+}
+
+/// What Git says when some references are not updated.
+fn rejected(refused: &[(&Update, Refusal)]) -> anyhow::Error {
+    let mut text = String::new();
+    for (update, reason) in refused {
+        let why = match reason {
+            Refusal::NonFastForward => "non-fast-forward",
+            Refusal::ClobbersTag => "would clobber existing tag",
+        };
+        text.push_str(&format!(" ! [rejected]        {} -> {} ({why})\n", update.source, update.local));
+    }
+    text.push_str(
+        "error: some local refs could not be updated; try running\n 'git remote prune' to remove any old, conflicting branches",
+    );
+    crate::process::git_error(text, 1)
 }
 
 fn lock_error(error: git2::Error) -> anyhow::Error {
@@ -348,6 +558,350 @@ fn lock_error(error: git2::Error) -> anyhow::Error {
         ),
         1,
     )
+}
+
+// ---- with a reference-transaction hook ------------------------------------------------------------------------------
+
+/// A fetch that ended before every reference was written: the error, and how many FETCH_HEAD entries (in the order of
+/// `fetched_order`) Git has written by then. Git writes an entry just before it updates that entry's reference.
+pub(crate) struct Stopped {
+    pub error: anyhow::Error,
+    pub entries_written: usize,
+}
+
+const ZERO: &str = "0000000000000000000000000000000000000000";
+
+/// One `reference-transaction` call for a line, `state` being prepared, committed or aborted.
+/// The one place the fetch announces a state to the `reference-transaction` hook (the pull's and the submodules' calls
+/// go through it as well), so that a shared announcer can replace it.
+pub(crate) fn announce_bytes(
+    hooks: &mut HookSet,
+    state: &str,
+    lines: &[u8],
+    strength: Strength,
+    cancel: &Cancel,
+) -> Result<()> {
+    hooks.run("reference-transaction", &[state.to_string()], Some(lines), &[], strength, cancel).map(|_| ())
+}
+
+pub(crate) fn announce(
+    hooks: &mut HookSet,
+    state: &str,
+    lines: &str,
+    strength: Strength,
+    cancel: &Cancel,
+) -> Result<()> {
+    announce_bytes(hooks, state, lines.as_bytes(), strength, cancel)
+}
+
+/// How the references of one fetch are announced to the hook and written, by the command it stands for (Git 2.56).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Batching {
+    /// `git fetch` (what a pull runs): the pruned references are a transaction of their own, then the updated ones are
+    /// one; a reference that is refused (not a fast-forward) is left out, the others are written, and the fetch fails
+    /// after FETCH_HEAD is written.
+    Plain,
+    /// `git fetch --atomic` (the Fetch): the pruned and the updated references are one transaction; a refusal of a
+    /// reference or of a hook writes nothing and leaves FETCH_HEAD empty.
+    Atomic,
+}
+
+fn update_line(old: Option<Oid>, update: &Update) -> String {
+    format!("{} {} {}\n", old.map(|id| id.to_string()).unwrap_or_else(|| ZERO.to_string()), update.oid, update.local)
+}
+
+/// The writes in the order Git makes them: one for each FETCH_HEAD entry that has a local reference (`fetched_order`: the
+/// local name of each entry, in the order of the entries); a write no entry names comes last.
+fn write_order(writes: &[(&Update, Change, Option<Oid>)], fetched_order: &[Option<&str>]) -> Vec<usize> {
+    let mut done = vec![false; writes.len()];
+    let mut order = Vec::new();
+    for local in fetched_order.iter().flatten() {
+        if let Some(index) = (0..writes.len()).find(|&index| !done[index] && writes[index].0.local == *local) {
+            done[index] = true;
+            order.push(index);
+        }
+    }
+    order.extend((0..writes.len()).filter(|&index| !done[index]));
+    order
+}
+
+/// One call that can refuse (`preparing`, `prepared`): a refusal is followed by the `aborted` calls of `then`, in order.
+fn gate(
+    hooks: &mut HookSet,
+    state: &str,
+    lines: &str,
+    then: &[&str],
+    cancel: &Cancel,
+) -> std::result::Result<(), anyhow::Error> {
+    announce(hooks, state, lines, Strength::Aborts, cancel).inspect_err(|_| {
+        for aborted in then {
+            let _ = announce(hooks, "aborted", aborted, Strength::Reports, &Cancel::new());
+        }
+    })
+}
+
+fn free(hooks: &mut HookSet, state: &str, lines: &str) {
+    let _ = announce(hooks, state, lines, Strength::Reports, &Cancel::new());
+}
+
+/// A fetch with an active `reference-transaction` hook, as Git 2.56 runs it (see [`Batching`]). Every transaction is
+/// `preparing`, `prepared`, the write, `committed`; a hook that exits non-zero on `preparing` or `prepared` stops the
+/// fetch, with `aborted` after it. A pruned reference that is in `packed-refs` makes Git run the transaction of that
+/// file inside the first (each call comes twice); with only loose references Git's inner one ends at once with `aborted`.
+/// A fetch with nothing to write announces one transaction with no reference. A reference that is already up to date is
+/// not announced. Names that cannot be files here are declined by name, before anything is written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_with_hooks(
+    repo: &Repository,
+    label: &str,
+    updates: &[Update],
+    deletes: &[String],
+    fetched_order: &[Option<&str>],
+    batching: Batching,
+    hooks: &mut HookSet,
+    cancel: &Cancel,
+) -> std::result::Result<Applied, Stopped> {
+    use crate::network_packed as packed;
+    let all_entries = fetched_order.len();
+    let stop = |error: anyhow::Error, entries_written: usize| Stopped { error, entries_written };
+    let common = repo.commondir().to_path_buf();
+    let folds = packed::ignores_case(repo);
+    let mut names: Vec<&str> = updates.iter().map(|update| update.local.as_str()).collect();
+    names.extend(deletes.iter().map(String::as_str));
+    if let Some(name) = names.iter().find(|name| packed::is_not_a_file_name(name)) {
+        return Err(stop(
+            crate::process::unsupported_error(
+                "fetch",
+                format!(
+                    "the reference {name} cannot be a file name on this system, and a reference-transaction hook is active, \
+                     which Git's announcement of such a reference this engine does not reproduce; nothing was changed"
+                ),
+            ),
+            0,
+        ));
+    }
+    if folds {
+        let mut seen: std::collections::HashMap<String, String> = Default::default();
+        let mut note = |name: &str| -> bool {
+            match seen.insert(name.to_lowercase(), name.to_string()) {
+                Some(other) => other != name,
+                None => false,
+            }
+        };
+        let mut clash = names.iter().any(|name| note(name));
+        if !clash && let Ok(references) = repo.references() {
+            clash = references.flatten().any(|reference| {
+                reference
+                    .name()
+                    .is_ok_and(|name| names.iter().any(|ours| ours.eq_ignore_ascii_case(name) && *ours != name))
+            });
+        }
+        if clash {
+            return Err(stop(
+                crate::process::unsupported_error(
+                    "fetch",
+                    "two references differ only in capitals and a reference-transaction hook is active, which this engine \
+                     does not announce as Git does; nothing was changed",
+                ),
+                0,
+            ));
+        }
+    }
+    let signature = committer(repo)
+        .map_err(|error| stop(crate::process::git_error(format!("fatal: {}", error.message()), 128), 0))?;
+    // what each reference is now, and what would change
+    let mut refused = Vec::new();
+    let mut writes: Vec<(&Update, Change, Option<Oid>)> = Vec::new();
+    for update in updates {
+        let old = repo.refname_to_id(&update.local).ok();
+        match classify(repo, update, old) {
+            Ok(Change::Unchanged) => {}
+            Ok(change) => writes.push((update, change, old)),
+            Err(reason) => refused.push((update, reason)),
+        }
+    }
+    let order = write_order(&writes, fetched_order);
+    let mut sorted_deletes: Vec<String> = deletes.to_vec();
+    sorted_deletes.sort();
+    let deletes = &sorted_deletes[..];
+    let del: String = deletes.iter().map(|name| format!("{ZERO} {ZERO} {name}\n")).collect();
+    let upd: String = order.iter().map(|&index| update_line(writes[index].2, writes[index].0)).collect();
+    let any_packed = deletes.iter().any(|name| packed::read_packed(&common, name).is_some());
+    let has_deletes = !deletes.is_empty();
+    // `FETCH_HEAD`: an atomic fetch that stops has written none of it, a plain one has all (but when the prune stops it)
+    let kept = if batching == Batching::Atomic { 0 } else { all_entries };
+    let remove = |repo: &Repository| -> std::result::Result<(), anyhow::Error> {
+        let mut transaction = repo.transaction().map_err(lock_error)?;
+        for name in deletes {
+            transaction.lock_ref(name).map_err(lock_error)?;
+        }
+        for name in deletes {
+            transaction.remove(name).map_err(lock_error)?;
+        }
+        transaction.commit().map_err(lock_error)
+    };
+    let write = |repo: &Repository, with_deletes: bool| -> std::result::Result<(), anyhow::Error> {
+        let mut transaction = repo.transaction().map_err(lock_error)?;
+        if with_deletes {
+            for name in deletes {
+                transaction.lock_ref(name).map_err(lock_error)?;
+            }
+        }
+        for &index in &order {
+            transaction.lock_ref(&writes[index].0.local).map_err(lock_error)?;
+        }
+        if with_deletes {
+            for name in deletes {
+                transaction.remove(name).map_err(lock_error)?;
+            }
+        }
+        for &index in &order {
+            let (update, change, _) = &writes[index];
+            let message = reflog_message(label, &update.local, *change);
+            transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
+        }
+        transaction.commit().map_err(lock_error)
+    };
+    let mut rejected_error = None;
+    match batching {
+        Batching::Atomic => {
+            let all = format!("{del}{upd}");
+            if !refused.is_empty() {
+                // Git ends the transaction before it prepares it
+                if !all.is_empty() {
+                    free(hooks, "aborted", &all);
+                }
+                return Err(stop(rejected(&refused), 0));
+            }
+            let at = |error| stop(error, kept);
+            gate(hooks, "preparing", &all, &[all.as_str()], cancel).map_err(at)?;
+            if has_deletes && any_packed {
+                gate(hooks, "preparing", &del, &[del.as_str()], cancel).map_err(at)?;
+                gate(hooks, "prepared", &del, &[del.as_str()], cancel).map_err(at)?;
+            } else if has_deletes {
+                free(hooks, "aborted", &del);
+            }
+            let both = [del.as_str(), all.as_str()];
+            let one = [all.as_str()];
+            let then: &[&str] = if has_deletes && any_packed { &both } else { &one };
+            gate(hooks, "prepared", &all, then, cancel).map_err(at)?;
+            if let Err(error) = cancel.check().map_err(anyhow::Error::from).and_then(|()| write(repo, true)) {
+                if has_deletes && any_packed {
+                    free(hooks, "aborted", &del);
+                }
+                free(hooks, "aborted", &all);
+                return Err(stop(error, kept));
+            }
+            if has_deletes && any_packed {
+                free(hooks, "committed", &del);
+            }
+            free(hooks, "committed", &all);
+        }
+        Batching::Plain => {
+            if has_deletes {
+                let at = |error| stop(error, 0);
+                gate(hooks, "preparing", &del, &[del.as_str()], cancel).map_err(at)?;
+                if any_packed {
+                    gate(hooks, "preparing", &del, &[del.as_str()], cancel).map_err(at)?;
+                    gate(hooks, "prepared", &del, &[del.as_str()], cancel).map_err(at)?;
+                    gate(hooks, "prepared", &del, &[del.as_str(), del.as_str()], cancel).map_err(at)?;
+                } else {
+                    free(hooks, "aborted", &del);
+                    gate(hooks, "prepared", &del, &[del.as_str()], cancel).map_err(at)?;
+                }
+                if let Err(error) = remove(repo) {
+                    free(hooks, "aborted", &del);
+                    return Err(stop(error, 0));
+                }
+                free(hooks, "committed", &del);
+                if any_packed {
+                    free(hooks, "committed", &del);
+                }
+            }
+            let at = |error| stop(error, kept);
+            gate(hooks, "preparing", &upd, &[upd.as_str()], cancel).map_err(at)?;
+            gate(hooks, "prepared", &upd, &[upd.as_str()], cancel).map_err(at)?;
+            if let Err(error) = cancel.check().map_err(anyhow::Error::from).and_then(|()| write(repo, false)) {
+                free(hooks, "aborted", &upd);
+                return Err(stop(error, kept));
+            }
+            free(hooks, "committed", &upd);
+            if !refused.is_empty() {
+                rejected_error = Some(rejected(&refused));
+            }
+        }
+    }
+    Ok(Applied { unkept: Vec::new(), rejected: rejected_error })
+}
+
+/// `remote.<name>.followRemoteHEAD`: what a fetch does with `refs/remotes/<name>/HEAD` (Git 2.56).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowHead {
+    /// Never touches it.
+    Never,
+    /// Creates it, as a link to the remote's own HEAD branch, when it is missing (the default).
+    Create,
+    /// Moves it to the remote's HEAD branch whenever that differs.
+    Always,
+    /// Tells the person when it differs and changes nothing (`warn` and `warn-if-not-<branch>`).
+    Warn,
+}
+
+impl FollowHead {
+    pub(crate) fn of(config: &git2::Config, remote: &str) -> FollowHead {
+        match config.get_string(&format!("remote.{remote}.followRemoteHEAD")).ok().map(|text| text.to_lowercase()) {
+            Some(text) if text == "never" => FollowHead::Never,
+            Some(text) if text == "always" => FollowHead::Always,
+            Some(text) if text == "warn" || text.starts_with("warn-if-not-") => FollowHead::Warn,
+            _ => FollowHead::Create,
+        }
+    }
+}
+
+/// After a fetch of all of a remote's branches: `refs/remotes/<remote>/HEAD` follows the remote's HEAD branch, which is
+/// `target` here (its remote-tracking branch). Git announces it to the `reference-transaction` hook as one more
+/// transaction: `preparing` with the link as the new value (the line has no old value, it reads all zeros), and, when
+/// the link is created or moved, `prepared` and `committed`; a hook that refuses stops the fetch (after FETCH_HEAD was
+/// written) with `aborted`.
+pub(crate) fn follow_remote_head(
+    repo: &Repository,
+    mut hooks: Option<&mut HookSet>,
+    remote: &str,
+    target: &str,
+    mode: FollowHead,
+    cancel: &Cancel,
+) -> Result<()> {
+    if matches!(mode, FollowHead::Never | FollowHead::Warn) || repo.find_reference(target).is_err() {
+        return Ok(());
+    }
+    let name = format!("refs/remotes/{remote}/HEAD");
+    let current =
+        repo.find_reference(&name).ok().map(|reference| reference.symbolic_target().ok().flatten().map(str::to_string));
+    let needs = match mode {
+        FollowHead::Create => current.is_none(),
+        _ => current.as_ref().is_none_or(|now| now.as_deref() != Some(target)),
+    };
+    let line = format!("{ZERO} ref:{target} {name}\n");
+    if let Some(hooks) = hooks.as_deref_mut() {
+        gate(hooks, "preparing", &line, &[line.as_str()], cancel)?;
+        if !needs {
+            return Ok(());
+        }
+        gate(hooks, "prepared", &line, &[line.as_str()], cancel)?;
+    } else if !needs {
+        return Ok(());
+    }
+    let written = repo
+        .reference_symbolic(&name, target, true, "fetch: the remote's HEAD")
+        .map(|_| ())
+        .map_err(|error| crate::process::git_error(format!("error: cannot update {name}: {}", error.message()), 1));
+    if let Some(hooks) = hooks {
+        match &written {
+            Ok(()) => free(hooks, "committed", &line),
+            Err(_) => free(hooks, "aborted", &line),
+        }
+    }
+    written
 }
 
 #[cfg(test)]
@@ -407,7 +961,7 @@ mod tests {
         );
         let head_only = plan(&specs(&["HEAD"]), &heads, TagMode::No).unwrap();
         assert!(head_only.updates.is_empty());
-        assert_eq!(head_only.fetched, vec![Fetched { source: "HEAD".into(), oid: oid(1) }]);
+        assert_eq!(head_only.fetched, vec![Fetched { source: "HEAD".into(), oid: oid(1), local: None }]);
     }
 
     #[test]
@@ -461,14 +1015,87 @@ mod tests {
         assert_eq!(found, ["refs/remotes/origin/gone"]);
     }
 
+    fn account() -> (String, String) {
+        ("Account Name".to_string(), "account@host.example".to_string())
+    }
+
+    #[test]
+    fn the_reflog_identity_is_chosen_as_git_chooses_it() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+        };
+        let some = |text: &str| Some(text.to_string());
+        // environment, then configuration, then EMAIL, then the account; one half does not drag the other along
+        let both = env(&[("GIT_COMMITTER_NAME", "Env N"), ("GIT_COMMITTER_EMAIL", "env@example.com")]);
+        assert_eq!(
+            choose_ident(&both, some("Cfg"), some("cfg@example.com"), account),
+            ("Env N".into(), "env@example.com".into())
+        );
+        let none = env(&[]);
+        assert_eq!(
+            choose_ident(&none, some("Cfg"), some("cfg@example.com"), account),
+            ("Cfg".into(), "cfg@example.com".into())
+        );
+        let mail = env(&[("EMAIL", "mail@example.com")]);
+        assert_eq!(choose_ident(&mail, some("Cfg"), None, account), ("Cfg".into(), "mail@example.com".into()));
+        assert_eq!(choose_ident(&none, some("Cfg"), None, account), ("Cfg".into(), "account@host.example".into()));
+        assert_eq!(
+            choose_ident(&none, None, some("cfg@example.com"), account),
+            ("Account Name".into(), "cfg@example.com".into())
+        );
+        assert_eq!(choose_ident(&none, None, None, account), ("Account Name".into(), "account@host.example".into()));
+        // an empty value is not a value
+        assert_eq!(
+            choose_ident(&none, some("  "), some(""), account),
+            ("Account Name".into(), "account@host.example".into())
+        );
+        assert!(account_ident().0 != "noreply@localhost" && !account_ident().1.contains("noreply"));
+    }
+
     #[test]
     fn reflog_messages_follow_git() {
-        assert_eq!(reflog_message("origin", "refs/remotes/origin/x", Change::New), "fetch origin: storing head");
+        assert_eq!(reflog_message("fetch origin", "refs/remotes/origin/x", Change::New), "fetch origin: storing head");
         assert_eq!(
-            reflog_message("origin", "refs/remotes/origin/x", Change::FastForward),
+            reflog_message("fetch origin", "refs/remotes/origin/x", Change::FastForward),
             "fetch origin: fast-forward"
         );
-        assert_eq!(reflog_message("origin", "refs/tags/v1", Change::New), "fetch origin: storing tag");
-        assert_eq!(reflog_message("origin", "refs/remotes/origin/x", Change::Forced), "fetch origin: forced-update");
+        assert_eq!(reflog_message("fetch origin", "refs/tags/v1", Change::New), "fetch origin: storing tag");
+        // a pull's fetch writes the command's own action instead of "fetch <remote>"
+        assert_eq!(
+            reflog_message("pull --progress --ff-only --no-rebase", "refs/remotes/origin/x", Change::FastForward),
+            "pull --progress --ff-only --no-rebase: fast-forward"
+        );
+        assert_eq!(
+            reflog_message("fetch origin", "refs/remotes/origin/x", Change::Forced),
+            "fetch origin: forced-update"
+        );
+    }
+
+    /// With `packed-refs.lock` held, a name that cannot be a file fails, and the message says which references the
+    /// transaction already wrote (it is committed) and which were not.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_packed_refs_lock_says_which_references_were_written() {
+        let root = std::env::temp_dir().join(format!("simplegit-refs-lock-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = Repository::init(&root).unwrap();
+        let signature = Signature::now("Ann", "ann@example.com").unwrap();
+        let tree = repo.find_tree(repo.index().unwrap().write_tree().unwrap()).unwrap();
+        let commit = repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
+        std::fs::write(root.join(".git").join("packed-refs.lock"), "").unwrap();
+        let update = |name: &str| Update {
+            local: format!("refs/remotes/origin/{name}"),
+            oid: commit,
+            force: true,
+            source: format!("refs/heads/{name}"),
+        };
+        let error =
+            apply(&repo, "fetch origin", &[update("main"), update("a<b")], &[], false).err().expect("the lock is held");
+        let said = format!("{error:#}");
+        assert!(said.contains("packed-refs.lock"), "{said}");
+        assert!(said.contains("already written: refs/remotes/origin/main"), "{said}");
+        assert!(said.contains("not written") && said.contains("refs/remotes/origin/a<b"), "{said}");
+        assert!(repo.find_reference("refs/remotes/origin/main").is_ok(), "the written reference is there");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

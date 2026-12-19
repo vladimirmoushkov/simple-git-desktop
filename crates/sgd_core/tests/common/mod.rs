@@ -106,6 +106,58 @@ pub fn prepare() {
     let _ = environment();
 }
 
+/// The version of the test's Git, as (major, minor).
+pub fn git_version() -> (u32, u32) {
+    let output = std::process::Command::new(git_executable()).arg("--version").output().expect("run git --version");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut parts = text.trim().trim_start_matches("git version ").split('.').map(|part| part.parse::<u32>().ok());
+    (parts.next().flatten().unwrap_or(0), parts.next().flatten().unwrap_or(0))
+}
+
+/// The one difference in the order of hook calls that is known (and on the owner's list): Git 2.56 announces `preparing`
+/// for HEAD and `prepared` after the files and the index were written (after `post-index-change 1 0`); this engine
+/// announces them before the first file, so that a hook that refuses leaves everything as it was. The two calls (the
+/// `preparing` whose line ends in ` HEAD` and the `prepared` right after it) are put where Git has them; nothing else
+/// moves, and nothing is sorted. `stop_at` ends the search for the index change (a later event that is not part of this
+/// move, such as `post-merge`).
+pub fn in_git_order(mut events: Vec<String>, stop_at: &str) -> Vec<String> {
+    let mut at = 0;
+    while at + 1 < events.len() {
+        let opens = events[at].starts_with("reference-transaction preparing")
+            && events[at].ends_with(" HEAD")
+            && events[at + 1].starts_with("reference-transaction prepared");
+        let later = events[at + 2..]
+            .iter()
+            .take_while(|event| stop_at.is_empty() || !event.starts_with(stop_at))
+            .position(|event| event.starts_with("post-index-change"));
+        match (opens, later) {
+            (true, Some(offset)) => {
+                let first = events.remove(at);
+                let second = events.remove(at);
+                // right after the index change, which moved up by two
+                events.insert(at + offset + 1, first);
+                events.insert(at + offset + 2, second);
+                at += offset + 3;
+            }
+            _ => at += 1,
+        }
+    }
+    events
+}
+
+/// A twin that holds only for the newest Git (CI's: 2.56): a test Git that is older fails with the way to get the right
+/// one. It never skips silently.
+pub fn require_git_at_least(major: u32, minor: u32) {
+    let (found_major, found_minor) = git_version();
+    assert!(
+        (found_major, found_minor) >= (major, minor),
+        "this twin needs Git {major}.{minor} or newer as its oracle (CI's Git), but the test Git is \
+         {found_major}.{found_minor} ({}): set SIMPLE_GIT_DESKTOP_TEST_GIT to the full path of a newer git.exe \
+         (and put its folder first in PATH, because some tests start a bare `git`)",
+        git_executable().display()
+    );
+}
+
 /// A Core instance for the test's Git (C#: `TestEnvironment.CoreAsync`). Each call gives a new instance with its own
 /// caches and helpers, like `new GitRepository(..)`.
 pub fn git() -> Git {
@@ -114,15 +166,6 @@ pub fn git() -> Git {
     // once on every system (C#: `ConfirmLocationsAsync`).
     git.locations().confirmed();
     git
-}
-
-static SYSTEM_CONFIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// From now on the helpers' Git reads the installed system configuration, as the command route does. For a test that
-/// compares the command route's own Git with what the helpers prepare or read (its clone, its untracked cache): both
-/// must see one configuration. A switch of this test binary, never an environment variable.
-pub fn keep_system_config() {
-    SYSTEM_CONFIG.store(true, Ordering::Relaxed);
 }
 
 /// An engine with the test's private configuration: the process's variables are the test home's (`HOME`, `USERPROFILE`,
@@ -141,6 +184,15 @@ pub fn native(variables: impl IntoIterator<Item = (String, String)>) -> Git {
         variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
     }
     Git::native(variables)
+}
+
+/// A command-route instance whose Git processes run without the system file, as the helpers' do: for a test that compares
+/// the command route's own Git (its clone, its untracked cache) with what the helpers prepare or read. The attribute and
+/// configuration reads of the in-process routes decline when `GIT_CONFIG_NOSYSTEM` is set, so this is not for tests of those.
+pub fn git_private() -> Git {
+    let git = Git::with_environment(environment().git.clone(), [("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())]);
+    git.locations().confirmed();
+    git
 }
 
 /// A temporary folder for one test, deleted when dropped (C#: `Sandbox`).
@@ -242,13 +294,39 @@ fn plain(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_ascii_lowercase()
 }
 
+/// Where Git runs and which command it runs, for `args` started in `directory`: the options that come before the command
+/// are `-c <name=value>`, `-C <path>` (it moves the folder, as Git does: an absolute path replaces it) and
+/// `--no-optional-locks`. Any other option before the command, or no command, gives no name (and is refused).
+fn effective<'a>(directory: &Path, args: &[&'a str]) -> (PathBuf, Option<&'a str>) {
+    let mut folder = directory.to_path_buf();
+    let mut rest = args.iter().copied();
+    while let Some(arg) = rest.next() {
+        match arg {
+            "-c" => {
+                rest.next();
+            }
+            "-C" => match rest.next() {
+                Some(path) => folder = folder.join(path),
+                None => return (folder, None),
+            },
+            "--no-optional-locks" => {}
+            other if other.starts_with('-') => return (folder, None),
+            command => return (folder, Some(command)),
+        }
+    }
+    (folder, None)
+}
+
 /// Whether the helpers may run Git with `args` in `directory`: inside `temp` (the temporary folder), or, for a command
-/// that reads, on exactly a scale fixture root. Everything else is refused before Git is started.
+/// that reads, on exactly a scale fixture root. Everything else is refused before Git is started. Leading options of Git
+/// (`-c k=v`, `-C path`, `--no-optional-locks`) are looked through: the command after them decides whether it reads, and
+/// `-C` moves the folder that is checked.
 pub fn guard_allows(directory: &Path, args: &[&str], temp: &Path) -> bool {
+    let (folder, command) = effective(directory, args);
     let inside =
-        std::fs::canonicalize(directory).is_ok_and(|real| plain(&real).starts_with(&format!("{}/", plain(temp))));
-    let reads = args.first().is_some_and(|name| READ_ONLY_COMMANDS.contains(name));
-    directory.is_absolute() && (inside || (reads && is_scale_fixture(directory)))
+        std::fs::canonicalize(&folder).is_ok_and(|real| plain(&real).starts_with(&format!("{}/", plain(temp))));
+    let reads = command.is_some_and(|name| READ_ONLY_COMMANDS.contains(&name));
+    directory.is_absolute() && (inside || (reads && is_scale_fixture(&folder)))
 }
 
 /// Whether `directory` is exactly `<fixtures>/medium/repo` or `<fixtures>/large/repo`.
@@ -284,7 +362,7 @@ fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)]
         .env("GIT_OPTIONAL_LOCKS", "0")
         // no system file (Git for Windows' `etc\gitconfig` brings `filter.lfs`, `core.autocrlf=true` and the hooks of Git LFS):
         // the same private configuration as the engines of [`native`]; a test may name a system file in `variables`
-        .env("GIT_CONFIG_NOSYSTEM", if SYSTEM_CONFIG.load(Ordering::Relaxed) { "0" } else { "1" })
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         // the test's own global configuration is `HOME/.gitconfig`; a variable of the person who runs the tests must not
         // point Git at another file (and hide the one the tests write)
         .env_remove("GIT_CONFIG_GLOBAL");
@@ -311,8 +389,9 @@ fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)]
     let output = child.wait_with_output().expect("wait for git");
     if !output.status.success() {
         panic!(
-            "git {} failed ({:?}): {}",
+            "git {} failed in {} ({:?}): {}",
             args.join(" "),
+            directory.display(),
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
         );

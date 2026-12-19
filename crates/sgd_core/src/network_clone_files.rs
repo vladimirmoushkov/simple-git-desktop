@@ -14,7 +14,7 @@
 
 use crate::Git;
 use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, ReadOrder, Sources};
-use crate::native_patch::convert::Converter;
+use crate::native_patch::convert::{Converter, Plan};
 use git2::{IndexEntry, IndexTime, Repository};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -43,9 +43,14 @@ pub(crate) fn after_checkout(git: &Git, repo: &Repository) -> Vec<String> {
 }
 
 fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
+    // before this thread's handle or any helper's reads configuration (the helpers open their own)
+    git.activate_search_paths().map_err(|decline| decline.to_string())?;
     let mut config = repo.config().map_err(|error| error.message().to_string())?;
     let snapshot = config.snapshot().map_err(|error| error.message().to_string())?;
-    let converter = Converter::from_config(&snapshot).ok();
+    let (converter, refused_settings) = match Converter::from_config(&snapshot) {
+        Ok(converter) => (Some(converter), None),
+        Err(reason) => (None, Some(reason)),
+    };
     let locations = git.standard_attribute_locations().map_err(|decline| decline.to_string())?;
     let worktree = repo.workdir().ok_or("the repository has no working folder")?.to_path_buf();
     let info = Some(repo.commondir().join("info").join("attributes"));
@@ -69,11 +74,13 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
     let mut unread: Vec<String> = Vec::new();
     let mut kept: Vec<String> = Vec::new();
     let mut rewritten = false;
+    // What each file needs, found in the order of the index (the attributes are read once, by one reader) ...
+    let mut steps: Vec<Step> = Vec::new();
     for (path, id, stat) in entries {
         let resolved = match attributes.resolve(&path, &index_blobs) {
             Ok(resolved) => resolved,
             Err(decline) => {
-                unread.push(format!("{path}: {decline}"));
+                steps.push(Step::Unread(format!("{path}: {decline}")));
                 continue;
             }
         };
@@ -81,7 +88,12 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
         if !relevant.iter().any(|name| resolved.mentions(name)) {
             continue;
         }
-        let Some(converter) = &converter else { continue };
+        let Some(converter) = &converter else {
+            // the conversion settings are refused (Git refuses them too): the file keeps what libgit2 wrote, and is named
+            let reason = refused_settings.as_deref().unwrap_or("the conversion settings are refused");
+            steps.push(Step::Unread(format!("{path}: {reason}")));
+            continue;
+        };
         let plan = match converter.plan(&resolved) {
             Ok(plan) => plan,
             Err(unconverted) => {
@@ -89,30 +101,41 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
                 continue;
             }
         };
-        let Ok(blob) = repo.find_blob(id) else { continue };
-        let expected = converter.to_worktree(plan, blob.content(), id);
-        // Every write below goes through a check that nothing but the checkout touched the path: see `rewrite`.
-        let file = match disk.plain_file(&path) {
-            Ok(file) => file,
-            Err(_) => {
-                kept.push(path);
+        steps.push(Step::Job(Job { path, id, stat, plan }));
+    }
+    // ... what has to be done to the files on disk (a handful of system calls and a read for each) on a few threads ...
+    let git_dir = repo.path().to_path_buf();
+    let jobs: Vec<&Job> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Job(job) => Some(job),
+            Step::Unread(_) => None,
+        })
+        .collect();
+    let mut results = match &converter {
+        Some(converter) => run_jobs(repo, &jobs, converter, &git_dir, &worktree),
+        None => Vec::new(),
+    }
+    .into_iter();
+    // ... and their results put together in the order of the index, so the notice and the index come out as before.
+    for step in &steps {
+        let job = match step {
+            Step::Unread(text) => {
+                unread.push(text.clone());
                 continue;
             }
+            Step::Job(job) => job,
         };
-        match rewrite(&file, &stat, &expected) {
-            Rewrite::Same => continue,
-            Rewrite::Done => {}
-            Rewrite::Kept => {
-                kept.push(path);
-                continue;
+        match results.next().unwrap_or(Outcome::Failed) {
+            Outcome::Same => {}
+            Outcome::Unreadable => unread.push(format!("{}: its stored content could not be read", job.path)),
+            Outcome::Kept => kept.push(job.path.clone()),
+            Outcome::Failed => unread.push(format!("{}: could not be rewritten", job.path)),
+            Outcome::Done(file) => {
+                if refresh_stat(&mut index, &job.path, &file) {
+                    rewritten = true;
+                }
             }
-            Rewrite::Failed => {
-                unread.push(format!("{path}: could not be rewritten"));
-                continue;
-            }
-        }
-        if refresh_stat(&mut index, &path, &file) {
-            rewritten = true;
         }
     }
     if rewritten {
@@ -141,6 +164,117 @@ fn examine(git: &Git, repo: &Repository) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// What one file of the index needs: a line for the notice, or the work on its bytes.
+enum Step {
+    Unread(String),
+    Job(Job),
+}
+
+/// A file that has an attribute this pass looks at: where it is, the blob it was written from, what the checkout recorded for
+/// it, and what Git does to its content.
+struct Job {
+    path: String,
+    id: git2::Oid,
+    stat: Stat,
+    plan: Plan,
+}
+
+/// What became of one job.
+enum Outcome {
+    /// The blob could not be read: the file keeps what libgit2 wrote, and is named.
+    Unreadable,
+    Same,
+    Kept,
+    Failed,
+    /// Rewritten: the full path of the file, whose index entry takes the new size and times.
+    Done(PathBuf),
+}
+
+fn work(repo: &Repository, converter: &Converter, disk: &mut Disk, job: &Job) -> Outcome {
+    let Ok(blob) = repo.find_blob(job.id) else { return Outcome::Unreadable };
+    let expected = converter.to_worktree(job.plan, blob.content(), job.id);
+    // Every write below goes through a check that nothing but the checkout touched the path: see `rewrite`.
+    let file = match disk.plain_file(&job.path) {
+        Ok(file) => file,
+        Err(_) => return Outcome::Kept,
+    };
+    match rewrite(&file, &job.stat, &expected) {
+        Rewrite::Same => Outcome::Same,
+        Rewrite::Done => Outcome::Done(file),
+        Rewrite::Kept => Outcome::Kept,
+        Rewrite::Failed => Outcome::Failed,
+    }
+}
+
+/// The results of `jobs`, in their order. Each thread opens the repository for itself (a handle is not shared) and takes
+/// the next block of files, so the files of a folder stay together and its listing is read once. At most 8 threads and
+/// never more than the machine has cores; the calling thread works too, with the handle it has. Every result is stored as it
+/// comes. A job that has no result when the threads are done (its thread panicked, or could not open the repository) is done
+/// again on the calling thread, where a panic goes up and fails the clone: it is never taken for "nothing to do".
+fn run_jobs(first: &Repository, jobs: &[&Job], converter: &Converter, git_dir: &Path, worktree: &Path) -> Vec<Outcome> {
+    const BLOCK: usize = 64;
+    let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = cores.min(8).min(jobs.len().div_ceil(BLOCK)).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<Outcome>>> =
+        std::sync::Mutex::new((0..jobs.len()).map(|_| None).collect());
+    let take = |repo: &Repository, disk: &mut Disk, helper: bool| {
+        loop {
+            let start = next.fetch_add(BLOCK, std::sync::atomic::Ordering::Relaxed);
+            if start >= jobs.len() {
+                return;
+            }
+            if helper && WORKER_PANIC.load(std::sync::atomic::Ordering::SeqCst) {
+                panic!("a worker of the attribute pass panicked (test)");
+            }
+            let end = (start + BLOCK).min(jobs.len());
+            for (offset, job) in jobs[start..end].iter().enumerate() {
+                let outcome = work(repo, converter, disk, job);
+                results.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[start + offset] = Some(outcome);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    if let Ok(repo) = Repository::open(git_dir) {
+                        take(&repo, &mut Disk::new(worktree), true);
+                    }
+                })
+            })
+            .collect();
+        if WORKER_PANIC.load(std::sync::atomic::Ordering::SeqCst) {
+            // tests: the helpers take their blocks (and die with them) before the calling thread takes any
+            for worker in workers {
+                let _ = worker.join();
+            }
+            take(first, &mut Disk::new(worktree), false);
+            return;
+        }
+        take(first, &mut Disk::new(worktree), false);
+        for worker in workers {
+            let _ = worker.join();
+        }
+    });
+    let mut done = results.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut disk = Disk::new(worktree);
+    for (at, job) in jobs.iter().enumerate() {
+        if done[at].is_none() {
+            done[at] = Some(work(first, converter, &mut disk, job));
+        }
+    }
+    done.into_iter().map(|outcome| outcome.expect("every job has a result")).collect()
+}
+
+/// Tests: makes every helper thread of the attribute pass panic once it has taken its first block of files.
+static WORKER_PANIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[doc(hidden)]
+pub fn set_clone_worker_panic_for_tests(on: bool) {
+    WORKER_PANIC.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The size and modification time the checkout recorded for a file it wrote.
 struct Stat {
     size: u32,
@@ -154,9 +288,17 @@ struct Disk {
     listings: HashMap<PathBuf, Option<HashSet<OsString>>>,
 }
 
-fn is_link_or_reparse(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink())
-        || crate::native::is_reparse_point(path)
+/// A link, a junction or any other reparse point (what `native::is_reparse_point` says of a path, from its metadata).
+fn is_link_metadata(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 || metadata.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 impl Disk {
@@ -198,10 +340,11 @@ impl Disk {
             }
             current.push(part);
             let last = at + 1 == parts.len();
-            if (!last || want == Want::File) && is_link_or_reparse(&current) {
+            // one system call for each component: whether it is there, whether it is a link, and what it is
+            let Ok(metadata) = current.symlink_metadata() else { return Err("missing") };
+            if (!last || want == Want::File) && is_link_metadata(&metadata) {
                 return Err("a link");
             }
-            let Ok(metadata) = current.symlink_metadata() else { return Err("missing") };
             if last {
                 if want == Want::File && !metadata.is_file() {
                     return Err("not a plain file");
@@ -465,12 +608,10 @@ mod safety_tests {
     }
 
     fn engine() -> Git {
-        let empty = std::env::temp_dir().join(format!("simplegit-clonefiles-empty-{}", std::process::id()));
-        std::fs::create_dir_all(&empty).unwrap();
-        Git::native(vec![
-            ("ProgramFiles".to_string(), empty.display().to_string()),
-            ("LOCALAPPDATA".to_string(), empty.display().to_string()),
-        ])
+        // as every other library test: libgit2's search paths are process-wide, and the first test to use them decides, so
+        // the private test environment (HOME and the others of `tests/common`) is set up before the engine reads them
+        crate::index_tests::common::git_executable();
+        Git::native(Vec::new())
     }
 
     /// A repository whose files are written the way a checkout writes them (LF, nothing converted) although the
@@ -523,10 +664,20 @@ mod safety_tests {
 
     #[test]
     fn a_plain_checkout_is_rewritten() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::a_plain_checkout_is_rewritten",
+            body_a_plain_checkout_is_rewritten,
+        );
+    }
+
+    fn body_a_plain_checkout_is_rewritten() {
         let base = root("plain");
         let clone = base.join("clone");
         let repo = clone_like(&clone, &["a/victim.txt", "top.txt"]);
-        after_checkout(&engine(), &repo);
+        // a refusal of the pass (another engine's search paths, an unreadable setting) is a notice, not a failure: the test
+        // says it first, so a clash shows its reason instead of LF where CRLF is expected
+        let notice = after_checkout(&engine(), &repo);
+        assert!(notice.is_empty(), "the pass said: {notice:?}");
         assert_eq!(std::fs::read(clone.join("a/victim.txt")).unwrap(), b"one\r\ntwo\r\n");
         assert_eq!(std::fs::read(clone.join("top.txt")).unwrap(), b"one\r\ntwo\r\n");
         std::fs::remove_dir_all(&base).unwrap();
@@ -551,16 +702,37 @@ mod safety_tests {
 
     #[test]
     fn a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside",
+            body_a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside,
+        );
+    }
+
+    fn body_a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside() {
         outside_is_untouched("outside", "a", "a/victim.txt");
     }
 
     #[test]
     fn the_same_through_a_nested_folder() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::the_same_through_a_nested_folder",
+            body_the_same_through_a_nested_folder,
+        );
+    }
+
+    fn body_the_same_through_a_nested_folder() {
         outside_is_untouched("nested", "x/a", "x/a/victim.txt");
     }
 
     #[test]
     fn a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it",
+            body_a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it,
+        );
+    }
+
+    fn body_a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it() {
         let base = root("dotgit");
         let clone = base.join("clone");
         let repo = clone_like(&clone, &["a/config.txt"]);
@@ -577,6 +749,13 @@ mod safety_tests {
 
     #[test]
     fn a_file_the_checkout_did_not_write_is_left_alone() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::a_file_the_checkout_did_not_write_is_left_alone",
+            body_a_file_the_checkout_did_not_write_is_left_alone,
+        );
+    }
+
+    fn body_a_file_the_checkout_did_not_write_is_left_alone() {
         let base = root("changed");
         let clone = base.join("clone");
         let repo = clone_like(&clone, &["a.txt"]);

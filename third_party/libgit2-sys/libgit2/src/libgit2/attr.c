@@ -648,8 +648,14 @@ static int collect_attr_files(
 
 	/* Resolve path in a non-bare repo */
 	if (workdir != NULL) {
-		if (!(error = git_repository_workdir_path(&dir, repo, path)))
-			error = git_fs_path_find_dir(&dir);
+		if (!(error = git_repository_workdir_path(&dir, repo, path))) {
+			/* sgd patch: the directory of an attribute lookup is the working folder (resolved when the repository
+			 * was opened) plus a relative path of the tree, so it is not resolved again: p_realpath() asks
+			 * GetLongPathNameW on Windows, which lists every folder of the path, about 1.4 ms per lookup and two
+			 * lookups for every file of a checkout. Git does not resolve it either. */
+			if (!(error = git_fs_path_dirname_r(&dir, dir.ptr)))
+				error = git_fs_path_to_dir(&dir);
+		}
 	}
 	else {
 		error = git_fs_path_dirname_r(&dir, path);

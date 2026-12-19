@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in nine files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in ten files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (686 files,
 9.8 MB), plus this README; the `.crate` file's SHA-256 (`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`)
 is the checksum `Cargo.lock` had before the patch. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
@@ -90,6 +90,16 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   that parsed to none) returns before `strlen`. `git_net_url_apply_redirect`'s own reads were checked: its `url->scheme`,
   `host` and `port` reads are guarded, and a path-only location replaces `url->path` with a copy.
   `crates/sgd_core/tests/native_redirect_crash.rs` runs the four operations over both schemes in a child process.
+- **A redirect to another tail is refused** (`git_net_url_apply_redirect`, `redirect_different_tail`). The address a redirect
+  leads to must end with what was asked for (`/info/refs?service=...`), as in Git; anything else (a location with no query, a
+  place of another name, the other service) fails with `unable to update url base from redirection: asked for: <address>,
+  redirect: <location>` before another request is sent. Before, the rest of the address was guessed and the next requests went
+  to wrong addresses (`.../info/refs/info/refs?service=...`, a POST to `.../info/refs/git-upload-pack`).
+  `native_redirect_crash.rs` counts the server's requests for clone, fetch, Test connection and push.
+- **The server's answer when a write fails** (`winhttp_write_failure`). A server that answers before it has read the whole body
+  (a 500 after a replayed POST) made `WinHttpWriteData` fail with "The parameter is incorrect", and the push said "failed to
+  write final chunk". When a write of the request body fails, the response is read, and a status other than 200 is reported
+  as `request failed with status code: <n>`. `native_savesignin.rs` (`pushauth` mode of the fixture server) covers it.
 - **The accepted certificate lasts as long as the request** (`send_request`, `winhttp_stream_free`). The certificate the
   check accepted first was kept in a buffer of one `send_request` call and the callback's pointer was cleared when it
   returned, so the later legs of an NTLM or Digest exchange, which WinHTTP sends from inside `WinHttpReceiveResponse`,
@@ -259,7 +269,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	if (!WinHttpSetOption(s->request,
  		WINHTTP_OPTION_DISABLE_FEATURE,
  		&disable_redirects,
-@@ -597,46 +668,134 @@
+@@ -597,46 +668,158 @@
  	return error;
  }
  
@@ -406,26 +416,50 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +	SetLastError(code);
 +	git_error_set(GIT_ERROR_OS, "%s", what);
 +	return -1;
++}
++
++/*
++ * Simple Git Desktop: a write to the request that failed. A server that answers before it has read the whole body (a 500
++ * after a replayed POST, say) makes the write fail with "The parameter is incorrect"; the answer is what the person needs.
++ * When the response can be read and is not a 200, the error is the usual "request failed with status code".
++ */
++static int winhttp_write_failure(HINTERNET request, const char *what, DWORD code)
++{
++	DWORD status_code = 0, status_code_length = sizeof(status_code);
++
++	if (code != ERROR_WINHTTP_TIMEOUT &&
++		WinHttpReceiveResponse(request, 0) &&
++		WinHttpQueryHeaders(request,
++			WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++			WINHTTP_HEADER_NAME_BY_INDEX,
++			&status_code, &status_code_length,
++			WINHTTP_NO_HEADER_INDEX) &&
++		status_code != HTTP_STATUS_OK) {
++		git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu", status_code);
++		return -1;
++	}
++
++	return winhttp_failure(what, code);
  }
  
  static int write_chunk(HINTERNET request, const char *buffer, size_t len)
-@@ -654,8 +813,7 @@
+@@ -654,8 +837,7 @@
  		git_str_cstr(&buf),	(DWORD)git_str_len(&buf),
  		&bytes_written)) {
  		git_str_dispose(&buf);
 -		git_error_set(GIT_ERROR_OS, "failed to write chunk header");
 -		return -1;
-+		return winhttp_failure("failed to write chunk header", GetLastError());
++		return winhttp_write_failure(request, "failed to write chunk header", GetLastError());
  	}
  
  	git_str_dispose(&buf);
-@@ -664,16 +822,14 @@
+@@ -664,16 +846,14 @@
  	if (!WinHttpWriteData(request,
  		buffer, (DWORD)len,
  		&bytes_written)) {
 -		git_error_set(GIT_ERROR_OS, "failed to write chunk");
 -		return -1;
-+		return winhttp_failure("failed to write chunk", GetLastError());
++		return winhttp_write_failure(request, "failed to write chunk", GetLastError());
  	}
  
  	/* Chunk footer */
@@ -434,11 +468,11 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		&bytes_written)) {
 -		git_error_set(GIT_ERROR_OS, "failed to write chunk footer");
 -		return -1;
-+		return winhttp_failure("failed to write chunk footer", GetLastError());
++		return winhttp_write_failure(request, "failed to write chunk footer", GetLastError());
  	}
  
  	return 0;
-@@ -739,10 +895,41 @@
+@@ -739,10 +919,41 @@
  
  			break;
  
@@ -482,7 +516,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  }
  
-@@ -782,8 +969,9 @@
+@@ -782,8 +993,9 @@
  	git_str ipv6 = GIT_STR_INIT, ua = GIT_STR_INIT;
  	const char *host;
  	int error = -1;
@@ -494,7 +528,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	bool has_ua = true;
  	DWORD protocols =
  		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
-@@ -793,6 +981,12 @@
+@@ -793,6 +1005,12 @@
  
  	t->session = NULL;
  	t->connection = NULL;
@@ -507,7 +541,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	/* Prepare port */
  	if (git__strntol32(&port, t->server.url.port,
-@@ -925,7 +1119,7 @@
+@@ -925,7 +1143,7 @@
  	return success ? 0 : -1;
  }
  
@@ -516,7 +550,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int request_failed = 1, error, attempts = 0;
  	DWORD ignore_flags, send_request_error;
-@@ -947,8 +1141,12 @@
+@@ -947,8 +1165,12 @@
  					client_cert_requested = 1;
  					break;
  				default:
@@ -531,7 +565,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  		}
  
-@@ -960,7 +1158,7 @@
+@@ -960,7 +1182,7 @@
  		if (!cert_valid ||
  			(!request_failed && s->status_sending_request_reached)) {
  			git_error_clear();
@@ -540,7 +574,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				if (git_error_last()->klass == GIT_ERROR_NONE)
  					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
  
-@@ -995,8 +1193,54 @@
+@@ -995,8 +1217,54 @@
  	return error;
  }
  
@@ -595,7 +629,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	winhttp_server *server,
  	const char *url_str,
  	git_credential_acquire_cb cred_cb,
-@@ -1005,7 +1249,7 @@
+@@ -1005,7 +1273,7 @@
  	int allowed_types;
  	int error = 1;
  
@@ -604,7 +638,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		return -1;
  
  	if (allowed_types) {
-@@ -1032,13 +1276,10 @@
+@@ -1032,13 +1300,10 @@
  				return error;
  		}
  
@@ -622,27 +656,27 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1098,8 +1339,7 @@
+@@ -1098,8 +1363,7 @@
  			if (!WinHttpWriteData(s->request,
  				"0\r\n\r\n", 5,
  				&bytes_written)) {
 -				git_error_set(GIT_ERROR_OS, "failed to write final chunk");
 -				return -1;
-+				return winhttp_failure("failed to write final chunk", GetLastError());
++				return winhttp_write_failure(s->request, "failed to write final chunk", GetLastError());
  			}
  		}
  		else if (s->post_body) {
-@@ -1131,8 +1371,7 @@
+@@ -1131,8 +1395,7 @@
  				if (!WinHttpWriteData(s->request, buffer,
  					bytes_read, &bytes_written)) {
  					git__free(buffer);
 -					git_error_set(GIT_ERROR_OS, "failed to write data");
 -					return -1;
-+					return winhttp_failure("failed to write data", GetLastError());
++					return winhttp_write_failure(s->request, "failed to write data", GetLastError());
  				}
  
  				len -= bytes_read;
-@@ -1147,8 +1386,7 @@
+@@ -1147,8 +1410,7 @@
  		}
  
  		if (!WinHttpReceiveResponse(s->request, 0)) {
@@ -652,7 +686,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		}
  
  		/* Verify that we got a 200 back */
-@@ -1220,19 +1458,52 @@
+@@ -1220,19 +1482,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
@@ -714,7 +748,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
-@@ -1241,11 +1512,18 @@
+@@ -1241,11 +1536,18 @@
  
  		/* Handle authentication failures */
  		if (status_code == HTTP_STATUS_DENIED) {
@@ -738,7 +772,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  			if (error < 0) {
  				return error;
-@@ -1256,6 +1534,7 @@
+@@ -1256,6 +1558,7 @@
  			}
  		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
  			int error = acquire_credentials(s->request,
@@ -746,7 +780,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				&t->proxy,
  				t->owner->connect_opts.proxy_opts.url,
  				t->owner->connect_opts.proxy_opts.credentials,
-@@ -1310,8 +1589,7 @@
+@@ -1310,8 +1613,7 @@
  		(DWORD)buf_size,
  		&dw_bytes_read))
  	{
@@ -756,7 +790,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	*bytes_read = dw_bytes_read;
-@@ -1346,8 +1624,7 @@
+@@ -1346,8 +1648,7 @@
  			(LPCVOID)buffer,
  			(DWORD)len,
  			&bytes_written)) {
@@ -766,7 +800,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	GIT_ASSERT((DWORD)len == bytes_written);
-@@ -1532,6 +1809,8 @@
+@@ -1532,6 +1833,8 @@
  	winhttp_stream *s = (winhttp_stream *)stream;
  
  	winhttp_stream_close(s);
@@ -775,7 +809,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	git__free(s);
  }
  
-@@ -1549,6 +1828,10 @@
+@@ -1549,6 +1852,10 @@
  	s->parent.read = winhttp_stream_read;
  	s->parent.write = winhttp_stream_write_single;
  	s->parent.free = winhttp_stream_free;
@@ -809,6 +843,15 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (parser->port_len) {
  		port_specified = 1;
+@@ -886,7 +897,7 @@
+  * Check for both, starting with the stripped case first,
+  * since it appears to be more common.
+  */
+-static void remove_service_suffix(
++static bool remove_service_suffix(
+ 	git_net_url *url,
+ 	const char *service_suffix)
+ {
 @@ -894,8 +905,14 @@
  	size_t full_suffix_len = strlen(service_suffix);
  	size_t suffix_len = service_query ?
@@ -819,7 +862,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +
 +	/* Simple Git Desktop: a redirect has no query, or no path, as often as it has them */
 +	if (!url->path)
-+		return;
++		return false;
 +
 +	path_len = strlen(url->path);
  
@@ -834,10 +877,19 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			truncate = suffix_offset;
  		}
  	}
-@@ -930,10 +947,90 @@
- 	}
- }
+@@ -927,20 +944,149 @@
  
+ 		git__free(url->query);
+ 		url->query = NULL;
+-	}
+-}
+-
++		return true;
++	}
++
++	return false;
++}
++
 +/*
 + * Simple Git Desktop: how a redirect is written in an error message. Never any user information; a location that is
 + * not an address (a path) stays as it is.
@@ -910,6 +962,33 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +	return -1;
 +}
 +
++static int redirect_different_tail(const char *asked, const char *location)
++{
++	git_str to = GIT_STR_INIT;
++	size_t i;
++
++	redirect_display(&to, location);
++
++	if (!git_str_oom(&to)) {
++		if (to.size > 200) {
++			git_str_truncate(&to, 200);
++			git_str_puts(&to, "...");
++		}
++
++		for (i = 0; i < to.size; i++) {
++			unsigned char c = (unsigned char)to.ptr[i];
++			if (c < 0x20 || c == 0x7f)
++				to.ptr[i] = '?';
++		}
++
++		git_error_set(GIT_ERROR_NET, "unable to update url base from redirection: asked for: %s, redirect: %s", asked,
++			to.ptr);
++	}
++
++	git_str_dispose(&to);
++	return -1;
++}
++
 +/*
 + * Simple Git Desktop: a redirect stays on the server the person chose. It is followed only when the request may be
 + * redirected at all (the first one, `info/refs`), and then only to a path of the same server, to the same scheme, host
@@ -926,10 +1005,24 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	const char *service_suffix)
  {
  	git_net_url tmp = GIT_NET_URL_INIT;
-@@ -941,6 +1038,11 @@
++	git_str asked = GIT_STR_INIT;
+ 	int error = 0;
  
  	GIT_ASSERT(url);
  	GIT_ASSERT(redirect_location);
++
++	if (service_suffix && allow_redirect) {
++		/* what was asked for, for the message (no user information) */
++		size_t path_len = url->path ? strlen(url->path) : 0;
++		const char *suffix = service_suffix;
++
++		origin_display(&asked, url);
++		if (path_len)
++			git_str_put(&asked, url->path, path_len);
++		if (path_len && url->path[path_len - 1] == '/' && suffix[0] == '/')
++			suffix++;
++		git_str_puts(&asked, suffix);
++	}
 +
 +	if (!allow_redirect) {
 +		error = redirect_refused(url, redirect_location);
@@ -938,7 +1031,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (redirect_location[0] == '/') {
  		git__free(url->path);
-@@ -950,34 +1052,47 @@
+@@ -950,41 +1096,62 @@
  			goto done;
  		}
  	} else {
@@ -999,16 +1092,36 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +		tmp.password = NULL;
  
  		git_net_url_swap(url, &tmp);
+-	}
+-
+-	/* Remove the service suffix if it was given to us */
+-	if (service_suffix)
+-		remove_service_suffix(url, service_suffix);
 +
 +		/* `tmp` holds the previous address now */
 +		url->username = tmp.username;
 +		tmp.username = NULL;
 +		url->password = tmp.password;
 +		tmp.password = NULL;
- 	}
++	}
++
++	/*
++	 * Remove the service suffix if it was given to us. Simple Git Desktop: as Git does ("unable to update url base from
++	 * redirection"), a redirect to an address that does not end with what was asked for (`/info/refs?service=...`) is
++	 * refused before anything else is sent: the rest of the address would be guessed, and the next request would go to
++	 * a wrong one.
++	 */
++	if (service_suffix && !remove_service_suffix(url, service_suffix)) {
++		error = redirect_different_tail(asked.ptr ? asked.ptr : "", redirect_location);
++		goto done;
++	}
  
- 	/* Remove the service suffix if it was given to us */
-@@ -1006,7 +1121,7 @@
+ done:
++	git_str_dispose(&asked);
+ 	git_net_url_dispose(&tmp);
+ 	return error;
+ }
+@@ -1006,7 +1173,7 @@
  
  bool git_net_url_is_ipv6(git_net_url *url)
  {
@@ -1017,7 +1130,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  }
  
  void git_net_url_swap(git_net_url *a, git_net_url *b)
-@@ -1096,8 +1211,12 @@
+@@ -1096,8 +1263,12 @@
  		port_len = pattern_len - wildcard - domain_len - 1;
  	}
  
@@ -1120,6 +1233,7 @@ agent's order, so the first account's key could sign in as the wrong account.
   `blob_len`) differs. If the agent holds none, it fails with the message `no key of the ssh agent matches the public key`
   (libgit2 keeps the message until the next try; the app reads it to name the file) and with a text that is not base64 it
   fails with a message of its own; neither falls back to the whole agent.
+- An agent that connects but cannot list its keys (or fails to give one) is an authentication failure with the message `cannot use the ssh agent`, like one that cannot be reached, so the key file is tried next; libssh2's own agent error code ended the connection.
 - The app reads and checks the `.pub` file itself (the key type the file names must be the type the key itself names) and
   refuses by name a file it cannot read or parse (`network_conn.rs`, `agent_key_of_public_file`).
 
@@ -1198,7 +1312,7 @@ app tells from a refused key.
 ```diff
 --- a/libgit2/src/libgit2/transports/ssh_libssh2.c
 +++ b/libgit2/src/libgit2/transports/ssh_libssh2.c
-@@ -237,23 +237,43 @@
+@@ -237,29 +237,55 @@
  	int rc = LIBSSH2_ERROR_NONE;
  
  	struct libssh2_agent_publickey *curr, *prev = NULL;
@@ -1242,13 +1356,26 @@ app tells from a refused key.
  
 -	if (rc != LIBSSH2_ERROR_NONE)
 +	if (rc != LIBSSH2_ERROR_NONE) {
++		/* Simple Git Desktop: like the connect failure, an authentication failure (the key file is tried next) and
++		 * not the agent's own error code, which ends the connection */
++		rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
 +		failure = "cannot use the ssh agent";
  		goto shutdown;
 +	}
  
  	while (1) {
  		rc = libssh2_agent_get_identity(agent, &curr, prev);
-@@ -267,9 +287,24 @@
+ 
+-		if (rc < 0)
++		if (rc < 0) {
++			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
++			failure = "cannot use the ssh agent";
+ 			goto shutdown;
++		}
+ 
+ 		/* rc is set to 1 whenever the ssh agent ran out of keys to check.
+ 		 * Set the error code to authentication failure rather than erroring
+@@ -267,9 +293,24 @@
  		 */
  		if (rc == 1) {
  			rc = LIBSSH2_ERROR_AUTHENTICATION_FAILED;
@@ -1273,7 +1400,7 @@ app tells from a refused key.
  		rc = libssh2_agent_userauth(agent, c->username, curr);
  
  		if (rc == 0)
-@@ -281,10 +316,11 @@
+@@ -281,10 +322,11 @@
  shutdown:
  
  	if (rc != LIBSSH2_ERROR_NONE)
@@ -1304,6 +1431,47 @@ app tells from a refused key.
      pub fn git_cred_ssh_key_new(
          out: *mut *mut git_cred,
          username: *const c_char,
+```
+
+### 6. attr.c (an attribute lookup does not resolve the folder again)
+
+`collect_attr_files` (the one function behind `git_attr_get`, `git_attr_get_many` and `git_attr_foreach`) called
+`git_fs_path_find_dir` on the folder of every lookup, and that called `p_realpath`, which on Windows is
+`GetFullPathNameW` and `GetLongPathNameW`: about 1.4 ms for each call, twice for each file, so most of the time of a
+checkout (16.6 s of 27 s at 6,000 files, found by lane A of the migration; at 20,000 files the clone took 2.6 times as long as
+`git clone`). The folder is now the working folder (resolved once, when the repository was opened) plus the relative path
+of the lookup, and its parent is taken lexically, which is what `git_fs_path_find_dir` ended with in any case: the test that
+would keep a path that is itself a folder is commented out in libgit2, so it always dropped the last part. What the call did
+beyond that was the canonical spelling (the capitals on the disk, short names), and on Unix it followed symbolic links. Git
+does not resolve the path either: it takes the folders of the path as it is given (and does not read an attributes file
+beyond a symbolic link). The attribute cache is keyed by the path of each `.gitattributes`, so the same file under another
+spelling is read twice at worst, with the same content.
+
+Test: `cargo test -p sgd_core --test native_attr_lookup` compares the answers for 14 paths and 6 attributes with
+`git check-attr`, with the repository opened plainly, in capitals, with `..` in the path and through a junction; it passes
+without and with the patch. Measured at 20,000 files with no attributes, the checkout went from 56-65 s to 24-26 s
+(`git checkout`: 23-29 s).
+
+```diff
+--- a/libgit2/src/libgit2/attr.c
++++ b/libgit2/src/libgit2/attr.c
+@@ -648,8 +648,14 @@
+ 
+ 	/* Resolve path in a non-bare repo */
+ 	if (workdir != NULL) {
+-		if (!(error = git_repository_workdir_path(&dir, repo, path)))
+-			error = git_fs_path_find_dir(&dir);
++		if (!(error = git_repository_workdir_path(&dir, repo, path))) {
++			/* sgd patch: the directory of an attribute lookup is the working folder (resolved when the repository
++			 * was opened) plus a relative path of the tree, so it is not resolved again: p_realpath() asks
++			 * GetLongPathNameW on Windows, which lists every folder of the path, about 1.4 ms per lookup and two
++			 * lookups for every file of a checkout. Git does not resolve it either. */
++			if (!(error = git_fs_path_dirname_r(&dir, dir.ptr)))
++				error = git_fs_path_to_dir(&dir);
++		}
+ 	}
+ 	else {
+ 		error = git_fs_path_dirname_r(&dir, path);
 ```
 
 ## Licence

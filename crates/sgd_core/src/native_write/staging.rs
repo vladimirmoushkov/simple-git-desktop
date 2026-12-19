@@ -1059,7 +1059,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
         if txn_advice != Some(false) {
             message.push_str("\nhint: Use -f if you really want to add them.");
             if txn_advice.is_none() {
-                message.push_str("\nhint: Disable this message with \"git config advice.addIgnoredFile false\"");
+                message.push_str("\nhint: Disable this message with \"git config set advice.addIgnoredFile false\"");
             }
         }
         return Err(git_error(message, 1));

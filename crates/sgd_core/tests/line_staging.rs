@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Sandbox, git_executable, run};
+use common::{Sandbox, run};
 use sgd_core::{DiffKind, DiffRequest, Git, LinePick, PatchLine, PatchLineKind, PickedLine, RepositoryLocation};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

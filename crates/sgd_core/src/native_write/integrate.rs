@@ -36,6 +36,7 @@ pub(super) const MERGE_WORDING: Wording = Wording {
     move_advice: "Please move or remove them before you merge.",
     during: "the merge was being made",
     submodule_gone: "is not part of the merge result",
+    working_file_attributes_first: false,
     whole_folder: false,
 };
 

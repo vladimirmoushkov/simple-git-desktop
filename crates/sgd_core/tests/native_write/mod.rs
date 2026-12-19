@@ -20,7 +20,7 @@ mod worktrees;
 use crate::common::{self, Sandbox};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Prints one evidence line and appends it to `NATIVE_WRITE_EVIDENCE` when that names a file.
 pub fn evidence(topic: &str, text: impl std::fmt::Display) {

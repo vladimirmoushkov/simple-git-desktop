@@ -117,7 +117,7 @@ pub fn command() -> Command {
         .current_dir(&environment().root)
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_CONFIG_NOSYSTEM", if SYSTEM_CONFIG.load(Ordering::Relaxed) { "0" } else { "1" })
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_CONFIG_GLOBAL");
     command
 }

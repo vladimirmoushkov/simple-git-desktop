@@ -37,6 +37,7 @@ const MERGE: Wording = Wording {
     move_advice: "Please move or remove them before you merge.",
     during: "the branch was being brought up to date",
     submodule_gone: "is not part of the commit the pull brings the branch to",
+    working_file_attributes_first: false,
     whole_folder: false,
 };
 

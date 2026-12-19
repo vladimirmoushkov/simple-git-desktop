@@ -130,8 +130,7 @@ pub(crate) fn take(
             if let Some(mut entry) = txn.index.get_path(Path::new(path), 0) {
                 // libgit2 cleaned it by what stage 0 says; Git, by the conflicted index
                 if meta_is_file(&on_disk) {
-                    let id =
-                        cleaner.blob_before_checkout(path, std::fs::read(&on_disk).map_err(|e| nothing_changed(e))?)?;
+                    let id = cleaner.blob_before_checkout(path, std::fs::read(&on_disk).map_err(nothing_changed)?)?;
                     entry.id = id;
                 }
                 current = Some((entry.id, entry.mode));

@@ -65,9 +65,12 @@ fn index_dump(dir: &Path) -> String {
 
 // ------------------------------------------------------------------------------------------- against Git
 
+/// What a case does to the checkout before the side is taken.
+type Prepare = Box<dyn Fn(&Path)>;
+
 #[test]
 fn a_hand_edited_file_a_deleted_file_and_a_converted_file_are_replaced_as_git_replaces_them() {
-    let cases: Vec<(&str, Box<dyn Fn(&Path)>, &str, ConflictSide)> = vec![
+    let cases: Vec<(&str, Prepare, &str, ConflictSide)> = vec![
         ("edited by hand", Box::new(|d| write(d, "a.txt", "my own resolution\n")), "a.txt", ConflictSide::Theirs),
         ("deleted by hand", Box::new(|d| std::fs::remove_file(d.join("a.txt")).unwrap()), "a.txt", ConflictSide::Ours),
         ("a folder that stays", Box::new(|_| {}), "deep/er/c.txt", ConflictSide::Theirs),

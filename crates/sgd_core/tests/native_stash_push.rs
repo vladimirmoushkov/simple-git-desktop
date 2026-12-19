@@ -265,9 +265,12 @@ fn assert_same_tree(before: &str, after: &str, context: &str) {
     }
 }
 
+/// What a case does to the checkout before the stash.
+type Prepare = Box<dyn Fn(&Path)>;
+
 #[test]
 fn what_cannot_be_saved_exactly_is_refused_by_name_with_nothing_changed() {
-    let cases: Vec<(&str, Box<dyn Fn(&Path)>, &str)> = vec![
+    let cases: Vec<(&str, Prepare, &str)> = vec![
         (
             "a filter",
             Box::new(|d| {

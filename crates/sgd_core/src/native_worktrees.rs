@@ -647,12 +647,16 @@ pub(crate) fn add(
     };
     if new_start.is_some() {
         if branch.starts_with('-') || !git2::Branch::name_is_valid(branch).unwrap_or(false) {
-            return Err(git_error(
-                format!(
-                    "fatal: '{branch}' is not a valid branch name\nhint: See `man git check-ref-format`\nhint: Disable this message with \"git config advice.refSyntax false\""
-                ),
-                255,
-            ));
+            // Git 2.56.1: `git help check-ref-format`, and `git config set advice.…` unless the advice is set
+            let advice = ctx.repo.config().and_then(|config| config.get_bool("advice.refsyntax")).ok();
+            let mut message = format!("fatal: '{branch}' is not a valid branch name");
+            if advice != Some(false) {
+                message.push_str("\nhint: See 'git help check-ref-format'");
+                if advice.is_none() {
+                    message.push_str("\nhint: Disable this message with \"git config set advice.refSyntax false\"");
+                }
+            }
+            return Err(git_error(message, 255));
         }
         if ctx.repo.find_reference(&full_branch).is_ok() {
             return Err(git_error(format!("fatal: a branch named '{branch}' already exists"), 255));

@@ -434,6 +434,31 @@ fn what_it_cannot_reproduce_is_refused_before_anything_is_made() {
     assert!(!branches(&s.native).contains(&"sp".to_string()));
 }
 
+/// A branch name Git refuses says so in its own words, with the hints of Git 2.56 (`git help check-ref-format`, and
+/// `git config set advice.refSyntax false` only while the advice is not set), and nothing is made.
+#[test]
+fn a_branch_name_that_is_not_valid_is_refused_in_the_words_of_git_2_56() {
+    common::require_git_at_least(2, 56);
+    for (label, setting) in [("unset", None), ("false", Some("false")), ("true", Some("true"))] {
+        let s = sides(&format!("wt_refsyntax_{label}"));
+        if let Some(value) = setting {
+            for side in [&s.git, &s.native] {
+                git_ok(side, &["config", "advice.refSyntax", value]);
+            }
+        }
+        let git = git_try(&s.git, &["worktree", "add", "-b", "bad..name", "--", &s.git_root.join("w").display().to_string(), "main"]);
+        assert_eq!(git.code, 255, "{}", git.stderr);
+        let wanted: Vec<&str> = git.stderr.lines().filter(|l| l.starts_with("fatal:") || l.starts_with("hint:")).collect();
+        let error = native()
+            .add_worktree(&location(&s.native), &s.native_root.join("w"), "bad..name", Some("main"), None, &Cancel::new())
+            .unwrap_err();
+        let e = error.downcast_ref::<GitError>().expect("Git's own error");
+        assert_eq!(e.exit_code, 255);
+        assert_eq!(e.message.lines().collect::<Vec<_>>(), wanted, "advice.refSyntax {label}");
+        assert!(!s.native_root.join("w").exists());
+    }
+}
+
 /// Git makes the worktree for a folder called `@` and then fails ("could not find created worktree"), so this code
 /// refuses it before it makes anything. The app itself never lets the main worktree be locked: its own message.
 #[test]

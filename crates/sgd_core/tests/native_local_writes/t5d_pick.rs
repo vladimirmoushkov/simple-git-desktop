@@ -849,7 +849,8 @@ fn a_later_pick_declined_by_name_after_a_commit_is_a_stop_with_the_rest_to_do() 
         .cherry_pick(&pair.location(), &ids, &options(true), None, &Cancel::new())
         .expect("the branch moved, so this is a stop, not an error");
     assert_eq!(result.stop, Some(sgd_core::CherryPickStop::Other), "{result:?}");
-    assert!(!result.message.contains("nothing was changed"), "{}", result.message);
+    assert!(!result.message.to_lowercase().contains("nothing was changed"), "{}", result.message);
+    assert!(result.message.contains("yet: this merge is not done here yet (kind change)"), "{}", result.message);
     assert!(result.message.contains("in progress") && result.message.contains("kind"), "{}", result.message);
     // the first pick is exactly what `git cherry-pick` makes of it, the rest is in the todo, Abort is possible
     git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "-x", "side~1"]);

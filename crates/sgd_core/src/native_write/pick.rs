@@ -427,6 +427,15 @@ fn stopped_after_commit(error: &anyhow::Error) -> Option<String> {
     if let Some(unsupported) = crate::unsupported(error) {
         let reason = unsupported.requirement.trim_end_matches('.');
         let reason = reason.strip_suffix("; nothing was changed").unwrap_or(reason);
+        // the decline's own "Nothing was changed." is no longer true: a commit was made in this call
+        let reason = reason.replace(" Nothing was changed.", "").replace(" Nothing was changed", "");
+        let mut chars = reason.chars();
+        let reason = match (chars.next(), chars.next()) {
+            (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => {
+                format!("{}{}", first.to_lowercase(), &reason[first.len_utf8()..])
+            }
+            _ => reason,
+        };
         return Some(format!("Simple Git Desktop can't {} yet: {reason}.{TAIL}", unsupported.operation));
     }
     let held = super::lock_held(error)?;

@@ -98,7 +98,7 @@ pub(crate) fn take(
     // the index as it is now, conflicts and all: what Git reads the attributes and the "ours" copy from
     let conflicted = Index::open(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
     let reader = native_write::open_for_write(git, location, OP)?;
-    let cleaner = Cleaner::new(git, &reader, &conflicted)?;
+    let cleaner = Cleaner::new(git, &reader, &conflicted, path)?;
     let paths: Vec<Vec<u8>> = scratch
         .conflicts()
         .map_err(|e| native_write::fatal(&e))?
@@ -130,7 +130,8 @@ pub(crate) fn take(
             if let Some(mut entry) = txn.index.get_path(Path::new(path), 0) {
                 // libgit2 cleaned it by what stage 0 says; Git, by the conflicted index
                 if meta_is_file(&on_disk) {
-                    let id = cleaner.blob(path, std::fs::read(&on_disk).map_err(|e| nothing_changed(e))?)?;
+                    let id =
+                        cleaner.blob_before_checkout(path, std::fs::read(&on_disk).map_err(|e| nothing_changed(e))?)?;
                     entry.id = id;
                 }
                 current = Some((entry.id, entry.mode));
@@ -249,14 +250,22 @@ struct Cleaner<'a> {
     conflicted: &'a Index,
     converter: Converter,
     check: FilterCheck,
+    /// The same where the working copy of the path taken is read as absent: used for the copy that `git checkout`
+    /// replaces, when that is a `.gitattributes` (Git unlinks it before it reads the attributes).
+    before_checkout: Option<FilterCheck>,
 }
 
 impl<'a> Cleaner<'a> {
-    fn new(git: &Git, repo: &'a git2::Repository, conflicted: &'a Index) -> Result<Cleaner<'a>> {
+    fn new(git: &Git, repo: &'a git2::Repository, conflicted: &'a Index, taken: &str) -> Result<Cleaner<'a>> {
         let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| native_write::fatal(&e))?;
         let converter = Converter::from_config(&config).map_err(|why| unsupported_error(OP.to_string(), why))?;
         let check = FilterCheck::new(git, repo, OP, ReadOrder::FileThenIndex)?;
-        Ok(Cleaner { repo, conflicted, converter, check })
+        let before_checkout = if taken == ".gitattributes" || taken.ends_with("/.gitattributes") {
+            Some(FilterCheck::new(git, repo, OP, ReadOrder::FileThenIndex)?.unlinked(vec![taken.to_string()]))
+        } else {
+            None
+        };
+        Ok(Cleaner { repo, conflicted, converter, check, before_checkout })
     }
 
     /// The index as the attribute files are read from it.
@@ -264,9 +273,19 @@ impl<'a> Cleaner<'a> {
         IndexView::new(self.repo, self.conflicted)
     }
 
-    /// The blob of `bytes`, the content of the working file `path`.
+    /// The blob of `bytes`, the content of the working file `path` after the checkout.
     fn blob(&self, path: &str, bytes: Vec<u8>) -> Result<Oid> {
-        let resolved = self.check.resolve(path, &self.view()).map_err(|decline| guards::undecided(OP, &decline))?;
+        self.blob_by(&self.check, path, bytes)
+    }
+
+    /// The blob of the working file `path` that the checkout replaces: where that is a `.gitattributes`, its own
+    /// copy is not read for its attributes (Git unlinks it first).
+    fn blob_before_checkout(&self, path: &str, bytes: Vec<u8>) -> Result<Oid> {
+        self.blob_by(self.before_checkout.as_ref().unwrap_or(&self.check), path, bytes)
+    }
+
+    fn blob_by(&self, check: &FilterCheck, path: &str, bytes: Vec<u8>) -> Result<Oid> {
+        let resolved = check.resolve(path, &self.view()).map_err(|decline| guards::undecided(OP, &decline))?;
         let plan = match self.converter.plan(&resolved) {
             Ok(plan) => plan,
             // a filter or an encoding applies: Git runs it, and this engine does not

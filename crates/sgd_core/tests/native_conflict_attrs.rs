@@ -336,3 +336,56 @@ fn a_conflicted_gitattributes_missing_from_the_working_folder_decides_for_the_ot
         }
     }
 }
+
+/// R1: the `.gitattributes` taken is in a folder, and the root's working copy differs from the root's index copy. Only the
+/// taken file's own working copy is gone (Git unlinked it); the root's is read first, as `git add` reads it.
+#[test]
+fn a_taken_gitattributes_in_a_folder_is_written_by_the_working_copy_of_the_root_one() {
+    for (root_index, root_working) in [("eol=crlf", "eol=lf"), ("eol=lf", "eol=crlf")] {
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(
+                &format!("take sub gitattributes root index {root_index} working {root_working}"),
+                &|d: &Path| {
+                    write(d, ".gitattributes", &format!(".gitattributes {root_index}\n"));
+                    write(d, "sub/.gitattributes", "*.txt -text\n");
+                    git_ok(d, &["add", "-A"]);
+                    git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "attributes"]);
+                    conflicted(d, &|d| write(d, "sub/.gitattributes", "*.txt text\n"), &|d| {
+                        write(d, "sub/.gitattributes", "*.txt text=auto\n")
+                    });
+                    write(d, ".gitattributes", &format!(".gitattributes {root_working}\n"));
+                },
+                "sub/.gitattributes",
+                side,
+            );
+        }
+    }
+}
+
+/// O1: a taken `.gitattributes` that the index holds neither as stage 0 nor as stage 2 (ours deleted it, theirs' copy is on
+/// the disk): Git has unlinked that copy and finds no rules; the disk copy is not read in its place. (The other way
+/// round, theirs deleted and ours' copy on the disk, differs in a file that Git rewrites and this engine leaves as it is
+/// because it already equals the side: not covered here.)
+#[test]
+fn a_taken_gitattributes_that_the_index_does_not_hold_is_written_without_rules() {
+    let cases = [(None, Some(".gitattributes eol=crlf\n"))];
+    for (ours, theirs) in cases {
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            take_pair(
+                &format!("take gitattributes modify delete ours {} theirs {}", ours.is_some(), theirs.is_some()),
+                &|d: &Path| {
+                    write(d, ".gitattributes", ".gitattributes -text\n");
+                    git_ok(d, &["add", "-A"]);
+                    git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "attributes"]);
+                    let put = |d: &Path, text: Option<&str>| match text {
+                        Some(t) => write(d, ".gitattributes", t),
+                        None => std::fs::remove_file(d.join(".gitattributes")).unwrap(),
+                    };
+                    conflicted(d, &|d| put(d, ours), &|d| put(d, theirs));
+                },
+                ".gitattributes",
+                side,
+            );
+        }
+    }
+}

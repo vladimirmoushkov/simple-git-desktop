@@ -18,8 +18,6 @@ use std::path::{Path, PathBuf};
 
 fn native() -> Git {
     common::git_executable();
-    // the switch that refuses these writes in the app (T7b is not reviewed): the tests of the engine run them
-    sgd_core::allow_unreviewed_submodule_writes(true);
     let empty = std::env::temp_dir().join(format!("simplegit-submodules-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     common::native(vec![
@@ -623,7 +621,6 @@ fn update_moves_a_populated_submodule_and_the_one_inside_it_as_git_does() {
 /// The engine, with the places of Git for Windows (the hooks need its `sh`), and no system configuration file.
 fn native_with_shell() -> Git {
     common::git_executable();
-    sgd_core::allow_unreviewed_submodule_writes(true);
     let mut variables = vec![("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string())];
     for name in ["ProgramFiles", "LOCALAPPDATA"] {
         if let Ok(value) = std::env::var(name) {

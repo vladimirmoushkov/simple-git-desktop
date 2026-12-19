@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Initialize, Check out recorded, Check out latest, Sync URL and Add submodule work with the built-in engine (they were refused by name until their review ended).
 - Stash with the built-in engine converts the files it saves as `git add` does, on several threads, and refuses what `core.safecrlf=true` refuses with Git's words (`LF would be replaced by CRLF in <file>`, then `Cannot save the current worktree state` or `Cannot save the untracked files`); a cancelled stash leaves no lock and nothing staged.
 - Taking "ours" or "theirs" for a conflicted file no longer stops under `core.safecrlf=true` on a file with mixed line endings, and no longer hashes the file twice.
 - Pull with the built-in engine smudges a racily clean index entry after moving the branch forward, as Git does.

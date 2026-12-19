@@ -65,9 +65,6 @@ fn list_of(view: &mut ViewHarness) -> Entity<SubmodulesWorkflow> {
 }
 
 fn open(cx: &mut TestAppContext, name: &str) -> (Fixture, ViewHarness, Entity<SubmodulesWorkflow>) {
-    // The built-in engine's submodule writes are switched off in the product until T7b's review ends: these tests are
-    // about the view, so they turn the switch on, as the engine's own tests do.
-    sgd_core::allow_unreviewed_submodule_writes(true);
     let fixture = fixture(name);
     let mut view = ViewHarness::open(cx, &fixture.root);
     let list = list_of(&mut view);

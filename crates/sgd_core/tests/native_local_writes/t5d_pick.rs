@@ -53,6 +53,10 @@ fn history_text(dir: &Path) -> String {
 type Answer = anyhow::Result<CherryPickResult>;
 
 fn describe(answer: &Answer, with_message: bool) -> String {
+    describe_in(answer, with_message, None)
+}
+
+fn describe_in(answer: &Answer, with_message: bool, older: Option<&str>) -> String {
     match answer {
         Ok(result) => format!(
             "ok state={:?} stop={:?} paths={:?} created={:?} message={}",
@@ -60,7 +64,20 @@ fn describe(answer: &Answer, with_message: bool) -> String {
             result.stop,
             result.conflicted_paths,
             result.created,
-            if with_message { result.message.as_str() } else { "-" }
+            if !with_message {
+                "-".to_string()
+            } else if let Some(older) = older {
+                // The engine follows the newest Git's words: the hint `git config set advice.…` (an older Git says
+                // `git config advice.…`) and a hook's refusal without the closing `fatal: cherry-pick failed`.
+                // Said in the older Git's words, the two are compared; never skipped.
+                let mut message = result.message.replace("git config set advice.", "git config advice.");
+                if older.ends_with("\nfatal: cherry-pick failed") && !message.ends_with("fatal: cherry-pick failed") {
+                    message.push_str("\nfatal: cherry-pick failed");
+                }
+                message
+            } else {
+                result.message.clone()
+            }
         ),
         Err(error) => format!("error {error}"),
     }
@@ -69,9 +86,16 @@ fn describe(answer: &Answer, with_message: bool) -> String {
 /// `message_when_stopped`: whether the text of a stop is compared (it is where Git's stdout does not mix in).
 fn same(what: &str, pair: &Pair, oracle: &Answer, native: &Answer, message_when_stopped: bool) {
     let with_message = |answer: &Answer| matches!(answer, Ok(r) if r.stop.is_some()) && message_when_stopped;
+    // An older oracle (before 2.56) words some stops differently: see `describe_in`.
+    let older = match oracle {
+        Ok(r) if r.message.contains("git config advice.") || r.message.ends_with("\nfatal: cherry-pick failed") => {
+            Some(r.message.as_str())
+        }
+        _ => None,
+    };
     assert_eq!(
         describe(oracle, with_message(oracle)),
-        describe(native, with_message(native)),
+        describe_in(native, with_message(native), older),
         "{what}: the answers differ"
     );
     assert_eq!(history_text(&pair.git), history_text(&pair.native), "{what}: the commits differ");

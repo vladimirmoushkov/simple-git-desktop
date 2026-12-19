@@ -61,15 +61,28 @@ pub(super) enum Cleanup {
     Verbatim,
 }
 
+/// `commit.cleanup` as Git reads it: exactly `default`, `whitespace`, `strip`, `scissors` or `verbatim` (case matters),
+/// anything else is `fatal: Invalid cleanup mode <value>`, exit 128, before anything is changed (`git commit` and
+/// `git merge` alike; a cherry-pick only warns). `scissors` is a valid mode that is not done here, which the commit
+/// settings check answers by name.
+pub(super) fn check_cleanup_value(repo: &Repository) -> Result<()> {
+    if let Ok(value) = repo.config()?.get_string("commit.cleanup")
+        && !matches!(value.as_str(), "default" | "whitespace" | "strip" | "scissors" | "verbatim")
+    {
+        return Err(git_error(format!("fatal: Invalid cleanup mode {value}"), 128));
+    }
+    Ok(())
+}
+
 fn cleanup_mode(repo: &Repository) -> Result<Cleanup> {
+    check_cleanup_value(repo)?;
     let config = repo.config()?;
     match config.get_string("commit.cleanup") {
         Err(_) => Ok(Cleanup::Whitespace),
-        Ok(value) => match value.to_ascii_lowercase().as_str() {
-            "default" | "whitespace" => Ok(Cleanup::Whitespace),
+        Ok(value) => match value.as_str() {
             "strip" => Ok(Cleanup::Strip),
             "verbatim" => Ok(Cleanup::Verbatim),
-            _ => Err(git_error(format!("fatal: Invalid cleanup mode {value}"), 128)),
+            _ => Ok(Cleanup::Whitespace),
         },
     }
 }

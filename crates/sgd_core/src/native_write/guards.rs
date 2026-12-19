@@ -52,10 +52,10 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
         ));
     }
     let cleanup = config.get_string("commit.cleanup").ok();
-    if cleanup.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("scissors")) {
+    if cleanup.as_deref() == Some("scissors") {
         return Some(("commit.cleanup".into(), "commit.cleanup is scissors, which is not available yet".into()));
     }
-    if cleanup.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("strip")) {
+    if cleanup.as_deref() == Some("strip") {
         let setting = config
             .get_string("core.commentstring")
             .map(|v| ("core.commentString", v))

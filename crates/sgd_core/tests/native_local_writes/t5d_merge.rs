@@ -483,3 +483,40 @@ fn the_cleanup_refusal_applies_only_where_a_message_is_cleaned() {
     assert!(o.is_ok(), "{o:?}");
     same_text("a true merge with commit.cleanup=default", &pair, &o, &n);
 }
+
+// ---------------------------------------------------------------------------------------- L4 of the second recheck
+
+/// Git reads `commit.cleanup` before it looks at the branches, and takes only `default`, `whitespace`, `strip`,
+/// `scissors` and `verbatim`, spelled exactly: any other value is `fatal: Invalid cleanup mode <value>` for a
+/// fast-forward, an up-to-date branch and a true merge alike, and nothing is changed (not even ORIG_HEAD).
+#[test]
+fn an_invalid_cleanup_value_stops_every_merge_before_anything_changes() {
+    for value in ["Whitespace", "DEFAULT", "Strip", "Verbatim", "bogus", "Scissors"] {
+        for (name, side_only, main_edits) in
+            [("fast_forward", true, false), ("up_to_date", false, true), ("true_merge", true, true)]
+        {
+            let sb = Sandbox::new(&format!("t5dm_l4_{name}_{}", value.trim().to_lowercase()));
+            let pair = history(
+                &sb,
+                |d| {
+                    if side_only {
+                        write(d, "c.txt", "c\n");
+                        commit_all(d, T0 + 100, "side work");
+                    }
+                },
+                |d| {
+                    if main_edits {
+                        write(d, "b.txt", "b changed on main\n");
+                        commit_all(d, T0 + 200, "main work");
+                    }
+                },
+            );
+            pair.both(|d| git_ok(d, &["config", "commit.cleanup", value]));
+            let (o, n) = merge_both(&pair, "side", T0 + 300);
+            let what = format!("{name} with commit.cleanup={value:?}");
+            let refusal = o.as_ref().expect_err(&format!("{what}: Git refuses")).to_string();
+            assert!(refusal.contains("Invalid cleanup mode"), "{what}: {refusal}");
+            same_text(&what, &pair, &o, &n);
+        }
+    }
+}

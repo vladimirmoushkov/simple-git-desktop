@@ -326,15 +326,14 @@ pub fn commit(
         HeadState::Branch { name, target } => (format!("refs/heads/{name}"), *target),
         HeadState::Detached(id) => ("HEAD".to_string(), Some(*id)),
     };
-    // Git lists HEAD first (its old value unknown, shown as zeros) when HEAD is on the branch being updated.
+    // Git 2.56: `preparing` names the update as it was asked for, HEAD, with its real old value; `prepared`, `committed`
+    // and `aborted` name what it became, the branch alone (older Git also listed a HEAD line with zeros first).
+    let asked = transaction_line(old, Some(new_id), "HEAD");
     let line = match &head {
-        HeadState::Branch { .. } => {
-            let mut line = transaction_line(None, Some(new_id), "HEAD");
-            line.extend(transaction_line(old, Some(new_id), &ref_name));
-            line
-        }
-        HeadState::Detached(_) => transaction_line(old, Some(new_id), "HEAD"),
+        HeadState::Branch { .. } => transaction_line(old, Some(new_id), &ref_name),
+        HeadState::Detached(_) => asked.clone(),
     };
+    super::branches::preparing(&mut hooks, &asked, cancel)?;
     if let Err(error) =
         hooks.run("reference-transaction", &["prepared".into()], Some(&line), &[], Strength::Aborts, cancel)
     {

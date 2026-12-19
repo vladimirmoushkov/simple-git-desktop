@@ -137,15 +137,30 @@ pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
 
 // ------------------------------------------------------------------------------------------ reference-transaction
 
-/// `prepared` for one ref update. A hook that refuses stops the operation (and gets `aborted`).
-pub(super) fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
-    if let Err(error) =
-        hooks.run("reference-transaction", &["prepared".into()], Some(line), &[], Strength::Aborts, cancel)
-    {
+/// `preparing` for one ref update: Git 2.56 (the newest, and CI's) runs it before it locks anything, with the update
+/// as it was asked for. A hook that refuses stops the operation (and gets `aborted`).
+pub(super) fn preparing(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
+    announce(hooks, "preparing", line, cancel)
+}
+
+/// `prepared` alone, for the callers that put something between the two (the deletion's `aborted`).
+pub(super) fn prepared_only(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
+    announce(hooks, "prepared", line, cancel)
+}
+
+fn announce(hooks: &mut HookSet, state: &str, line: &[u8], cancel: &Cancel) -> Result<()> {
+    if let Err(error) = hooks.run("reference-transaction", &[state.into()], Some(line), &[], Strength::Aborts, cancel) {
         ended(hooks, "aborted", line);
         return Err(error);
     }
     Ok(())
+}
+
+/// `preparing`, then `prepared`, for one ref update. A hook that refuses at either stops the operation (and gets
+/// `aborted`).
+pub(super) fn prepared(hooks: &mut HookSet, line: &[u8], cancel: &Cancel) -> Result<()> {
+    preparing(hooks, line, cancel)?;
+    prepared_only(hooks, line, cancel)
 }
 
 /// `committed` or `aborted`; these only report.
@@ -191,7 +206,7 @@ fn make_ref(
 }
 
 /// Deletes `target` (still at `tip`) and its reflog, announcing it the way Git does: zeros for both values, and an
-/// `aborted` pass of that transaction before the real one (the oracle test compares the sequence).
+/// `preparing` and `aborted` pass of that transaction before the real one (the oracle test compares the sequence).
 fn drop_ref(
     repo: &Repository,
     hooks: &mut HookSet,
@@ -201,8 +216,9 @@ fn drop_ref(
     cancel: &Cancel,
 ) -> Result<()> {
     let line = transaction_line(None, None, target);
+    preparing(hooks, &line, cancel)?;
     ended(hooks, "aborted", &line);
-    prepared(hooks, &line, cancel)?;
+    prepared_only(hooks, &line, cancel)?;
     if let Err(error) = refs::delete_ref(repo, target, tip, operation) {
         ended(hooks, "aborted", &line);
         return Err(error);

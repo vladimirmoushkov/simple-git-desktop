@@ -440,3 +440,53 @@ pub fn commit_pair(
     let result = sgd_core::native_write::commit(&git, &location, &request, &sgd_core::Cancel::new());
     (oracle, result)
 }
+
+/// Whether the Git under test runs the `reference-transaction` hook in its `preparing` state (Git 2.56, the newest and
+/// CI's). That Git also names only the branch in `prepared` and `committed`, where older Git added a HEAD line. The
+/// engine follows the newest Git, so a test that compares hook logs sees the whole log with it and [`hook_view`] with
+/// an older one.
+pub fn git_announces_preparing() -> bool {
+    static NEWER: OnceLock<bool> = OnceLock::new();
+    *NEWER.get_or_init(|| {
+        let sb = Sandbox::new("hook_phases");
+        let repo = sb.path("r");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        let hook = git_dir(&repo).join("hooks").join("reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ncat >/dev/null\necho \"$1\" >> .git/phases\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let made = git_dated_try(&repo, T0, &["commit", "-q", "--allow-empty", "-m", "probe"]);
+        assert!(made.ok(), "{}", made.text());
+        read(&git_dir(&repo), "phases").lines().any(|phase| phase.trim() == "preparing")
+    })
+}
+
+/// A hook log (blocks that start with `== `, `reference-transaction` ones followed by `stdin:` lines) as it compares
+/// with the built-in engine's under any Git: with Git 2.56 as it is; with older Git without the `preparing` blocks
+/// and the HEAD lines that only the older announcements had.
+pub fn hook_view(log: &str) -> String {
+    if git_announces_preparing() {
+        return log.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_preparing = false;
+    for line in log.lines() {
+        if line.starts_with("== ") {
+            in_preparing = line.starts_with("== reference-transaction preparing");
+        }
+        let head_line = line.starts_with("stdin: ") && line.ends_with(" HEAD");
+        if !in_preparing && !head_line {
+            kept.push(line);
+        }
+    }
+    let mut text = kept.join("\n");
+    if log.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}

@@ -15,7 +15,7 @@
 //! hooks that are active can run. Every ref update names the value it replaces. What cannot be done exactly like Git
 //! (signed commits, a commit encoding other than UTF-8) is refused by name before the first write.
 
-use super::branches::{ended, prepared};
+use super::branches::{ended, prepared, prepared_only, preparing};
 use super::commit::{ref_error, transaction_line};
 use super::guards;
 use super::head::{HeadLock, LogEntry};
@@ -59,7 +59,7 @@ fn step(name: &str, what: &str) -> Result<()> {
 }
 
 /// Moves `refs/heads/<branch>` from `old` to `new` the way `git update-ref -m <message>` does with HEAD on that branch:
-/// one `reference-transaction` announcement naming the branch and HEAD, the update under the ref's lock with the old
+/// one `reference-transaction` announcement naming the branch, the update under the ref's lock with the old
 /// value checked, and Git's reflog lines. `new == None` deletes the branch (its reflog goes; HEAD's log gets the
 /// deletion line).
 #[allow(clippy::too_many_arguments)]
@@ -76,13 +76,16 @@ fn move_branch(
     cancel: &Cancel,
 ) -> Result<()> {
     let full = format!("refs/heads/{branch}");
-    let mut line = transaction_line(Some(old), new, &full);
-    line.extend(transaction_line(Some(old), new, "HEAD"));
+    // Git 2.56 names the branch alone: HEAD's reflog line is no longer a part of the announcement
+    let line = transaction_line(Some(old), new, &full);
     if new.is_none() {
-        // Git announces the deletion of a ref once as `aborted` with zeros before the real transaction
+        // Git announces the deletion of a ref once as `preparing`, then `aborted` with zeros, before the real transaction
+        preparing(hooks, &line, cancel)?;
         ended(hooks, "aborted", &transaction_line(None, None, &full));
+        prepared_only(hooks, &line, cancel)?;
+    } else {
+        prepared(hooks, &line, cancel)?;
     }
-    prepared(hooks, &line, cancel)?;
     let result = match new {
         Some(new) => {
             step(failpoint, "cannot update the branch")?;

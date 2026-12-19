@@ -408,6 +408,24 @@ fn local_branch<'a>(repo: &'a Repository, name: &str) -> Result<git2::Branch<'a>
 fn branch(directory: &Path, args: &[&str]) -> Result<String> {
     let repo = open(directory)?;
     let (flags, rest) = split(args);
+    if flags == ["--show-current"] && rest.is_empty() {
+        let head = repo.find_reference("HEAD")?;
+        let name = head.symbolic_target().ok().flatten().and_then(|target| target.strip_prefix("refs/heads/")).unwrap_or_default();
+        return Ok(format!("{name}\n"));
+    }
+    // `branch --list [<name>]`: the local branches with that exact name (all without one), the current one starred.
+    if flags == ["--list"] && rest.len() <= 1 {
+        let current = repo.head().ok().and_then(|head| head.shorthand().ok().map(str::to_string));
+        let mut text = String::new();
+        for entry in repo.branches(Some(git2::BranchType::Local))? {
+            let (branch, _) = entry?;
+            let name = branch.name()?.unwrap_or_default().to_string();
+            if rest.first().is_none_or(|wanted| *wanted == name.as_str()) {
+                text.push_str(&format!("{} {name}\n", if current.as_deref() == Some(name.as_str()) { '*' } else { ' ' }));
+            }
+        }
+        return Ok(text);
+    }
     if let Some(upstream) = flags.iter().find_map(|flag| flag.strip_prefix("--set-upstream-to=")) {
         let name = match rest.first() {
             Some(name) => name.to_string(),
@@ -750,15 +768,19 @@ fn update_ref(directory: &Path, args: &[&str]) -> Result<String> {
 
 fn push(directory: &Path, args: &[&str]) -> Result<String> {
     let (flags, rest) = split(args);
-    let [remote_name, branch] = rest.as_slice() else { bail!("push: `push [-u] <remote> <branch>` is supported") };
+    let Some((remote_name, branches)) = rest.split_first().filter(|(_, branches)| !branches.is_empty()) else {
+        bail!("push: `push [-u] <remote> <branch>...` is supported")
+    };
     let repo = open(directory)?;
     let mut remote = repo.find_remote(remote_name)?;
-    remote.push(&[format!("refs/heads/{branch}:refs/heads/{branch}")], None)?;
-    // Git moves the remote-tracking branch when a push succeeds.
-    let tip = local_branch(&repo, branch)?.get().peel_to_commit()?.id();
-    repo.reference(&format!("refs/remotes/{remote_name}/{branch}"), tip, true, "update by push")?;
-    if flags.iter().any(|flag| ["-u", "--set-upstream"].contains(flag)) {
-        local_branch(&repo, branch)?.set_upstream(Some(&format!("{remote_name}/{branch}")))?;
+    for branch in branches {
+        remote.push(&[format!("refs/heads/{branch}:refs/heads/{branch}")], None)?;
+        // Git moves the remote-tracking branch when a push succeeds.
+        let tip = local_branch(&repo, branch)?.get().peel_to_commit()?.id();
+        repo.reference(&format!("refs/remotes/{remote_name}/{branch}"), tip, true, "update by push")?;
+        if flags.iter().any(|flag| ["-u", "--set-upstream"].contains(flag)) {
+            local_branch(&repo, branch)?.set_upstream(Some(&format!("{remote_name}/{branch}")))?;
+        }
     }
     Ok(String::new())
 }

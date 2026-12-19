@@ -581,7 +581,7 @@ pub(crate) fn announce_bytes(
     strength: Strength,
     cancel: &Cancel,
 ) -> Result<()> {
-    hooks.run("reference-transaction", &[state.to_string()], Some(lines), &[], strength, cancel).map(|_| ())
+    crate::native_write::hooks::announce_state(hooks, state, lines, strength, cancel).map(|_| ())
 }
 
 pub(crate) fn announce(

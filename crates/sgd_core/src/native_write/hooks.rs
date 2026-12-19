@@ -471,6 +471,19 @@ fn spawn_and_wait(mut command: Command, stdin: Option<&[u8]>, cancel: &Cancel, n
 
 // ------------------------------------------------------------------------------------------ reference-transaction
 
+/// The one call of the `reference-transaction` hook, for every writer of references (commit, undo, squash, branches and
+/// the fetch's batches): the state (`preparing`, `prepared`, `committed`, `aborted`) is its argument and `lines` (one
+/// `<old> <new> <ref>` line for each reference) its standard input.
+pub(crate) fn announce_state(
+    hooks: &mut HookSet,
+    state: &str,
+    lines: &[u8],
+    strength: Strength,
+    cancel: &Cancel,
+) -> Result<Option<HookRun>> {
+    hooks.run("reference-transaction", &[state.to_string()], Some(lines), &[], strength, cancel)
+}
+
 /// One ref transaction as Git 2.56 announces it to the `reference-transaction` hook; every write of the engine that
 /// updates a ref announces it through this type, so the rules are in one place. Checked against Git 2.56.1 (what CI
 /// uses; 2.46.2 differs in the first two points):
@@ -527,7 +540,7 @@ impl RefTransaction {
         strength: Strength,
         cancel: &Cancel,
     ) -> Result<Option<HookRun>> {
-        hooks.run("reference-transaction", &[state.into()], Some(lines), &[], strength, cancel)
+        announce_state(hooks, state, lines, strength, cancel)
     }
 
     /// `preparing`, then `prepared`. A hook that refuses stops the write: it is `aborted` and the error returned.

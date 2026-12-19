@@ -1089,10 +1089,9 @@ fn a_branch_moved_during_the_fetch_is_declined_by_name() {
 /// given the same stat state: `keep.txt` recorded at S+0.1 s, the index written at S+0.5 s, `keep.txt` saved with the same
 /// size at S+0.3 s, so both list it in `diff-files` before the pull.
 ///
-/// Waits for the merge of nogit/proof (`IndexTxn::commit` smudging racy entries, with `smudge_racy` taking the engine's
-/// converter); run with `--ignored` to see it fail until then.
+/// The pull writes the index through `IndexTxn`, which smudges racy entries with the engine's converter before it
+/// commits (review H3).
 #[test]
-#[ignore = "waits for nogit/proof's IndexTxn racy-entry smudge (review H3)"]
 fn a_racily_clean_entry_is_smudged_by_the_pull_as_git_smudges_it() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let set_time = |path: &Path, at: SystemTime| {

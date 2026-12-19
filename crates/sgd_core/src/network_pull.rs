@@ -331,6 +331,12 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             return Err(stop(&mut hooks, error));
         }
     };
+    // the files the write made are up to date, as Git marks them; an entry it did not stat is smudged when it is racily
+    // clean, compared as `git add` reads the file (a converted one keeps its size), as Git does when it writes the index
+    txn.mark_fresh(applied.written.iter().cloned());
+    if let Err(error) = native_write::staging::smudge_racy_entries(&mut txn, git, OP) {
+        return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
+    }
     match txn.commit_if_changed() {
         Ok(_) => {}
         Err(error) => {

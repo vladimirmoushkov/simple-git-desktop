@@ -174,6 +174,8 @@ fn validate(ctx: &Context, found: &Registered, location: &RepositoryLocation, fo
             return Err(fail(format!("'{dotgit}' does not exist")));
         }
         Err(_) => return Err(fail(format!("'{dotgit}' is not a .git file, error code 1"))),
+        // a folder is code 10 in Git 2.56 (earlier Git said 2 for it: the newest Git is followed)
+        Ok(meta) if meta.is_dir() => return Err(fail(format!("'{dotgit}' is not a .git file, error code 10"))),
         Ok(meta) if !meta.is_file() => return Err(fail(format!("'{dotgit}' is not a .git file, error code 2"))),
         Ok(_) => {}
     }

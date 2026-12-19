@@ -166,7 +166,20 @@ fn remove_both(s: &Sides, folder: &str, force: u8, label: &str) -> Outcome {
     let expected = git_side(s, folder, force);
     let actual = native_side(s, folder, force);
     let context = format!("{label}: remove {folder} (force {force})");
-    assert_eq!(actual, expected, "outcome of {context}");
+    // Git 2.56 numbers a folder where the `.git` file should be 10 (earlier Git: 2); this engine says 10, the newest
+    let older = |outcome: &Outcome| match outcome {
+        Outcome::Failed(128, text) => {
+            Outcome::Failed(128, text.replace("is not a .git file, error code 10", "is not a .git file, error code 2"))
+        }
+        other => other.clone(),
+    };
+    if folder.ends_with("isdir") {
+        assert!(
+            matches!(&actual, Outcome::Failed(128, text) if text.contains("error code 10")),
+            "{context}: {actual:?}"
+        );
+    }
+    assert_eq!(older(&actual), older(&expected), "outcome of {context}");
     compare_folders(s, &context);
     actual
 }

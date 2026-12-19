@@ -3,7 +3,8 @@
 //! so that a busy machine slows both alike.
 //!
 //! Run with `cargo test --test native_worktree_remove_speed -- --ignored --nocapture`. `SGD_SPEED_FILES` sets the
-//! number of files (1,000), `SGD_SPEED_REPS` the turns (3), `SGD_SPEED_MAX` the largest ratio of ours to Git's that
+//! number of files (1,000), `SGD_SPEED_IGNORED` the ignored files in each worktree (a tenth of the files),
+//! `SGD_SPEED_REPS` the turns (3), `SGD_SPEED_MAX` the largest ratio of ours to Git's that
 //! passes (1.5). Each result is an `EVIDENCE|speed worktree-remove ...` line.
 
 #[path = "common/mod.rs"]
@@ -40,7 +41,8 @@ fn build(dir: &Path, files: usize) {
 fn add_worktree(repo: &Path, root: &Path, name: &str, files: usize, extra: bool) -> std::path::PathBuf {
     let path = root.join(name);
     git_ok(repo, &["worktree", "add", "-q", "--detach", "--", &path.display().to_string()]);
-    for file in 0..files / 10 {
+    // the ignored files: a tenth of the tracked ones, or `SGD_SPEED_IGNORED` of them (a large ignored folder)
+    for file in 0..env_usize("SGD_SPEED_IGNORED", files / 10) {
         write(&path, &format!("ign/i{file}.txt"), "ignored\n");
     }
     if extra {
@@ -99,7 +101,8 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
         let ratio = o.as_secs_f64() / g.as_secs_f64();
         worst = worst.max(ratio);
         println!(
-            "EVIDENCE|speed worktree-remove {label} files={files} git_ms={} ours_ms={} ratio={ratio:.2}",
+            "EVIDENCE|speed worktree-remove {label} files={files} ignored={} git_ms={} ours_ms={} ratio={ratio:.2}",
+            env_usize("SGD_SPEED_IGNORED", files / 10),
             g.as_millis(),
             o.as_millis()
         );

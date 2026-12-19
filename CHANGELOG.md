@@ -10,6 +10,11 @@
 
 ### Fixed
 
+- Stash with the built-in engine converts the files it saves as `git add` does, on several threads, and refuses what `core.safecrlf=true` refuses with Git's words (`LF would be replaced by CRLF in <file>`, then `Cannot save the current worktree state` or `Cannot save the untracked files`); a cancelled stash leaves no lock and nothing staged.
+- Taking "ours" or "theirs" for a conflicted file no longer stops under `core.safecrlf=true` on a file with mixed line endings, and no longer hashes the file twice.
+- Pull with the built-in engine smudges a racily clean index entry after moving the branch forward, as Git does.
+- Renaming a branch tells a `reference-transaction` hook what Git 2.56 tells it: the old name with the id it had, a HEAD update for the checked-out branch, and nothing for the new name.
+- A branch name that is not valid in New worktree is refused with Git 2.56's words, including the `advice.refSyntax` hint.
 - Staging an embedded repository that has no commit adds Git 2.56's `unable to index file` line to the error.
 - Staging an ignored file ends its hint with `git config set advice.addIgnoredFile false`, as Git 2.56 words it.
 - With Git 2.56 (the newest) the app's own commit, branch, switch, undo and squash announce their reference updates to a `reference-transaction` hook as Git does: a `preparing` call first, which can refuse the update, and `prepared` and `committed` naming the branch (older Git also listed a HEAD line).

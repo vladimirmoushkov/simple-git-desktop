@@ -30,6 +30,7 @@ use super::integrate::{
 use super::merge_compute::{MergedEntry, compute_with_base};
 use super::merge_state::{self, Labels};
 use super::refs::{HeadState, subject};
+use super::worktree_guard;
 use crate::cherry_pick::read_sequencer_files;
 use crate::model::{CherryPickOptions, CherryPickResult, CherryPickStop, RepositoryLocation};
 use crate::process::{git_error, unsupported_error};
@@ -220,7 +221,7 @@ impl<'a> Run<'a> {
                     "\nhint: After resolving the conflicts, mark them with\nhint: \"git add/rm <pathspec>\", then run\n\
                      hint: \"git cherry-pick --continue\".\nhint: You can instead skip this commit with \"git cherry-pick --skip\".\n\
                      hint: To abort and get back to the state before \"git cherry-pick\",\nhint: run \"git cherry-pick --abort\".\n\
-                     hint: Disable this message with \"git config advice.mergeConflict false\"",
+                     hint: Disable this message with \"git config set advice.mergeConflict false\"",
                 );
             }
             if !worked.report.is_empty() {
@@ -267,7 +268,8 @@ impl<'a> Run<'a> {
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str(&format!("error: '{}' hook failed\nfatal: cherry-pick failed", failed.hook));
+                    // Git 2.56 ends here (2.46 added `fatal: cherry-pick failed`)
+                    text.push_str(&format!("error: '{}' hook failed", failed.hook));
                     Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message: text })
                 }
                 None => Err(error),
@@ -425,6 +427,15 @@ fn stopped_after_commit(error: &anyhow::Error) -> Option<String> {
     if let Some(unsupported) = crate::unsupported(error) {
         let reason = unsupported.requirement.trim_end_matches('.');
         let reason = reason.strip_suffix("; nothing was changed").unwrap_or(reason);
+        // the decline's own "Nothing was changed." is no longer true: a commit was made in this call
+        let reason = reason.replace(" Nothing was changed.", "").replace(" Nothing was changed", "");
+        let mut chars = reason.chars();
+        let reason = match (chars.next(), chars.next()) {
+            (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => {
+                format!("{}{}", first.to_lowercase(), &reason[first.len_utf8()..])
+            }
+            _ => reason,
+        };
         return Some(format!("Simple Git Desktop can't {} yet: {reason}.{TAIL}", unsupported.operation));
     }
     let held = super::lock_held(error)?;
@@ -579,6 +590,18 @@ fn step(
     let before = run.head;
     let original = files.head.as_deref().and_then(|h| Oid::from_str(h).ok());
     let stopped_on_pick = git_dir.join("CHERRY_PICK_HEAD").is_file();
+    // Git's sequencer takes only `pick` lines in a cherry-pick's todo: a hand-edited list with a blank, white-space or
+    // comment line is refused the way it words a todo of another kind. Continue stops before it commits; Skip first
+    // does its `reset --merge` (below), then stops. `sequencer/` stays.
+    let bad_todo = std::fs::read(git_dir.join("sequencer").join("todo")).is_ok_and(|bytes| {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        !text.is_empty() && text.split('\n').any(|line| line.trim().is_empty() || line.starts_with('#'))
+    });
+    let bad_todo_error = || git_error("error: cannot cherry-pick during a revert.\nfatal: cherry-pick failed", 128);
+    if bad_todo && !skip {
+        return Err(bad_todo_error());
+    }
     let mut remaining: Vec<Oid> = files
         .todo
         .iter()
@@ -606,6 +629,12 @@ fn step(
             })?;
             clear_pick_files(&git_dir);
             let _ = std::fs::remove_file(git_dir.join("AUTO_MERGE"));
+            if bad_todo {
+                // the command-line engine reports this one as a stop (the skip itself was done)
+                let message = "error: cannot cherry-pick during a revert.\nfatal: cherry-pick failed".to_string();
+                let outcome = Outcome::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message };
+                return run.result(outcome, Vec::new(), String::new());
+            }
         } else {
             // the commit of the resolved pick: Git runs `git commit`, so the engine's own commit is the answer
             let committed = super::commit::commit(git, location, &CommitRequest::default(), cancel);
@@ -715,6 +744,33 @@ pub fn abort_cherry_pick(
     Ok(())
 }
 
+/// The paths a refused move names, each with the words of Git's plumbing for it (`reset --merge`'s
+/// `Untracked working tree file ... would be overwritten by merge.`, `Updating ... would lose untracked files in it`
+/// or `Entry ... not uptodate. Cannot merge.`), as `(path, line)`.
+fn blockers(error: &anyhow::Error) -> Vec<(String, String)> {
+    let mut lines: Vec<(String, String)> = Vec::new();
+    let mut kind = 0;
+    for line in error.to_string().lines() {
+        if line.starts_with("error: ") {
+            kind = if line.contains("untracked working tree files would be overwritten") {
+                1
+            } else if line.contains("directories would lose untracked files") {
+                2
+            } else {
+                0
+            };
+        } else if let Some(path) = line.strip_prefix('\t') {
+            let said = match kind {
+                1 => format!("error: Untracked working tree file '{path}' would be overwritten by merge."),
+                2 => format!("error: Updating '{path}' would lose untracked files in it"),
+                _ => format!("error: Entry '{path}' not uptodate. Cannot merge."),
+            };
+            lines.push((path.to_string(), said));
+        }
+    }
+    lines
+}
+
 /// `git reset --merge <target>`: HEAD's branch moves to `target`, the index is `target`'s, and the files of the paths the
 /// index differed on go back to `target`'s: an unmerged path whatever its working file holds, a staged one only if the
 /// working file is still what the index has (otherwise Git refuses before it writes anything, and so does this).
@@ -760,10 +816,24 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
             .filter(|d| d.status() != git2::Delta::Deleted)
             .find_map(|d| d.new_file().path().map(|p| p.to_string_lossy().into_owned()));
         if let Some(path) = dirty {
+            // Git stops at the first path in path order that blocks, whatever the reason: an untracked file in the way
+            // can sort before the changed one (the proof is read-only)
+            let mut first = (path.clone(), format!("error: Entry '{path}' not uptodate. Cannot merge."));
+            let request = worktree_guard::MoveRequest {
+                git: run.git,
+                location: run.location,
+                operation: OP,
+                wording: MERGE_WORDING,
+                changes: &all,
+            };
+            if let Err(error) = worktree_guard::prove_move(&request, repo, &settled)
+                && let Some(other) = blockers(&error).into_iter().min()
+                && other.0 < first.0
+            {
+                first = other;
+            }
             return Err(git_error(
-                format!(
-                    "error: Entry '{path}' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision '{label}'."
-                ),
+                format!("{}\nfatal: Could not reset index file to revision '{label}'.", first.1),
                 128,
             ));
         }
@@ -788,34 +858,13 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         {
             return error;
         }
-        // Git's plumbing words each path on a line of its own, in the order of the paths
-        let text = error.to_string();
-        let mut lines: Vec<(String, String)> = Vec::new();
-        let mut kind = 0;
-        for line in text.lines() {
-            if line.starts_with("error: ") {
-                kind = if line.contains("untracked working tree files would be overwritten") {
-                    1
-                } else if line.contains("directories would lose untracked files") {
-                    2
-                } else {
-                    0
-                };
-            } else if let Some(path) = line.strip_prefix('\t') {
-                let said = match kind {
-                    1 => format!("error: Untracked working tree file '{path}' would be overwritten by merge."),
-                    2 => format!("error: Updating '{path}' would lose untracked files in it"),
-                    _ => format!("error: Entry '{path}' not uptodate. Cannot merge."),
-                };
-                lines.push((path.to_string(), said));
+        // Git's plumbing stops at the first path, in path order, that blocks the move, and names only that one
+        match blockers(&error).into_iter().min() {
+            Some((_, said)) => {
+                git_error(format!("{said}\nfatal: Could not reset index file to revision '{label}'."), 128)
             }
+            None => error,
         }
-        if lines.is_empty() {
-            return error;
-        }
-        lines.sort();
-        let first: Vec<String> = lines.into_iter().map(|(_, said)| said).collect();
-        git_error(format!("{}\nfatal: Could not reset index file to revision '{label}'.", first.join("\n")), 128)
     })?;
     if landed.rewritten || !unmerged.is_empty() {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);

@@ -900,3 +900,32 @@ fn a_pick_that_stops_after_a_commit_once_the_changes_are_stashed_says_where_they
     );
     assert_eq!(run(&checkout, &["stash", "list"]).trim(), format!("stash@{{0}}: On feature: {stash}"));
 }
+
+/// The same, with one commit and a failure that is no stop: `commit.cleanup` with no value is refused by name before
+/// any pick, so it is the error path of the run that must name the stash (a hook that refuses the pick is a stop, which
+/// the test above covers). Taking `after_stash` out of `run` makes this test fail.
+#[gpui::test]
+fn a_pick_refused_after_the_changes_are_stashed_says_where_they_are(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_refused_after_stash");
+    let checkout = repository(&sandbox, "refusedafter");
+    sandbox.write(&checkout, "README.md", "# work in progress\n");
+    let config = checkout.join(".git").join("config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}[commit]\n\tcleanup\n")).unwrap();
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Add g.txt"]);
+    let _dialog = open_dialog(&h, cx);
+    accept_open(&h, cx);
+    assert!(
+        pump(cx, |cx| h.operations.read_with(cx, |operations, _| operations.has_error())),
+        "no error; notice {:?}",
+        h.notice(cx)
+    );
+    let error = h.operations.read_with(cx, |operations, _| operations.error().cloned()).unwrap();
+    let stash = "Before cherry-picking 1 commit from main";
+    let text = format!("{}\n{}", error.summary, error.details);
+    assert!(text.contains(&format!("Your changes are safe in the stash “{stash}”")), "{text}");
+    assert!(text.contains("commit.cleanup"), "{text}");
+    assert_eq!(run(&checkout, &["stash", "list"]).trim(), format!("stash@{{0}}: On feature: {stash}"));
+}

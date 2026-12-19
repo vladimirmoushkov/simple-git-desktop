@@ -397,6 +397,8 @@ fn merge_branch_run(
     guards::refuse_sparse_checkout(&repo, OP)?;
     merge_state::refuse_unreproduced_settings(&repo, OP, Some(branch))?;
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
+    // Git reads the cleanup mode first, whatever the merge turns out to be (a fast-forward and "Already up to date." too)
+    super::commit::check_cleanup_value(&repo)?;
     let their_ref = format!("refs/heads/{source}");
     let theirs = repo
         .refname_to_id(&their_ref)
@@ -427,8 +429,8 @@ fn merge_branch_run(
     // `default` means then); `strip`, `scissors` and `verbatim` are not done here. A fast-forward and an up-to-date
     // branch make no message, so they are not asked
     if let Ok(value) = repo.config()?.get_string("commit.cleanup")
-        && !value.eq_ignore_ascii_case("whitespace")
-        && !value.eq_ignore_ascii_case("default")
+        && value != "whitespace"
+        && value != "default"
     {
         return Err(unsupported_error(
             OP.to_string(),

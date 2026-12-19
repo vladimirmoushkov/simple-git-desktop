@@ -481,39 +481,52 @@ fn lines_of(tag: &str) -> String {
     (1..=8).map(|n| format!("{tag} line {n}\n")).collect()
 }
 
-/// `merge.renames=false` or `diff.renames=false`: Git 2.46's `merge` and `merge-tree` still detect renames (the answer
-/// depends on the Git), so the engine refuses rather than guess.
-///
-/// Checked against Git 2.46.2.windows.1 only (2026-12-17): with `merge.renames=false` in the repository's configuration,
-/// `merge-tree --write-tree`, `merge --no-commit` and `-X no-renames` all still report a rename (`R a.txt -> b.txt`) and
-/// merge this history cleanly, with an exact rename and with a rename that also edits the file, with and without the
-/// system configuration; the manual says the setting turns detection off. Why is not known (Git's source is not on this
-/// machine). A Git that follows the manual would conflict here, so what the engine would answer differs by Git
-/// version: it refuses, and the test prints Git's answer and version as evidence so a newer Git's behaviour is visible.
+/// `merge.renames=false` or `diff.renames=false`: Git 2.56 follows them (a rename met by an edit is then a modify/delete
+/// conflict), and so does the engine; `merge.renames` wins over `diff.renames` when both are set. Git 2.46's `merge` and
+/// `merge-tree` ignored the setting (checked against Git 2.46.2.windows.1 on 2026-12-17, and against 2.56.1.windows.1 on
+/// 2026-12-18, which honours it in `merge-tree`, `merge` and `cherry-pick` alike); the engine follows the newest Git, the
+/// one CI uses, so this test fails against 2.46.2. Values that are not booleans (`copies`) are refused by name.
 #[test]
-fn a_setting_that_turns_rename_detection_off_is_refused() {
+fn a_setting_that_turns_rename_detection_off_is_followed_like_git_2_56() {
     let edited = LINES.replace("zeta six", "zeta SIX");
-    for key in ["merge.renames", "diff.renames"] {
+    for (merge, diff, renames) in [
+        (None, None, true),
+        (Some("false"), None, false),
+        (None, Some("false"), false),
+        (Some("true"), Some("false"), true),
+        (Some("false"), Some("true"), false),
+        (Some("no"), None, false),
+    ] {
         let (_s, dir, o, t) = history(
             "set_renames",
             &[("a.txt", LINES), ("k.txt", "keep\n")],
             &[("a.txt", None), ("b.txt", Some(LINES))],
             &[("a.txt", Some(edited.as_str()))],
         );
-        set_config(&dir, key, "false");
-        assert_eq!(answer(&dir, &o, &t), Err(format!("settings: {key}")));
-        let git_says = git_try(&dir, &["merge-tree", "--write-tree", &o.to_string(), &t.to_string()]);
+        for (key, value) in [("merge.renames", merge), ("diff.renames", diff)] {
+            if let Some(value) = value {
+                set_config(&dir, key, value);
+            }
+        }
+        let said = answer(&dir, &o, &t);
+        let want = if renames { "both merge cleanly to the same tree" } else { "both report the same conflicts" };
+        assert_eq!(said, Ok(want), "merge.renames={merge:?} diff.renames={diff:?}");
         evidence(
             "merge.renames off",
             format!(
-                "{key}=false: {} says {} (the engine refuses either way)",
-                git_ok(&dir, &["--version"]).trim(),
-                if git_says.ok() { "clean, renames still detected" } else { "conflicts, renames not detected" }
+                "merge.renames={merge:?} diff.renames={diff:?}: {} and the engine agree: {want}",
+                git_ok(&dir, &["--version"]).trim()
             ),
         );
-        set_config(&dir, key, "true");
-        assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"), "{key}=true");
     }
+    let (_s, dir, o, t) = history(
+        "set_renames_copies",
+        &[("a.txt", LINES), ("k.txt", "keep\n")],
+        &[("a.txt", None), ("b.txt", Some(LINES))],
+        &[("a.txt", Some(edited.as_str()))],
+    );
+    set_config(&dir, "merge.renames", "copies");
+    assert_eq!(answer(&dir, &o, &t), Err("settings: merge.renames".to_string()), "not a boolean: refused by name");
 }
 
 /// `merge.directoryRenames=false`: a file added to a folder that moved stays where it was added.

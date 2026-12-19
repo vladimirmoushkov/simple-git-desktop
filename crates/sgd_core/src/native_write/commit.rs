@@ -24,7 +24,7 @@
 
 use super::guards::{self, comment_char};
 use super::head::HeadLock;
-use super::hooks::{HookRun, HookSet, Strength};
+use super::hooks::{HookRun, HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
@@ -61,15 +61,28 @@ pub(super) enum Cleanup {
     Verbatim,
 }
 
+/// `commit.cleanup` as Git reads it: exactly `default`, `whitespace`, `strip`, `scissors` or `verbatim` (case matters),
+/// anything else is `fatal: Invalid cleanup mode <value>`, exit 128, before anything is changed (`git commit` and
+/// `git merge` alike; a cherry-pick only warns). `scissors` is a valid mode that is not done here, which the commit
+/// settings check answers by name.
+pub(super) fn check_cleanup_value(repo: &Repository) -> Result<()> {
+    if let Ok(value) = repo.config()?.get_string("commit.cleanup")
+        && !matches!(value.as_str(), "default" | "whitespace" | "strip" | "scissors" | "verbatim")
+    {
+        return Err(git_error(format!("fatal: Invalid cleanup mode {value}"), 128));
+    }
+    Ok(())
+}
+
 fn cleanup_mode(repo: &Repository) -> Result<Cleanup> {
+    check_cleanup_value(repo)?;
     let config = repo.config()?;
     match config.get_string("commit.cleanup") {
         Err(_) => Ok(Cleanup::Whitespace),
-        Ok(value) => match value.to_ascii_lowercase().as_str() {
-            "default" | "whitespace" => Ok(Cleanup::Whitespace),
+        Ok(value) => match value.as_str() {
             "strip" => Ok(Cleanup::Strip),
             "verbatim" => Ok(Cleanup::Verbatim),
-            _ => Err(git_error(format!("fatal: Invalid cleanup mode {value}"), 128)),
+            _ => Ok(Cleanup::Whitespace),
         },
     }
 }
@@ -326,28 +339,12 @@ pub fn commit(
         HeadState::Branch { name, target } => (format!("refs/heads/{name}"), *target),
         HeadState::Detached(id) => ("HEAD".to_string(), Some(*id)),
     };
-    // Git lists HEAD first (its old value unknown, shown as zeros) when HEAD is on the branch being updated.
-    let line = match &head {
-        HeadState::Branch { .. } => {
-            let mut line = transaction_line(None, Some(new_id), "HEAD");
-            line.extend(transaction_line(old, Some(new_id), &ref_name));
-            line
-        }
-        HeadState::Detached(_) => transaction_line(old, Some(new_id), "HEAD"),
+    // On a branch Git announces `preparing` with HEAD and the later states with the branch alone (`RefTransaction`)
+    let transaction = match &head {
+        HeadState::Branch { .. } => RefTransaction::head_update(old, Some(new_id), &ref_name),
+        HeadState::Detached(_) => RefTransaction::new(transaction_line(old, Some(new_id), "HEAD")),
     };
-    if let Err(error) =
-        hooks.run("reference-transaction", &["prepared".into()], Some(&line), &[], Strength::Aborts, cancel)
-    {
-        let _ = hooks.run(
-            "reference-transaction",
-            &["aborted".into()],
-            Some(&line),
-            &[],
-            Strength::Reports,
-            &Cancel::new(),
-        );
-        return Err(error);
-    }
+    transaction.prepare(&mut hooks, cancel)?;
     // On a branch, HEAD must still be what it was when the commit started: its lock is held for the update, so
     // nobody can point it elsewhere between the check and the write.
     let updated = match (&head, old) {
@@ -363,33 +360,16 @@ pub fn commit(
     let updated = match updated {
         Ok(result) => result,
         Err(error) => {
-            let _ = hooks.run(
-                "reference-transaction",
-                &["aborted".into()],
-                Some(&line),
-                &[],
-                Strength::Reports,
-                &Cancel::new(),
-            );
+            transaction.aborted(&mut hooks);
             return Err(error);
         }
     };
     if let Err(error) = updated {
-        let _ = hooks.run(
-            "reference-transaction",
-            &["aborted".into()],
-            Some(&line),
-            &[],
-            Strength::Reports,
-            &Cancel::new(),
-        );
+        transaction.aborted(&mut hooks);
         return Err(ref_error("commit", &repo, &ref_name, error));
     }
     // From here the commit exists: nothing below fails the call.
-    let uncancellable = Cancel::new();
-    if let Ok(Some(run)) =
-        hooks.run("reference-transaction", &["committed".into()], Some(&line), &[], Strength::Reports, &uncancellable)
-    {
+    if let Some(run) = transaction.committed(&mut hooks) {
         reported.push(run);
     }
 

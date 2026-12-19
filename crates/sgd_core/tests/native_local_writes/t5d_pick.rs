@@ -849,7 +849,8 @@ fn a_later_pick_declined_by_name_after_a_commit_is_a_stop_with_the_rest_to_do() 
         .cherry_pick(&pair.location(), &ids, &options(true), None, &Cancel::new())
         .expect("the branch moved, so this is a stop, not an error");
     assert_eq!(result.stop, Some(sgd_core::CherryPickStop::Other), "{result:?}");
-    assert!(!result.message.contains("nothing was changed"), "{}", result.message);
+    assert!(!result.message.to_lowercase().contains("nothing was changed"), "{}", result.message);
+    assert!(result.message.contains("yet: this merge is not done here yet (kind change)"), "{}", result.message);
     assert!(result.message.contains("in progress") && result.message.contains("kind"), "{}", result.message);
     // the first pick is exactly what `git cherry-pick` makes of it, the rest is in the todo, Abort is possible
     git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "-x", "side~1"]);
@@ -974,5 +975,119 @@ fn the_last_pick_test_reads_bytes_like_gits_have_finished_the_last_pick() {
         assert_eq!(git_dir(&pair.native).join("sequencer").exists(), folder_stays, "{name}: the engine's folder");
         assert_same(name, &pair);
         assert_eq!(without_editmsg(state_files(&pair.git)), without_editmsg(state_files(&pair.native)), "{name}");
+    }
+}
+
+#[test]
+fn a_hand_edited_todo_with_a_blank_space_or_comment_line_is_refused_by_continue_and_skip_like_git() {
+    for what in ["continue", "skip"] {
+        // what is put before, between and after the lines Git wrote
+        for (name, before, after) in [
+            ("blank_before", "\n", ""),
+            ("spaces_before", "   \n", ""),
+            ("comment_before", "# a comment\n", ""),
+            ("comment_after", "", "# a comment\n"),
+            ("blank_after", "", "\n"),
+            ("clean", "", ""),
+        ] {
+            let sb = Sandbox::new(&format!("t5dn_l2_{what}_{name}"));
+            let pair = history(&sb, true);
+            let (o, n) = pick_both(&pair, &["side~1", "side~2"], &options(true), T0 + 300);
+            assert!(matches!(&o, Ok(r) if !r.completed()), "{name}: git must stop: {o:?}");
+            same(name, &pair, &o, &n, false);
+            pair.both(|d| {
+                let path = git_dir(d).join("sequencer").join("todo");
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, format!("{before}{text}{after}")).unwrap();
+            });
+            resolve(&pair);
+            let (o, n) = step_both(&pair, what, T0 + 400);
+            if name != "clean" {
+                assert!(
+                    format!("{o:?}").contains("cannot cherry-pick during a revert"),
+                    "{what} {name}: git refuses: {o:?}"
+                );
+                assert!(git_dir(&pair.native).join("sequencer").exists(), "{what} {name}: the folder stays");
+            }
+            if let (Ok(a), Ok(b)) = (&o, &n)
+                && name != "clean"
+            {
+                assert_eq!(a.message, b.message, "{what} {name}: the words");
+            }
+            compared(&format!("{what} with a {name} line in the todo"), &pair, &o, &n);
+        }
+    }
+}
+
+/// `side` edits `a.txt` (a conflict with `main`), edits `b.txt` and `y.txt`, and removes `dir/e.txt`, `dir/f.txt` and `z.txt`.
+fn history_with_many_paths(sb: &Sandbox) -> Pair {
+    let pair = Pair::empty(sb);
+    pair.both(|d| {
+        let lines: String = (1..=8).map(|n| format!("line {n}\n")).collect();
+        write(d, "a.txt", &lines);
+        for name in ["b.txt", "y.txt", "z.txt", "dir/e.txt", "dir/f.txt"] {
+            write(d, name, &format!("{name}\n"));
+        }
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        replace_line(d, "a.txt", "line 2", "side two");
+        write(d, "b.txt", "b changed on side\n");
+        write(d, "y.txt", "y changed on side\n");
+        git_ok(d, &["rm", "-q", "z.txt", "dir/e.txt", "dir/f.txt"]);
+        commit_all(d, T0 + 100, "edit a, b and y, remove z and dir");
+        git_ok(d, &["switch", "-q", "main"]);
+        replace_line(d, "a.txt", "line 2", "main two");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 200, &["commit", "-q", "-m", "main work"]);
+    });
+    let (o, n) = pick_both(&pair, &["side"], &options(true), T0 + 300);
+    assert!(matches!(&o, Ok(r) if !r.completed()), "git must stop: {o:?}");
+    same("stopped", &pair, &o, &n, false);
+    pair.both(|d| write(d, "a.txt", "half of my own resolution\n"));
+    pair
+}
+
+#[test]
+fn skip_and_abort_name_only_the_first_path_that_blocks_in_gits_order_whatever_the_reason() {
+    type Spoil = fn(&Path);
+    let cases: [(&str, Spoil); 4] = [
+        ("three_untracked", |d| {
+            write(d, "dir/e.txt", "mine\n");
+            write(d, "dir/f.txt", "mine\n");
+            write(d, "z.txt", "mine\n");
+        }),
+        // an untracked file in the way sorts before a changed one
+        ("untracked_before_changed", |d| {
+            write(d, "dir/e.txt", "mine\n");
+            write(d, "y.txt", "changed after the pick\n");
+        }),
+        // and the changed one before an untracked one
+        ("changed_before_untracked", |d| {
+            write(d, "b.txt", "changed after the pick\n");
+            write(d, "z.txt", "mine\n");
+        }),
+        ("two_changed", |d| {
+            write(d, "y.txt", "changed after the pick\n");
+            write(d, "b.txt", "changed after the pick\n");
+        }),
+    ];
+    for what in ["skip", "abort"] {
+        for (name, spoil) in cases {
+            let sb = Sandbox::new(&format!("t5dp_l1_{what}_{name}"));
+            let pair = history_with_many_paths(&sb);
+            pair.both(spoil);
+            let (o, n) = if what == "skip" {
+                let (o, n) = step_both(&pair, "skip", T0 + 400);
+                (o.map(|_| ok_result()), n.map(|_| ok_result()))
+            } else {
+                let (o, n) = abort_both(&pair, T0 + 400);
+                (o.map(|()| ok_result()), n.map(|()| ok_result()))
+            };
+            assert!(o.is_err(), "{what} {name}: git must refuse: {o:?}");
+            assert_eq!(describe(&o, false), describe(&n, false), "{what} {name}: the words");
+            assert_same(&format!("{what} {name}"), &pair);
+            assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what} {name}: the state files differ");
+        }
     }
 }

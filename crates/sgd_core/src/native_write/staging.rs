@@ -958,6 +958,74 @@ fn refuse_irreversible(
     Ok(())
 }
 
+/// The files of `paths` (a tracked change or a new file each; the caller has decided that they are to be staged) put
+/// into the transaction's index as `git add` puts them: the same conversion (`core.autocrlf`, `core.eol`, the `text`,
+/// `eol` and `ident` attributes, `core.safecrlf=true` stopping with Git's sentence), the blobs stored by a few worker
+/// threads and the entries made with the files' own stat data, instead of libgit2's `add_path` for each file (about
+/// 6 ms a file on Windows, twice Git's own cost, and it converts by libgit2's rules and hashes whatever the file
+/// holds). A file with a `filter` or a `working-tree-encoding` is refused by name, as before. Links, vanished and
+/// assume-unchanged files are left to [`IndexTxn::stage`]. Nothing is written to the index file here; a cancelled or
+/// failed call leaves the transaction's index as it was except for the entries made before the failure, which the
+/// caller drops with the transaction.
+pub(crate) fn stage_files(
+    txn: &mut IndexTxn,
+    git: &Git,
+    operation: &str,
+    workdir: &Path,
+    paths: &[&str],
+    cancel: &Cancel,
+) -> Result<()> {
+    stage_or_check_files(txn, git, operation, workdir, paths, cancel, false)
+}
+
+/// What [`stage_files`] refuses (a filter, `core.safecrlf=true`), without staging anything: for a caller that must see
+/// the refusals of a later step before an earlier one runs, in the order Git meets them.
+pub(crate) fn check_files(
+    txn: &mut IndexTxn,
+    git: &Git,
+    operation: &str,
+    workdir: &Path,
+    paths: &[&str],
+    cancel: &Cancel,
+) -> Result<()> {
+    stage_or_check_files(txn, git, operation, workdir, paths, cancel, true)
+}
+
+fn stage_or_check_files(
+    txn: &mut IndexTxn,
+    git: &Git,
+    operation: &str,
+    workdir: &Path,
+    paths: &[&str],
+    cancel: &Cancel,
+    only_check: bool,
+) -> Result<()> {
+    super::guards::refuse_filtered_staging(git, &txn.repo, &txn.index, operation, paths)?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let owned: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+    let (converter, plans) = {
+        let names = ConversionNames::new(git, &txn.repo, operation)?;
+        let converter = names.converter(operation)?;
+        let view = StagedView { inner: IndexView::new(&txn.repo, &txn.index), removed: Default::default() };
+        let mut plans: Vec<Plan> = Vec::with_capacity(owned.len());
+        for (position, path) in owned.iter().enumerate() {
+            if position % CANCEL_EVERY == 0 {
+                cancel.check()?;
+            }
+            plans.push(names.plan(operation, path, &view)?);
+        }
+        (converter, plans)
+    };
+    refuse_irreversible(txn, workdir, &owned, &plans, &converter, cancel)?;
+    if only_check {
+        return Ok(());
+    }
+    let _relaxed = (owned.len() > BULK).then(super::ObjectsWithoutFlush::begin);
+    add_files(txn, workdir, &owned, &plans, &converter, cancel)
+}
+
 /// `git add -A -- <paths>` for the files of the request (a renamed file's old path too).
 pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
     let paths = request_paths(files, false)?;

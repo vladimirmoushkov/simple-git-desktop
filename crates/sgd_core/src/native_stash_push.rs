@@ -47,6 +47,16 @@ const OP: &str = "create a stash";
 const WORDING: Wording =
     Wording { verb: "stash", keep_advice: "", move_advice: "", during: "the stash was being made", ..Wording::SWITCH };
 
+/// `git stash` adds its own line after the sentence of a conversion that would not round-trip (`core.safecrlf=true`).
+fn with_note(error: anyhow::Error, note: &str) -> anyhow::Error {
+    match error.downcast_ref::<crate::GitError>() {
+        Some(git) if git.message.starts_with("fatal: ") && git.message.contains(" would be replaced by ") => {
+            git_error(format!("{}\n{note}", git.message), git.exit_code)
+        }
+        _ => error,
+    }
+}
+
 fn nothing_changed(cause: impl std::fmt::Display) -> anyhow::Error {
     git_error(format!("fatal: {cause}; nothing was changed"), 128)
 }
@@ -307,7 +317,11 @@ pub(crate) fn push(
         })
         .map(|c| c.path.as_str())
         .collect();
-    txn.stage_paths(git, OP, &changed)?;
+    // Git saves the untracked files first, so a refusal that both kinds meet is the untracked file's
+    if include_untracked {
+        txn.check_paths(git, OP, &untracked, cancel).map_err(|e| with_note(e, "Cannot save the untracked files"))?;
+    }
+    txn.stage_paths_with(git, OP, &changed, cancel).map_err(|e| with_note(e, "Cannot save the current worktree state"))?;
     let mut kept_missing: Vec<String> = Vec::new();
     for change in tracked.iter().filter(|c| c.worktree_code == 'D') {
         if head_has(&change.path) {
@@ -323,7 +337,7 @@ pub(crate) fn push(
     let mut untracked_tree: Option<Oid> = None;
     // with --include-untracked the commit of the untracked files is made even when there are none (an empty tree)
     if include_untracked {
-        txn.stage_paths(git, OP, &untracked)?;
+        txn.stage_paths_with(git, OP, &untracked, cancel).map_err(|e| with_note(e, "Cannot save the untracked files"))?;
         let mut only = Index::new().map_err(|e| native_write::fatal(&e))?;
         for path in &untracked {
             let Some(entry) = txn.index.get_path(Path::new(path), 0) else {

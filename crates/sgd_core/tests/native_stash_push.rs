@@ -80,6 +80,14 @@ fn sides(name: &str, identity: bool, setup: &dyn Fn(&Path)) -> Sides {
 }
 
 fn same_state(side: &Sides, context: &str) {
+    for name in ["a.txt", "n.txt"] {
+        let bytes = |dir: &Path| std::fs::read(dir.join(name)).ok();
+        assert_eq!(
+            bytes(&side.native).map(|b| String::from_utf8_lossy(&b).into_owned()),
+            bytes(&side.command).map(|b| String::from_utf8_lossy(&b).into_owned()),
+            "{name}'s bytes differ {context}"
+        );
+    }
     // The cache-tree extension of the index is left out: libgit2 and Git order a folder's sub-trees in it differently,
     // and Git reads either (the status comparison below shows that the index is accepted).
     let plain = |text: String| -> String {
@@ -236,6 +244,119 @@ fn carriage_returns_are_saved_and_restored_by_the_line_ending_rules() {
         std::fs::write(d.join("b.txt"), "bee\r\nmore\r\n").unwrap();
     });
     push_both(&s, "autocrlf", None, false, false);
+}
+
+// ------------------------------------------------------------------------------------- conversions on the way in
+
+/// The files go into the stash through the converter of `git add` (the engine hashes them itself, on worker threads):
+/// every conversion setting, with tracked changes and new files, against `git stash push`.
+fn converted(label: &str, setup: &dyn Fn(&Path)) {
+    for untracked in [false, true] {
+        let s = sides(&format!("sp_conv_{label}_{untracked}"), true, &|d| setup(d));
+        push_both(&s, &format!("{label}, untracked files {untracked}"), None, untracked, false);
+    }
+}
+
+fn attributes(dir: &Path, text: &str) {
+    write(dir, ".git/info/attributes", text);
+}
+
+#[test]
+fn conversions_on_the_way_into_a_stash_are_gits_for_every_setting() {
+    converted("autocrlf_true", &|d| {
+        git_ok(d, &["config", "core.autocrlf", "true"]);
+        write(d, "a.txt", "one\r\nTWO\r\nthree\r\n");
+        write(d, "sub/c.txt", "see\r\nmore\nmixed\r\n");
+        write(d, "n.txt", "new\r\nfile\r\n");
+    });
+    converted("autocrlf_input", &|d| {
+        git_ok(d, &["config", "core.autocrlf", "input"]);
+        write(d, "a.txt", "one\r\nTWO\r\nthree\n");
+        write(d, "n.txt", "new\r\nfile\r\n");
+    });
+    converted("eol_crlf_attribute", &|d| {
+        attributes(d, "*.txt text eol=crlf\n");
+        write(d, "a.txt", "x\ny\n");
+        write(d, "b.txt", "lone\rcarriage\r\n");
+        write(d, "n.txt", "n\nm\n");
+    });
+    converted("text_auto", &|d| {
+        attributes(d, "* text=auto\n");
+        write(d, "a.txt", "one\r\nTWO\r\nthree\r\n");
+        write(d, "n.txt", "new\r\nfile\n");
+    });
+    converted("ident", &|d| {
+        attributes(d, "*.txt ident\n");
+        write(d, "a.txt", "$Id: stale $ one\n");
+        write(d, "n.txt", "$Id$ new\r\n");
+    });
+    converted("index_copy_has_crlf", &|d| {
+        // a CRLF file already in the index stays CRLF under `text=auto`, whatever the file holds now
+        write(d, "a.txt", "one\r\ntwo\r\n");
+        git_ok(d, &["add", "a.txt"]);
+        git_dated_ok(d, T0 + 10, &["commit", "-q", "-m", "crlf"]);
+        attributes(d, "* text=auto\n");
+        git_ok(d, &["config", "core.autocrlf", "input"]);
+        write(d, "a.txt", "one\r\nTWO\r\nmixed\n");
+    });
+    converted("binary_and_no_conversion", &|d| {
+        attributes(d, "*.bin -text\n");
+        write(d, "a.txt", "no carriage returns here\n");
+        std::fs::write(d.join("n.bin"), b"\x00\r\n\x01").unwrap();
+    });
+}
+
+#[test]
+fn core_safecrlf_in_a_push_is_what_git_does_with_it() {
+    for mode in ["true", "warn", "false"] {
+        converted(&format!("safecrlf_{mode}"), &|d| {
+            git_ok(d, &["config", "core.autocrlf", "true"]);
+            git_ok(d, &["config", "core.safecrlf", mode]);
+            // mixed endings: converting to LF and back would not give the file again
+            write(d, "a.txt", "one\r\nTWO\nthree\r\n");
+            write(d, "n.txt", "new\r\nmixed\n");
+        });
+    }
+}
+
+/// A push cancelled while the workers store the files leaves no lock, no stash and nothing staged (it runs a few
+/// times: the cancel arrives at different points, and a push that finished first is checked as a push).
+#[test]
+fn a_push_cancelled_while_the_files_are_stored_leaves_nothing_behind() {
+    let (_sb, dir) = native_only("sp_cancel_workers", &|d| {
+        for n in 0..600 {
+            write(d, &format!("many/d{}/f{n:04}.txt", n % 7), &format!("first {n}\n"));
+        }
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0 + 10, &["commit", "-q", "-m", "many"]);
+        for n in 0..600 {
+            write(d, &format!("many/d{}/f{n:04}.txt", n % 7), &format!("second {n}\n"));
+        }
+    });
+    let mut before_index = index_bytes(&dir);
+    let mut before_files = worktree_files(&dir);
+    for delay in [0u64, 2, 10, 30] {
+        let cancel = Cancel::new();
+        let trigger = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            trigger.cancel();
+        });
+        let result = native_dated(T0 + 600).stash(&location(&dir), None, false, &cancel);
+        handle.join().unwrap();
+        if let Err(error) = &result {
+            assert!(sgd_core::is_cancelled(error), "delay {delay}: not a cancellation: {error:#}");
+            assert!(lock_files(&dir).is_empty(), "delay {delay}: lock files left: {:?}", lock_files(&dir));
+            assert_eq!(index_bytes(&dir), before_index, "delay {delay}: the index changed");
+            assert_eq!(worktree_files(&dir), before_files, "delay {delay}: the files changed");
+            assert!(git_try(&dir, &["rev-parse", "--verify", "--quiet", "refs/stash"]).stdout.trim().is_empty());
+        } else {
+            // it finished before the cancel: the stash holds the second text, and the checkout is back to HEAD
+            assert!(git_ok(&dir, &["status", "--porcelain"]).trim().is_empty(), "delay {delay}");
+            git_dated_ok(&dir, T0 + 700, &["stash", "pop", "-q"]);
+            (before_index, before_files) = (index_bytes(&dir), worktree_files(&dir));
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------- refusals

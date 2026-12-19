@@ -13,6 +13,24 @@ pub fn oracle() -> Git {
     Git::with_environment(executable, base_variables())
 }
 
+/// The engine follows the newest Git's words (2.56: `git config set advice.…` in the hint, and an `unable to index file`
+/// line after a repository without a commit). Against an older Git, which words those differently, the engine's message
+/// is put into the older words before the two are compared; against the newest it is compared as it is.
+fn in_the_words_of(git: &Outcome, native: Outcome) -> Outcome {
+    let (Outcome::Git { message: older, .. }, Outcome::Git { code, message }) = (git, &native) else {
+        return native;
+    };
+    let mut message = message.clone();
+    if older.contains("git config advice.") {
+        message = message.replace("git config set advice.", "git config advice.");
+    }
+    if !older.contains("unable to index file") {
+        message =
+            message.lines().filter(|l| !l.starts_with("error: unable to index file")).collect::<Vec<_>>().join("\n");
+    }
+    Outcome::Git { code: *code, message }
+}
+
 /// What a call did, in terms that two routes can be compared by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -127,12 +145,14 @@ impl Rig {
     pub fn run_stage(&self, files: &[Change]) -> (Outcome, Outcome) {
         let git = outcome(self.oracle.stage(&location(&self.pair.git), files));
         let native = outcome(self.native.stage_cancellable(&location(&self.pair.native), files, &Cancel::new()));
+        let native = in_the_words_of(&git, native);
         (git, native)
     }
 
     pub fn run_unstage(&self, files: &[Change]) -> (Outcome, Outcome) {
         let git = outcome(self.oracle.unstage(&location(&self.pair.git), files));
         let native = outcome(self.native.unstage_cancellable(&location(&self.pair.native), files, &Cancel::new()));
+        let native = in_the_words_of(&git, native);
         (git, native)
     }
 

@@ -40,7 +40,8 @@ fn install_hooks(d: &Path) {
 }
 
 fn hook_log(d: &Path) -> String {
-    let mut lines: Vec<String> = read(&git_dir(d), "hooklog").lines().map(str::to_string).collect();
+    let log = hook_view(&read(&git_dir(d), "hooklog"));
+    let mut lines: Vec<String> = log.lines().map(str::to_string).collect();
     // the order of post-index-change against the ref announcements is Git's own; what must match is what ran
     lines.sort();
     lines.join("\n")

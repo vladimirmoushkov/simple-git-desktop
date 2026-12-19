@@ -90,6 +90,7 @@ fn compare(what: &str, g: &str, n: &str) -> Option<String> {
     // nothing and are not emulated, so the comparison leaves them out and the evidence counts them.
     let (g, dropped) = without_auto_merge(g);
     let (n, _) = without_auto_merge(n);
+    let (g, n) = (hook_view(&g), hook_view(&n));
     // DELIBERATE DEVIATION (G2 finding 8): a switch announces its ref updates (`reference-transaction prepared`)
     // before the files change, where Git announces them after the checkout, so that a refusing hook or a cancel
     // leaves the repository as it was. The same hook runs happen with the same arguments, input and environment;
@@ -162,6 +163,55 @@ fn hooks_see_what_they_see_under_git() {
     differences.extend(compare("delete branch", &take(&log_g), &take(&log_n)));
     assert_same("after the hooked operations", &pair);
     assert!(differences.is_empty(), "hooks saw different things than under Git:\n{}", differences.join("\n"));
+}
+
+/// Git 2.56 runs `reference-transaction` in a `preparing` state before it locks anything, and a hook that refuses there
+/// stops the update; the engine follows it. (Older Git has no such state, so there is nothing to compare with.)
+#[test]
+fn a_reference_transaction_hook_that_refuses_at_preparing_stops_the_update_like_git() {
+    if !git_announces_preparing() {
+        eprintln!("skipped: this Git does not run reference-transaction in its preparing state");
+        return;
+    }
+    let sb = Sandbox::new("hooks_preparing");
+    let pair = Pair::new(&sb);
+    let (log_g, log_n) = (sb.path("g.log"), sb.path("n.log"));
+    for (dir, log) in [(&pair.git, &log_g), (&pair.native, &log_n)] {
+        install(
+            dir,
+            "reference-transaction",
+            &format!("cat > /dev/null\necho \"$1\" >> \"{}\"\n[ \"$1\" = preparing ] && exit 1\nexit 0", forward(log)),
+        );
+    }
+    let phases = |log: &Path| -> Vec<String> { take(log).lines().map(str::to_string).collect() };
+
+    // a branch
+    let before = (head_id(&pair.native), branch_id(&pair.native, "refused"));
+    let oracle = git_try(&pair.git, &["branch", "refused"]);
+    assert!(!oracle.ok(), "{}", oracle.text());
+    let error = create_branch(&native(), &pair.location(), "refused", &Cancel::new()).expect_err("refused");
+    assert_eq!(hook_failed(&error).expect("a hook failure").hook, "reference-transaction", "{error}");
+    assert_eq!(phases(&log_g), ["preparing", "aborted"], "Git's announcements");
+    assert_eq!(phases(&log_n), ["preparing", "aborted"], "the engine's announcements");
+    assert_eq!((head_id(&pair.native), branch_id(&pair.native, "refused")), before);
+    assert_eq!(branch_id(&pair.native, "refused"), None);
+
+    // a commit
+    pair.both(|d| {
+        write(d, "p.txt", "p\n");
+        git_ok(d, &["add", "p.txt"]);
+    });
+    let before = (head_id(&pair.native), staged(&pair.native));
+    let oracle = git_dated_try(&pair.git, T0 + 3100, &["commit", "-q", "-m", "refused at preparing"]);
+    assert!(!oracle.ok(), "{}", oracle.text());
+    let request = CommitRequest { message: "refused at preparing".into(), default_identity: None };
+    let error = commit(&native_dated(T0 + 3100), &pair.location(), &request, &Cancel::new()).expect_err("refused");
+    assert_eq!(hook_failed(&error).expect("a hook failure").hook, "reference-transaction", "{error}");
+    assert_eq!(phases(&log_g), ["preparing", "aborted"], "Git's announcements");
+    assert_eq!(phases(&log_n), ["preparing", "aborted"], "the engine's announcements");
+    assert_eq!((head_id(&pair.native), staged(&pair.native)), before, "nothing may move");
+    assert_eq!(head_id(&pair.git), head_id(&pair.native));
+    assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
 }
 
 #[test]

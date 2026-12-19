@@ -771,5 +771,12 @@ fn the_fast_forward_equals_git_for_random_repositories_and_local_states() {
         violations.len()
     );
     assert!(violations.is_empty(), "{} violations:\n{}", violations.len(), violations.join("\n"));
-    assert!(tally.compared * 2 >= cases, "the engine declined too many pulls: {:#?}", tally.declined);
+    // What the sample must show: the engine declined few of the pulls Git made (`declined`, by name: at most a quarter), and enough cases were
+    // compared to mean something. A third of the cases carry a state that stops the pull in both (refused by both by
+    // design), and the fixture stores its files before the attribute rules, so many files look modified after the clone
+    // (the conversion does not round-trip) and stop the pull in both as well: on seeds 1-24 34 of 72 pulls are compared
+    // (seeds 18-24 alone: 6 of 21), none declined. So the floor is a quarter of the cases, not a half.
+    let declined: usize = tally.declined.values().sum();
+    assert!(declined * 4 <= cases, "the engine declined too many pulls Git made: {:#?}", tally.declined);
+    assert!(tally.compared * 4 >= cases, "too few pulls were compared ({} of {cases})", tally.compared);
 }

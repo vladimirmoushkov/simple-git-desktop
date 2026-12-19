@@ -169,11 +169,18 @@ fn the_built_in_engines_configuration_context_never_reads_the_owners_home() {
 
 #[test]
 fn a_command_gits_alignment_works_after_the_built_in_engine_took_the_search_paths() {
+    // The built-in engine's own global, XDG and program-data folders (the test home's), with the system folder of the
+    // test's Git: where that is (Git for Windows' etc under Program Files, a portable Git elsewhere, /etc on Linux) is
+    // not the engine's choice to make in a test, and a different one would make every later alignment in this process
+    // (the parity tests') refuse, whichever test came first.
     let engine = Git::native(Vec::new());
-    if engine.config_context().activate().is_err() {
+    let Some(mut claimed) = engine.config_context().search_paths() else {
         return; // an unsupported variable in this environment: nothing is claimed
-    }
+    };
     let git = crate::index_tests::common::git();
     let locations = git.locations().current().expect("known locations");
+    let system = locations.config_system.as_deref().and_then(Path::parent).expect("the system file's folder");
+    claimed.system = Some(system.to_path_buf());
+    crate::config_context::set_search_paths(claimed, crate::config_context::Owner::Native).expect("the engine claims");
     crate::native::align_search_paths(&locations).expect("the same folders are the same configuration");
 }

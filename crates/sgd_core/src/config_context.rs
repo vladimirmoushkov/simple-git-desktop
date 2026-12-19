@@ -316,6 +316,12 @@ impl ConfigContext {
         self.blocked.as_ref()
     }
 
+    /// The search paths this context would set (tests: so a test can claim them with one level replaced).
+    #[cfg(test)]
+    pub(crate) fn search_paths(&self) -> Option<SearchPaths> {
+        self.search.clone().ok()
+    }
+
     /// `/etc/gitattributes` (Unix) and `<xdg>/git/attributes`.
     pub(crate) fn attribute_files(&self) -> &[PathBuf] {
         &self.attributes

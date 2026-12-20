@@ -837,6 +837,10 @@ impl Worker<'_> {
     }
 
     fn remove_job(&mut self, job: &Job) -> Outcome {
+        if self.since_root_look.is_multiple_of(ROOT_LOOK_EVERY) {
+            self.checked.clear();
+            self.since_flush = 0;
+        }
         if self.since_root_look.is_multiple_of(ROOT_LOOK_EVERY) && !self.prepared.root_holds() {
             return Outcome::Replaced;
         }

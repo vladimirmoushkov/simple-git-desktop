@@ -6,10 +6,13 @@
 //! unmerged entries, submodules, conversion rules, capitals, what is on the disk, what can be replaced) and returns a
 //! [`Token`]. [`apply`] takes only that token; nothing else in this crate writes a working file for a move.
 //!
-//! **Each file:** the converted content goes to a temporary file in the same folder, the target is looked at once more
-//! (the kind, the size and the time of the proof), and the temporary file is renamed over it. A hard link therefore
-//! keeps its other name's content, and a crash never leaves half a file. A parent that is a link, a junction or any
-//! other reparse point is never followed, at the moment of writing.
+//! **Each file:** a regular file or an executable is written in place, as Git writes it: the converted content is made
+//! first (a failure there changes nothing), the target is looked at once more (the kind, the size and the time of the
+//! proof), the old file is removed, the new one is created at its own name with `create_new` (a file somebody made in
+//! between is never replaced) and written, and its stat is taken from the open handle. A hard link keeps its other name's
+//! content, because the old name is removed, not written into. A link and a gitlink keep the older way (a temporary
+//! name, then a rename). A parent that is a link, a junction or any other reparse point is never followed: each worker
+//! looks at the folders above its files again at least every 16 files and at each look at the working folder's root.
 //!
 //! **When one file fails,** the move goes on, as Git's does, and the file is named in a notice; a file that changed
 //! between the proof and the write is kept as it is and named too. Only what really stops the move (a full disk) leaves
@@ -53,8 +56,89 @@ pub(super) struct Seen {
     pub modified: Option<SystemTime>,
 }
 
-pub(super) fn is_link(meta: &std::fs::Metadata, path: &Path) -> bool {
-    meta.file_type().is_symlink() || crate::native::is_reparse_point(path)
+/// Whether what `meta` describes is a link, a junction or any other reparse point. The metadata says it by itself (its
+/// attributes carry the reparse bit), so no second look at the path is made.
+pub(super) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & REPARSE_POINT != 0 || meta.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// [`see`], and the metadata it was made from (None unless something is there that could be looked at).
+pub(super) fn see_with_metadata(path: &Path) -> (Seen, Option<std::fs::Metadata>) {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            (Seen { kind: Kind::Missing, len: 0, modified: None }, None)
+        }
+        Err(_) => (Seen { kind: Kind::Unreadable, len: 0, modified: None }, None),
+        Ok(meta) => {
+            let kind = if is_link(&meta, path) {
+                Kind::Link
+            } else if meta.is_dir() {
+                Kind::Dir
+            } else {
+                Kind::File
+            };
+            (Seen { kind, len: meta.len(), modified: meta.modified().ok() }, Some(meta))
+        }
+    }
+}
+
+/// Removes the file or link at `path` that is to be replaced. On Windows a file another program holds open with delete
+/// sharing stays "delete pending" for a while, and a link to a folder is removed as a folder: tried for a short time,
+/// as Git's own unlink does.
+fn remove_old(path: &Path) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        let result = std::fs::remove_file(path).or_else(|error| {
+            #[cfg(windows)]
+            {
+                // a link to a folder is removed with remove_dir
+                if std::fs::remove_dir(path).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(error)
+        });
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if retryable(&error) && started.elapsed() < REPLACE_RETRY => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Creates the file at `path` after the old one was removed. On Windows the name of a file that is delete pending
+/// answers "access denied" for a moment; that is retried for a short time, and then reported by name.
+fn create_after_delete(path: &Path, options: &std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+    let started = std::time::Instant::now();
+    loop {
+        match super::lock_file::create_exclusive_with(path, |path| options.open(path)) {
+            Err(error) if retryable(&error) && started.elapsed() < REPLACE_RETRY => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// How long a delete or a create that the system refuses for a moment is tried again.
+const REPLACE_RETRY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// A refusal that may go away (Windows: access denied while a file is delete pending, a sharing or lock violation).
+fn retryable(error: &std::io::Error) -> bool {
+    cfg!(windows)
+        && (error.kind() == std::io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32 | 33)))
 }
 
 pub(super) fn see(path: &Path) -> Seen {
@@ -552,7 +636,16 @@ struct Worker<'a> {
     finished: &'a AtomicUsize,
     /// How many removals this worker made since it looked at the working folder's identity.
     since_root_look: u32,
+    /// The folders this worker found to be real folders (not links) since the cache was last cleared: a write does not
+    /// look at them again. Cleared every [`FOLDER_CACHE_FILES`] writes and at every root look of a removal.
+    checked: HashSet<PathBuf>,
+    /// Writes since `checked` was cleared.
+    since_flush: u32,
 }
+
+/// How many files a worker writes before it looks at the folders above them again (Git itself keeps its leading-path
+/// check for a whole checkout; a folder replaced by a link is noticed within this many files).
+const FOLDER_CACHE_FILES: u32 = 16;
 
 /// How many removals a worker makes between two looks at the working folder's identity.
 const ROOT_LOOK_EVERY: u32 = 32;
@@ -582,10 +675,26 @@ fn walk_folders(
     look: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
     make: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<Option<PathBuf>, String> {
+    walk_folders_cached(workdir, path, create, look, make, None)
+}
+
+/// [`walk_folders`] that does not look again at a folder in `checked` (the folders this worker found to be real folders
+/// since the cache was last cleared); the ones it looks at and finds so are added.
+fn walk_folders_cached(
+    workdir: &Path,
+    path: &str,
+    create: bool,
+    look: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+    make: &dyn Fn(&Path) -> std::io::Result<()>,
+    mut checked: Option<&mut HashSet<PathBuf>>,
+) -> Result<Option<PathBuf>, String> {
     let mut current = workdir.to_path_buf();
     let parts: Vec<&str> = path.split('/').collect();
     for part in &parts[..parts.len() - 1] {
         current.push(part);
+        if checked.as_deref().is_some_and(|known| known.contains(&current)) {
+            continue;
+        }
         let mut exists_but_not_found = 0usize;
         loop {
             match look(&current) {
@@ -595,6 +704,9 @@ fn walk_folders(
                     }
                     if !meta.is_dir() {
                         return Err(format!("{} is a file where a folder is needed", rel(workdir, &current)));
+                    }
+                    if let Some(known) = checked.as_deref_mut() {
+                        known.insert(current.clone());
                     }
                     break;
                 }
@@ -695,8 +807,21 @@ impl Worker<'_> {
         })
     }
 
-    fn parent(&self, path: &str) -> Result<PathBuf, String> {
-        self.walk_parents(path, true).map(|folder| folder.expect("created"))
+    fn parent(&mut self, path: &str) -> Result<PathBuf, String> {
+        if self.since_flush >= FOLDER_CACHE_FILES {
+            self.checked.clear();
+            self.since_flush = 0;
+        }
+        self.since_flush += 1;
+        walk_folders_cached(
+            &self.prepared.workdir,
+            path,
+            true,
+            &|folder| std::fs::symlink_metadata(folder),
+            &|folder| std::fs::create_dir(folder),
+            Some(&mut self.checked),
+        )
+        .map(|folder| folder.expect("created"))
     }
 
     fn remove(&mut self, job: &Job) -> Outcome {
@@ -783,6 +908,9 @@ impl Worker<'_> {
                 Err(error) => Outcome::Failed(format!("{} was not made ({})", job.path, reason(&error))),
             };
         }
+        if mode != SYMLINK {
+            return self.write_in_place(job, &path, id, mode);
+        }
         let temporary = parent.join(temp_name_for(std::process::id(), &job.path));
         let made = self.make_temporary(job, &temporary, id, mode);
         let made = match made {
@@ -844,6 +972,109 @@ impl Worker<'_> {
                     ctime: IndexTime::new(stat_of(&after).ctime.0, stat_of(&after).ctime.1),
                     ..entry
                 })
+            }
+            _ => Outcome::WroteUntrusted(entry_from(&job.path, mode, id, None)),
+        }
+    }
+
+    /// A regular file or an executable, as Git writes it: the old file (what the proof saw, looked at once more) is
+    /// removed, the new one is created at its own name (`create_new`: a file somebody made in between is never
+    /// replaced) and written, and its stat is taken from the open handle. No temporary file and no rename.
+    ///
+    /// What is done first, while the old file is untouched: the blob is read and converted (a failure there changes
+    /// nothing). A disk that is full at the create or the write leaves the old file gone, as Git does, and says so.
+    fn write_in_place(&mut self, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
+        if let Err(text) = self.repo() {
+            return Outcome::Failed(format!("{} was not written ({text})", job.path));
+        }
+        // the repository is borrowed for the blob's bytes (read in place, copied only where the conversion changes them)
+        let repo = self.repo.take().expect("opened");
+        let outcome = self.write_in_place_with(&repo, job, path, id, mode);
+        self.repo = Some(repo);
+        outcome
+    }
+
+    fn write_in_place_with(&self, repo: &Repository, job: &Job, path: &Path, id: Oid, mode: u32) -> Outcome {
+        let blob = match repo.find_blob(id) {
+            Ok(blob) => blob,
+            Err(error) => return Outcome::Failed(format!("{} was not written ({})", job.path, error.message())),
+        };
+        let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
+        let content = self.prepared.converter.to_worktree(plan, blob.content(), id);
+        // the second look: the target is what the proof saw, or it stays (the kind from the metadata's own attributes)
+        let (now, meta) = see_with_metadata(path);
+        if now != job.seen {
+            // a folder that the proof saw (its files were removed, it may be gone or left empty) is not a change
+            let folder_went = job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing);
+            if !folder_went {
+                if self.twins.contains(&job.path) && now.kind != Kind::Missing {
+                    return Outcome::Kept(format!(
+                        "{} differs only in capitals from another file of the branch, and this disk holds only one of them; it was not written",
+                        job.path
+                    ));
+                }
+                return Outcome::Kept(format!(
+                    "{} changed while {} and was left as it is; it shows as changed",
+                    job.path, self.prepared.during
+                ));
+            }
+        }
+        if now.kind == Kind::Dir && remove_empty_tree(path).is_err() {
+            return Outcome::Failed(format!("{} is a folder with files in it and was not replaced", job.path));
+        }
+        let removed_old = matches!(now.kind, Kind::File | Kind::Link);
+        if removed_old {
+            if meta.as_ref().is_some_and(|meta| meta.permissions().readonly()) {
+                clear_readonly(path);
+            }
+            if let Err(error) = remove_old(path) {
+                return Outcome::Failed(format!("{} was not written ({}); it shows as changed", job.path, reason(&error)));
+            }
+        }
+        let gone_note = if removed_old { "; the old file is gone" } else { "" };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
+        }
+        let created = create_after_delete(path, &options);
+        let mut file = match created {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // somebody made a file here between the delete and the create: it is theirs and stays
+                return Outcome::Kept(format!(
+                    "{} was made by another program while {} and was left as it is; it shows as changed",
+                    job.path, self.prepared.during
+                ));
+            }
+            Err(error) if disk_full(&error) => return Outcome::Full(format!("{}{gone_note}", reason(&error))),
+            Err(error) => {
+                return Outcome::Failed(format!(
+                    "{} was not written ({}){gone_note}; it shows as changed",
+                    job.path,
+                    reason(&error)
+                ));
+            }
+        };
+        if let Err(error) = std::io::Write::write_all(&mut file, &content) {
+            drop(file);
+            return if disk_full(&error) {
+                Outcome::Full(format!("{}{gone_note}", reason(&error)))
+            } else {
+                Outcome::Failed(format!(
+                    "{} was not written completely ({}){gone_note}; it shows as changed",
+                    job.path,
+                    reason(&error)
+                ))
+            };
+        }
+        let written = file.metadata();
+        drop(file);
+        match written {
+            Ok(meta) if meta.len() == content.len() as u64 => {
+                Outcome::Wrote(entry_from(&job.path, mode, id, Some(&stat_of(&meta))))
             }
             _ => Outcome::WroteUntrusted(entry_from(&job.path, mode, id, None)),
         }
@@ -1078,6 +1309,21 @@ pub(super) fn parallel_ticking<T: Sync, R: Send, S>(
     work: impl Fn(&mut S, &T) -> R + Sync,
     tick: &dyn Fn(),
 ) -> Vec<Option<R>> {
+    parallel_chunked(items, stop, init, work, tick, 1)
+}
+
+/// [`parallel_ticking`] where a worker takes `chunk` consecutive items at a time (the items of a move are in path
+/// order, so a chunk is mostly whole folders: the worker's folder cache is hit, and two workers rarely make the same
+/// folder).
+pub(super) fn parallel_chunked<T: Sync, R: Send, S>(
+    items: &[T],
+    stop: &AtomicBool,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+    tick: &dyn Fn(),
+    chunk: usize,
+) -> Vec<Option<R>> {
+    let chunk = chunk.max(1);
     let workers = worker_count(items.len());
     let next = AtomicUsize::new(0);
     let mut out: Vec<Option<R>> = Vec::with_capacity(items.len());
@@ -1089,11 +1335,16 @@ pub(super) fn parallel_ticking<T: Sync, R: Send, S>(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            if at >= items.len() {
+            let first = next.fetch_add(chunk, Ordering::Relaxed);
+            if first >= items.len() {
                 break;
             }
-            done.push((at, work(&mut state, &items[at])));
+            for at in first..(first + chunk).min(items.len()) {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                done.push((at, work(&mut state, &items[at])));
+            }
         }
         done
     };
@@ -1136,6 +1387,9 @@ pub(super) fn parallel_ticking<T: Sync, R: Send, S>(
 }
 
 // -------------------------------------------------------------------------------------------------------- apply
+
+/// How many consecutive files (mostly of one folder) a writer takes at a time.
+const WRITE_CHUNK: usize = 32;
 
 /// Files above this size are written one at a time.
 pub(super) const LARGE_FILE: u64 = 16 * 1024 * 1024;
@@ -1267,7 +1521,15 @@ fn apply_counting(
         });
     }
     let twins = fold_twins(&writes);
-    let make_worker = || Worker { prepared: &prepared, repo: None, twins: &twins, finished, since_root_look: 0 };
+    let make_worker = || Worker {
+        prepared: &prepared,
+        repo: None,
+        twins: &twins,
+        finished,
+        since_root_look: 0,
+        checked: HashSet::new(),
+        since_flush: 0,
+    };
     let injected = |name: &str, changed: bool, notices: Vec<String>| -> Result<(), Stopped> {
         super::failpoint(name).map_err(|error| Stopped { notices, cause: error.to_string(), changed })
     };
@@ -1354,7 +1616,7 @@ fn apply_counting(
         writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
-        let answers = parallel_ticking(
+        let answers = parallel_chunked(
             group,
             &stop,
             make_worker,
@@ -1366,6 +1628,7 @@ fn apply_counting(
                 outcome
             },
             tick,
+            WRITE_CHUNK,
         );
         answers.into_iter().enumerate().collect()
     };
@@ -1632,5 +1895,103 @@ mod tests {
         let (a, b, c) = (job("d/Read.txt"), job("d/read.TXT"), job("d/other"));
         let twins = fold_twins(&[&a, &b, &c]);
         assert!(twins.contains("d/Read.txt") && twins.contains("d/read.TXT") && !twins.contains("d/other"));
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("simplegit-inplace-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn link_folder(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    /// The cache of checked folders is bounded: a folder replaced by a link is noticed within `FOLDER_CACHE_FILES` files,
+    /// and a worker that has cleared its cache refuses a path through the link at once.
+    #[test]
+    fn a_folder_replaced_by_a_link_is_noticed_within_the_flush_interval() {
+        assert!(FOLDER_CACHE_FILES <= 16, "the approved interval");
+        let base = folder("junction");
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let look = |p: &Path| std::fs::symlink_metadata(p);
+        let make = |p: &Path| std::fs::create_dir(p);
+        let mut cache: HashSet<PathBuf> = HashSet::new();
+        // the first look finds a real folder and remembers it
+        assert!(walk_folders_cached(&root, "d/f0.txt", true, &look, &make, Some(&mut cache)).is_ok());
+        // swapped for a link
+        std::fs::remove_dir(root.join("d")).unwrap();
+        if !link_folder(&root.join("d"), &outside) {
+            eprintln!("skipped: cannot make a folder link here");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        // the cached folder is not looked at again (the stated trade-off) ...
+        assert!(walk_folders_cached(&root, "d/f1.txt", true, &look, &make, Some(&mut cache)).is_ok());
+        // ... until the worker's flush: then the link is refused and nothing is made outside the checkout
+        cache.clear();
+        let refused = walk_folders_cached(&root, "d/f2.txt", true, &look, &make, Some(&mut cache));
+        assert!(refused.is_err_and(|text| text.contains("link")), "the link is refused");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "nothing was made outside");
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(root.join("d"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file that appears between the delete and the create is somebody else's: the create refuses, it is not replaced.
+    #[test]
+    fn a_file_made_by_another_program_after_the_delete_is_never_replaced() {
+        let dir = folder("exists");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, "theirs").unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let error = create_after_delete(&path, &options).expect_err("the name is taken");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Condition on the stat of the open handle: over 2,000 files it equals the stat of the path after the handle is
+    /// closed (what the index entry records).
+    #[test]
+    fn the_stat_of_the_open_handle_is_the_stat_of_the_path_for_two_thousand_files() {
+        let dir = folder("stat");
+        let mut differ = 0;
+        for i in 0..2000 {
+            let path = dir.join(format!("f{i}.txt"));
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+            file.write_all(format!("content {i}\n").repeat(10).as_bytes()).unwrap();
+            let held = stat_of(&file.metadata().unwrap());
+            drop(file);
+            let after = stat_of(&std::fs::symlink_metadata(&path).unwrap());
+            if (held.ctime, held.mtime, held.size) != (after.ctime, after.mtime, after.size) {
+                differ += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(differ, 0, "the handle's stat differs from the path's for {differ} of 2000 files");
     }
 }

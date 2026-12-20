@@ -85,11 +85,16 @@ fn a_link_is_removed_as_a_link_and_its_target_stays() {
 
 /// Swaps `work/<folder>` for a junction to `outside/<folder>` (the real one is moved to `<folder>.away`), the way
 /// another program could between two steps.
-fn swap_for_junction(work: &Path, outside: &Path, folder: &str) {
+/// Answers whether the swap happened: Windows refuses to move a folder that the removal holds open (it, or any folder
+/// below it), and then the removal goes on undisturbed.
+fn swap_for_junction(work: &Path, outside: &Path, folder: &str) -> bool {
     let real = work.join(folder);
     let away = work.join(format!("{folder}.away"));
-    std::fs::rename(&real, &away).expect("the folder can be moved away");
+    if std::fs::rename(&real, &away).is_err() {
+        return false;
+    }
     link_folder(&real, &outside.join(folder));
+    true
 }
 
 /// A folder swapped for a junction at any step, at any level above the file: nothing outside is deleted, and the path
@@ -114,18 +119,20 @@ fn a_junction_swapped_in_at_each_step_deletes_nothing_outside() {
         }
         let (work, outside) = (p.work.clone(), p.outside.clone());
         let swapped_once = Arc::new(Mutex::new(false));
-        let done = swapped_once.clone();
+        let reached = Arc::new(Mutex::new(false));
+        let (done, seen) = (swapped_once.clone(), reached.clone());
         set_failpoint(Some(Box::new(move |name| {
             let mut done = done.lock().unwrap();
-            if name == step && !*done {
-                *done = true;
-                swap_for_junction(&work, &outside, swapped);
+            if name == step && !*seen.lock().unwrap() {
+                *seen.lock().unwrap() = true;
+                *done = swap_for_junction(&work, &outside, swapped);
             }
             None
         })));
         let out = remove_untracked(&p.work, &paths(&[given]));
         set_failpoint(None);
-        assert!(*swapped_once.lock().unwrap(), "{step} was reached");
+        assert!(*reached.lock().unwrap(), "{step} was reached");
+        let swapped_for_real = *swapped_once.lock().unwrap();
         let outside_files: Vec<_> = ["x.", "y."].iter().map(|stem| p.outside.join(file.replace("x.", stem))).collect();
         for outside_file in outside_files {
             assert!(
@@ -133,8 +140,14 @@ fn a_junction_swapped_in_at_each_step_deletes_nothing_outside() {
                 "{given} / {step} / {swapped}: {outside_file:?} was deleted through the junction"
             );
         }
-        assert!(!out.removed.contains(&given.to_string()), "{given} / {step}: reported removed: {out:?}");
-        assert!(!out.notices.is_empty(), "{given} / {step}: nothing was said");
+        if swapped_for_real {
+            assert!(!out.removed.contains(&given.to_string()), "{given} / {step}: reported removed: {out:?}");
+            assert!(!out.notices.is_empty(), "{given} / {step}: nothing was said");
+        } else {
+            // the swap was refused (the folder is held open by the removal): it went on and finished
+            assert!(out.removed.contains(&given.to_string()), "{given} / {step}: refused swap, not removed: {out:?}");
+            assert!(!p.work.join(given).exists(), "{given} / {step}: still there");
+        }
     }
 }
 
@@ -149,7 +162,7 @@ fn a_folder_swapped_just_before_its_turn_is_removed_as_a_link() {
     let (work, outside) = (p.work.clone(), p.outside.clone());
     set_failpoint(Some(Box::new(move |name| {
         if name == "remove-untracked:entry:build/deep" {
-            swap_for_junction(&work, &outside, "build/deep");
+            assert!(swap_for_junction(&work, &outside, "build/deep"), "the folder is not held before its turn");
         }
         None
     })));

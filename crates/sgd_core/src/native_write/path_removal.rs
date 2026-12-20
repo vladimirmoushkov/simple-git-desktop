@@ -255,7 +255,13 @@ fn verified_folder(
 }
 
 /// Removes `name` inside `parent`; whether it is gone. What stays is told in `notes`.
-fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &mut Notes) -> bool {
+fn delete_entry(
+    root: &Path,
+    parent: &Folder,
+    name: &OsStr,
+    rel: &str,
+    notes: &mut Notes,
+) -> bool {
     let path = wide(&parent.path.join(name));
     if let Err(error) = super::failpoint(&format!("remove-untracked:entry:{rel}")) {
         notes.add(format!("{rel} was left as it is ({error})"));
@@ -295,6 +301,18 @@ fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &m
 }
 
 fn delete_folder(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
+    #[cfg(windows)]
+    {
+        delete_folder_pinned(root, parent, path, rel, notes)
+    }
+    #[cfg(not(windows))]
+    {
+        delete_folder_checked(root, parent, path, rel, notes)
+    }
+}
+
+#[cfg(not(windows))]
+fn delete_folder_checked(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
     let canonical = match std::fs::canonicalize(path) {
         Ok(canonical) => canonical,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
@@ -344,6 +362,195 @@ fn delete_folder(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &m
     match std::fs::remove_dir(&folder.path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            notes.add(format!("{rel} could not be removed ({}) and was left as it is", reason(&error)));
+            false
+        }
+    }
+}
+
+/// What the listing says an entry is (Windows: the pinned walk).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg(windows)]
+enum Kind {
+    File,
+    Folder,
+    Link,
+}
+
+/// The pinned way (Windows): every folder on the way down is held open, without delete sharing, from the moment it is
+/// entered until it is gone. While a folder is held open neither it nor any folder above it can be renamed, removed or
+/// replaced by another handle, so none of them can be swapped for a junction: the open is the check, and the names of
+/// the entries inside are deleted below a place that cannot move. The entry kinds come from the listing.
+#[cfg(windows)]
+fn delete_folder_pinned(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
+    // the first folder of a path: its parent was checked just before (`delete_entry`), the pin is taken now, and the
+    // resolved place is compared once the pin holds (nothing can change it from here on)
+    let pin = match pin_folder(path, rel, notes) {
+        Pin::Held(pin) => pin,
+        other => return other.settle(path),
+    };
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        notes.add(format!("{rel} was left as it is (it could not be looked at)"));
+        return false;
+    };
+    if !canonical.starts_with(root) || canonical.parent() != Some(parent.canonical.as_path()) {
+        notes.add(format!("{rel} was left as it is (it leads out of the folder that holds it)"));
+        return false;
+    }
+    if !parent.unchanged() {
+        notes.add(format!("{rel} was left as it is (a folder above it changed while it was being removed)"));
+        return false;
+    }
+    empty_pinned(&parent.anchor, pin, path, rel, notes, Some(parent))
+}
+
+/// What opening a folder to hold it found.
+#[cfg(windows)]
+enum Pin {
+    Held(std::fs::File),
+    /// Not there any more.
+    Gone,
+    /// A link (or a file) where the listing said folder: removed as what it is, never entered.
+    Link,
+    /// Could not be opened (the notice is made).
+    Failed,
+}
+
+#[cfg(windows)]
+impl Pin {
+    /// What is left to do for an answer other than `Held`: whether the path is gone.
+    fn settle(self, path: &Path) -> bool {
+        match self {
+            Pin::Gone => true,
+            Pin::Failed | Pin::Held(_) => false,
+            Pin::Link => std::fs::remove_file(wide(path))
+                .or_else(|first| std::fs::remove_dir(wide(path)).map_err(|_| first))
+                .is_ok(),
+        }
+    }
+}
+
+/// Opens `path` as a folder to hold, without following a reparse point, and looks at what was opened.
+#[cfg(windows)]
+fn pin_folder(path: &Path, rel: &str, notes: &mut Notes) -> Pin {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3) // read | write: no delete, so the folder cannot be moved or replaced while it is held
+        .custom_flags(0x0200_0000 | 0x0020_0000) // backup semantics (a folder), do not follow a reparse point
+        .open(wide(path));
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return Pin::Gone;
+        }
+        Err(error) => {
+            notes.add(format!("{rel} could not be emptied ({}) and was left as it is", reason(&error)));
+            return Pin::Failed;
+        }
+    };
+    let attributes = file.metadata().map(|meta| meta.file_attributes()).unwrap_or(0);
+    if attributes & 0x400 != 0 || attributes & 0x10 == 0 {
+        return Pin::Link;
+    }
+    Pin::Held(file)
+}
+
+/// Empties the pinned folder `pin` (at `path`), then removes it.
+#[cfg(windows)]
+fn empty_pinned(
+    anchor: &Rc<Anchor>,
+    pin: std::fs::File,
+    path: &Path,
+    rel: &str,
+    notes: &mut Notes,
+    top_parent: Option<&Folder>,
+) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    if !anchor.holds() {
+        notes.add(format!("{rel} was left as it is (the working folder was replaced while it was being removed)"));
+        return false;
+    }
+    let entries = match std::fs::read_dir(wide(path)) {
+        Ok(entries) => entries,
+        Err(error) => {
+            notes.add(format!("{rel} could not be emptied ({}) and was left as it is", reason(&error)));
+            return false;
+        }
+    };
+    let mut listed: Vec<(std::ffi::OsString, Kind)> = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                notes.add(format!("{rel} could not be listed completely ({}) and was left as it is", reason(&error)));
+                return false;
+            }
+        };
+        // the listing's own answer (on Windows it comes with the names, nothing is looked at again)
+        let kind = match entry.metadata() {
+            Ok(meta) if link_like(&meta) => Kind::Link,
+            Ok(meta) if meta.is_dir() || meta.file_attributes() & 0x10 != 0 => Kind::Folder,
+            Ok(_) => Kind::File,
+            Err(error) => {
+                notes.add(format!("{rel} could not be listed completely ({}) and was left as it is", reason(&error)));
+                return false;
+            }
+        };
+        listed.push((entry.file_name(), kind));
+    }
+    let mut all_gone = true;
+    for (name, kind) in &listed {
+        let child_rel = format!("{rel}/{}", name.to_string_lossy());
+        if let Err(error) = super::failpoint(&format!("remove-untracked:entry:{child_rel}")) {
+            notes.add(format!("{child_rel} was left as it is ({error})"));
+            all_gone = false;
+            continue;
+        }
+        let child = path.join(name);
+        let gone = match kind {
+            Kind::Folder => match pin_folder(&child, &child_rel, notes) {
+                Pin::Held(child_pin) => empty_pinned(anchor, child_pin, &child, &child_rel, notes, None),
+                other => other.settle(&child),
+            },
+            other => remove_kind(&child, *other, &child_rel, notes),
+        };
+        if !gone {
+            all_gone = false;
+        }
+    }
+    if !all_gone {
+        return false;
+    }
+    if !anchor.holds() || top_parent.is_some_and(|parent| !parent.unchanged()) {
+        notes.add(format!("{rel} was left as it is (it changed while it was being removed)"));
+        return false;
+    }
+    // the pin goes, and the empty folder with it: a junction that took its place in this instant is removed as a link,
+    // never entered
+    drop(pin);
+    match std::fs::remove_dir(wide(path)) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            notes.add(format!("{rel} could not be removed ({}) and was left as it is", reason(&error)));
+            false
+        }
+    }
+}
+
+/// A file or a link inside a pinned folder, by the kind its listing gave.
+#[cfg(windows)]
+fn remove_kind(path: &Path, kind: Kind, rel: &str, notes: &mut Notes) -> bool {
+    let target = wide(path);
+    let removed = match kind {
+        Kind::Link => std::fs::remove_file(&target).or_else(|first| std::fs::remove_dir(&target).map_err(|_| first)),
+        _ => remove_file(&target),
+    };
+    match removed {
+        Ok(()) => true,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => true,
         Err(error) => {
             notes.add(format!("{rel} could not be removed ({}) and was left as it is", reason(&error)));
             false
@@ -440,5 +647,63 @@ fn spelled_exactly(listings: &mut Listings, folder: &Path, part: &str, rel: &str
         Ok(())
     } else {
         Err(format!("{rel} was left as it is ({part} is spelled differently on the disk, so it may be another file)"))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pin_tests {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    const BACKUP: u32 = 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
+    const REPARSE: u32 = 0x0020_0000; // FILE_FLAG_OPEN_REPARSE_POINT
+
+    fn hold(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3) // read | write, no delete
+            .custom_flags(BACKUP | REPARSE)
+            .open(path)
+    }
+
+    fn junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// The claim the folder pin rests on: while a folder is open without delete sharing, neither it nor any folder above
+    /// it can be renamed or removed by another handle, so none of them can be put aside and replaced by a junction.
+    #[test]
+    fn a_held_folder_pins_itself_and_every_folder_above_it() {
+        let base = std::env::temp_dir().join(format!("simplegit-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (top, mid, leaf) = (base.join("top"), base.join("top/mid"), base.join("top/mid/leaf"));
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let held = hold(&leaf).expect("open the leaf");
+        {
+            use std::os::windows::fs::MetadataExt;
+            let attributes = held.metadata().unwrap().file_attributes();
+            assert!(attributes & 0x10 != 0 && attributes & 0x400 == 0, "a directory, not a reparse point");
+        }
+        for (what, folder) in [("the held folder", &leaf), ("its parent", &mid), ("its parent's parent", &top)] {
+            let moved = base.join(format!("moved-{}", what.len()));
+            assert!(std::fs::rename(folder, &moved).is_err(), "{what} can be renamed while the leaf is held");
+            assert!(std::fs::remove_dir(folder).is_err(), "{what} can be removed while the leaf is held");
+            assert!(!moved.exists());
+        }
+        // and nothing can take their place
+        assert!(!junction(&base.join("top/mid/leaf"), &outside) || std::fs::read_dir(&outside).unwrap().next().is_none());
+        assert!(std::fs::symlink_metadata(&leaf).unwrap().is_dir(), "still a plain folder");
+        drop(held);
+        assert!(std::fs::rename(&leaf, base.join("moved-after")).is_ok(), "released: it can be renamed again");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

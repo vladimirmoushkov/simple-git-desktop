@@ -286,6 +286,12 @@ pub fn set_failpoint(hook: Option<FailpointHook>) {
     FAILPOINT.with(|slot| *slot.borrow_mut() = hook);
 }
 
+/// A failpoint hook is set on this thread (a test): code that would run its steps on other threads, which do not see
+/// the hook, runs them in order on this one instead.
+pub(crate) fn failpoint_armed() -> bool {
+    FAILPOINT.with(|slot| slot.borrow().is_some())
+}
+
 /// The step `name` is about to run: an injected failure, or a death.
 pub(crate) fn failpoint(name: &str) -> std::io::Result<()> {
     let answer = FAILPOINT.with(|slot| slot.borrow_mut().as_mut().and_then(|hook| hook(name)));

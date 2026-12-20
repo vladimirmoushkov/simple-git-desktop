@@ -369,6 +369,13 @@ fn delete_folder_checked(root: &Path, parent: &Folder, path: &Path, rel: &str, n
     }
 }
 
+/// A held folder with at least this many files and links in it has them removed in parallel chunks.
+#[cfg(windows)]
+const PARALLEL_ENTRIES: usize = 256;
+/// How many consecutive entries a worker takes at a time.
+#[cfg(windows)]
+const PARALLEL_CHUNK: usize = 64;
+
 /// What the listing says an entry is (Windows: the pinned walk).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg(windows)]
@@ -500,8 +507,44 @@ fn empty_pinned(
         };
         listed.push((entry.file_name(), kind));
     }
+    // The files and links of a big folder go in parallel chunks, while the folder is held and before any of its
+    // folders is entered; each entry's notes are kept and told below in the listing's order, so they read as the
+    // serial walk's. With a failpoint set (a test; the hook belongs to this thread) everything runs in order here.
+    let loose = listed.iter().filter(|(_, kind)| *kind != Kind::Folder).count();
+    let mut done: Vec<Option<(bool, Vec<String>)>> = Vec::new();
+    if loose >= PARALLEL_ENTRIES && !super::failpoint_armed() {
+        let at: Vec<usize> = (0..listed.len()).filter(|&i| listed[i].1 != Kind::Folder).collect();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let answers = super::worktree_writer::parallel_chunked(
+            &at,
+            &stop,
+            || (),
+            |_, &i| {
+                let (name, kind) = &listed[i];
+                let child_rel = format!("{rel}/{}", name.to_string_lossy());
+                let mut local = Notes::new();
+                let gone = remove_kind(&path.join(name), *kind, &child_rel, &mut local);
+                (gone, local.lines)
+            },
+            &|| {},
+            PARALLEL_CHUNK,
+        );
+        done = vec![None; listed.len()];
+        for (slot, answer) in at.iter().zip(answers) {
+            done[*slot] = answer;
+        }
+    }
     let mut all_gone = true;
-    for (name, kind) in &listed {
+    for (position, (name, kind)) in listed.iter().enumerate() {
+        if let Some(Some((gone, lines))) = done.get_mut(position).map(Option::take) {
+            for line in lines {
+                notes.add(line);
+            }
+            if !gone {
+                all_gone = false;
+            }
+            continue;
+        }
         let child_rel = format!("{rel}/{}", name.to_string_lossy());
         if let Err(error) = super::failpoint(&format!("remove-untracked:entry:{child_rel}")) {
             notes.add(format!("{child_rel} was left as it is ({error})"));
@@ -704,6 +747,88 @@ mod pin_tests {
         assert!(std::fs::symlink_metadata(&leaf).unwrap().is_dir(), "still a plain folder");
         drop(held);
         assert!(std::fs::rename(&leaf, base.join("moved-after")).is_ok(), "released: it can be renamed again");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn folder_of_files(base: &Path, name: &str, files: usize) -> std::path::PathBuf {
+        let root = base.join(name);
+        std::fs::create_dir_all(root.join("ign/sub")).unwrap();
+        for i in 0..files {
+            std::fs::write(root.join(format!("ign/f{i}.txt")), "x\n").unwrap();
+        }
+        std::fs::write(root.join("ign/sub/inner.txt"), "x\n").unwrap();
+        root
+    }
+
+    /// The parallel removal of a big held folder and the serial one (a hook set, which makes the walk run in order)
+    /// give the same answer and the same notes, including for a file another program holds open.
+    #[test]
+    fn a_big_folder_is_removed_in_parallel_with_the_serial_walks_answer() {
+        let base = std::env::temp_dir().join(format!("simplegit-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut answers = Vec::new();
+        for serial in [false, true] {
+            let root = folder_of_files(&base, if serial { "serial" } else { "parallel" }, 1500);
+            // two files held open without delete sharing: they cannot be removed, and the notes say so
+            let held: Vec<_> = [7usize, 1203]
+                .iter()
+                .map(|n| {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(3)
+                        .open(root.join(format!("ign/f{n}.txt")))
+                        .unwrap()
+                })
+                .collect();
+            if serial {
+                super::super::set_failpoint(Some(Box::new(|_| None)));
+            }
+            let out = super::remove_untracked(&root, &["ign".to_string()]);
+            super::super::set_failpoint(None);
+            drop(held);
+            let left = std::fs::read_dir(root.join("ign")).unwrap().count();
+            answers.push((out.removed, out.notices, left));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert!(answers[0].0.is_empty(), "a folder with held files is not reported removed: {:?}", answers[0]);
+        assert_eq!(answers[0], answers[1], "parallel and serial answer alike");
+        assert!(answers[0].1.iter().any(|note| note.contains("ign/f7.txt")), "{:?}", answers[0].1);
+        // two held files and the folder `sub` (emptied, then left only because its parent could not go)
+        assert_eq!(answers[0].2, 2, "only the held files stay (sub was emptied and removed)");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// While a big folder is emptied in parallel it cannot be moved, and nothing outside is touched.
+    #[test]
+    fn a_big_folder_cannot_be_swapped_while_workers_empty_it() {
+        let base = std::env::temp_dir().join(format!("simplegit-parswap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = folder_of_files(&base, "work", 6000);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("ign")).unwrap();
+        std::fs::write(outside.join("ign/keep.txt"), "keep").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (renamed, out) = std::thread::scope(|scope| {
+            let attacker = scope.spawn(|| {
+                let mut renamed = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let away = root.join("ign.away");
+                    if std::fs::rename(root.join("ign"), &away).is_ok() {
+                        renamed += 1;
+                        // put it back so the removal can go on
+                        let _ = std::fs::rename(&away, root.join("ign"));
+                    }
+                }
+                renamed
+            });
+            let out = super::remove_untracked(&root, &["ign".to_string()]);
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            (attacker.join().unwrap(), out)
+        });
+        // the folder was pinned from the moment it was entered: a rename can win only before that (once)
+        assert!(renamed <= 1, "the held folder was renamed {renamed} times while it was emptied");
+        assert!(outside.join("ign/keep.txt").exists(), "nothing outside was touched");
+        assert!(out.removed.contains(&"ign".to_string()) || !out.notices.is_empty(), "{out:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

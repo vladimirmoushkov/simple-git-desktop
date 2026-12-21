@@ -420,11 +420,47 @@ fn rewrite(file: &Path, written: &Stat, expected: &[u8]) -> Rewrite {
     if current == expected {
         return Rewrite::Same;
     }
-    let done = handle.set_len(0).and_then(|()| handle.seek(std::io::SeekFrom::Start(0))).and_then(|_| {
-        handle.write_all(expected)?;
-        handle.flush()
-    });
-    if done.is_ok() { Rewrite::Done } else { Rewrite::Failed }
+    inject_rewrite_panic(1);
+    // A panic after the file was emptied must not leave it empty (the redo on the calling thread would find a changed file and
+    // keep it): the content is put back before the panic goes on.
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.set_len(0).and_then(|()| handle.seek(std::io::SeekFrom::Start(0))).and_then(|_| {
+            inject_rewrite_panic(2);
+            handle.write_all(expected)?;
+            handle.flush()
+        })
+    }));
+    match attempt {
+        Ok(done) => {
+            if done.is_ok() {
+                Rewrite::Done
+            } else {
+                Rewrite::Failed
+            }
+        }
+        Err(payload) => {
+            let _ = handle
+                .seek(std::io::SeekFrom::Start(0))
+                .and_then(|_| handle.write_all(&current))
+                .and_then(|()| handle.flush());
+            std::panic::resume_unwind(payload)
+        }
+    }
+}
+
+/// Tests: 1 makes a helper thread panic inside `rewrite` before the file is touched, 2 after it was emptied.
+static REWRITE_PANIC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[doc(hidden)]
+pub fn set_clone_rewrite_panic_for_tests(at: u8) {
+    REWRITE_PANIC.store(at, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn inject_rewrite_panic(at: u8) {
+    // only the helper threads of the pass (they have no name): the calling thread redoes what they lost
+    if REWRITE_PANIC.load(std::sync::atomic::Ordering::SeqCst) == at && std::thread::current().name().is_none() {
+        panic!("a rewrite of the attribute pass panicked (test)");
+    }
 }
 
 /// The paths (files, links and submodules) of HEAD's tree: what the repository holds, whether or not the checkout could

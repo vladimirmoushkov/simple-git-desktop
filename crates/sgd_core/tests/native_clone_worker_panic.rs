@@ -88,6 +88,24 @@ fn a_panicking_helper_leaves_no_file_unconverted_and_refused_settings_are_named(
     assert!(different.is_empty(), "{} files differ from Git's, the first: {:?}", different.len(), different.first());
     assert!(std::str::from_utf8(&got["d0/f0.txt"]).unwrap().contains("\r\n"), "the files were not converted");
 
+    // 1b. a helper dies inside a rewrite, before and after it emptied the file: no file is left empty or unconverted
+    for at in [1u8, 2] {
+        sgd_core::set_clone_rewrite_panic_for_tests(at);
+        let again = sandbox.path(&[&format!("rewrite{at}")]);
+        let outcome = git.clone_repository_noticing(&text(&remote), &again, None, &Cancel::new(), None);
+        sgd_core::set_clone_rewrite_panic_for_tests(0);
+        let (_, notes) = outcome.expect("the clone");
+        assert!(notes.iter().all(|line| !line.contains("could not be")), "at {at}: {notes:?}");
+        let got = files_of(&again);
+        let different: Vec<&String> = expected.keys().filter(|name| expected[*name] != got[*name]).collect();
+        assert!(
+            different.is_empty(),
+            "at {at}: {} files differ from Git's, the first: {:?}",
+            different.len(),
+            different.first()
+        );
+    }
+
     // 2. conversion settings Git refuses: the files keep what libgit2 wrote, and the notice names them
     set_global(&original, "[core]\n\tsafecrlf = bogus\n");
     let refused = sandbox.path(&["refused"]);

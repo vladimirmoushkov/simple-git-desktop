@@ -244,7 +244,7 @@ fn run_jobs(first: &Repository, jobs: &[&Job], converter: &Converter, git_dir: &
                 })
             })
             .collect();
-        if WORKER_PANIC.load(std::sync::atomic::Ordering::SeqCst) {
+        if WORKER_PANIC.load(std::sync::atomic::Ordering::SeqCst) || REWRITE_PANIC.load(std::sync::atomic::Ordering::SeqCst) != 0 {
             // tests: the helpers take their blocks (and die with them) before the calling thread takes any
             for worker in workers {
                 let _ = worker.join();
@@ -426,7 +426,10 @@ fn rewrite(file: &Path, written: &Stat, expected: &[u8]) -> Rewrite {
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handle.set_len(0).and_then(|()| handle.seek(std::io::SeekFrom::Start(0))).and_then(|_| {
             inject_rewrite_panic(2);
-            handle.write_all(expected)?;
+            let half = expected.len() / 2;
+            handle.write_all(&expected[..half])?;
+            inject_rewrite_panic(3);
+            handle.write_all(&expected[half..])?;
             handle.flush()
         })
     }));
@@ -439,16 +442,23 @@ fn rewrite(file: &Path, written: &Stat, expected: &[u8]) -> Rewrite {
             }
         }
         Err(payload) => {
+            // whatever part of `expected` was written, the file becomes exactly `current` again (emptied first, so a longer
+            // tail cannot remain)
             let _ = handle
-                .seek(std::io::SeekFrom::Start(0))
+                .set_len(0)
+                .and_then(|()| handle.seek(std::io::SeekFrom::Start(0)))
                 .and_then(|_| handle.write_all(&current))
                 .and_then(|()| handle.flush());
+            // and its time too: the redo recognises a file by the size and time the checkout recorded
+            if let Ok(time) = metadata.modified() {
+                let _ = handle.set_modified(time);
+            }
             std::panic::resume_unwind(payload)
         }
     }
 }
 
-/// Tests: 1 makes a helper thread panic inside `rewrite` before the file is touched, 2 after it was emptied.
+/// Tests: 1 makes a helper thread panic inside `rewrite` before the file is touched, 2 after it was emptied, 3 after half of the new content was written.
 static REWRITE_PANIC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[doc(hidden)]

@@ -88,8 +88,8 @@ fn a_panicking_helper_leaves_no_file_unconverted_and_refused_settings_are_named(
     assert!(different.is_empty(), "{} files differ from Git's, the first: {:?}", different.len(), different.first());
     assert!(std::str::from_utf8(&got["d0/f0.txt"]).unwrap().contains("\r\n"), "the files were not converted");
 
-    // 1b. a helper dies inside a rewrite, before and after it emptied the file: no file is left empty or unconverted
-    for at in [1u8, 2] {
+    // 1b. a helper dies inside a rewrite, before it touched the file, after it emptied it and after it wrote half of the new content: no file is left empty or unconverted
+    for at in [1u8, 2, 3] {
         sgd_core::set_clone_rewrite_panic_for_tests(at);
         let again = sandbox.path(&[&format!("rewrite{at}")]);
         let outcome = git.clone_repository_noticing(&text(&remote), &again, None, &Cancel::new(), None);

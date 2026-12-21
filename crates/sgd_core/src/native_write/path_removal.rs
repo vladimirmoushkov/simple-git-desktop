@@ -808,8 +808,16 @@ mod pin_tests {
         std::fs::create_dir_all(outside.join("ign")).unwrap();
         std::fs::write(outside.join("ign/keep.txt"), "keep").unwrap();
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let entered = std::sync::atomic::AtomicBool::new(false);
         let (renamed, out) = std::thread::scope(|scope| {
             let attacker = scope.spawn(|| {
+                // only once the walk is inside the folder: a file of it is gone (deletes happen only while it is held)
+                while !entered.load(std::sync::atomic::Ordering::Relaxed) {
+                    if !root.join("ign/f0.txt").exists() || !root.join("ign/f5999.txt").exists() {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
                 let mut renamed = 0;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let away = root.join("ign.away");
@@ -823,10 +831,16 @@ mod pin_tests {
             });
             let out = super::remove_untracked(&root, &["ign".to_string()]);
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            entered.store(true, std::sync::atomic::Ordering::Relaxed);
             (attacker.join().unwrap(), out)
         });
-        // the folder was pinned from the moment it was entered: a rename can win only before that (once)
+        // From the first delete on the folder is held, so it cannot be renamed. The one legitimate win is the instant
+        // between dropping the hold and `remove_dir` of the then empty folder: that is why one rename is allowed.
         assert!(renamed <= 1, "the held folder was renamed {renamed} times while it was emptied");
+        let away = root.join("ign.away");
+        if away.exists() {
+            assert!(std::fs::read_dir(&away).unwrap().next().is_none(), "a renamed folder was left with files in it");
+        }
         assert!(outside.join("ign/keep.txt").exists(), "nothing outside was touched");
         assert!(out.removed.contains(&"ign".to_string()) || !out.notices.is_empty(), "{out:?}");
         let _ = std::fs::remove_dir_all(&base);

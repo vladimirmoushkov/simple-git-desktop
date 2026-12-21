@@ -72,7 +72,11 @@ pub fn remove_untracked_in(workdir: &Path, paths: &[String], identity: Option<&s
     }
     let workdir = super::resolved_folder(workdir);
     let root = std::fs::canonicalize(&workdir);
-    let anchor = Rc::new(Anchor { path: workdir.clone(), identity: super::lock_owner::file_identity(&workdir) });
+    let anchor = Rc::new(Anchor {
+        path: workdir.clone(),
+        identity: super::lock_owner::file_identity(&workdir),
+        pinned: pinned_walk_holds(&workdir),
+    });
     if identity.is_some() && anchor.identity.as_deref() != identity {
         return Removal {
             removed: Vec::new(),
@@ -140,6 +144,11 @@ struct Folder {
 struct Anchor {
     path: PathBuf,
     identity: Option<String>,
+    /// The working folder is on a file system whose folder pins are known to hold (NTFS): the pinned walk may be used.
+    /// Elsewhere (ReFS, FAT, a share served by another system, a file system driver in user mode) every entry is
+    /// looked at as on Unix.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pinned: bool,
 }
 
 impl Anchor {
@@ -302,16 +311,74 @@ fn delete_entry(
 
 fn delete_folder(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
     #[cfg(windows)]
+    if parent.anchor.pinned {
+        return delete_folder_pinned(root, parent, path, rel, notes);
+    }
+    #[cfg(test)]
+    CHECKED_WALKS.with(|count| count.set(count.get() + 1));
+    delete_folder_checked(root, parent, path, rel, notes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the folders this thread emptied by the checked walk, and a file system name to answer instead of the
+    /// working folder's own.
+    static CHECKED_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FILE_SYSTEM: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the pinned walk may be used below `workdir`: Windows, and the working folder's file system is NTFS (read
+/// once per removal, from a handle of the folder). The pin's claim (a folder held open without delete sharing cannot be
+/// renamed or removed, nor any folder above it) is NTFS behaviour; it is not proven on ReFS, FAT, shares served by other
+/// systems or file system drivers in user mode, which get the per-entry checks instead.
+fn pinned_walk_holds(workdir: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(name) = FILE_SYSTEM.with(|name| name.borrow().clone()) {
+        return cfg!(windows) && name == "NTFS";
+    }
+    #[cfg(windows)]
     {
-        delete_folder_pinned(root, parent, path, rel, notes)
+        file_system_name(workdir).is_some_and(|name| name == "NTFS")
     }
     #[cfg(not(windows))]
     {
-        delete_folder_checked(root, parent, path, rel, notes)
+        let _ = workdir;
+        false
     }
 }
 
-#[cfg(not(windows))]
+/// The name of the file system that holds `folder` ("NTFS", "ReFS", "FAT32", ...), from a handle of the folder.
+#[cfg(windows)]
+fn file_system_name(folder: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+        .share_mode(7)
+        .custom_flags(0x0200_0000 | 0x0020_0000) // a folder; a reparse point is not followed
+        .open(wide(folder))
+        .ok()?;
+    let mut name = [0u16; 64];
+    // SAFETY: an open handle; the name buffer's length is passed; the other out-parameters are not asked for.
+    let answered = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW(
+            opened.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if answered == 0 {
+        return None;
+    }
+    let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..end]))
+}
+
 fn delete_folder_checked(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
     let canonical = match std::fs::canonicalize(path) {
         Ok(canonical) => canonical,
@@ -844,5 +911,47 @@ mod pin_tests {
         assert!(outside.join("ign/keep.txt").exists(), "nothing outside was touched");
         assert!(out.removed.contains(&"ign".to_string()) || !out.notices.is_empty(), "{out:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// L2: on a file system other than NTFS the pinned walk is not used. Every folder is emptied by the per-entry checks
+    /// (the Unix walk), with the same answer, and a junction inside is removed as a link, never entered.
+    #[test]
+    fn a_file_system_other_than_ntfs_gets_the_per_entry_checks() {
+        let base = std::env::temp_dir().join(format!("simplegit-fsname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "x\n").unwrap();
+        let mut answers = Vec::new();
+        for name in ["ReFS", "NTFS", "FAT32"] {
+            let root = folder_of_files(&base, name, 300);
+            let linked = junction(&root.join("ign/sub/link"), &outside);
+            super::FILE_SYSTEM.with(|slot| *slot.borrow_mut() = Some(name.to_string()));
+            super::CHECKED_WALKS.with(|count| count.set(0));
+            let out = super::remove_untracked(&root, &["ign".to_string()]);
+            let checked = super::CHECKED_WALKS.with(std::cell::Cell::get);
+            super::FILE_SYSTEM.with(|slot| *slot.borrow_mut() = None);
+            assert_eq!(out.removed, vec!["ign".to_string()], "{name}: {out:?}");
+            assert!(!root.join("ign").exists(), "{name}: the folder is gone");
+            assert!(outside.join("keep.txt").exists(), "{name}: nothing behind the junction (made: {linked}) was touched");
+            if name == "NTFS" {
+                assert_eq!(checked, 0, "NTFS: the pinned walk");
+            } else {
+                assert_eq!(checked, 2, "{name}: ign and ign/sub by the per-entry checks");
+            }
+            answers.push((out.removed, out.notices));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert!(answers.windows(2).all(|pair| pair[0] == pair[1]), "{answers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The working folder's own file system is read from a handle of it (the test machine's temporary folder is NTFS
+    /// or ReFS; anything else is told).
+    #[test]
+    fn the_file_system_name_is_read_from_the_folder() {
+        let name = super::file_system_name(&std::env::temp_dir()).expect("a name");
+        assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()), "{name:?}");
+        eprintln!("EVIDENCE|file-system|temporary folder: {name}");
     }
 }

@@ -1700,6 +1700,10 @@ fn apply_counting(
     let (links, files): (Vec<&Job>, Vec<&Job>) =
         writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
+    // Paths that differ only in capitals from another path of the move are written by one worker, in the move's order,
+    // after the other small files: which of them the disk keeps, and what the other is told ("differs only in
+    // capitals"), must not depend on which worker came first.
+    let (twinned, small): (Vec<&Job>, Vec<&Job>) = small.into_iter().partition(|job| twins.contains(&job.path));
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
         let answers = parallel_chunked(
             group,
@@ -1721,6 +1725,20 @@ fn apply_counting(
     for (job, (_, answer)) in small.iter().zip(run(&small)) {
         done.push((job, answer));
     }
+    if !stop.load(Ordering::Relaxed) && !twinned.is_empty() {
+        let mut worker = make_worker();
+        for job in &twinned {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let outcome = worker.write(job);
+            if matches!(outcome, Outcome::Full(_)) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            done.push((job, Some(outcome)));
+            tick();
+        }
+    }
     if !stop.load(Ordering::Relaxed) {
         // one worker at a time: `parallel_with` over a single item runs on the calling thread
         for job in &large {
@@ -1739,7 +1757,8 @@ fn apply_counting(
     if !stop.load(Ordering::Relaxed) {
         let order_repo = Repository::open(&prepared.workdir).ok();
         let ordered = order_links(order_repo.as_ref(), &links);
-        if cfg!(windows) {
+        // links are written in order on Windows, and anywhere when two of them differ only in capitals
+        if cfg!(windows) || ordered.iter().any(|job| twins.contains(&job.path)) {
             let mut worker = make_worker();
             for job in &ordered {
                 if stop.load(Ordering::Relaxed) {

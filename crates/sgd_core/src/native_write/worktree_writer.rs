@@ -1279,7 +1279,22 @@ pub(super) fn remove_empty_tree(path: &Path) -> std::io::Result<()> {
 
 // ---------------------------------------------------------------------------------------------- parallel run
 
+thread_local! {
+    /// A measurement's number of workers for the moves, proofs and removals started on this thread.
+    static WORKERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a measurement: the moves, proofs and removals this thread starts use `count` workers, as a machine with that many
+/// processors would (never more than there are items); `None` gives back the rule of [`worker_count`].
+#[doc(hidden)]
+pub fn set_workers(count: Option<usize>) {
+    WORKERS.with(|cell| cell.set(count));
+}
+
 pub(super) fn worker_count(items: usize) -> usize {
+    if let Some(count) = WORKERS.with(std::cell::Cell::get) {
+        return count.clamp(1, items.max(1));
+    }
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     (items / 24 + 1).min(cpus).min(8)
 }

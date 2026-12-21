@@ -3,8 +3,10 @@
 //! copies of one repository, going to the branch and back, so that a busy machine slows both alike.
 //!
 //! Run with `cargo test --test native_switch_speed -- --ignored --nocapture`. `SGD_SPEED_REPS` sets the number of
-//! turns (3), `SGD_SPEED_FILES` the size of the repository (10,000) and `SGD_SPEED_MAX` the largest ratio of ours to
-//! Git's that passes (1.5). Each result is an `EVIDENCE|speed switch ...` line.
+//! turns (3; each turn is two pairs, to the branch and back), `SGD_SPEED_FILES` the size of the repository (10,000),
+//! `SGD_WRITERS` the numbers of writers to measure, in turn (`1,2,4,8`; `default` or nothing: the machine's own rule)
+//! and `SGD_SPEED_MAX` the largest ratio of ours to Git's that passes (1.5). Each result is an
+//! `EVIDENCE|speed switch ...` line: the medians of the pairs, their ratio, and the ratio of the means.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -102,6 +104,20 @@ fn time_ours(dir: &Path, branch: &str) -> Duration {
     started.elapsed()
 }
 
+/// The writer counts `SGD_WRITERS` names (`None`: the machine's own rule).
+fn writer_counts() -> Vec<Option<usize>> {
+    let text = std::env::var("SGD_WRITERS").unwrap_or_default();
+    let counts: Vec<Option<usize>> =
+        text.split(',').map(str::trim).filter(|t| !t.is_empty()).map(|t| t.parse().ok()).collect();
+    if counts.is_empty() { vec![None] } else { counts }
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 0 { (values[mid - 1] + values[mid]) / 2.0 } else { values[mid] }
+}
+
 #[test]
 #[ignore = "a measurement, not a check: run it with --ignored"]
 fn switching_is_not_much_slower_than_git() {
@@ -118,36 +134,47 @@ fn switching_is_not_much_slower_than_git() {
         git_ok(dir, &["status", "--porcelain"]);
     }
     let mut worst: f64 = 0.0;
-    for &size in &sizes {
-        let branch = format!("b{size}");
-        let (mut git_total, mut our_total) = (Duration::ZERO, Duration::ZERO);
-        let mut turns = 0u32;
-        for _ in 0..reps {
-            git_total += time_git(&git_copy, &branch);
-            our_total += time_ours(&our_copy, &branch);
-            git_total += time_git(&git_copy, "main");
-            our_total += time_ours(&our_copy, "main");
-            turns += 2;
+    for writers in writer_counts() {
+        sgd_core::native_write::worktree_writer::set_workers(writers);
+        let shown = writers.map_or("default".to_string(), |n| n.to_string());
+        for &size in &sizes {
+            let branch = format!("b{size}");
+            let (mut git_ms, mut our_ms) = (Vec::new(), Vec::new());
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            for _ in 0..reps {
+                for target in [branch.as_str(), "main"] {
+                    git_ms.push(ms(time_git(&git_copy, target)));
+                    our_ms.push(ms(time_ours(&our_copy, target)));
+                }
+            }
+            // one last look: the same result
+            git_ok(&git_copy, &["switch", "-q", &branch]);
+            switch_branch(&native(), &location(&our_copy), &branch, &Cancel::new()).unwrap();
+            assert_eq!(git_ok(&git_copy, &["status", "--porcelain"]), git_ok(&our_copy, &["status", "--porcelain"]));
+            assert_eq!(
+                git_ok(&git_copy, &["diff", "--stat"]),
+                git_ok(&our_copy, &["diff", "--stat"]),
+                "the files are the same"
+            );
+            git_ok(&git_copy, &["switch", "-q", "main"]);
+            switch_branch(&native(), &location(&our_copy), "main", &Cancel::new()).unwrap();
+            let pairs = git_ms.len();
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let mean_ratio = mean(&our_ms) / mean(&git_ms);
+            let mut pair_ratios: Vec<f64> = our_ms.iter().zip(&git_ms).map(|(o, g)| o / g).collect();
+            let pair_ratio = median(&mut pair_ratios);
+            let (git_median, our_median) = (median(&mut git_ms.clone()), median(&mut our_ms.clone()));
+            let ratio = our_median / git_median;
+            worst = worst.max(ratio);
+            evidence(
+                &format!("speed switch {size} changed files in {files} writers={shown}"),
+                format!(
+                    "git {git_median:.0} ms; ours {our_median:.0} ms; ratio {ratio:.2}; mean ratio {mean_ratio:.2}; \
+                     median pair ratio {pair_ratio:.2}; {pairs} pairs, in turns"
+                ),
+            );
         }
-        // one last look: the same result
-        git_ok(&git_copy, &["switch", "-q", &branch]);
-        switch_branch(&native(), &location(&our_copy), &branch, &Cancel::new()).unwrap();
-        assert_eq!(git_ok(&git_copy, &["status", "--porcelain"]), git_ok(&our_copy, &["status", "--porcelain"]));
-        assert_eq!(
-            git_ok(&git_copy, &["diff", "--stat"]),
-            git_ok(&our_copy, &["diff", "--stat"]),
-            "the files are the same"
-        );
-        git_ok(&git_copy, &["switch", "-q", "main"]);
-        switch_branch(&native(), &location(&our_copy), "main", &Cancel::new()).unwrap();
-        let (git_ms, our_ms) =
-            (git_total.as_secs_f64() * 1000.0 / turns as f64, our_total.as_secs_f64() * 1000.0 / turns as f64);
-        let ratio = our_ms / git_ms;
-        worst = worst.max(ratio);
-        evidence(
-            &format!("speed switch {size} changed files in {files}"),
-            format!("git {git_ms:.0} ms; ours {our_ms:.0} ms; ratio {ratio:.2}; {turns} switches each, in turns"),
-        );
     }
+    sgd_core::native_write::worktree_writer::set_workers(None);
     assert!(worst <= limit, "the slowest ratio to Git was {worst:.2}, the limit is {limit}");
 }

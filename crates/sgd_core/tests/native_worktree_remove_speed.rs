@@ -4,8 +4,9 @@
 //!
 //! Run with `cargo test --test native_worktree_remove_speed -- --ignored --nocapture`. `SGD_SPEED_FILES` sets the
 //! number of files (1,000), `SGD_SPEED_IGNORED` the ignored files in each worktree (a tenth of the files),
-//! `SGD_SPEED_REPS` the turns (3), `SGD_SPEED_MAX` the largest ratio of ours to Git's that
-//! passes (1.5). Each result is an `EVIDENCE|speed worktree-remove ...` line.
+//! `SGD_SPEED_REPS` the turns (3), `SGD_WRITERS` the numbers of workers to measure, in turn (`1,2,4`; `default` or
+//! nothing: the machine's own rule), `SGD_SPEED_MAX` the largest ratio of ours to Git's that passes (1.5). Each result
+//! is an `EVIDENCE|speed worktree-remove ...` line with the medians of the turns.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -65,7 +66,16 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
     build(&git_repo, files);
     build(&our_repo, files);
     let mut worst: f64 = 0.0;
-    for (label, force, extra) in [("clean", 0u8, false), ("forced", 1u8, true)] {
+    let text = std::env::var("SGD_WRITERS").unwrap_or_default();
+    let mut counts: Vec<Option<usize>> =
+        text.split(',').map(str::trim).filter(|t| !t.is_empty()).map(|t| t.parse().ok()).collect();
+    if counts.is_empty() {
+        counts.push(None);
+    }
+    for (label, force, extra, workers) in
+        counts.iter().flat_map(|&workers| [("clean", 0u8, false, workers), ("forced", 1u8, true, workers)])
+    {
+        sgd_core::native_write::worktree_writer::set_workers(workers);
         let mut git_times: Vec<Duration> = Vec::new();
         let mut our_times: Vec<Duration> = Vec::new();
         for turn in 0..reps {
@@ -101,12 +111,15 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
         let ratio = o.as_secs_f64() / g.as_secs_f64();
         worst = worst.max(ratio);
         println!(
-            "EVIDENCE|speed worktree-remove {label} files={files} ignored={} git_ms={} ours_ms={} ratio={ratio:.2}",
+            "EVIDENCE|speed worktree-remove {label} files={files} ignored={} workers={} git_ms={} ours_ms={} \
+             ratio={ratio:.2}",
             env_usize("SGD_SPEED_IGNORED", files / 10),
+            workers.map_or("default".to_string(), |n| n.to_string()),
             g.as_millis(),
             o.as_millis()
         );
     }
+    sgd_core::native_write::worktree_writer::set_workers(None);
     // The limit holds for the optimised build only: a debug build reports its numbers and does not fail on them.
     if cfg!(debug_assertions) {
         println!("EVIDENCE|speed worktree-remove (debug build: worst ratio {worst:.2}, limit {limit} not applied)");

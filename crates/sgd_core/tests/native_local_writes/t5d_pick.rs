@@ -1146,3 +1146,30 @@ fn a_pick_with_a_date_the_engine_does_not_read_is_declined_before_it_writes() {
     assert_eq!(state_files(&pair.native), before_state, "no CHERRY_PICK_HEAD or MERGE_MSG appeared");
     assert!(lock_files(&pair.native).is_empty());
 }
+
+/// A pick with no identity: whatever Git does first (it writes the files and stops at the commit), the engine does the same:
+/// the answer, the files, the index, CHERRY_PICK_HEAD and the message.
+#[test]
+fn a_pick_without_an_identity_stops_where_git_does() {
+    let sb = Sandbox::new("t5d_pick_noident");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        write(d, "a.txt", "a\n");
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "other"]);
+        write(d, "c.txt", "c\n");
+        commit_all(d, T0 + 60, "picked");
+        git_ok(d, &["switch", "-q", "main"]);
+        git_ok(d, &["config", "--unset", "user.name"]);
+        git_ok(d, &["config", "--unset", "user.email"]);
+        git_ok(d, &["config", "user.useConfigOnly", "true"]);
+    });
+    let id = git_ok(&pair.git, &["rev-parse", "other"]).trim().to_string();
+    let cancel = Cancel::new();
+    let git = Git::with_environment(super::common::git_executable(), base_variables());
+    git.locations().confirmed();
+    let o = git.cherry_pick(&location(&pair.git), std::slice::from_ref(&id), &CherryPickOptions::default(), None, &cancel);
+    let n = native().cherry_pick(&pair.location(), &[id], &CherryPickOptions::default(), None, &cancel);
+    same("a pick without an identity", &pair, &o, &n, false);
+}

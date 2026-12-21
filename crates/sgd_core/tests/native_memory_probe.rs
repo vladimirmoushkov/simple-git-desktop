@@ -195,8 +195,10 @@ fn show(step: &str) {
 #[test]
 #[ignore = "a probe, not a check"]
 fn where_the_memory_of_a_large_history_goes() {
-    let repo = std::env::var("SGD_M1_REPO")
-        .unwrap_or_else(|_| r"C:\dev\simple-git-desktop\artifacts\fixtures\large\repo".to_string());
+    let Ok(repo) = std::env::var("SGD_M1_REPO") else {
+        println!("skipped: set SGD_M1_REPO to the path of a generated large fixture repository (read only)");
+        return;
+    };
     let dir = std::path::Path::new(&repo);
     show("start");
     let git: Git = native();

@@ -276,6 +276,12 @@ impl<'a> Run<'a> {
                     text.push_str(&format!("error: '{}' hook failed", failed.hook));
                     Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message: text })
                 }
+                // Git writes the files and stops at the commit when it knows no identity: the pick stays in progress
+                None if error.downcast_ref::<crate::Unsupported>().is_none()
+                    && error.to_string().contains("identity unknown") =>
+                {
+                    Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message: error.to_string() })
+                }
                 None => Err(error),
             },
         }

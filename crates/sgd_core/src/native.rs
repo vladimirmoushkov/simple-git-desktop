@@ -2051,16 +2051,15 @@ pub(crate) fn commit_record(repo: &Repository, id: Oid, zulu: Option<bool>) -> O
     })
 }
 
-/// A handle for reading commits, or None where Git could answer differently (a replaced or grafted commit,
-/// `log.showSignature`). A shallow repository's history ends at its boundary, as Git's does.
+/// A handle for reading commits, or None where Git could answer differently (a replaced or grafted commit;
+/// `log.showSignature` does not matter: the reads never ask for signatures). A shallow repository's history ends at its boundary, as Git's does.
 pub(crate) fn commit_reader<'a>(git: &'a Git, location: &RepositoryLocation) -> Option<(Lease<'a>, Option<bool>)> {
     git.standard_attribute_files()?;
     let zulu = date_zulu(git)?;
     let lease = git.engine().open(git, &object_directory(location), location)?;
     {
         let repo = lease.repository();
-        if !can_read_objects(repo, location, true) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false)
-        {
+        if !can_read_objects(repo, location, true) {
             return None;
         }
     }
@@ -2203,7 +2202,7 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     let zulu = date_zulu(git)?;
     let lease = git.engine().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
-    if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
+    if !can_read_commit_objects(repo, location) {
         return None;
     }
     let commit = repo.revparse_single(&format!("{search}^{{commit}}")).ok()?.peel_to_commit().ok()?;

@@ -232,6 +232,9 @@ struct Disk<'a> {
     /// Parts of paths already judged: a folder (true) or something else.
     parts: HashMap<PathBuf, Part>,
     unreadable: Vec<String>,
+    /// The folder name that the last `listing` call put (or would have put) on `unreadable`: a look made on another
+    /// thread reports it, and the serial loop records it in its own order (see `prelook`).
+    recorded: Option<String>,
     /// Exact paths of temporary files of an earlier stopped move (hidden from the comparison).
     stale: &'a HashSet<String>,
 }
@@ -306,6 +309,7 @@ impl<'a> Disk<'a> {
                 if !self.unreadable.contains(&name) {
                     self.unreadable.push(name.clone());
                 }
+                self.recorded = Some(name.clone());
                 Err(name)
             }
             Listed::Folder(listing) => Ok(Some(listing)),
@@ -388,6 +392,121 @@ impl<'a> Disk<'a> {
         }
         Look::Missing
     }
+}
+
+/// What a change meets before the disk is looked at (see `prove_move_with`).
+enum Gate<S> {
+    /// Nothing to do for it.
+    Skip,
+    StagedSwap,
+    Undecided,
+    Swap,
+    /// The disk is looked at; the index entry of the path.
+    Reach(S),
+}
+
+/// How many paths make the look-ahead worth its threads.
+const PRELOOK_MIN: usize = 256;
+
+thread_local! {
+    /// A test sets this on its own thread to make the look-ahead start at fewer paths (or never).
+    static PRELOOK_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The number of paths from which the look-ahead runs: a test's override, else `SIMPLE_GIT_DESKTOP_PRELOOK_MIN` (so the
+/// whole suites can run with the look-ahead on for every move), else [`PRELOOK_MIN`].
+fn prelook_at() -> usize {
+    if let Some(at) = PRELOOK_AT.with(std::cell::Cell::get) {
+        return at;
+    }
+    static FROM_ENV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| {
+        std::env::var("SIMPLE_GIT_DESKTOP_PRELOOK_MIN").ok().and_then(|text| text.parse().ok()).unwrap_or(PRELOOK_MIN)
+    })
+}
+
+/// For a test: the look-ahead starts at `at` paths on this thread (`usize::MAX` for never); `None` takes the default.
+#[doc(hidden)]
+pub fn set_prelook_at(at: Option<usize>) {
+    PRELOOK_AT.with(|cell| cell.set(at));
+}
+
+static PRELOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// For a test: how many moves have had their disk looked at ahead.
+#[doc(hidden)]
+pub fn prelook_runs() -> usize {
+    PRELOOKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The disk looked at ahead of the proof's loop: every path the loop will look at (the same answer of `gate`, in the
+/// loop's own order), grouped by the folder it is in (case-folded, so spellings of one folder are together) and taken in
+/// chunks of 64 by the writer's workers, each with a `Disk` of its own. The answers are `Look`s, indexed like `changes`;
+/// the loop records an unreadable folder itself, when it takes the answer, so the order of that list is the serial
+/// one. Nothing is looked at ahead below [`prelook_at`] paths. A path the loop does not reach is not looked at.
+fn prelook<'a, S>(
+    gate: &dyn Fn(&'a Change) -> Gate<S>,
+    changes: &'a [Change],
+    workdir: &Path,
+    ignorecase: bool,
+    stale: &HashSet<String>,
+) -> Vec<Option<(Look, Option<String>)>> {
+    let mut reached: Vec<usize> = Vec::new();
+    let at = prelook_at();
+    if changes.len() < at {
+        return Vec::new();
+    }
+    for (position, change) in changes.iter().enumerate() {
+        if matches!(gate(change), Gate::Reach(_)) {
+            reached.push(position);
+        }
+    }
+    if reached.len() < at {
+        return Vec::new();
+    }
+    PRELOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // the paths of one folder together, in the order the folders first appear
+    let key = |position: usize| -> String {
+        let path = changes[position].path.as_str();
+        path.rsplit_once('/').map_or(String::new(), |(folder, _)| folder.to_ascii_lowercase())
+    };
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut index_of: HashMap<String, usize> = HashMap::new();
+    for position in reached {
+        let folder = key(position);
+        let at = *index_of.entry(folder.clone()).or_insert_with(|| {
+            groups.push((folder, Vec::new()));
+            groups.len() - 1
+        });
+        groups[at].1.push(position);
+    }
+    let order: Vec<usize> = groups.into_iter().flat_map(|(_, positions)| positions).collect();
+    let stop = AtomicBool::new(false);
+    let answers = writer::parallel_chunked(
+        &order,
+        &stop,
+        || Disk {
+            workdir,
+            ignorecase,
+            listings: HashMap::new(),
+            parts: HashMap::new(),
+            unreadable: Vec::new(),
+            recorded: None,
+            stale,
+        },
+        |disk, &position| {
+            let look = disk.look(&changes[position].path);
+            (position, look, disk.recorded.take())
+        },
+        &|| {},
+        64,
+    );
+    let mut out: Vec<Option<(Look, Option<String>)>> = Vec::new();
+    out.resize_with(changes.len(), || None);
+    for (position, look, recorded) in answers.into_iter().flatten() {
+        out[position] = Some((look, recorded));
+    }
+    out
 }
 
 /// The spelling the disk has for `relative`: each part as the listing of its folder gives it (equal, or equal but for
@@ -740,6 +859,7 @@ pub(crate) fn prove_move_with(
         listings: HashMap::new(),
         parts: HashMap::new(),
         unreadable: Vec::new(),
+        recorded: None,
         stale: &stale,
     };
     // staged changes the move would overwrite: they are found here but refused together with the files changed in the
@@ -779,15 +899,17 @@ pub(crate) fn prove_move_with(
     // jobs whose target path has something on the disk that only an earlier attempt can explain
     let mut maybe_done: Vec<usize> = Vec::new();
 
-    for change in changes {
+    // What happens to a change before the disk is looked at. The loop below and the look-ahead (`prelook`) both ask
+    // this, so that the look-ahead looks at exactly the paths the loop will.
+    let gate = |change: &Change| -> Gate<Option<(Oid, u32)>> {
         let path = change.path.as_str();
         if staged_conflicts.contains(path) {
-            continue;
+            return Gate::Skip;
         }
         // rule 3, first half: the index already has the target's entry
         let staged = checkout_guards::exact_entry(index, path).map(|entry| (entry.id, entry.mode));
         if change.new.is_some() && staged == change.new {
-            continue;
+            return Gate::Skip;
         }
         // a removal inside a folder that becomes a file, or of a file that becomes a folder, whose index entry is not
         // what the branch being left has (a staged deletion): the new entry would be left out
@@ -799,8 +921,7 @@ pub(crate) fn prove_move_with(
                 end = at;
             }
             if below_a_file || folders_arriving.contains(path) {
-                found.staged_swap.push(path.to_string());
-                continue;
+                return Gate::StagedSwap;
             }
         }
         // a folder that becomes a file, or a file that becomes a folder, at a name an ignore rule matches
@@ -809,19 +930,48 @@ pub(crate) fn prove_move_with(
         if turns {
             // an answer that is an error is no answer: it is said so, not called "ignored"
             match (repo.is_path_ignored(path), repo.is_path_ignored(format!("{path}/"))) {
-                (Err(_), _) | (_, Err(_)) => {
-                    found.undecided.push(path.to_string());
-                    continue;
-                }
-                (Ok(a), Ok(b)) if a || b => {
-                    found.swap.push(path.to_string());
-                    continue;
-                }
+                (Err(_), _) | (_, Err(_)) => return Gate::Undecided,
+                (Ok(a), Ok(b)) if a || b => return Gate::Swap,
                 _ => {}
             }
         }
+        Gate::Reach(staged)
+    };
+    // the disk looked at ahead of the loop, by several threads, for a long list of paths
+    let mut ahead = prelook(&gate, changes, workdir, settings.ignorecase, &stale);
+
+    for (position, change) in changes.iter().enumerate() {
+        let path = change.path.as_str();
+        let staged = match gate(change) {
+            Gate::Skip => continue,
+            Gate::StagedSwap => {
+                found.staged_swap.push(path.to_string());
+                continue;
+            }
+            Gate::Undecided => {
+                found.undecided.push(path.to_string());
+                continue;
+            }
+            Gate::Swap => {
+                found.swap.push(path.to_string());
+                continue;
+            }
+            Gate::Reach(staged) => staged,
+        };
         // rules 1 and 5, and what is on the disk
-        let seen = match disk.look(path) {
+        let looked = match ahead.get_mut(position).and_then(Option::take) {
+            Some((look, recorded)) => {
+                // what the look would have put on the list, put there in the loop's own order
+                if let Some(name) = recorded
+                    && !disk.unreadable.contains(&name)
+                {
+                    disk.unreadable.push(name);
+                }
+                look
+            }
+            None => disk.look(path),
+        };
+        let seen = match looked {
             Look::Missing => None,
             Look::Exact(seen) => Some(seen),
             Look::OtherSpelling => {

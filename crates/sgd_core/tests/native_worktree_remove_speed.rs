@@ -152,6 +152,11 @@ fn where_a_clean_removal_spends_its_time() {
         "end",
     ];
     let mut spans: Vec<Vec<f64>> = vec![Vec::new(); MARKS.len() - 1];
+    // the first count `SGD_WRITERS` names, for the moves the removal makes (the walk of the ignored files is serial here:
+    // a failpoint is set)
+    let workers =
+        std::env::var("SGD_WRITERS").ok().and_then(|t| t.split(',').next().and_then(|n| n.trim().parse().ok()));
+    sgd_core::native_write::worktree_writer::set_workers(workers);
     for turn in 0..reps {
         let path = add_worktree(&repo, &root, &format!("wtp{turn}"), files, false);
         let git = native();
@@ -178,6 +183,28 @@ fn where_a_clean_removal_spends_its_time() {
             let at = MARKS.iter().position(|m| *m == pair[1].0).unwrap();
             spans[at - 1].push((pair[1].1 - pair[0].1).as_secs_f64() * 1000.0);
             let _ = n;
+        }
+    }
+    sgd_core::native_write::worktree_writer::set_workers(None);
+    // Git's side of the same removal: trace2's regions and child processes, the path left out
+    let path = add_worktree(&repo, &root, "wtgit", files, false);
+    let trace = sb.path("trace2.txt");
+    let shown = path.display().to_string();
+    let out = common::command()
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "remove", "--", &shown])
+        .env("GIT_TRACE2_PERF", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for line in std::fs::read_to_string(&trace).unwrap_or_default().lines() {
+        if ["region_leave", "child_exit", "| exit "].iter().any(|k| line.contains(k)) {
+            let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+            let joined = fields[1..].join(" ");
+            let words: Vec<&str> =
+                joined.split_whitespace().filter(|w| !w.contains(":/") && !w.contains('\\')).collect();
+            println!("EVIDENCE|git-trace2|{}", words.join(" "));
         }
     }
     for (n, span) in spans.iter_mut().enumerate() {

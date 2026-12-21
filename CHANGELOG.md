@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- A merge that cannot make its commit (no name or email set, or a commit date the app cannot read) now changes nothing, as Git does: before, it left the merged files staged with no merge in progress. A cherry-pick with such a date is declined before it writes anything.
 - Renaming a branch moves the HEAD of each folder that had it after the branch itself is renamed, so a `reference-transaction` hook that refuses that move stops the rename there as it does in Git (the branch renamed, HEAD still on the old name, exit 128); before, the files were written first and the refusal was ignored.
 - Submodule update with the built-in engine fails as Git does when the submodule's `post-checkout` hook fails (exit 1, the hook's output, the submodule left moved), and refuses by name when a hook of the submodule refuses the fetch (Git then fetches the commit by its id).
 - Fetch with the built-in engine honours `remote.<name>.followRemoteHEAD = warn` and `warn-if-not-<branch>` and the fetch-wide `fetch.followRemoteHEAD`, with Git's hints (`advice.fetchRemoteHEADWarn`) and its "unrecognized followRemoteHEAD value" warning.

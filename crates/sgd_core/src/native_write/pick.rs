@@ -106,6 +106,10 @@ impl<'a> Run<'a> {
         drop(config);
         let mut hooks = HookSet::locate(git, &repo);
         refuse_unreproduced_hooks(&mut hooks, OP)?;
+        // a pick that will commit needs a committer date this engine reads: found out now, not after the files are written
+        if !options.no_commit {
+            identity::refuse_unreadable_date(git, super::identity::Role::Committer)?;
+        }
         let comment = merge_state::comment_character(&repo);
         Ok(Run {
             git,

@@ -1115,3 +1115,34 @@ fn skip_and_abort_name_only_the_first_path_that_blocks_in_gits_order_whatever_th
         }
     }
 }
+
+/// G3 H1 (cherry-pick): a committer date the engine does not read is declined before the picked files are written, not after.
+#[test]
+fn a_pick_with_a_date_the_engine_does_not_read_is_declined_before_it_writes() {
+    let sb = Sandbox::new("t5d_pick_isodate");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        write(d, "a.txt", "a\n");
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "other"]);
+        write(d, "c.txt", "c\n");
+        commit_all(d, T0 + 60, "picked");
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    let before_snapshot = snapshot(&pair.native);
+    let before_state = state_files(&pair.native);
+    let id = git_ok(&pair.native, &["rev-parse", "other"]).trim().to_string();
+    let result = native_with(&[("GIT_COMMITTER_DATE", "2023-11-14T22:13:20")]).cherry_pick(
+        &pair.location(),
+        &[id],
+        &CherryPickOptions::default(),
+        None,
+        &Cancel::new(),
+    );
+    let error = result.expect_err("declined");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    assert_eq!(snapshot(&pair.native), before_snapshot, "files, index, refs and reflogs");
+    assert_eq!(state_files(&pair.native), before_state, "no CHERRY_PICK_HEAD or MERGE_MSG appeared");
+    assert!(lock_files(&pair.native).is_empty());
+}

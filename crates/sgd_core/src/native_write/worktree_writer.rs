@@ -26,6 +26,7 @@ use crate::native_patch::convert::{Converter, Plan};
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -241,6 +242,10 @@ pub struct Stopped {
     pub cause: String,
     /// Whether any file was changed before it stopped.
     pub changed: bool,
+    /// The paths this move created itself before it stopped (see [`Applied::created`]).
+    pub created: Vec<PathBuf>,
+    /// The folders this move made itself before it stopped (see [`Applied::created_folders`]).
+    pub created_folders: Vec<PathBuf>,
 }
 
 /// What a finished move reports.
@@ -252,6 +257,34 @@ pub struct Applied {
     /// up to date when it writes the index (`checkout_entry` -> `update_ce_after_write`), so the write never reads them
     /// again. Give them to [`IndexTxn::mark_fresh`](super::index_txn::IndexTxn::mark_fresh) before the commit.
     pub written: Vec<Vec<u8>>,
+    /// The files, links and submodule folders this move created itself, in no particular order: a path is here only when
+    /// the writer's own create (`create_new`, `create_dir`, or the rename of its temporary link) made it. A path whose
+    /// create found a file somebody else had made in between is not, so a take-back that removes these removes only what
+    /// this move made.
+    pub created: Vec<PathBuf>,
+    /// The folders above those paths that this move made itself (`create_dir` answered yes), in no particular order.
+    pub created_folders: Vec<PathBuf>,
+}
+
+/// What the workers of one move created themselves (shared by all of them).
+#[derive(Default)]
+struct Made {
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
+
+impl Made {
+    fn file(made: &Mutex<Made>, path: &Path) {
+        made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files.push(path.to_path_buf());
+    }
+
+    fn folder(made: &Mutex<Made>, path: &Path) {
+        made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).folders.push(path.to_path_buf());
+    }
+
+    fn take(made: &Mutex<Made>) -> Made {
+        std::mem::take(&mut *made.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 // ----------------------------------------------------------------------------------------------- small helpers
@@ -634,6 +667,8 @@ struct Worker<'a> {
     twins: &'a HashSet<String>,
     /// How many jobs of the move are finished (a removal or a write, whatever came of it).
     finished: &'a AtomicUsize,
+    /// What the move's workers created themselves.
+    made: &'a Mutex<Made>,
     /// How many removals this worker made since it looked at the working folder's identity.
     since_root_look: u32,
     /// The folders this worker found to be real folders (not links) since the cache was last cleared: a write does not
@@ -813,12 +848,17 @@ impl Worker<'_> {
             self.since_flush = 0;
         }
         self.since_flush += 1;
+        let made = self.made;
         walk_folders_cached(
             &self.prepared.workdir,
             path,
             true,
             &|folder| std::fs::symlink_metadata(folder),
-            &|folder| std::fs::create_dir(folder),
+            &|folder| {
+                std::fs::create_dir(folder)?;
+                Made::folder(made, folder);
+                Ok(())
+            },
             Some(&mut self.checked),
         )
         .map(|folder| folder.expect("created"))
@@ -905,7 +945,10 @@ impl Worker<'_> {
         };
         if mode == GITLINK {
             return match std::fs::create_dir(&path) {
-                Ok(()) => Outcome::Wrote(entry_from(&job.path, mode, id, None)),
+                Ok(()) => {
+                    Made::file(self.made, &path);
+                    Outcome::Wrote(entry_from(&job.path, mode, id, None))
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     Outcome::Wrote(entry_from(&job.path, mode, id, None))
                 }
@@ -966,6 +1009,7 @@ impl Worker<'_> {
             let text = error.message().to_string();
             return Outcome::Failed(format!("{} was not written ({text}); it shows as changed", job.path));
         }
+        Made::file(self.made, &path);
         let entry = entry_from(&job.path, mode, id, Some(&stat_of(&temporary_meta)));
         // the stat of the file we wrote, unless somebody saved it between the rename and now
         match std::fs::symlink_metadata(&path) {
@@ -1043,9 +1087,19 @@ impl Worker<'_> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
         }
+        if let Err(error) = super::failpoint(&format!("worktree:create:{}", job.path)) {
+            return Outcome::Failed(format!(
+                "{} was not written ({}){gone_note}; it shows as changed",
+                job.path,
+                reason(&error)
+            ));
+        }
         let created = create_after_delete(path, &options);
         let mut file = match created {
-            Ok(file) => file,
+            Ok(file) => {
+                Made::file(self.made, path);
+                file
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 // somebody made a file here between the delete and the create: it is theirs and stays
                 return Outcome::Kept(format!(
@@ -1292,6 +1346,10 @@ pub fn set_workers(count: Option<usize>) {
 }
 
 pub(super) fn worker_count(items: usize) -> usize {
+    // a failpoint hook belongs to this thread: the steps it names run here, in order
+    if super::failpoint_armed() {
+        return 1;
+    }
     if let Some(count) = WORKERS.with(std::cell::Cell::get) {
         return count.clamp(1, items.max(1));
     }
@@ -1509,6 +1567,11 @@ fn apply_counting(
 ) -> Result<Applied, Stopped> {
     let prepared = token.0;
     let stop = AtomicBool::new(false);
+    let made = Mutex::new(Made::default());
+    let stopped = |notices: Vec<String>, cause: String, changed: bool| {
+        let Made { files, folders } = Made::take(&made);
+        Stopped { notices, cause, changed, created: files, created_folders: folders }
+    };
     let mut notices: Vec<String> = Vec::new();
     let mut changed = false;
     let writes: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_some()).collect();
@@ -1521,11 +1584,11 @@ fn apply_counting(
         .iter()
         .find(|job| !path_rules::only_plain_components(&job.path) || path_rules::alias_problem(&job.path).is_some())
     {
-        return Err(Stopped {
+        return Err(stopped(
             notices,
-            cause: format!("{} is not a plain name inside the working folder", job.path.escape_debug()),
-            changed: false,
-        });
+            format!("{} is not a plain name inside the working folder", job.path.escape_debug()),
+            false,
+        ));
     }
     // Under the locks, with the proof behind us: the temporary files of an earlier stopped move go now, not before (a
     // refusal deletes nothing)
@@ -1533,11 +1596,11 @@ fn apply_counting(
     if writes.iter().any(|job| !job.already)
         && let Err(error) = save_record(&prepared.git_dir, &writes)
     {
-        return Err(Stopped {
+        return Err(stopped(
             notices,
-            cause: format!("the record of the files to write could not be saved ({})", reason(&error)),
-            changed: false,
-        });
+            format!("the record of the files to write could not be saved ({})", reason(&error)),
+            false,
+        ));
     }
     let twins = fold_twins(&writes);
     let make_worker = || Worker {
@@ -1545,23 +1608,26 @@ fn apply_counting(
         repo: None,
         twins: &twins,
         finished,
+        made: &made,
         since_root_look: 0,
         checked: HashSet::new(),
         since_flush: 0,
     };
     let injected = |name: &str, changed: bool, notices: Vec<String>| -> Result<(), Stopped> {
-        super::failpoint(name).map_err(|error| Stopped { notices, cause: error.to_string(), changed })
+        super::failpoint(name).map_err(|error| stopped(notices, error.to_string(), changed))
     };
 
     // 1. removals
     injected("worktree:removals", changed, notices.clone())?;
-    let replaced = |changed: bool, notices: Vec<String>| Stopped {
-        notices,
-        cause: format!(
-            "the folder was replaced by another one while {}; what was removed before this was noticed is gone",
-            prepared.during
-        ),
-        changed,
+    let replaced = |changed: bool, notices: Vec<String>| {
+        stopped(
+            notices,
+            format!(
+                "the folder was replaced by another one while {}; what was removed before this was noticed is gone",
+                prepared.during
+            ),
+            changed,
+        )
     };
     if !prepared.root_holds() {
         return Err(replaced(changed, notices));
@@ -1621,7 +1687,7 @@ fn apply_counting(
         }
     }
     if let Some(cause) = full {
-        return Err(Stopped { notices, cause: format!("the disk is full ({cause})"), changed });
+        return Err(stopped(notices, format!("the disk is full ({cause})"), changed));
     }
 
     // 2. writes: the files first (the small ones by several workers, the large ones one at a time: each worker holds a
@@ -1719,10 +1785,10 @@ fn apply_counting(
         }
     }
     if let Some(cause) = full {
-        return Err(Stopped { notices, cause: format!("the disk is full ({cause})"), changed: true });
+        return Err(stopped(notices, format!("the disk is full ({cause})"), true));
     }
     if entries.len() < writes.len() {
-        return Err(Stopped { notices, cause: "the move was stopped".to_string(), changed: true });
+        return Err(stopped(notices, "the move was stopped".to_string(), true));
     }
 
     injected("worktree:index", true, notices.clone())?;
@@ -1764,18 +1830,19 @@ fn apply_counting(
             entry
         };
         if let Err(error) = index.add(entry) {
-            return Err(Stopped {
+            return Err(stopped(
                 notices,
-                cause: format!(
+                format!(
                     "the index entry of {} could not be made ({})",
                     String::from_utf8_lossy(&entry.path),
                     error.message()
                 ),
-                changed: true,
-            });
+                true,
+            ));
         }
     }
-    Ok(Applied { notices, written })
+    let Made { files, folders } = Made::take(&made);
+    Ok(Applied { notices, written, created: files, created_folders: folders })
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ mod g2fix7;
 mod g2fix8_removal;
 mod g2fix9_speed;
 mod h1_aliases;
+mod h2b_created;
 mod hooks;
 mod init;
 mod l19_setup_include;

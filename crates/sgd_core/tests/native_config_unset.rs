@@ -9,6 +9,16 @@ use sgd_core::native_write::{ConfigScope, delete_branch, rename_branch, set_conf
 use sgd_core::{Cancel, Git};
 use std::path::Path;
 
+/// A name as an editor in a Latin-1 locale leaves it: not UTF-8. Git reads such a file, so the engine changes it too.
+const LATIN_1: &[u8] = b"[user]\n\tname = J\xf6rg \xc9\x80\n\temail = j@example.com\n";
+
+/// The same where it is not the identity: an identity that is not UTF-8 stops a rename, which records who made it.
+const ELSEWHERE: &[u8] = b"[note]\n\tcity = K\xf6ln \xc9\x80\n";
+
+fn shown(bytes: &[u8]) -> String {
+    bytes.escape_ascii().to_string()
+}
+
 fn native() -> Git {
     common::native(Vec::new())
 }
@@ -43,10 +53,11 @@ const UNSETS: &[(&str, &str)] = &[
     ("[one]\n\tkey = 1\n", "one.absent"),
     ("[one]\n\tkey = 1\n\tkey = 2\n", "one.key"),
     ("[one]\n\tkey = 1\n[one]\n\tkey = 2\n", "one.key"),
+    ("[submodule \"b\u{e9}\"]\n\turl = \u{e9}\n", "submodule.b\u{e9}.url"),
 ];
 
 /// What `git config --unset` did: whether it removed the setting, or that it failed; and the file it left.
-fn gits_unset(file: &Path, directory: &Path, key: &str) -> (Option<bool>, String) {
+fn gits_unset(file: &Path, directory: &Path, key: &str) -> (Option<bool>, Vec<u8>) {
     let status = std::process::Command::new(git_executable())
         .arg("-C")
         .arg(directory)
@@ -62,7 +73,7 @@ fn gits_unset(file: &Path, directory: &Path, key: &str) -> (Option<bool>, String
         Some(5) => None,
         other => panic!("git config --unset {key}: {other:?}"),
     };
-    (removed, std::fs::read_to_string(file).unwrap())
+    (removed, std::fs::read(file).unwrap())
 }
 
 #[test]
@@ -72,30 +83,32 @@ fn unsetting_a_setting_leaves_the_file_git_leaves() {
     let repository = sandbox.init("repository");
     let location = built_in.open(&repository).unwrap();
     let file = repository.join(".git/config");
-    let base = std::fs::read_to_string(&file).unwrap();
+    let plain = std::fs::read(&file).unwrap();
     let mut failures = Vec::new();
-    for (shape, key) in UNSETS {
-        let text = format!("{base}{shape}");
-        std::fs::write(&file, &text).unwrap();
-        let (removed, want) = gits_unset(&file, &repository, key);
-        std::fs::write(&file, &text).unwrap();
-        let result = set_config(&built_in, Some(&location), ConfigScope::Local, key, None);
-        let got = std::fs::read_to_string(&file).unwrap();
-        // Git's exit 5: not there (nothing to do, `false`), or several values (an error)
-        let same = match (removed, &result) {
-            (Some(true), Ok(true)) => true,
-            (None, Ok(false)) => want == text,
-            (None, Err(error)) => format!("{error:#}").contains("multiple values"),
-            _ => false,
-        };
-        if !same || got != want {
-            failures.push(format!(
-                "{shape:?} {key}: Git {removed:?} {:?}\n  built in {result:?} {:?}",
-                &want[base.len().min(want.len())..],
-                &got[base.len().min(got.len())..]
-            ));
+    for base in [plain.clone(), [plain.as_slice(), LATIN_1].concat()] {
+        for (shape, key) in UNSETS {
+            let text = [base.as_slice(), shape.as_bytes()].concat();
+            std::fs::write(&file, &text).unwrap();
+            let (removed, want) = gits_unset(&file, &repository, key);
+            std::fs::write(&file, &text).unwrap();
+            let result = set_config(&built_in, Some(&location), ConfigScope::Local, key, None);
+            let got = std::fs::read(&file).unwrap();
+            // Git's exit 5: not there (nothing to do, `false`), or several values (an error)
+            let same = match (removed, &result) {
+                (Some(true), Ok(true)) => true,
+                (None, Ok(false)) => want == text,
+                (None, Err(error)) => format!("{error:#}").contains("multiple values"),
+                _ => false,
+            };
+            if !same || got != want {
+                failures.push(format!(
+                    "{shape:?} {key}: Git {removed:?} {}\n  built in {result:?} {}",
+                    shown(&want[plain.len().min(want.len())..]),
+                    shown(&got[plain.len().min(got.len())..])
+                ));
+            }
+            assert!(!repository.join(".git/config.lock").exists());
         }
-        assert!(!repository.join(".git/config.lock").exists());
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -141,7 +154,14 @@ fn deleting_and_renaming_a_branch_leave_the_settings_git_leaves() {
     let built_in = native();
     let sandbox = Sandbox::new("branch_sections");
     let mut failures = Vec::new();
-    for (index, shape) in BRANCHES.iter().enumerate() {
+    // a value that is not UTF-8 inside the branch's own section, which a rename keeps and a delete removes
+    let inside: &[u8] = b"[branch \"topic\"]\n\tdescription = J\xf6rg\n\tremote = origin\n";
+    let shapes: Vec<Vec<u8>> = BRANCHES
+        .iter()
+        .flat_map(|shape| [shape.as_bytes().to_vec(), [ELSEWHERE, shape.as_bytes()].concat()])
+        .chain([inside.to_vec()])
+        .collect();
+    for (index, shape) in shapes.iter().enumerate() {
         for rename in [false, true] {
             let mut left = Vec::new();
             for side in ["theirs", "ours"] {
@@ -150,7 +170,7 @@ fn deleting_and_renaming_a_branch_leave_the_settings_git_leaves() {
                 sandbox.commit(&repository, "one");
                 run(&repository, &["branch", "topic"]);
                 let file = repository.join(".git/config");
-                let text = format!("{}{shape}", std::fs::read_to_string(&file).unwrap());
+                let text = [std::fs::read(&file).unwrap().as_slice(), shape].concat();
                 std::fs::write(&file, &text).unwrap();
                 if side == "theirs" {
                     let args: &[&str] =
@@ -158,16 +178,24 @@ fn deleting_and_renaming_a_branch_leave_the_settings_git_leaves() {
                     run(&repository, args);
                 } else {
                     let location = built_in.open(&repository).unwrap();
-                    if rename {
-                        rename_branch(&built_in, &location, "topic", "new", &Cancel::new()).unwrap();
+                    let result = if rename {
+                        rename_branch(&built_in, &location, "topic", "new", &Cancel::new())
                     } else {
-                        delete_branch(&built_in, &location, "topic", true, &Cancel::new()).unwrap();
+                        delete_branch(&built_in, &location, "topic", true, &Cancel::new()).map(drop)
+                    };
+                    if let Err(error) = result {
+                        failures.push(format!("{} rename {rename}: {error:#}", shown(shape)));
                     }
                 }
-                left.push(std::fs::read_to_string(&file).unwrap());
+                left.push(std::fs::read(&file).unwrap());
             }
             if left[0] != left[1] {
-                failures.push(format!("{shape:?} rename {rename}:\n  Git {:?}\n  built in {:?}", left[0], left[1]));
+                failures.push(format!(
+                    "{} rename {rename}:\n  Git {}\n  built in {}",
+                    shown(shape),
+                    shown(&left[0]),
+                    shown(&left[1])
+                ));
             }
         }
     }

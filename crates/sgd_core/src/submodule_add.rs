@@ -149,8 +149,9 @@ impl Git {
         };
         let url_key = format!("submodule.{name}.url");
         let active_key = format!("submodule.{name}.active");
-        let had_url = config.get_string(&url_key).is_ok();
-        let had_active = config.get_string(&active_key).is_ok();
+        // (`get_entry`: a value that is not UTF-8 is there too)
+        let had_url = config.get_entry(&url_key).is_ok();
+        let had_active = config.get_entry(&active_key).is_ok();
         cancel.check()?;
         // 3. the repository and its files
         let mut created = Created::default();
@@ -199,17 +200,35 @@ impl Git {
             Ok(()) => Ok(()),
             Err(error) => {
                 // back to what was there: the two settings, `.gitmodules`, and the folders and files this call made
-                if wrote_active {
-                    let _ = set_config(self, Some(checkout), ConfigScope::Local, &active_key, None);
+                let mut left = Vec::new();
+                // a test's chance to take `config.lock` before the undo
+                let _ = crate::native_write::failpoint("submodule-add:undo");
+                for (wrote, key) in [(wrote_active, &active_key), (wrote_url, &url_key)] {
+                    if wrote && let Err(error) = set_config(self, Some(checkout), ConfigScope::Local, key, None) {
+                        left.push(format!("{key} is still in the repository's configuration: {error:#}"));
+                    }
                 }
-                if wrote_url {
-                    let _ = set_config(self, Some(checkout), ConfigScope::Local, &url_key, None);
-                }
-                let _ = match &previous_modules {
+                let restored = match &previous_modules {
                     Some(bytes) => std::fs::write(&modules_file, bytes),
                     None => std::fs::remove_file(&modules_file),
                 };
-                Err(created.undo_after(error))
+                if let Err(error) = restored
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    left.push(format!(".gitmodules could not be put back as it was: {error}"));
+                }
+                let error = created.undo_after(error);
+                if left.is_empty() {
+                    return Err(error);
+                }
+                Err(git_error(
+                    format!(
+                        "{error:#}\n\nThe submodule was not added, and this was left behind. Review it before \
+                         retrying.\n\n{}",
+                        left.join("\n")
+                    ),
+                    -1,
+                ))
             }
         }
     }

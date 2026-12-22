@@ -1051,10 +1051,15 @@ static int winhttp_connect(
 		goto on_error;
 	}
 
-	/* Establish session */
+	/*
+	 * Establish session. Simple Git Desktop: without a proxy unless the caller
+	 * names one, which every request then sets (`winhttp_stream_connect`). With
+	 * upstream's WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, "no proxy" meant the one of
+	 * the machine (`netsh winhttp set proxy`), which Git does not read.
+	 */
 	t->session = WinHttpOpen(
 		wide_ua,
-		WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+		WINHTTP_ACCESS_TYPE_NO_PROXY,
 		WINHTTP_NO_PROXY_NAME,
 		WINHTTP_NO_PROXY_BYPASS,
 		0);

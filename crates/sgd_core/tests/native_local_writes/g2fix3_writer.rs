@@ -450,13 +450,13 @@ fn r6_an_interrupted_rename_is_found_and_finished() {
             std::fs::write(folder.join(lock), "").unwrap();
             std::fs::OpenOptions::new().write(true).open(folder.join(lock)).unwrap().set_modified(long_ago).unwrap();
         }
-        let found = interrupted_rename(&location).expect("the interrupted rename is found");
+        let found = interrupted_rename(&location).unwrap().expect("the interrupted rename is found");
         assert_eq!((found.old.as_str(), found.new.as_str()), (old, new), "{die_at}");
         assert_eq!(found.old_is_gone, die_at == "rename:new-ref", "{die_at}: {found:?}");
         assert_eq!(found.stale_locks.len(), 2, "{found:?}");
         // a lock that is newer than the dead rename is not touched, and says so
         finish_interrupted_rename(&native(), &location, &found, &Cancel::new()).expect("finishes");
-        assert!(interrupted_rename(&location).is_none());
+        assert!(interrupted_rename(&location).unwrap().is_none());
         assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
         if die_at == "rename:new-ref" {
             assert_same(&format!("finished rename {old} to {new}"), &pair);
@@ -466,4 +466,65 @@ fn r6_an_interrupted_rename_is_found_and_finished() {
             assert!(git_ok(&pair.native, &["for-each-ref", "refs/heads/sgd-renaming-*"]).is_empty());
         }
     }
+}
+
+/// The names in a reflog are bytes: with a Latin-1 committer in the last line and in an older one the interrupted rename is
+/// found, and finishing it keeps the whole reflog byte for byte.
+#[test]
+fn an_interrupted_rename_whose_reflog_is_not_utf8_is_found_and_finished() {
+    use sgd_core::native_write::{finish_interrupted_rename, interrupted_rename, rename_branch};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    fn latin1(bytes: &[u8]) -> Vec<u8> {
+        let (from, at) = (b"Fixture Committer", bytes.windows(17).rposition(|part| part == b"Fixture Committer"));
+        let at = at.expect("the committer's name");
+        [&bytes[..at], b"Andr\xe9", &bytes[at + from.len()..]].concat()
+    }
+    let sb = Sandbox::new("rename_latin1");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        git_dated_ok(d, T0 + 300, &["switch", "-q", "-c", "x"]);
+        let log = git_dir(d).join("logs/refs/heads/x");
+        std::fs::write(&log, latin1(&std::fs::read(&log).unwrap())).unwrap();
+    });
+    git_ok(&pair.git, &["branch", "-m", "x", "x/y"]);
+    let (location, folder) = (pair.location(), git_dir(&pair.native));
+    set_failpoint(Some(Box::new(|name| (name == "rename:new-ref").then_some(true))));
+    let died = catch_unwind(AssertUnwindSafe(|| rename_branch(&native(), &location, "x", "x/y", &Cancel::new())));
+    set_failpoint(None);
+    assert!(died.is_err());
+    for lock in lock_files(&pair.native) {
+        std::fs::remove_file(folder.join(lock)).unwrap();
+    }
+    // the last line, too: in the log of the temporary name and in the one that was kept for the new name
+    let named = |part: &str| {
+        let found = git_files(&pair.native).into_iter().find(|name| name.starts_with("logs/") && name.contains(part));
+        folder.join(found.unwrap_or_else(|| panic!("no {part}: {:?}", git_files(&pair.native))))
+    };
+    let (temporary, kept) = (named("sgd-renaming-"), named("sgd-reflog-"));
+    for log in [&temporary, &kept] {
+        std::fs::write(log, latin1(&std::fs::read(log).unwrap())).unwrap();
+    }
+    let whole = std::fs::read(&kept).unwrap();
+    assert_eq!(whole.iter().filter(|byte| **byte == 0xe9).count(), 2, "an older line and the last one");
+
+    let found = interrupted_rename(&location).unwrap().expect("the interrupted rename is found");
+    assert_eq!((found.old.as_str(), found.new.as_str()), ("x", "x/y"));
+
+    // a log that cannot be read is an error, not "no interrupted rename"
+    let aside = temporary.with_extension("aside");
+    std::fs::rename(&temporary, &aside).unwrap();
+    std::fs::create_dir(&temporary).unwrap();
+    let error = interrupted_rename(&location).expect_err("the log is a folder");
+    assert!(error.to_string().contains("sgd-renaming-"), "{error}");
+    std::fs::remove_dir(&temporary).unwrap();
+    std::fs::rename(&aside, &temporary).unwrap();
+
+    finish_interrupted_rename(&native(), &location, &found, &Cancel::new()).expect("finishes");
+    assert_eq!(std::fs::read(folder.join("logs/refs/heads/x/y")).unwrap(), whole);
+    // all but the rename's own line, whose name was changed above, is what Git kept
+    let first = |bytes: &[u8]| bytes[..=bytes.iter().position(|byte| *byte == b'\n').unwrap()].to_vec();
+    assert_eq!(first(&whole), first(&std::fs::read(git_dir(&pair.git).join("logs/refs/heads/x/y")).unwrap()));
+    assert_eq!(read(&folder, "HEAD"), read(&git_dir(&pair.git), "HEAD"));
+    assert!(interrupted_rename(&location).unwrap().is_none());
+    assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
 }

@@ -104,9 +104,9 @@ impl<'a> Run<'a> {
         let config = repo.config()?;
         guards::refuse_valueless(&config, OP, &["commit.cleanup", "advice.mergeconflict"])?;
         let advice = config.get_bool("advice.mergeConflict").unwrap_or(true);
-        let who = identity::reflog_committer(git, &config, None);
+        let who = identity::reflog_committer(git, &config, None)?;
         drop(config);
-        let mut hooks = HookSet::locate(git, &repo);
+        let mut hooks = HookSet::locate(git, &repo, OP)?;
         refuse_unreproduced_hooks(&mut hooks, OP)?;
         // a pick that will commit needs a committer date this engine reads: found out now, not after the files are written
         if !options.no_commit {

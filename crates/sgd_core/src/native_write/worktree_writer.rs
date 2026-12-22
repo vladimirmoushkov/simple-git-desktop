@@ -23,6 +23,7 @@ use super::index_txn::Settings;
 use super::path_removal::reason;
 use super::path_rules;
 use crate::native_patch::convert::{Converter, Plan};
+use crate::object_id::Format;
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -60,7 +61,7 @@ pub(super) struct Seen {
 
 /// Whether what `meta` describes is a link, a junction or any other reparse point. The metadata says it by itself (its
 /// attributes carry the reparse bit), so no second look at the path is made.
-pub(super) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
+pub(crate) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -913,7 +914,7 @@ pub(crate) fn process_alive(pid: u32) -> bool {
 // ------------------------------------------------------------------------------------------------- the record
 
 /// The paths a move meant to write, with what each becomes: what a second try accepts when the file already holds it.
-pub(super) fn load_record(git_dir: &Path) -> HashMap<String, (Oid, u32)> {
+pub(super) fn load_record(git_dir: &Path, ids: Format) -> HashMap<String, (Oid, u32)> {
     let mut out = HashMap::new();
     let Ok(text) = std::fs::read_to_string(git_dir.join(RECORD)) else { return out };
     let mut lines = text.lines();
@@ -923,7 +924,7 @@ pub(super) fn load_record(git_dir: &Path) -> HashMap<String, (Oid, u32)> {
     for line in lines {
         let mut parts = line.splitn(3, ' ');
         let (Some(mode), Some(id), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        if let (Ok(mode), Ok(id)) = (u32::from_str_radix(mode, 8), Oid::from_str(id)) {
+        if let (Ok(mode), Ok(id)) = (u32::from_str_radix(mode, 8), ids.parse(id)) {
             out.insert(path.to_string(), (id, mode));
         }
     }

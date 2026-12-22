@@ -18,6 +18,7 @@
 use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::model::{RemoteRewrite, RepositoryLocation};
+use crate::native_write::guards::{UseKind, UsesOf, branch_uses, folder_of};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_conn::Link;
 use crate::network_policy::{check_local_push_target, local_path};
@@ -32,7 +33,7 @@ use anyhow::Result;
 use git2::build::{CheckoutBuilder, CloneLocal, RepoBuilder};
 use git2::{AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// What a transfer into a staging folder needs besides the address and the folders (see [`Git::clone_to_stage`]).
 #[derive(Clone, Copy)]
@@ -125,34 +126,6 @@ fn replace_prefix(config: &Config, url: &str, suffix: &str) -> Option<String> {
         }
     }
     best.map(|(length, base)| format!("{base}{}", &url[length..]))
-}
-
-/// libgit2 applies `url.<base>.insteadOf` (and, for a push, `pushInsteadOf`) once more to whatever address it is given
-/// (`git_remote_create_anonymous`, the clone's `origin`), where Git rewrites an address once. When a rule would move the
-/// address the engine worked out, the operation is refused: it never contacts another repository than Git does.
-fn refuse_second_rewrite(config: &Config, address: &str, push: bool) -> Result<()> {
-    let suffixes: &[&str] = if push { &["pushinsteadof", "insteadof"] } else { &["insteadof"] };
-    for suffix in suffixes {
-        for (base, values) in url_rules(config, suffix) {
-            // (libgit2 passes over an empty value)
-            let moves = values.iter().any(|value| {
-                !value.is_empty()
-                    && address.strip_prefix(value.as_str()).is_some_and(|rest| format!("{base}{rest}") != address)
-            });
-            if moves {
-                let setting = format!("url.{}.{suffix}", crate::network_conn::anonymize_url(&base));
-                return Err(crate::network_error::refused(
-                    setting.clone(),
-                    format!(
-                        "The setting '{setting}' would rewrite the address a second time, after Git's own rules were \
-                         applied, so Simple Git Desktop could reach another repository than Git does. Nothing was sent. \
-                         Set the remote's address to the final one, or remove the rule."
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// `url.<base>.insteadOf` applied to an address (the longest matching prefix wins).
@@ -477,7 +450,8 @@ impl<'a> Engine<'a> {
         // A `reference-transaction` hook sees every reference the fetch writes, as Git runs it (a clone's engine is the
         // person's own new repository, which has none yet: no hook runs for it).
         let mut hooks = (!self.all_tags.get())
-            .then(|| HookSet::locate(self.git, &self.repo))
+            .then(|| HookSet::locate(self.git, &self.repo, "fetch"))
+            .transpose()?
             .filter(|hooks| hooks.is_active("reference-transaction"));
         if let Some(hooks) = hooks.as_mut() {
             hooks.ensure_runnable("fetch", &["reference-transaction"])?;
@@ -528,7 +502,6 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
-        refuse_second_rewrite(&self.config, &link.connect_url, false)?;
         link.choose_proxy(&self.config, &name)?;
         let anonymous_merges = self.repo.find_remote(&name).is_err() && !merges_of.is_empty();
         let mut specs: Vec<Spec> = specs.iter().filter_map(|text| Spec::parse(text)).collect();
@@ -539,7 +512,7 @@ impl<'a> Engine<'a> {
         self.report(Progress::phase(Progress::CONNECTING, true));
         let mut anonymous = self
             .repo
-            .remote_anonymous(&link.connect_url)
+            .remote_anonymous_exact(&link.connect_url)
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         // libgit2 does not read negative refspecs when it chooses what to download: they are applied to the plan below
         let mut wanted: Vec<String> = specs.iter().filter(|spec| !spec.negative).map(spec_text).collect();
@@ -775,12 +748,11 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
-        refuse_second_rewrite(&self.config, &link.connect_url, false)?;
         link.choose_proxy(&self.config, name)?;
         self.cancel.check()?;
         let mut anonymous = self
             .repo
-            .remote_anonymous(&link.connect_url)
+            .remote_anonymous_exact(&link.connect_url)
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         // libgit2 connects and reads the advertisement; a name no reference has leaves it nothing to ask for (an empty
         // list would make it fetch HEAD), so no pack is requested and nothing else is sent.
@@ -815,58 +787,32 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Git refuses to fetch into a branch that is checked out in any worktree of the repository.
+    /// Git refuses to fetch into a branch any worktree of the repository uses: checked out, in a rebase or a bisect.
     fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
-        for (reference, path) in self.checked_out_branches() {
-            if plan.updates.iter().any(|update| update.local == reference) {
-                if self.action.is_some() {
-                    // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
-                    return Err(unsupported_error(
-                        "pull".to_string(),
-                        format!(
-                            "the fetch would update '{reference}', the branch checked out at '{}', which Git's pull allows and \
-                             this engine does not; nothing was changed",
-                            path.display()
-                        ),
-                    ));
-                }
-                return Err(git_error(
-                    format!("fatal: refusing to fetch into branch '{reference}' checked out at '{}'", path.display()),
-                    128,
+        for update in &plan.updates {
+            let Some(branch) = update.local.strip_prefix("refs/heads/") else { continue };
+            let mut uses = branch_uses(&self.repo, branch, true, UsesOf::Branch);
+            if self.action.is_some() {
+                // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
+                uses.retain(|found| found.kind == UseKind::CheckedOut);
+            }
+            let Some(last) = uses.last() else { continue };
+            let (reference, at) = (&update.local, folder_of(Some(last)));
+            if self.action.is_some() {
+                return Err(unsupported_error(
+                    "pull".to_string(),
+                    format!(
+                        "the fetch would update '{reference}', the branch checked out at '{at}', which Git's pull allows and \
+                         this engine does not; nothing was changed"
+                    ),
                 ));
             }
+            return Err(git_error(
+                format!("fatal: refusing to fetch into branch '{reference}' checked out at '{at}'"),
+                128,
+            ));
         }
         Ok(())
-    }
-
-    /// The branches checked out right now, with the worktree each is checked out in: the main worktree's and every linked
-    /// worktree's (a bare repository has none).
-    fn checked_out_branches(&self) -> Vec<(String, PathBuf)> {
-        let mut found = Vec::new();
-        let mut note = |repository: &Repository| {
-            if let (Some(branch), Some(workdir)) = (current_branch(repository), repository.workdir()) {
-                found.push((format!("refs/heads/{branch}"), workdir.to_path_buf()));
-            }
-        };
-        note(&self.repo);
-        if let Ok(main) = Repository::open(self.repo.commondir())
-            && !main.is_bare()
-            && main.workdir() != self.repo.workdir()
-        {
-            note(&main);
-        }
-        let main = Repository::open(self.repo.commondir()).ok();
-        let names = main.as_ref().and_then(|main| main.worktrees().ok());
-        for name in names.iter().flat_map(|names| names.iter().flatten()) {
-            if let Some(main) = &main
-                && let Ok(worktree) = main.find_worktree(name)
-                && let Ok(linked) = Repository::open_from_worktree(&worktree)
-                && linked.workdir() != self.repo.workdir()
-            {
-                note(&linked);
-            }
-        }
-        found
     }
 
     fn local_references(&self) -> Vec<String> {
@@ -953,7 +899,6 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, true, false)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
-        refuse_second_rewrite(&self.config, &link.connect_url, true)?;
         link.choose_proxy(&self.config, remote_name)?;
         if let Some(path) = local_path(&url) {
             let absolute = if path.is_absolute() {
@@ -963,14 +908,14 @@ impl<'a> Engine<'a> {
             };
             check_local_push_target(&absolute)?;
         }
-        let mut hooks = HookSet::locate(self.git, &self.repo);
+        let mut hooks = HookSet::locate(self.git, &self.repo, "push")?;
         hooks.ensure_runnable("push", &["pre-push"])?;
         let hooks = RefCell::new(hooks);
         self.cancel.check()?;
         self.report(Progress::phase(Progress::CONNECTING, true));
         let mut anonymous = self
             .repo
-            .remote_anonymous(&link.connect_url)
+            .remote_anonymous_exact(&link.connect_url)
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         let rejection: RefCell<Option<anyhow::Error>> = RefCell::new(None);
         let refused_by_remote: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
@@ -1473,9 +1418,10 @@ fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(Option<
     lines.into_iter().map(|(_, local, line)| (local, line)).collect()
 }
 
-/// The address a clone remembers: a local path made absolute (relative ones are read from `base`), anything else as typed.
+/// The address a clone remembers: a local path made absolute (relative ones are read from `base`), anything else as typed
+/// (a `file://` address too, as Git keeps it: rules may match it).
 fn clone_address(remote: &str, base: &Path) -> String {
-    match local_path(remote) {
+    match local_path(remote).filter(|_| !remote.starts_with("file://")) {
         Some(local) => {
             let absolute = if local.is_absolute() { local } else { full_path(base.join(local)) };
             absolute.to_string_lossy().replace('\\', "/")
@@ -1659,7 +1605,6 @@ impl Git {
         crate::network_policy::check_protocol_allowed_as(self, &global, &connect, from_user)?;
         crate::network_policy::check_transfer_settings(&global, false, true)?;
         let mut link = Link::new(self, &global, &connect, profile, cancel)?;
-        refuse_second_rewrite(&global, &link.connect_url, false)?;
         link.choose_proxy(&global, "origin")?;
         let report = |progress_value: Progress| {
             if let Some(report) = progress {
@@ -1704,6 +1649,8 @@ impl Git {
         checkout.dry_run();
         let mut builder = RepoBuilder::new();
         builder.fetch_options(fetch).with_checkout(checkout).clone_local(CloneLocal::None);
+        // `origin` gets the address worked out above as it is: libgit2 would apply `insteadOf` to it once more
+        builder.remote_create(|repository, name, url| repository.remote_exact(name, url));
         let cloned = builder.clone(&link.connect_url, stage).map_err(|error| link.map_error(error))?;
         // The address the person typed (an SSH alias, an address `insteadOf` rewrites), not the one the connection
         // was made to, is what the repository remembers, as with Git.

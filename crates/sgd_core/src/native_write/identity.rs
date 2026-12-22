@@ -5,7 +5,8 @@
 //! identity (the commit composer's picker) travels like the CLI route sent it, as all four `GIT_*` variables, so it
 //! wins over every configuration. Names and emails are trimmed of Git's "crud" and lose `<`, `>` and newlines. A
 //! missing name or email is an error, never a guess from the account name (Git guesses; the app must not publish a
-//! guess): `user.useConfigOnly` makes no difference here.
+//! guess): `user.useConfigOnly` makes no difference here. Git records bytes; a name, address or date that is not UTF-8 text
+//! cannot be passed on by this engine (a signature and a reflog entry take text) and is refused by the name of its setting.
 //!
 //! libgit2 takes a reflog entry's identity from `user.name`/`user.email` (or "unknown"), which is not what Git does
 //! when `committer.*` or the environment name someone else. [`update_ref`] hands the resolved committer to libgit2
@@ -53,25 +54,55 @@ impl Role {
     }
 }
 
-fn config_string(config: &Config, key: &str) -> Option<String> {
-    config.get_string(key).ok()
+/// The refusal for a setting or variable that says something Git records as it is and this engine cannot: it is never
+/// passed over for the next one, which would name somebody else.
+fn unreadable(what: &str, why: &str) -> anyhow::Error {
+    crate::process::unsupported_error("record who made the change", format!("{what} {why}; nothing was changed"))
+}
+
+/// A variable that is set and not empty.
+fn variable(git: &Git, name: &str) -> Result<Option<String>> {
+    match git.variable_os(name).filter(|value| !value.is_empty()).map(std::ffi::OsString::into_string) {
+        None => Ok(None),
+        Some(Ok(value)) => Ok(Some(value)),
+        Some(Err(_)) => Err(unreadable(name, "is not UTF-8 text")),
+    }
+}
+
+fn setting(config: &Config, key: &str) -> Result<Option<String>> {
+    match config.get_entry(key) {
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(unreadable(key, &format!("cannot be read ({})", error.message()))),
+        Ok(entry) if !entry.has_value() => Err(unreadable(key, "is set without a value")),
+        Ok(entry) => match entry.value() {
+            Ok(value) => Ok(Some(value.to_string())),
+            Err(_) => Err(unreadable(key, "is not UTF-8 text")),
+        },
+    }
+}
+
+/// The `part` ("name" or "email") of the identity for `role`: the first of the variables and settings Git asks that
+/// says something.
+pub(crate) fn part(git: &Git, config: &Config, role: Role, part: &str) -> Result<Option<String>> {
+    if let Some(value) = variable(git, &role.variable(&part.to_ascii_uppercase()))? {
+        return Ok(Some(value));
+    }
+    for key in [format!("{}.{part}", role.prefix()), format!("user.{part}")] {
+        if let Some(value) = setting(config, &key)? {
+            return Ok(Some(value));
+        }
+    }
+    if part == "email" { variable(git, "EMAIL") } else { Ok(None) }
 }
 
 /// The identity for `role`, or Git's "Author identity unknown" error (exit 128).
 pub(crate) fn resolve(git: &Git, config: &Config, default_identity: Option<&Identity>, role: Role) -> Result<Ident> {
-    let from_app = default_identity.filter(|i| i.is_complete());
-    let pick = |env_part: &str, key_part: &str| -> Option<String> {
-        if let Some(identity) = from_app {
-            return Some(if env_part == "NAME" { identity.name.clone() } else { identity.email.clone() });
-        }
-        git.variable(&role.variable(env_part))
-            .filter(|v| !v.is_empty())
-            .or_else(|| config_string(config, &format!("{}.{key_part}", role.prefix())))
-            .or_else(|| config_string(config, &format!("user.{key_part}")))
-            .or_else(|| (env_part == "EMAIL").then(|| git.variable("EMAIL")).flatten().filter(|v| !v.is_empty()))
+    let (name, email) = match default_identity.filter(|i| i.is_complete()) {
+        Some(identity) => (Some(identity.name.clone()), Some(identity.email.clone())),
+        None => (part(git, config, role, "name")?, part(git, config, role, "email")?),
     };
-    let name = pick("NAME", "name").map(|v| clean(&v)).filter(|v| !v.is_empty());
-    let email = pick("EMAIL", "email").map(|v| clean(&v)).filter(|v| !v.is_empty());
+    let name = name.map(|v| clean(&v)).filter(|v| !v.is_empty());
+    let email = email.map(|v| clean(&v)).filter(|v| !v.is_empty());
     match (name, email) {
         (Some(name), Some(email)) => Ok(Ident { name, email }),
         (name, email) => Err(git_error(
@@ -90,12 +121,15 @@ pub(crate) fn resolve(git: &Git, config: &Config, default_identity: Option<&Iden
     }
 }
 
-/// The committer for a ref update's reflog, never failing: with no identity at all libgit2's own placeholder is used
+/// The committer for a ref update's reflog: with no identity at all libgit2's own placeholder is used
 /// (Git would guess one from the account; the app never publishes a guess). The caller resolves this *before* it
-/// changes anything, so a missing identity never leaves a half-done switch.
-pub(crate) fn reflog_committer(git: &Git, config: &Config, default_identity: Option<&Identity>) -> Ident {
-    resolve(git, config, default_identity, Role::Committer)
-        .unwrap_or(Ident { name: "unknown".to_string(), email: "unknown@unknown".to_string() })
+/// changes anything, so a missing identity never leaves a half-done switch. One that is there and cannot be recorded is
+/// refused by its name.
+pub(crate) fn reflog_committer(git: &Git, config: &Config, default_identity: Option<&Identity>) -> Result<Ident> {
+    match resolve(git, config, default_identity, Role::Committer) {
+        Err(error) if crate::process::unsupported(&error).is_some() => Err(error),
+        found => Ok(found.unwrap_or(Ident { name: "unknown".to_string(), email: "unknown@unknown".to_string() })),
+    }
 }
 
 /// A moment in Git's raw form: seconds since the epoch and the offset in minutes.
@@ -167,12 +201,12 @@ fn parse_iso(text: &str) -> Option<Moment> {
 /// Refuses, before anything is written, a `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` (by `role`) that Git reads and this engine does not
 /// (what `signature` would refuse later): a write that makes a commit after changing files must not find that out afterwards.
 pub(crate) fn refuse_unreadable_date(git: &Git, role: Role) -> Result<()> {
-    let variable = role.variable("DATE");
-    match git.variable(&variable).filter(|v| !v.trim().is_empty()) {
+    let named = role.variable("DATE");
+    match variable(git, &named)?.filter(|v| !v.trim().is_empty()) {
         Some(text) if parse_date(&text).is_none() => Err(crate::process::unsupported_error(
             "commit",
             format!(
-                "{variable} is in a form that is not read yet ({text:?}); use a raw `seconds +hhmm` date; nothing was changed"
+                "{named} is in a form that is not read yet ({text:?}); use a raw `seconds +hhmm` date; nothing was changed"
             ),
         )),
         _ => Ok(()),
@@ -180,13 +214,13 @@ pub(crate) fn refuse_unreadable_date(git: &Git, role: Role) -> Result<()> {
 }
 
 pub(crate) fn signature(git: &Git, role: Role, ident: &Ident) -> Result<Signature<'static>> {
-    let variable = role.variable("DATE");
-    let signature = match git.variable(&variable).filter(|v| !v.trim().is_empty()) {
+    let named = role.variable("DATE");
+    let signature = match variable(git, &named)?.filter(|v| !v.trim().is_empty()) {
         Some(text) => {
             let Some(moment) = parse_date(&text) else {
                 return Err(crate::process::unsupported_error(
                     "commit",
-                    format!("{variable} is in a form that is not read yet ({text:?}); use a raw `seconds +hhmm` date"),
+                    format!("{named} is in a form that is not read yet ({text:?}); use a raw `seconds +hhmm` date"),
                 ));
             };
             Signature::new(&ident.name, &ident.email, &Time::new(moment.seconds, moment.offset_minutes))

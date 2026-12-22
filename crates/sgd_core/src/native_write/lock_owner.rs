@@ -306,7 +306,8 @@ fn local_stable_volume(path: &Path) -> bool {
     if unsafe { statfs(c_path.as_ptr(), buffer.as_mut_ptr()) } != 0 {
         return false;
     }
-    let flags = u32::from_ne_bytes([buffer[64], buffer[65], buffer[66], buffer[67]]);
+    const F_FLAGS: usize = 64;
+    let flags = u32::from_ne_bytes([buffer[F_FLAGS], buffer[F_FLAGS + 1], buffer[F_FLAGS + 2], buffer[F_FLAGS + 3]]);
     let name = &buffer[72..88];
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
     const MNT_LOCAL: u32 = 0x1000;

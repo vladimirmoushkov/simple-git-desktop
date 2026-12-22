@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-two files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-four files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `refdb_reftable.c`,
 `include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
@@ -2605,7 +2605,7 @@ longest name in a store adds 59.
 - A list that is not empty but names nothing is damaged (`fd_read_lines`).
 - A list that is gone although its tables were loaded is an error. The library went on with an empty store: it deleted the table
   files, as no longer listed, and the next write started a new list. Closing a handle did the same; now only tables that a
-  list with names in it leaves out are deleted.
+  list with names in it leaves out are deleted (since patch 18: none).
 - A listed table that is missing was reported as `GIT_ENOTFOUND`, which callers read as "no such reference"; it is
   `GIT_ERROR` now.
 
@@ -3046,7 +3046,12 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_lis
   a failure, when `WinHttpSetOption(WINHTTP_OPTION_PROXY)` failed. The callers look for a negative value only, so the
   request was sent to the server without the proxy, and with WinHTTP's own redirects and sign-in still on. The same for a request
   header (an `http.extraHeader`) and the options after the proxy. All of them return -1 now.
-  **Not compiled and not run**: reasoned from the source and from the documentation of `WinHttpSetOption`,
+- **WinHTTP: no proxy means none** (`winhttp_connect`). The session was opened with WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, the proxy of
+  the machine (`netsh winhttp set proxy`). Git does not read that one, and with no proxy chosen the requests, and the sign-in of
+  an http address, could go to it. The session has none now; a chosen proxy is set on each request, as before. Test:
+  `native_machine_proxy` (Windows only).
+
+  The two for WinHTTP were **not compiled and not run** here: reasoned from the source and from the documentation of `WinHttpSetOption`,
   `WinHttpAddRequestHeaders` and `MultiByteToWideChar`. The Windows CI has to check: it compiles without a warning; the proxy
   tests of `native_transport.rs` and `native_proxy.rs` pass; a proxy WinHTTP refuses (host `a b`, given to libgit2 directly, as
   the engine refuses it first) ends in "failed to set proxy" with no connection to the server; an `http.extraHeader` with a
@@ -3694,6 +3699,24 @@ Tests: `cargo test -p sgd_core --test native_challenges --test native_proxy`, an
  				goto on_error;
  			}
  
+@@ -1040,10 +1051,15 @@ static int winhttp_connect(
+ 		goto on_error;
+ 	}
+ 
+-	/* Establish session */
++	/*
++	 * Establish session. Simple Git Desktop: without a proxy unless the caller
++	 * names one, which every request then sets (`winhttp_stream_connect`). With
++	 * upstream's WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, "no proxy" meant the one of
++	 * the machine (`netsh winhttp set proxy`), which Git does not read.
++	 */
+ 	t->session = WinHttpOpen(
+ 		wide_ua,
+-		WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
++		WINHTTP_ACCESS_TYPE_NO_PROXY,
+ 		WINHTTP_NO_PROXY_NAME,
+ 		WINHTTP_NO_PROXY_BYPASS,
+ 		0);
 ```
 
 ```diff
@@ -3920,10 +3943,314 @@ Tests: `cargo test -p sgd_core --test native_merge_algorithm`.
  
 ```
 
+### 17. streams/openssl.c and stream.h (a timeout over TLS)
+
+`ssl_set_error` answers -1 for whatever goes wrong below OpenSSL, so over https a server that never answers was "SSL error: syscall
+failure" and not a timeout. The app then said the wrong thing, and patch 14, which sends a request again when a used connection
+was closed, took the timeout for that and sent it twice. The BIO keeps what the socket failed with, and `openssl_connect`,
+`openssl_read` and `openssl_write` return `GIT_TIMEOUT` for it, with the socket's own message (`openssl_failed`).
+`git_stream__write_full` made -1 of every code; a timeout stays one. SecureTransport (`streams/stransport.c`, which this build
+does not compile: macOS has OpenSSL too) passes the code on by itself, except from its handshake; found by reading only.
+
+Tests: `native_g2` with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` (a server that never answers the handshake, or a POST).
+
+```diff
+--- a/libgit2/src/libgit2/stream.h
++++ b/libgit2/src/libgit2/stream.h
+@@ -61,8 +61,9 @@ GIT_INLINE(int) git_stream__write_full(git_stream *st, const char *data, size_t
+ 
+ 	while (total_written < len) {
+ 		ssize_t written = git_stream_write(st, data + total_written, len - total_written, flags);
++		/* Simple Git Desktop: a timeout stays one */
+ 		if (written <= 0)
+-			return -1;
++			return written == GIT_TIMEOUT ? GIT_TIMEOUT : -1;
+ 
+ 		total_written += written;
+ 	}
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -241,6 +241,17 @@ int git_openssl_set_locking(void)
+ #endif
+ 
+ 
++typedef struct {
++	git_stream parent;
++	git_stream *io;
++	int owned;
++	bool connected;
++	char *host;
++	SSL *ssl;
++	git_cert_x509 cert_info;
++	int io_error; /* Simple Git Desktop: what `io` failed with last */
++} openssl_stream;
++
+ static int bio_create(BIO *b)
+ {
+ 	BIO_set_init(b, 1);
+@@ -261,15 +272,24 @@ static int bio_destroy(BIO *b)
+ 
+ static int bio_read(BIO *b, char *buf, int len)
+ {
+-	git_stream *io = (git_stream *) BIO_get_data(b);
++	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
++	int ret = (int) git_stream_read(st->io, buf, len);
++
++	if (ret < 0)
++		st->io_error = ret;
+ 
+-	return (int) git_stream_read(io, buf, len);
++	return ret;
+ }
+ 
+ static int bio_write(BIO *b, const char *buf, int len)
+ {
+-	git_stream *io = (git_stream *) BIO_get_data(b);
+-	return (int) git_stream_write(io, buf, len, 0);
++	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
++	int ret = (int) git_stream_write(st->io, buf, len, 0);
++
++	if (ret < 0)
++		st->io_error = ret;
++
++	return ret;
+ }
+ 
+ static long bio_ctrl(BIO *b, int cmd, long num, void *ptr)
+@@ -620,15 +640,17 @@ cleanup:
+ 	return error;
+ }
+ 
+-typedef struct {
+-	git_stream parent;
+-	git_stream *io;
+-	int owned;
+-	bool connected;
+-	char *host;
+-	SSL *ssl;
+-	git_cert_x509 cert_info;
+-} openssl_stream;
++/*
++ * Simple Git Desktop: `ssl_set_error` answers -1 for whatever went wrong. A
++ * timeout of the socket below keeps its code and its message.
++ */
++static int openssl_failed(openssl_stream *st, int ret)
++{
++	if (st->io_error == GIT_TIMEOUT)
++		return GIT_TIMEOUT;
++
++	return ssl_set_error(st->ssl, ret);
++}
+ 
+ static int openssl_connect(git_stream *stream)
+ {
+@@ -642,7 +664,7 @@ static int openssl_connect(git_stream *stream)
+ 	bio = BIO_new(git_stream_bio_method);
+ 	GIT_ERROR_CHECK_ALLOC(bio);
+ 
+-	BIO_set_data(bio, st->io);
++	BIO_set_data(bio, st);
+ 	SSL_set_bio(st->ssl, bio, bio);
+ 
+ 	/* specify the host in case SNI is needed */
+@@ -650,8 +672,10 @@ static int openssl_connect(git_stream *stream)
+ 	SSL_set_tlsext_host_name(st->ssl, st->host);
+ #endif
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_connect(st->ssl)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	st->connected = true;
+ 
+@@ -713,8 +737,10 @@ static ssize_t openssl_write(git_stream *stream, const char *data, size_t data_l
+ 
+ 	GIT_UNUSED(flags);
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_write(st->ssl, data, len)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	return ret;
+ }
+@@ -724,8 +750,10 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
+ 	openssl_stream *st = (openssl_stream *) stream;
+ 	int ret;
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_read(st->ssl, data, len)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	return ret;
+ }
+```
+
+### 18. deps/reftable/stack.c (a handle that reads deletes no table)
+
+A handle that looked at `tables.list` again deleted every table it had loaded that the list did not name any more, and so did
+closing a handle. Git 2.56.1 has the same two loops, on every system, without a lock. They are for Windows, where the process
+that replaces a table cannot delete it while another one has it open. But a damaged list looks the same as a new one:
+
+- An empty list (truncated in place, or replaced by an empty file) while a handle was open: all tables were deleted, with
+  every branch, tag and reflog, and the empty folder then passed for a new store.
+- A list without one of its lines: that table was deleted. With a damaged name: the look was an error, and closing the handle
+  deleted the table.
+
+Now neither deletes anything, and an empty list is an error for a handle that has tables, also if a writer left it: a store has
+`HEAD` at least, so no compaction empties it. (A handle opened afterwards refuses an empty list beside tables: patch 13.)
+
+What stays behind: nothing on Linux and macOS, where the process that replaces tables deletes them itself. On Windows, a replaced
+table that was open elsewhere at that moment. Nothing reads it, and `git pack-refs` (part of `git gc`) deletes it under the
+lock of the list (`reftable_stack_clean`, which libgit2 does not call).
+
+What stays undetected: a list that lacks a whole line is a valid list. The references of that table are missing, for Git as
+well, until the line is back; its table is no longer deleted by looking.
+
+Test: `cargo test -p sgd_core --test native_reftable_library` (`a_list_that_is_emptied`, `a_reader_deletes`).
+
+```diff
+--- a/libgit2/deps/reftable/stack.c
++++ b/libgit2/deps/reftable/stack.c
+@@ -156,22 +156,15 @@
+ 	return st->merged;
+ }
+ 
+-static int has_name(char **names, const char *name)
+-{
+-	while (*names) {
+-		if (!strcmp(*names, name))
+-			return 1;
+-		names++;
+-	}
+-	return 0;
+-}
+-
+-/* Close and free the stack */
++/*
++ * Close and free the stack.
++ *
++ * Simple Git Desktop: no table is deleted here, whatever the list says. The
++ * process that replaced a table deletes it, and reftable_stack_clean() what
++ * stayed. See third_party/libgit2-sys/README.md, patch 18.
++ */
+ void reftable_stack_destroy(struct reftable_stack *st)
+ {
+-	char **names = NULL;
+-	int err = 0;
+-
+ 	if (!st)
+ 		return;
+ 
+@@ -180,38 +173,9 @@
+ 		st->merged = NULL;
+ 	}
+ 
+-	if (st->list_file)
+-		err = read_lines(st->list_file, &names);
+-	if (err < 0) {
+-		REFTABLE_FREE_AND_NULL(names);
+-	}
+-
+ 	if (st->tables) {
+-		struct reftable_buf filename = REFTABLE_BUF_INIT;
+-
+-		for (size_t i = 0; i < st->tables_len; i++) {
+-			const char *name = reftable_table_name(st->tables[i]);
+-			int try_unlinking = 1;
+-
+-			reftable_buf_reset(&filename);
+-			/*
+-			 * Simple Git Desktop: a list that is gone or names
+-			 * nothing does not make our tables stale. See
+-			 * third_party/libgit2-sys/README.md, patch 11.
+-			 */
+-			if (names && names[0] && !has_name(names, name)) {
+-				if (stack_filename(&filename, st, name) < 0)
+-					try_unlinking = 0;
+-			}
++		for (size_t i = 0; i < st->tables_len; i++)
+ 			reftable_table_decref(st->tables[i]);
+-
+-			if (try_unlinking && filename.len) {
+-				/* On Windows, can only unlink after closing. */
+-				unlink(filename.buf);
+-			}
+-		}
+-
+-		reftable_buf_release(&filename);
+ 		st->tables_len = 0;
+ 		REFTABLE_FREE_AND_NULL(st->tables);
+ 	}
+@@ -224,7 +188,6 @@
+ 	REFTABLE_FREE_AND_NULL(st->list_file);
+ 	REFTABLE_FREE_AND_NULL(st->reftable_dir);
+ 	reftable_free(st);
+-	free_names(names);
+ }
+ 
+ static struct reftable_table **stack_copy_tables(struct reftable_stack *st,
+@@ -331,23 +294,17 @@
+ 		goto done;
+ 
+ 	/*
+-	 * Close the old, non-reused tables and proactively try to unlink
+-	 * them. This is done for systems like Windows, where the underlying
+-	 * file of such an open table wouldn't have been possible to be
+-	 * unlinked by the compacting process.
++	 * Close the old, non-reused tables.
++	 *
++	 * Simple Git Desktop: they were deleted here too, for systems like
++	 * Windows, where the compacting process cannot delete a file that is
++	 * open elsewhere. But a list that lost a name to damage looks the same,
++	 * and then the table is still needed. See
++	 * third_party/libgit2-sys/README.md, patch 18.
+ 	 */
+-	for (i = 0; i < cur_len; i++) {
+-		if (cur[i]) {
+-			const char *name = reftable_table_name(cur[i]);
+-
+-			err = stack_filename(&table_path, st, name);
+-			if (err < 0)
+-				goto done;
+-
++	for (i = 0; i < cur_len; i++)
++		if (cur[i])
+ 			reftable_table_decref(cur[i]);
+-			unlink(table_path.buf);
+-		}
+-	}
+ 
+ 	/* Update the stack to point to the new tables. */
+ 	if (st->merged)
+@@ -431,6 +388,16 @@
+ 			err = fd_read_lines(fd, &names);
+ 			if (err < 0)
+ 				goto out;
++
++			/*
++			 * Simple Git Desktop: nor does a list lose all its
++			 * names: a store has HEAD at least. See
++			 * third_party/libgit2-sys/README.md, patch 18.
++			 */
++			if (st->tables_len && !names[0]) {
++				err = REFTABLE_FORMAT_ERROR;
++				goto out;
++			}
+ 		}
+ 
+ 		err = reftable_stack_reload_once(st, (const char **) names, reuse_open);
+```
+
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
-Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in three files (patches 9, 11 and 13); the crate's own files are MIT OR Apache-2.0
+Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in three files (patches 9, 11, 13 and 18); the crate's own files are MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.

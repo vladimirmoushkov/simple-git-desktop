@@ -1,8 +1,8 @@
 //! Running Git's hooks without a Git program: finds the active hooks the way Git does and runs them with Git's `sh`
 //! (owner decision 4).
 //!
-//! **Finding.** `core.hooksPath` when set (`~/` expanded; a relative path is relative to the folder the hooks run in,
-//! the checkout's root), otherwise `<common dir>/hooks`. A hook is active when a file of its exact name exists there
+//! **Finding.** `core.hooksPath` when set (bytes; `~/` expanded; a relative path is relative to the folder the hooks run
+//! in, the checkout's root; one that cannot be followed refuses the write), otherwise `<common dir>/hooks`. A hook is active when a file of its exact name exists there
 //! (so `pre-commit.sample` never is); on Unix it must also be executable (Git ignores a hook that is not, with a
 //! hint), on Windows any such file is (Git's `access(X_OK)` is an existence check there), and so is `<name>.exe`
 //! (Git strips the extension when it looks for a hook there).
@@ -26,6 +26,7 @@
 use crate::Cancel;
 use crate::Git;
 use crate::object_id::Format;
+use crate::paths::from_bytes;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Repository;
@@ -97,33 +98,65 @@ pub struct HookSet {
     omit_git_dir: bool,
 }
 
-fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
-    match (path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")), home) {
-        (Some(rest), Some(home)) => Path::new(home).join(rest),
-        _ => PathBuf::from(path),
+/// `core.hooksPath` as Git reads it (`git_config_pathname`): `None` when it is not set. The error says why its folder
+/// cannot be told; hooks may be there that Git runs, so no write goes on without them.
+fn configured_folder(git: &Git, repo: &Repository) -> std::result::Result<Option<PathBuf>, String> {
+    let config = repo.config().map_err(|error| error.message().to_string())?;
+    let entry = match config.get_entry("core.hookspath") {
+        Ok(entry) => entry,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(error.message().to_string()),
+    };
+    if !entry.has_value() {
+        return Err("it is set without a value".to_string());
     }
+    let (value, optional) = match entry.value_bytes().strip_prefix(b":(optional)") {
+        Some(rest) => (rest, true),
+        None => (entry.value_bytes(), false),
+    };
+    let shown = String::from_utf8_lossy(value);
+    let path = |bytes: &[u8]| from_bytes(bytes).ok_or_else(|| format!("{shown} is not UTF-8 text"));
+    let folder = if value.starts_with(b"%(prefix)/") {
+        return Err(format!("{shown} is in the folder of a Git installation"));
+    } else if value.first() == Some(&b'~') {
+        let end = value.iter().position(|b| *b == b'/').unwrap_or(value.len());
+        if end != 1 {
+            return Err(format!("{shown} is in another user's folder"));
+        }
+        let home = git
+            .variable_os("HOME")
+            .or_else(|| cfg!(windows).then(|| git.variable_os("USERPROFILE")).flatten())
+            .ok_or_else(|| format!("{shown} is in the home folder, and HOME is not set"))?;
+        let below = &value[value.iter().position(|b| !matches!(b, b'~' | b'/')).unwrap_or(value.len())..];
+        PathBuf::from(home).join(path(below)?)
+    } else if value.is_empty() {
+        // Git puts the name of the hook after it: `/pre-commit`
+        PathBuf::from("/")
+    } else {
+        path(value)?
+    };
+    let folder = repo.workdir().unwrap_or_else(|| repo.path()).join(folder);
+    if optional && std::fs::symlink_metadata(&folder).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(folder))
 }
 
 impl HookSet {
-    pub fn locate(git: &Git, repo: &Repository) -> HookSet {
+    /// The hooks Git would run. Refuses `operation` when `core.hooksPath` names a folder that cannot be told.
+    pub fn locate(git: &Git, repo: &Repository, operation: &str) -> Result<HookSet> {
         let working = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
-        let home = git.variable("HOME").or_else(|| git.variable("USERPROFILE"));
-        let configured = repo
-            .config()
-            .ok()
-            .and_then(|c| c.get_path("core.hookspath").ok().map(|p| p.display().to_string()))
-            .filter(|p| !p.is_empty());
-        let directory = match configured {
-            Some(path) => {
-                let expanded = expand_home(&path, home.as_deref());
-                Some(if expanded.is_absolute() { expanded } else { working.join(expanded) })
-            }
-            None => Some(repo.commondir().join("hooks")),
-        };
+        let directory = configured_folder(git, repo).map_err(|reason| {
+            unsupported_error(
+                operation.to_string(),
+                format!("core.hooksPath cannot be followed as Git follows it ({reason}); nothing was changed"),
+            )
+        })?;
+        let directory = Some(directory.unwrap_or_else(|| repo.commondir().join("hooks")));
         let roots: Vec<PathBuf> = crate::config_context::git_for_windows_roots_in(&|name| git.variable(name));
         let mut environment: Vec<(String, String)> = git.instance_variables().to_vec();
         environment.retain(|(key, _)| !is_repository_variable(key));
-        HookSet {
+        Ok(HookSet {
             directory,
             working,
             git_dir: repo.path().to_path_buf(),
@@ -133,7 +166,7 @@ impl HookSet {
             shell: None,
             shell_roots: roots,
             omit_git_dir: false,
-        }
+        })
     }
 
     /// Hooks run without `GIT_DIR`, as the `post-checkout` hook of `git worktree add` does.
@@ -234,8 +267,7 @@ impl HookSet {
             ));
         };
         let mut command = Command::new(&shell);
-        let hook_text = hook.to_string_lossy().replace('\\', "/");
-        command.arg("-c").arg("exec \"$0\" \"$@\"").arg(&hook_text);
+        command.arg("-c").arg("exec \"$0\" \"$@\"").arg(with_slashes(&hook));
         command.args(arguments.iter().map(OsString::from));
         command.current_dir(&self.working);
         for (key, _) in std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v))) {
@@ -251,8 +283,8 @@ impl HookSet {
         // In a linked worktree, and in a checkout whose `.git` is a file (a submodule), Git names the Git folder
         // (not for the hook of `worktree add`, where it names none).
         if (self.git_dir != self.common_dir || !self.working.join(".git").is_dir()) && !self.omit_git_dir {
-            let folder = self.git_dir.to_string_lossy().replace('\\', "/");
-            command.env("GIT_DIR", folder.trim_end_matches('/'));
+            // (`components` leaves the last separator out)
+            command.env("GIT_DIR", with_slashes(&self.git_dir.components().collect::<PathBuf>()));
         }
         for (key, value) in &self.added {
             command.env(key, value);
@@ -274,6 +306,11 @@ impl HookSet {
     pub fn common_dir(&self) -> &Path {
         &self.common_dir
     }
+}
+
+/// A path as Git writes it for a hook: with `/` on Windows, its own bytes elsewhere.
+fn with_slashes(path: &Path) -> OsString {
+    if cfg!(windows) { path.to_string_lossy().replace('\\', "/").into() } else { path.as_os_str().to_owned() }
 }
 
 /// Variables that name a repository and that a hook must not inherit from the app's own environment (the CLI route

@@ -1,7 +1,7 @@
 //! Port of `Dialogs/StandardDialogs.cs`: the confirmation and the message dialog.
 
 use super::{DialogEvent, DialogModel, DialogState};
-use gpui::{EventEmitter, SharedString};
+use gpui::{App, EventEmitter, SharedString};
 
 /// "Delete worktree orchard-hotfix?": a message and the exact target the action applies to (path, branch, commit),
 /// shown on its own line so it cannot be misread. A destructive confirmation never defaults to its action.
@@ -10,6 +10,8 @@ pub struct ConfirmationDialog {
     pub message: SharedString,
     /// The exact thing affected, in monospace (a path, a branch name, a commit).
     pub target: Option<SharedString>,
+    /// What the message has to say is still being read: the action waits for it.
+    pub waiting: bool,
 }
 
 impl ConfirmationDialog {
@@ -23,7 +25,7 @@ impl ConfirmationDialog {
         let mut state = DialogState::new(title);
         state.primary_text = primary_text.into();
         state.destructive = destructive;
-        Self { state, message: message.into(), target }
+        Self { state, message: message.into(), target, waiting: false }
     }
 
     pub fn has_target(&self) -> bool {
@@ -34,6 +36,10 @@ impl ConfirmationDialog {
 impl EventEmitter<DialogEvent> for ConfirmationDialog {}
 
 impl DialogModel for ConfirmationDialog {
+    fn can_accept(&self, _cx: &App) -> bool {
+        !self.dialog().is_busy() && !self.waiting
+    }
+
     fn dialog(&self) -> &DialogState {
         &self.state
     }

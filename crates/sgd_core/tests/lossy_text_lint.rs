@@ -350,6 +350,25 @@ const LOSSY: &[Place] = &[
         "`raw_path` keeps the bytes, and `refuse_what_is_not_text` refuses it by name",
     ),
     ("submodule_native.rs", "resolve_relative", 1, OPENED),
+    (
+        "submodule_remove.rs",
+        "left_aside",
+        2,
+        "the name is compared with the ASCII start this engine gives; the path is shown",
+    ),
+    (
+        "submodule_remove.rs",
+        "native_remove_submodule",
+        2,
+        "a path that is not text is only looked for to refuse it by name; shown",
+    ),
+    (
+        "submodule_remove.rs",
+        "refuse_foreign_repositories",
+        2,
+        "compared with the spellings of `.git`; the folder is shown",
+    ),
+    ("submodule_remove.rs", "undo_after", 2, SHOWN),
     ("submodule_update.rs", "add_submodule", 1, SHOWN),
     ("submodules.rs", "read_trimmed", 1, ASCII),
     ("submodules.rs", "sets_submodule_ignore", 1, ASCII),
@@ -522,7 +541,6 @@ const SETTINGS: &[Place] = &[
         3,
         "open LOW, submodule: an address that is not text counts as none, and an undo takes it away",
     ),
-    ("submodule_native.rs", "default_remote_of", 1, "open MEDIUM, submodule: origin is used instead of the remote"),
     (
         "submodule_native.rs",
         "is_active",
@@ -530,7 +548,6 @@ const SETTINGS: &[Place] = &[
         "`refuse_what_is_not_text` looks at the bytes of both before; an add writes them as Git does",
     ),
     ("submodule_native.rs", "native_update_remote", 1, "`refuse_what_is_not_text` refuses it by name first"),
-    ("submodule_native.rs", "refuse_what_is_not_text", 1, "asks whether it is set; an error only means one more check"),
     ("submodule_native.rs", "strategy_of", 1, "`refuse_what_is_not_text` refuses it by name first"),
     ("submodule_native.rs", "update_one", 1, "`refuse_what_is_not_text` refuses it by name first"),
     (

@@ -84,9 +84,10 @@ fn taking_a_side_is_not_much_slower_than_git() {
     let (g, o) = (git_times[reps / 2], our_times[reps / 2]);
     let ratio = o.as_secs_f64() / g.as_secs_f64();
     println!(
-        "EVIDENCE|speed conflict-side files={files} conflicts={CONFLICTS} git_ms={} ours_ms={} ratio={ratio:.2}",
+        "EVIDENCE|speed conflict-side files={files} conflicts={CONFLICTS} pairs={reps} git_ms={} ours_ms={} ratio={ratio:.2}{}",
         g.as_millis(),
-        o.as_millis()
+        o.as_millis(),
+        if reps < 9 { " (functional run, not a measurement)" } else { "" }
     );
     assert!(ratio <= limit, "ours is {ratio:.2} times Git's, the limit is {limit}");
 }

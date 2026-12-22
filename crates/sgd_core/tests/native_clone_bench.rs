@@ -506,10 +506,11 @@ fn clone_matrix() {
                 sorted[sorted.len() / 2]
             };
             println!(
-                "MATRIX-SUMMARY files={files} attrs={label}: median engine {:.2}s, git {:.2}s, ratio {:.2}",
+                "MATRIX-SUMMARY files={files} attrs={label}: median engine {:.2}s, git {:.2}s, pairs={rounds} ratio {:.2}{}",
                 median(&ours),
                 median(&theirs),
-                median(&ours) / median(&theirs)
+                median(&ours) / median(&theirs),
+                if rounds < 9 { " (functional run, not a measurement)" } else { "" }
             );
         }
     }

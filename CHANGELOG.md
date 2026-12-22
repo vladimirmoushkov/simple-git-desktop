@@ -8,6 +8,10 @@
 - Settings lists the servers you approved for your Windows account and the certificates you trusted, with Remove.
 - History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
 
+### Changed
+
+- With the built-in engine on Windows, a refresh reads again only the files the watcher saw change since the last read, and gives the same answer as a full read. The first read after opening, a read while the watches are starting, a changed index (a commit or a stage from a terminal) and checkouts on network drives are read in full.
+
 ### Fixed
 
 - On Windows, a read-only file that a switch could not replace or remove keeps its read-only attribute (it was left writable).

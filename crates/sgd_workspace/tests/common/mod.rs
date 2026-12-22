@@ -389,9 +389,23 @@ impl Harness {
         checkout: &Path,
         configure: impl FnOnce(&mut AppSettings),
     ) -> (Harness, Git) {
+        Self::open_native_in(cx, checkout, None, configure)
+    }
+
+    /// `open_native` with the file watcher given.
+    pub fn open_native_with(cx: &mut TestAppContext, checkout: &Path, watcher: Arc<dyn FileWatcher>) -> (Harness, Git) {
+        Self::open_native_in(cx, checkout, Some(watcher), |_| {})
+    }
+
+    fn open_native_in(
+        cx: &mut TestAppContext,
+        checkout: &Path,
+        watcher: Option<Arc<dyn FileWatcher>>,
+        configure: impl FnOnce(&mut AppSettings),
+    ) -> (Harness, Git) {
         let folder = Rc::new(Sandbox::new("settings"));
         let git = Git::native(Vec::<(String, String)>::new());
-        let harness = Self::start(cx, git.clone(), Some(checkout), None, folder, configure);
+        let harness = Self::start(cx, git.clone(), Some(checkout), watcher, folder, configure);
         let opened = pump(cx, |cx| {
             harness.controller.read_with(cx, |c, _| !c.is_opening())
                 || harness.operations.read_with(cx, |o, _| o.has_error())

@@ -133,6 +133,13 @@ fn list_submodules(
     (entries, scan)
 }
 
+/// The status for an open or a refresh: read again only where the checkout's watch saw a change since the last one
+/// (`Git::status_since`; the design note `speedup-native`, 3.3), and in full when the watch cannot vouch for the rest
+/// (not running yet, lost events, a network drive, another index or HEAD). The answer is the full read's either way.
+fn read_status(git: &Git, watch: &CheckoutWatch, location: &RepositoryLocation) -> anyhow::Result<RepositoryStatus> {
+    git.status_since_or_refusal(location, &watch.journal_for_status(location))
+}
+
 /// A path as shown: Windows' verbatim prefix removed.
 pub fn display(path: &Path) -> String {
     let text = path.display().to_string();
@@ -462,7 +469,7 @@ impl WorkspaceController {
                 let location = git.open(&full)?;
                 // The watcher starts while the status is read.
                 watch.watch(&location);
-                let status = git.status_or_refusal(&location)?;
+                let status = read_status(&git, &watch, &location)?;
                 anyhow::Ok((git, location, status))
             };
             // The first open reuses the read `main` started for the same checkout (StartupRead).
@@ -645,7 +652,7 @@ impl WorkspaceController {
             // What the read starts from: an unchanged signal and stamps later mean this status is still Git's answer.
             let sequence = watch.sequence();
             let before = watch.is_watching(&location).then(|| Baseline::read(&git, &location, sequence));
-            let status = git.status_or_refusal(&location)?;
+            let status = read_status(&git, &watch, &location)?;
             // Kept only when nothing moved during the read: a stamp that changed meanwhile leaves the next activation
             // to read again.
             let baseline = before.filter(|before| *before == Baseline::read(&git, &location, sequence));

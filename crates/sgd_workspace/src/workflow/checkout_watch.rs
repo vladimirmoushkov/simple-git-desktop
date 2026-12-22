@@ -114,6 +114,8 @@ pub struct CheckoutWatch {
     /// Working-tree events are numbered and recorded under this lock, so a position read under it has every path
     /// before it.
     journal: Mutex<Journal>,
+    /// Where the last status's journal ended (`journal_for_status`).
+    status_position: Mutex<u64>,
 }
 
 impl CheckoutWatch {
@@ -125,7 +127,19 @@ impl CheckoutWatch {
             sequence: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             journal: Mutex::new(Journal::default()),
+            status_position: Mutex::new(0),
         })
+    }
+
+    /// The journal for the next status of `location` (`sgd_core::Git::status_since`): from where the last one ended to
+    /// now, and that position moves to now. A status whose answer is lost (cancelled, failed, read in the wrong order)
+    /// costs nothing but a full read next time: the engine reads only the journal's paths when the journal starts where
+    /// its last answer was read.
+    pub fn journal_for_status(&self, location: &RepositoryLocation) -> sgd_core::WatchJournal {
+        let mut position = self.status_position.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let journal = self.journal_since(location, *position);
+        *position = journal.now;
+        journal
     }
 
     /// What changed in the working tree of `location` after the position `since` (a `now` this call returned before),
@@ -270,8 +284,11 @@ impl CheckoutWatch {
         let mut current = self.current.lock().unwrap();
         // A newer watch or stop came first: these watches are not needed (dropped here).
         if generation == self.generation.load(Ordering::SeqCst) {
-            // The journal answers from here on: a change before the watches ran raised no event.
+            // The journal answers from here on: a change before the watches ran raised no event. The step makes every
+            // position handed out before this one older than what the journal holds, so no status read then is
+            // trusted with it.
             let mut journal = self.journal();
+            self.bump();
             let now = self.sequence();
             journal.clear_from(now);
             drop(journal);
@@ -404,12 +421,17 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct Fake {
         callbacks: Mutex<Vec<crate::platform::ChangedCallback>>,
+        /// While set, a watch does not start (it waits).
+        hold: AtomicBool,
     }
 
     struct Shared(Arc<Fake>);
 
     impl FileWatcher for Shared {
         fn watch(&self, _: &Path, changed: crate::platform::ChangedCallback) -> anyhow::Result<WatchHandle> {
+            while self.0.hold.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             self.0.callbacks.lock().unwrap().push(changed);
             Ok(Box::new(Drains))
         }
@@ -502,6 +524,41 @@ pub(crate) mod tests {
         let before = watch.sequence();
         watch.stop();
         assert_eq!(watch.journal_since(&location, before).paths, None);
+    }
+
+    /// A status read while the watches were starting (the open's first read) is not trusted with the journal: a change
+    /// made then raised no event. The read after it is full too, and from then on the journal answers.
+    #[test]
+    fn a_status_read_before_the_watches_ran_is_not_trusted_with_the_journal() {
+        let root = std::env::temp_dir().join("sgd-watch-early").join("repo");
+        let git = root.join(".git");
+        let location = RepositoryLocation {
+            common_directory: git.clone(),
+            git_directory: git,
+            worktree_path: Some(root.clone()),
+            is_bare: false,
+        };
+        let fake = Arc::new(Fake::default());
+        let watch = CheckoutWatch::new(Some(Arc::new(Shared(fake.clone()))));
+        fake.hold.store(true, Ordering::SeqCst);
+        watch.watch(&location);
+        let early = watch.journal_for_status(&location);
+        assert_eq!(early.paths, None, "nothing is watched yet");
+        fake.hold.store(false, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !watch.is_watching(&location) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the watches never started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let next = watch.journal_for_status(&location);
+        assert_eq!(next.since, early.now);
+        assert_eq!(next.paths, None, "a change made while the watches started raised no event");
+        let tree = full(&root.to_string_lossy()) + &format!("{MAIN_SEPARATOR}a.txt");
+        (fake.callbacks.lock().unwrap()[0])(Some(Path::new(&tree)));
+        let after = watch.journal_for_status(&location);
+        assert_eq!(after.since, next.now);
+        assert_eq!(after.paths, Some(vec!["a.txt".to_string()]));
+        assert_eq!(watch.journal_for_status(&location).paths, Some(Vec::new()));
     }
 
     /// More paths than the journal holds: it answers only for positions after the one where it filled up.

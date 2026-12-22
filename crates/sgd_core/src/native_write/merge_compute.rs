@@ -25,7 +25,8 @@
 //!   libgit2 would merge the file as text without a word. A name nothing defines is Git's text merge, as here.
 //! - `directory rename`: one side moved a whole folder and the other side added a file to it (Git relocates the file or
 //!   reports a conflict; libgit2 leaves it where it was).
-//! - `similar files`: a file that could be the rename of more than one other file.
+//! - `similar files`: a file that could be the rename of more than one other file (not in a folder only one side changed,
+//!   which is not read: see [`both_sides`]; the same holds for the rename limit).
 //! - `rename meets change`: a rename, or a file a lot like the one it replaced, and the other side changed either end.
 //! - `kind change`: a path changed between file, link, folder and submodule, and the other side changed it too.
 //! - `mode change`: the mode of a file changed on one side and the other side moved the file.
@@ -710,6 +711,9 @@ struct Side {
     /// Every folder the changed walk opened (its path, `/` between names; "" for the top), with its entries in the base
     /// and in the tip: the folders whose tree differs, and nothing else.
     opened: BTreeMap<Vec<u8>, Opened>,
+    /// The folders this side changed and the other left as the base has them, not opened: the merge takes them by their
+    /// id (see [`both_sides`]). What changed in them is in none of the lists here.
+    whole: BTreeSet<Vec<u8>>,
     /// The raw modes (before, after) of each path in `typechanged`: libgit2's rename search takes a kind change as a
     /// rename source when it was a file, and as a target when it became one.
     retyped: Vec<(u32, u32)>,
@@ -746,6 +750,7 @@ impl Side {
             unpaired: false,
             firm: BTreeSet::new(),
             opened: BTreeMap::new(),
+            whole: BTreeSet::new(),
             retyped: Vec::new(),
         }
     }
@@ -769,10 +774,14 @@ impl Side {
 ///   the file added, and the reverse);
 /// - a file, link or submodule on one side only: added or deleted;
 /// - on both sides: a change of kind (`mode & 0o170000`) is a typechange, anything else a modification.
+///
+/// `other` is what the other side of the merge has at `folder`. A folder that is one in the base and here, and that the
+/// other side has exactly as the base has it, is then not opened but listed in `whole`. `None`: every folder is opened.
 fn changed_walk(
     repo: &Repository,
     base: Option<&Tree<'_>>,
     tip: Option<&Tree<'_>>,
+    other: Option<Option<&Tree<'_>>>,
     folder: &[u8],
     out: &mut Side,
 ) -> Result<()> {
@@ -782,7 +791,9 @@ fn changed_walk(
     };
     let opened = Opened { base: entries(base), tip: entries(tip) };
     let names: BTreeSet<&Vec<u8>> = opened.base.keys().chain(opened.tip.keys()).collect();
-    let mut below: Vec<(Vec<u8>, Option<Oid>, Option<Oid>)> = Vec::new();
+    // (path, base, tip, the other side's folder of that name)
+    type Below = (Vec<u8>, Option<Oid>, Option<Oid>, Option<Oid>);
+    let mut below: Vec<Below> = Vec::new();
     for name in names {
         let (old, new) = (opened.base.get(name).copied(), opened.tip.get(name).copied());
         if old == new && old.is_some_and(|(_, id)| !id.is_zero()) {
@@ -796,7 +807,15 @@ fn changed_walk(
         let folder_id = |entry: Option<(u32, Oid)>| entry.filter(|(mode, _)| is_folder(*mode)).map(|(_, id)| id);
         let (old_folder, new_folder) = (folder_id(old), folder_id(new));
         if old_folder.is_some() || new_folder.is_some() {
-            below.push((path.clone(), old_folder, new_folder));
+            let kept = other
+                .flatten()
+                .and_then(|tree| tree.get_name_bytes(name))
+                .map(|entry| (entry.filemode_raw() as u32, entry.id()));
+            if old_folder.is_some() && new_folder.is_some() && other.is_some() && kept == old {
+                out.whole.insert(path);
+                continue;
+            }
+            below.push((path.clone(), old_folder, new_folder, folder_id(kept)));
         }
         let file = |entry: Option<(u32, Oid)>| entry.filter(|(mode, _)| !is_folder(*mode));
         match (file(old), file(new)) {
@@ -818,10 +837,11 @@ fn changed_walk(
         }
     }
     out.opened.insert(folder.to_vec(), opened);
-    for (path, old, new) in below {
+    for (path, old, new, kept) in below {
         let old = old.map(|id| repo.find_tree(id)).transpose()?;
         let new = new.map(|id| repo.find_tree(id)).transpose()?;
-        changed_walk(repo, old.as_ref(), new.as_ref(), &path, out)?;
+        let kept = kept.map(|id| repo.find_tree(id)).transpose()?;
+        changed_walk(repo, old.as_ref(), new.as_ref(), other.map(|_| kept.as_ref()), &path, out)?;
     }
     Ok(())
 }
@@ -975,6 +995,10 @@ impl FromChanges<'_> {
         all: bool,
         out: &mut Vec<MergedEntry>,
     ) -> Result<std::result::Result<(), &'static str>> {
+        if self.mine.whole.contains(folder) || self.theirs.whole.contains(folder) {
+            // (not expected: what makes Git open such a folder made its side read completely)
+            return Ok(Err("a folder that was not read"));
+        }
         let Some((names, all)) = self.names(folder, all, self.opens) else {
             return Ok(Err("a folder no side opened"));
         };
@@ -1116,14 +1140,47 @@ fn git_score(src: &[u8], dst: &[u8]) -> u32 {
 }
 
 fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Result<Side> {
+    let mut out = Side::empty();
+    changed_walk(repo, Some(base), Some(tip), None, b"", &mut out)?;
+    if detect { with_renames(repo, base, tip, out) } else { Ok(out) }
+}
+
+/// The two sides of a merge of one base. With `whole`, a folder that only one side changed is not opened, as Git does
+/// not open it (merge-ort.c, `possible_trivial_merges`): the other side did nothing in it, so nothing in it can meet a
+/// change of the other side, and the merge takes the folder by its id. Only a move with one end elsewhere could make its
+/// content matter, so a side is read completely when, in the folders that were opened, it deleted anything, changed the
+/// kind of anything, or added a path the other side touched as well.
+fn both_sides(
+    repo: &Repository,
+    [base, ours, theirs]: [&Tree<'_>; 3],
+    detect: bool,
+    whole: bool,
+) -> Result<(Side, Side)> {
+    if !whole {
+        return Ok((side(repo, base, ours, detect)?, side(repo, base, theirs, detect)?));
+    }
+    let walk = |tip: &Tree<'_>, other: &Tree<'_>| -> Result<Side> {
+        let mut out = Side::empty();
+        changed_walk(repo, Some(base), Some(tip), Some(Some(other)), b"", &mut out)?;
+        Ok(out)
+    };
+    let (mine, their) = (walk(ours, theirs)?, walk(theirs, ours)?);
+    let content_matters = |a: &Side, b: &Side| {
+        !a.whole.is_empty() && (!a.deleted.is_empty() || !a.typechanged.is_empty() || met_unpaired(a, b).is_some())
+    };
+    let (all_mine, all_their) = (content_matters(&mine, &their), content_matters(&their, &mine));
+    let settle = |walked: Side, tip: &Tree<'_>, all: bool| match (all, detect) {
+        (true, _) => side(repo, base, tip, detect),
+        (false, true) => with_renames(repo, base, tip, walked),
+        (false, false) => Ok(walked),
+    };
+    Ok((settle(mine, ours, all_mine)?, settle(their, theirs, all_their)?))
+}
+
+/// `out`, the changed walk of `base` and `tip`, with the pairs that may be renames.
+fn with_renames(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, mut out: Side) -> Result<Side> {
     let mut options = DiffOptions::new();
     options.include_typechange(true);
-    let mut out = Side::empty();
-    changed_walk(repo, Some(base), Some(tip), b"", &mut out)?;
-    // the pairs that may be renames
-    if !detect {
-        return Ok(out);
-    }
     if out.added.len() * out.deleted.len() > 3000 {
         out.unpaired = true;
         return Ok(out);
@@ -1784,6 +1841,26 @@ fn compute_inner(
     skip: &[&str],
     route: Route,
 ) -> Result<std::result::Result<Computed, Refusal>> {
+    if route == Route::Changed
+        && let Some(answer) = compute_reading(repo, given_base, ours, theirs, skip, route, true)?
+    {
+        return Ok(answer);
+    }
+    compute_reading(repo, given_base, ours, theirs, skip, route, false)?
+        .ok_or_else(|| anyhow::anyhow!("the merge was not answered with every folder read"))
+}
+
+/// [`compute_inner`], with the folders only one side changed left unread (`whole`, see [`both_sides`]) or not. `None`
+/// (only with `whole`): the merge is not built from the changed folders, so it is asked again with everything read.
+fn compute_reading(
+    repo: &Repository,
+    given_base: Option<Oid>,
+    ours: Oid,
+    theirs: Oid,
+    skip: &[&str],
+    route: Route,
+    whole: bool,
+) -> Result<Option<std::result::Result<Computed, Refusal>>> {
     let our_commit = repo.find_commit(ours)?;
     let their_commit = repo.find_commit(theirs)?;
     let bases: Vec<Oid> = match given_base {
@@ -1791,11 +1868,11 @@ fn compute_inner(
         None => repo.merge_bases(ours, theirs).map(|b| b.iter().copied().collect()).unwrap_or_default(),
     };
     if bases.is_empty() {
-        return Ok(refuse("unrelated", "the two histories have no commit in common"));
+        return Ok(Some(refuse("unrelated", "the two histories have no commit in common")));
     }
     let settings = match read_settings(repo, skip) {
         Ok(settings) => settings,
-        Err(refusal) => return Ok(Err(refusal)),
+        Err(refusal) => return Ok(Some(Err(refusal))),
     };
     let drivers = Drivers::read(repo)?;
     let our_tree = our_commit.tree()?;
@@ -1809,7 +1886,7 @@ fn compute_inner(
             if let Err(refusal) = drivers.refuse(repo, &paths)?
                 && !skip.contains(&refusal.reason)
             {
-                return Ok(Err(refusal));
+                return Ok(Some(Err(refusal)));
             }
         }
         // the bases are merged into one virtual base first: when that conflicts, Git and libgit2 each pick their own text
@@ -1821,7 +1898,7 @@ fn compute_inner(
             options.find_renames(settings.renames).rename_threshold(50);
             let inner = repo.merge_commits(&a, &b, Some(&options))?;
             if inner.has_conflicts() && !skip.contains(&"criss-cross: bases conflict") {
-                return Ok(refuse("criss-cross: bases conflict", "the merge bases conflict with each other"));
+                return Ok(Some(refuse("criss-cross: bases conflict", "the merge bases conflict with each other")));
             }
         }
     }
@@ -1841,19 +1918,20 @@ fn compute_inner(
         && let Err(refusal) = refuse_merge_attributes(repo, &refs, None)
         && !skip.contains(&refusal.reason)
     {
-        return Ok(Err(refusal));
+        return Ok(Some(Err(refusal)));
     }
     if bases.len() > 1
         && let Err(refusal) = refuse_case_collisions(repo, &refs)
         && !skip.contains(&refusal.reason)
     {
-        return Ok(Err(refusal));
+        return Ok(Some(Err(refusal)));
     }
     if bases.len() == 1 {
         // The two sides first: the checks of case and submodules read only what changed from them. A side that cannot
         // be read is refused as before, after the checks that came first then (they read every folder).
-        let sides = side(repo, &base_tree, &our_tree, settings.renames)
-            .and_then(|mine| Ok((mine, side(repo, &base_tree, &their_tree, settings.renames)?)));
+        // (two names that differ only in capitals are refused also when one side alone brings them: every folder is read)
+        let ignorecase = repo.config().and_then(|config| config.get_bool("core.ignorecase")).unwrap_or(false);
+        let sides = both_sides(repo, [&base_tree, &our_tree, &their_tree], settings.renames, whole && !ignorecase);
         let (mine, theirs_side) = match sides {
             Ok(sides) => sides,
             Err(error) => {
@@ -1863,10 +1941,10 @@ fn compute_inner(
                     if let Err(refusal) = check
                         && !skip.contains(&refusal.reason)
                     {
-                        return Ok(Err(refusal));
+                        return Ok(Some(Err(refusal)));
                     }
                 }
-                return Ok(refuse("many changes", error.to_string()));
+                return Ok(Some(refuse("many changes", error.to_string())));
             }
         };
         for check in [
@@ -1876,7 +1954,7 @@ fn compute_inner(
             if let Err(refusal) = check
                 && !skip.contains(&refusal.reason)
             {
-                return Ok(Err(refusal));
+                return Ok(Some(Err(refusal)));
             }
         }
         auto_merged = edited_on_both_sides(&mine, &theirs_side).into_iter().collect();
@@ -1885,45 +1963,45 @@ fn compute_inner(
         if let Err(refusal) = refuse_merge_attributes(repo, &refs, Some((&mine, &theirs_side)))
             && !skip.contains(&refusal.reason)
         {
-            return Ok(Err(refusal));
+            return Ok(Some(Err(refusal)));
         }
         if !drivers.none()
             && let Err(refusal) = drivers.refuse(repo, &merged_by_content(&mine, &theirs_side))?
             && !skip.contains(&refusal.reason)
         {
-            return Ok(Err(refusal));
+            return Ok(Some(Err(refusal)));
         }
         if let Some((limit, reason)) = settings.rename_limit
             && !(within_rename_limit(&mine, limit) && within_rename_limit(&theirs_side, limit))
             && !skip.contains(&reason)
         {
-            return Ok(refuse(reason, format!("more files changed than {limit}, the limit of rename detection")));
+            return Ok(Some(refuse(reason, format!("more files changed than {limit}, the limit of rename detection"))));
         }
         if settings.renormalize
             && let Err(refusal) = refuse_renormalized_changes(repo, &refs, &mine, &theirs_side)
             && !skip.contains(&refusal.reason)
         {
-            return Ok(Err(refusal));
+            return Ok(Some(Err(refusal)));
         }
         match refuse_known_differences(repo, &mine, &theirs_side, skip) {
             Ok(found) => lifted = found,
-            Err(refusal) => return Ok(Err(refusal)),
+            Err(refusal) => return Ok(Some(Err(refusal))),
         }
         if settings.renames && settings.directory_renames {
             if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &mine, &our_tree, &theirs_side, skip) {
-                return Ok(Err(refusal));
+                return Ok(Some(Err(refusal)));
             }
             if let Err(refusal) = refuse_directory_renames(repo, &base_tree, &theirs_side, &their_tree, &mine, skip) {
-                return Ok(Err(refusal));
+                return Ok(Some(Err(refusal)));
             }
         }
         single = Some((mine, theirs_side));
     } else {
         if settings.renormalize && !skip.contains(&"settings: merge.renormalize") {
-            return Ok(refuse(
+            return Ok(Some(refuse(
                 "settings: merge.renormalize",
                 "merge.renormalize is on and the merge bases are several",
-            ));
+            )));
         }
         // with several bases the base trees of the merge are virtual; the checks above are made against the first
         // base only, which is not enough to speak for the merge: refuse what moves
@@ -1937,19 +2015,19 @@ fn compute_inner(
                             && side.modified.values().all(|(old, new)| old == new) => {}
                     Ok(_) if skip.contains(&"criss-cross: moves") => {}
                     Ok(_) => {
-                        return Ok(refuse(
+                        return Ok(Some(refuse(
                             "criss-cross: moves",
                             "the merge bases are several and a file was renamed, changed kind or changed mode",
-                        ));
+                        )));
                     }
-                    Err(error) => return Ok(refuse("many changes", error.to_string())),
+                    Err(error) => return Ok(Some(refuse("many changes", error.to_string()))),
                 }
             }
         }
         if let Err(refusal) = refuse_submodule_changes(&base_tree, &our_tree, &their_tree)
             && !skip.contains(&refusal.reason)
         {
-            return Ok(Err(refusal));
+            return Ok(Some(Err(refusal)));
         }
     }
 
@@ -1967,7 +2045,7 @@ fn compute_inner(
             entries.sort();
             let mut conflicts: Vec<Vec<u8>> = entries.iter().filter(|e| e.stage != 0).map(|e| e.path.clone()).collect();
             conflicts.dedup();
-            return Ok(Ok(Computed {
+            return Ok(Some(Ok(Computed {
                 index: None,
                 bases,
                 entries,
@@ -1977,8 +2055,13 @@ fn compute_inner(
                 relocated: false,
                 from_changes: true,
                 algorithm: settings.algorithm,
-            }));
+            })));
         }
+    }
+    if let Some((mine, theirs_side)) = &single
+        && !(mine.whole.is_empty() && theirs_side.whole.is_empty())
+    {
+        return Ok(None);
     }
     let mut options = settings.algorithm.merge_options();
     options.find_renames(detect_renames).rename_threshold(50);
@@ -1991,16 +2074,16 @@ fn compute_inner(
         && (index.has_conflicts() || lifted.iter().any(|l| l.2))
         && !relocate_conflicts(&mut index, &lifted)
     {
-        return Ok(refuse(
+        return Ok(Some(refuse(
             "rename meets change: source edited, conflicting",
             "a file was moved on one side and edited on the other, and the result is laid out in a way that is not reproduced",
-        ));
+        )));
     }
     let entries = entries_of(&index);
     let mut conflicts: Vec<Vec<u8>> = entries.iter().filter(|e| e.stage != 0).map(|e| e.path.clone()).collect();
     conflicts.dedup();
     let relocated = !lifted.is_empty();
-    Ok(Ok(Computed {
+    Ok(Some(Ok(Computed {
         index: Some(index),
         bases,
         entries,
@@ -2010,7 +2093,7 @@ fn compute_inner(
         relocated,
         from_changes: false,
         algorithm: settings.algorithm,
-    }))
+    })))
 }
 
 #[cfg(test)]

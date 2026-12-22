@@ -238,7 +238,20 @@ pub(super) fn land(
 ) -> Result<Landed> {
     let from = repo.find_tree(head_tree).map_err(|e| super::fatal(&e))?;
     let to = repo.find_tree(worked).map_err(|e| super::fatal(&e))?;
-    let changes: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &to, operation)?;
+    // The merge takes a folder only one side changed without reading it, so this may be the first look into it: one that
+    // cannot be read is a refusal by name, which leaves no trace of the operation
+    let changes: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &to, operation).map_err(|error| {
+        if error.downcast_ref::<crate::Unsupported>().is_some() {
+            return error;
+        }
+        unsupported_error(
+            operation.to_string(),
+            format!(
+                "a folder of the result cannot be read ({}); nothing was changed",
+                error.to_string().trim_start_matches("fatal: ")
+            ),
+        )
+    })?;
     drop((from, to));
     land_changes(git, location, repo, &changes, &[], stages, auto_merge, operation, wording, progress, cancel)
 }

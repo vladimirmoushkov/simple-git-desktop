@@ -17,6 +17,7 @@
 ### Changed
 
 - Merge, cherry-pick and stash apply with the built-in engine, where `core.ignorecase` is on (the default on Windows and macOS): two names that differ only in capitals stop the merge only when one of them is a path either side changed, or a folder of one. A clash that both sides left as it was is merged, as Git merges it (it was refused).
+- Merge, cherry-pick and stash apply with the built-in engine take a folder that only one side changed without reading it, as Git does. Similar files or many moved files inside such a folder no longer stop the merge.
 - Merge, cherry-pick and stash apply with the built-in engine, when no file was moved, keep old file modes (100664) and empty folders in the folders the merge does not touch, as Git does (they were rewritten).
 
 ### Fixed

@@ -9,7 +9,9 @@
 //! - when the engine refuses, the reason is counted (and whether Git merged cleanly or conflicted).
 //!
 //! `SGD_GEN_PROFILE=gentle` makes smaller histories (one or two commits of one or two changes per side), closer to
-//! what a person merges. The seed is printed and set with `SGD_GEN_SEED`; `SGD_GEN_ROUNDS` sets the number of rounds, `SGD_GEN_THREADS` the
+//! what a person merges. `SGD_GEN_PROFILE=onesided` gives each side folders of its own (`p/`, `q/`) and makes most of its
+//! changes there, with similar files, moves in and out of them and small rename limits: the folders the merge takes by
+//! their id. The seed is printed and set with `SGD_GEN_SEED`; `SGD_GEN_ROUNDS` sets the number of rounds, `SGD_GEN_THREADS` the
 //! threads, `SGD_GEN_ONLY=<round>` runs one round again with its description. `SGD_GEN_EXPECT_FAILURES=1` makes the
 //! test pass when it finds violations.
 //!
@@ -175,6 +177,72 @@ fn base_tree(rng: &mut Rng) -> Tree {
         tree.insert("a.txt".into(), Node::Blob { bytes: text(rng, 6), exec: false });
     }
     tree
+}
+
+/// The folders one side has for itself in the profile `onesided`, ours and theirs: with a file of the same text in it, a
+/// folder below it, and one beside it.
+const OWN: [&[&str]; 2] = [
+    &["p/a.txt", "p/b.txt", "p/s/c.txt", "p/s/d.txt", "p/z.txt"],
+    &["q/a.txt", "q/b.txt", "q/t/c.txt", "q/t/d.txt", "q/z.txt"],
+];
+
+/// Adds both sides' own folders to the base of the profile `onesided`.
+fn own_folders(rng: &mut Rng, tree: &mut Tree) {
+    let same = text(rng, 8);
+    for path in OWN.concat() {
+        if rng.percent(80) {
+            let bytes = if rng.percent(25) { same.clone() } else { text(rng, 8) };
+            tree.insert(path.to_string(), Node::Blob { bytes, exec: false });
+        }
+    }
+}
+
+/// One change of a side in its own folder, or (a fifth of them) a move or a copy between it and the rest of the tree.
+fn mutate_own(rng: &mut Rng, tree: &mut Tree, side: usize, log: &mut Vec<String>) {
+    let own = &OWN[side][0][..2];
+    let (inside, outside): (Vec<String>, Vec<String>) = tree.keys().cloned().partition(|path| path.starts_with(own));
+    let across = rng.percent(20);
+    let (from, to) = match (across, rng.percent(50)) {
+        (true, true) => (&outside, OWN[side]),
+        (true, false) => (&inside, POOL),
+        (false, _) => (&inside, OWN[side]),
+    };
+    if from.is_empty() {
+        return;
+    }
+    let (key, target) = (rng.pick(from).clone(), rng.pick(to).to_string());
+    let node = tree.get(&key).cloned().unwrap();
+    let edited = |rng: &mut Rng, node: Node| match node {
+        Node::Blob { bytes, exec } if !bytes.contains(&0) => Node::Blob { bytes: edit_text(rng, &bytes), exec },
+        other => other,
+    };
+    match if across { 4 + rng.below(4) } else { rng.below(9) } {
+        0..=2 => {
+            let node = edited(rng, node);
+            tree.insert(key.clone(), node);
+            log.push(format!("edit {key}"));
+        }
+        3 => {
+            tree.remove(&key);
+            log.push(format!("delete {key}"));
+        }
+        4..=6 => {
+            tree.remove(&key);
+            if fits(tree, &target) {
+                let node = if rng.percent(40) { edited(rng, node) } else { node };
+                tree.insert(target.clone(), node);
+                log.push(format!("rename {key} -> {target}"));
+            } else {
+                tree.insert(key, node);
+            }
+        }
+        _ => {
+            if fits(tree, &target) {
+                tree.insert(target.clone(), node);
+                log.push(format!("copy {key} -> {target}"));
+            }
+        }
+    }
 }
 
 /// One random change of one side, described in `log`.
@@ -449,7 +517,7 @@ fn bump(totals: &mut Totals, key: impl Into<String>) {
     *totals.counts.entry(key.into()).or_default() += 1;
 }
 
-fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) {
+fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>, Vec<String>) {
     // returns (count keys, violations)
     let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(number as u64));
     let sandbox = Sandbox::new(&format!("mg{number}"));
@@ -473,10 +541,20 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
         }
     }
 
-    let base = base_tree(&mut rng);
+    let own = profile == "onesided";
+    if own && rng.percent(15) {
+        let (key, value) = (*rng.pick(&["merge.renameLimit", "diff.renameLimit"]), *rng.pick(&["1", "2"]));
+        git_ok(&dir, &["config", key, value]);
+        description.push(format!("config {key}={value}"));
+    }
+
+    let mut base = base_tree(&mut rng);
+    if own {
+        own_folders(&mut rng, &mut base);
+    }
     let mut specs = vec![Spec { tree: base.clone(), parents: vec![] }];
     let unrelated = rng.percent(2);
-    let gentle = std::env::var("SGD_GEN_PROFILE").is_ok_and(|v| v == "gentle");
+    let gentle = profile == "gentle";
     let criss_cross = !unrelated && rng.percent(if gentle { 3 } else { 10 });
     let mut side_tip = [0usize, 0usize];
     let mut trees = [base.clone(), base.clone()];
@@ -497,7 +575,11 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
             let mut log = Vec::new();
             let changes = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
             for _ in 0..changes {
-                mutate(&mut rng, &mut trees[side], &mut log);
+                if own && rng.percent(75) {
+                    mutate_own(&mut rng, &mut trees[side], side, &mut log);
+                } else {
+                    mutate(&mut rng, &mut trees[side], &mut log);
+                }
             }
             side_logs[side].extend(log);
             specs.push(Spec { tree: trees[side].clone(), parents: vec![parent] });
@@ -1045,11 +1127,21 @@ fn tree_entries(dir: &Path, tree: &str, skip: &BTreeSet<String>) -> Vec<(String,
 
 #[test]
 fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated(&std::env::var("SGD_GEN_PROFILE").unwrap_or_default());
+}
+
+/// The same with folders only one side changed, which the merge does not read.
+#[test]
+fn a_merge_with_folders_of_one_side_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated("onesided");
+}
+
+fn compare_generated(profile: &str) {
     let seed: u64 = std::env::var("SGD_GEN_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(20_261_217);
     let rounds: usize = std::env::var("SGD_GEN_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
     let threads: usize = std::env::var("SGD_GEN_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
     let only: Option<usize> = std::env::var("SGD_GEN_ONLY").ok().and_then(|s| s.parse().ok());
-    println!("seed {seed}, rounds {rounds}, threads {threads}");
+    println!("seed {seed}, rounds {rounds}, threads {threads}, profile {profile:?}");
     // libgit2 reads no configuration of the person running the test
     {
         let home = environment().home.clone();
@@ -1072,7 +1164,7 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
                 loop {
                     let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&number) = numbers.get(at) else { break };
-                    let (keys, violations) = round(seed, number, only.is_some());
+                    let (keys, violations) = round(seed, number, only.is_some(), profile);
                     let mut totals = totals.lock().unwrap();
                     totals.rounds += 1;
                     for key in keys {
@@ -1091,11 +1183,11 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
         println!("VIOLATION {violation}");
     }
     evidence(
-        &format!("generated merge seed {seed}"),
+        &format!("generated merge {profile} seed {seed}"),
         format!("rounds {}; violations {}", totals.rounds, totals.violations.len()),
     );
     for (key, count) in &totals.counts {
-        evidence(&format!("generated merge seed {seed}: {key}"), format!("{count}"));
+        evidence(&format!("generated merge {profile} seed {seed}: {key}"), format!("{count}"));
     }
     if std::env::var("SGD_GEN_EXPECT_FAILURES").is_ok() {
         assert!(!totals.violations.is_empty(), "the generator was expected to find violations");

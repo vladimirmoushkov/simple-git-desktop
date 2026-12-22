@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- A stash can be applied and popped with the built-in engine in a repository that has submodules, as Git does it: the submodule's folder is never touched, and a commit the stash has staged for it is staged again. Every such stash was refused, the one of "Stash and cherry-pick" too.
 - Merge, cherry-pick and stash apply with the built-in engine compare the contents of a file as Git does: with the histogram diff, or the one `diff.algorithm` names. Near repeated lines a conflict was laid out differently, was missing or was there without need, and a merge without a conflict could have another text than Git's.
 - A cherry-pick, its Skip and its Abort name the files they could not remove or write and left as they are, in the notice where a merge and a switch do. Only a merge and a switch did.
 - The conflict markers of an empty file keep their labels (`<<<<<<< HEAD`) with the built-in engine.

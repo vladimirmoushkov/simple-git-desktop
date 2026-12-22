@@ -7,8 +7,8 @@
 //! from the text (`a11y::text_id`), so put each field in its own id scope when two could carry the same text.
 
 use gpui::{
-    AnyElement, App, Div, Entity, Hsla, IntoElement, ParentElement as _, ScrollHandle, SharedString, Styled as _,
-    Window, div, prelude::*, px,
+    AnyElement, App, Bounds, Div, Entity, Hsla, IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    Styled as _, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 
 use super::a11y::AccessibleExt as _;
@@ -122,8 +122,26 @@ pub fn text_field(input: &Entity<TextInput>, mono: bool, window: &Window, cx: &A
         .child(input.clone())
 }
 
-/// A thin overlay scroll thumb for a scrolling `div` (not draggable); `None` while the content fits.
+/// A thin overlay scroll thumb for a scrolling `div` (not draggable); nothing while the content fits. Put it beside
+/// the scrolling element, after it: it is measured when it is painted, so it shows the content of this frame (read
+/// while the view renders, the handle still holds the last frame's layout - another dialog's, with its scrollbar).
 pub fn scroll_thumb(handle: &ScrollHandle, palette: &Palette) -> Option<AnyElement> {
+    let handle = handle.clone();
+    let color: Hsla = palette.scroll_thumb;
+    let thumb = canvas(
+        |_, _, _| {},
+        move |area, (), window, _| {
+            if let Some((top, height)) = thumb_span(&handle) {
+                let origin = point(area.right() - px(4.), area.top() + top);
+                window.paint_quad(fill(Bounds::new(origin, size(px(2.), height)), color).corner_radii(px(1.)));
+            }
+        },
+    );
+    Some(thumb.absolute().top_0().left_0().size_full().into_any_element())
+}
+
+/// The thumb's top and height in the viewport; `None` while the content fits.
+fn thumb_span(handle: &ScrollHandle) -> Option<(Pixels, Pixels)> {
     let max = handle.max_offset().y;
     let viewport = handle.bounds().size.height;
     if max <= px(1.) || viewport <= px(0.) {
@@ -132,7 +150,5 @@ pub fn scroll_thumb(handle: &ScrollHandle, palette: &Palette) -> Option<AnyEleme
     let content = viewport + max;
     let thumb = (viewport * (viewport / content)).max(px(28.));
     let travel = (viewport - thumb).max(px(0.));
-    let top = travel * ((-handle.offset().y) / max).clamp(0., 1.);
-    let color: Hsla = palette.scroll_thumb;
-    Some(div().absolute().right(px(2.)).top(top).w(px(2.)).h(thumb).rounded(px(1.)).bg(color).into_any_element())
+    Some((travel * ((-handle.offset().y) / max).clamp(0., 1.), thumb))
 }

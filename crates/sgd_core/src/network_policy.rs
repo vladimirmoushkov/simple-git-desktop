@@ -11,7 +11,8 @@
 pub(crate) mod proxy;
 
 use crate::Git;
-use crate::config_value::{self, Setting, Unusable, Why};
+use crate::config_value::{self, Choose, Setting, Unusable, Why};
+use crate::native_write::hooks::configured_folder;
 use crate::network_error::refused;
 use crate::other_repository::NotOpened;
 use crate::process::git_error;
@@ -35,7 +36,7 @@ fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
 /// The values of `http.<key>` that Git takes for `url`, in order: of the plain `http.<key>` and the `http.<url>.<key>` that
 /// fit it, each one that fits at least as closely as those before it. The last one counts.
 fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> {
-    Ok(proxy::fitting(config_value::settings(config, "http", key)?, url))
+    Ok(proxy::fitting(config_value::settings(config, "http", key).refused()?, url))
 }
 
 /// Whether `name` (lower case, as libgit2 reports it) is a setting the engine reads as text: Git refuses such a setting
@@ -66,7 +67,7 @@ pub(crate) fn check_values_present(config: &Config) -> Result<()> {
         }
         let name = String::from_utf8_lossy(entry.name_bytes()).to_ascii_lowercase();
         if needs_a_value(&name) {
-            return Err(Unusable { setting: config_value::shown(entry.name_bytes()), why: Why::NoValue }.into());
+            return Err(Unusable { setting: config_value::shown(entry.name_bytes()), why: Why::NoValue }.refused());
         }
     }
     Ok(())
@@ -106,9 +107,10 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
     }
     let name = protocol_name(url);
     let specific = format!("protocol.{name}.allow");
-    let mut configured = config_value::text(config, &specific)?.map(|value| (specific.clone(), value));
+    let mut configured = config_value::text(config, &specific).refused()?.map(|value| (specific.clone(), value));
     if configured.is_none() {
-        configured = config_value::text(config, "protocol.allow")?.map(|value| ("protocol.allow".to_string(), value));
+        configured =
+            config_value::text(config, "protocol.allow").refused()?.map(|value| ("protocol.allow".to_string(), value));
     }
     let (setting, value) = match configured {
         Some((setting, value)) => (setting, value.to_ascii_lowercase()),
@@ -152,7 +154,7 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
 /// `GIT_PROTOCOL_FROM_USER`, a boolean that is true when it is not set. Another word is an error, as in Git.
 fn by_the_user(git: &Git) -> Result<bool> {
     const NAME: &str = "GIT_PROTOCOL_FROM_USER";
-    let Some(value) = config_value::variable(git, NAME)? else { return Ok(true) };
+    let Some(value) = config_value::variable(git, NAME).refused()? else { return Ok(true) };
     config_value::boolean(&value)
         .ok_or_else(|| refused(NAME, format!("fatal: bad boolean environment value '{value}' for '{NAME}'")))
 }
@@ -161,7 +163,10 @@ fn by_the_user(git: &Git) -> Result<bool> {
 pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: bool) -> Result<()> {
     // (both are read, so a word Git does not know is an error in either)
     let (all, of_a_fetch) = if fetching {
-        (config_value::flag(config, "transfer.fsckObjects")?, config_value::flag(config, "fetch.fsckObjects")?)
+        (
+            config_value::flag(config, "transfer.fsckObjects").refused()?,
+            config_value::flag(config, "fetch.fsckObjects").refused()?,
+        )
     } else {
         (None, None)
     };
@@ -176,14 +181,14 @@ pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: boo
         ));
     }
     if push {
-        if config_value::flag(config, "push.followTags")? == Some(true) {
+        if config_value::flag(config, "push.followTags").refused()? == Some(true) {
             return Err(refused(
                 "push.followTags",
                 "This repository sets push.followTags, which sends the annotated tags that point into what is pushed. \
                  Simple Git Desktop does not do that yet. Turn it off, or push the tags by name.",
             ));
         }
-        if let Some(value) = config_value::text(config, "push.recurseSubmodules")?
+        if let Some(value) = config_value::text(config, "push.recurseSubmodules").refused()?
             && config_value::boolean(&value) != Some(false)
         {
             if !matches!(value.as_str(), "check" | "on-demand" | "only") {
@@ -255,7 +260,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
     if is_http(url) {
         let mut verify = true;
         for found in http_settings(config, url, "sslVerify")? {
-            verify = found.flag()?;
+            verify = found.flag().refused()?;
         }
         if !verify {
             return Err(refused(
@@ -273,7 +278,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         }
         for key in ["sslCert", "sslKey"] {
             if let Some(found) = http_settings(config, url, key)?.pop() {
-                found.text()?;
+                found.text().refused()?;
                 return Err(refused(
                     format!("http.{key}"),
                     format!(
@@ -284,7 +289,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
             }
         }
         let protected = http_settings(config, url, "sslCertPasswordProtected")?.pop().map(|found| found.flag());
-        if protected.transpose()? == Some(true) {
+        if protected.transpose().refused()? == Some(true) {
             return Err(refused(
                 "http.sslCertPasswordProtected",
                 "This repository uses a password-protected client certificate (http.sslCertPasswordProtected). \
@@ -302,7 +307,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         let mut authority = None;
         for (key, name) in [("sslCAInfo", "GIT_SSL_CAINFO"), ("sslCAPath", "GIT_SSL_CAPATH")] {
             let set = match http_settings(config, url, key)?.pop() {
-                Some(found) => (!found.text()?.is_empty()).then(|| format!("http.{key}")),
+                Some(found) => (!found.text().refused()?.is_empty()).then(|| format!("http.{key}")),
                 None => None,
             };
             let set = set.or_else(|| env_set(git, name).then(|| name.to_string()));
@@ -324,16 +329,16 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         // (an empty one empties the list before it)
         let mut headers: Vec<Setting> = Vec::new();
         for found in http_settings(config, url, "extraHeader")? {
-            match found.bytes()? {
+            match found.bytes().refused()? {
                 b"" => headers.clear(),
                 _ => headers.push(found),
             }
         }
         settings.extra_headers =
-            headers.iter().map(|found| found.text().map(String::from)).collect::<config_value::Read<_>>()?;
+            headers.iter().map(|found| found.text().map(String::from)).collect::<config_value::Read<_>>().refused()?;
     }
     if is_ssh(url) {
-        if let Some(command) = config_value::text(config, "core.sshCommand")?
+        if let Some(command) = config_value::text(config, "core.sshCommand").refused()?
             && !command.trim().is_empty()
         {
             return Err(refused(
@@ -363,9 +368,10 @@ pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
         // file:///C:/dir -> C:/dir, file:///srv/x -> /srv/x, file://localhost/x
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
         let decoded = percent_decode(rest);
-        let trimmed =
-            decoded.strip_prefix('/').filter(|tail| tail.as_bytes().get(1) == Some(&b':')).unwrap_or(&decoded);
-        return Some(PathBuf::from(trimmed));
+        let path = decoded.strip_prefix(b"/").filter(|tail| tail.get(1) == Some(&b':')).unwrap_or(&decoded);
+        // (on Windows no file has a name that is not text: the path then shown does not exist)
+        let shown = || PathBuf::from(String::from_utf8_lossy(path).into_owned());
+        return Some(crate::paths::from_bytes(path).unwrap_or_else(shown));
     }
     if url.contains("://") || is_remote_helper(url) {
         return None;
@@ -381,7 +387,7 @@ pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url))
 }
 
-fn percent_decode(text: &str) -> String {
+fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -396,7 +402,7 @@ fn percent_decode(text: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 const SERVER_HOOKS: [&str; 8] = [
@@ -412,7 +418,7 @@ const SERVER_HOOKS: [&str; 8] = [
 
 /// A push into a local repository is made by libgit2 itself: no `receive-pack` runs, so no hook runs and no `receive.*`
 /// setting is read. Plain bare repositories are fine; anything that would have changed the outcome is refused.
-pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
+pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<()> {
     let name = path.display();
     let target = crate::other_repository::open(path).map_err(|error| match error {
         NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
@@ -442,15 +448,18 @@ pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
             ),
         ));
     }
-    if config_value::text(&config, "core.hooksPath")?.is_some_and(|value| !value.trim().is_empty()) {
-        return Err(refused(
-            "core.hooksPath",
-            format!(
-                "{name} sets core.hooksPath, so it may run hooks on a push. Simple Git Desktop does not run hooks."
-            ),
-        ));
-    }
-    let hooks = target.path().join("hooks");
+    // The hooks are in the folder that all worktrees share. (`path` is that of one worktree when the address names it.)
+    let hooks = configured_folder(git, &target)
+        .map_err(|reason| {
+            refused(
+                "core.hooksPath",
+                format!(
+                    "{name} sets core.hooksPath in a way that can't be followed ({reason}), so it is not known whether a \
+                     push runs a hook. Nothing was sent."
+                ),
+            )
+        })?
+        .unwrap_or_else(|| target.commondir().join("hooks"));
     let files: Vec<String> = match std::fs::read_dir(&hooks).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) {
         Ok(entries) => entries.iter().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -487,6 +496,11 @@ mod tests {
         assert_eq!(local_path("C:/srv/repo.git"), Some(PathBuf::from("C:/srv/repo.git")));
         assert_eq!(local_path("file:///C:/srv/repo.git"), Some(PathBuf::from("C:/srv/repo.git")));
         assert_eq!(local_path("file:///srv/repo%20x.git"), Some(PathBuf::from("/srv/repo x.git")));
+        #[cfg(unix)]
+        assert_eq!(
+            local_path("file:///srv/caf%E9.git"),
+            Some(PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/srv/caf\xe9.git")))
+        );
         assert_eq!(local_path("/srv/repo.git"), Some(PathBuf::from("/srv/repo.git")));
         assert_eq!(local_path("../repo.git"), Some(PathBuf::from("../repo.git")));
         assert_eq!(local_path("https://example.com/a.git"), None);

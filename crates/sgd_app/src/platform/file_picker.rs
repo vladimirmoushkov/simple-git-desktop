@@ -43,14 +43,17 @@ impl GpuiFilePicker {
         cx: &mut App,
     ) -> Task<anyhow::Result<Option<String>>> {
         cx.spawn(async move |_| {
-            let answer = receiver.await.map_err(|_| unavailable())??;
+            let answer = receiver.await.map_err(|_| unavailable())?.map_err(|error| error.context(UNAVAILABLE))?;
             Ok(answer.and_then(|paths| paths.into_iter().next()).map(|path| path.to_string_lossy().into_owned()))
         })
     }
 }
 
+/// What is said when the system cannot show a dialog (on Linux: no desktop portal). Its own words go to the log.
+const UNAVAILABLE: &str = "File dialogs are not available.";
+
 fn unavailable() -> anyhow::Error {
-    anyhow!("File dialogs are not available.")
+    anyhow!(UNAVAILABLE)
 }
 
 impl FilePicker for GpuiFilePicker {
@@ -84,7 +87,7 @@ impl FilePicker for GpuiFilePicker {
         let directory = Self::save_directory(start_directory, std::env::home_dir());
         let receiver = cx.prompt_for_new_path(&directory, suggested_name);
         cx.spawn(async move |_| {
-            let answer = receiver.await.map_err(|_| unavailable())??;
+            let answer = receiver.await.map_err(|_| unavailable())?.map_err(|error| error.context(UNAVAILABLE))?;
             Ok(answer.map(|path| path.to_string_lossy().into_owned()))
         })
     }
@@ -158,6 +161,8 @@ mod tests {
         let (sender, receiver) = oneshot::channel();
         sender.send(Err(anyhow!("No portal"))).ok();
         let task = cx.update(|cx| GpuiFilePicker::pick(receiver, cx));
-        assert_eq!(task.await.unwrap_err().to_string(), "No portal");
+        let error = task.await.unwrap_err();
+        assert_eq!(error.to_string(), "File dialogs are not available.");
+        assert_eq!(format!("{error:#}"), "File dialogs are not available.: No portal");
     }
 }

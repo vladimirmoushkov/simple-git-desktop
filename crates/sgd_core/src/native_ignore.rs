@@ -47,7 +47,7 @@ type Rules = Arc<Vec<Rule>>;
 /// below it (the top folder's first, this folder's last), each with the folder it belongs to.
 struct Folder {
     excluded: bool,
-    stack: Vec<(String, Rules)>,
+    stack: Vec<(Vec<u8>, Rules)>,
 }
 
 pub(crate) struct Ignore {
@@ -55,7 +55,7 @@ pub(crate) struct Ignore {
     fold: bool,
     info: Option<Rules>,
     global: Option<Rules>,
-    folders: Mutex<HashMap<String, Arc<Folder>>>,
+    folders: Mutex<HashMap<Vec<u8>, Arc<Folder>>>,
     /// A digest of the files outside the checkout that were read (`info/exclude`, `core.excludesFile`): an incremental
     /// status is valid only while it is the same.
     inputs: u64,
@@ -64,6 +64,11 @@ pub(crate) struct Ignore {
 /// One folder for the walk to list: whether only its tracked files are looked at, whether a junction lies on the way,
 /// and, for the first folders of a scoped walk, the names (folded with `core.ignorecase`) of the only entries listed.
 type WorkItem = (String, bool, bool, Option<Arc<HashSet<String>>>);
+
+/// The folder of a path with `/` between its parts; the top one is empty.
+fn parent_of(path: &[u8]) -> &[u8] {
+    &path[..path.iter().rposition(|byte| *byte == b'/').unwrap_or(0)]
+}
 
 impl Ignore {
     /// `xdg_ignore`: `<xdg>/git/ignore`, which Git reads only when `core.excludesFile` is not set.
@@ -101,8 +106,12 @@ impl Ignore {
     /// Whether Git ignores `path` (relative to the checkout, with `/`, no trailing slash); `is_dir` says it is a
     /// folder. Whether the path is tracked is not asked here.
     pub(crate) fn is_ignored(&self, path: &str, is_dir: bool) -> Result<bool, Decline> {
-        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        let folder = self.folder(parent)?;
+        self.is_ignored_bytes(path.as_bytes(), is_dir)
+    }
+
+    /// [`is_ignored`](Self::is_ignored) for a path that may not be text: Git matches the bytes.
+    fn is_ignored_bytes(&self, path: &[u8], is_dir: bool) -> Result<bool, Decline> {
+        let folder = self.folder(parent_of(path))?;
         if folder.excluded {
             return Ok(true);
         }
@@ -110,14 +119,14 @@ impl Ignore {
     }
 
     /// The folder `directory` (relative, `""` is the top one), read once.
-    fn folder(&self, directory: &str) -> Result<Arc<Folder>, Decline> {
+    fn folder(&self, directory: &[u8]) -> Result<Arc<Folder>, Decline> {
         if let Some(known) = self.folders.lock().expect("the folder table is not poisoned").get(directory) {
             return Ok(known.clone());
         }
         let built = if directory.is_empty() {
-            Folder { excluded: false, stack: self.own_file("")?.into_iter().collect() }
+            Folder { excluded: false, stack: self.own_file(b"")?.into_iter().collect() }
         } else {
-            let parent = self.folder(directory.rsplit_once('/').map_or("", |(parent, _)| parent))?;
+            let parent = self.folder(parent_of(directory))?;
             if parent.excluded || self.last_match(&parent.stack, directory, true).unwrap_or(false) {
                 Folder { excluded: true, stack: Vec::new() }
             } else {
@@ -127,29 +136,30 @@ impl Ignore {
             }
         };
         let built = Arc::new(built);
-        self.folders.lock().expect("the folder table is not poisoned").insert(directory.to_string(), built.clone());
+        self.folders.lock().expect("the folder table is not poisoned").insert(directory.to_vec(), built.clone());
         Ok(built)
     }
 
     /// The `.gitignore` of a folder, when it has one with a line in it.
-    fn own_file(&self, directory: &str) -> Result<Option<(String, Rules)>, Decline> {
+    fn own_file(&self, directory: &[u8]) -> Result<Option<(Vec<u8>, Rules)>, Decline> {
         let file = if directory.is_empty() {
             self.worktree.join(".gitignore")
         } else {
-            self.worktree.join(directory).join(".gitignore")
+            let folder = crate::paths::from_bytes(directory)
+                .ok_or_else(|| Decline::new("a folder has a name that is not text"))?;
+            self.worktree.join(folder).join(".gitignore")
         };
         let Some(bytes) = read_file(&file, true)? else { return Ok(None) };
         let rules = parse(&bytes);
-        Ok((!rules.is_empty()).then(|| (directory.to_string(), Arc::new(rules))))
+        Ok((!rules.is_empty()).then(|| (directory.to_vec(), Arc::new(rules))))
     }
 
     /// `last_matching_pattern_from_lists`: Some(true) when the last matching line excludes, Some(false) when it is a
     /// `!` line, None when no line matches.
-    fn last_match(&self, stack: &[(String, Rules)], path: &str, is_dir: bool) -> Option<bool> {
-        let bytes = path.as_bytes();
+    fn last_match(&self, stack: &[(Vec<u8>, Rules)], bytes: &[u8], is_dir: bool) -> Option<bool> {
         let basename = &bytes[bytes.iter().rposition(|c| *c == b'/').map_or(0, |at| at + 1)..];
         for (base, rules) in stack.iter().rev() {
-            if let Some(answer) = self.in_rules(rules, bytes, basename, base.as_bytes(), is_dir) {
+            if let Some(answer) = self.in_rules(rules, bytes, basename, base, is_dir) {
                 return Some(answer);
             }
         }
@@ -675,6 +685,23 @@ impl Git {
         let tracked = Tracked::new(setup.index.as_deref(), setup.fold);
         paths.iter().map(|path| setup.answer(path, &tracked)).collect()
     }
+
+    /// [`paths_ignored`](Self::paths_ignored) for paths that may not be text: Git matches the bytes. (The index of this
+    /// engine has such a name as it is shown, so where one looks like the path it cannot be told.)
+    pub(crate) fn paths_ignored_bytes(&self, location: &RepositoryLocation, paths: &[Vec<u8>]) -> Vec<IgnoreAnswer> {
+        let setup = match IgnoreSetup::new(self, location) {
+            Ok(setup) => setup,
+            Err(decline) => return vec![IgnoreAnswer::CannotTell(decline.to_string()); paths.len()],
+        };
+        let tracked = Tracked::new(setup.index.as_deref(), setup.fold);
+        paths
+            .iter()
+            .map(|path| match std::str::from_utf8(path) {
+                Ok(path) => setup.answer(path, &tracked),
+                Err(_) => setup.answer_bytes(path, &tracked),
+            })
+            .collect()
+    }
 }
 
 struct IgnoreSetup {
@@ -706,6 +733,20 @@ impl IgnoreSetup {
         };
         let fold = config.get_bool("core.ignorecase").unwrap_or(false);
         Ok(IgnoreSetup { worktree: worktree.clone(), ignore, index, fold })
+    }
+
+    /// The answer for a path that is not text, with a `/` at the end for a folder.
+    fn answer_bytes(&self, path: &[u8], tracked: &Tracked<'_>) -> IgnoreAnswer {
+        let (bare, is_dir) = path.strip_suffix(b"/").map_or((path, false), |folder| (folder, true));
+        let shown = String::from_utf8_lossy(bare);
+        if tracked.has_file(&shown) || tracked.is_gitlink(&shown) {
+            return IgnoreAnswer::CannotTell(format!("{shown} is not UTF-8 text, and the index has a name like it"));
+        }
+        match self.ignore.is_ignored_bytes(bare, is_dir) {
+            Ok(true) => IgnoreAnswer::Ignored,
+            Ok(false) => IgnoreAnswer::NotIgnored,
+            Err(decline) => IgnoreAnswer::CannotTell(decline.to_string()),
+        }
     }
 
     fn answer(&self, path: &str, tracked: &Tracked<'_>) -> IgnoreAnswer {

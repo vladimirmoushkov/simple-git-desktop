@@ -49,7 +49,9 @@ use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
-use crate::ref_store::{Batch, Pseudo, StagedLog, ensure_log, files, log_file, remove_log, remove_pseudo, update};
+use crate::ref_store::{
+    Batch, Pseudo, StagedLog, files, log_file, log_identity, remove_log, remove_pseudo, stash_log, update,
+};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -124,9 +126,9 @@ pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
     }
     let Ok(who) = committer(git, repo) else { return Vec::new() };
     let current = repo.find_reference("refs/stash").ok().and_then(|r| r.target());
-    // `git stash store` makes the log even where the setting would not
-    ensure_log(repo.path(), "refs/stash");
-    if update(repo, &Batch::new("store the autostash", &who, "autostash").set("refs/stash", id, current)).is_err() {
+    // as `git stash store`: with a log line whatever `core.logAllRefUpdates` says, and shared by all worktrees
+    let Ok(who) = git2::Signature::now(&who.name, &who.email) else { return Vec::new() };
+    if stash_log::store_entry(repo.commondir(), current, id, &log_identity(&who), "autostash").is_err() {
         return Vec::new();
     }
     let _ = std::fs::remove_file(&file);

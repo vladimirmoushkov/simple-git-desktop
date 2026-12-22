@@ -5,6 +5,8 @@
 use crate::cancel::Cancel;
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::object_id::{Format, zero_beside};
+use crate::ref_store::refs::Deletion;
+use crate::ref_store::remove_log;
 use anyhow::Result;
 use git2::{Oid, Repository, Signature};
 use std::collections::HashSet;
@@ -454,18 +456,20 @@ pub(crate) fn apply(
             }
         }
     }
-    let (delete_by_file, delete_by_libgit2): (Vec<&String>, Vec<&String>) = deletes.iter().partition(|name| {
+    let (packed_only, loose): (Vec<String>, Vec<String>) = deletes.iter().cloned().partition(|name| {
         packed::is_not_a_file_name(name) || (confusable(name) && packed::loose_file(&common, name) != Some(true))
     });
-    let mut transaction = repo.transaction().map_err(lock_error)?;
-    for name in &delete_by_libgit2 {
-        transaction.lock_ref(name).map_err(lock_error)?;
+    let signature =
+        committer(repo).map_err(|error| crate::process::git_error(format!("fatal: {}", error.message()), 128))?;
+    let mut deletion = lock_pruned(repo, &loose, &packed_only)?;
+    if partial && let Some(deletion) = deletion.take() {
+        // a plain fetch prunes first, a transaction of its own: an old name that is in the way of a new one is gone
+        finish_pruned(repo, deletion)?;
     }
+    let mut transaction = repo.transaction().map_err(lock_error)?;
     for update in &by_libgit2 {
         transaction.lock_ref(&update.local).map_err(lock_error)?;
     }
-    let signature =
-        committer(repo).map_err(|error| crate::process::git_error(format!("fatal: {}", error.message()), 128))?;
     // Decided under the locks: what each reference is now.
     let mut refused = Vec::new();
     let mut writes = Vec::new();
@@ -493,9 +497,6 @@ pub(crate) fn apply(
         rejected_error = Some(rejected(&refused));
     }
     let rejected = rejected_error;
-    for name in &delete_by_libgit2 {
-        transaction.remove(name).map_err(lock_error)?;
-    }
     let mut file_sets: Vec<(String, Oid)> = Vec::new();
     for (update, change) in &writes {
         if by_file.contains(update) {
@@ -506,33 +507,59 @@ pub(crate) fn apply(
         transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
     }
     transaction.commit().map_err(lock_error)?;
-    let file_removes: Vec<String> = delete_by_file.iter().map(|name| (*name).clone()).collect();
-    if let Err(error) = packed::update(repo, &file_sets, &file_removes) {
-        // libgit2's transaction is committed already: say what is done and what is not, so the next fetch is understood
-        let done: Vec<&str> = writes
-            .iter()
-            .filter(|(update, _)| !by_file.contains(update))
-            .map(|(update, _)| update.local.as_str())
-            .chain(delete_by_libgit2.iter().map(|name| name.as_str()))
-            .collect();
-        let left: Vec<&str> =
-            file_sets.iter().map(|(name, _)| name.as_str()).chain(file_removes.iter().map(String::as_str)).collect();
-        let list = |names: &[&str]| match names.len() {
-            0 => "none".to_string(),
-            1..=8 => names.join(", "),
-            count => format!("{}, and {} more", names[..8].join(", "), count - 8),
-        };
+    // libgit2's transaction is committed already: what fails now says what is done and what is not, so that the next fetch is
+    // understood
+    let list = |names: &[&str]| match names.len() {
+        0 => "none".to_string(),
+        1..=8 => names.join(", "),
+        count => format!("{}, and {} more", names[..8].join(", "), count - 8),
+    };
+    let written = || -> String {
+        let done = writes.iter().filter(|(update, _)| !by_file.contains(update));
+        list(&done.map(|(update, _)| update.local.as_str()).collect::<Vec<_>>())
+    };
+    if let Some(deletion) = deletion
+        && let Err(error) = finish_pruned(repo, deletion)
+    {
+        return Err(crate::process::git_error(
+            format!(
+                "{error:#}\nThe references already written: {}.\nThe references to prune, which may still be there: {}.\nFetch \
+                 again to finish.",
+                written(),
+                list(&deletes.iter().map(String::as_str).collect::<Vec<_>>())
+            ),
+            1,
+        ));
+    }
+    if let Err(error) = packed::update(repo, &file_sets) {
         return Err(crate::process::git_error(
             format!(
                 "{error:#}\nThe references already written: {}.\nThe references not written (their names cannot be files on this \
                  system, so they are kept in packed-refs): {}.\nFetch again to finish.",
-                list(&done),
-                list(&left)
+                written(),
+                list(&file_sets.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())
             ),
             1,
         ));
     }
     Ok(Applied { unkept, rejected })
+}
+
+/// The references a prune deletes, locked; `None` when there are none.
+fn lock_pruned(repo: &Repository, loose: &[String], packed_only: &[String]) -> Result<Option<Deletion>> {
+    if loose.is_empty() && packed_only.is_empty() {
+        return Ok(None);
+    }
+    Deletion::lock(repo.commondir(), loose, packed_only, "fetch").map(Some)
+}
+
+/// Deletes them, their reflogs first, as Git does: a reference without its log is less harm than a log without its
+/// reference.
+fn finish_pruned(repo: &Repository, deletion: Deletion) -> Result<()> {
+    for name in &deletion.loose {
+        remove_log(repo, name);
+    }
+    deletion.finish()
 }
 
 /// What Git says when some references are not updated.
@@ -737,36 +764,21 @@ pub(crate) fn apply_with_hooks(
     // `FETCH_HEAD`: an atomic fetch that stops has written none of it, a plain one has all (but when the prune stops it)
     let kept = if batching == Batching::Atomic { 0 } else { all_entries };
     let remove = |repo: &Repository| -> std::result::Result<(), anyhow::Error> {
-        let mut transaction = repo.transaction().map_err(lock_error)?;
-        for name in deletes {
-            transaction.lock_ref(name).map_err(lock_error)?;
-        }
-        for name in deletes {
-            transaction.remove(name).map_err(lock_error)?;
-        }
-        transaction.commit().map_err(lock_error)
+        lock_pruned(repo, deletes, &[])?.map_or(Ok(()), |deletion| finish_pruned(repo, deletion))
     };
     let write = |repo: &Repository, with_deletes: bool| -> std::result::Result<(), anyhow::Error> {
+        let deletion = if with_deletes { lock_pruned(repo, deletes, &[])? } else { None };
         let mut transaction = repo.transaction().map_err(lock_error)?;
-        if with_deletes {
-            for name in deletes {
-                transaction.lock_ref(name).map_err(lock_error)?;
-            }
-        }
         for &index in &order {
             transaction.lock_ref(&writes[index].0.local).map_err(lock_error)?;
-        }
-        if with_deletes {
-            for name in deletes {
-                transaction.remove(name).map_err(lock_error)?;
-            }
         }
         for &index in &order {
             let (update, change, _) = &writes[index];
             let message = reflog_message(label, &update.local, *change);
             transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
         }
-        transaction.commit().map_err(lock_error)
+        transaction.commit().map_err(lock_error)?;
+        deletion.map_or(Ok(()), |deletion| finish_pruned(repo, deletion))
     };
     let mut rejected_error = None;
     match batching {
@@ -859,10 +871,10 @@ impl FollowHead {
     /// The setting and, when its value is not one Git knows (the keywords are exact, `WARN` is not `warn`), the warning
     /// Git prints before it goes on with the default.
     pub(crate) fn of(config: &git2::Config, remote: &str) -> (FollowHead, Option<String>) {
-        let value = config
-            .get_string(&format!("remote.{remote}.followRemoteHEAD"))
-            .ok()
-            .or_else(|| config.get_string("fetch.followRemoteHEAD").ok());
+        // (one that is not text is a word Git does not know)
+        let read = |name: &str| crate::config_value::bytes(config, name).ok().flatten();
+        let value = read(&format!("remote.{remote}.followRemoteHEAD")).or_else(|| read("fetch.followRemoteHEAD"));
+        let value = value.map(|value| String::from_utf8_lossy(&value).into_owned());
         match value.as_deref() {
             None => (FollowHead::Create, None),
             Some("never") => (FollowHead::Never, None),

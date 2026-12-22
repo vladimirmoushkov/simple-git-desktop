@@ -187,6 +187,19 @@ async fn the_pickers_fill_the_paths_and_a_cancelled_one_changes_nothing(cx: &mut
     cx.run_until_parked();
     assert_eq!(fields.read_with(cx, |fields, _| fields.key_path().to_string()), r"C:\picked\id");
     assert_eq!(*host.picker.asked.borrow(), ["Choose the private key file", "Choose the private key file"]);
+    // Without a file dialog the field says so, and a typed path clears it.
+    host.picker.unavailable.set(true);
+    fields.update(cx, |fields, cx| fields.browse_key(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fields.read_with(cx, |fields, _| fields.key_error()).as_deref(),
+        Some("File dialogs are not available.")
+    );
+    fields.update(cx, |fields, cx| fields.set_key_path(r"C:\typed\id", cx));
+    assert_ne!(
+        fields.read_with(cx, |fields, _| fields.key_error()).as_deref(),
+        Some("File dialogs are not available.")
+    );
 }
 
 #[gpui::test]

@@ -8,7 +8,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
 use crate::parse::ensure_object_id;
-use crate::process::{GitError, GitResult, RunOptions, full_path, git_error};
+use crate::process::{GitError, GitResult, RunOptions, full_path, git_error, unsupported_error};
 use crate::progress::{Progress, TrackedOperation};
 use crate::write_guard::WriteKind;
 use anyhow::Result;
@@ -34,11 +34,16 @@ pub(crate) fn require_worktree(location: &RepositoryLocation) -> Result<PathBuf>
 
 /// C#: `LinkedPath`.
 fn linked_path(worktree: &Worktree) -> Result<String> {
-    if !worktree.is_main && !worktree.is_bare {
-        Ok(text(&worktree.path))
-    } else {
-        Err(git_error("Choose a linked worktree.", -1))
+    if worktree.is_main || worktree.is_bare {
+        return Err(git_error("Choose a linked worktree.", -1));
     }
+    // (the shown text of a name that is not text could be the name of another worktree)
+    worktree.path.to_str().map(str::to_string).ok_or_else(|| {
+        unsupported_error(
+            "change this worktree",
+            format!("the path '{}' is not UTF-8 text; nothing was changed", worktree.path.display()),
+        )
+    })
 }
 
 /// C#: `FilePathspec`: the NUL-separated paths of `files` (a renamed file's old path too), without duplicates.

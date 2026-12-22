@@ -13,6 +13,7 @@
 //! `reference-transaction` after the files have changed, this engine announces `prepared` before the first file, so that
 //! a hook that refuses (or a cancel) leaves the files and the branch as they were.
 
+use crate::config_value::{self, Choose};
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::commit::transaction_line;
 use crate::native_write::hooks::{HookSet, Strength};
@@ -217,7 +218,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             OP,
             &["merge.autostash", "submodule.recurse", "merge.verifysignatures", options_key.as_str()],
         )?;
-        if let Ok(options) = config.get_string(&options_key)
+        if let Some(options) = config_value::text(&config, &options_key).unsupported(OP)?
             && let Some(other) = options.split_whitespace().find(|word| !matches!(*word, "--ff" | "--no-ff"))
         {
             return Err(unsupported_error(
@@ -234,7 +235,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             ("submodule.recurse", "update the submodules after the merge"),
             ("merge.verifysignatures", "verify the signature of the commit"),
         ] {
-            if config.get_bool(key) == Ok(true) {
+            if config_value::flag(&config, key).unsupported(OP)? == Some(true) {
                 return Err(unsupported_error(
                     OP,
                     format!(

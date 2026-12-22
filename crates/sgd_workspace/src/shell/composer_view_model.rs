@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
-use sgd_core::{Cancel, ConfiguredAuthor};
+use sgd_core::{Cancel, ConfiguredAuthor, WriteKind};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::operations::{OperationError, OperationEvent, OperationTracker};
@@ -528,6 +528,9 @@ impl ComposerViewModel {
         if session.location.worktree_path.is_none() {
             return Some("A bare repository has no working tree to commit from".into());
         }
+        if let Some(reason) = session.write_blocked(WriteKind::Commit) {
+            return Some(reason);
+        }
         if self.cherry_pick_owns_commit {
             return Some("Continue the cherry-pick instead: it commits with the original message".into());
         }
@@ -831,11 +834,17 @@ impl ComposerViewModel {
     pub fn can_undo(&self, cx: &App) -> bool {
         let Some(pending) = &self.pending else { return false };
         !self.operations.read(cx).is_writing()
+            && self.undo_not_offered(cx).is_none()
             && self.session(cx).is_some_and(|session| {
                 !session.is_detached()
                     && session.status.operation.is_none()
                     && session.status.head.as_deref() == Some(pending.commit.id.as_str())
             })
+    }
+
+    /// Why this repository offers no undo (the built-in engine only reads it), or `None`.
+    pub fn undo_not_offered(&self, cx: &App) -> Option<String> {
+        self.session(cx)?.write_blocked(WriteKind::UndoCommit)
     }
 
     /// What Undo will actually do (inconsistency 5: it depends on the index).

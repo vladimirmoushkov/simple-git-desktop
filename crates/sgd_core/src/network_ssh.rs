@@ -227,9 +227,25 @@ impl Tokens<'_> {
     }
 
     fn path(&self, keyword: &str, value: &str) -> Result<PathBuf> {
+        refuse_not_text(keyword, value, self.context.host)?;
         let text = self.expand(value).map_err(|token| unsupported_token(keyword, token, self.context.host))?;
         Ok(expand_home(&text, self.context.home))
     }
+}
+
+/// The files are read with a replacement character for what is not UTF-8. In a value that counts it would name another
+/// file, host or account: OpenSSH uses the bytes.
+fn refuse_not_text(keyword: &str, value: &str, host: &str) -> Result<()> {
+    if !value.contains(char::REPLACEMENT_CHARACTER) {
+        return Ok(());
+    }
+    Err(refused(
+        keyword.to_string(),
+        format!(
+            "The SSH setting {keyword} applies to {host} and its value is not UTF-8 text, which Simple Git Desktop can't \
+             use. Nothing was sent. Write the value in UTF-8, or remove it."
+        ),
+    ))
 }
 
 fn unsupported_token(keyword: &str, token: char, host: &str) -> anyhow::Error {
@@ -306,6 +322,11 @@ pub(crate) fn resolve(context: &Context<'_>) -> Result<SshSettings> {
             apply_file(&text, context, &mut state, true, 0, base.as_deref())?;
         }
     }
+    for (keyword, value) in
+        [("HostName", &state.host_name), ("User", &state.user), ("HostKeyAlias", &state.host_key_alias)]
+    {
+        refuse_not_text(keyword, value.as_deref().unwrap_or_default(), context.host)?;
+    }
     let host_name = state
         .host_name
         .as_deref()
@@ -376,6 +397,7 @@ fn apply_file(
             "match" => active = parent_active && matches_block(args, context, state)?,
             "include" if active && depth < 16 => {
                 for pattern in args {
+                    refuse_not_text("Include", pattern, context.host)?;
                     for path in include_files(pattern, context, base) {
                         if let Some(included) = context.files.read(&path) {
                             // OpenSSH resolves every relative `Include` from `~/.ssh` (user file) or `/etc/ssh` (system
@@ -940,6 +962,27 @@ mod tests {
             system_config: Some(PathBuf::from("/etc/ssh/ssh_config")),
             files: &files,
         })
+    }
+
+    #[test]
+    fn a_value_that_is_not_text_is_refused_where_it_counts() {
+        let bad = String::from_utf8_lossy(b"caf\xe9").into_owned();
+        for keyword in [
+            "IdentityFile",
+            "UserKnownHostsFile",
+            "GlobalKnownHostsFile",
+            "HostName",
+            "User",
+            "HostKeyAlias",
+            "Include",
+        ] {
+            let text = format!("Host work\n  {keyword} {bad}\nHost {bad}\n  Port 1\n");
+            let error = resolved(&text, &[], "work", None).unwrap_err();
+            assert_eq!(crate::network_refused(&error).unwrap().setting, keyword);
+            assert!(resolved(&text, &[], "elsewhere", None).is_ok(), "{keyword} of another host");
+        }
+        // the address's own user is the one used
+        assert!(resolved(&format!("User {bad}\n"), &[], "work", Some("me")).is_ok());
     }
 
     #[test]

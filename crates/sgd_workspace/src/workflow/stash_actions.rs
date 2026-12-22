@@ -13,7 +13,7 @@
 use std::rc::Rc;
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Git, RepositoryLocation, StashApplyResult, StashPushResult};
+use sgd_core::{Cancel, Git, RepositoryLocation, StashApplyResult, StashPushResult, WriteKind};
 
 use super::{
     AfterWrite, ChangeSelection, ChangesEvent, ChangesWorkflow, StashEvent, StashItem, StashWorkflow,
@@ -145,11 +145,13 @@ impl StashActions {
     // ------------------------------------------------------------------ why a command is disabled
 
     /// Stash, apply and delete need a working checkout with no merge, rebase, cherry-pick or revert in progress.
-    fn checkout_blocked(workspace: &WorkspaceController) -> Option<String> {
+    fn checkout_blocked(workspace: &WorkspaceController, write: WriteKind) -> Option<String> {
         match workspace.session() {
             None => Some("Open a repository first".into()),
             Some(session) if session.location.is_bare => Some("A bare repository has no working files".into()),
-            Some(session) => session.status.operation.as_ref().map(|operation| format!("{operation}. Finish it first")),
+            Some(session) => session
+                .write_blocked(write)
+                .or_else(|| session.status.operation.as_ref().map(|operation| format!("{operation}. Finish it first"))),
         }
     }
 
@@ -159,7 +161,7 @@ impl StashActions {
     }
 
     fn stash_blocked_in(workspace: &WorkspaceController, changes: &ChangesWorkflow) -> Option<String> {
-        Self::checkout_blocked(workspace).or_else(|| {
+        Self::checkout_blocked(workspace, WriteKind::Stash).or_else(|| {
             let session = workspace.session()?;
             if session.status.head.is_none() {
                 Some("Commit once before stashing".into())
@@ -187,7 +189,7 @@ impl StashActions {
         changes: &ChangesWorkflow,
         stashes: &StashWorkflow,
     ) -> Option<String> {
-        Self::checkout_blocked(workspace).or_else(|| {
+        Self::checkout_blocked(workspace, WriteKind::ApplyStash).or_else(|| {
             if stashes.shown().is_none() {
                 Some("Open a stash".into())
             } else if changes.has_conflicts() {
@@ -204,7 +206,8 @@ impl StashActions {
     }
 
     fn delete_blocked_in(workspace: &WorkspaceController, stashes: &StashWorkflow) -> Option<String> {
-        Self::checkout_blocked(workspace).or_else(|| stashes.shown().is_none().then(|| "Open a stash".to_string()))
+        Self::checkout_blocked(workspace, WriteKind::DropStash)
+            .or_else(|| stashes.shown().is_none().then(|| "Open a stash".to_string()))
     }
 
     fn attach(&self, cx: &mut Context<Self>) {

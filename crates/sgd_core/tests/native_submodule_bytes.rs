@@ -54,6 +54,44 @@ fn a_failed_add_leaves_a_configuration_that_is_not_utf8_as_it_was() {
     std::fs::remove_file(dir.join(".git/index.lock")).unwrap();
 }
 
+/// `update = none`: `update --init` clones nothing, and still registers the submodule. An address that is set stays, as by
+/// Git, whatever its bytes are; one of `.gitmodules` that cannot be written as it is stops the call before it writes.
+#[test]
+fn registering_a_submodule_that_is_not_updated_keeps_the_address_that_is_set() {
+    let (sb, far, _) = library("sub_bytes_none");
+    for (label, setting) in [
+        ("the address", &b"\turl = /mine/caf\xe9\n"[..]),
+        ("the address and active", b"\tactive = true\n\turl = /mine/caf\xe9\n"),
+    ] {
+        let pair = Pair::empty(&sb);
+        pair.both(|dir| {
+            git_ok(dir, &["submodule", "add", "-q", &address(&far), "lib"]);
+            git_ok(dir, &["config", "-f", ".gitmodules", "submodule.lib.update", "none"]);
+            git_ok(dir, &["add", "."]);
+            git_dated_ok(dir, T0, &["commit", "-q", "-m", "one"]);
+            git_ok(dir, &["config", "--remove-section", "submodule.lib"]);
+            let own =
+                [&std::fs::read(dir.join(".git/config")).unwrap(), &b"[submodule \"lib\"]\n"[..], setting].concat();
+            std::fs::write(dir.join(".git/config"), own).unwrap();
+        });
+        git_ok(&pair.git, &["submodule", "update", "--init"]);
+        let paths = ["lib".to_string()];
+        native().initialize_submodules(&location(&pair.native), &paths, None, &Cancel::new()).unwrap();
+        assert_eq!(config(&pair.native), config(&pair.git), "{label} (right: Git's)");
+        // not set, and the address of `.gitmodules` is the odd one
+        let dir = &pair.native;
+        git_ok(dir, &["config", "--remove-section", "submodule.lib"]);
+        let declared = b"[submodule \"lib\"]\n\tpath = lib\n\turl = /g\xe9\n\tupdate = none\n";
+        std::fs::write(dir.join(".gitmodules"), declared).unwrap();
+        let before = config(dir);
+        let error = native().initialize_submodules(&location(dir), &paths, None, &Cancel::new()).unwrap_err();
+        assert_eq!(config(dir), before, "{label}: {error:#}");
+        assert!(format!("{error:#}").contains("not UTF-8 text"), "{label}: {error:#}");
+        std::fs::remove_dir_all(&pair.git).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// File names that are not UTF-8 are for Linux: the other systems do not take them.
 #[cfg(target_os = "linux")]
 mod paths {
@@ -154,7 +192,7 @@ mod paths {
         let outcome = run(&native());
         assert_eq!(state(dir), before, "{label}: something changed ({outcome:?})");
         let error = format!("{:#}", outcome.expect_err(label));
-        assert!(error.contains("is not UTF-8 text") && error.contains(what), "{label}: {error}");
+        assert!(error.contains("not UTF-8 text") && error.contains(what), "{label}: {error}");
     }
 
     fn some(paths: &[&str]) -> Vec<String> {
@@ -219,26 +257,38 @@ mod paths {
     fn a_name_or_an_address_that_is_not_utf8_is_refused_before_anything_is_written() {
         let (sb, far, ids) = library("sub_bytes_values");
         let far = address(&far);
-        let cases: [(&str, &str, Vec<u8>, &[u8]); 6] = [
+        let cases: [(&str, &str, Vec<u8>, &[u8]); 8] = [
             ("name", "name", section(b"n\xe9", b"good", far.as_bytes()), b""),
             ("address", "address", section(b"good", b"good", &[far.as_bytes(), b"\xe9"].concat()), b""),
             (
                 "configured address",
-                "address",
+                "submodule.good.url",
                 section(b"good", b"good", far.as_bytes()),
                 b"[submodule \"good\"]\n\turl = /g\xe9\n",
             ),
             (
                 "configured update",
-                "update setting",
+                "submodule.good.update",
                 section(b"good", b"good", far.as_bytes()),
                 b"[submodule \"good\"]\n\tupdate = !true caf\xe9\n",
             ),
             (
                 "configured active",
-                "active setting",
+                "submodule.good.active",
                 section(b"good", b"good", far.as_bytes()),
                 b"[submodule \"good\"]\n\tactive = \xe9\n",
+            ),
+            (
+                "configured branch",
+                "submodule.good.branch",
+                section(b"good", b"good", far.as_bytes()),
+                b"[submodule \"good\"]\n\tbranch = \xe9\n",
+            ),
+            (
+                "the remote of the branch, for a relative address",
+                "branch.main.remote",
+                section(b"good", b"good", b"../far"),
+                b"[branch \"main\"]\n\tremote = o\xe9\n",
             ),
             (
                 "remote's address",

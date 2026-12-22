@@ -204,14 +204,15 @@ pub(crate) fn operation(git_directory: &Path) -> Option<String> {
         return Some("Revert in progress".into());
     }
     // A sequence that stopped without CHERRY_PICK_HEAD is still in progress (C#: `SequencerCommand`).
-    let todo = std::fs::read_to_string(git_directory.join("sequencer").join("todo")).ok()?;
-    for line in todo.lines() {
-        let text = line.trim();
-        if text.is_empty() || text.starts_with('#') {
+    // (bytes: the subjects in it are the commits' own, in whatever encoding)
+    let todo = std::fs::read(git_directory.join("sequencer").join("todo")).ok()?;
+    for line in todo.split(|byte| *byte == b'\n') {
+        let line = line.trim_ascii();
+        if line.is_empty() || line.starts_with(b"#") {
             continue;
         }
-        let command = text.split(' ').next().unwrap_or("");
-        return Some(if matches!(command, "revert" | "r") {
+        let command = line.split(|byte| *byte == b' ').next().unwrap_or(b"");
+        return Some(if matches!(command, b"revert" | b"r") {
             "Revert in progress".into()
         } else {
             "Cherry-pick in progress".into()

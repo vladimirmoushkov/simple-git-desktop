@@ -423,6 +423,31 @@ fn names_that_differ_only_in_capitals_are_gits() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "a file was written through a link");
 }
 
+/// What a clone records for a name lost to capitals: its blob, the size of what was written first, and no other stat.
+/// Git's status of the file that stands there is right for such an entry, whatever that file holds.
+#[test]
+fn an_entry_with_a_size_and_no_other_stat_is_compared_as_git_compares_it() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_size_only");
+    let folder = sandbox.init("repository");
+    sandbox.write(&folder, "f", "five");
+    sandbox.commit(&folder, "one");
+    let repo = git2::Repository::open(&folder).unwrap();
+    let mut index = repo.index().unwrap();
+    let mut entry = index.get_path(Path::new("f"), 0).unwrap();
+    (entry.ctime, entry.mtime) = (git2::IndexTime::new(0, 0), git2::IndexTime::new(0, 0));
+    (entry.dev, entry.ino, entry.uid, entry.gid, entry.file_size) = (0, 0, 0, 0, 4);
+    index.add(&entry).unwrap();
+    index.write().unwrap();
+    let saved = std::fs::read(folder.join(".git/index")).unwrap();
+    for (content, status) in [("five", ""), ("nine", " M f\n"), ("sixx-longer", " M f\n")] {
+        sandbox.write(&folder, "f", content);
+        // each look starts from the entry as it was
+        std::fs::write(folder.join(".git/index"), &saved).unwrap();
+        assert_eq!(run(&folder, &["status", "--porcelain"]), status, "{content}");
+    }
+}
+
 /// The rules for a file's conversion come from the tree being written: the files that Git takes for rules, and only
 /// those. What the engine does not convert is written as stored and named.
 #[test]

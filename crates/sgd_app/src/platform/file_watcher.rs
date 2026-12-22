@@ -15,7 +15,9 @@
 //! completes the re-issued read at once; so after the answer the callback has seen it. One thread for all the folders
 //! makes one drain request cover them all.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 use sgd_workspace::platform::{ChangedCallback, FileWatcher, WatchHandle};
 

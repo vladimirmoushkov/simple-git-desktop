@@ -68,6 +68,7 @@ fn a_repository_behind_a_link_is_read_with_real_paths_like_git() {
     assert_eq!(through_native, through_git);
 }
 
+#[cfg(windows)]
 fn fixture(sandbox: &Sandbox, name: &str) -> std::path::PathBuf {
     let real = sandbox.init(name);
     std::fs::write(real.join("f.txt"), "one\n").unwrap();

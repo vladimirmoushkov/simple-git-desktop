@@ -373,6 +373,7 @@ fn tree_of(dir: &Path) -> String {
     dump::dump(dir, dir.parent().unwrap())
 }
 
+#[cfg(windows)]
 fn assert_same_tree(before: &str, after: &str, context: &str) {
     if before != after {
         let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());

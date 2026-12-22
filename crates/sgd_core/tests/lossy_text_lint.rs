@@ -330,7 +330,7 @@ const LOSSY: &[Place] = &[
     (
         "submodule_details.rs",
         "find_superproject",
-        2,
+        3,
         "compared with names of an index and shown; nothing is opened by it",
     ),
     ("submodule_details.rs", "read_head", 2, "open LOW, submodule: the reference file that is read"),

@@ -2,7 +2,7 @@
 
 use super::support::*;
 use git2::Repository;
-use sgd_core::native_write::merge_compute::compute;
+use sgd_core::native_write::merge_compute::{Algorithm, compute};
 use sgd_core::native_write::merge_state::{
     Labels, MergeStop, Style, cherry_pick_message, conflicts_hint, merge_message, refuse_unreproduced_settings,
     render_conflict, write_merge_stop,
@@ -150,6 +150,7 @@ fn conflict_markers_and_labels_match_git() {
             conflict.their.as_ref(),
             &labels,
             style,
+            Algorithm::Histogram,
         )
         .unwrap()
         .expect("a text conflict is rendered");
@@ -224,6 +225,7 @@ fn pick_conflict_files_and_state_match_git() {
         conflict.their.as_ref(),
         &labels,
         Style::Merge,
+        Algorithm::Histogram,
     )
     .unwrap()
     .unwrap();
@@ -249,6 +251,7 @@ fn pick_conflict_files_and_state_match_git() {
         conflict.their.as_ref(),
         &labels,
         Style::Diff3,
+        Algorithm::Histogram,
     )
     .unwrap()
     .unwrap();

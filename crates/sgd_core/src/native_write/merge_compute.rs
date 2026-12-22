@@ -38,7 +38,7 @@
 //!   merged, as Git merges it.
 
 use anyhow::Result;
-use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeOptions, Oid, Repository, Tree};
+use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeFileOptions, MergeOptions, Oid, Repository, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a merge is not computed here.
@@ -99,6 +99,8 @@ pub struct Computed {
     pub relocated: bool,
     /// The merge was built from the folders the two sides changed ([`Route::Changed`]), not by libgit2's merge.
     pub from_changes: bool,
+    /// The diff the contents were merged with: a conflict is laid out with the same one.
+    pub algorithm: Algorithm,
 }
 
 /// How a merge of one merge base with no rename to look for is built (S6, phase 2).
@@ -242,6 +244,67 @@ fn config_flag(config: &git2::Config, key: &str) -> Option<String> {
     config.get_string(key).ok().map(|v| v.trim().to_ascii_lowercase())
 }
 
+/// The diff a content merge is made with. Near repeated lines the result depends on it: the layout of a conflict, whether
+/// there is one, and also the text of a clean merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Algorithm {
+    Myers,
+    Minimal,
+    Patience,
+    Histogram,
+}
+
+impl Algorithm {
+    /// What Git's merge, cherry-pick and stash apply take: `diff.algorithm`, else the histogram (`init_ui_merge_options`
+    /// in merge-ort.c). Git stops at any other value; it is refused by name here.
+    pub fn of_merges(config: &git2::Config) -> std::result::Result<Algorithm, Refusal> {
+        const KEY: &str = "diff.algorithm";
+        let Ok(entry) = config.get_entry(KEY) else { return Ok(Algorithm::Histogram) };
+        let value = if entry.has_value() { entry.value().unwrap_or("").to_ascii_lowercase() } else { String::new() };
+        match value.as_str() {
+            "myers" | "default" => Ok(Algorithm::Myers),
+            "minimal" => Ok(Algorithm::Minimal),
+            "patience" => Ok(Algorithm::Patience),
+            "histogram" => Ok(Algorithm::Histogram),
+            _ => refuse("settings: diff.algorithm", format!("diff.algorithm is {value:?}, which Git does not know")),
+        }
+    }
+
+    fn merge_options(self) -> MergeOptions {
+        let mut options = MergeOptions::new();
+        match self {
+            Algorithm::Myers => {}
+            Algorithm::Minimal => {
+                options.minimal(true);
+            }
+            Algorithm::Patience => {
+                options.patience(true);
+            }
+            Algorithm::Histogram => {
+                options.histogram(true);
+            }
+        }
+        options
+    }
+
+    pub(super) fn file_options(self) -> MergeFileOptions {
+        let mut options = MergeFileOptions::new();
+        match self {
+            Algorithm::Myers => {}
+            Algorithm::Minimal => {
+                options.minimal(true);
+            }
+            Algorithm::Patience => {
+                options.patience(true);
+            }
+            Algorithm::Histogram => {
+                options.histogram(true);
+            }
+        }
+        options
+    }
+}
+
 /// The settings that change how Git merges, read once.
 struct Settings {
     /// rename detection is on (`merge.renames`, else `diff.renames`)
@@ -252,6 +315,8 @@ struct Settings {
     renormalize: bool,
     /// the most files Git pairs by content (`merge.renameLimit`, else `diff.renameLimit`)
     rename_limit: Option<(i64, &'static str)>,
+    /// `diff.algorithm`
+    algorithm: Algorithm,
 }
 
 /// A Git boolean: `Some` for the spellings Git knows, `None` for anything else.
@@ -265,7 +330,13 @@ fn git_bool(value: &str) -> Option<bool> {
 
 fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settings, Refusal> {
     let Ok(config) = repo.config() else { return refuse("settings: unreadable", "the configuration cannot be read") };
-    let mut settings = Settings { renames: true, directory_renames: true, renormalize: false, rename_limit: None };
+    let mut settings = Settings {
+        renames: true,
+        directory_renames: true,
+        renormalize: false,
+        rename_limit: None,
+        algorithm: Algorithm::of_merges(&config)?,
+    };
     // an entry without a value is a true boolean for Git
     let valueless = |key: &str| config.get_entry(key).is_ok_and(|entry| !entry.has_value());
     let read = |key: &str| config_flag(&config, key).or_else(|| valueless(key).then(String::new));
@@ -793,6 +864,8 @@ struct FromChanges<'a> {
     theirs: &'a Side,
     /// Whether Git opens every folder our side, their side changed ([`opens_its_folders`]).
     opens: (bool, bool),
+    /// the diff its contents are merged with
+    algorithm: Algorithm,
 }
 
 /// A name in a folder being merged, with its entries in the base, our side and their side.
@@ -862,7 +935,7 @@ impl FromChanges<'_> {
     /// - changed by both differently, folders on every side that has the name: their entries, the same way;
     /// - changed by both differently, regular files on every side that has it:
     ///   - on all three: libgit2's content merge (`git_merge_file_from_index`, which its text driver calls with the same
-    ///     default options): an automergeable result is written as a blob, with the mode it gives; otherwise stages 1,
+    ///     options): an automergeable result is written as a blob, with the mode it gives; otherwise stages 1,
     ///     2 and 3;
     ///   - deleted on one side (modify/delete): stage 1 and the other side's stage.
     ///
@@ -917,7 +990,9 @@ impl FromChanges<'_> {
                         return Ok(Err("a file a merge driver may be set for"));
                     }
                     let entry = |entry| super::integrate::stage_entry(&stage(0, entry));
-                    let result = self.repo.merge_file_from_index(&entry(eb), &entry(eo), &entry(et), None)?;
+                    let mut options = self.algorithm.file_options();
+                    let result =
+                        self.repo.merge_file_from_index(&entry(eb), &entry(eo), &entry(et), Some(&mut options))?;
                     if result.is_automergeable() {
                         if !canonical(result.mode()) {
                             return Ok(Err("an entry of a mode libgit2 rewrites"));
@@ -1717,7 +1792,7 @@ fn compute_inner(
         let _ = &mut merged;
         for pair in bases.windows(2) {
             let (a, b) = (repo.find_commit(pair[0])?, repo.find_commit(pair[1])?);
-            let mut options = MergeOptions::new();
+            let mut options = settings.algorithm.merge_options();
             options.find_renames(settings.renames).rename_threshold(50);
             let inner = repo.merge_commits(&a, &b, Some(&options))?;
             if inner.has_conflicts() && !skip.contains(&"criss-cross: bases conflict") {
@@ -1861,7 +1936,7 @@ fn compute_inner(
     {
         let mut entries = Vec::new();
         let opens = (opens_its_folders(mine, theirs_side), opens_its_folders(theirs_side, mine));
-        let mut merge = FromChanges { repo, mine, theirs: theirs_side, opens };
+        let mut merge = FromChanges { repo, mine, theirs: theirs_side, opens, algorithm: settings.algorithm };
         merge.settle_opened_folders(settings.renames);
         if merge.merge(b"", false, &mut entries)?.is_ok() {
             entries.sort();
@@ -1876,10 +1951,11 @@ fn compute_inner(
                 auto_merged,
                 relocated: false,
                 from_changes: true,
+                algorithm: settings.algorithm,
             }));
         }
     }
-    let mut options = MergeOptions::new();
+    let mut options = settings.algorithm.merge_options();
     options.find_renames(detect_renames).rename_threshold(50);
     let mut index = match given_base {
         // the base is the caller's, not the history's: merge the trees as they are
@@ -1908,6 +1984,7 @@ fn compute_inner(
         auto_merged,
         relocated,
         from_changes: false,
+        algorithm: settings.algorithm,
     }))
 }
 

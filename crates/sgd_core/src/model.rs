@@ -392,6 +392,9 @@ pub struct CherryPickResult {
     pub message: String,
     /// The commits a completed run made, oldest first (for a continue or skip, since the sequence began).
     pub created: Vec<String>,
+    /// The files the built-in engine could not handle and left as they are, each in a sentence (`message` has them too).
+    /// Empty with Git, which prints its warnings.
+    pub notices: Vec<String>,
 }
 
 impl CherryPickResult {
@@ -400,7 +403,14 @@ impl CherryPickResult {
     }
 
     pub(crate) fn done(message: String, created: Vec<String>) -> CherryPickResult {
-        CherryPickResult { state: None, stop: None, conflicted_paths: Vec::new(), message, created }
+        CherryPickResult {
+            state: None,
+            stop: None,
+            conflicted_paths: Vec::new(),
+            message,
+            created,
+            notices: Vec::new(),
+        }
     }
 }
 

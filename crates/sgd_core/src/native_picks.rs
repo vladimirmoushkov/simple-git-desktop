@@ -11,7 +11,7 @@ use crate::model::*;
 use crate::native::{
     RangeExclude, can_read_objects, charset_of, commit_record, date_zulu, decode_text, object_directory, walk_order,
 };
-use crate::object_id::Format;
+use crate::object_id::{Format, IdSet};
 use crate::process::{Decline, OrDecline};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -198,7 +198,7 @@ pub(crate) fn missing_commits(
         .or_decline("the commits of HEAD could not be listed")?;
     // A right commit is equal to a left one when their patch IDs are. Most right commits have no left twin; the paths
     // a commit touches rule that out without reading any text.
-    let mut equal: HashSet<Oid> = HashSet::new();
+    let mut equal = IdSet::new();
     if !left.is_empty() {
         let signature = |commit: &git2::Commit<'_>| -> Result<Option<Vec<u8>>, Decline> {
             if commit.parent_count() > 1 {
@@ -236,7 +236,8 @@ pub(crate) fn missing_commits(
                 right_signatures.entry(found).or_default().push(*id);
             }
         }
-        let mut candidates: HashSet<Oid> = HashSet::new();
+        let mut listed = IdSet::new();
+        let mut candidates: Vec<Oid> = Vec::new();
         let mut matching_left: Vec<Oid> = Vec::new();
         for id in &left {
             stop(cancel)?;
@@ -244,11 +245,11 @@ pub(crate) fn missing_commits(
             if let Some(found) = signature(&commit)?
                 && let Some(twins) = right_signatures.get(&found)
             {
-                candidates.extend(twins.iter().copied());
+                candidates.extend(twins.iter().copied().filter(|id| listed.insert(*id)));
                 matching_left.push(*id);
             }
         }
-        let mut left_patches: HashSet<Oid> = HashSet::new();
+        let mut left_patches = IdSet::new();
         for id in matching_left {
             stop(cancel)?;
             let commit = repo.find_commit(id).or_decline("a commit cannot be read")?;
@@ -278,11 +279,20 @@ pub(crate) fn missing_commits(
     Ok((missing, true))
 }
 
+impl crate::native::Within for IdSet {
+    fn has(&self, id: &Oid) -> bool {
+        self.contains(id)
+    }
+    fn size(&self) -> usize {
+        self.len()
+    }
+}
+
 /// Every commit reachable from `tip`, in Git's order.
 fn range_all(repo: &Repository, tip: Oid) -> Option<Vec<Oid>> {
     let mut walk = repo.revwalk().ok()?;
     walk.push(tip).ok()?;
-    let mut set = HashSet::new();
+    let mut set = IdSet::new();
     for id in walk {
         set.insert(id.ok()?);
     }

@@ -7,6 +7,7 @@
 //! changed ones replaced or added in byte order of their names, and the lock renamed over the file. An annotated tag in
 //! `refs/tags/` gets its `^` line. What a line says that this module does not understand stays as it is.
 
+use crate::object_id::Format;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::{ObjectType, Oid, Repository};
@@ -93,13 +94,14 @@ fn parse(bytes: &[u8]) -> Packed {
     Packed { traits, entries }
 }
 
-/// The ID `packed-refs` holds for `name`.
-pub(crate) fn read_packed(common: &Path, name: &str) -> Option<Oid> {
+/// The ID `packed-refs` holds for `name`. One with another length than the repository's ids is no value, as for Git (it
+/// ignores such a reference with a warning).
+pub(crate) fn read_packed(common: &Path, ids: Format, name: &str) -> Option<Oid> {
     let bytes = std::fs::read(common.join("packed-refs")).ok()?;
     let packed = parse(&bytes);
     let entry = packed.entries.get(name.as_bytes())?;
     let id = std::str::from_utf8(&entry.line[..entry.line.iter().position(|byte| *byte == b' ')?]).ok()?;
-    Oid::from_str(id).ok()
+    ids.parse(id).ok()
 }
 
 /// Sets `set` and removes `remove` in `packed-refs`, under `packed-refs.lock`.

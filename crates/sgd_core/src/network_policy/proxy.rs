@@ -7,9 +7,10 @@
 //!
 //! Differences from Git: a SOCKS proxy is refused (Git's libcurl speaks SOCKS), so is an address without a host
 //! (`http://`, which Git takes for "no proxy"), a host name with characters outside `A-Z a-z 0-9 . _ -` (WinHTTP reads
-//! some of them as a list of proxies and then uses none), an http address behind a proxy outside Windows (see `proxy_for`),
+//! some of them as a list of proxies and then uses none),
 //! and the program of `core.gitProxy` / `GIT_PROXY_COMMAND`.
 
+use super::{Variable, missing_value, unreadable_configuration, variable};
 use crate::Git;
 use crate::network_error::refused;
 use anyhow::Result;
@@ -86,25 +87,7 @@ pub(crate) fn proxy_for(git: &Git, config: &Config, url: &str, remote: &str) -> 
         return Ok(ProxyChoice::Direct);
     }
     let address = usable(&parts).map_err(refuse)?;
-    // libgit2's own HTTP client (everywhere but Windows) uses a proxy for https only. For http it connects to the server
-    // itself, and writes the proxy's sign-in into that request. To be lifted with the patch of `httpclient.c`.
-    if cfg!(not(windows)) && scheme == "http" {
-        return Err(refuse(
-            "for http addresses Simple Git Desktop can't use a proxy on this system yet, only for https",
-        ));
-    }
     Ok(ProxyChoice::Url(address))
-}
-
-fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
-    crate::process::git_error(format!("fatal: the proxy settings can't be read: {}", error.message()), 128)
-}
-
-fn missing_value(name: &str) -> anyhow::Error {
-    refused(
-        name.to_string(),
-        format!("fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."),
-    )
 }
 
 /// `remote.<name>.proxy`, the last one. (Without a value it is refused earlier, by `check_values_present`, and here.)
@@ -178,21 +161,6 @@ fn proxy_of_the_environment(git: &Git, encrypted: bool) -> Result<Option<Found>>
         }
     }
     Ok(None)
-}
-
-enum Variable {
-    Unset,
-    Text(String),
-    Unreadable,
-}
-
-/// `Git::variable` says "not set" for a value that is not UTF-8.
-fn variable(git: &Git, name: &str) -> Variable {
-    match git.variable(name) {
-        Some(value) => Variable::Text(value),
-        None if std::env::var_os(name).is_some() => Variable::Unreadable,
-        None => Variable::Unset,
-    }
 }
 
 /// A proxy's address in parts, as Git splits it (`credential_from_url`).

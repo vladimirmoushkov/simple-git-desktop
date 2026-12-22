@@ -10,6 +10,7 @@ use crate::model::*;
 use crate::parse::ensure_object_id;
 use crate::process::{GitError, GitResult, RunOptions, full_path, git_error};
 use crate::progress::{Progress, TrackedOperation};
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -107,25 +108,13 @@ impl Git {
     pub(crate) fn mutate(
         &self,
         location: &RepositoryLocation,
+        write: WriteKind,
         args: &[String],
         working_tree: bool,
         literal: bool,
         standard_input: Option<&str>,
     ) -> Result<()> {
-        self.mutate_cancellable(location, &Cancel::new(), args, working_tree, literal, standard_input)
-    }
-
-    /// As `mutate`; `cancel` ends only the wait for the write lock.
-    pub(crate) fn mutate_cancellable(
-        &self,
-        location: &RepositoryLocation,
-        cancel: &Cancel,
-        args: &[String],
-        working_tree: bool,
-        literal: bool,
-        standard_input: Option<&str>,
-    ) -> Result<()> {
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, write, &Cancel::new(), None, || {
             let directory =
                 if working_tree { require_worktree(location)? } else { location.command_directory().clone() };
             self.run_mutation(&directory, args, literal, standard_input)
@@ -155,19 +144,15 @@ impl Git {
     /// wait for another write.
     pub fn stage_cancellable(&self, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
         if self.is_native() {
-            return self.in_write_lock(location, cancel, None, || {
+            return self.in_write_lock(location, WriteKind::Stage, cancel, None, || {
                 crate::native_write::staging::stage(self, location, files, cancel)
             });
         }
         let selection = file_pathspec(files, false)?;
-        self.mutate_cancellable(
-            location,
-            cancel,
-            &strings(&["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]),
-            true,
-            true,
-            Some(&selection),
-        )
+        self.in_write_lock(location, WriteKind::Stage, cancel, None, || {
+            let args = strings(&["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+            self.run_mutation(&require_worktree(location)?, &args, true, Some(&selection))
+        })
     }
 
     /// `git restore --staged` for the files, or `git rm --cached` before the first commit. C#: `UnstageAsync`.
@@ -178,12 +163,12 @@ impl Git {
     /// `unstage`, with `cancel` as in [`Git::stage_cancellable`].
     pub fn unstage_cancellable(&self, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
         if self.is_native() {
-            return self.in_write_lock(location, cancel, None, || {
+            return self.in_write_lock(location, WriteKind::Unstage, cancel, None, || {
                 crate::native_write::staging::unstage(self, location, files, cancel)
             });
         }
         let selection = file_pathspec(files, true)?;
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, WriteKind::Unstage, cancel, None, || {
             let tip = self.resolve_tip(location)?;
             let args = if tip.is_none() {
                 strings(&["rm", "--cached", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"])
@@ -232,12 +217,12 @@ impl Git {
                 message: message.to_string(),
                 default_identity: default_identity.cloned(),
             };
-            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            return self.in_write_lock_with_progress(location, WriteKind::Commit, cancel, progress, None, || {
                 crate::native_write::commit(self, location, &request, cancel).map(drop)
             });
         }
         let args: Vec<String> = ["commit".to_string(), "--message".to_string(), message.to_string()].into();
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, WriteKind::Commit, cancel, progress, None, || {
             self.run_local_write(location, &require_worktree(location)?, &args, progress, &identity_environment)
         })
     }
@@ -265,7 +250,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
         if self.is_native() {
-            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            return self.in_write_lock_with_progress(location, WriteKind::Switch, cancel, progress, None, || {
                 crate::native_write::switch_branch_with_progress(self, location, branch, progress, cancel)
             });
         }
@@ -274,7 +259,7 @@ impl Git {
             args.push("--progress".into());
         }
         args.extend(strings(&["--", branch]));
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, WriteKind::Switch, cancel, progress, None, || {
             self.run_local_write(location, &require_worktree(location)?, &args, progress, &[])
         })
         .map(|()| Vec::new())
@@ -315,21 +300,28 @@ impl Git {
         ensure_branch_name(name)?;
         if self.is_native() {
             // The branch at HEAD and HEAD on it: no file changes, so nothing can be left half-done.
-            return self.in_write_lock(location, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::CreateBranch, &Cancel::new(), None, || {
                 crate::native_write::create_branch(self, location, name, &Cancel::new())
             });
         }
-        self.mutate(location, &strings(&["switch", "--create", name]), true, false, None)
+        self.mutate(location, WriteKind::CreateBranch, &strings(&["switch", "--create", name]), true, false, None)
     }
 
     /// `git branch --delete -- <name>`. C#: `DeleteBranchAsync`.
     pub fn delete_branch(&self, location: &RepositoryLocation, name: &str) -> Result<()> {
         if self.is_native() {
-            return self.in_write_lock(location, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::DeleteBranch, &Cancel::new(), None, || {
                 crate::native_write::delete_branch(self, location, name, false, &Cancel::new()).map(drop)
             });
         }
-        self.mutate(location, &strings(&["branch", "--delete", "--", name]), false, false, None)
+        self.mutate(
+            location,
+            WriteKind::DeleteBranch,
+            &strings(&["branch", "--delete", "--", name]),
+            false,
+            false,
+            None,
+        )
     }
 
     /// `git worktree add`: a new branch from `start_point`, or an existing `branch`. C#: `AddWorktreeAsync`, both
@@ -347,7 +339,7 @@ impl Git {
         if self.is_native() {
             crate::native_worktrees::refuse_unmakeable_name(path)?;
             let folder = full_path(path);
-            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            return self.in_write_lock_with_progress(location, WriteKind::AddWorktree, cancel, progress, None, || {
                 crate::native_worktrees::add(self, location, &folder, branch, start_point, cancel)
             });
         }
@@ -356,7 +348,7 @@ impl Git {
             Some(start) => strings(&["worktree", "add", "-b", branch, "--", &path, start]),
             None => strings(&["worktree", "add", "--", &path, branch]),
         };
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, WriteKind::AddWorktree, cancel, progress, None, || {
             self.run_local_write(location, location.command_directory(), &args, progress, &[])
         })
     }
@@ -365,13 +357,13 @@ impl Git {
     pub fn move_worktree(&self, location: &RepositoryLocation, worktree: &Worktree, destination: &Path) -> Result<()> {
         if self.is_native() {
             linked_path(worktree)?;
-            return self.in_write_lock(location, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::MoveWorktree, &Cancel::new(), None, || {
                 self.release_readers(location);
                 crate::native_worktrees::relocate(self, location, worktree, &full_path(destination))
             });
         }
         let args = strings(&["worktree", "move", "--", &linked_path(worktree)?, &text(&full_path(destination))]);
-        self.relocate_worktree(location, worktree, &args, false)
+        self.relocate_worktree(location, WriteKind::MoveWorktree, worktree, &args, false)
     }
 
     /// `git worktree lock`, with `--reason` when one is given. C#: `LockWorktreeAsync`.
@@ -384,7 +376,7 @@ impl Git {
         let path = linked_path(worktree)?;
         if self.is_native() {
             let reason = reason.filter(|r| !r.trim().is_empty());
-            return self.in_write_lock(location, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::LockWorktree, &Cancel::new(), None, || {
                 crate::native_worktrees::lock(self, location, worktree, reason)
             });
         }
@@ -392,19 +384,19 @@ impl Git {
             None => strings(&["worktree", "lock", "--", &path]),
             Some(reason) => strings(&["worktree", "lock", "--reason", reason, "--", &path]),
         };
-        self.mutate(location, &args, false, false, None)
+        self.mutate(location, WriteKind::LockWorktree, &args, false, false, None)
     }
 
     /// `git worktree unlock`. C#: `UnlockWorktreeAsync`.
     pub fn unlock_worktree(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<()> {
         if self.is_native() {
             linked_path(worktree)?;
-            return self.in_write_lock(location, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::UnlockWorktree, &Cancel::new(), None, || {
                 crate::native_worktrees::unlock(self, location, worktree)
             });
         }
         let args = strings(&["worktree", "unlock", "--", &linked_path(worktree)?]);
-        self.mutate(location, &args, false, false, None)
+        self.mutate(location, WriteKind::UnlockWorktree, &args, false, false, None)
     }
 
     /// `git worktree remove`. C#: `RemoveWorktreeAsync`.
@@ -417,7 +409,7 @@ impl Git {
     pub fn remove_worktree_with(&self, location: &RepositoryLocation, worktree: &Worktree, force: u8) -> Result<()> {
         let path = linked_path(worktree)?;
         if self.is_native() {
-            return self.in_write_lock(location, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::RemoveWorktree, &Cancel::new(), None, || {
                 let from = self.checkout_outside(location, worktree)?;
                 self.release_readers(location);
                 crate::native_worktree_remove::remove(self, &from, worktree, force)
@@ -429,7 +421,7 @@ impl Git {
         }
         args.push("--".to_string());
         args.push(path);
-        self.relocate_worktree(location, worktree, &args, true)
+        self.relocate_worktree(location, WriteKind::RemoveWorktree, worktree, &args, true)
     }
 
     /// Whether a removal of this worktree by this engine stopped halfway and left its marker, and HEAD and the entries
@@ -465,11 +457,12 @@ impl Git {
     fn relocate_worktree(
         &self,
         location: &RepositoryLocation,
+        write: WriteKind,
         worktree: &Worktree,
         args: &[String],
         removes: bool,
     ) -> Result<()> {
-        self.in_write_lock(location, &Cancel::new(), None, || {
+        self.in_write_lock(location, write, &Cancel::new(), None, || {
             let mut directory = location.command_directory().clone();
             if same_text(&text(&directory), &text(&worktree.path)) {
                 let candidates = self.worktrees(location)?;

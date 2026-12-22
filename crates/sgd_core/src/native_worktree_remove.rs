@@ -143,7 +143,7 @@ pub(crate) fn remove(git: &Git, location: &RepositoryLocation, worktree: &Worktr
             ));
         }
         if force == 0 {
-            refuse_submodules(&found.admin, &folder, REMOVE)?;
+            refuse_submodules(&found.admin, &folder, git.format_for(location)?, REMOVE)?;
         }
     }
     step("worktree-remove:checked", false)?;

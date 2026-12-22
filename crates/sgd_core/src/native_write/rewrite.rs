@@ -52,7 +52,7 @@ pub(super) fn verify_checkout(repo: &Repository, branch: &str, expected: Oid) ->
 
 fn committer(git: &Git, repo: &Repository) -> Result<Ident> {
     let config = repo.config()?;
-    Ok(identity::reflog_committer(git, &config, None))
+    identity::reflog_committer(git, &config, None)
 }
 
 fn step(name: &str, what: &str) -> Result<()> {
@@ -164,7 +164,7 @@ pub fn undo_commit(
         .remove(0)
         .ok_or_else(|| git_error("Git could not read one of the selected commit messages.", 1))?;
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
 
     let head_lock = HeadLock::take(&repo, OP)?;
@@ -382,9 +382,9 @@ pub fn squash_commits(
     let committer_ident = identity::resolve(git, &config, identity, Role::Committer)?;
     let author = identity::signature(git, Role::Author, &author_ident)?;
     let committer = identity::signature(git, Role::Committer, &committer_ident)?;
-    let who = identity::reflog_committer(git, &config, None);
+    let who = identity::reflog_committer(git, &config, None)?;
     drop(config);
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
 
     let head_lock = HeadLock::take(&repo, OP)?;

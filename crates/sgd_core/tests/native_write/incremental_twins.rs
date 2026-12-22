@@ -108,6 +108,69 @@ fn a_journal_path_libgit2_cannot_take_ends_in_a_full_scan() {
     assert_eq!(twins.read(Some(vec!["d.txt".into()]), "the next one"), "incremental");
 }
 
+/// The files outside the working folder that decide what a status shows: the watch does not report them, so a status
+/// with an empty journal has to notice each of them itself.
+#[test]
+fn a_rule_file_outside_the_working_folder_that_changed_is_noticed() {
+    /// The configuration (`<outside>` is the folder of the sandbox), the changed file, its text before and after.
+    type Case = (&'static str, &'static str, &'static str, &'static str, &'static str);
+    let attributes = ("# nothing\n", "*.txt text\n");
+    let ignore = ("# nothing\n", "*.log\n");
+    let cases: [Case; 7] = [
+        ("core.attributesFile", "[core]\n\tattributesFile = <outside>/rules\n", "rules", attributes.0, attributes.1),
+        ("info/attributes", "", "repo/.git/info/attributes", attributes.0, attributes.1),
+        ("core.excludesFile", "[core]\n\texcludesFile = <outside>/rules\n", "rules", ignore.0, ignore.1),
+        ("info/exclude", "", "repo/.git/info/exclude", ignore.0, ignore.1),
+        (
+            "an included configuration file",
+            "[include]\n\tpath = <outside>/more\n",
+            "more",
+            "[core]\n\tautocrlf = false\n",
+            "[core]\n\tautocrlf = input\n[core]\n\texcludesFile = <outside>/ignored\n",
+        ),
+        (
+            "a file an included one includes",
+            "[include]\n\tpath = <outside>/first\n",
+            "more",
+            "",
+            "[core]\n\texcludesFile = <outside>/ignored\n",
+        ),
+        (
+            "the worktree's own configuration",
+            "[extensions]\n\tworktreeConfig = true\n",
+            "repo/.git/config.worktree",
+            "",
+            "[core]\n\texcludesFile = <outside>/ignored\n",
+        ),
+    ];
+    for (what, config, file, before, after) in cases {
+        let sb = Sandbox::new("outside_rules");
+        let dir = sb.init("repo");
+        let outside = dir.parent().unwrap().to_path_buf();
+        let place = |text: &str| text.replace("<outside>", &outside.to_string_lossy().replace('\\', "/"));
+        write(&outside, "ignored", "*.log\n");
+        write(&outside, "first", &place("[include]\n\tpath = <outside>/more\n"));
+        write(&dir, "a.txt", "x\r\ny\r\n");
+        sb.commit(&dir, "base");
+        let own = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        std::fs::write(dir.join(".git/config"), own + &place(config)).unwrap();
+        std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+        write(&outside, file, &place(before));
+        write(&dir, "new.log", "not tracked\n");
+        // not as the index has it, so its content is compared
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        std::fs::File::options().write(true).open(dir.join("a.txt")).unwrap().set_modified(time).unwrap();
+
+        let mut twins = Twins::open(&dir);
+        assert_eq!(twins.read(Some(Vec::new()), what), "incremental", "{what}");
+        let rows = |twins: &Twins| twins.theirs.status_command(&twins.location).unwrap().changes;
+        let old = rows(&twins);
+        write(&outside, file, &place(after));
+        assert_ne!(old, rows(&twins), "{what}: the case changes nothing in Git either");
+        twins.read(Some(Vec::new()), what);
+    }
+}
+
 /// T5: Git 2.56.1 switches branches between two statuses. Ours equals Git's after it, with the journal holding the
 /// paths the switch wrote (as the watch reports them) and with a journal that holds none of them: the index and HEAD
 /// changed, so the paths alone are not trusted. Every other pair of switches throws an edit away

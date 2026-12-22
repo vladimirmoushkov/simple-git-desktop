@@ -381,6 +381,9 @@ fn a_racy_entry_whose_blob_is_missing_is_smudged_like_git_does() {
     let rig = Rig::based("racy-missing-blob");
     let (git_dir, native_dir) = (rig.pair.git.clone(), rig.pair.native.clone());
     for dir in [&git_dir, &native_dir] {
+        // the change time moves when the file's times are set below; where a second passes between that and the `add`,
+        // neither Git nor the engine takes the file for the entry's, in one copy and not the other
+        git_ok(dir, &["config", "core.trustctime", "false"]);
         write(dir, "f", "bbbb");
         git_ok(dir, &["add", "f"]);
         let id = git_ok(dir, &["rev-parse", ":f"]).trim().to_string();

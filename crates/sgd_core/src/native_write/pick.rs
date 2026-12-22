@@ -104,9 +104,9 @@ impl<'a> Run<'a> {
         let config = repo.config()?;
         guards::refuse_valueless(&config, OP, &["commit.cleanup", "advice.mergeconflict"])?;
         let advice = config.get_bool("advice.mergeConflict").unwrap_or(true);
-        let who = identity::reflog_committer(git, &config, None);
+        let who = identity::reflog_committer(git, &config, None)?;
         drop(config);
-        let mut hooks = HookSet::locate(git, &repo);
+        let mut hooks = HookSet::locate(git, &repo, OP)?;
         refuse_unreproduced_hooks(&mut hooks, OP)?;
         // a pick that will commit needs a committer date this engine reads: found out now, not after the files are written
         if !options.no_commit {
@@ -396,11 +396,21 @@ impl<'a> Run<'a> {
 
     fn result(&self, outcome: Outcome, created: Vec<String>, summary: String) -> Result<CherryPickResult> {
         match outcome {
-            Outcome::Done => Ok(CherryPickResult::done(said_with(&summary, &self.notices), created)),
+            Outcome::Done => Ok(CherryPickResult {
+                notices: self.notices.clone(),
+                ..CherryPickResult::done(said_with(&summary, &self.notices), created)
+            }),
             Outcome::Stopped { kind, paths, message } => {
                 let message = said_with(&message, &self.notices);
                 let state = self.git.read_cherry_pick_state(self.location)?;
-                Ok(CherryPickResult { state, stop: Some(kind), conflicted_paths: paths, message, created: Vec::new() })
+                Ok(CherryPickResult {
+                    state,
+                    stop: Some(kind),
+                    conflicted_paths: paths,
+                    message,
+                    created: Vec::new(),
+                    notices: self.notices.clone(),
+                })
             }
         }
     }
@@ -718,13 +728,14 @@ fn clear_pick_files(git_dir: &Path) {
 
 // ------------------------------------------------------------------------------------------------------- abort
 
-/// `git cherry-pick --abort`: back to where the sequence began (several commits) or to HEAD (one commit).
+/// `git cherry-pick --abort`: back to where the sequence began (several commits) or to HEAD (one commit). Returns what Git
+/// warns of: the files left as they are, or that nothing was taken back.
 pub fn abort_cherry_pick(
     git: &Git,
     location: &RepositoryLocation,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     cancel.check()?;
     let git_dir = location.git_directory.clone();
     let Some(files) = read_sequencer_files(&git_dir) else {
@@ -747,7 +758,7 @@ pub fn abort_cherry_pick(
             // Git warns ("You seem to have moved HEAD. Not rewinding, check your HEAD!"), leaves the files and HEAD
             // alone, removes the sequencer folder and succeeds: the pick is over, whatever the person committed stays
             let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
-            return Ok(());
+            return Ok(vec![crate::cherry_pick::HEAD_MOVED.to_string()]);
         }
         original
     } else {
@@ -756,7 +767,7 @@ pub fn abort_cherry_pick(
     // a sequence ends with Git's `fatal: cherry-pick failed` when it cannot go back; a single pick's abort has no such line
     reset_merge(&mut run, target).map_err(|error| if sequenced { pick_failed(error) } else { error })?;
     clear_pick_state(&git_dir);
-    Ok(())
+    Ok(run.notices)
 }
 
 /// The paths a refused move names, each with the words of Git's plumbing for it (`reset --merge`'s
@@ -881,6 +892,7 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
             None => error,
         }
     })?;
+    run.notices.extend(landed.notices);
     if landed.rewritten || !unmerged.is_empty() {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);
     }

@@ -179,7 +179,7 @@ pub fn commit(
     } else {
         cleanup_mode(&repo)?
     };
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, "commit")?;
     hooks.ensure_runnable("commit", &ALL_HOOKS)?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
     let hook_environment = commit_environment(&repo);

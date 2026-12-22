@@ -10,16 +10,11 @@ use std::path::{Path, PathBuf};
 const NOT_MOVED_YET: &[&str] = &[
     "native.rs",
     "native_stash_apply.rs",
-    "native_worktrees.rs",
     "native_write/integrate.rs",
     "native_write/merge_compute.rs",
     "native_write/pick.rs",
     "native_write/worktree_guard.rs",
     "native_write/worktree_writer.rs",
-    "network_packed.rs",
-    "network_refs.rs",
-    "ref_store/stash_log.rs",
-    "stash.rs",
 ];
 
 /// Calls that pick SHA-1 silently or name a format of git2's, and what to use.

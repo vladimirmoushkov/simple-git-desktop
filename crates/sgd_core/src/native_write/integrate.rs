@@ -141,9 +141,16 @@ pub(super) fn worked_tree(
                 // the stage's path, mode and blob: what the conflict's rendering reads
                 let entry = |m: &MergedEntry| Some(stage_entry(m));
                 let (b, o_entry, t_entry) = (base.and_then(entry), entry(o), entry(t));
-                let rendered =
-                    merge_state::render_conflict(repo, b.as_ref(), o_entry.as_ref(), t_entry.as_ref(), labels, style)?
-                        .ok_or_else(|| refuse(format!("the conflict at {name} cannot be written")))?;
+                let rendered = merge_state::render_conflict(
+                    repo,
+                    b.as_ref(),
+                    o_entry.as_ref(),
+                    t_entry.as_ref(),
+                    labels,
+                    style,
+                    computed.algorithm,
+                )?
+                .ok_or_else(|| refuse(format!("the conflict at {name} cannot be written")))?;
                 let blob = repo.blob(&rendered).map_err(|e| super::fatal(&e))?;
                 entries.push((first.path.clone(), o.mode, blob));
                 if base.is_some() {
@@ -364,9 +371,14 @@ fn set_stages(index: &mut Index, stages: &[&MergedEntry]) -> Result<()> {
     let mut done: Vec<&[u8]> = Vec::new();
     for entry in stages {
         if !done.contains(&entry.path.as_slice()) {
-            let path = std::path::Path::new(std::str::from_utf8(&entry.path).unwrap_or(""));
-            let _ = index.conflict_remove(path);
-            let _ = index.remove(path, 0);
+            let path = crate::paths::from_bytes(&entry.path).ok_or_else(|| {
+                git_error(
+                    format!("fatal: {} is not a name a file can have here", String::from_utf8_lossy(&entry.path)),
+                    128,
+                )
+            })?;
+            let _ = index.conflict_remove(&path);
+            let _ = index.remove(&path, 0);
             done.push(&entry.path);
         }
         index.add(&stage_entry(entry)).map_err(|e| super::fatal(&e))?;
@@ -456,6 +468,10 @@ fn merge_branch_run(
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
     // Git reads the cleanup mode first, whatever the merge turns out to be (a fast-forward and "Already up to date." too)
     super::commit::check_cleanup_value(&repo)?;
+    // so it does an unknown `diff.algorithm`
+    if let Err(refusal) = super::merge_compute::Algorithm::of_merges(&repo.config()?) {
+        return Err(unsupported_error(OP.to_string(), refusal.to_string()));
+    }
     let their_ref = format!("refs/heads/{source}");
     let theirs = repo
         .refname_to_id(&their_ref)
@@ -468,11 +484,11 @@ fn merge_branch_run(
         write_state_file(repo.path(), "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
         return Ok(Vec::new());
     }
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
     refuse_unreproduced_hooks(&mut hooks, OP)?;
     let config = repo.config()?;
-    let who = identity::reflog_committer(git, &config, None);
+    let who = identity::reflog_committer(git, &config, None)?;
     drop(config);
     let head_commit = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?;
     let head_tree = head_commit.tree_id();

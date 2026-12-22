@@ -15,12 +15,12 @@ use super::refs::{lock_packed, read_if_there};
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::native_write::hooks::HookSet;
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 const OP: &str = "drop a stash";
-const ZERO: &str = "0000000000000000000000000000000000000000";
 
 struct Held {
     lock: PathBuf,
@@ -93,7 +93,7 @@ pub(crate) fn reflog_message(message: &str) -> String {
 }
 
 /// The reflog's lines, oldest first, each `(old, new, whole line without its end)`.
-fn read_log(log: &Path) -> Result<Vec<(String, String, String)>> {
+fn read_log(log: &Path, ids: Format) -> Result<Vec<(String, String, String)>> {
     let bytes = match std::fs::read(log) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -103,15 +103,9 @@ fn read_log(log: &Path) -> Result<Vec<(String, String, String)>> {
         .map_err(|_| unsupported_error(OP, "the stash list is not text, so it cannot be rewritten safely"))?;
     let mut lines = Vec::new();
     for line in text.split('\n').filter(|l| !l.is_empty()) {
-        let (head, _) = line.split_at(line.len().min(82));
-        let (old, new) = (head.get(..40), head.get(41..81));
-        let (Some(old), Some(new)) = (old, new) else {
+        let Some((old, new, _)) = ids.reflog_ids(line) else {
             return Err(unsupported_error(OP, "a line of the stash list has a form this code does not rewrite"));
         };
-        let valid = |id: &str| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit());
-        if !valid(old) || !valid(new) || line.as_bytes().get(40) != Some(&b' ') {
-            return Err(unsupported_error(OP, "a line of the stash list has a form this code does not rewrite"));
-        }
         lines.push((old.to_string(), new.to_string(), line.to_string()));
     }
     Ok(lines)
@@ -142,7 +136,8 @@ pub(crate) fn push_entry(
     let log = common.join("logs").join("refs").join("stash");
     let mut ref_lock = Held::take(&reference, "refs/stash")?;
     let mut log_lock = Held::take(&log, "logs/refs/stash")?;
-    let lines = read_log(&log)?;
+    let ids = Format::of_id(new);
+    let lines = read_log(&log, ids)?;
     let loose = read_reference(&reference)?;
     // the value the reference has now: its file, or (after a `git gc`) the packed one, which the caller read
     let current = loose.clone().or_else(|| expected.map(|id| id.to_string()));
@@ -158,7 +153,7 @@ pub(crate) fn push_entry(
         }
         _ => {}
     }
-    let old = current.unwrap_or_else(|| ZERO.to_string());
+    let old = current.unwrap_or_else(|| ids.zero_hex().to_string());
     let mut text: String = lines.iter().map(|(_, _, line)| format!("{line}\n")).collect();
     text.push_str(&format!("{old} {new} {who}\t{}\n", reflog_message(message)));
     log_lock.replace(&log, &text)?;
@@ -187,18 +182,23 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
         return Err(unsupported_error(OP, reason.reason().to_string()));
     }
     if let Ok(repo) = git2::Repository::open(location.command_directory())
-        && HookSet::locate(git, &repo).is_active("reference-transaction")
+        && HookSet::locate(git, &repo, OP)?.is_active("reference-transaction")
     {
         return Err(unsupported_error(
             OP,
             "the reference-transaction hook is active, and Git would announce this update to it",
         ));
     }
+    drop_line(common, git.format_for(location)?, index, id)
+}
+
+/// The files of [`drop_entry`], after its checks.
+fn drop_line(common: &Path, ids: Format, index: usize, id: &str) -> Result<bool> {
     let reference = common.join("refs").join("stash");
     let log = common.join("logs").join("refs").join("stash");
     let mut ref_lock = Held::take(&reference, "refs/stash")?;
     let mut log_lock = Held::take(&log, "logs/refs/stash")?;
-    let lines = read_log(&log)?;
+    let lines = read_log(&log, ids)?;
     let current = read_reference(&reference)?;
     if current.as_deref() != lines.last().map(|(_, new, _)| new.as_str()) {
         // the reference and its reflog disagree: Git would answer by its own rules
@@ -209,7 +209,7 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
         return Ok(false);
     }
     let mut kept = String::new();
-    let mut last_new = ZERO.to_string();
+    let mut last_new = ids.zero_hex().to_string();
     let mut any = false;
     for (position, (_, new, line)) in lines.iter().enumerate() {
         if position == at {
@@ -217,7 +217,7 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
         }
         any = true;
         kept.push_str(&last_new);
-        kept.push_str(&line[40..]);
+        kept.push_str(&line[ids.hex_len()..]);
         kept.push('\n');
         last_new = new.clone();
     }
@@ -276,6 +276,33 @@ mod tests {
         std::fs::write(&foreign, "theirs").unwrap();
         drop(held);
         assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "theirs");
+    }
+
+    /// The list of a SHA-256 repository is written and rewritten with its own zeros and lengths, like a SHA-1 one's.
+    #[test]
+    fn the_list_keeps_the_ids_of_its_repository() {
+        for ids in [Format::Sha1, Format::Sha256] {
+            let folder = Folder::new(&format!("stash-list-{ids:?}"));
+            let made: Vec<git2::Oid> = (1..=3u8).map(|byte| ids.id_of(&vec![byte; ids.raw_len()]).unwrap()).collect();
+            let who = "A U Thor <a@example.com> 1700000000 +0000";
+            for (at, id) in made.iter().enumerate() {
+                let before = at.checked_sub(1).map(|before| made[before]);
+                push_entry(folder.path(), before, *id, who, &format!("stash {at}")).unwrap();
+            }
+            let (log, reference) = (folder.path().join("logs/refs/stash"), folder.path().join("refs/stash"));
+            let line = |old: &str, new: git2::Oid, at: usize| format!("{old} {new} {who}\tstash {at}\n");
+            let (zero, first) = (ids.zero_hex(), made[0].to_string());
+            let all = [line(zero, made[0], 0), line(&first, made[1], 1), line(&made[1].to_string(), made[2], 2)];
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), all.concat());
+
+            assert!(!drop_line(folder.path(), ids, 1, &first).unwrap(), "another stash is there");
+            assert!(drop_line(folder.path(), ids, 1, &made[1].to_string()).unwrap());
+            let kept = [line(zero, made[0], 0), line(&first, made[2], 2)];
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), kept.concat());
+            assert_eq!(std::fs::read_to_string(&reference).unwrap(), format!("{}\n", made[2]));
+            assert!(drop_line(folder.path(), ids, 1, &first).unwrap());
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), line(zero, made[2], 2));
+        }
     }
 
     #[test]

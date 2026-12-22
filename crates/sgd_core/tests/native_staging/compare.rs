@@ -8,9 +8,7 @@ use std::path::Path;
 
 /// Git's command route, with the same private environment as the engine under test.
 pub fn oracle() -> Git {
-    let executable =
-        Git::find().expect("Git is required for these tests").executable().expect("a command Git").to_path_buf();
-    Git::with_environment(executable, base_variables())
+    Git::with_environment(crate::common::git_executable(), base_variables())
 }
 
 /// The engine follows the newest Git's words (2.56: `git config set advice.…` in the hint, and an `unable to index file`
@@ -246,7 +244,7 @@ fn forget_stat(dir: &Path) {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let listing = git_ok(dir, &["ls-files", "-s", "-z"]);
-    let mut command = Command::new("git");
+    let mut command = Command::new(crate::common::git_executable());
     command.current_dir(dir).args(["update-index", "-z", "--index-info"]).env("LC_ALL", "C");
     for (name, value) in base_variables() {
         command.env(name, value);

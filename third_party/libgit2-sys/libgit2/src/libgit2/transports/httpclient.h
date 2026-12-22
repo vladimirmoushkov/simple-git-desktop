@@ -46,7 +46,8 @@ typedef struct {
 	/* To POST a payload, either set content_length OR set chunked. */
 	size_t content_length;             /**< Length of the POST body */
 	unsigned chunked : 1,              /**< Post with chunking */
-	         expect_continue : 1;      /**< Use expect/continue negotiation */
+	         expect_continue : 1,      /**< Use expect/continue negotiation */
+	         new_connection : 1;       /**< Simple Git Desktop: not on a used one */
 } git_http_request;
 
 typedef struct {
@@ -121,6 +122,17 @@ extern int git_http_client_send_request(
  * @return true if there's already a response to read, false otherwise
  */
 extern bool git_http_client_has_response(git_http_client *client);
+
+/*
+ * Simple Git Desktop: whether the last request failed only because the
+ * connection it went on, kept from an earlier request, was closed by the other
+ * side: nothing of the answer came. When true, the client is ready to send the
+ * request again, on a new connection; that attempt never answers true here.
+ *
+ * @param client the client to examine
+ * @return true if the request can be sent again, false otherwise
+ */
+extern bool git_http_client_was_closed(git_http_client *client);
 
 /**
  * Sends the given buffer to the remote as part of the request body.  The

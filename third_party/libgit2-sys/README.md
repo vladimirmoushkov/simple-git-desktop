@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in eighteen files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-four files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`) and declarations in the crate's `lib.rs` (patches 5 and 9); the list below says which change does what. It replaces the crates.io
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -3010,6 +3010,780 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_lis
  		break;
 ```
 
+### 14. transports/httpclient.c, httpclient.h, http.c and winhttp.c (challenges, proxies, closed connections)
+
+`httpclient.c` and `http.c` are libgit2's own HTTP client, used on macOS and Linux; Windows has WinHTTP.
+
+- **A challenge in an answer that refused nothing** (`apply_credentials`). A server that put `WWW-Authenticate` or
+  `Proxy-Authenticate` beside a 200 or in a redirect ended the app: the next request went to answer the challenge, had no
+  sign-in, and read through the null pointer. With a scheme libgit2 does not know the operation failed instead. Git ignores
+  such a header, and so does the client now: without a sign-in, and none begun, there is nothing to do.
+- **An http address behind a proxy** (`use_forward_proxy`, `server_connect`). Upstream used a proxy for https (CONNECT) only.
+  For an http address it connected to the server itself, and wrote the request meant for the proxy there, with the proxy's
+  sign-in in `Proxy-Authorization`. The connection is made to the proxy now, and is the request's from then on.
+- **The request line for a proxy** has no user name or password (`generate_request`), as curl writes it.
+- **A 407** is answered from its own challenge (`read_response` clears the proxy's old ones), with the kinds of sign-in the
+  proxy offered (`handle_proxy_auth` passed the server's). One that comes when the request cannot be repeated says it is the
+  proxy's (`handle_response`).
+- **A sign-in this build does not have** (`scheme_is_supported`). The NTLM and Negotiate of upstream's list are stubs outside
+  Windows. A server that offered NTLM beside Basic could not be used at all: NTLM was chosen, and refused by libgit2 itself.
+  They are left out of the choice now, and when nothing else is offered the message says what was asked for
+  (`unsupported_auth`; the app refuses it by name).
+- **A connection that the other side closed without a word** (`connection_failed`, `git_http_client_was_closed`). A server or a
+  proxy may close a connection it kept open at any time, and that shows only when the next request fails. As in curl, the
+  request goes out again on a new connection, when the failed one had been used before and no byte of the answer had come. Only
+  for requests that ask: the GETs, and the POST to `git-upload-pack`, whose body `http.c` keeps for it. A failure on a new
+  connection, after a part of an answer, or by a timeout is reported as before, and so is one of a CONNECT (curl does not
+  repeat it either).
+- **What is pushed goes on a new connection** (`new_connection`), and is never sent twice. curl sends a push again when the
+  connection was closed, although it cannot know whether the server took it. The price is one more connection for each push.
+- **Another server or another scheme** (a redirect) never reuses a tunnel, and a request without a proxy never the proxy of
+  the one before (`setup_hosts`, `http_client_connect`). The sign-in at the proxy is kept while the proxy is the same: its
+  address's sign-in is offered once only, so a second 407 would end the operation.
+- **An https proxy's certificate** is checked for the proxy's host, by the system only (git2 has no callback for it). When it
+  is refused the message says it is the proxy's (`proxy_connect_stream`), so nobody is asked to trust the server's for it.
+- **WinHTTP: a proxy that could not be set** (`winhttp_stream_connect`). `error` held the length of the converted address, not
+  a failure, when `WinHttpSetOption(WINHTTP_OPTION_PROXY)` failed. The callers look for a negative value only, so the
+  request was sent to the server without the proxy, and with WinHTTP's own redirects and sign-in still on. The same for a request
+  header (an `http.extraHeader`) and the options after the proxy. All of them return -1 now.
+- **WinHTTP: no proxy means none** (`winhttp_connect`). The session was opened with WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, the proxy of
+  the machine (`netsh winhttp set proxy`). Git does not read that one, and with no proxy chosen the requests, and the sign-in of
+  an http address, could go to it. The session has none now; a chosen proxy is set on each request, as before. Test:
+  `native_machine_proxy` (Windows only).
+
+  The two for WinHTTP were **not compiled and not run** here: reasoned from the source and from the documentation of `WinHttpSetOption`,
+  `WinHttpAddRequestHeaders` and `MultiByteToWideChar`. The Windows CI has to check: it compiles without a warning; the proxy
+  tests of `native_transport.rs` and `native_proxy.rs` pass; a proxy WinHTTP refuses (host `a b`, given to libgit2 directly, as
+  the engine refuses it first) ends in "failed to set proxy" with no connection to the server; an `http.extraHeader` with a
+  line break ends in "failed to add a header" with no request sent.
+
+Tests: `cargo test -p sgd_core --test native_challenges --test native_proxy`, and with
+`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` `--test native_http_proxy --test native_transport`.
+
+```diff
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -123,6 +123,14 @@ struct git_http_client {
+ 	         keepalive : 1,
+ 	         request_chunked : 1;
+ 
++	/*
++	 * Simple Git Desktop: the request went on a connection that had one
++	 * before it; a part of its answer came; the connection failed before that.
++	 */
++	unsigned reused : 1,
++	         answered : 1,
++	         was_closed : 1;
++
+ 	/* Temporary buffers to avoid extra mallocs */
+ 	git_str request_msg;
+ 	git_str read_buf;
+@@ -295,6 +303,16 @@ GIT_INLINE(bool) challenge_matches_scheme(
+ 	return false;
+ }
+ 
++/*
++ * Simple Git Desktop: NTLM and Negotiate are in the list of schemes whether or
++ * not this libgit2 is built with them. One that it does not have asks for no
++ * credentials, and never stands in the way of another.
++ */
++GIT_INLINE(bool) scheme_is_supported(git_http_auth_scheme *scheme)
++{
++	return scheme->init_context != git_http_auth_dummy;
++}
++
+ static git_http_auth_scheme *scheme_for_challenge(const char *challenge)
+ {
+ 	size_t i;
+@@ -322,7 +340,9 @@ GIT_INLINE(void) collect_authinfo(
+ 	git_vector_foreach(challenges, i, challenge) {
+ 		if ((scheme = scheme_for_challenge(challenge)) != NULL) {
+ 			*schemetypes |= scheme->type;
+-			*credtypes |= scheme->credtypes;
++
++			if (scheme_is_supported(scheme))
++				*credtypes |= scheme->credtypes;
+ 		}
+ 	}
+ }
+@@ -431,19 +451,36 @@ GIT_INLINE(int) stream_write(
+ 	return git_stream__write_full(server->stream, data, len, 0);
+ }
+ 
++/*
++ * Simple Git Desktop: writing or reading failed. When that is a connection that
++ * was used before, and nothing of the answer had come, the other side most
++ * likely closed it while it was idle (see `git_http_client_was_closed`).
++ */
++static void connection_failed(git_http_client *client, int error)
++{
++	if (client->reused && !client->answered && error != GIT_TIMEOUT)
++		client->was_closed = 1;
++}
++
+ GIT_INLINE(int) client_write_request(git_http_client *client)
+ {
+ 	git_stream *stream = client->current_server == PROXY ?
+ 		             client->proxy.stream : client->server.stream;
++	int error;
++
++	client->answered = 0;
+ 
+ 	git_trace(GIT_TRACE_TRACE,
+ 	          "Sending request:\n%.*s",
+ 	          (int)client->request_msg.size, client->request_msg.ptr);
+ 
+-	return git_stream__write_full(stream,
++	if ((error = git_stream__write_full(stream,
+ 				      client->request_msg.ptr,
+ 	                              client->request_msg.size,
+-				      0);
++				      0)) < 0)
++		connection_failed(client, error);
++
++	return error;
+ }
+ 
+ static const char *name_for_method(git_http_method method)
+@@ -477,7 +514,8 @@ static bool best_scheme_and_challenge(
+ 		git_vector_foreach(challenges, j, challenge) {
+ 			git_http_auth_scheme *scheme = &auth_schemes[i];
+ 
+-			if (challenge_matches_scheme(challenge, scheme) &&
++			if (scheme_is_supported(scheme) &&
++			    challenge_matches_scheme(challenge, scheme) &&
+ 			    (scheme->credtypes & credentials->credtype)) {
+ 				*scheme_out = scheme;
+ 				*challenge_out = challenge;
+@@ -570,6 +608,14 @@ static int apply_credentials(
+ 	if (!auth && !git_vector_length(challenges))
+ 		return 0;
+ 
++	/*
++	 * Simple Git Desktop: a challenge in an answer that refused nothing (beside
++	 * a 200, in a redirect) comes here without credentials: nothing to do.
++	 * Upstream read through the null pointer. See third_party/libgit2-sys/README.md.
++	 */
++	if (!credentials)
++		return 0;
++
+ 	if (!auth) {
+ 		challenge = init_auth_context(server, challenges, credentials);
+ 		auth = server->auth_context;
+@@ -709,6 +755,18 @@ static bool use_connect_proxy(git_http_client *client)
+     return client->proxy.url.host && !strcmp(client->server.url.scheme, "https");
+ }
+ 
++/*
++ * Simple Git Desktop: an http address behind a proxy. The request goes to the
++ * proxy itself, with the whole address in its first line; there is no CONNECT.
++ * Upstream wrote that request (and the proxy's credentials) to the server.
++ * The connection to the proxy is then `client->server.stream`: all that
++ * follows (bodies, answers) belongs to the one request.
++ */
++static bool use_forward_proxy(git_http_client *client)
++{
++	return client->proxy.url.host && strcmp(client->server.url.scheme, "https");
++}
++
+ static int generate_request(
+ 	git_http_client *client,
+ 	git_http_request *request)
+@@ -727,10 +785,13 @@ static int generate_request(
+ 	git_str_puts(buf, name_for_method(request->method));
+ 	git_str_putc(buf, ' ');
+ 
+-	if (request->proxy && strcmp(request->url->scheme, "https"))
+-		git_net_url_fmt(buf, request->url);
+-	else
+-		git_net_url_fmt_path(buf, request->url);
++	/* Simple Git Desktop: the address for a proxy has no user name or password */
++	if (request->proxy && strcmp(request->url->scheme, "https")) {
++		git_str_printf(buf, "%s://", request->url->scheme);
++		puts_host_and_port(buf, request->url, false);
++	}
++
++	git_net_url_fmt_path(buf, request->url);
+ 
+ 	git_str_puts(buf, " HTTP/1.1\r\n");
+ 
+@@ -926,7 +987,7 @@ static int setup_hosts(
+ 	git_http_client *client,
+ 	git_http_request *request)
+ {
+-	int ret, diff = 0;
++	int ret, diff = 0, proxy_diff = 0;
+ 
+ 	GIT_ASSERT_ARG(client);
+ 	GIT_ASSERT_ARG(request);
+@@ -938,19 +999,34 @@ static int setup_hosts(
+ 
+ 	diff |= ret;
+ 
+-	if (request->proxy &&
+-	    (ret = server_setup_from_url(&client->proxy, request->proxy)) < 0)
+-		return ret;
++	if (request->proxy) {
++		if ((proxy_diff = server_setup_from_url(&client->proxy, request->proxy)) < 0)
++			return proxy_diff;
++	} else if (client->proxy.url.host) {
++		/* Simple Git Desktop: the proxy of an earlier request is not this one's */
++		git_net_url_dispose(&client->proxy.url);
++		proxy_diff = 1;
++	}
+ 
+-	diff |= ret;
++	diff |= proxy_diff;
+ 
+ 	if (diff) {
+ 		free_auth_context(&client->server);
+-		free_auth_context(&client->proxy);
+ 
+ 		client->connected = 0;
++
++		/* Simple Git Desktop: a tunnel leads to one server only */
++		client->proxy_connected = 0;
+ 	}
+ 
++	/*
++	 * Simple Git Desktop: another server behind the same proxy (a redirect
++	 * from http to https) keeps the sign-in at the proxy. Its address's
++	 * credentials are offered once only, so a second 407 would end it.
++	 */
++	if (proxy_diff)
++		free_auth_context(&client->proxy);
++
+ 	return 0;
+ }
+ 
+@@ -978,6 +1054,29 @@ GIT_INLINE(void) save_early_response(
+ 	memset(response, 0, sizeof(git_http_response));
+ }
+ 
++/*
++ * Simple Git Desktop: connects to the proxy. A certificate that is refused is
++ * said to be the proxy's, so that nobody is asked to trust the server's.
++ */
++static int proxy_connect_stream(git_http_client *client)
++{
++	int error;
++
++	if ((error = server_create_stream(&client->proxy)) < 0)
++		return error;
++
++	error = server_connect_stream(&client->proxy,
++		client->opts.proxy_certificate_check_cb,
++		client->opts.proxy_certificate_check_payload);
++
++	if (error == GIT_ECERTIFICATE)
++		git_error_set(GIT_ERROR_HTTP,
++			"the certificate of the proxy %s is not valid",
++			client->proxy.url.host);
++
++	return error;
++}
++
+ static int proxy_connect(
+ 	git_http_client *client,
+ 	git_http_request *request)
+@@ -989,10 +1088,7 @@ static int proxy_connect(
+ 		git_trace(GIT_TRACE_DEBUG, "Connecting to proxy %s port %s",
+ 			  client->proxy.url.host, client->proxy.url.port);
+ 
+-		if ((error = server_create_stream(&client->proxy)) < 0 ||
+-		    (error = server_connect_stream(&client->proxy,
+-			client->opts.proxy_certificate_check_cb,
+-			client->opts.proxy_certificate_check_payload)) < 0)
++		if ((error = proxy_connect_stream(client)) < 0)
+ 			goto done;
+ 
+ 		client->proxy_connected = 1;
+@@ -1041,6 +1137,19 @@ static int server_connect(git_http_client *client)
+ 
+ 	client->current_server = SERVER;
+ 
++	/*
++	 * Simple Git Desktop: made and checked as a connection to the proxy (its
++	 * address, its certificate, its callback), then used for the request.
++	 */
++	if (use_forward_proxy(client)) {
++		if ((error = proxy_connect_stream(client)) < 0)
++			goto done;
++
++		client->server.stream = client->proxy.stream;
++		client->proxy.stream = NULL;
++		goto done;
++	}
++
+ 	if (client->proxy.stream)
+ 		error = git_tls_stream_wrap(&client->server.stream, client->proxy.stream, url->host);
+ 	else
+@@ -1079,9 +1188,17 @@ static int http_client_connect(
+ 
+ 	/* We're connected to our destination server; no need to reconnect */
+ 	if (client->connected && client->keepalive &&
+-	    (client->state == NONE || client->state == DONE))
++	    (client->state == NONE || client->state == DONE) &&
++	    !request->new_connection) {
++		client->reused = 1;
+ 		return 0;
++	}
+ 
++	/* Simple Git Desktop: the tunnel ends at the old connection */
++	if (client->connected)
++		client->proxy_connected = 0;
++
++	client->reused = 0;
+ 	client->connected = 0;
+ 	client->request_count = 0;
+ 
+@@ -1104,6 +1221,12 @@ static int http_client_connect(
+ 
+ 		if ((error = proxy_connect(client, request)) < 0)
+ 			goto on_error;
++	} else {
++		/* Simple Git Desktop: no tunnel is left from an earlier request */
++		close_stream(&client->proxy);
++		reset_auth_connection(&client->proxy);
++
++		client->proxy_connected = 0;
+ 	}
+ 
+ 	git_trace(GIT_TRACE_DEBUG, "Connecting to remote %s port %s",
+@@ -1152,6 +1275,11 @@ GIT_INLINE(int) client_read(git_http_client *client)
+ 
+ 	read_len = git_stream_read(stream, buf, max_len);
+ 
++	if (read_len > 0)
++		client->answered = 1;
++	else
++		connection_failed(client, (int)read_len);
++
+ 	if (read_len >= 0) {
+ 		client->read_buf.size += read_len;
+ 
+@@ -1298,6 +1426,8 @@ int git_http_client_send_request(
+ 	if (client->state == READING_BODY)
+ 		complete_response_body(client);
+ 
++	client->was_closed = 0;
++
+ 	/* If we're waiting for proxy auth, don't sending more requests. */
+ 	if (client->state == HAS_EARLY_RESPONSE)
+ 		return 0;
+@@ -1348,6 +1478,25 @@ done:
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: true, once, when the last request failed because the
++ * connection it went on, kept from an earlier request, was closed before
++ * anything of the answer came. The next request goes on a new connection.
++ */
++bool git_http_client_was_closed(git_http_client *client)
++{
++	if (!client->was_closed)
++		return false;
++
++	client->was_closed = 0;
++	client->connected = 0;
++	client->proxy_connected = 0;
++	client->keepalive = 0;
++	client->state = NONE;
++	git_str_clear(&client->read_buf);
++	return true;
++}
++
+ bool git_http_client_has_response(git_http_client *client)
+ {
+ 	return (client->state == HAS_EARLY_RESPONSE ||
+@@ -1395,6 +1544,9 @@ int git_http_client_send_body(
+ 	}
+ 
+ done:
++	if (error < 0)
++		connection_failed(client, error);
++
+ 	git_str_dispose(&hdr);
+ 	return error;
+ }
+@@ -1451,6 +1603,10 @@ int git_http_client_read_response(
+ 		git_vector_dispose_deep(&client->proxy.auth_challenges);
+ 	} else if(client->current_server == SERVER) {
+ 		git_vector_dispose_deep(&client->server.auth_challenges);
++
++		/* Simple Git Desktop: one answer, from the proxy or through it */
++		if (use_forward_proxy(client))
++			git_vector_dispose_deep(&client->proxy.auth_challenges);
+ 	}
+ 
+ 	client->state = READING_RESPONSE;
+--- a/libgit2/src/libgit2/transports/httpclient.h
++++ b/libgit2/src/libgit2/transports/httpclient.h
+@@ -46,7 +46,8 @@ typedef struct {
+ 	/* To POST a payload, either set content_length OR set chunked. */
+ 	size_t content_length;             /**< Length of the POST body */
+ 	unsigned chunked : 1,              /**< Post with chunking */
+-	         expect_continue : 1;      /**< Use expect/continue negotiation */
++	         expect_continue : 1,      /**< Use expect/continue negotiation */
++	         new_connection : 1;       /**< Simple Git Desktop: not on a used one */
+ } git_http_request;
+ 
+ typedef struct {
+@@ -122,6 +123,17 @@ extern int git_http_client_send_request(
+  */
+ extern bool git_http_client_has_response(git_http_client *client);
+ 
++/*
++ * Simple Git Desktop: whether the last request failed only because the
++ * connection it went on, kept from an earlier request, was closed by the other
++ * side: nothing of the answer came. When true, the client is ready to send the
++ * request again, on a new connection; that attempt never answers true here.
++ *
++ * @param client the client to examine
++ * @return true if the request can be sent again, false otherwise
++ */
++extern bool git_http_client_was_closed(git_http_client *client);
++
+ /**
+  * Sends the given buffer to the remote as part of the request body.  The
+  * request must have specified either a content_length or the chunked flag.
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -45,6 +45,7 @@ typedef struct {
+ 	const http_service *service;
+ 	http_state state;
+ 	unsigned replay_count;
++	git_str body; /* Simple Git Desktop: of a POST that can be sent again */
+ } http_stream;
+ 
+ typedef struct {
+@@ -176,6 +177,20 @@ static int handle_auth(
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: none of the challenges is one that this libgit2 can
++ * answer. The caller tells these messages apart.
++ */
++static int unsupported_auth(const char *server_type, unsigned int schemetypes)
++{
++	if (schemetypes & (GIT_HTTP_AUTH_NTLM | GIT_HTTP_AUTH_NEGOTIATE))
++		git_error_set(GIT_ERROR_HTTP, "%s requires a Windows or Kerberos sign-in that we do not support", server_type);
++	else
++		git_error_set(GIT_ERROR_HTTP, "%s requires authentication that we do not support", server_type);
++
++	return GIT_EAUTH;
++}
++
+ GIT_INLINE(int) handle_remote_auth(
+ 	http_stream *stream,
+ 	git_http_response *response)
+@@ -183,10 +198,8 @@ GIT_INLINE(int) handle_remote_auth(
+ 	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
+ 	git_remote_connect_options *connect_opts = &transport->owner->connect_opts;
+ 
+-	if (response->server_auth_credtypes == 0) {
+-		git_error_set(GIT_ERROR_HTTP, "server requires authentication that we do not support");
+-		return GIT_EAUTH;
+-	}
++	if (response->server_auth_credtypes == 0)
++		return unsupported_auth("server", response->server_auth_schemetypes);
+ 
+ 	/* Otherwise, prompt for credentials. */
+ 	return handle_auth(
+@@ -205,16 +218,14 @@ GIT_INLINE(int) handle_proxy_auth(
+ 	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
+ 	git_remote_connect_options *connect_opts = &transport->owner->connect_opts;
+ 
+-	if (response->proxy_auth_credtypes == 0) {
+-		git_error_set(GIT_ERROR_HTTP, "proxy requires authentication that we do not support");
+-		return GIT_EAUTH;
+-	}
++	if (response->proxy_auth_credtypes == 0)
++		return unsupported_auth("proxy", response->proxy_auth_schemetypes);
+ 
+ 	/* Otherwise, prompt for credentials. */
+ 	return handle_auth(
+ 		&transport->proxy,
+ 		SERVER_TYPE_PROXY,
+-		response->server_auth_schemetypes,
++		response->proxy_auth_schemetypes, /* Simple Git Desktop: upstream passed the server's */
+ 		response->proxy_auth_credtypes,
+ 		connect_opts->proxy_opts.credentials,
+ 		connect_opts->proxy_opts.payload);
+@@ -274,8 +285,11 @@ static int handle_response(
+ 			return error;
+ 
+ 		return git_http_client_skip_body(transport->http_client);
+-	} else if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
+-	           response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++	} else if (response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++		/* Simple Git Desktop: told apart from the server's question */
++		git_error_set(GIT_ERROR_HTTP, "proxy authentication required again");
++		return GIT_EAUTH;
++	} else if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED) {
+ 		git_error_set(GIT_ERROR_HTTP, "unexpected authentication failure");
+ 		return GIT_EAUTH;
+ 	}
+@@ -352,6 +366,14 @@ done:
+ 	return error;
+ }
+ 
++static bool needs_probe(http_stream *stream)
++{
++	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
++
++	return (transport->server.auth_schemetypes == GIT_HTTP_AUTH_NTLM ||
++	        transport->server.auth_schemetypes == GIT_HTTP_AUTH_NEGOTIATE);
++}
++
+ static int generate_request(
+ 	git_net_url *url,
+ 	git_http_request *request,
+@@ -380,6 +402,14 @@ static int generate_request(
+ 		request->content_type = stream->service->request_type;
+ 		request->accept = stream->service->response_type;
+ 		request->expect_continue = git_http__expect_continue;
++
++		/*
++		 * Simple Git Desktop: what is pushed is sent once only. A
++		 * connection that was idle may be closed already, which shows
++		 * only after the request is on its way, so it gets a new one
++		 * (unless the sign-in belongs to the connection).
++		 */
++		request->new_connection = stream->service->chunked && !needs_probe(stream);
+ 	}
+ 
+ 	return 0;
+@@ -428,8 +458,15 @@ static int http_stream_read(
+ 			transport->http_client, &request)) < 0 ||
+ 		    (error = git_http_client_read_response(
+ 			    &response, transport->http_client)) < 0 ||
+-		    (error = handle_response(&complete, stream, &response, true)) < 0)
++		    (error = handle_response(&complete, stream, &response, true)) < 0) {
++			/* Simple Git Desktop: once more, on a new connection */
++			if (git_http_client_was_closed(transport->http_client)) {
++				git_error_clear();
++				continue;
++			}
++
+ 			goto done;
++		}
+ 
+ 		if (complete)
+ 			break;
+@@ -460,14 +497,6 @@ done:
+ 	return error;
+ }
+ 
+-static bool needs_probe(http_stream *stream)
+-{
+-	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
+-
+-	return (transport->server.auth_schemetypes == GIT_HTTP_AUTH_NTLM ||
+-	        transport->server.auth_schemetypes == GIT_HTTP_AUTH_NEGOTIATE);
+-}
+-
+ static int send_probe(http_stream *stream)
+ {
+ 	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
+@@ -530,6 +559,11 @@ static int http_stream_write(
+ 	git_http_response response = {0};
+ 	int error;
+ 
++	if (!stream->service->chunked && buffer != stream->body.ptr &&
++	    (error = git_str_set(&stream->body, buffer, len)) < 0)
++		return error;
++
++again:
+ 	while (stream->state == HTTP_STATE_NONE &&
+ 	       stream->replay_count < GIT_HTTP_REPLAY_MAX) {
+ 
+@@ -552,8 +586,15 @@ static int http_stream_write(
+ 		/* Send the regular POST request. */
+ 		if ((error = generate_request(&url, &request, stream, len)) < 0 ||
+ 		    (error = git_http_client_send_request(
+-			transport->http_client, &request)) < 0)
++			transport->http_client, &request)) < 0) {
++			/* Simple Git Desktop: once more, on a new connection */
++			if (git_http_client_was_closed(transport->http_client)) {
++				git_error_clear();
++				continue;
++			}
++
+ 			goto done;
++		}
+ 
+ 		if (request.expect_continue &&
+ 		    git_http_client_has_response(transport->http_client)) {
+@@ -585,6 +626,13 @@ static int http_stream_write(
+ 
+ 	error = git_http_client_send_body(transport->http_client, buffer, len);
+ 
++	if (error < 0 && !stream->service->chunked &&
++	    git_http_client_was_closed(transport->http_client)) {
++		git_error_clear();
++		stream->state = HTTP_STATE_NONE;
++		goto again;
++	}
++
+ done:
+ 	git_http_response_dispose(&response);
+ 	git_net_url_dispose(&url);
+@@ -611,7 +659,24 @@ static int http_stream_read_response(
+ 	*out_len = 0;
+ 
+ 	if (stream->state == HTTP_STATE_SENDING_REQUEST) {
+-		if ((error = git_http_client_read_response(&response, client)) < 0 ||
++		error = git_http_client_read_response(&response, client);
++
++		/*
++		 * Simple Git Desktop: once more, on a new connection. The
++		 * request asks for objects: sending it again changes nothing.
++		 */
++		if (error < 0 && !stream->service->chunked &&
++		    git_http_client_was_closed(client)) {
++			git_error_clear();
++			stream->state = HTTP_STATE_NONE;
++
++			if ((error = http_stream_write(s, stream->body.ptr, stream->body.size)) < 0)
++				goto done;
++
++			error = git_http_client_read_response(&response, client);
++		}
++
++		if (error < 0 ||
+ 		    (error = handle_response(&complete, stream, &response, false)) < 0)
+ 		    goto done;
+ 
+@@ -634,6 +699,7 @@ done:
+ static void http_stream_free(git_smart_subtransport_stream *stream)
+ {
+ 	http_stream *s = GIT_CONTAINER_OF(stream, http_stream, parent);
++	git_str_dispose(&s->body);
+ 	git__free(s);
+ }
+ 
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -546,6 +546,12 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 			sizeof(WINHTTP_PROXY_INFO))) {
+ 			git_error_set(GIT_ERROR_OS, "failed to set proxy");
+ 			git__free(proxy_wide);
++			/*
++			 * Simple Git Desktop: `error` holds the length of the converted
++			 * address here. Upstream returned that as a success, and the
++			 * request went to the server without the proxy.
++			 */
++			error = -1;
+ 			goto on_error;
+ 		}
+ 
+@@ -555,6 +561,9 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 			goto on_error;
+ 	}
+ 
++	/* Simple Git Desktop: the steps below go to on_error without setting it */
++	error = -1;
++
+ 	/* Disable WinHTTP redirects so we can handle them manually. Why, you ask?
+ 	 * http://social.msdn.microsoft.com/Forums/windowsdesktop/en-US/b2ff8879-ab9f-4218-8f09-16d25dff87ae
+ 	 */
+@@ -643,6 +652,8 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+ 				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
+ 				git__free(custom_header_wide);
++				/* Simple Git Desktop: it holds the header's length (see the proxy above) */
++				error = -1;
+ 				goto on_error;
+ 			}
+ 
+@@ -1040,10 +1051,15 @@ static int winhttp_connect(
+ 		goto on_error;
+ 	}
+ 
+-	/* Establish session */
++	/*
++	 * Establish session. Simple Git Desktop: without a proxy unless the caller
++	 * names one, which every request then sets (`winhttp_stream_connect`). With
++	 * upstream's WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, "no proxy" meant the one of
++	 * the machine (`netsh winhttp set proxy`), which Git does not read.
++	 */
+ 	t->session = WinHttpOpen(
+ 		wide_ua,
+-		WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
++		WINHTTP_ACCESS_TYPE_NO_PROXY,
+ 		WINHTTP_NO_PROXY_NAME,
+ 		WINHTTP_NO_PROXY_BYPASS,
+ 		0);
+```
+
+```diff
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -214,7 +214,7 @@ GIT_INLINE(int) handle_proxy_auth(
+ 	return handle_auth(
+ 		&transport->proxy,
+ 		SERVER_TYPE_PROXY,
+-		response->server_auth_schemetypes,
++		response->proxy_auth_schemetypes, /* Simple Git Desktop: upstream passed the server's */
+ 		response->proxy_auth_credtypes,
+ 		connect_opts->proxy_opts.credentials,
+ 		connect_opts->proxy_opts.payload);
+@@ -274,8 +274,11 @@ static int handle_response(
+ 			return error;
+ 
+ 		return git_http_client_skip_body(transport->http_client);
+-	} else if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
+-	           response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++	} else if (response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++		/* Simple Git Desktop: told apart from the server's question */
++		git_error_set(GIT_ERROR_HTTP, "proxy authentication required again");
++		return GIT_EAUTH;
++	} else if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED) {
+ 		git_error_set(GIT_ERROR_HTTP, "unexpected authentication failure");
+ 		return GIT_EAUTH;
+ 	}
+```
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -546,6 +546,12 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 			sizeof(WINHTTP_PROXY_INFO))) {
+ 			git_error_set(GIT_ERROR_OS, "failed to set proxy");
+ 			git__free(proxy_wide);
++			/*
++			 * Simple Git Desktop: `error` holds the length of the converted
++			 * address here. Upstream returned that as a success, and the
++			 * request went to the server without the proxy.
++			 */
++			error = -1;
+ 			goto on_error;
+ 		}
+ 
+@@ -555,6 +561,9 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 			goto on_error;
+ 	}
+ 
++	/* Simple Git Desktop: the steps below go to on_error without setting it */
++	error = -1;
++
+ 	/* Disable WinHTTP redirects so we can handle them manually. Why, you ask?
+ 	 * http://social.msdn.microsoft.com/Forums/windowsdesktop/en-US/b2ff8879-ab9f-4218-8f09-16d25dff87ae
+ 	 */
+@@ -643,6 +652,8 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+ 				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
+ 				git__free(custom_header_wide);
++				/* Simple Git Desktop: it holds the header's length (see the proxy above) */
++				error = -1;
+ 				goto on_error;
+ 			}
+ 
+```
+
 ### 15. index.c (an index extension that libgit2 does not know is not written back)
 
 libgit2 2.0 keeps a copy of every optional index extension it does not know and writes it back with the changed
@@ -3074,6 +3848,247 @@ Tests: `cargo test -p sgd_core --test native_write_safety index_features` (each 
  	} else {
  		/* we cannot handle non-ignorable extensions */
  		git_error_set(GIT_ERROR_INDEX, "unsupported mandatory extension: '%.4s'", dest.signature);
+```
+
+### 16. merge_file.c, include/git2/merge.h and lib.rs (Git's diff for a merge, and an empty file's label)
+
+Git's merge has compared contents with the histogram diff since `ort`; libgit2 knows Myers' and the patience diff only.
+Near repeated lines (closing braces, blank lines) the result differs: a conflict laid out in another way, a conflict
+where Git merges, a merge where Git reports a conflict, and a clean merge with another text. The code of the histogram
+diff is in libgit2's xdiff already. A new flag, `GIT_MERGE_FILE_DIFF_HISTOGRAM`, passes it on; `git_merge_trees` and its
+text driver hand the flags of a merge down as they are, the merge of several merge bases included. Nothing changes
+without the flag. The app sets it, or what `diff.algorithm` says, as Git's merge, cherry-pick and stash apply do
+(`Algorithm` in `crates/sgd_core/src/native_write/merge_compute.rs`).
+
+Also, a side or a base that is an empty file kept no label at its conflict marker (`<<<<<<<` alone); Git writes it.
+
+git2 gets `histogram()` on `MergeOptions` and `MergeFileOptions` (`third_party/git2/PATCHED.md`).
+
+Tests: `cargo test -p sgd_core --test native_merge_algorithm`.
+
+```diff
+--- a/lib.rs
++++ b/lib.rs
+@@ -1754,6 +1754,7 @@ git_enum! {
+         GIT_MERGE_FILE_DIFF_MINIMAL = 1 << 7,
+         GIT_MERGE_FILE_STYLE_ZDIFF3 = 1 << 8,
+         GIT_MERGE_FILE_ACCEPT_CONFLICTS = 1 << 9,
++        GIT_MERGE_FILE_DIFF_HISTOGRAM = 1 << 10,
+     }
+ }
+ 
+--- a/libgit2/include/git2/merge.h
++++ b/libgit2/include/git2/merge.h
+@@ -183,7 +183,13 @@ typedef enum {
+ 	 * changed; keep the conflict markers in the file and accept
+ 	 * that as the merge result.
+ 	 */
+-	GIT_MERGE_FILE_ACCEPT_CONFLICTS = (1 << 9)
++	GIT_MERGE_FILE_ACCEPT_CONFLICTS = (1 << 9),
++
++	/**
++	 * Use the "histogram diff" algorithm, as Git's merge does.
++	 * Simple Git Desktop: third_party/libgit2-sys/README.md, patch 16.
++	 */
++	GIT_MERGE_FILE_DIFF_HISTOGRAM = (1 << 10)
+ } git_merge_file_flag_t;
+ 
+ /** Default size for conflict markers */
+--- a/libgit2/src/libgit2/merge_file.c
++++ b/libgit2/src/libgit2/merge_file.c
+@@ -92,23 +92,30 @@ static int merge_file__xdiff(
+ 		goto done;
+ 	}
+ 
+-	if (ancestor && ancestor->size) {
++	/* Simple Git Desktop: an empty file keeps its label (patch 16). */
++	if (ancestor)
+ 		xmparam.ancestor = (options.ancestor_label) ?
+ 			options.ancestor_label : ancestor->path;
++
++	if (ancestor && ancestor->size) {
+ 		ancestor_mmfile.ptr = (char *)ancestor->ptr;
+ 		ancestor_mmfile.size = (long)ancestor->size;
+ 	}
+ 
+-	if (ours && ours->size) {
++	if (ours)
+ 		xmparam.file1 = (options.our_label) ?
+ 			options.our_label : ours->path;
++
++	if (ours && ours->size) {
+ 		our_mmfile.ptr = (char *)ours->ptr;
+ 		our_mmfile.size = (long)ours->size;
+ 	}
+ 
+-	if (theirs && theirs->size) {
++	if (theirs)
+ 		xmparam.file2 = (options.their_label) ?
+ 			options.their_label : theirs->path;
++
++	if (theirs && theirs->size) {
+ 		their_mmfile.ptr = (char *)theirs->ptr;
+ 		their_mmfile.size = (long)theirs->size;
+ 	}
+@@ -138,6 +145,10 @@ static int merge_file__xdiff(
+ 	if (options.flags & GIT_MERGE_FILE_DIFF_PATIENCE)
+ 		xmparam.xpp.flags |= XDF_PATIENCE_DIFF;
+ 
++	/* Simple Git Desktop: third_party/libgit2-sys/README.md, patch 16. */
++	if (options.flags & GIT_MERGE_FILE_DIFF_HISTOGRAM)
++		xmparam.xpp.flags |= XDF_HISTOGRAM_DIFF;
++
+ 	if (options.flags & GIT_MERGE_FILE_DIFF_MINIMAL)
+ 		xmparam.xpp.flags |= XDF_NEED_MINIMAL;
+ 
+```
+
+### 17. streams/openssl.c and stream.h (a timeout over TLS)
+
+`ssl_set_error` answers -1 for whatever goes wrong below OpenSSL, so over https a server that never answers was "SSL error: syscall
+failure" and not a timeout. The app then said the wrong thing, and patch 14, which sends a request again when a used connection
+was closed, took the timeout for that and sent it twice. The BIO keeps what the socket failed with, and `openssl_connect`,
+`openssl_read` and `openssl_write` return `GIT_TIMEOUT` for it, with the socket's own message (`openssl_failed`).
+`git_stream__write_full` made -1 of every code; a timeout stays one. SecureTransport (`streams/stransport.c`, which this build
+does not compile: macOS has OpenSSL too) passes the code on by itself, except from its handshake; found by reading only.
+
+Tests: `native_g2` with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` (a server that never answers the handshake, or a POST).
+
+```diff
+--- a/libgit2/src/libgit2/stream.h
++++ b/libgit2/src/libgit2/stream.h
+@@ -61,8 +61,9 @@ GIT_INLINE(int) git_stream__write_full(git_stream *st, const char *data, size_t
+ 
+ 	while (total_written < len) {
+ 		ssize_t written = git_stream_write(st, data + total_written, len - total_written, flags);
++		/* Simple Git Desktop: a timeout stays one */
+ 		if (written <= 0)
+-			return -1;
++			return written == GIT_TIMEOUT ? GIT_TIMEOUT : -1;
+ 
+ 		total_written += written;
+ 	}
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -241,6 +241,17 @@ int git_openssl_set_locking(void)
+ #endif
+ 
+ 
++typedef struct {
++	git_stream parent;
++	git_stream *io;
++	int owned;
++	bool connected;
++	char *host;
++	SSL *ssl;
++	git_cert_x509 cert_info;
++	int io_error; /* Simple Git Desktop: what `io` failed with last */
++} openssl_stream;
++
+ static int bio_create(BIO *b)
+ {
+ 	BIO_set_init(b, 1);
+@@ -261,15 +272,24 @@ static int bio_destroy(BIO *b)
+ 
+ static int bio_read(BIO *b, char *buf, int len)
+ {
+-	git_stream *io = (git_stream *) BIO_get_data(b);
++	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
++	int ret = (int) git_stream_read(st->io, buf, len);
++
++	if (ret < 0)
++		st->io_error = ret;
+ 
+-	return (int) git_stream_read(io, buf, len);
++	return ret;
+ }
+ 
+ static int bio_write(BIO *b, const char *buf, int len)
+ {
+-	git_stream *io = (git_stream *) BIO_get_data(b);
+-	return (int) git_stream_write(io, buf, len, 0);
++	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
++	int ret = (int) git_stream_write(st->io, buf, len, 0);
++
++	if (ret < 0)
++		st->io_error = ret;
++
++	return ret;
+ }
+ 
+ static long bio_ctrl(BIO *b, int cmd, long num, void *ptr)
+@@ -620,15 +640,17 @@ cleanup:
+ 	return error;
+ }
+ 
+-typedef struct {
+-	git_stream parent;
+-	git_stream *io;
+-	int owned;
+-	bool connected;
+-	char *host;
+-	SSL *ssl;
+-	git_cert_x509 cert_info;
+-} openssl_stream;
++/*
++ * Simple Git Desktop: `ssl_set_error` answers -1 for whatever went wrong. A
++ * timeout of the socket below keeps its code and its message.
++ */
++static int openssl_failed(openssl_stream *st, int ret)
++{
++	if (st->io_error == GIT_TIMEOUT)
++		return GIT_TIMEOUT;
++
++	return ssl_set_error(st->ssl, ret);
++}
+ 
+ static int openssl_connect(git_stream *stream)
+ {
+@@ -642,7 +664,7 @@ static int openssl_connect(git_stream *stream)
+ 	bio = BIO_new(git_stream_bio_method);
+ 	GIT_ERROR_CHECK_ALLOC(bio);
+ 
+-	BIO_set_data(bio, st->io);
++	BIO_set_data(bio, st);
+ 	SSL_set_bio(st->ssl, bio, bio);
+ 
+ 	/* specify the host in case SNI is needed */
+@@ -650,8 +672,10 @@ static int openssl_connect(git_stream *stream)
+ 	SSL_set_tlsext_host_name(st->ssl, st->host);
+ #endif
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_connect(st->ssl)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	st->connected = true;
+ 
+@@ -713,8 +737,10 @@ static ssize_t openssl_write(git_stream *stream, const char *data, size_t data_l
+ 
+ 	GIT_UNUSED(flags);
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_write(st->ssl, data, len)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	return ret;
+ }
+@@ -724,8 +750,10 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
+ 	openssl_stream *st = (openssl_stream *) stream;
+ 	int ret;
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_read(st->ssl, data, len)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	return ret;
+ }
 ```
 
 ### 18. deps/reftable/stack.c (a handle that reads deletes no table)

@@ -8,6 +8,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
 use crate::process::{git_error, unsupported_error};
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -195,12 +196,19 @@ impl Git {
         }
         let url = remote_url_with_account(&remote.url, &remote.account)?;
         if self.is_native() {
-            return self.in_write_lock(location, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::SaveRemote, &Cancel::new(), None, || {
                 crate::native_remote_config::save_remote(self, location, &remote.name, &url, add)
             });
         }
         let args = ["remote", if add { "add" } else { "set-url" }, "--", &remote.name, &url];
-        self.mutate(location, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false, false, None)
+        self.mutate(
+            location,
+            WriteKind::SaveRemote,
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            false,
+            false,
+            None,
+        )
     }
 
     /// Connects to a remote and reads the references it advertises (`git ls-remote -- <name> HEAD` with a Git

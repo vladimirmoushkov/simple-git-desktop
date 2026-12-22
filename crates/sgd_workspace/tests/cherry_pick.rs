@@ -607,6 +607,94 @@ fn skip_leaves_the_stopped_commit_out_and_abort_returns_the_branch_after_confirm
     assert_eq!(status(&checkout), "");
 }
 
+/// A file the built-in engine cannot remove (its folder may not be written) stays, as with Git, and the notice names it:
+/// after a finished pick, after one that stops, and after its abort.
+#[cfg(unix)]
+#[gpui::test]
+fn a_file_a_pick_or_its_abort_cannot_remove_is_named_in_the_notice(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("cp_kept");
+    let checkout = repository(&sandbox, "kept");
+    run(&checkout, &["switch", "--quiet", "main"]);
+    std::fs::create_dir(checkout.join("held")).unwrap();
+    for name in ["one", "two"] {
+        sandbox.write(&checkout, &format!("held/{name}.txt"), "x\n");
+    }
+    sandbox.commit(&checkout, "Held files");
+    run(&checkout, &["branch", "work"]);
+    std::fs::remove_file(checkout.join("held/one.txt")).unwrap();
+    sandbox.commit(&checkout, "Remove one");
+    std::fs::remove_file(checkout.join("held/two.txt")).unwrap();
+    sandbox.write(&checkout, "g.txt", "g of main\n");
+    sandbox.commit(&checkout, "Remove two");
+    sandbox.write(&checkout, "held/new.txt", "new\n");
+    sandbox.write(&checkout, "g.txt", "g of main again\n");
+    sandbox.commit(&checkout, "Add new");
+    run(&checkout, &["switch", "--quiet", "work"]);
+    sandbox.write(&checkout, "g.txt", "g of work\n");
+    sandbox.commit(&checkout, "Work on g");
+
+    let held = checkout.join("held");
+    let rights = |mode: u32| std::fs::set_permissions(&held, std::fs::Permissions::from_mode(mode)).unwrap();
+    rights(0o555);
+    let stops = std::fs::write(held.join("probe"), "").is_err();
+    rights(0o755);
+    if !stops {
+        eprintln!("not run: a folder's rights stop nothing here");
+        return;
+    }
+    let (h, _) = Harness::open_native(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    let pick = |cx: &mut TestAppContext, subject: &str| {
+        select(&h, cx, &[subject]);
+        assert!(execute(&h, cx, ids::START));
+        h.wait_dialog::<CherryPickDialog>(cx);
+        accept_open(&h, cx);
+    };
+    let missing = std::cell::RefCell::new(Vec::new());
+    let named = |cx: &mut TestAppContext, start: &str, file: &str| {
+        let right = |text: Option<String>| {
+            text.is_some_and(|text| text.starts_with(start) && text.contains(&format!("{file} could not be removed")))
+        };
+        if !pump(cx, |cx| right(h.notice(cx).map(|text| text.to_string()))) {
+            missing.borrow_mut().push(format!("{start} .. {file}: {:?}", h.notice(cx)));
+        }
+    };
+
+    rights(0o555);
+    pick(cx, "Remove one");
+    named(cx, "Cherry-picked 1 commit to work.", "held/one.txt");
+    wait_idle(&h, cx);
+    rights(0o755);
+    std::fs::remove_file(held.join("one.txt")).unwrap();
+    refresh_and_wait(&h, cx);
+
+    // a pick that stops at g.txt
+    show_branch(&h, cx, "main", true);
+    rights(0o555);
+    pick(cx, "Remove two");
+    named(cx, "Cherry-pick stopped: 1 file has conflicts.", "held/two.txt");
+    wait_idle(&h, cx);
+    rights(0o755);
+    std::fs::remove_file(held.join("two.txt")).unwrap();
+    run(&checkout, &["cherry-pick", "--abort"]);
+    refresh_and_wait(&h, cx);
+
+    // the abort of one that made held/new.txt
+    show_branch(&h, cx, "main", true);
+    pick(cx, "Add new");
+    assert!(pump(cx, |cx| banner_visible(&h, cx)));
+    wait_idle(&h, cx);
+    rights(0o555);
+    assert!(execute(&h, cx, ids::ABORT));
+    h.wait_dialog::<ConfirmationDialog>(cx);
+    accept_open(&h, cx);
+    named(cx, "Cherry-pick aborted.", "held/new.txt");
+    wait_idle(&h, cx);
+    rights(0o755);
+    assert!(missing.borrow().is_empty(), "not named: {:#?}", missing.borrow());
+}
+
 #[gpui::test]
 fn a_cherry_pick_found_at_start_shows_the_banner_and_an_empty_commit_offers_skip(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("cp_found");

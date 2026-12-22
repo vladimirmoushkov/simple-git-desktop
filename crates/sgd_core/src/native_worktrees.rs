@@ -25,11 +25,11 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_write::checkout_guards::{self, Change};
-use crate::native_write::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
+use crate::native_write::guards::{self, BranchVerb, UsesOf, branch_in_use_error, branch_uses};
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
-use crate::object_id::Format;
+use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
@@ -269,7 +269,7 @@ pub(crate) fn relocate(
         };
         return Err(git_error(format!("fatal: {tail}"), 128));
     }
-    refuse_submodules(&found.admin, &source, MOVE)?;
+    refuse_submodules(&found.admin, &source, git.format_for(location)?, MOVE)?;
     if let Some(parent) = Path::new(&target).parent().filter(|p| !p.as_os_str().is_empty()) {
         // Git does not create the destination's parents
         if !parent.is_dir() {
@@ -306,13 +306,13 @@ pub(crate) fn clean_os(error: &std::io::Error) -> String {
 /// Git looks at `<admin>/modules` first (the Git directories of the submodules, kept after a deinitialisation too), then
 /// at the index. An index that is there but that this engine cannot read does not say "no submodules": the move is
 /// refused, with nothing changed. No index at all has none.
-pub(crate) fn refuse_submodules(admin: &Path, folder: &Path, operation: &str) -> Result<()> {
+pub(crate) fn refuse_submodules(admin: &Path, folder: &Path, ids: Format, operation: &str) -> Result<()> {
     const MESSAGE: &str = "fatal: working trees containing submodules cannot be moved or removed";
     if admin.join("modules").is_dir() {
         return Err(git_error(MESSAGE, 128));
     }
     let file = admin.join("index");
-    let index = match git2::Index::open(&file) {
+    let index = match ids.open_index(&file) {
         Ok(index) => index,
         Err(_) if !file.exists() => return Ok(()),
         Err(error) => {
@@ -558,10 +558,6 @@ fn tracking_for(repo: &Repository, tracking_ref: &str) -> Result<Option<(String,
     }
 }
 
-fn zero_id() -> Oid {
-    Oid::ZERO_SHA1
-}
-
 fn reflog_line(old: Oid, new: Oid, who: &Ident, message: Option<&str>) -> String {
     let line = crate::native_write::head::now_line(old, new, who, "");
     let line = line.trim_end_matches('\n').trim_end_matches('\t');
@@ -616,7 +612,7 @@ pub(crate) fn add(
 ) -> Result<()> {
     cancel.check()?;
     let ctx = context(git, location, ADD)?;
-    let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo))?;
+    let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
     let mut hooks = hooks;
     let path_text = path.to_string_lossy().into_owned();
     let full_branch = format!("refs/heads/{branch}");
@@ -689,7 +685,7 @@ pub(crate) fn add(
     let all = registered(&ctx);
     refuse_registered(&ctx, &all, &path_text, "add")?;
     if new_start.is_none() {
-        let uses = branch_uses(&ctx.repo, branch, true);
+        let uses = branch_uses(&ctx.repo, branch, true, UsesOf::Head);
         if !uses.is_empty() {
             return Err(branch_in_use_error(&uses, branch, BranchVerb::Switch));
         }
@@ -704,7 +700,7 @@ pub(crate) fn add(
         Some(tracking_ref) => tracking_setting(&ctx.repo, tracking_ref)?,
         None => None,
     };
-    let who = identity::reflog_committer(git, &ctx.repo.config()?, None);
+    let who = identity::reflog_committer(git, &ctx.repo.config()?, None)?;
     cancel.check()?;
 
     // nothing has been touched so far
@@ -754,11 +750,12 @@ pub(crate) fn add(
     };
     // post-checkout, in the new folder, as Git runs it
     let _ = admin;
-    let mut hook_set = HookSet::locate(git, &Repository::open(&work).map_err(|e| crate::native_write::fatal(&e))?);
+    let mut hook_set =
+        HookSet::locate(git, &Repository::open(&work).map_err(|e| crate::native_write::fatal(&e))?, ADD)?;
     hook_set.omit_git_dir();
     let run = hook_set.run(
         "post-checkout",
-        &[zero_id().to_string(), target.to_string(), "1".into()],
+        &[zero_beside(target).to_string(), target.to_string(), "1".into()],
         None,
         &[],
         Strength::Reports,
@@ -795,7 +792,7 @@ fn refuse_conversions(repo: &Repository, git: &Git, changes: &[Change]) -> Resul
             }
         }
     }
-    let index = git2::Index::new().map_err(|e| crate::native_write::fatal(&e))?;
+    let index = crate::native_write::format_of(repo)?.new_index().map_err(|e| crate::native_write::fatal(&e))?;
     crate::native_write::guards::refuse_filtered_switch(git, repo, &index, ADD, changes)
 }
 
@@ -964,7 +961,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     write(&admin.join("ORIG_HEAD"), &format!("{target}\n"))?;
     let logs = admin.join("logs");
     std::fs::create_dir_all(&logs).map_err(|e| io_fatal(&e))?;
-    let first = reflog_line(zero_id(), target, who, None);
+    let first = reflog_line(zero_beside(target), target, who, None);
     let second = reflog_line(target, target, who, Some("reset: moving to HEAD"));
     write(&logs.join("HEAD"), &format!("{first}{second}"))?;
     std::fs::remove_file(admin.join("locked")).map_err(|e| io_fatal(&e))?;

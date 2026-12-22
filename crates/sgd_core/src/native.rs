@@ -1001,7 +1001,9 @@ fn read_status_from(
     let leave_content = !no_renames && can_leave_submodule_content(git, location, &config);
     let fold = config_bool(&config, "core.ignorecase").unwrap_or(false);
     let inputs = keep.then(|| {
-        let attributes = git.standard_attribute_locations().ok();
+        let (system, xdg) = git.standard_attribute_locations().map_or((None, None), |found| (found.system, found.xdg));
+        // the file the rules are read from: the one `core.attributesFile` names, else the standard one
+        let global = crate::native_patch::attributes::global_file(&config, xdg).ok().flatten();
         let info = location.common_directory.join("info").join("attributes");
         let worktree_config = location.git_directory.join("config.worktree");
         let sparse = [
@@ -1016,9 +1018,8 @@ fn read_status_from(
             config: incremental::config_digest(&config),
             ignore: ignore.inputs(),
             files: incremental::files_digest(
-                attributes
-                    .iter()
-                    .flat_map(|found| [found.system.as_deref(), found.xdg.as_deref()])
+                [system.as_deref(), global.as_deref()]
+                    .into_iter()
                     .flatten()
                     .chain([info.as_path(), worktree_config.as_path()])
                     .chain(sparse.iter().map(PathBuf::as_path)),

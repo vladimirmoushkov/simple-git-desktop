@@ -11,10 +11,11 @@
 //! is reproduced (rerere, `merge.log`, `merge.suppressDest`, branch descriptions, signing, autostash, ...).
 
 use super::guards;
+use super::merge_compute::Algorithm;
 use crate::process::{git_error, unsupported_error};
 use crate::ref_store::{Pseudo, set_pseudo};
 use anyhow::Result;
-use git2::{MergeFileOptions, Oid, Repository};
+use git2::{Oid, Repository};
 use std::path::Path;
 
 fn setting(config: &git2::Config, key: &str) -> Option<String> {
@@ -317,7 +318,7 @@ impl Labels {
 }
 
 /// The text of one conflicted file: the three versions merged with markers. `None` when libgit2 cannot say (a binary
-/// file, a missing side): the caller keeps the side Git keeps.
+/// file, a missing side): the caller keeps the side Git keeps. `algorithm` is the one of the merge that found the conflict.
 pub fn render_conflict(
     repo: &Repository,
     ancestor: Option<&git2::IndexEntry>,
@@ -325,6 +326,7 @@ pub fn render_conflict(
     theirs: Option<&git2::IndexEntry>,
     labels: &Labels,
     style: Style,
+    algorithm: Algorithm,
 ) -> Result<Option<Vec<u8>>> {
     let (Some(ours), Some(theirs)) = (ours, theirs) else { return Ok(None) };
     let empty = git2::IndexEntry {
@@ -343,7 +345,7 @@ pub fn render_conflict(
         path: ours.path.clone(),
     };
     let base = ancestor.unwrap_or(&empty);
-    let mut options = MergeFileOptions::new();
+    let mut options = algorithm.file_options();
     let label = |e: git2::Error| super::fatal(&e);
     options.ancestor_label(&labels.base).map_err(label)?;
     options.our_label(&labels.ours).map_err(label)?;

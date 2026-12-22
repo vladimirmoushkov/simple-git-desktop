@@ -40,6 +40,7 @@ use crate::model::{DiffKind, DiffRequest, RepositoryLocation};
 use crate::parse::hunk_header;
 use crate::process::{RunOptions, git_error};
 use crate::repository::require_worktree;
+use crate::write_guard::WriteKind;
 
 /// A line the user picked: its number on its side of the comparison and the text the comparison showed for it (the
 /// patch line without its marker and final CR, tabs expanded to 4-column stops: `sgd_model::Row::text`).
@@ -513,11 +514,11 @@ impl Git {
         let name = file_name(&request.path);
         if self.is_native() {
             let cancel = Cancel::new();
-            return self.in_write_lock(location, &cancel, None, || {
+            return self.in_write_lock(location, WriteKind::StageLines, &cancel, None, || {
                 crate::native_write::staging::apply_lines(self, location, request, pick, &cancel)
             });
         }
-        self.in_write_lock(location, &Cancel::new(), None, || {
+        self.in_write_lock(location, WriteKind::StageLines, &Cancel::new(), None, || {
             if let Some(reason) = self.line_staging_blocker_in(&worktree, &request.path)? {
                 return Err(git_error(reason, -1));
             }

@@ -359,13 +359,16 @@ impl Git {
                     &stage,
                     &CloneOptions { progress, cancel, profile, from_user: Some(false) },
                 )?;
-                if let Some(recorded) = place.recorded {
-                    let repo = Repository::open(&stage)
-                        .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
-                    if repo.find_commit(recorded).is_err() {
-                        return Err(missing_commit(place.path, recorded));
-                    }
+                // a clone takes the format of its source: one the engine does not write is not put into this repository
+                let repo = crate::other_repository::open(&stage).map_err(|error| {
+                    error.into_error("clone a submodule", &format!("the repository for '{}'", place.path))
+                })?;
+                if let Some(recorded) = place.recorded
+                    && repo.find_commit(recorded).is_err()
+                {
+                    return Err(missing_commit(place.path, recorded));
                 }
+                drop(repo);
                 cancel.check()?;
                 if let Some(report) = progress {
                     report(Progress::phase(Progress::FINISHING, false));

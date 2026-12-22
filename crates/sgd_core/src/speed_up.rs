@@ -8,6 +8,7 @@ use crate::parse::lines;
 use crate::process::{RunOptions, full_path, git_error};
 use crate::repository::same_text;
 use crate::submodules::{SUBMODULE_STATUS_ARGUMENTS, trim_separator};
+use crate::write_guard::WriteKind;
 use crate::{Git, GitVersion};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -145,7 +146,7 @@ impl Git {
     /// configuration are never touched. Runs under the repository's write lock. C#: `ApplySpeedUpAsync`.
     pub fn apply_speed_up(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<GitSpeedUpResult> {
         self.no_speed_up_in_native()?;
-        self.in_write_lock(checkout, cancel, Some(SPEED_UP_WRITE), || {
+        self.in_write_lock(checkout, WriteKind::ApplySpeedUp, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
             let worktree = self.require_top_level(checkout, cancel)?;
             let platform = self.speed_up_platform();
@@ -178,7 +179,7 @@ impl Git {
     /// C#: `RemoveSpeedUpAsync`.
     pub fn remove_speed_up(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<()> {
         self.no_speed_up_in_native()?;
-        self.in_write_lock(checkout, cancel, Some(SPEED_UP_WRITE), || {
+        self.in_write_lock(checkout, WriteKind::RemoveSpeedUp, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
             let worktree = self.require_top_level(checkout, cancel)?;
             let submodules = self.populated_submodules(&worktree, cancel, 0)?;
@@ -248,7 +249,7 @@ impl Git {
     pub fn turn_off_git_speed_ups(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<()> {
         use crate::native_write::config_text::{edit_config, unset_all};
         const OPERATION: &str = "turn off Git's speed-ups";
-        self.in_write_lock(checkout, cancel, Some(SPEED_UP_WRITE), || {
+        self.in_write_lock(checkout, WriteKind::TurnOffGitSpeedUps, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
             let state = self.read_native_refresh(checkout)?;
             for (on, key) in

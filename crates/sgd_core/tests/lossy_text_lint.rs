@@ -93,7 +93,6 @@ const LOSSY: &[Place] = &[
     ("native_conflict_side.rs", "take", 1, "open MEDIUM, merge: a conflict is looked up by this name"),
     ("native_ignore.rs", "list", 1, SHOWN),
     ("native_open.rs", "ownership_message", 1, SHOWN),
-    ("native_open.rs", "trimmed", 1, "open MEDIUM, core: a Git folder that is not UTF-8 becomes another path"),
     ("native_patch.rs", "io_stop", 3, SHOWN),
     ("native_patch.rs", "read_working", 1, SHOWN),
     (

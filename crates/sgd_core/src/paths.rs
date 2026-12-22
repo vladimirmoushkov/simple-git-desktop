@@ -15,6 +15,14 @@ pub(crate) fn full_path(path: impl AsRef<Path>) -> PathBuf {
     }
 }
 
+/// The path without the separators at its end. One that is not text keeps its bytes.
+pub(crate) fn trim_separators(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(text.trim_end_matches(['\\', '/'])),
+        None => path.components().collect(),
+    }
+}
+
 /// A path as Git holds it (bytes). `None` on Windows for one that is not UTF-8: no file there has such a name.
 pub(crate) fn from_bytes(bytes: &[u8]) -> Option<PathBuf> {
     #[cfg(unix)]

@@ -1,6 +1,6 @@
-//! Opening a repository that is not the one the call is for: a submodule, a repository inside the working folder, the
-//! target of a push into a folder. `Git::open` decides which kinds of repository the engine works in; these are met later,
-//! under the write lock of another repository, so the same question is asked here, before the first write.
+//! Which kinds of repository the engine works in ([`unread_format`]): `Git::open` asks it for the repository of the call.
+//! A repository that is not the one the call is for (a submodule, a repository inside the working folder, the target of a
+//! push into a folder) is met later, under the write lock of another one, so [`open`] asks the same before the first write.
 //!
 //! libgit2 1.9 refused a repository with SHA-256 object names or a reftable at every open. libgit2 2.0 opens both, while
 //! the engine's own code still takes every id for SHA-1 and every reference for a file: it would then write an id of the
@@ -70,12 +70,15 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
 
 /// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all). Git takes the two
 /// extensions from the repository's own `config` only.
-fn unread_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
+pub(crate) fn unread_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
     if repository.object_format() != git2::ObjectFormat::Sha1 {
         return Ok(Some(UnreadFormat::Sha256));
     }
-    let own = repository.config()?.open_level(git2::ConfigLevel::Local)?;
-    match own.get_string("extensions.refstorage") {
+    let storage = repository
+        .config()?
+        .open_level(git2::ConfigLevel::Local)
+        .and_then(|own| own.get_string("extensions.refstorage"));
+    match storage {
         Ok(storage) if !storage.eq_ignore_ascii_case("files") => Ok(Some(UnreadFormat::References)),
         Ok(_) => Ok(None),
         Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),

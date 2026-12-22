@@ -249,3 +249,24 @@ fn a_broken_gitmodules_is_named_by_the_refusal() {
         assert!(!error.contains("ret") && !error.contains("work"), "{error}");
     }
 }
+
+/// One that cannot be read does not stop the status, as in Git (which warns).
+#[cfg(unix)]
+#[test]
+fn a_gitmodules_that_cannot_be_read_does_not_stop_the_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("g2_unread_gitmodules");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    run(&path, &["clone", "--quiet", ".", "library"]);
+    let id = run(&path.join("library"), &["rev-parse", "HEAD"]);
+    run(&path, &["update-index", "--add", "--cacheinfo", &format!("160000,{},library", id.trim())]);
+    let modules = path.join(".gitmodules");
+    std::fs::write(&modules, "[submodule \"library\"]\n\tpath = library\n\turl = ./library\n").unwrap();
+    std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&modules).is_ok() {
+        println!("not run: this account reads every file");
+        return;
+    }
+    assert_same(&path, "an unreadable .gitmodules");
+    std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o644)).unwrap();
+}

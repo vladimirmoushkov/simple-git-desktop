@@ -11,7 +11,7 @@ pub mod refs;
 pub(crate) mod stash_log;
 
 pub(crate) use batch::{Batch, ref_error, update, update_ref};
-pub(crate) use logs::{StagedLog, remove_log};
+pub(crate) use logs::{StagedLog, ensure_log, log_file, remove_log};
 
 // what the modules below reach as `super::..`
 use crate::native_write::{failpoint, fatal, identity, index_txn, lock_error, lock_file, merge_state};

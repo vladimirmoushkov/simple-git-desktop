@@ -7,6 +7,7 @@
 //! not equal to the zero of the other.
 
 use git2::{Index, ObjectFormat, ObjectType, Oid, Repository};
+use std::collections::HashSet;
 use std::ops::Deref;
 use std::path::Path;
 
@@ -197,6 +198,38 @@ pub(crate) fn zero_beside(id: Oid) -> Oid {
     Format::of_id(id).zero()
 }
 
+/// Ids of one repository, stored at their own width: git2's `Oid` has room for a SHA-256 id and is 33 bytes, a set of a
+/// million SHA-1 ids would grow by a half with it. The set that is not used holds nothing.
+#[derive(Default)]
+pub(crate) struct IdSet {
+    sha1: HashSet<IdHead>,
+    sha256: HashSet<[u8; MAX_RAW_LEN]>,
+}
+
+impl IdSet {
+    pub fn new() -> IdSet {
+        IdSet::default()
+    }
+
+    /// Adds the id; false when it was there.
+    pub fn insert(&mut self, id: Oid) -> bool {
+        let raw = id.as_bytes();
+        match raw.try_into() {
+            Ok(short) => self.sha1.insert(short),
+            Err(_) => self.sha256.insert(raw.try_into().expect("an id has one of the two lengths")),
+        }
+    }
+
+    pub fn contains(&self, id: &Oid) -> bool {
+        let raw = id.as_bytes();
+        if raw.len() == Format::Sha1.raw_len() { self.sha1.contains(raw) } else { self.sha256.contains(raw) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.sha1.len() + self.sha256.len()
+    }
+}
+
 /// The part of an id that an index entry holds itself: all of a SHA-1 id. An index can have a million entries, so the
 /// rest of a SHA-256 id is in a table of the file ([`crate::index::IndexFile`]) that costs nothing for SHA-1.
 pub(crate) type IdHead = [u8; Format::Sha1.raw_len()];
@@ -243,6 +276,19 @@ mod tests {
             assert!(!format.is_written_id(&id[1..]) && !format.is_written_id(&long));
         }
         assert!(Format::Sha1.parse(HELLO[1]).is_err() && Format::Sha256.parse(HELLO[0]).is_err());
+    }
+
+    #[test]
+    fn a_set_keeps_ids_at_their_own_width() {
+        let ids = [HELLO[0], HELLO[1]].map(|id| FORMATS[usize::from(id != HELLO[0])].parse(id).unwrap());
+        let mut set = IdSet::new();
+        for (at, id) in ids.into_iter().enumerate() {
+            assert!(!set.contains(&id));
+            assert!(set.insert(id) && !set.insert(id));
+            assert!(set.contains(&id));
+            assert_eq!((set.len(), set.sha1.len(), set.sha256.len()), (at + 1, 1, at));
+        }
+        assert!(!set.contains(&Format::Sha1.zero()) && !set.contains(&Format::Sha256.zero()));
     }
 
     #[test]

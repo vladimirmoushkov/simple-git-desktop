@@ -188,7 +188,11 @@ function Publish-RustApp([string] $Rid, [string] $Publish, [string] $Log) {
         $cflags = if ($IsWindows) { "/d1trimfile:$cargoHome\ /d1trimfile:$root\ " } else { "-ffile-prefix-map=$cargoHome=/cargo -ffile-prefix-map=$root=/_" }
         Set-Item -Path "Env:$cflagsName" -Value $cflags
         Push-Location $root
-        try { Invoke-Native 'cargo' @('build', '--profile', 'dist', '--locked', '-p', 'sgd_app') $Log }
+        try {
+            # The shipped build starts no Git program: sgd_core's command-git feature (tests only) must be off.
+            Invoke-Native 'bash' @('tools/nogit/check-command-git-off.sh') $Log
+            Invoke-Native 'cargo' @('build', '--profile', 'dist', '--locked', '-p', 'sgd_app') $Log
+        }
         finally { Pop-Location; Remove-Item Env:SGD_COMMIT, Env:CARGO_ENCODED_RUSTFLAGS, "Env:$cflagsName" -ErrorAction SilentlyContinue }
         $source = Join-Path $root "target/dist/simple-git-desktop$suffix"
         # OpenSSL's configure writes its build folder into libcrypto as text: overwrite it, and fail if any folder is left.

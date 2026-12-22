@@ -7,7 +7,7 @@
 //!
 //! libgit2 itself also walks and rewrites such settings (`git_config_get_multivar`, `set_multivar` and `delete_multivar`,
 //! which it calls when it writes a remote's refspec): those four calls run in a child of their own for every case.
-//! `diff.<driver>.funcname` / `xfuncname` without a value were found not to crash libgit2 1.9.7 (the loop that adds
+//! `diff.<driver>.funcname` / `xfuncname` without a value were found not to crash libgit2 1.9.8 (the loop that adds
 //! the patterns ends on NULL); the cases stay as a guard.
 
 mod common;

@@ -187,7 +187,7 @@ fn make(sandbox: &Sandbox, seed: u64) -> Case {
     sandbox.commit(&work, "files");
     // executable bits on every third file, in the commit (`update-index` after the add, so that a file system that keeps
     // modes does not undo them): the clone must write what Git writes, and `ls-files --stage` is compared
-    for path in paths.iter().step_by(3) {
+    for path in paths.iter().step_by(3).filter(|path| *path != "link0") {
         run(&work, &["update-index", "--chmod=+x", "--", path]);
     }
     run(&work, &["commit", "--quiet", "--amend", "--no-edit"]);
@@ -258,6 +258,13 @@ fn stat_of(path: &Path) -> (u64, i64, u32) {
     (meta.len(), since.as_secs() as i64, since.subsec_nanos())
 }
 
+/// Whether Git's own clone shows `path` as changed once its entry no longer vouches for it (the content then decides).
+fn git_shows_a_change(oracle: &Path, path: &str) -> bool {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+    std::fs::File::options().write(true).open(oracle.join(path)).unwrap().set_modified(old).unwrap();
+    !run(oracle, &["status", "--porcelain", "--", path]).trim().is_empty()
+}
+
 fn compare(label: &str, case: &Case, oracle: &Path, ours: &Path, notes: &str, violations: &mut Vec<String>) {
     let tracked: Vec<String> = run(oracle, &["ls-files"]).lines().map(str::to_string).collect();
     if tracked != run(ours, &["ls-files"]).lines().map(str::to_string).collect::<Vec<_>>() {
@@ -296,6 +303,10 @@ fn compare(label: &str, case: &Case, oracle: &Path, ours: &Path, notes: &str, vi
             continue;
         }
         let (size, seconds, nanos) = stat_of(&ours.join(&path));
+        // Git writes size 0 for an entry as new as the index whose file does not clean to its blob, so that the file is
+        // read again (`ce_smudge_racily_clean_entry`); so does the engine
+        let smudged = entry.file_size == 0 && size != 0 && git_shows_a_change(oracle, &path);
+        let size = if smudged { 0 } else { size };
         if u64::from(entry.file_size) != size
             || i64::from(entry.mtime.seconds()) != seconds
             || entry.mtime.nanoseconds() != nanos
@@ -311,13 +322,16 @@ fn compare(label: &str, case: &Case, oracle: &Path, ours: &Path, notes: &str, vi
     // A file may show as modified only where Git would see a change too: when cleaning the working file again does not give the
     // blob of the index (a conversion that does not round-trip: mixed endings under autocrlf, a stored UTF-16 file with an
     // encoding) - which Git's own clone shows as soon as its entry is read again, and Git's entry is racy or not by the clock.
-    // A file whose cleaned bytes are the blob is a false modification.
+    // A file whose cleaned bytes are the blob is a false modification, unless Git shows the same file of its own clone
+    // (`hash-object` does not look at the index, where a blob with CR LF stops the conversion of `text=auto`).
     for command in [&["status", "--porcelain"][..], &["diff-files", "--name-only"][..]] {
         for line in run(ours, command).lines() {
             let path = if command[0] == "status" { line.get(3..).unwrap_or("") } else { line };
             let staged = run(ours, &["ls-files", "--stage", "--", path]);
             let id = staged.split_whitespace().nth(1).unwrap_or("");
-            if try_git(ours, &["hash-object", "--path", path, "--", path]).is_some_and(|cleaned| cleaned.trim() == id) {
+            if try_git(ours, &["hash-object", "--path", path, "--", path]).is_some_and(|cleaned| cleaned.trim() == id)
+                && !git_shows_a_change(oracle, path)
+            {
                 violations.push(format!(
                     "{label}: `git {}` says {line:?}, and the file cleans to its blob",
                     command.join(" ")

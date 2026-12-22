@@ -148,7 +148,7 @@ REVIEWED = [
     "libgit2 is GPL-2.0 (not 'or later') with a linking exception that allows linking into a program under "
     "other terms; the app (GPL-3.0-or-later) links it, which the exception permits. Changes to libgit2 itself "
     "stay GPL-2.0 with the same exception.",
-    "The app changes libgit2 in ten files: third_party/libgit2-sys is the published libgit2-sys 0.18.8+1.9.7 "
+    "The app changes libgit2 in ten files: third_party/libgit2-sys is the published libgit2-sys 0.18.9+1.9.8 "
     "(checksum of the .crate in its README) with a small patch to libgit2's src/libgit2/sysdir.c, so that "
     "git_win32__find_system_dirs finds no folders instead of looking for git.exe or git.cmd on PATH and in Git for "
     "Windows' registry key; patches to src/libgit2/transports/winhttp.c, src/libgit2/transports/http.c and src/util/net.c, so that WinHTTP and "

@@ -1,10 +1,11 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in ten files
+This folder is the published crate **libgit2-sys 0.18.9+1.9.8** (libgit2 1.9.8, a security release) with changes to libgit2 in ten files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
-copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (686 files,
-9.8 MB), plus this README; the `.crate` file's SHA-256 (`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`)
-is the checksum `Cargo.lock` had before the patch. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
+copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (687 files,
+8.7 MB), plus this README; the `.crate` file's SHA-256 (`a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3`)
+is the `checksum` crates.io's API gives for that version. The patches were written against 0.18.8+1.9.7 and apply to
+0.18.9+1.9.8 unchanged (only `util/net.c` moved, by 19 to 41 lines; the hunk headers below keep the 1.9.7 line numbers). `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
 are and the diffs below are exact.
 
 ## Why (1: the Git probe)

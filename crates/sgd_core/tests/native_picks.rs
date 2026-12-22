@@ -315,6 +315,53 @@ fn a_remote_and_the_remote_rewrite_equal_gits() {
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
 
+/// `url.<base>.insteadOf` and `pushInsteadOf` rules, matching this remote or not (another host's, or one a test home
+/// holds for its own use): the rewrite is offered with the push URL Git names. A rule without a value stops Git, so it is
+/// refused.
+#[test]
+fn url_rules_give_the_remote_rewrite_gits_push_url() {
+    let sandbox = Sandbox::new("picks_url_rules");
+    let origin = sandbox.init("origin-work");
+    sandbox.write(&origin, "a.txt", "a\n");
+    sandbox.commit(&origin, "one");
+    let bare = sandbox.path(&["origin.git"]);
+    run(&sandbox.root, &["clone", "--quiet", "--bare", origin.to_str().unwrap(), bare.to_str().unwrap()]);
+    let path = sandbox.path(&["clone"]);
+    run(&sandbox.root, &["clone", "--quiet", bare.to_str().unwrap(), path.to_str().unwrap()]);
+    sandbox.write(&path, "b.txt", "b\n");
+    let local = sandbox.commit(&path, "two");
+    let address = run(&path, &["config", "remote.origin.url"]).trim().to_string();
+    let oracle = common::git();
+    let built_in = native();
+    let rewrite = |git: &Git| {
+        git.prepare_remote_rewrite(&git.open(&path).unwrap(), "main", &local, &Cancel::new())
+            .map_err(|error| format!("{error:#}"))
+    };
+    let agree = |case: &str| {
+        let want = rewrite(&oracle);
+        assert!(want.is_ok(), "{case}: {want:?}");
+        assert_eq!(want, rewrite(&built_in), "{case}");
+    };
+    run(&path, &["config", "url.https://elsewhere.example.com/.insteadOf", "elsewhere:"]);
+    run(&path, &["config", "url.git@push.example.com:.pushInsteadOf", "https://elsewhere.example.com/"]);
+    agree("rules that match nothing");
+    run(&path, &["config", "url.https://mirror.example.com/.insteadOf", &address]);
+    agree("an insteadOf rule that matches");
+    run(&path, &["config", "url.https://push.example.com/.pushInsteadOf", &address]);
+    agree("a pushInsteadOf rule that matches as well");
+    run(&path, &["config", "remote.origin.pushurl", "elsewhere:team/work.git"]);
+    agree("a push URL of its own, rewritten");
+    let config = path.join(".git").join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("[url \"https://broken.example.com/\"]\n\tinsteadOf\n");
+    std::fs::write(&config, text).unwrap();
+    let got = rewrite(&built_in);
+    assert!(got.as_ref().is_err_and(|error| error.contains("missing value")), "{got:?}");
+    let page = built_in.get_remote_page_for(&built_in.open(&path).unwrap(), "origin");
+    assert!(page.as_ref().is_err_and(|error| format!("{error:#}").contains("missing value")), "{page:?}");
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+}
+
 #[test]
 fn the_attribute_check_of_line_staging_equals_gits() {
     let sandbox = Sandbox::new("picks_line_blocker");

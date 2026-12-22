@@ -494,7 +494,11 @@ impl<'a> Tracked<'a> {
         if self.fold {
             self.folded.contains_key(&path.to_ascii_lowercase())
         } else {
-            self.index.is_some_and(|index| index.find(path).is_some())
+            // (not `find`, which gives the stage-0 entry only: an unmerged file has none, and it is tracked)
+            self.index.is_some_and(|index| {
+                let at = index.entries.partition_point(|entry| entry.path.as_bytes() < path.as_bytes());
+                index.entries.get(at).is_some_and(|entry| entry.path == path)
+            })
         }
     }
 

@@ -638,7 +638,7 @@ fn install_hook_log(git_dir: &Path) {
         let cat = if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() };
         let body = format!("#!/bin/sh\nprintf '%s %s\\n' '{hook}' \"$*\" >> '{log}'\n{cat}");
         std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
-        std::fs::write(git_dir.join("hooks").join(hook), body).unwrap();
+        crate::common::write_hook(git_dir.join("hooks").join(hook), body).unwrap();
     }
 }
 
@@ -687,7 +687,7 @@ fn update_with_a_failing_post_checkout_hook_leaves_the_move_and_fails_as_git_doe
     let modules = |copy: &Path| copy.join(".git/modules/libs/lib");
     for copy in [&m.oracle, &m.ours] {
         std::fs::create_dir_all(modules(copy).join("hooks")).unwrap();
-        std::fs::write(modules(copy).join("hooks/post-checkout"), "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 3\n")
+        crate::common::write_hook(modules(copy).join("hooks/post-checkout"), "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 3\n")
             .unwrap();
     }
     let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
@@ -1034,7 +1034,7 @@ fn a_hook_that_refuses_the_move_of_a_submodule_s_head_stops_the_update_with_128_
     let refuse = |copy: &Path| {
         let hooks = copy.join(".git/modules/libs/lib/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(hooks.join("reference-transaction"), "#!/bin/sh\n[ \"$1\" = prepared ] && exit 1\nexit 0\n")
+        crate::common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\n[ \"$1\" = prepared ] && exit 1\nexit 0\n")
             .unwrap();
     };
     let m = moved_with("sm_n4_hook_refuses", &Shape { two: true, ..Shape::default() }, refuse);
@@ -1120,7 +1120,7 @@ fn a_hook_refuses_the_library_fetch(only_remote_branches: bool) {
     let refuse = |copy: &Path| {
         let hooks = copy.join(".git/modules/libs/lib/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(
+        crate::common::write_hook(
             hooks.join("reference-transaction"),
             format!(
                 "#!/bin/sh\ninput=$(cat)\nif [ \"$1\" = preparing ]; then {check}; fi\n",
@@ -1168,4 +1168,57 @@ fn a_nested_refusal_names_the_path_from_the_superproject_as_git_does() {
         assert!(said.contains(line), "Git did not say `{line}`:\n{said}\nthe engine said\n{ours}");
     }
     drop(m.fixture);
+}
+
+/// G3 H2: a file another program makes in the new submodule's folder while its clone runs, at a path the submodule tracks, is
+/// refused by the first checkout ("untracked working tree files would be overwritten") and is still there afterwards: the
+/// take-back removes what the engine wrote, never what the proof refused.
+#[test]
+fn a_file_made_during_the_clone_survives_the_take_back() {
+    let fixture = fixture("sm_race_survives");
+    let ours = fixture.copy("ours");
+    let git = native();
+    let library = ours.join("libs/lib");
+    let theirs = library.join("lib.txt");
+    let made = std::cell::Cell::new(false);
+    let progress = |_: sgd_core::Progress| {
+        if !made.get() && library.is_dir() {
+            std::fs::write(&theirs, "work of another program\n").unwrap();
+            made.set(true);
+        }
+    };
+    let error = git
+        .initialize_submodules(&location(&git, &ours), &["libs/lib".to_string()], Some(&progress), &Cancel::new())
+        .expect_err("an untracked file is in the way");
+    assert!(made.get(), "the file was never made");
+    assert!(format!("{error:#}").contains("would be overwritten"), "{error:#}");
+    assert_eq!(std::fs::read_to_string(&theirs).ok().as_deref(), Some("work of another program\n"), "{error:#}");
+}
+
+/// G3 L3: an add whose index save fails takes back what it made, and leaves a file it did not make (made by another program in the
+/// new folder at a path the submodule does not track).
+#[test]
+fn a_failed_add_leaves_a_file_it_did_not_make() {
+    let fixture = fixture("sm_add_keeps_other");
+    let ours = fixture.copy("ours");
+    let inner = text(&fixture.sandbox.path(&["inner"]));
+    let git = native();
+    let folder = ours.join("libs").join("extra");
+    let note = folder.join("notes-from-another-program.txt");
+    let made = std::cell::Cell::new(false);
+    let progress = |_: sgd_core::Progress| {
+        if !made.get() {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(&note, "mine\n").unwrap();
+            // the index is taken by another writer while the clone runs, so the add stops after its files are written
+            std::fs::write(ours.join(".git").join("index.lock"), "").unwrap();
+            made.set(true);
+        }
+    };
+    let result = git.add_submodule(&location(&git, &ours), &inner, "libs/extra", None, Some(&progress), &Cancel::new());
+    let _ = std::fs::remove_file(ours.join(".git").join("index.lock"));
+    let error = result.expect_err("the add stops");
+    assert!(made.get(), "the file was never made");
+    assert_eq!(std::fs::read_to_string(&note).ok().as_deref(), Some("mine\n"), "{error:#}");
+    assert!(!folder.join("inner.txt").exists(), "what the call wrote is taken back");
 }

@@ -565,6 +565,8 @@ fn a_push_into_a_repository_that_would_run_something_is_refused() {
 
 /// G2 finding 5: the engine runs the hook through lane C's hook runner (`native_push_hooks.rs`). Where there is no `sh`
 /// to run it (this binary's engine has no Git for Windows installation), the push is refused before anything is sent.
+/// Windows only: every other system has `sh`.
+#[cfg(windows)]
 #[test]
 fn a_pre_push_hook_with_no_shell_to_run_it_refuses_the_push_before_anything_is_sent() {
     let sandbox = Sandbox::new("a_pre_push_hook_with_no_shell");

@@ -188,9 +188,13 @@ fn assert_same_result(what: &str, pair: &Pair) {
     let debug = |d: &Path| {
         let stamp = |p: std::path::PathBuf| {
             let m = std::fs::metadata(&p).unwrap();
-            let secs = |t: std::io::Result<std::time::SystemTime>| {
-                let d = t.unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
-                format!("{}:{:09}", d.as_secs(), d.subsec_nanos())
+            // (not every file system knows the creation time)
+            let secs = |t: std::io::Result<std::time::SystemTime>| match t {
+                Ok(t) => {
+                    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap();
+                    format!("{}:{:09}", d.as_secs(), d.subsec_nanos())
+                }
+                Err(error) => error.to_string(),
             };
             format!(
                 "{}: mtime {} created {}",

@@ -106,6 +106,10 @@ impl<'a> Run<'a> {
         drop(config);
         let mut hooks = HookSet::locate(git, &repo);
         refuse_unreproduced_hooks(&mut hooks, OP)?;
+        // a pick that will commit needs a committer date this engine reads: found out now, not after the files are written
+        if !options.no_commit {
+            identity::refuse_unreadable_date(git, super::identity::Role::Committer)?;
+        }
         let comment = merge_state::comment_character(&repo);
         Ok(Run {
             git,
@@ -271,6 +275,12 @@ impl<'a> Run<'a> {
                     // Git 2.56 ends here (2.46 added `fatal: cherry-pick failed`)
                     text.push_str(&format!("error: '{}' hook failed", failed.hook));
                     Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message: text })
+                }
+                // Git writes the files and stops at the commit when it knows no identity: the pick stays in progress
+                None if error.downcast_ref::<crate::Unsupported>().is_none()
+                    && error.to_string().contains("identity unknown") =>
+                {
+                    Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message: error.to_string() })
                 }
                 None => Err(error),
             },

@@ -4,6 +4,7 @@
 //! Git's own answer returns `None`, and the caller runs the command route instead.
 
 use crate::Git;
+use crate::commit_graph::CommitGraph;
 use crate::model::*;
 use crate::native_renames::{Candidate, pair_renames};
 use crate::parse::operation;
@@ -313,6 +314,7 @@ impl Git {
         let mut files = vec![system];
         files.extend(locations.attributes_global.clone());
         // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
+        #[cfg(feature = "command-git")]
         if let Some(client) = self.local_client_path()
             && let Some(mingw) = client.parent().and_then(|bin| bin.parent())
         {
@@ -400,6 +402,12 @@ pub(crate) struct Lease<'a> {
 impl Lease<'_> {
     pub fn repository(&self) -> &Repository {
         &self.handle.as_ref().unwrap().repository
+    }
+
+    /// Gives the handle up instead of pooling it: its object cache and its pack mappings are freed now. For the reads that walk a
+    /// whole history (the count, a range against the remotes), which leave hundreds of megabytes in them.
+    pub fn discard(mut self) {
+        self.handle = None;
     }
 }
 
@@ -552,7 +560,7 @@ fn setup_setting_through_include(config: &git2::Config) -> Option<Decline> {
     None
 }
 
-/// Why a configuration cannot be trusted: libgit2 1.9.7 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
+/// Why a configuration cannot be trusted: libgit2 1.9.8 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
 /// `onbranch:` only. A `hasconfig:remote.*.url:` include is silently not followed, where Git follows it when one of
 /// the configured remote URLs matches its pattern, so a value it brings (a work e-mail address, a filter) would
 /// silently differ. An include whose pattern matches no remote URL brings nothing in Git either and is ignored here;
@@ -2216,14 +2224,14 @@ fn commit_texts_shown(commit: &git2::Commit) -> Option<(String, String)> {
 pub(crate) fn walk_order(
     repo: &Repository,
     first: Oid,
-    within: Option<&HashSet<Oid>>,
+    within: Option<&dyn Within>,
     skip: usize,
     wanted: usize,
     keep: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<Vec<Oid>> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
-    if within.is_some_and(|set| !set.contains(&first)) {
+    if within.is_some_and(|set| !set.has(&first)) {
         return Some(Vec::new());
     }
     // Newest committer date first; among equal dates the one queued first.
@@ -2250,7 +2258,7 @@ pub(crate) fn walk_order(
             matched += 1;
         }
         for parent in current.parents() {
-            if within.is_some_and(|set| !set.contains(&parent.id())) {
+            if within.is_some_and(|set| !set.has(&parent.id())) {
                 continue;
             }
             if seen.insert(parent.id()) {
@@ -2281,16 +2289,15 @@ pub(crate) fn commit_record(repo: &Repository, id: Oid, zulu: Option<bool>) -> O
     })
 }
 
-/// A handle for reading commits, or None where Git could answer differently (a replaced or grafted commit,
-/// `log.showSignature`). A shallow repository's history ends at its boundary, as Git's does.
+/// A handle for reading commits, or None where Git could answer differently (a replaced or grafted commit;
+/// `log.showSignature` does not matter: the reads never ask for signatures). A shallow repository's history ends at its boundary, as Git's does.
 pub(crate) fn commit_reader<'a>(git: &'a Git, location: &RepositoryLocation) -> Option<(Lease<'a>, Option<bool>)> {
     git.standard_attribute_files()?;
     let zulu = date_zulu(git)?;
     let lease = git.engine().open(git, &object_directory(location), location)?;
     {
         let repo = lease.repository();
-        if !can_read_objects(repo, location, true) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false)
-        {
+        if !can_read_objects(repo, location, true) {
             return None;
         }
     }
@@ -2319,6 +2326,37 @@ pub(crate) enum RangeExclude<'a> {
     Remotes,
 }
 
+/// A set of commits that `walk_order` can be limited to.
+pub(crate) trait Within {
+    fn has(&self, id: &Oid) -> bool;
+    fn size(&self) -> usize;
+}
+
+impl Within for HashSet<Oid> {
+    fn has(&self, id: &Oid) -> bool {
+        self.contains(id)
+    }
+    fn size(&self) -> usize {
+        self.len()
+    }
+}
+
+/// The commits that every remote-tracking branch leads to (what `--remotes` names), as `git rev-list` takes them.
+fn remote_tips(repo: &Repository) -> Option<Vec<Oid>> {
+    let mut tips = Vec::new();
+    for reference in repo.references_glob("refs/remotes/*").ok()? {
+        // Git's `--remotes` skips a reference that does not lead to an object: a symbolic `origin/HEAD` whose
+        // branch is gone, a reference to a missing object.
+        let Ok(resolved) = reference.ok()?.resolve() else { continue };
+        let Some(target) = resolved.target() else { continue };
+        if repo.find_object(target, None).is_err() {
+            continue;
+        }
+        tips.push(resolved.peel_to_commit().ok()?.id());
+    }
+    Some(tips)
+}
+
 /// The commits of `include` that the excluded side does not contain, as `git rev-list` sees them.
 pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude) -> Option<HashSet<Oid>> {
     let mut walk = repo.revwalk().ok()?;
@@ -2326,15 +2364,8 @@ pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude)
     match exclude {
         RangeExclude::Commit(id) => walk.hide(Oid::from_str(id).ok()?).ok()?,
         RangeExclude::Remotes => {
-            for reference in repo.references_glob("refs/remotes/*").ok()? {
-                // Git's `--remotes` skips a reference that does not lead to an object: a symbolic `origin/HEAD` whose
-                // branch is gone, a reference to a missing object.
-                let Ok(resolved) = reference.ok()?.resolve() else { continue };
-                let Some(target) = resolved.target() else { continue };
-                if repo.find_object(target, None).is_err() {
-                    continue;
-                }
-                walk.hide(resolved.peel_to_commit().ok()?.id()).ok()?;
+            for tip in remote_tips(repo)? {
+                walk.hide(tip).ok()?;
             }
         }
     }
@@ -2344,6 +2375,151 @@ pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude)
     }
     Some(set)
 }
+
+/// The commit-graph of the repository when Git would use it for these reads and it can be read here: `core.commitGraph`
+/// is not false, the repository is not shallow (Git ignores the graph there), nothing grafts or replaces a commit
+/// (`can_read_objects` has checked), and the names are the length of this build's object ids.
+fn usable_graph(repo: &Repository, location: &RepositoryLocation) -> Option<CommitGraph> {
+    if repo.is_shallow() {
+        return None;
+    }
+    if let Ok(config) = repo.config()
+        && config.get_entry("core.commitgraph").is_ok()
+        && config.get_bool("core.commitgraph") != Ok(true)
+    {
+        return None;
+    }
+    let graph = CommitGraph::open(&location.common_directory.join("objects"))?;
+    (graph.hash_len() == 20).then_some(graph)
+}
+
+/// The commits reached from some starting commits, without the ones in `hidden`: a bit per graph commit, and the
+/// commits the graph does not have (newer than it) by name.
+struct Reached {
+    bits: Vec<u64>,
+    extra: HashSet<Oid>,
+    count: usize,
+}
+
+impl Reached {
+    fn new(graph: &CommitGraph) -> Reached {
+        Reached { bits: vec![0; (graph.len() as usize).div_ceil(64)], extra: HashSet::new(), count: 0 }
+    }
+    fn has_position(&self, position: u32) -> bool {
+        self.bits[position as usize / 64] >> (position % 64) & 1 == 1
+    }
+    fn mark_position(&mut self, position: u32) -> bool {
+        let word = &mut self.bits[position as usize / 64];
+        let mask = 1u64 << (position % 64);
+        let fresh = *word & mask == 0;
+        *word |= mask;
+        fresh
+    }
+}
+
+enum Node {
+    Position(u32),
+    Name(Oid),
+}
+
+fn node_of(graph: &CommitGraph, id: Oid) -> Node {
+    match graph.find(id.as_bytes()) {
+        Some(position) => Node::Position(position),
+        None => Node::Name(id),
+    }
+}
+
+/// Every commit reachable from `starts` that is not in `hidden` (a commit in `hidden` is not entered, so neither are
+/// its ancestors: `hidden` holds whole ancestries). None where the graph or an object cannot be read.
+fn reach(graph: &CommitGraph, repo: &Repository, starts: &[Oid], hidden: Option<&Reached>) -> Option<Reached> {
+    let mut reached = Reached::new(graph);
+    let mut stack: Vec<Node> = Vec::new();
+    let mut parents: Vec<u32> = Vec::new();
+    let push = |reached: &mut Reached, stack: &mut Vec<Node>, node: Node| match node {
+        Node::Position(position) => {
+            if hidden.is_some_and(|h| h.has_position(position)) || !reached.mark_position(position) {
+                return;
+            }
+            reached.count += 1;
+            stack.push(Node::Position(position));
+        }
+        Node::Name(id) => {
+            if hidden.is_some_and(|h| h.extra.contains(&id)) || !reached.extra.insert(id) {
+                return;
+            }
+            reached.count += 1;
+            stack.push(Node::Name(id));
+        }
+    };
+    for start in starts {
+        push(&mut reached, &mut stack, node_of(graph, *start));
+    }
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Position(position) => {
+                graph.parents(position, &mut parents)?;
+                for parent in &parents {
+                    push(&mut reached, &mut stack, Node::Position(*parent));
+                }
+            }
+            Node::Name(id) => {
+                let commit = repo.find_commit(id).ok()?;
+                for parent in commit.parent_ids() {
+                    push(&mut reached, &mut stack, node_of(graph, parent));
+                }
+            }
+        }
+    }
+    Some(reached)
+}
+
+/// A range made through the commit-graph: the commits are bits, so a million of them take 125 KB.
+struct GraphRange {
+    graph: CommitGraph,
+    reached: Reached,
+}
+
+impl Within for GraphRange {
+    fn has(&self, id: &Oid) -> bool {
+        match self.graph.find(id.as_bytes()) {
+            Some(position) => self.reached.has_position(position),
+            None => self.reached.extra.contains(id),
+        }
+    }
+    fn size(&self) -> usize {
+        self.reached.count
+    }
+}
+
+/// `range_set` for a read that may use the commit-graph: the set of commits of `include` that `exclude` does not contain,
+/// through the graph where it can be used, else by walking objects.
+pub(crate) fn range_within(
+    repo: &Repository,
+    location: &RepositoryLocation,
+    include: Oid,
+    exclude: &RangeExclude,
+) -> Option<Box<dyn Within>> {
+    if let Some(graph) = usable_graph(repo, location) {
+        let hidden_tips: Option<Vec<Oid>> = match exclude {
+            RangeExclude::Commit(id) => Oid::from_str(id).ok().map(|id| vec![id]),
+            RangeExclude::Remotes => remote_tips(repo),
+        };
+        if let Some(tips) = hidden_tips
+            && let Some(hidden) = reach(&graph, repo, &tips, None)
+            && let Some(reached) = reach(&graph, repo, &[include], Some(&hidden))
+        {
+            drop(hidden);
+            crate::commit_graph::USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(Box::new(GraphRange { graph, reached }));
+        }
+        // The graph was not good for this read: the objects are walked.
+    }
+    Some(Box::new(range_set(repo, include, exclude)?))
+}
+
+/// A range this large was walked through a large part of the history, which leaves megabytes of cache and mapped packs in the
+/// handle: it is not pooled again.
+const DISCARD_RANGE_AT: usize = 20_000;
 
 /// A range for the sync card: the first `limit` commits in log order, and the exact number of commits.
 pub(crate) fn try_read_range(
@@ -2357,11 +2533,15 @@ pub(crate) fn try_read_range(
     let repo = lease.repository();
     let first = Oid::from_str(include).ok()?;
     repo.find_commit(first).ok()?;
-    let set = range_set(repo, first, &exclude)?;
-    let ids = walk_order(repo, first, Some(&set), 0, limit + 1, None)?;
+    let set = range_within(repo, location, first, &exclude)?;
+    let ids = walk_order(repo, first, Some(&*set), 0, limit + 1, None)?;
     let commits: Vec<Commit> =
         ids.into_iter().take(limit).map(|id| commit_record(repo, id, zulu)).collect::<Option<_>>()?;
-    Some((commits, set.len()))
+    let total = set.size();
+    if total >= DISCARD_RANGE_AT {
+        lease.discard();
+    }
+    Some((commits, total))
 }
 
 /// `git rev-list --max-count=<limit + 1> <upstream>..<head>`: the IDs, newest first.
@@ -2380,8 +2560,13 @@ pub(crate) fn try_range_ids(
     }
     let first = Oid::from_str(head).ok()?;
     repo.find_commit(first).ok()?;
-    let set = range_set(repo, first, &RangeExclude::Commit(upstream))?;
-    Some(walk_order(repo, first, Some(&set), 0, limit + 1, None)?.into_iter().map(|id| id.to_string()).collect())
+    let set = range_within(repo, location, first, &RangeExclude::Commit(upstream))?;
+    let ids: Vec<String> =
+        walk_order(repo, first, Some(&*set), 0, limit + 1, None)?.into_iter().map(|id| id.to_string()).collect();
+    if set.size() >= DISCARD_RANGE_AT {
+        lease.discard();
+    }
+    Some(ids)
 }
 
 /// `git log --max-count=1 <tip> [--not --remotes]`: Some(None) when no commit qualifies.
@@ -2395,12 +2580,16 @@ pub(crate) fn try_pending_tip(
     let repo = lease.repository();
     let first = Oid::from_str(tip).ok()?;
     repo.find_commit(first).ok()?;
-    let set = if local_only { Some(range_set(repo, first, &RangeExclude::Remotes)?) } else { None };
-    let ids = walk_order(repo, first, set.as_ref(), 0, 1, None)?;
-    match ids.first() {
-        Some(id) => Some(Some(commit_record(repo, *id, zulu)?)),
-        None => Some(None),
+    let set = if local_only { Some(range_within(repo, location, first, &RangeExclude::Remotes)?) } else { None };
+    let ids = walk_order(repo, first, set.as_deref(), 0, 1, None)?;
+    let answer = match ids.first() {
+        Some(id) => Some(commit_record(repo, *id, zulu)?),
+        None => None,
+    };
+    if set.as_ref().is_some_and(|set| set.size() >= DISCARD_RANGE_AT) {
+        lease.discard();
     }
+    Some(answer)
 }
 
 /// `git rev-list --count <tip>`.
@@ -2413,12 +2602,22 @@ pub(crate) fn try_count_commits(git: &Git, location: &RepositoryLocation, tip: &
     }
     let first = Oid::from_str(tip).ok()?;
     repo.find_commit(first).ok()?;
+    // Through the commit-graph the count needs no commit object and a bit per commit.
+    if let Some(graph) = usable_graph(repo, location)
+        && let Some(reached) = reach(&graph, repo, &[first], None)
+    {
+        crate::commit_graph::USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(reached.count as u64);
+    }
     let mut walk = repo.revwalk().ok()?;
     walk.push(first).ok()?;
     let mut count = 0u64;
     for id in walk {
         id.ok()?;
         count += 1;
+    }
+    if count >= DISCARD_RANGE_AT as u64 {
+        lease.discard();
     }
     Some(count)
 }
@@ -2433,7 +2632,7 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     let zulu = date_zulu(git)?;
     let lease = git.engine().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
-    if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
+    if !can_read_commit_objects(repo, location) {
         return None;
     }
     let commit = repo.revparse_single(&format!("{search}^{{commit}}")).ok()?.peel_to_commit().ok()?;
@@ -2593,7 +2792,6 @@ pub(crate) fn try_list_commit_files(
     let Ok(mut submodule_rules) = config.entries(Some("^submodule\\..*\\.ignore$")) else { return declined };
     if !can_read_objects(repo, location, true)
         || config_has(&config, "diff.orderFile")
-        || config.get_bool("diff.relative").unwrap_or(false)
         || config_has(&config, "diff.ignoreSubmodules")
         || submodule_rules.next().is_some()
     {

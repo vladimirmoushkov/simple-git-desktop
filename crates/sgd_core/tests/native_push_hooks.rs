@@ -2,9 +2,7 @@
 //! in the common folder), with a relative `core.hooksPath` (resolved from the worktree), with Git's arguments and input,
 //! and a failing hook stops the push before anything is sent. The installed Git is the oracle for where hooks are found.
 //!
-//! Needs `sh`: Git for Windows in `%ProgramFiles%\Git` (the test is skipped where it is not).
-
-#![cfg(windows)]
+//! Needs `sh`: on Windows that of Git for Windows in `%ProgramFiles%\Git` (the test is skipped where it is not).
 
 mod common;
 
@@ -17,6 +15,9 @@ fn text(path: &Path) -> String {
 }
 
 fn has_shell() -> bool {
+    if cfg!(unix) {
+        return true;
+    }
     let Some(base) = std::env::var_os("ProgramFiles") else { return false };
     let root = PathBuf::from(base).join("Git");
     root.join("bin").join("sh.exe").is_file() || root.join("usr").join("bin").join("sh.exe").is_file()
@@ -45,7 +46,7 @@ fn setup(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
 fn hook(path: &Path, marker: &Path, exit: i32) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let script = format!("#!/bin/sh\necho \"$1 $2\" >> '{0}'\ncat >> '{0}'\nexit {exit}\n", text(marker));
-    std::fs::write(path, script).unwrap();
+    crate::common::write_hook(path, script).unwrap();
 }
 
 #[test]

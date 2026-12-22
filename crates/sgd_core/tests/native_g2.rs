@@ -12,8 +12,8 @@ mod harness;
 
 use harness::{PASSWORD, Scratch, USER, commit, count_launches, init, run_git, serial};
 use sgd_core::{
-    Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, redirect_refused,
-    timed_out, untrusted_certificate,
+    Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, network_refused,
+    redirect_refused, timed_out, untrusted_certificate,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -82,18 +82,25 @@ fn requests(server: &harness::Server) -> Vec<String> {
 /// Finding 1. An address with an empty user and password (`%00:%00@`) made WinHTTP use the signed-in Windows account for
 /// any server that asked for Negotiate. Now the account is sent only after the person approved that host. (The clone
 /// dialog refuses such an address; a remote that already has it in its configuration does not go through that check.)
+/// Since libgit2 1.9.8 such an address is refused before anything is sent ("contains control characters"), so the
+/// approval is checked with the plain address of the same server.
 #[test]
 fn a_server_that_asks_for_negotiate_gets_no_windows_account_before_it_is_approved() {
     gated!();
     let scratch = Scratch::new("g2_negotiate");
     let server = harness::fixture("negotiate", &["--mode", "negotiate"]);
-    let address = format!("http://%00:%00@127.0.0.1:{}/a.git", server.port);
+    let empty_user = format!("http://%00:%00@127.0.0.1:{}/a.git", server.port);
     let work = scratch.work("work");
-    run_git(&work, &["remote", "add", "origin", &address]);
+    run_git(&work, &["remote", "add", "origin", &empty_user]);
     let git = engine();
     git.set_credential_store(Arc::new(FakeStore::default()));
     let location = git.open(&work).unwrap();
 
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    assert!(network_refused(&error).is_some_and(|refused| refused.message.contains("control character")), "{error:#}");
+    assert!(requests(&server).is_empty(), "a request left for an address with %00 in it: {:?}", requests(&server));
+
+    run_git(&work, &["remote", "set-url", "origin", &format!("http://127.0.0.1:{}/a.git", server.port)]);
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
     let needed = needs_sign_in(&error).unwrap_or_else(|| panic!("not a sign-in error: {error:#}"));
     assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved, "{needed:?}");

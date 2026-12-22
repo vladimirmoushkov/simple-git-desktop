@@ -909,13 +909,13 @@ fn stat_entry(stat: &std::fs::Metadata) -> IndexEntry {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(IndexTime::new(0, 0), |d| IndexTime::new(d.as_secs() as i32, d.subsec_nanos()))
     };
-    #[allow(unused_mut)]
-    let (mut dev, mut ino, mut uid, mut gid) = (0u32, 0u32, 0u32, 0u32);
+    #[cfg(not(unix))]
+    let (dev, ino, uid, gid) = (0u32, 0u32, 0u32, 0u32);
     #[cfg(unix)]
-    {
+    let (dev, ino, uid, gid) = {
         use std::os::unix::fs::MetadataExt;
-        (dev, ino, uid, gid) = (stat.dev() as u32, stat.ino() as u32, stat.uid(), stat.gid());
-    }
+        (stat.dev() as u32, stat.ino() as u32, stat.uid(), stat.gid())
+    };
     #[cfg(unix)]
     let (ctime, mtime) = {
         use std::os::unix::fs::MetadataExt;

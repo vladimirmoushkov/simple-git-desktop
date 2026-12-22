@@ -517,3 +517,73 @@ fn a_missing_blob_of_a_rename_candidate_is_named() {
     assert!(text.contains(&blob), "the missing object is named: {text}");
     assert!(!text.contains("renames"), "{text}");
 }
+
+/// A body of `lines` lines that is alike across files (the rename score depends on it): `seed` changes a few of them.
+fn body(lines: usize, seed: usize) -> String {
+    (0..lines).map(|n| if n % 7 == seed % 7 { format!("changed {seed} {n}\n") } else { format!("common line {n}\n") }).collect()
+}
+
+/// Renames the way `git diff -M -l500` pairs them: equal similarity (the tie goes to the same file name, then to the order),
+/// a pool of deleted and created files above the 500 candidates (Git pairs nothing beyond the exact copies), a copy of
+/// one content to two names, and the file-name match that wins over a better score.
+#[test]
+fn renames_and_ties_are_paired_as_git_pairs_them() {
+    let sb = Sandbox::new("cft_rename_ties");
+    let dir = repository(&sb, "repo");
+    // ties: two deleted files equally like each of two created ones
+    write(&dir, "old/a.txt", &body(40, 1));
+    write(&dir, "old/b.txt", &body(40, 1));
+    write(&dir, "dir1/same.txt", &body(30, 2));
+    write(&dir, "dir2/same.txt", &body(30, 2));
+    write(&dir, "dir3/other.txt", &body(30, 3));
+    // exact copies: one content, two deleted and one created
+    write(&dir, "copy/one.txt", "identical content\n");
+    write(&dir, "copy/two.txt", "identical content\n");
+    // a pool above the candidate limit: 520 deleted, 520 created, none exact
+    for n in 0..520 {
+        write(&dir, &format!("pool/old{n}.txt"), &body(20, n + 10));
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    let base = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    for gone in ["old/a.txt", "old/b.txt", "dir1/same.txt", "dir2/same.txt", "dir3/other.txt", "copy/one.txt", "copy/two.txt"] {
+        std::fs::remove_file(dir.join(gone)).unwrap();
+    }
+    write(&dir, "new/x.txt", &body(40, 1).replace("common line 3\n", "common line three\n"));
+    write(&dir, "new/y.txt", &body(40, 1).replace("common line 5\n", "common line five\n"));
+    write(&dir, "other1/same.txt", &body(30, 2).replace("common line 4\n", "common line four\n"));
+    write(&dir, "dir3/moved.txt", &body(30, 3).replace("common line 9\n", "common line nine\n"));
+    write(&dir, "copy/three.txt", "identical content\n");
+    std::fs::remove_dir_all(dir.join("pool")).unwrap();
+    for n in 0..520 {
+        write(&dir, &format!("pool2/new{n}.txt"), &body(20, n + 10).replace("common line 1\n", "common line one\n"));
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0 + 60, &["commit", "-q", "-m", "moves"]);
+    let tip = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_like_git(&dir, &tip, Some(&base), "ties, exact copies and a pool above the candidate limit");
+}
+
+/// `diff.relative` has no effect where the app's Git runs (at the repository's root), so the built-in answer is the same with
+/// it on; `diff.orderFile` changes the order, which is not reproduced: it is declined by name, never answered differently.
+#[test]
+fn diff_relative_changes_nothing_and_an_order_file_is_named() {
+    let sb = Sandbox::new("cft_relative");
+    let dir = repository(&sb, "repo");
+    write(&dir, "a/one.txt", "one\n");
+    write(&dir, "b/two.txt", "two\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    write(&dir, "a/one.txt", "one changed\n");
+    write(&dir, "b/two.txt", "two changed\n");
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0 + 60, &["commit", "-q", "-m", "second"]);
+    let tip = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    git_ok(&dir, &["config", "diff.relative", "true"]);
+    assert_like_git(&dir, &tip, None, "diff.relative");
+    git_ok(&dir, &["config", "--unset", "diff.relative"]);
+    write(&dir, "order.txt", "b/*\na/*\n");
+    git_ok(&dir, &["config", "diff.orderFile", "order.txt"]);
+    let error = native().commit_files(&location(&dir), &tip, None).expect_err("declined by name");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+}

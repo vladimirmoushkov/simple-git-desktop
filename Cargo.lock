@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "libgit2-sys"
-version = "0.18.8+1.9.7"
+version = "0.18.9+1.9.8"
 dependencies = [
  "cc",
  "libc",
@@ -5263,6 +5263,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "serde_json",
+ "sgd_core",
  "sha1",
  "sha2",
  "smol",

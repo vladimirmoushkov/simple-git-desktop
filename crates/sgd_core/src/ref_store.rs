@@ -15,6 +15,7 @@ pub(crate) use logs::{StagedLog, log_file, log_identity, record_reset_to_head, r
 
 // what the modules below reach as `super::..`
 use crate::native_write::{failpoint, fatal, identity, index_txn, lock_error, lock_file, merge_state};
+use crate::object_id::Format;
 use anyhow::Result;
 use std::path::Path;
 
@@ -23,15 +24,53 @@ pub(crate) fn has_tables(common: &Path) -> bool {
     common.join("reftable").is_dir()
 }
 
+/// Whether the repository with this Git folder keeps its references in something else than files, by its configuration
+/// (`extensions.refStorage` in its [`own_config`](crate::object_id::own_config)), as Git decides it.
+pub(crate) fn tables_named_in(own: &Result<git2::Config, git2::Error>) -> Result<bool, git2::Error> {
+    let storage = match own {
+        Ok(config) => config.get_string("extensions.refstorage"),
+        Err(error) => Err(git2::Error::new(error.code(), error.class(), error.message())),
+    };
+    match storage {
+        Ok(storage) => Ok(!storage.eq_ignore_ascii_case("files")),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// What HEAD holds in the Git folder `git_dir`: a worktree's own folder, the common one for the main worktree, or a
-/// submodule's. As Git writes its file: `ref: <name>`, or an id, and a line break.
+/// submodule's. As Git writes its file: `ref: <name>`, or an id, and a line break. `NotFound` only when files are used and
+/// there is none; a table that cannot be read, or has no HEAD, is another error, never "no HEAD".
 pub(crate) fn head_text(git_dir: &Path) -> std::io::Result<String> {
-    std::fs::read_to_string(git_dir.join("HEAD"))
+    String::from_utf8(head_bytes(git_dir)?).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// [`head_text`] as bytes, for the readers that go on when it is not UTF-8.
 pub(crate) fn head_bytes(git_dir: &Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(git_dir.join("HEAD"))
+    let file = std::fs::read(git_dir.join("HEAD"))?;
+    if file.trim_ascii_end() == HEAD_BESIDE_TABLES
+        || has_tables(git_dir) && tables_named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?
+    {
+        return head_in_table(git_dir);
+    }
+    Ok(file)
+}
+
+/// What Git leaves in the file `HEAD` of each worktree when the real one is in a table. No branch can have this name.
+const HEAD_BESIDE_TABLES: &[u8] = b"ref: refs/heads/.invalid";
+
+fn head_in_table(git_dir: &Path) -> std::io::Result<Vec<u8>> {
+    let ids = Format::named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?;
+    match git2::reftable_read(git_dir, ids.to_git2(), b"HEAD").map_err(unread_table)? {
+        Some(git2::RefValue::Symbolic(name)) => Ok([b"ref: ", name.as_slice(), b"\n"].concat()),
+        Some(git2::RefValue::Id(id)) => Ok(format!("{id}\n").into_bytes()),
+        None => Err(std::io::Error::other("the reference table has no HEAD")),
+    }
+}
+
+/// (never `NotFound`, which the readers of files take for "there is none")
+fn unread_table(error: git2::Error) -> std::io::Error {
+    std::io::Error::other(format!("the reference table cannot be read: {}", error.message()))
 }
 
 /// The pseudo references the engine reads and writes itself: each worktree has its own. (`MERGE_HEAD` and `FETCH_HEAD` are

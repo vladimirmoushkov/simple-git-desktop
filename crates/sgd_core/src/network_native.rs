@@ -348,15 +348,12 @@ impl<'a> Engine<'a> {
     /// A line that does not start with an id of this repository's length is passed over, as Git does.
     fn merge_heads(&self) -> Result<Vec<Oid>> {
         let ids = Format::of(&self.repo)?;
-        let text = std::fs::read_to_string(self.repo.path().join("FETCH_HEAD")).unwrap_or_default();
-        Ok(text
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.splitn(3, '\t');
-                let (id, flag) = (fields.next()?, fields.next()?);
-                (flag.is_empty()).then(|| ids.parse(id).ok()).flatten()
-            })
-            .collect())
+        let path = self.repo.path().join("FETCH_HEAD");
+        match std::fs::read(&path) {
+            Ok(entries) => Ok(heads_to_merge(&entries, ids)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(git_error(format!("error: cannot open '{}': {error}", path.display()), 128)),
+        }
     }
 
     /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
@@ -830,7 +827,10 @@ impl<'a> Engine<'a> {
         let mut used = None;
         for update in &plan.updates {
             let Some(branch) = update.local.strip_prefix("refs/heads/") else { continue };
-            let used = used.get_or_insert_with(|| used_branches(&self.repo, true, UsesOf::Branch));
+            let used = match &mut used {
+                Some(used) => used,
+                None => used.insert(used_branches(&self.repo, true, UsesOf::Branch)?),
+            };
             let Some(mut uses) = used.remove(branch.as_bytes()) else { continue };
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
@@ -1529,6 +1529,19 @@ impl Git {
     }
 }
 
+/// The ids in FETCH_HEAD that are to be merged. What stands behind them is of any bytes (a branch, an address).
+fn heads_to_merge(entries: &[u8], ids: Format) -> Vec<Oid> {
+    let id_of = |line: &[u8]| {
+        let mut fields = line.splitn(3, |byte| *byte == b'\t');
+        let (id, flag) = (fields.next()?, fields.next()?);
+        if !flag.is_empty() {
+            return None;
+        }
+        ids.parse(std::str::from_utf8(id).ok()?).ok()
+    };
+    entries.split(|byte| *byte == b'\n').filter_map(id_of).collect()
+}
+
 /// The entries of FETCH_HEAD as (the local reference the entry updates, if any, and the line), in the order Git writes
 /// them: the references marked for merge first.
 fn fetch_head_entries(url: &str, plan: &Plan, merges: &[String]) -> Vec<(Option<String>, String)> {
@@ -1853,6 +1866,16 @@ impl Git {
         Ok(names)
     }
 
+    /// See `Git::unusable_remotes`.
+    pub(crate) fn native_unusable_remotes(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        let repo = open_repository(self, location)?;
+        let names = repo.remotes().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        let odd = names.iter_bytes().filter(|name| std::str::from_utf8(name).is_err());
+        let mut shown: Vec<String> = odd.map(|name| String::from_utf8_lossy(name).into_owned()).collect();
+        shown.sort();
+        Ok(shown)
+    }
+
     /// `git remote get-url -- <remote>`.
     pub(crate) fn native_remote_url(&self, location: &RepositoryLocation, remote: &str) -> Result<String> {
         let repo = open_repository(self, location)?;
@@ -1894,6 +1917,16 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_name_that_is_not_text_hides_no_head_to_merge() {
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        let mut entries = format!("{one}\t\tbranch 'main' of x\n{two}\tnot-for-merge\tbranch '").into_bytes();
+        entries.extend(b"b\xe9' of x\n");
+        let found = heads_to_merge(&entries, Format::Sha1);
+        assert_eq!(found.iter().map(Oid::to_string).collect::<Vec<_>>(), [one]);
+        assert!(heads_to_merge(b"", Format::Sha1).is_empty());
+    }
 
     #[test]
     fn a_push_succeeds_only_when_the_remote_reports_the_reference() {

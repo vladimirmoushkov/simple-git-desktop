@@ -222,6 +222,35 @@ jobs:
           dmg=$(ls artifacts/packages/*/SimpleGitDesktop-*-osx-arm64.dmg)
           sh packaging/smoke-macos.sh "$dmg" --edition rust --work "$RUNNER_TEMP/smoke-dmg"
 
+      # packaging/release.ps1 searches the packages for private text before they are published. It runs on Windows and
+      # cannot open a DMG, so the two app bundles must be the same, file for file: then the zip's search covers both.
+      - name: The DMG holds the zip's app
+        run: |
+          set -euo pipefail
+          zip=$(ls artifacts/packages/*/SimpleGitDesktop-*-osx-arm64.zip)
+          dmg=$(ls artifacts/packages/*/SimpleGitDesktop-*-osx-arm64.dmg)
+          work="$RUNNER_TEMP/same-app"
+          mkdir -p "$work/zip" "$work/mnt"
+          ditto -x -k "$zip" "$work/zip"
+          hdiutil attach "$dmg" -quiet -readonly -nobrowse -noautoopen -mountpoint "$work/mnt"
+          trap 'hdiutil detach "$work/mnt" -quiet || hdiutil detach "$work/mnt" -force -quiet' EXIT
+          # every entry with its mode and SHA-256, or the target of a link
+          manifest() {
+            (cd "$1" && find . -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' p; do
+              if [ -L "$p" ]; then printf '%s -> %s\n' "$p" "$(readlink "$p")"
+              elif [ -f "$p" ]; then printf '%s %s %s\n' "$p" "$(stat -f %Lp "$p")" "$(shasum -a 256 < "$p" | cut -c1-64)"
+              else printf '%s/\n' "$p"; fi
+            done)
+          }
+          zipped=$(ls -d "$work"/zip/*/"Simple Git Desktop.app")
+          manifest "$zipped" > "$work/zip.txt"
+          manifest "$work/mnt/Simple Git Desktop.app" > "$work/dmg.txt"
+          diff "$work/zip.txt" "$work/dmg.txt"
+          echo "the same $(wc -l < "$work/zip.txt") entries"
+          # and nothing else on the volume that the zip does not have
+          extra=$(ls -A "$work/mnt" | grep -vxE 'Simple Git Desktop\.app|Applications|\.VolumeIcon\.icns|\.DS_Store|\.fseventsd|\.Trashes' || true)
+          [ -z "$extra" ] || { echo "unexpected on the volume: $extra"; exit 1; }
+
       - name: Upload packages
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

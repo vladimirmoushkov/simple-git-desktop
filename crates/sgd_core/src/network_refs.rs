@@ -3,6 +3,7 @@
 //! them. libgit2 only downloads the objects; this is the part that decides what the references become.
 
 use crate::cancel::Cancel;
+use crate::config_value::{self, Choose};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::object_id::{Format, zero_beside};
 use crate::ref_store::refs::Deletion;
@@ -308,8 +309,14 @@ pub(crate) fn committer(repo: &Repository) -> std::result::Result<Signature<'sta
 /// refused by its name, as for a commit, never replaced by the next one.
 pub(crate) fn check_committer(git: &crate::Git, config: &git2::Config) -> Result<()> {
     use crate::native_write::identity::{Role, part};
-    part(git, config, Role::Committer, "name")?;
-    part(git, config, Role::Committer, "email")?;
+    let name = part(git, config, Role::Committer, "name")?;
+    let email = part(git, config, Role::Committer, "email")?;
+    if name.is_none() || email.is_none() {
+        // the account is asked then (`account_ident`)
+        for names in [ACCOUNT_NAMES, HOST_NAMES] {
+            config_value::first_variable(git, names).refused()?;
+        }
+    }
     Ok(())
 }
 
@@ -333,20 +340,15 @@ fn choose_ident(
     }
 }
 
+const ACCOUNT_NAMES: &[&str] = &["USERNAME", "USER", "LOGNAME"];
+const HOST_NAMES: &[&str] = &["COMPUTERNAME", "HOSTNAME"];
+
 /// What Git for Windows uses with nothing configured: the display name of the account and its user principal name, and
 /// otherwise the user name and `user@host`. (Elsewhere: the login name, and `user@host`; not compiled or run here.)
 fn account_ident() -> (String, String) {
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("LOGNAME"))
-        .ok()
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "localhost".to_string());
+    let first = |names: &[&str]| names.iter().find_map(|name| std::env::var(name).ok().filter(|text| !text.is_empty()));
+    let user = first(ACCOUNT_NAMES).unwrap_or_else(|| "unknown".to_string());
+    let host = first(HOST_NAMES).unwrap_or_else(|| "localhost".to_string());
     let host = if host.contains('.') { host } else { format!("{host}.(none)") };
     #[cfg(windows)]
     {

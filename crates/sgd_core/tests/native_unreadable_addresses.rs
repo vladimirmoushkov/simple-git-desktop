@@ -468,3 +468,12 @@ fn a_clone_into_a_folder_whose_real_path_is_not_text_makes_nothing() {
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
     assert!(server.accept().is_err(), "the server was asked");
 }
+
+#[test]
+fn a_remote_whose_name_is_not_text_is_told_apart() {
+    let side = Side::new(b"[remote \"r\xe9mote\"]\nurl = {right}\n[remote \"origin\"]\nurl = {right}\n");
+    let git = common::native(Vec::new());
+    let location = git.open(&side.work).unwrap();
+    assert_eq!(git.list_remotes(&location).unwrap(), ["origin"]);
+    assert_eq!(git.unusable_remotes(&location).unwrap(), ["r\u{fffd}mote"]);
+}

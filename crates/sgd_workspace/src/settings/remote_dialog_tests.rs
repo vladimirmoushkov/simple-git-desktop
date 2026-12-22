@@ -473,6 +473,37 @@ async fn the_remote_is_read_behind_the_dialog_and_its_website_opens_through_the_
     assert!(!shown.await);
 }
 
+/// The built-in engine works with names as text: a remote with another name is not in the list, and the dialog says so.
+#[gpui::test]
+async fn a_remote_whose_name_is_not_text_is_named_beside_the_list(cx: &mut TestAppContext) {
+    let host = TestHost::new(cx);
+    let Some((_, _, directory)) = host.open_checkout("orchard") else { return };
+    host.git_cli(&directory, &["remote", "add", "origin", "https://github.com/example/orchard.git"]);
+    let file = directory.join(".git").join("config");
+    let mut settings = std::fs::read(&file).unwrap();
+    settings.extend_from_slice(b"[remote \"r\xe9mote\"]\n\turl = https://github.com/example/other.git\n");
+    std::fs::write(&file, settings).unwrap();
+    let variables = [
+        ("GIT_CONFIG_GLOBAL".to_string(), host.root.join("gitconfig").to_string_lossy().into_owned()),
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+    ];
+    let native = sgd_core::Git::native(variables);
+    let location = native.open(&directory).unwrap();
+    if let Some(checkout) = host.shell.checkout.borrow_mut().as_mut() {
+        checkout.git = native;
+        checkout.location = location;
+    }
+    let (dialog, shown) = show_repository(&host, &directory, cx);
+    dialog.read_with(cx, |dialog, _| {
+        let names: Vec<_> = dialog.remotes().iter().map(|remote| remote.caption().to_string()).collect();
+        assert_eq!(names, ["origin", "New remote…"], "{:?}", dialog.status());
+        let note = dialog.remotes_note().expect("a note");
+        assert!(note.contains("r\u{fffd}mote") && note.contains("not UTF-8"), "{note}");
+    });
+    cx.update(|cx| dialog.cancel(cx));
+    assert!(!shown.await);
+}
+
 #[gpui::test]
 async fn a_connection_check_reports_what_ls_remote_found(cx: &mut TestAppContext) {
     let host = TestHost::new(cx);
@@ -544,4 +575,43 @@ async fn a_new_remote_is_checked_and_added_by_save(cx: &mut TestAppContext) {
     assert_eq!(host.git_cli(&directory, &["remote", "get-url", "origin"]), upstream_path);
     assert!(host.current_settings(cx).remote_authentications.is_empty()); // Git defaults is stored as nothing
     assert_eq!(host.notice(cx).as_deref(), Some("Repository settings saved"));
+}
+
+/// A repository the built-in engine only reads: its remotes are shown and the alias is saved, but the fields of the remote
+/// are disabled, and a new remote is refused before anything is typed.
+#[gpui::test]
+async fn the_remotes_of_a_sha256_repository_are_only_read(cx: &mut TestAppContext) {
+    let host = TestHost::new(cx);
+    let Some((_, _, plain)) = host.open_checkout("plain") else { return };
+    let directory = host.root.join("sha256");
+    std::fs::create_dir_all(&directory).unwrap();
+    host.git_cli(&plain, &["init", "--quiet", "--object-format=sha256", &directory.to_string_lossy()]);
+    host.git_cli(&directory, &["remote", "add", "origin", "https://example.com/orchard.git"]);
+    host.git_cli(&directory, &["config", "core.untrackedCache", "true"]);
+    for (folder, only_read) in [(&plain, false), (&directory, true)] {
+        let git = sgd_core::Git::native(Vec::new());
+        let location = git.open(folder).unwrap();
+        let path = folder.to_string_lossy().into_owned();
+        *host.shell.checkout.borrow_mut() =
+            Some(super::OpenCheckout { git, location, main_path: path.clone(), checkout_path: path });
+        let config = std::fs::read(folder.join(".git").join("config")).unwrap();
+        let (dialog, shown) = show_repository(&host, folder, cx);
+        let new = dialog.read_with(cx, |dialog, _| {
+            assert!(dialog.is_ready());
+            assert_eq!(dialog.can_edit_remote(), !only_read);
+            assert_eq!(dialog.can_turn_off_git_speed_ups(), !only_read);
+            dialog.remotes().iter().position(|remote| remote.is_new).unwrap()
+        });
+        dialog.update(cx, |dialog, cx| dialog.set_alias("Known as", cx));
+        assert!(dialog.read_with(cx, |dialog, cx| dialog.can_accept(cx)));
+        dialog.update(cx, |dialog, cx| dialog.select_remote(new, cx));
+        cx.run_until_parked();
+        dialog.read_with(cx, |dialog, cx| {
+            assert_eq!(dialog.remote_error(cx).as_deref() == Some(sgd_core::READ_ONLY), only_read);
+            assert_eq!(dialog.can_accept(cx), !only_read);
+        });
+        cx.update(|cx| dialog.cancel(cx));
+        assert!(!shown.await);
+        assert_eq!(config, std::fs::read(folder.join(".git").join("config")).unwrap());
+    }
 }

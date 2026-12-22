@@ -308,13 +308,14 @@ fn main_is_bare(repo: &Repository) -> bool {
 /// (`prepare_checked_out_branches`), instead of opening the worktrees (libgit2 skips a worktree whose folder is missing and
 /// does not know about rebase or bisect). `include_own` also reports the worktree of `repo` itself (wanted for delete and
 /// rename, not for switch).
-pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool, asked: UsesOf) -> Vec<BranchUse> {
-    used_branches(repo, include_own, asked).remove(branch.as_bytes()).unwrap_or_default()
+pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool, asked: UsesOf) -> Result<Vec<BranchUse>> {
+    Ok(used_branches(repo, include_own, asked)?.remove(branch.as_bytes()).unwrap_or_default())
 }
 
 /// Every branch in use, by its name without `refs/heads/`, with its uses (see [`branch_uses`]): the files are read once,
-/// for a caller that asks about many branches.
-pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> HashMap<Vec<u8>, Vec<BranchUse>> {
+/// for a caller that asks about many branches. A HEAD that cannot be read is an error: its branch may be the one asked for.
+/// (Git goes on, and would delete that branch.)
+pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Result<HashMap<Vec<u8>, Vec<BranchUse>>> {
     let common = repo.commondir().to_path_buf();
     let mut places: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
     if !main_is_bare(repo) {
@@ -338,10 +339,22 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Has
         let mut note = |branch: Vec<u8>, kind| {
             found.entry(branch).or_default().push(BranchUse { place: place.clone(), path: path.clone(), kind });
         };
-        let head = crate::ref_store::head_text(&admin).ok();
-        let symbolic = head.as_deref().and_then(|text| text.trim().strip_prefix("ref: "));
-        if let Some(branch) = symbolic.and_then(|name| name.strip_prefix("refs/heads/")) {
-            note(branch.into(), UseKind::CheckedOut);
+        let head = match crate::ref_store::head_bytes(&admin) {
+            Ok(head) => head,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                return Err(git_error(
+                    format!(
+                        "fatal: HEAD of the worktree '{place}' cannot be read ({error}), so the branch it uses is not \
+                         known; nothing was changed"
+                    ),
+                    128,
+                ));
+            }
+        };
+        let symbolic = head.trim_ascii().strip_prefix(b"ref: ");
+        if let Some(branch) = symbolic.and_then(|name| name.strip_prefix(b"refs/heads/")) {
+            note(branch.to_vec(), UseKind::CheckedOut);
         }
         if asked == UsesOf::Head && symbolic.is_some() {
             continue;
@@ -364,7 +377,7 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Has
             }
         }
     }
-    found
+    Ok(found)
 }
 
 /// The folder Git names in a refusal, with its separators.

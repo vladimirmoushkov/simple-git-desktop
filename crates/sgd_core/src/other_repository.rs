@@ -7,6 +7,8 @@
 //! wrong kind into an index, or `HEAD` and a log as files into a reftable repository. [`open`] gives the same refusal
 //! with either libgit2.
 //!
+//! `write_guard` asks the same question of the repository a write is for.
+//!
 //! The two answers are apart, because `Git::open` may take a format for reading while a write still meets such a
 //! repository under another one's lock, where `write_guard` does not see it.
 
@@ -27,7 +29,7 @@ impl UnreadFormat {
     /// The end of a sentence that starts with the repository's name.
     pub(crate) fn reason(self) -> &'static str {
         match self {
-            UnreadFormat::Sha256 => "uses SHA-256 object names, which the built-in engine does not read yet",
+            UnreadFormat::Sha256 => "uses SHA-256 object names, which the built-in engine does not write yet",
             UnreadFormat::References => {
                 "does not keep its references as files but in a reftable (extensions.refStorage), which the built-in \
                  engine does not read yet"
@@ -73,9 +75,11 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
     }
 }
 
-/// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all).
+/// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all). SHA-256 object names
+/// are read; which writes run with them is for `write_guard` to say.
 pub(crate) fn unread_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
-    special_format(repository)
+    Format::of(repository)?; // a kind that is not known is an error
+    references_not_in_files(repository)
 }
 
 /// What is not SHA-1 with references in files. Git takes the two extensions from the repository's own `config` only.
@@ -83,16 +87,12 @@ fn special_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2:
     if Format::of(repository)? != Format::Sha1 {
         return Ok(Some(UnreadFormat::Sha256));
     }
-    let storage = repository
-        .config()?
-        .open_level(git2::ConfigLevel::Local)
-        .and_then(|own| own.get_string("extensions.refstorage"));
-    match storage {
-        Ok(storage) if !storage.eq_ignore_ascii_case("files") => Ok(Some(UnreadFormat::References)),
-        Ok(_) => Ok(None),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    references_not_in_files(repository)
+}
+
+fn references_not_in_files(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
+    let own = repository.config()?.open_level(git2::ConfigLevel::Local);
+    Ok(crate::ref_store::tables_named_in(&own)?.then_some(UnreadFormat::References))
 }
 
 /// The refusal of a clone, a fetch or a pull whose source has names of the other format. `source` is the format there.

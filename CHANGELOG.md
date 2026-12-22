@@ -8,8 +8,9 @@
 - Settings lists the servers you approved for your Windows account and the certificates you trusted, with Remove.
 - History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
 - With the built-in engine, Repository settings has "Refresh from file changes" in place of Speed up Git: on by default, turned off per repository, and disabled on network drives. When Git's own file monitor or untracked-files cache is still on in a repository (as an earlier version's Speed up Git left it), a line says so, and its Turn off removes them from the repository's configuration as `git config --unset` does.
+- Core: the built-in engine can abort a merge (`Git::abort_merge`), and says before it which files would lose something (`Git::count_lost_with_merge`): a resolution, or what `git add -A` staged along with it. Git reverts both without a word. Changes that `--autostash` put aside come back or go to the stash list, an ignored file in the way is refused by name, and an abort that stopped halfway can be repeated. The app has no button for it yet.
 - Submodules can be removed with the built-in engine. Nothing is deleted before the removal is staged: if a step fails, the folder and every setting are as they were. The question now counts each changed file, those of submodules inside it too, says that ignored files are deleted as well, and the removal stops when there are more changes by then. A submodule that has its repository in its own folder, or another repository inside, is refused by name.
-
+- The built-in engine opens repositories with SHA-256 object names (`git init --object-format=sha256`) and shows their history, changes, branches and stashes. Whatever would write to one is refused by name, and nothing is changed.
 
 ### Changed
 
@@ -42,7 +43,7 @@
 - A repository in a folder whose name is not UTF-8 text is refused by name when it is opened. Opened through a link, it seemed to work, and then reads and hooks went to a folder that is not there.
 - A `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL` that is not UTF-8 text is refused by name. Your Git configuration was silently not read.
 - Abort and Skip of a cherry-pick with the built-in engine can be repeated after a crash or an error between writing the files and saving the index. Every further try was refused ("Entry ... not uptodate"), as with Git. A file changed since then still stops it.
-- Abort and Skip of a cherry-pick with the built-in engine work when the commit added a submodule that is checked out (its folder stays, with a notice), and when a staged submodule was moved again.
+- Abort and Skip of a cherry-pick with the built-in engine work when the commit added a submodule that is checked out (its folder stays, with a notice), when a staged submodule was moved again, and when a submodule in conflict is at another commit. A refusal says after Git's words what to do.
 - A cherry-pick that stopped at a commit whose subject is not UTF-8 text is shown as in progress.
 - The worktree list notices that the folder of a linked worktree is gone when its path is not UTF-8.
 - Taking a side of a conflicted file works while another conflicted file has a name that is not UTF-8.
@@ -82,6 +83,8 @@
 - With the built-in engine, a push with `submodule.recurse` on is refused by name when the commits to push change a submodule. Git pushes the submodule first; the setting was ignored, so the submodule's commits stayed behind without a word.
 - With the built-in engine, a fetch, pull or clone with a user name or address that is not UTF-8 text is refused by the name of the setting; the reflog named the computer's account instead. `committer.name` and `committer.email` count there, as in Git.
 - With the built-in engine, a clone into a folder whose real path is not UTF-8 text is refused by name before the server is asked and before anything is made. It ended with a message about a missing folder.
+- With the built-in engine, a remote whose name is not UTF-8 text is named in the repository settings as not usable; it was missing from the list without a word.
+- With the built-in engine, an account name (`USER` and the like) that is not UTF-8 text is refused by the name of its variable where it is needed, and an SSH agent socket with such a path is used. They counted as not set, and another account name was offered.
 - Security: on macOS and Linux, the built-in engine contacted the server directly for an `http://` address behind a proxy, and sent it the proxy's sign-in. The request goes to the proxy now, and the sign-in to the proxy only. A proxy that asks for a sign-in, or shows a certificate the system does not trust, is named in the message.
 - Security: with the built-in engine, a setting or variable that forbids an address or names an SSH program, a client certificate or a certificate file, and whose value is not UTF-8 text, is refused by name. It counted as not set, and the connection was made. A word Git does not know (`protocol.allow=nevr`, `http.sslVerify=maybe`) is an error too, as in Git.
 - Security: with the built-in engine, a push or a fetch no longer goes to another repository than Git's when an address, a push address, a `url.<base>.insteadOf` or `pushInsteadOf` rule or the remote a branch follows is not UTF-8 text. Such a setting counted as not set, and what was left was used. It is refused by name now, and only when it matters to the operation.

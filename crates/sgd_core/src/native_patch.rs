@@ -434,7 +434,9 @@ fn render_pair(
         && let (Some(old), Some(new)) = (old, new)
         && old.id == new.id
         && old.mode == new.mode
+        && old.bytes == new.bytes
     {
+        // (a submodule with changes inside has other bytes, `-dirty`, at the same commit)
         return Ok(Vec::new());
     }
     let empty: &[u8] = &[];
@@ -492,7 +494,7 @@ fn render_pair(
         same_object,
         body,
     };
-    if same_object || (old_bytes.is_empty() && new_bytes.is_empty()) {
+    if (same_object && old_bytes == new_bytes) || (old_bytes.is_empty() && new_bytes.is_empty()) {
         return Ok(format::pair_header(&pair(format::Body::Nothing)).into_bytes());
     }
     if binary {
@@ -998,8 +1000,11 @@ pub(crate) fn try_small_working_patch(
     if entry.intent_to_add {
         return unsupported("the file is marked intent-to-add");
     }
+    if kind_of_mode(entry.mode) == 0o160000 {
+        return pointer_patch(git, location, &prepared, request);
+    }
     if !entry.is_regular_file() {
-        return unsupported("the path is a submodule or a link");
+        return unsupported("the path is a link");
     }
     let entry_mode = entry.mode;
     let old = index_side(repo, &prepared.index, &request.path, prepared.limit, false)?
@@ -1010,6 +1015,62 @@ pub(crate) fn try_small_working_patch(
     })?;
     prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, Some(&old), new.as_ref())
+}
+
+/// The unstaged change of a submodule: the commit the index records against the one that is checked out, with Git's
+/// `-dirty` when a tracked file inside changed. A folder that is no repository, or one without a commit, is no change.
+fn pointer_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    prepared: &Prepared<'_>,
+    request: &DiffRequest,
+) -> Route<Vec<u8>> {
+    let old = index_side(prepared.repo(), &prepared.index, &request.path, prepared.limit, true)?
+        .or_stop("the file is not in the index")?;
+    let folder = request.directory.join(&request.path);
+    let there = match folder.symlink_metadata() {
+        Ok(found) if found.is_dir() => true,
+        Ok(_) => return unsupported("the path changed between a file, a link and a submodule"),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
+        Err(error) => return Err(Stop::Failed(format!("the folder of the submodule could not be read ({error})"))),
+    };
+    let mut new = None;
+    if there {
+        if folder.join(".git").symlink_metadata().is_err() {
+            return Ok(Vec::new());
+        }
+        let (head, dirty) = checked_out(git, &folder)?;
+        let Some(head) = head else { return Ok(Vec::new()) };
+        let mut side = gitlink_side(head);
+        if dirty {
+            side = Side::new(side.mode, head, format!("Subproject commit {head}-dirty\n").into_bytes());
+        }
+        new = Some(side);
+    }
+    prepared.index_unchanged()?;
+    render_pair(location, prepared, request, &request.path, None, Some(&old), new.as_ref())
+}
+
+/// The commit checked out in the submodule at `folder` (None: no commit yet), and whether Git calls it `-dirty`: a
+/// tracked file changed in it or in a submodule inside it. Untracked files do not count.
+fn checked_out(git: &Git, folder: &Path) -> Route<(Option<Oid>, bool)> {
+    let refuse = |why: String| Stop::Unsupported(format!("what changed inside the submodule cannot be told ({why})"));
+    let inside = git.open(folder).map_err(|error| refuse(format!("{error:#}")))?;
+    let status = whole_status(git, &inside).map_err(|decline| refuse(decline.reason().to_string()))?;
+    if let Some(unread) = status.unread.first() {
+        return Err(refuse(format!("{} cannot be read", unread.path)));
+    }
+    let Some(head) = status.head else { return Ok((None, false)) };
+    let ids = git.format_for(&inside).map_err(|error| refuse(format!("{error:#}")))?;
+    let head = ids.parse(&head).map_err(|error| refuse(error.message().to_string()))?;
+    for change in status.changes.iter().filter(|change| !change.is_untracked) {
+        let only_inside =
+            change.is_submodule && change.index_code == '.' && !change.commit_moved && change.changed_inside;
+        if !only_inside || checked_out(git, &folder.join(&change.path))?.1 {
+            return Ok((Some(head), true));
+        }
+    }
+    Ok((Some(head), false))
 }
 
 /// One file of a commit against its parent (C#: `TryReadSmallCommitPatch`). With no parent in the request the commit is
@@ -1332,6 +1393,8 @@ pub(crate) fn try_blob_side(
         }
         let index = crate::index::expand_sparse_dirs(repo, &index, &[path])?;
         match index.find(path) {
+            // a submodule's commit is not in this repository: no text, as `cat-file` answers
+            Some(entry) if kind_of_mode(entry.mode) == 0o160000 => return Some(None),
             Some(entry) => index.oid(entry).ok()?,
             None => return Some(None),
         }
@@ -1339,7 +1402,14 @@ pub(crate) fn try_blob_side(
         // HEAD belongs to this worktree; the handle is on the common directory, so name what HEAD points at.
         let target = if revision == "HEAD" {
             let head = crate::ref_store::head_text(&location.git_directory).ok()?;
-            head.trim().strip_prefix("ref: ").unwrap_or(head.trim()).to_string()
+            let branch = head.trim().strip_prefix("ref: ").map(str::trim);
+            // before the first commit HEAD holds no file
+            if let Some(branch) = branch
+                && repo.find_reference(branch).is_err_and(|error| error.code() == git2::ErrorCode::NotFound)
+            {
+                return Some(None);
+            }
+            branch.unwrap_or(head.trim()).to_string()
         } else {
             revision.to_string()
         };

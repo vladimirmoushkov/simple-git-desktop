@@ -531,6 +531,12 @@ impl Git {
         Ok(lines(&result.output).into_iter().map(String::from).collect())
     }
 
+    /// The remotes the built-in engine cannot name, because their names are not UTF-8 text, as they can be shown. They are
+    /// not in [`Git::list_remotes`]: a name with a replaced byte is another remote's.
+    pub fn unusable_remotes(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        if self.is_native() { self.native_unusable_remotes(location) } else { Ok(Vec::new()) }
+    }
+
     /// The web page of a branch's remote: the tracked remote's, else `origin`, else the first remote (C#:
     /// `GetRemotePageAsync`). The address is an absolute URL as text; None when the remote has no web page.
     pub fn get_remote_page(&self, location: &RepositoryLocation, branch: Option<&str>) -> Result<Option<String>> {

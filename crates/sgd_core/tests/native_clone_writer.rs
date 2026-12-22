@@ -741,7 +741,8 @@ fn a_folder_that_is_not_the_empty_one_is_left_alone() {
     let source = remote(&sandbox, "r", &[file("a.txt", "a"), file("b.txt", "b")]);
     let (ours, moved) = (sandbox.path(&["ours"]), sandbox.path(&["moved"]));
     let (root, away) = (ours.clone(), moved.clone());
-    // (Windows does not rename a folder in which a file is open: then there is no other folder, and the clone is made)
+    // (Windows does not rename a folder in which a file is open: then there is no other folder, and the clone is made.
+    // The protection against a replaced folder is not tested on Windows by this test, nor by another one.)
     let refused = Rc::new(std::cell::Cell::new(false));
     let seen = refused.clone();
     set_failpoint(Some(Box::new(move |step: &str| {

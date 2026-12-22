@@ -250,19 +250,27 @@ const CASES: [&str; 7] = [
     "the first status after start",
 ];
 
-/// Changes both copies for `case` in `turn`; the paths changed (relative, `/`).
-fn change(case: usize, turn: usize, copies: [&Path; 2]) -> Vec<String> {
+/// The numbers of the tracked files that `case` modifies.
+fn modified_files(case: usize, files: usize) -> Vec<usize> {
+    match case {
+        1 => vec![17],
+        2 => (0..10).flat_map(|folder| (0..10).map(move |n| folder * (files / 170) * 17 + n)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Changes both copies (of `files` tracked files) for `case` in `turn`; the paths changed (relative, `/`).
+fn change(case: usize, turn: usize, files: usize, copies: [&Path; 2]) -> Vec<String> {
     let mut paths = Vec::new();
     match case {
-        1 => paths.push(path_of(17)),
-        2 => paths.extend((0..10).flat_map(|folder| (0..10).map(move |n| path_of(folder * 17 * 500 + n)))),
+        1 | 2 => paths.extend(modified_files(case, files).into_iter().map(path_of)),
         3 => paths.extend((0..1_000).map(|n| format!("fresh{turn}/g{}/u{n:04}.txt", n / 100))),
         4 => paths.push(format!("{}/.gitignore", folder_of(1_700))),
         5 => {
             for copy in copies {
                 git_ok(copy, &["switch", "-q", "switched"]);
             }
-            return (0..5_000).map(path_of).collect();
+            return (0..files.min(5_000)).map(path_of).collect();
         }
         _ => return paths,
     }
@@ -281,8 +289,18 @@ fn change(case: usize, turn: usize, copies: [&Path; 2]) -> Vec<String> {
 }
 
 /// Puts both copies back after `case` (not timed); the paths that changed.
-fn undo(case: usize, turn: usize, copies: [&Path; 2]) -> Vec<String> {
+fn undo(case: usize, turn: usize, files: usize, copies: [&Path; 2]) -> Vec<String> {
     match case {
+        1 | 2 => {
+            // as committed again: the other branch's switch would refuse to overwrite a modified file
+            let numbers = modified_files(case, files);
+            for copy in copies {
+                for file in &numbers {
+                    write(copy, &path_of(*file), &text_of(*file, 0));
+                }
+            }
+            numbers.into_iter().map(path_of).collect()
+        }
         3 => {
             for copy in copies {
                 std::fs::remove_dir_all(copy.join(format!("fresh{turn}"))).unwrap();
@@ -293,7 +311,7 @@ fn undo(case: usize, turn: usize, copies: [&Path; 2]) -> Vec<String> {
             for copy in copies {
                 git_ok(copy, &["switch", "-q", "main"]);
             }
-            (0..5_000).map(path_of).collect()
+            (0..files.min(5_000)).map(path_of).collect()
         }
         _ => Vec::new(),
     }
@@ -339,7 +357,7 @@ fn status_since_is_not_slower_than_git_with_its_speed_ups() {
     for (case, name) in CASES.iter().enumerate() {
         let (mut git_ms, mut our_ms, mut full_ms, mut routes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for turn in 0..reps {
-            let paths = change(case, turn, copies);
+            let paths = change(case, turn, files, copies);
             let ours_first = turn % 2 == 1;
             let ours_turn = |ours: &mut Ours| {
                 if case == 6 {
@@ -365,7 +383,7 @@ fn status_since_is_not_slower_than_git_with_its_speed_ups() {
             our_ms.push(ms(our_time));
             routes.push(route);
             full_ms.push(ms(ours.full()));
-            let undone = undo(case, turn, copies);
+            let undone = undo(case, turn, files, copies);
             if !undone.is_empty() {
                 git_status(&theirs);
                 ours.read(Some(undone));

@@ -128,7 +128,7 @@ pub(crate) fn push_entry(
     message: &str,
 ) -> Result<()> {
     const OP: &str = "create a stash";
-    if common.join("reftable").is_dir() {
+    if super::has_tables(common) {
         return Err(unsupported_error(OP, "the repository uses the reftable format; nothing was changed"));
     }
     let reference = common.join("refs").join("stash");
@@ -163,7 +163,7 @@ pub(crate) fn push_entry(
 /// there (nothing is changed then).
 pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize, id: &str) -> Result<bool> {
     let common = &location.common_directory;
-    if common.join("reftable").is_dir() {
+    if super::has_tables(common) {
         return Err(unsupported_error(OP, "the repository uses the reftable format"));
     }
     if std::fs::read_to_string(common.join("packed-refs"))

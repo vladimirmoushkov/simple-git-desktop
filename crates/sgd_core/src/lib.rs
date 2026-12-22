@@ -38,7 +38,6 @@ mod native_picks;
 mod native_remote_config;
 mod native_renames;
 mod native_stale;
-mod native_stash;
 mod native_stash_apply;
 mod native_stash_push;
 mod native_worktree_remove;

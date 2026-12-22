@@ -452,7 +452,7 @@ pub(crate) fn apply(
     let dropped = if drop {
         match git
             .open(&workdir)
-            .and_then(|current| crate::native_stash::drop_entry(git, &current, stash.index, &stash.id))
+            .and_then(|current| crate::ref_store::stash_log::drop_entry(git, &current, stash.index, &stash.id))
         {
             Ok(dropped) => dropped,
             Err(error) => {

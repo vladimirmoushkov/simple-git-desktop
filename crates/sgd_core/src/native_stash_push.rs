@@ -278,7 +278,7 @@ pub(crate) fn push(
             "the reference-transaction hook is active, and Git would announce the stash to it; nothing was changed",
         ));
     }
-    if location.common_directory.join("reftable").is_dir() {
+    if crate::ref_store::has_tables(&location.common_directory) {
         return Err(unsupported_error(OP, "the repository uses the reftable format; nothing was changed"));
     }
     cancel.check()?;
@@ -393,7 +393,7 @@ pub(crate) fn push(
     let work_commit = commit(work_tree, &parents, &stash_message)?;
     step("stash:ref")?;
     let expected = repo.refname_to_id("refs/stash").ok();
-    crate::native_stash::push_entry(
+    crate::ref_store::stash_log::push_entry(
         &location.common_directory,
         expected,
         work_commit,
@@ -402,7 +402,7 @@ pub(crate) fn push(
     )?;
     let taken_back = |error: anyhow::Error| -> anyhow::Error {
         // nothing of the working folder changed: the stash is taken out again, so that a second push is not a copy
-        let _ = crate::native_stash::drop_entry(git, &opened, 0, &work_commit.to_string());
+        let _ = crate::ref_store::stash_log::drop_entry(git, &opened, 0, &work_commit.to_string());
         error
     };
 

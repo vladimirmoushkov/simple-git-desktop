@@ -45,7 +45,7 @@ impl Git {
         // Git lists the stash from its reflog. With the files backend and no reflog there is nothing to list (Git prints
         // nothing even when refs/stash itself exists), so no process is needed: the common case of a repository that
         // never stashed.
-        if !location.common_directory.join("reftable").is_dir()
+        if !crate::ref_store::has_tables(&location.common_directory)
             && !location.common_directory.join("logs").join("refs").join("stash").is_file()
         {
             return Ok(vec![]);
@@ -79,7 +79,7 @@ impl Git {
             |matches: fn(&str) -> bool| std::fs::read_to_string(&packed).is_ok_and(|text| text.lines().any(matches));
         let replace = common.join("refs").join("replace");
         if self.standard_attribute_files().is_none()
-            || common.join("reftable").is_dir()
+            || crate::ref_store::has_tables(common)
             || common.join("info").join("grafts").is_file()
             || replace.is_dir() && std::fs::read_dir(&replace).is_ok_and(|mut entries| entries.next().is_some())
             || packed_has(|line| line.contains(" refs/replace/"))
@@ -226,7 +226,7 @@ impl Git {
     fn drop_if_current(&self, directory: &Path, stash: &StashEntry) -> Result<bool> {
         if self.is_native() {
             let location = self.open(directory)?;
-            return crate::native_stash::drop_entry(self, &location, stash.index, &stash.id);
+            return crate::ref_store::stash_log::drop_entry(self, &location, stash.index, &stash.id);
         }
         let Some(expected) = remaining_stashes(self.stash_id_list(directory)?, stash.index, &stash.id) else {
             return Ok(false);

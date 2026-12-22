@@ -6,6 +6,7 @@
 pub mod head;
 mod logs;
 pub mod refs;
+pub(crate) mod stash_log;
 
 pub(crate) use logs::{StagedLog, remove_log};
 
@@ -14,6 +15,11 @@ use crate::native_write::{failpoint, fatal, identity, index_txn, lock_error, loc
 use git2::{Repository, Signature};
 use identity::Ident;
 use std::path::Path;
+
+/// Whether the repository with this common folder keeps its references in reftables instead of files.
+pub(crate) fn has_tables(common: &Path) -> bool {
+    common.join("reftable").is_dir()
+}
 
 /// What HEAD holds in the Git folder `git_dir`: a worktree's own folder, the common one for the main worktree, or a
 /// submodule's. As Git writes its file: `ref: <name>`, or an id, and a line break.

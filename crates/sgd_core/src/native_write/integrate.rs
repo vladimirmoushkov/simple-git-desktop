@@ -704,7 +704,7 @@ fn finish_merge(
         repo.find_commit(theirs).map_err(|e| super::fatal(&e))?,
     ];
     let new_id = repo
-        .commit(None, &author, &committer, &text, &tree, &[&parents[0], &parents[1]])
+        .commit(None, author, committer, &text, &tree, &[&parents[0], &parents[1]])
         .map_err(|e| super::fatal(&e))?;
     let reflog = format!("merge {their_ref}: Merge made by the 'ort' strategy.");
     let moved = move_branch(repo, branch, head_id, new_id, who, &reflog);

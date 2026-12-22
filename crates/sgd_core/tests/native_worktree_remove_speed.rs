@@ -4,8 +4,9 @@
 //!
 //! Run with `cargo test --test native_worktree_remove_speed -- --ignored --nocapture`. `SGD_SPEED_FILES` sets the
 //! number of files (1,000), `SGD_SPEED_IGNORED` the ignored files in each worktree (a tenth of the files),
-//! `SGD_SPEED_REPS` the turns (3), `SGD_SPEED_MAX` the largest ratio of ours to Git's that
-//! passes (1.5). Each result is an `EVIDENCE|speed worktree-remove ...` line.
+//! `SGD_SPEED_REPS` the turns (3), `SGD_WRITERS` the numbers of workers to measure, in turn (`1,2,4`; `default` or
+//! nothing: the machine's own rule), `SGD_SPEED_MAX` the largest ratio of ours to Git's that passes (1.5). Each result
+//! is an `EVIDENCE|speed worktree-remove ...` line with the medians of the turns.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -65,7 +66,16 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
     build(&git_repo, files);
     build(&our_repo, files);
     let mut worst: f64 = 0.0;
-    for (label, force, extra) in [("clean", 0u8, false), ("forced", 1u8, true)] {
+    let text = std::env::var("SGD_WRITERS").unwrap_or_default();
+    let mut counts: Vec<Option<usize>> =
+        text.split(',').map(str::trim).filter(|t| !t.is_empty()).map(|t| t.parse().ok()).collect();
+    if counts.is_empty() {
+        counts.push(None);
+    }
+    for (label, force, extra, workers) in
+        counts.iter().flat_map(|&workers| [("clean", 0u8, false, workers), ("forced", 1u8, true, workers)])
+    {
+        sgd_core::native_write::worktree_writer::set_workers(workers);
         let mut git_times: Vec<Duration> = Vec::new();
         let mut our_times: Vec<Duration> = Vec::new();
         for turn in 0..reps {
@@ -101,12 +111,15 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
         let ratio = o.as_secs_f64() / g.as_secs_f64();
         worst = worst.max(ratio);
         println!(
-            "EVIDENCE|speed worktree-remove {label} files={files} ignored={} git_ms={} ours_ms={} ratio={ratio:.2}",
+            "EVIDENCE|speed worktree-remove {label} files={files} ignored={} workers={} git_ms={} ours_ms={} \
+             ratio={ratio:.2}",
             env_usize("SGD_SPEED_IGNORED", files / 10),
+            workers.map_or("default".to_string(), |n| n.to_string()),
             g.as_millis(),
             o.as_millis()
         );
     }
+    sgd_core::native_write::worktree_writer::set_workers(None);
     // The limit holds for the optimised build only: a debug build reports its numbers and does not fail on them.
     if cfg!(debug_assertions) {
         println!("EVIDENCE|speed worktree-remove (debug build: worst ratio {worst:.2}, limit {limit} not applied)");
@@ -139,6 +152,11 @@ fn where_a_clean_removal_spends_its_time() {
         "end",
     ];
     let mut spans: Vec<Vec<f64>> = vec![Vec::new(); MARKS.len() - 1];
+    // the first count `SGD_WRITERS` names, for the moves the removal makes (the walk of the ignored files is serial here:
+    // a failpoint is set)
+    let workers =
+        std::env::var("SGD_WRITERS").ok().and_then(|t| t.split(',').next().and_then(|n| n.trim().parse().ok()));
+    sgd_core::native_write::worktree_writer::set_workers(workers);
     for turn in 0..reps {
         let path = add_worktree(&repo, &root, &format!("wtp{turn}"), files, false);
         let git = native();
@@ -165,6 +183,28 @@ fn where_a_clean_removal_spends_its_time() {
             let at = MARKS.iter().position(|m| *m == pair[1].0).unwrap();
             spans[at - 1].push((pair[1].1 - pair[0].1).as_secs_f64() * 1000.0);
             let _ = n;
+        }
+    }
+    sgd_core::native_write::worktree_writer::set_workers(None);
+    // Git's side of the same removal: trace2's regions and child processes, the path left out
+    let path = add_worktree(&repo, &root, "wtgit", files, false);
+    let trace = sb.path("trace2.txt");
+    let shown = path.display().to_string();
+    let out = common::command()
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "remove", "--", &shown])
+        .env("GIT_TRACE2_PERF", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for line in std::fs::read_to_string(&trace).unwrap_or_default().lines() {
+        if ["region_leave", "child_exit", "| exit "].iter().any(|k| line.contains(k)) {
+            let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+            let joined = fields[1..].join(" ");
+            let words: Vec<&str> =
+                joined.split_whitespace().filter(|w| !w.contains(":/") && !w.contains('\\')).collect();
+            println!("EVIDENCE|git-trace2|{}", words.join(" "));
         }
     }
     for (n, span) in spans.iter_mut().enumerate() {

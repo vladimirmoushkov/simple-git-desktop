@@ -374,7 +374,7 @@ fn install_hooks(pair: &Pair, names: &[&str]) {
             let body = format!(
                 "#!/bin/sh\necho \"== {hook} $* [$(ls .git | grep -E '^(CHERRY_PICK_HEAD|MERGE_MSG|ORIG_HEAD|AUTO_MERGE|COMMIT_EDITMSG)$' | tr '\\n' ' ')] $(git -C . log -1 --format=%s 2>/dev/null)\" >> .git/hooklog\n"
             );
-            std::fs::write(folder.join(hook), body).unwrap();
+            crate::common::write_hook(folder.join(hook), body).unwrap();
         }
     });
 }
@@ -426,7 +426,7 @@ fn a_hook_that_refuses_stops_the_pick_like_git() {
     pair.both(|d| {
         let hook = git_dir(d).join("hooks").join("prepare-commit-msg");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
+        crate::common::write_hook(hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
     });
     let (o, n) = pick_both(&pair, &["side~2"], &options(true), T0 + 300);
     assert!(o.is_err() || matches!(&o, Ok(r) if !r.completed()), "{o:?}");
@@ -793,7 +793,7 @@ fn lock_after_each_commit(pair: &Pair) {
     pair.both(|d| {
         let folder = git_dir(d).join("hooks");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("post-commit"), "#!/bin/sh\n: > .git/index.lock\n").unwrap();
+        crate::common::write_hook(folder.join("post-commit"), "#!/bin/sh\n: > .git/index.lock\n").unwrap();
     });
 }
 

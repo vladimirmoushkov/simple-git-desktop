@@ -61,7 +61,8 @@ pub use remote_authentication::{
     AuthenticationMode, AuthenticationRules, RemoteAuthenticationStore, RemoteUrls, RepositoryPreferences,
 };
 pub use repository_settings_dialog::{
-    RemoteChoice, RepositorySettingsDialog, SPEED_UP_LABEL, WorkContext, speed_up_hint,
+    REFRESH_HINT, REFRESH_LABEL, RemoteChoice, RepositorySettingsDialog, SPEED_UP_LABEL, TURNING_OFF_GIT_SPEED_UPS,
+    WorkContext, speed_up_hint,
 };
 pub use settings_dialog::{IdentityChoice, SettingsDialog, TrustKind, TrustRow};
 pub use settings_feature::{

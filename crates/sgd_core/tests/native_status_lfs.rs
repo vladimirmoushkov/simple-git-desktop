@@ -59,6 +59,12 @@ fn lfs_repository(sandbox: &Sandbox) -> PathBuf {
     sandbox.write_bytes(&path, "assets/small.bin", &big(2, 100));
     sandbox.write_bytes(&path, "assets/other.bin", &big(3, 5_000));
     sandbox.write(&path, "notes.txt", "notes\n");
+    // Ten seconds old, so that no entry is racily clean, however fast the machine is: Git reads a racy file again, and
+    // so does the engine (which names it unread where it cannot compare it).
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    for name in ["assets/big.bin", "assets/small.bin", "assets/other.bin", "notes.txt"] {
+        std::fs::File::options().write(true).open(path.join(name)).unwrap().set_modified(old).unwrap();
+    }
     run(&path, &["add", "-A"]);
     run(&path, &["commit", "--quiet", "-m", "assets"]);
     path
@@ -120,6 +126,34 @@ fn lfs_files_are_compared_with_their_pointer_as_git_compares_them() {
     assert_same(&path, "an empty LFS file, rewritten");
     sandbox.write_bytes(&path, "assets/empty.bin", &big(4, 300));
     assert_same(&path, "an empty LFS file with content");
+}
+
+/// A pointer that was committed as such (a checkout without smudging, then `git add`): the clean filter passes it
+/// through, so Git calls the file clean also when it reads it again.
+#[test]
+fn a_pointer_committed_as_it_is_stays_clean_when_it_is_read_again() {
+    let sandbox = Sandbox::new("g2_lfs_pointer_committed");
+    let path = lfs_repository(&sandbox);
+    sandbox.write_bytes(&path, "assets/other.bin", &pointer_of(&path, "assets/big.bin"));
+    run(&path, &["add", "-A"]);
+    run(&path, &["commit", "--quiet", "-m", "a pointer"]);
+    // another modification time than the index has: the content decides
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    let touch = || {
+        let file = std::fs::File::options().write(true).open(path.join("assets/other.bin")).unwrap();
+        file.set_modified(old).unwrap();
+    };
+    touch();
+    let got = assert_same(&path, "a pointer committed as it is, read again");
+    assert!(got.changes.is_empty() && got.unread.is_empty(), "{got:?}");
+    // a pointer of the same length with another content
+    let mut other = pointer_of(&path, "assets/big.bin");
+    let at = other.windows(7).position(|w| w == b"sha256:").unwrap() + 7;
+    other[at] = if other[at] == b'0' { b'1' } else { b'0' };
+    sandbox.write_bytes(&path, "assets/other.bin", &other);
+    touch();
+    let got = assert_same(&path, "another pointer of the same length");
+    assert!(got.changes.iter().any(|c| c.path == "assets/other.bin"), "{got:?}");
 }
 
 /// An `lfs.extension.*` changes what the clean filter writes: those files are named, not compared.

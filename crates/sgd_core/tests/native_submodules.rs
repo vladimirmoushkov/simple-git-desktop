@@ -638,7 +638,7 @@ fn install_hook_log(git_dir: &Path) {
         let cat = if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() };
         let body = format!("#!/bin/sh\nprintf '%s %s\\n' '{hook}' \"$*\" >> '{log}'\n{cat}");
         std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
-        std::fs::write(git_dir.join("hooks").join(hook), body).unwrap();
+        crate::common::write_hook(git_dir.join("hooks").join(hook), body).unwrap();
     }
 }
 
@@ -687,7 +687,7 @@ fn update_with_a_failing_post_checkout_hook_leaves_the_move_and_fails_as_git_doe
     let modules = |copy: &Path| copy.join(".git/modules/libs/lib");
     for copy in [&m.oracle, &m.ours] {
         std::fs::create_dir_all(modules(copy).join("hooks")).unwrap();
-        std::fs::write(modules(copy).join("hooks/post-checkout"), "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 3\n")
+        crate::common::write_hook(modules(copy).join("hooks/post-checkout"), "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 3\n")
             .unwrap();
     }
     let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
@@ -1034,7 +1034,7 @@ fn a_hook_that_refuses_the_move_of_a_submodule_s_head_stops_the_update_with_128_
     let refuse = |copy: &Path| {
         let hooks = copy.join(".git/modules/libs/lib/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(hooks.join("reference-transaction"), "#!/bin/sh\n[ \"$1\" = prepared ] && exit 1\nexit 0\n")
+        crate::common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\n[ \"$1\" = prepared ] && exit 1\nexit 0\n")
             .unwrap();
     };
     let m = moved_with("sm_n4_hook_refuses", &Shape { two: true, ..Shape::default() }, refuse);
@@ -1120,7 +1120,7 @@ fn a_hook_refuses_the_library_fetch(only_remote_branches: bool) {
     let refuse = |copy: &Path| {
         let hooks = copy.join(".git/modules/libs/lib/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(
+        crate::common::write_hook(
             hooks.join("reference-transaction"),
             format!(
                 "#!/bin/sh\ninput=$(cat)\nif [ \"$1\" = preparing ]; then {check}; fi\n",

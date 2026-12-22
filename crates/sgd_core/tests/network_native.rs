@@ -565,6 +565,8 @@ fn a_push_into_a_repository_that_would_run_something_is_refused() {
 
 /// G2 finding 5: the engine runs the hook through lane C's hook runner (`native_push_hooks.rs`). Where there is no `sh`
 /// to run it (this binary's engine has no Git for Windows installation), the push is refused before anything is sent.
+/// Windows only: every other system has `sh`.
+#[cfg(windows)]
 #[test]
 fn a_pre_push_hook_with_no_shell_to_run_it_refuses_the_push_before_anything_is_sent() {
     let sandbox = Sandbox::new("a_pre_push_hook_with_no_shell");
@@ -587,11 +589,9 @@ fn a_pre_push_hook_with_no_shell_to_run_it_refuses_the_push_before_anything_is_s
 fn instead_of_is_applied_to_clone_fetch_and_push_and_the_clone_keeps_the_typed_address() {
     let sandbox = Sandbox::new("instead_of");
     let (remote, _) = remote_with_history(&sandbox);
-    let base = format!("{}/", path_text(&sandbox.root));
-    // a prefix of its own for this test: the global configuration is shared by the tests of this binary
-    let prefix = format!("mirror-{}://", std::process::id());
-    run(&sandbox.root, &["config", "--global", &format!("url.{base}.insteadOf"), &prefix]);
-    let typed = format!("{prefix}remote.git");
+    // the rule is the test home's own (`common::MIRROR`): written before any test ran, never while Git reads it
+    let folder = sandbox.root.file_name().unwrap().to_string_lossy().into_owned();
+    let typed = format!("{}{folder}/remote.git", common::MIRROR);
     let oracle = sandbox.path(&["oracle"]);
     run(&sandbox.root, &["clone", "--quiet", &typed, oracle.to_str().unwrap()]);
 

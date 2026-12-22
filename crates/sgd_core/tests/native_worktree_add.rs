@@ -481,7 +481,7 @@ fn post_checkout_runs_in_the_new_folder_and_a_failure_keeps_the_worktree() {
     for side in [&s.git, &s.native] {
         let hooks = side.join(".git").join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(hooks.join("post-checkout"), script.replace("${HOOK_EXIT:-0}", "0")).unwrap();
+        crate::common::write_hook(hooks.join("post-checkout"), script.replace("${HOOK_EXIT:-0}", "0")).unwrap();
     }
     run(&s, &[new("wts/hooked", "h1", "main")], "hook runs", false);
     for side in [&s.git, &s.native] {
@@ -493,7 +493,7 @@ fn post_checkout_runs_in_the_new_folder_and_a_failure_keeps_the_worktree() {
         assert_eq!(lines[2], "0", "GIT_DIR was set: {ran}");
     }
     for side in [&s.git, &s.native] {
-        std::fs::write(side.join(".git").join("hooks").join("post-checkout"), script.replace("${HOOK_EXIT:-0}", "3"))
+        crate::common::write_hook(side.join(".git").join("hooks").join("post-checkout"), script.replace("${HOOK_EXIT:-0}", "3"))
             .unwrap();
     }
     run(&s, &[new("wts/hooked2", "h2", "main")], "hook fails", false);

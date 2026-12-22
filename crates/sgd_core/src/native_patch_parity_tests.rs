@@ -430,13 +430,13 @@ fn staged_unicode_and_spaces() {
 /// not run there: it is reported as not runnable, never as a pass.
 #[cfg(not(windows))]
 #[test]
-fn staged_quoted_path_is_not_handled() {
+fn a_staged_name_git_quotes_is_shown_as_git_shows_it() {
     let repo = Repo::new("staged-quoted");
     repo.write("quote\"d.txt", b"one\n");
     repo.commit_all();
     repo.write("quote\"d.txt", b"one\ntwo\n");
     repo.run(&["add", "-A"]);
-    staged(&repo, "quoted path", &repo.request(DiffKind::Index, "quote\"d.txt"), Expect::NotHandled(true));
+    staged(&repo, "quoted path", &repo.request(DiffKind::Index, "quote\"d.txt"), Expect::Match);
 }
 
 #[test]
@@ -680,7 +680,7 @@ fn untracked_unix_only_cases() {
     repo.write("quote\"d.txt", b"one\n");
     std::os::unix::fs::symlink("seed.txt", repo.root.join("link")).unwrap();
     untracked(&repo, "executable", &repo.request(DiffKind::Untracked, "run.sh"), Expect::Match);
-    untracked(&repo, "quoted path", &repo.request(DiffKind::Untracked, "quote\"d.txt"), Expect::NotHandled(true));
+    untracked(&repo, "quoted path", &repo.request(DiffKind::Untracked, "quote\"d.txt"), Expect::Match);
     untracked(&repo, "symlink", &repo.request(DiffKind::Untracked, "link"), Expect::NotHandled(true));
 }
 

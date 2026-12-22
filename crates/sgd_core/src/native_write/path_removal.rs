@@ -72,7 +72,12 @@ pub fn remove_untracked_in(workdir: &Path, paths: &[String], identity: Option<&s
     }
     let workdir = super::resolved_folder(workdir);
     let root = std::fs::canonicalize(&workdir);
-    let anchor = Rc::new(Anchor { path: workdir.clone(), identity: super::lock_owner::file_identity(&workdir) });
+    let anchor = Rc::new(Anchor {
+        path: workdir.clone(),
+        identity: super::lock_owner::file_identity(&workdir),
+        pinned: pinned_walk_holds(&workdir),
+        relative: relative_deletes(),
+    });
     if identity.is_some() && anchor.identity.as_deref() != identity {
         return Removal {
             removed: Vec::new(),
@@ -140,6 +145,15 @@ struct Folder {
 struct Anchor {
     path: PathBuf,
     identity: Option<String>,
+    /// The working folder is on a file system whose folder pins are known to hold (NTFS): the pinned walk may be used.
+    /// Elsewhere (ReFS, FAT, a share served by another system, a file system driver in user mode) every entry is
+    /// looked at as on Unix.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pinned: bool,
+    /// S3 F4, an experiment (off unless `SIMPLE_GIT_DESKTOP_S3_RELATIVE_DELETE=1`): the pinned walk deletes each file
+    /// and link by its name below the held folder, on one handle, instead of by its full path.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    relative: bool,
 }
 
 impl Anchor {
@@ -302,16 +316,91 @@ fn delete_entry(
 
 fn delete_folder(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
     #[cfg(windows)]
+    if parent.anchor.pinned {
+        return delete_folder_pinned(root, parent, path, rel, notes);
+    }
+    #[cfg(test)]
+    CHECKED_WALKS.with(|count| count.set(count.get() + 1));
+    delete_folder_checked(root, parent, path, rel, notes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the folders this thread emptied by the checked walk, and a file system name to answer instead of the
+    /// working folder's own.
+    static CHECKED_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FILE_SYSTEM: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Tests: the relative deletes on or off for the removals this thread starts, whatever the environment says.
+    static RELATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: the entries deleted by their name below a held folder (on any thread).
+#[cfg(test)]
+static RELATIVE_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the pinned walk deletes by names below the held folder (S3 F4): an experiment, compared with the deletes by
+/// full path in one night's run of one build, so it is read from `SIMPLE_GIT_DESKTOP_S3_RELATIVE_DELETE` (`1`: on).
+fn relative_deletes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RELATIVE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static FROM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| std::env::var("SIMPLE_GIT_DESKTOP_S3_RELATIVE_DELETE").is_ok_and(|value| value == "1"))
+}
+
+/// Whether the pinned walk may be used below `workdir`: Windows, and the working folder's file system is NTFS (read
+/// once per removal, from a handle of the folder). The pin's claim (a folder held open without delete sharing cannot be
+/// renamed or removed, nor any folder above it) is NTFS behaviour; it is not proven on ReFS, FAT, shares served by other
+/// systems or file system drivers in user mode, which get the per-entry checks instead.
+fn pinned_walk_holds(workdir: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(name) = FILE_SYSTEM.with(|name| name.borrow().clone()) {
+        return cfg!(windows) && name == "NTFS";
+    }
+    #[cfg(windows)]
     {
-        delete_folder_pinned(root, parent, path, rel, notes)
+        file_system_name(workdir).is_some_and(|name| name == "NTFS")
     }
     #[cfg(not(windows))]
     {
-        delete_folder_checked(root, parent, path, rel, notes)
+        let _ = workdir;
+        false
     }
 }
 
-#[cfg(not(windows))]
+/// The name of the file system that holds `folder` ("NTFS", "ReFS", "FAT32", ...), from a handle of the folder.
+#[cfg(windows)]
+fn file_system_name(folder: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+        .share_mode(7)
+        .custom_flags(0x0200_0000 | 0x0020_0000) // a folder; a reparse point is not followed
+        .open(wide(folder))
+        .ok()?;
+    let mut name = [0u16; 64];
+    // SAFETY: an open handle; the name buffer's length is passed; the other out-parameters are not asked for.
+    let answered = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW(
+            opened.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if answered == 0 {
+        return None;
+    }
+    let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..end]))
+}
+
 fn delete_folder_checked(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
     let canonical = match std::fs::canonicalize(path) {
         Ok(canonical) => canonical,
@@ -512,6 +601,7 @@ fn empty_pinned(
     // serial walk's. With a failpoint set (a test; the hook belongs to this thread) everything runs in order here.
     let loose = listed.iter().filter(|(_, kind)| *kind != Kind::Folder).count();
     let mut done: Vec<Option<(bool, Vec<String>)>> = Vec::new();
+    let held = anchor.relative.then_some(&pin);
     if loose >= PARALLEL_ENTRIES && !super::failpoint_armed() {
         let at: Vec<usize> = (0..listed.len()).filter(|&i| listed[i].1 != Kind::Folder).collect();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -523,7 +613,7 @@ fn empty_pinned(
                 let (name, kind) = &listed[i];
                 let child_rel = format!("{rel}/{}", name.to_string_lossy());
                 let mut local = Notes::new();
-                let gone = remove_kind(&path.join(name), *kind, &child_rel, &mut local);
+                let gone = remove_entry(held, &path.join(name), name, *kind, &child_rel, &mut local);
                 (gone, local.lines)
             },
             &|| {},
@@ -557,7 +647,7 @@ fn empty_pinned(
                 Pin::Held(child_pin) => empty_pinned(anchor, child_pin, &child, &child_rel, notes, None),
                 other => other.settle(&child),
             },
-            other => remove_kind(&child, *other, &child_rel, notes),
+            other => remove_entry(held, &child, name, *other, &child_rel, notes),
         };
         if !gone {
             all_gone = false;
@@ -581,6 +671,106 @@ fn empty_pinned(
             false
         }
     }
+}
+
+/// A file or a link of a pinned folder, by the kind its listing gave. With the relative deletes on (`held`: the folder's
+/// pin) it is opened by its name below the held folder and deleted on that handle; when that does not work, the delete
+/// by full path gives today's answer and notes.
+#[cfg(windows)]
+fn remove_entry(
+    held: Option<&std::fs::File>,
+    path: &Path,
+    name: &OsStr,
+    kind: Kind,
+    rel: &str,
+    notes: &mut Notes,
+) -> bool {
+    if let Some(folder) = held
+        && delete_relative(folder, name, kind)
+    {
+        #[cfg(test)]
+        RELATIVE_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    remove_kind(path, kind, rel, notes)
+}
+
+/// Deletes `name` below the held `folder`: one open by the name relative to the folder's handle (a link as the link, a
+/// file only as a file), and the POSIX delete that ignores the read-only bit on that handle. False when either is not
+/// done, for whatever reason: the caller then deletes by the full path.
+#[cfg(windows)]
+fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfoEx, SetFileInformationByHandle};
+    // the same declarations as the writer's (`open_for_delete_only`): one extern function, one signature
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root: *mut c_void,
+        name: *mut UnicodeString,
+        attributes: u32,
+        descriptor: *mut c_void,
+        quality: *mut c_void,
+    }
+    #[repr(C)]
+    struct IoStatus {
+        status: isize,
+        information: usize,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtOpenFile(
+            handle: *mut *mut c_void,
+            access: u32,
+            attributes: *mut ObjectAttributes,
+            status: *mut IoStatus,
+            share: u32,
+            options: u32,
+        ) -> i32;
+        fn NtClose(handle: *mut c_void) -> i32;
+    }
+    const DELETE: u32 = 0x0001_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const CASE_INSENSITIVE: u32 = 0x40;
+    const SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    const NON_DIRECTORY_FILE: u32 = 0x40;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const EX_DELETE_POSIX_IGNORE_READONLY: u32 = 0x1 | 0x2 | 0x10;
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    let Ok(bytes) = u16::try_from(wide.len() * 2) else { return false };
+    let mut unicode = UnicodeString { length: bytes, maximum: bytes, buffer: wide.as_mut_ptr() };
+    let mut attributes = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root: folder.as_raw_handle(),
+        name: &mut unicode,
+        attributes: CASE_INSENSITIVE,
+        descriptor: std::ptr::null_mut(),
+        quality: std::ptr::null_mut(),
+    };
+    let options =
+        OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT | if kind == Kind::File { NON_DIRECTORY_FILE } else { 0 };
+    let mut status = IoStatus { status: 0, information: 0 };
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    // SAFETY: every pointer is to a live local or to the held folder's open handle; a returned handle is closed below.
+    let opened = unsafe { NtOpenFile(&mut handle, DELETE | SYNCHRONIZE, &mut attributes, &mut status, 7, options) };
+    if opened < 0 {
+        return false;
+    }
+    let flags = EX_DELETE_POSIX_IGNORE_READONLY;
+    // SAFETY: `handle` was just opened with delete access; the flags are a FILE_DISPOSITION_INFO_EX, alive for the call.
+    let deleted =
+        unsafe { SetFileInformationByHandle(handle, FileDispositionInfoEx, (&raw const flags).cast(), 4) } != 0;
+    // SAFETY: `handle` was returned by `NtOpenFile` above and is closed once.
+    unsafe { NtClose(handle) };
+    deleted
 }
 
 /// A file or a link inside a pinned folder, by the kind its listing gave.
@@ -844,5 +1034,97 @@ mod pin_tests {
         assert!(outside.join("ign/keep.txt").exists(), "nothing outside was touched");
         assert!(out.removed.contains(&"ign".to_string()) || !out.notices.is_empty(), "{out:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// L2: on a file system other than NTFS the pinned walk is not used. Every folder is emptied by the per-entry checks
+    /// (the Unix walk), with the same answer, and a junction inside is removed as a link, never entered.
+    #[test]
+    fn a_file_system_other_than_ntfs_gets_the_per_entry_checks() {
+        let base = std::env::temp_dir().join(format!("simplegit-fsname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "x\n").unwrap();
+        let mut answers = Vec::new();
+        for name in ["ReFS", "NTFS", "FAT32"] {
+            let root = folder_of_files(&base, name, 300);
+            let linked = junction(&root.join("ign/sub/link"), &outside);
+            super::FILE_SYSTEM.with(|slot| *slot.borrow_mut() = Some(name.to_string()));
+            super::CHECKED_WALKS.with(|count| count.set(0));
+            let out = super::remove_untracked(&root, &["ign".to_string()]);
+            let checked = super::CHECKED_WALKS.with(std::cell::Cell::get);
+            super::FILE_SYSTEM.with(|slot| *slot.borrow_mut() = None);
+            assert_eq!(out.removed, vec!["ign".to_string()], "{name}: {out:?}");
+            assert!(!root.join("ign").exists(), "{name}: the folder is gone");
+            assert!(
+                outside.join("keep.txt").exists(),
+                "{name}: nothing behind the junction (made: {linked}) was touched"
+            );
+            if name == "NTFS" {
+                assert_eq!(checked, 0, "NTFS: the pinned walk");
+            } else {
+                assert_eq!(checked, 2, "{name}: ign and ign/sub by the per-entry checks");
+            }
+            answers.push((out.removed, out.notices));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert!(answers.windows(2).all(|pair| pair[0] == pair[1]), "{answers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// S3 F4: with the relative deletes on, the pinned walk deletes the files and links of each held folder by their
+    /// names below it, with the answer of the deletes by full path: everything gone (read-only files too, in parallel
+    /// chunks and one by one), a junction removed as a link and nothing behind it touched; a file another program holds
+    /// open is not deleted, and its note is the one the delete by path gives.
+    #[test]
+    fn the_relative_deletes_give_the_answer_of_the_deletes_by_path() {
+        use std::sync::atomic::Ordering;
+        let base = std::env::temp_dir().join(format!("simplegit-reldel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "x\n").unwrap();
+        let mut answers = Vec::new();
+        for relative in [false, true] {
+            let root = folder_of_files(&base, if relative { "relative" } else { "by-path" }, 300);
+            for path in [root.join("ign/f3.txt"), root.join("ign/f250.txt"), root.join("ign/sub/inner.txt")] {
+                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&path, permissions).unwrap();
+            }
+            let linked = junction(&root.join("ign/sub/link"), &outside);
+            let holder = std::fs::OpenOptions::new().read(true).share_mode(1).open(root.join("ign/f9.txt")).unwrap();
+            super::FILE_SYSTEM.with(|slot| *slot.borrow_mut() = Some("NTFS".to_string()));
+            super::RELATIVE.with(|slot| slot.set(Some(relative)));
+            let before = super::RELATIVE_DONE.load(Ordering::Relaxed);
+            let out = super::remove_untracked(&root, &["ign".to_string()]);
+            let done = super::RELATIVE_DONE.load(Ordering::Relaxed) - before;
+            super::RELATIVE.with(|slot| slot.set(None));
+            super::FILE_SYSTEM.with(|slot| *slot.borrow_mut() = None);
+            drop(holder);
+            assert!(root.join("ign/f9.txt").exists(), "relative {relative}: the held file stays");
+            assert_eq!(std::fs::read_dir(root.join("ign")).unwrap().count(), 1, "relative {relative}: only it is left");
+            assert!(outside.join("keep.txt").exists(), "relative {relative}: nothing behind the junction ({linked})");
+            if relative {
+                assert!(done >= 300, "relative: {done} entries deleted by name below the held folder");
+            } else {
+                assert_eq!(done, 0, "by path: no relative delete");
+            }
+            let notices: Vec<String> =
+                out.notices.iter().map(|n| n.replace(root.to_str().unwrap(), "<root>")).collect();
+            answers.push((out.removed, notices));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert_eq!(answers[0], answers[1], "the same answer and notes");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The working folder's own file system is read from a handle of it (the test machine's temporary folder is NTFS
+    /// or ReFS; anything else is told).
+    #[test]
+    fn the_file_system_name_is_read_from_the_folder() {
+        let name = super::file_system_name(&std::env::temp_dir()).expect("a name");
+        assert!(!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()), "{name:?}");
+        eprintln!("EVIDENCE|file-system|temporary folder: {name}");
     }
 }

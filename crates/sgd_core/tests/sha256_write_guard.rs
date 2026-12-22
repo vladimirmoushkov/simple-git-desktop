@@ -233,6 +233,12 @@ fn resolved(scene: &Scene) {
     run(&scene.fixture.stopped, &["add", "shared.txt"]);
 }
 
+/// A merge in `side` that stopped on a conflict.
+fn merging(scene: &Scene) {
+    let output = formats::git_output(&scene.fixture.side, 9, None, &["merge", "--quiet", "main"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
 fn locked_side(scene: &Scene) {
     run(&scene.fixture.repo, &["worktree", "lock", &slashed(&scene.fixture.side)]);
 }
@@ -332,6 +338,7 @@ fn writes() -> Vec<Row> {
         row("abort_cherry_pick_noticing", |git, on| {
             done(git.abort_cherry_pick_noticing(&on.stopped, None, &Cancel::new()))
         }),
+        after(merging, "abort_merge", |git, on| done(git.abort_merge(&on.side, &[], None, &Cancel::new()))),
         row("stash", |git, on| done(git.stash(&on.repo, Some("a stash"), true, &Cancel::new()))),
         row("apply_stash", |git, on| done(git.apply_stash(&on.side, &on.stash(0), false, &Cancel::new()))),
         row("drop_stash", |git, on| git.drop_stash(&on.repo, &on.stash(1), &Cancel::new())),
@@ -407,6 +414,7 @@ fn reads() -> Vec<Row> {
         }),
         row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
         row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
+        row("count_lost_with_merge", |git, on| done(git.count_lost_with_merge(&on.side))),
         row("list_missing_commits", |git, on| {
             done(git.list_missing_commits(&on.repo, Some(&on.id("main")), &on.id("side"), &Cancel::new()))
         }),
@@ -441,6 +449,7 @@ fn reads() -> Vec<Row> {
             Ok(())
         }),
         row("list_remotes", |git, on| done(git.list_remotes(&on.repo))),
+        row("unusable_remotes", |git, on| done(git.unusable_remotes(&on.repo))),
         row("get_remote_page", |git, on| done(git.get_remote_page(&on.repo, Some("main")))),
         row("get_remote_page_for", |git, on| done(git.get_remote_page_for(&on.repo, "origin"))),
         row("status", |git, on| done(git.status(&on.repo))),
@@ -718,6 +727,7 @@ fn no_read_changes_a_repository() {
                 moved_submodule(&scene);
             } else {
                 absolute_remote(&scene);
+                merging(&scene);
             }
             let git = common::native([]);
             for Row { name, call, .. } in rows {

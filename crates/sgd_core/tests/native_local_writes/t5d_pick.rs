@@ -83,6 +83,15 @@ fn describe_in(answer: &Answer, with_message: bool, older: Option<&str>) -> Stri
     }
 }
 
+/// A refused Skip or Abort in Git's words. The engine says after them what to do, in one line that must be there (its
+/// texts are in `native_abort`).
+fn without_advice(answer: &Answer) -> String {
+    let text = describe(answer, false);
+    let (words, advice) = text.rsplit_once('\n').expect("a line of advice");
+    assert!(advice.ends_with("and try again."), "no advice: {text}");
+    words.to_string()
+}
+
 /// `message_when_stopped`: whether the text of a stop is compared (it is where Git's stdout does not mix in).
 fn same(what: &str, pair: &Pair, oracle: &Answer, native: &Answer, message_when_stopped: bool) {
     let with_message = |answer: &Answer| matches!(answer, Ok(r) if r.stop.is_some()) && message_when_stopped;
@@ -582,7 +591,7 @@ fn skip_and_abort_refused_for_an_untracked_file_in_the_way_delete_nothing_and_sa
             (o.map(|()| ok_result()), n.map(|()| ok_result()))
         };
         assert!(o.is_err(), "{what}: git must refuse: {o:?}");
-        assert_eq!(describe(&o, false), describe(&n, false), "{what}: the words");
+        assert_eq!(describe(&o, false), without_advice(&n), "{what}: the words");
         nothing_lost(what, &pair);
         assert_eq!(read(&pair.native, "x.txt"), "my own x\n");
         assert_same(what, &pair);
@@ -946,7 +955,7 @@ fn an_abort_of_a_sequence_that_is_refused_ends_with_gits_last_line_and_a_folder_
                 (o.map(|()| ok_result()), n.map(|()| ok_result()))
             };
             assert!(o.is_err(), "{case} {what}: git must refuse: {o:?}");
-            assert_eq!(describe(&o, false), describe(&n, false), "{case} {what}: the words");
+            assert_eq!(describe(&o, false), without_advice(&n), "{case} {what}: the words");
             assert_eq!(history_text(&pair.git), history_text(&pair.native), "{case} {what}: the commits differ");
             assert_same(&format!("{case} {what}"), &pair);
             assert_eq!(state_files(&pair.git), state_files(&pair.native), "{case} {what}: the state files differ");
@@ -1111,7 +1120,7 @@ fn skip_and_abort_name_only_the_first_path_that_blocks_in_gits_order_whatever_th
                 (o.map(|()| ok_result()), n.map(|()| ok_result()))
             };
             assert!(o.is_err(), "{what} {name}: git must refuse: {o:?}");
-            assert_eq!(describe(&o, false), describe(&n, false), "{what} {name}: the words");
+            assert_eq!(describe(&o, false), without_advice(&n), "{what} {name}: the words");
             assert_same(&format!("{what} {name}"), &pair);
             assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what} {name}: the state files differ");
         }

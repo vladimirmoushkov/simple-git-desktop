@@ -269,7 +269,7 @@ pub fn git_at(step: u64, checkout: &Path, args: &[&str]) -> String {
 
 /// Git's exit and raw output, for what the common helpers do not give: a failure that is expected, bytes, input with a
 /// fixed time.
-fn git_output(folder: &Path, step: u64, input: Option<&str>, args: &[&str]) -> Output {
+pub fn git_output(folder: &Path, step: u64, input: Option<&str>, args: &[&str]) -> Output {
     let temp = std::fs::canonicalize(std::env::temp_dir()).expect("the temporary folder");
     assert!(common::guard_allows(folder, args, &temp), "refusing to run Git in {}", folder.display());
     let mut command = common::command();

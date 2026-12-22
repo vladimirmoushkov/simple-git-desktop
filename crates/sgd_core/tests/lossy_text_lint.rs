@@ -112,7 +112,7 @@ const LOSSY: &[Place] = &[
     ),
     ("native_patch.rs", "try_patch", 2, SHOWN),
     ("native_patch.rs", "working_side", 1, SHOWN),
-    ("native_stash_apply.rs", "apply", 1, SHOWN),
+    ("native_stash_apply.rs", "apply_commit", 1, SHOWN),
     ("native_stash_apply.rs", "flatten", 1, SHOWN),
     ("native_worktree_remove.rs", "finish_folder", 1, SHOWN),
     (
@@ -226,7 +226,6 @@ const LOSSY: &[Place] = &[
     ("native_write/path_removal.rs", "spelled_exactly", 2, SHOWN),
     ("native_write/path_removal.rs", "wide", 1, WINDOWS),
     ("native_write/pick.rs", "abort_cherry_pick", 1, SHOWN),
-    ("native_write/pick.rs", "reset_merge", 2, "open LOW, merge: a conflict is looked up by this name"),
     ("native_write/pick.rs", "step", 1, "looked through for empty and comment lines"),
     (
         "native_write/staging.rs",

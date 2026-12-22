@@ -1,0 +1,662 @@
+//! Going back to a commit without losing what is not part of it: `git reset --merge`, as the abort of a cherry-pick and
+//! of a merge run it.
+//!
+//! Everything is decided under `index.lock` and before the first file changes. The files come first and the index after
+//! them, and a stop in between can be repeated: the record of the first try says which files it wrote.
+
+use super::checkout_guards::{self, Change};
+use super::failpoint;
+use super::guards::{self, IndexView};
+use super::head::{HeadLock, LogEntry};
+use super::hooks::{HookSet, Strength};
+use super::identity;
+use super::index_txn::{IndexTxn, Settings};
+use super::integrate::{MERGE_WORDING, adopt_working_files, refuse_unreproduced_hooks};
+use super::refs::HeadState;
+use super::staging::ConversionNames;
+use super::worktree_guard::{self, MoveRequest};
+use super::worktree_writer::{self, GITLINK};
+use crate::Git;
+use crate::cancel::Cancel;
+use crate::model::RepositoryLocation;
+use crate::object_id::Format;
+use crate::process::{GitError, git_error, unsupported_error};
+use crate::progress::Progress;
+use crate::ref_store::{Pseudo, pseudo_bytes, set_pseudo};
+use crate::repository::require_worktree;
+use crate::write_guard::WriteKind;
+use anyhow::Result;
+use git2::{Index, IndexEntry, IndexTime, ObjectType, Oid, Repository};
+use std::path::Path;
+
+const LINK: u32 = 0o120000;
+
+/// The paths a refused move names, each with the words of Git's plumbing for it (`reset --merge`'s
+/// `Untracked working tree file ... would be overwritten by merge.`, `Updating ... would lose untracked files in it`
+/// or `Entry ... not uptodate. Cannot merge.`), as `(path, line)`.
+fn blockers(error: &anyhow::Error) -> Vec<(String, String)> {
+    let mut lines: Vec<(String, String)> = Vec::new();
+    let mut kind = 0;
+    for line in error.to_string().lines() {
+        if line.starts_with("error: ") {
+            kind = if line.contains("untracked working tree files would be overwritten") {
+                1
+            } else if line.contains("directories would lose untracked files") {
+                2
+            } else {
+                0
+            };
+        } else if let Some(path) = line.strip_prefix('\t') {
+            let said = match kind {
+                1 => format!("error: Untracked working tree file '{path}' would be overwritten by merge."),
+                2 => format!("error: Updating '{path}' would lose untracked files in it"),
+                _ => not_up_to_date(path),
+            };
+            lines.push((path.to_string(), said));
+        }
+    }
+    lines
+}
+
+fn not_up_to_date(path: &str) -> String {
+    format!("error: Entry '{path}' not uptodate. Cannot merge.")
+}
+
+/// `error` with a sentence after Git's words that says what to do, when they are those of a refused [`go_back`].
+pub(super) fn with_advice(error: anyhow::Error) -> anyhow::Error {
+    let Some(git) = error.downcast_ref::<GitError>() else { return error };
+    let between = |start: &str, end: &str| {
+        git.message.lines().find_map(|line| Some(line.strip_prefix(start)?.strip_suffix(end)?.to_string()))
+    };
+    let advice = if let Some(path) = between("error: Entry '", "' not uptodate. Cannot merge.") {
+        format!(
+            "{path} was changed after it was merged or staged, and going back would lose that change. Copy what you \
+             want to keep to another place, stage {path}, and try again."
+        )
+    } else if let Some(path) = between("error: Untracked working tree file '", "' would be overwritten by merge.") {
+        format!("{path} is not tracked, and it is where a file comes back. Move or rename it, and try again.")
+    } else if let Some(path) = between("error: Updating '", "' would lose untracked files in it") {
+        format!(
+            "{path} is a folder where a file comes back, and it holds files that are not tracked. Move or rename it, \
+             and try again."
+        )
+    } else {
+        return error;
+    };
+    git_error(format!("{}\n{advice}", git.message.trim_end()), git.exit_code)
+}
+
+/// Whether what is at `path` in the working folder is of the kind `mode` says: a file, executable or not, or a link.
+/// What the folder cannot hold (`core.fileMode` or `core.symlinks` is off) is not asked.
+fn is_of_mode(settings: Settings, workdir: &Path, path: &str, mode: u32) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else { return false };
+    if mode == LINK && settings.symlinks {
+        return meta.file_type().is_symlink();
+    }
+    #[cfg(unix)]
+    if meta.is_file() && mode != LINK && settings.filemode {
+        use std::os::unix::fs::PermissionsExt;
+        return (mode & 0o100 != 0) == (meta.permissions().mode() & 0o100 != 0);
+    }
+    meta.is_file()
+}
+
+/// The submodules that `changes` takes away while their folder holds something. Git takes the entry out of the index,
+/// cannot remove the folder, warns, and goes on; the folder with its work stays.
+fn submodules_left(workdir: &Path, changes: &[Change]) -> Vec<String> {
+    let is_left = |change: &&Change| {
+        let folder = workdir.join(&change.path);
+        change.old.is_some_and(|(_, mode)| mode == GITLINK)
+            && change.new.is_none()
+            && is_folder(&folder)
+            && std::fs::read_dir(&folder).map_or(true, |mut entries| entries.next().is_some())
+    };
+    changes.iter().filter(is_left).map(|change| change.path.clone()).collect()
+}
+
+fn is_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// A path of the index as text; one that is none is refused by name.
+fn text_of(bytes: &[u8], operation: &str) -> Result<String> {
+    std::str::from_utf8(bytes).map(str::to_string).map_err(|_| {
+        unsupported_error(
+            operation.to_string(),
+            format!("the name of {} is not UTF-8 text; nothing was changed", bytes.escape_ascii()),
+        )
+    })
+}
+
+/// The unmerged paths of the index, sorted, each with the commit of a submodule that is one of its sides.
+fn unmerged_paths(index: &Index, operation: &str) -> Result<Vec<(String, Option<Oid>)>> {
+    let mut found: Vec<(String, Option<Oid>)> = Vec::new();
+    for entry in index.iter().filter(|entry| (entry.flags >> 12) & 3 != 0) {
+        let path = text_of(&entry.path, operation)?;
+        let commit = (entry.mode == GITLINK).then_some(entry.id);
+        // (the stages of a path follow each other)
+        match found.last_mut().filter(|last| last.0 == path) {
+            Some(last) => last.1 = last.1.or(commit),
+            None => found.push((path, commit)),
+        }
+    }
+    Ok(found)
+}
+
+/// The index as the move is to see it: an unmerged path is an ordinary entry holding what the working folder has (the
+/// person's half-done resolution included), so the target's version replaces it, or it goes when the target has none.
+/// A submodule in conflict whose folder is there is at the target's commit, whatever is checked out in it: Git does not
+/// look into it.
+fn settle(
+    index: &mut Index,
+    workdir: &Path,
+    unmerged: &[(String, Option<Oid>)],
+    target: &git2::Tree<'_>,
+) -> Result<()> {
+    for (path, commit) in unmerged {
+        adopt_working_files(index, workdir, std::slice::from_ref(path));
+        if let Some(commit) = commit
+            && is_folder(&workdir.join(path))
+        {
+            let goal = target.get_path(Path::new(path)).ok().filter(|entry| entry.filemode() as u32 == GITLINK);
+            let id = goal.map_or(*commit, |entry| entry.id());
+            index.add(&submodule_entry(path, id)).map_err(|e| super::fatal(&e))?;
+        }
+    }
+    Ok(())
+}
+
+fn submodule_entry(path: &str, id: Oid) -> IndexEntry {
+    let never = IndexTime::new(0, 0);
+    IndexEntry {
+        ctime: never,
+        mtime: never,
+        dev: 0,
+        ino: 0,
+        mode: GITLINK,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id,
+        flags: 0,
+        flags_extended: 0,
+        path: path.as_bytes().to_vec(),
+    }
+}
+
+/// Where to go back to, and in whose words.
+pub(super) struct GoBack<'a> {
+    pub git: &'a Git,
+    pub location: &'a RepositoryLocation,
+    /// In the words of a refusal: "can't ... yet".
+    pub operation: &'a str,
+    /// What Git calls the target in its messages.
+    pub label: &'a str,
+    pub target: Oid,
+    pub progress: Option<&'a dyn Fn(Progress)>,
+    pub cancel: &'a Cancel,
+}
+
+/// What [`go_back`] did.
+pub(super) struct WentBack {
+    /// Whether the index was written.
+    pub rewritten: bool,
+    /// The files that were left as they are, each in a sentence for the person.
+    pub notices: Vec<String>,
+}
+
+/// The files and the index of `git reset --merge <target>`: the index is the target's, and the files of the paths it
+/// differed on go back to the target's. An unmerged path does whatever its working file holds, a staged one only if the
+/// working file is still what the index has, otherwise Git refuses before it writes anything, and so does this. A file
+/// that an earlier try, stopped before it saved the index, already brought to the target is done (Git refuses there).
+/// Unstaged changes stay, and so does what a submodule's folder holds.
+///
+/// `allowed` is asked under the index lock, with the index as it is, before anything changes.
+pub(super) fn go_back(
+    how: &GoBack<'_>,
+    repo: &Repository,
+    allowed: &dyn Fn(&IndexTxn) -> Result<()>,
+) -> Result<WentBack> {
+    let refused = |said: String| {
+        git_error(format!("{said}\nfatal: Could not reset index file to revision '{}'.", how.label), 128)
+    };
+    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), how.operation)?;
+    allowed(&txn)?;
+    let workdir = txn.repo.workdir().map(Path::to_path_buf).unwrap_or_default();
+    let unmerged = unmerged_paths(&txn.index, how.operation)?;
+    let target = txn.repo.find_commit(how.target).and_then(|commit| commit.tree()).map_err(|e| super::fatal(&e))?;
+    settle(&mut txn.index, &workdir, &unmerged, &target)?;
+    let settled = txn.index.write_tree_to(&txn.repo).map_err(|e| super::fatal(&e))?;
+    let from = txn.repo.find_tree(settled).map_err(|e| super::fatal(&e))?;
+    let mut changes = checkout_guards::changes_for(&txn.repo, Some(&from), &target, how.operation)?;
+    drop((from, target));
+    // such a submodule is only taken out of the index: a path that is settled and has no file there is just that
+    let left = submodules_left(&workdir, &changes);
+    if !left.is_empty() {
+        changes.retain(|change| !left.contains(&change.path));
+        adopt_working_files(&mut txn.index, &workdir, &left);
+    }
+
+    // What Git refuses first: a staged path whose working file is not what the index has. A file that is not there is
+    // accepted, as Git's `verify_uptodate` does, and a submodule may be at any commit: Git does not look.
+    let staged = changes.iter().filter(|change| !unmerged.iter().any(|(path, _)| *path == change.path));
+    let staged: Vec<&str> = staged.map(|change| change.path.as_str()).collect();
+    let mut dirty: Vec<String> = Vec::new();
+    if !staged.is_empty() {
+        let mut options = git2::DiffOptions::new();
+        options.disable_pathspec_match(true);
+        for path in &staged {
+            options.pathspec(path).map_err(|e| super::fatal(&e))?;
+        }
+        let diff =
+            txn.repo.diff_index_to_workdir(Some(&txn.index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
+        for delta in diff.deltas() {
+            if delta.status() != git2::Delta::Deleted
+                && delta.old_file().mode() != git2::FileMode::Commit
+                && let Some(path) = delta.new_file().path_bytes()
+            {
+                dirty.push(text_of(path, how.operation)?);
+            }
+        }
+    }
+    let request = MoveRequest {
+        git: how.git,
+        location: how.location,
+        operation: how.operation,
+        wording: MERGE_WORDING,
+        changes: &changes,
+    };
+    // The proof takes a changed file as done when an earlier try recorded that it wrote it and it holds the target's
+    // bytes. It does not look at what kind of file it is, so that is asked here. A proof that ends before it judged the
+    // files says nothing about them.
+    let proof = worktree_guard::prove_move(&request, &txn.repo, &txn.index);
+    let mut blocking = proof.as_ref().err().map(blockers).unwrap_or_default();
+    let judged = proof.is_ok() || !blocking.is_empty();
+    let is_done = |path: &String| {
+        let goal = changes.iter().find(|change| change.path == *path).and_then(|change| change.new);
+        judged
+            && !blocking.iter().any(|(blocked, _)| blocked == path)
+            && goal.is_some_and(|(_, mode)| is_of_mode(txn.settings, &workdir, path, mode))
+    };
+    let changed: Vec<(String, String)> =
+        dirty.iter().filter(|path| !is_done(path)).map(|path| (path.clone(), not_up_to_date(path))).collect();
+    blocking.extend(changed);
+    // Git stops at the first path in path order that blocks, whatever the reason, and names only that one
+    if let Some((_, said)) = blocking.into_iter().min() {
+        return Err(refused(said));
+    }
+    let token = proof?;
+    how.cancel.check()?;
+
+    let files_done = |done: usize, total: usize| {
+        if let Some(report) = how.progress {
+            report(Progress {
+                phase: "Updating files".to_string(),
+                percent: (total > 0).then(|| (done * 100 / total) as i32),
+                completed: Some(done as i64),
+                total: Some(total as i64),
+                can_cancel: false,
+                is_remote: false,
+                detail: None,
+            });
+        }
+    };
+    let report = how.progress.map(|_| &files_done as &dyn Fn(usize, usize));
+    let applied = match worktree_writer::apply_with_progress(token, &mut txn.index, report) {
+        Ok(applied) => applied,
+        Err(stopped) if stopped.changed => {
+            return Err(super::partial_error(
+                how.operation,
+                format!(
+                    "Some files were written, but the branch and the saved index were not changed. Cause: {}. Fix \
+                     that and try again.",
+                    stopped.cause
+                ),
+            ));
+        }
+        Err(stopped) => return Err(git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)),
+    };
+    // the files the write made are up to date, as Git marks them (a converted one keeps its size); the others that are
+    // racily clean are compared by the attributes that are there now, as Git does when it writes the index
+    txn.mark_fresh(applied.written.iter().cloned());
+    let git_dir = txn.repo.path().to_path_buf();
+    let compared = super::staging::smudge_racy_entries(&mut txn, how.git, how.operation);
+    let rewritten = compared.and_then(|()| txn.commit_if_changed()).map_err(|error| {
+        super::partial_error(
+            how.operation,
+            format!("The files were written, but the index could not be saved ({}). Try again.", error.message()),
+        )
+    })?;
+    worktree_writer::forget_record(&git_dir);
+    let mut notices = applied.notices;
+    notices.extend(left.iter().map(|path| format!("{path} was left in place: it is a submodule, and it holds files")));
+    Ok(WentBack { rewritten, notices })
+}
+
+// ----------------------------------------------------------------------------------------------- the abort of a merge
+
+const MERGE: &str = "abort a merge";
+
+/// `AUTO_MERGE` and `MERGE_HEAD` are written one right after the other (Git and this engine differ in which comes first).
+/// Further apart than this, `AUTO_MERGE` is not taken as this merge's.
+const WRITTEN_TOGETHER: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn fatal_io(what: &str, error: &std::io::Error) -> anyhow::Error {
+    git_error(format!("fatal: {what}: {error}"), 128)
+}
+
+fn must_be_merging(git_dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(git_dir.join("MERGE_HEAD")) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(git_error("fatal: There is no merge to abort (MERGE_HEAD missing).", 128))
+        }
+        Err(error) => Err(fatal_io("could not read MERGE_HEAD", &error)),
+    }
+}
+
+/// The tree of what this merge left in the working folder (`AUTO_MERGE`, conflict markers included). `None` when it cannot
+/// be read or is not from this merge: written at another time, or without a file that is in conflict.
+fn left_by_merge<'a>(repo: &'a Repository, index: &Index) -> Option<git2::Tree<'a>> {
+    let git_dir = repo.path();
+    let written = |name: &str| std::fs::metadata(git_dir.join(name)).and_then(|meta| meta.modified()).ok();
+    let (merge, tree) = (written("MERGE_HEAD")?, written("AUTO_MERGE")?);
+    let apart = merge.duration_since(tree).unwrap_or_else(|earlier| earlier.duration());
+    if apart > WRITTEN_TOGETHER {
+        return None;
+    }
+    let bytes = pseudo_bytes(git_dir, Pseudo::AutoMerge).ok()?;
+    let id = Format::of(repo).ok()?.parse(std::str::from_utf8(&bytes).ok()?.trim()).ok()?;
+    let tree = repo.find_tree(id).ok()?;
+    // (a path that only the base has was moved or removed by both sides: nothing was left for it)
+    let missing = index.iter().any(|entry| {
+        (entry.flags >> 12) & 3 >= 2
+            && entry.mode != GITLINK
+            && crate::paths::from_bytes(&entry.path).is_none_or(|path| tree.get_path(&path).is_err())
+    });
+    (!missing).then_some(tree)
+}
+
+type Version = (Oid, u32);
+
+fn version_in(tree: &git2::Tree<'_>, path: &str) -> Option<Version> {
+    tree.get_path(Path::new(path)).ok().map(|entry| (entry.id(), entry.filemode() as u32))
+}
+
+/// Compares files with versions of them, as `git add` would read them.
+struct Files<'a> {
+    repo: &'a Repository,
+    index: &'a Index,
+    settings: Settings,
+    workdir: &'a Path,
+    /// `None`: the attributes cannot be read, and only a file with the very bytes of a version is that version.
+    names: Option<ConversionNames>,
+}
+
+impl Files<'_> {
+    fn holds(&self, path: &str, (id, mode): Version) -> bool {
+        if !is_of_mode(self.settings, self.workdir, path, mode) {
+            return false;
+        }
+        let ids = Format::of_id(id);
+        let file = self.workdir.join(path);
+        if let Ok(target) = std::fs::read_link(&file) {
+            let bytes = crate::paths::name_bytes(target.as_os_str());
+            return bytes.and_then(|bytes| ids.hash(ObjectType::Blob, &bytes).ok()) == Some(id);
+        }
+        ids.hash_file(ObjectType::Blob, &file).is_ok_and(|found| found == id)
+            || self.converted(path, &file, id).is_some_and(|found| found == id)
+    }
+
+    fn converted(&self, path: &str, file: &Path, version: Oid) -> Option<Oid> {
+        let names = self.names.as_ref()?;
+        let plan = names.plan(MERGE, path, &IndexView::new(self.repo, self.index)).ok()?;
+        let converter = names.converter(MERGE).ok()?.without_safecrlf();
+        // (line ends that the version itself has stay, as `git add` keeps those that the index has)
+        let mut known =
+            || self.repo.find_blob(version).map(|blob| Some(blob.content().to_vec())).map_err(|e| e.to_string());
+        let content = converter.to_git(plan, path, std::fs::read(file).ok()?, &mut known).ok()?;
+        Format::of_id(version).hash(ObjectType::Blob, &content).ok()
+    }
+}
+
+/// The paths whose content is nowhere else once the merge is aborted, sorted.
+///
+/// - A file in conflict that is neither what the merge left nor what HEAD has: somebody worked on it.
+/// - A staged file that is neither what the merge staged nor what HEAD has: a resolution, or something of the person's.
+///
+/// A file that was deleted, on the disk or in the index, is no loss, and a submodule's folder is not touched. When it cannot
+/// be told what the merge left ([`left_by_merge`]), every file that is not HEAD's counts.
+fn lost_with_merge(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<String>> {
+    let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
+    let head = repo.head().and_then(|head| head.peel_to_tree()).map_err(|e| super::fatal(&e))?;
+    let left = left_by_merge(repo, index);
+    let version_left = |path: &str| left.as_ref().and_then(|tree| version_in(tree, path));
+    let files = Files {
+        repo,
+        index,
+        settings: Settings::read(repo),
+        workdir: &workdir,
+        names: ConversionNames::new(git, repo, MERGE).ok(),
+    };
+    let unmerged = unmerged_paths(index, MERGE)?;
+    let mut lost: Vec<String> = Vec::new();
+    for (path, _) in &unmerged {
+        // (the folder of a submodule is not touched, and a folder where a file was stops the abort)
+        let there = std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| !meta.is_dir());
+        let known = [version_left(path), version_in(&head, path)];
+        if there && !known.into_iter().flatten().any(|version| files.holds(path, version)) {
+            lost.push(path.clone());
+        }
+    }
+    let staged = repo.diff_tree_to_index(Some(&head), Some(index), None).map_err(|e| super::fatal(&e))?;
+    for delta in staged.deltas() {
+        let file = delta.new_file();
+        let (Some(bytes), mode) = (file.path_bytes(), u32::from(file.mode())) else { continue };
+        if delta.status() == git2::Delta::Deleted || mode == GITLINK {
+            continue;
+        }
+        let path = text_of(bytes, MERGE)?;
+        let in_conflict = unmerged.binary_search_by(|(known, _)| known.as_str().cmp(&path)).is_ok();
+        if !in_conflict && version_left(&path) != Some((file.id(), mode)) {
+            lost.push(path);
+        }
+    }
+    lost.sort();
+    lost.dedup();
+    Ok(lost)
+}
+
+const AUTOSTASH: &str = "MERGE_AUTOSTASH";
+
+/// The stash that the merge made of the changes that were there before it (`--autostash`), if it made one.
+fn autostash(repo: &Repository) -> Result<Option<Oid>> {
+    let bytes = match std::fs::read(repo.path().join(AUTOSTASH)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(fatal_io(&format!("could not read {AUTOSTASH}"), &error)),
+    };
+    let ids = super::format_of(repo)?;
+    let id = std::str::from_utf8(&bytes).ok().and_then(|text| ids.parse(text.trim()).ok());
+    let stash = id.filter(|id| repo.find_commit(*id).is_ok_and(|commit| (2..=3).contains(&commit.parent_count())));
+    match stash {
+        Some(id) => Ok(Some(id)),
+        None => Err(unsupported_error(
+            MERGE.to_string(),
+            format!(
+                "{AUTOSTASH}, which keeps your changes from before the merge, does not name a stash that can be read; \
+                 nothing was changed"
+            ),
+        )),
+    }
+}
+
+/// Puts the changes from before the merge back, or, when something is in their way, into the stash list. `MERGE_AUTOSTASH`
+/// goes only after one of the two. The sentence for the person.
+fn put_back(git: &Git, location: &RepositoryLocation, repo: &Repository, stash: Oid) -> String {
+    let file = repo.path().join(AUTOSTASH);
+    let applied = failpoint("abort-merge:autostash").map_err(anyhow::Error::from).and_then(|()| {
+        crate::native_stash_apply::apply_commit(git, location, &stash.to_string(), false, None, &Cancel::new())
+    });
+    let cause = match applied {
+        Ok(_) => {
+            let removed = failpoint("abort-merge:autostash-file").and_then(|()| std::fs::remove_file(&file));
+            let was_staged =
+                repo.find_commit(stash).and_then(|work| Ok(work.parent(0)?.tree_id() != work.parent(1)?.tree_id()));
+            let mut said = "Your changes from before the merge are back.".to_string();
+            if was_staged.unwrap_or(false) {
+                said.push_str(" Stage again what you had staged.");
+            }
+            if removed.is_err() {
+                said.push_str(" A copy of them stays in the repository and goes to the stash list later.");
+            }
+            return said;
+        }
+        Err(error) => error.to_string().lines().map(str::trim).collect::<Vec<_>>().join(" "),
+    };
+    // as `git stash store`, and the file goes only when the entry is in the list
+    super::branches::leave_branch_state(git, repo);
+    if file.exists() {
+        format!(
+            "Your changes from before the merge could not be put back, nor added to the stash list. They are in the \
+             stash commit {stash}. {cause}"
+        )
+    } else {
+        format!(
+            "Your changes from before the merge could not be put back. They are safe in the stash list as \
+             \"autostash\". {cause}"
+        )
+    }
+}
+
+/// `git merge --abort`, under the repository's write lock. `confirmed`: the paths the person agreed to lose
+/// ([`Git::count_lost_with_merge`]). The sentences for the person.
+///
+/// Git takes the stash of `--autostash` out of `MERGE_AUTOSTASH` first, so a reset it then refuses loses sight of it. Here it
+/// stays until its changes are back or in the stash list. That comes after `MERGE_HEAD` is gone: an abort that is
+/// repeated would take the new files that the stash brought back for the merge's.
+fn abort_merge(
+    git: &Git,
+    location: &RepositoryLocation,
+    confirmed: &[String],
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<Vec<String>> {
+    cancel.check()?;
+    let repo = super::open_for_write(git, location, MERGE)?;
+    must_be_merging(repo.path())?;
+    guards::refuse_sparse_checkout(&repo, MERGE)?;
+    let state = HeadState::read(&repo)?;
+    let (head, on_branch) = match &state {
+        HeadState::Branch { target: Some(tip), .. } => (*tip, true),
+        HeadState::Detached(id) => (*id, false),
+        HeadState::Branch { target: None, .. } => {
+            return Err(unsupported_error(MERGE.to_string(), "the branch has no commit yet; nothing was changed"));
+        }
+    };
+    let mut hooks = HookSet::locate(git, &repo, MERGE)?;
+    refuse_unreproduced_hooks(&mut hooks, MERGE)?;
+    let stash = autostash(&repo)?;
+    let who = identity::reflog_committer(git, &repo.config().map_err(|e| super::fatal(&e))?, None)?;
+    let head_lock = HeadLock::take(&repo, MERGE)?;
+    head_lock.verify(&state)?;
+
+    let how = GoBack { git, location, operation: MERGE, label: "HEAD", target: head, progress, cancel };
+    let went = go_back(&how, &repo, &|txn| {
+        let mut more = lost_with_merge(git, &txn.repo, &txn.index)?;
+        more.retain(|path| !confirmed.contains(path));
+        if more.is_empty() {
+            return Ok(());
+        }
+        Err(git_error(
+            format!(
+                "error: more would be lost than you confirmed: {}. Nothing was changed; look at the files and abort the \
+                 merge again.",
+                more.join(", ")
+            ),
+            1,
+        ))
+    })?;
+
+    // the files and the index are HEAD's: what fails from here on is finished by another abort, until MERGE_HEAD goes
+    let unfinished = |cause: &dyn std::fmt::Display| {
+        super::partial_error(
+            MERGE,
+            format!(
+                "The files are as they were before the merge, but it still shows as in progress ({cause}). Abort it \
+                 again to finish."
+            ),
+        )
+    };
+    failpoint("abort-merge:orig-head").map_err(|e| unfinished(&e))?;
+    set_pseudo(repo.path(), Pseudo::OrigHead, head).map_err(|e| unfinished(&e))?;
+    failpoint("abort-merge:reflog").map_err(|e| unfinished(&e))?;
+    if on_branch {
+        // (Git writes no line for a detached HEAD that stays where it is)
+        head_lock.append_log(&LogEntry { old: head, new: head, who: &who, message: "reset: moving to HEAD" });
+    }
+    drop(head_lock);
+    if went.rewritten {
+        let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
+    }
+    failpoint("abort-merge:state").map_err(|e| unfinished(&e))?;
+    for name in [
+        "MERGE_RR",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "AUTO_MERGE",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "SQUASH_MSG",
+        "MERGE_HEAD",
+    ] {
+        if name == "MERGE_HEAD" {
+            failpoint("abort-merge:merge-head").map_err(|e| unfinished(&e))?;
+        }
+        match std::fs::remove_file(repo.path().join(name)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(unfinished(&format!("{name} could not be removed: {error}")));
+            }
+            _ => {}
+        }
+    }
+    let mut notices = went.notices;
+    if let Some(stash) = stash {
+        notices.push(put_back(git, location, &repo, stash));
+    }
+    Ok(notices)
+}
+
+impl Git {
+    /// What aborting the merge in progress would lose for good: the paths of the files whose resolution, or whose staged
+    /// change, is neither what the merge made nor what HEAD has. To be shown before [`Git::abort_merge`], and handed to it.
+    /// An error when no merge is in progress, or when it cannot be told.
+    pub fn count_lost_with_merge(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        let repo = super::open_for_write(self, location, MERGE)?;
+        must_be_merging(repo.path())?;
+        let mut index = repo.index().map_err(|e| super::fatal(&e))?;
+        index.read(true).map_err(|e| super::fatal(&e))?;
+        lost_with_merge(self, &repo, &index)
+    }
+
+    /// `git merge --abort`: the files and the index go back to HEAD, and the changes that `--autostash` put aside come back.
+    /// Changes that are not staged and that the merge did not touch stay. `confirmed` are the paths the person agreed to
+    /// lose ([`Git::count_lost_with_merge`]): the built-in engine refuses, with nothing changed, when there are others by
+    /// now. The answer is what the person should know afterwards.
+    pub fn abort_merge(
+        &self,
+        location: &RepositoryLocation,
+        confirmed: &[String],
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
+        self.in_write_lock_with_progress(location, WriteKind::AbortMerge, cancel, progress, None, || {
+            let worktree = require_worktree(location)?;
+            if self.is_native() {
+                return abort_merge(self, location, confirmed, progress, cancel).map_err(with_advice);
+            }
+            self.run_mutation(&worktree, &["merge".to_string(), "--abort".to_string()], true, None)?;
+            Ok(Vec::new())
+        })
+    }
+}

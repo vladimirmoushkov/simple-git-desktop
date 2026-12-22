@@ -646,10 +646,13 @@ impl Workspace {
 
     /// Tab and Shift+Tab: the window's next and previous tab stop (a dialog's own bindings win while one is open).
     fn on_next_tab_stop(&mut self, _: &NextTabStop, window: &mut Window, cx: &mut Context<Self>) {
+        // (a bound key: the window's key listener does not see it, and start-up focus must not take focus back)
+        self.initial_focus_pending = false;
         window.focus_next(cx);
     }
 
     fn on_previous_tab_stop(&mut self, _: &PreviousTabStop, window: &mut Window, cx: &mut Context<Self>) {
+        self.initial_focus_pending = false;
         window.focus_prev(cx);
     }
 

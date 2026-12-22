@@ -430,6 +430,15 @@ fn browse_in_a_dialog_says_when_no_folder_dialog_can_be_shown(cx: &mut TestAppCo
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn tab_moves_from_the_welcome_views_start_up_focus(cx: &mut TestAppContext) {
+    let mut view = ViewHarness::open_welcome(cx);
+    view.press("tab");
+    assert_eq!(focused(&mut view).map(|(_, name)| name).as_deref(), Some("Clone…"));
+    view.press("tab");
+    assert_eq!(focused(&mut view).map(|(_, name)| name).as_deref(), Some("Initialize…"));
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn f6_and_tab_stay_on_the_welcome_views_actions(cx: &mut TestAppContext) {
     let mut view = ViewHarness::open_welcome(cx);
     // C#: with nothing open the panes are the title and the welcome view; focus starts on the welcome view's action.

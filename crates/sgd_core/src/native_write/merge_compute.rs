@@ -401,8 +401,8 @@ fn mentions_merge(text: &str) -> bool {
     })
 }
 
-/// The first attributes file (any `.gitattributes` of the trees, `info/attributes`, the user's attributes file) whose
-/// text `mentions` something of interest.
+/// The first attributes file (any `.gitattributes` of the trees, `info/attributes`, the user's and the system's file) whose
+/// text (bytes: a comment in another encoding hides no rule) `mentions` something of interest.
 fn scan_attributes(repo: &Repository, trees: &[&Tree<'_>], mentions: fn(&str) -> bool) -> Option<String> {
     for tree in trees {
         let mut hit: Option<String> = None;
@@ -423,21 +423,46 @@ fn scan_attributes(repo: &Repository, trees: &[&Tree<'_>], mentions: fn(&str) ->
     }
     let info = repo.path().join("info").join("attributes");
     let common = repo.commondir().join("info").join("attributes");
+    let read = |path: &std::path::Path| std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     for path in [info, common] {
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && mentions(&text)
-        {
+        if read(&path).is_some_and(|text| mentions(&text)) {
             return Some("info/attributes".to_string());
         }
     }
-    if let Ok(config) = repo.config()
-        && let Ok(file) = config.get_path("core.attributesfile")
-        && let Ok(text) = std::fs::read_to_string(file)
-        && mentions(&text)
-    {
+    let mut files = crate::config_context::active_attribute_files();
+    if let Ok(config) = repo.config() {
+        match config.get_path("core.attributesfile") {
+            // it takes the place of the person's standard file
+            Ok(file) => files = files.into_iter().filter(|(_, own)| !own).chain([(file, true)]).collect(),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+            // Git may find the file (another user's folder, a name that is not UTF-8)
+            Err(_) => return Some("core.attributesFile, which cannot be followed here, perhaps".to_string()),
+        }
+    }
+    if files.iter().any(|(file, _)| read(file).is_some_and(|text| mentions(&text))) {
         return Some("the attributes file".to_string());
     }
     None
+}
+
+/// The attributes file that sets `conflict-marker-size`, for a merge that ends in a conflict: the markers here have Git's
+/// usual size. Our own tree, the merged files and the files outside are looked at.
+pub(super) fn marker_size_attribute(repo: &Repository, computed: &Computed) -> Option<String> {
+    let mentions = |text: &str| {
+        text.lines().map(str::trim).any(|line| {
+            !line.starts_with('#')
+                && line.split_whitespace().skip(1).any(|word| word.starts_with("conflict-marker-size"))
+        })
+    };
+    let ours = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
+    let trees: Vec<&Tree<'_>> = ours.iter().collect();
+    scan_attributes(repo, &trees, mentions).or_else(|| {
+        let mut files =
+            computed.entries.iter().filter(|e| e.path.split(|b| *b == b'/').next_back() == Some(b".gitattributes"));
+        files
+            .find(|entry| blob_text(repo, entry.id).is_some_and(|text| mentions(&text)))
+            .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
+    })
 }
 
 /// An `ident` or `filter` attribute (set, unset or given a value).

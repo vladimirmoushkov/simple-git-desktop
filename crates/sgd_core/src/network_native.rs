@@ -1353,9 +1353,12 @@ impl Git {
                         });
                     }
                 });
-                repository
-                    .checkout_head(Some(&mut options))
-                    .map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
+                repository.checkout_head(Some(&mut options)).map_err(|error| {
+                    match crate::native_write::duplicate_entries(&error) {
+                        Some(refusal) => git_error(refusal, 1),
+                        None => git_error(format!("error: {}", error.message()), 1),
+                    }
+                })?;
                 // Files with attributes libgit2 does not honour are written as Git writes them, or named for the notice
                 let mut notes = std::mem::take(&mut clone_notes);
                 notes.extend(crate::network_clone_files::after_checkout(self, &repository));

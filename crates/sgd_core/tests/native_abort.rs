@@ -205,6 +205,7 @@ fn a_skip_and_an_abort_of_several_picks_can_be_run_again() {
 #[test]
 fn an_abort_run_again_keeps_what_was_changed_in_between() {
     type Change = fn(&Path);
+    #[cfg_attr(not(unix), allow(unused_mut))] // (more are added on Unix)
     let mut changes: Vec<(&str, Change)> = vec![
         ("b.txt", |d| write(d, "b.txt", "my own\n")),
         // (its content is the target's, only longer)

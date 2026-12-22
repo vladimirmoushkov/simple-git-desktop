@@ -95,7 +95,7 @@ fn resident_pages() -> Option<ResidentPages> {
         let mut at = base;
         let end = base.checked_add(size)?;
         while at < end {
-            let count = ((end - at) / PAGE).min(BATCH).max(1);
+            let count = ((end - at) / PAGE).clamp(1, BATCH);
             batch.clear();
             batch.extend((0..count).map(|n| PageInfo { virtual_address: at + n * PAGE, attributes: 0 }));
             // SAFETY: `batch` holds `count` initialized entries of the layout PSAPI_WORKING_SET_EX_INFORMATION has
@@ -172,7 +172,6 @@ fn resident_pages() -> Option<ResidentPages> {
     }
     Some(found)
 }
-
 
 fn mb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)

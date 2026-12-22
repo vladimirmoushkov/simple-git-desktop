@@ -15,7 +15,7 @@
 use crate::Git;
 use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, ReadOrder, Sources};
 use crate::native_patch::convert::{Converter, Plan};
-use git2::{IndexEntry, IndexTime, Repository};
+use git2::{IndexEntry, Repository};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -547,17 +547,13 @@ fn collision_notice(entries: &[String], disk: &mut Disk) -> Option<String> {
 fn refresh_stat(index: &mut git2::Index, path: &str, file: &Path) -> bool {
     let Some(entry) = index.get_path(Path::new(path), 0) else { return false };
     let Ok(metadata) = std::fs::metadata(file) else { return false };
-    let time = |value: std::io::Result<std::time::SystemTime>| {
-        value
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(IndexTime::new(0, 0), |since| IndexTime::new(since.as_secs() as i32, since.subsec_nanos()))
-    };
     let updated = IndexEntry {
-        ctime: time(metadata.created()),
-        mtime: time(metadata.modified()),
-        file_size: metadata.len() as u32,
-        ..entry
+        id: entry.id,
+        mode: entry.mode,
+        flags: entry.flags,
+        flags_extended: entry.flags_extended,
+        path: entry.path,
+        ..crate::native_write::index_txn::stat_entry(&metadata)
     };
     index.add(&updated).is_ok()
 }

@@ -23,10 +23,12 @@ fn repository(sandbox: &Sandbox, name: &str) -> PathBuf {
             ("src/settings/Parser.cs", "class Parser\n{\n    string[] Lines(string t) => t.Split('\\n');\n}\n"),
         ],
     );
+    // The change also changes the file's size: the fixture's stash is libgit2's, which took a same-size change made in
+    // the second of the commit for no change at all and left a stash without files (about one run in four).
     sandbox.write(
         &main,
         "src/settings/Parser.cs",
-        "class Parser\n{\n    string[] Lines(string t) => t.Split(\"\\n\");\n}\n",
+        "class Parser\n{\n    string[] Lines(string t) => t.Split(\"\\r\\n\");\n}\n",
     );
     run(&main, &["stash", "push", "--quiet", "-m", "Try a faster parser for the settings file"]);
     sandbox.write(&main, "README.md", "# Orchard\n\nWork in progress.\n");

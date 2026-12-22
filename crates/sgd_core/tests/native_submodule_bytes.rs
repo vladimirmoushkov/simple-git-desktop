@@ -6,7 +6,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::{Cancel, Git};
+use sgd_core::Cancel;
 use std::path::{Path, PathBuf};
 use support::*;
 
@@ -96,6 +96,7 @@ fn registering_a_submodule_that_is_not_updated_keeps_the_address_that_is_set() {
 #[cfg(target_os = "linux")]
 mod paths {
     use super::*;
+    use sgd_core::Git;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 

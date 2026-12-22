@@ -9,8 +9,8 @@
 //!   it and sees a live owner at once): its process id and the process's start time (an id that is reused by another
 //!   process has another start time), and a random nonce;
 //! - when the switch has made `HEAD.lock` it writes the nonce into it and records the lock file's identity (the volume
-//!   and file index on Windows, the device and inode elsewhere); the same for `index.lock` (identity only: that file's
-//!   content is the index);
+//!   and file index on Windows; the device, inode and time of creation elsewhere); the same for `index.lock`
+//!   (identity only: that file's content is the index);
 //! - a later switch removes a lock only when the owner is gone (its id is not running, or runs with another start time)
 //!   and the lock has the recorded identity (and, for `HEAD.lock`, the nonce). Anything it cannot prove stays, and the
 //!   error names the locks.
@@ -78,8 +78,9 @@ pub fn process_start(_pid: u32) -> Option<u64> {
 }
 
 /// What names the file at `path` for as long as it exists: the volume serial number and the 128-bit file id (Windows:
-/// `FILE_ID_INFO`, which ReFS needs as well as NTFS), the device and the inode (elsewhere). A file made under the name
-/// of a deleted one has another.
+/// `FILE_ID_INFO`, which ReFS needs as well as NTFS), the device, the inode and the time the file was made (elsewhere:
+/// ext4 and XFS give the inode of a deleted file to the next new one at once, so the inode alone names a stranger's
+/// lock too). A file made under the name of a deleted one has another.
 #[doc(hidden)]
 #[cfg(windows)]
 pub fn file_identity(path: &Path) -> Option<String> {
@@ -131,7 +132,13 @@ pub fn file_identity(path: &Path) -> Option<String> {
 pub fn file_identity(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    Some(format!("{:x}:{:x}", meta.dev(), meta.ino()))
+    let mut identity = format!("{:x}:{:x}", meta.dev(), meta.ino());
+    // Where the system keeps no such time (tmpfs on older Linux kernels, which does not give an inode out again), the
+    // device and the inode are all there is.
+    if let Some(made) = meta.created().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()) {
+        identity.push_str(&format!(":{:x}", made.as_nanos()));
+    }
+    Some(identity)
 }
 
 /// The name of this computer.

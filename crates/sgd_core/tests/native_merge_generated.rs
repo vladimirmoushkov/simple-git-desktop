@@ -11,7 +11,7 @@
 //! `SGD_GEN_PROFILE=gentle` makes smaller histories (one or two commits of one or two changes per side), closer to
 //! what a person merges. `SGD_GEN_PROFILE=onesided` gives each side folders of its own (`p/`, `q/`) and makes most of its
 //! changes there, with similar files, moves in and out of them and small rename limits: the folders the merge takes by
-//! their id. The seed is printed and set with `SGD_GEN_SEED`; `SGD_GEN_ROUNDS` sets the number of rounds, `SGD_GEN_THREADS` the
+//! their id. `SGD_GEN_PROFILE=attributes` puts merge attributes in the working folder. The seed is printed and set with `SGD_GEN_SEED`; `SGD_GEN_ROUNDS` sets the number of rounds, `SGD_GEN_THREADS` the
 //! threads, `SGD_GEN_ONLY=<round>` runs one round again with its description. `SGD_GEN_EXPECT_FAILURES=1` makes the
 //! test pass when it finds violations.
 //!
@@ -635,6 +635,18 @@ fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>
         }
     }
 
+    if profile == "attributes" {
+        // the working folder's own rules, which Git's merge reads whether they are committed or not
+        let mut rules = String::from("[attr]mine -merge\n");
+        for _ in 0..1 + rng.below(3) {
+            let path = *rng.pick(&["*", "*.txt", "a.txt", "d/*", "/b.txt", "e/"]);
+            let rule =
+                *rng.pick(&["merge", "-merge", "!merge", "binary", "mine", "merge=text", "merge=union", "merge=union"]);
+            rules.push_str(&format!("{path} {rule}\n"));
+        }
+        std::fs::write(dir.join(".gitattributes"), &rules).unwrap();
+        description.push(format!("working folder .gitattributes {rules:?}"));
+    }
     let oracle = run_oracle(&dir, &ours, &theirs);
     let repo = git2::Repository::open(&dir).unwrap();
     let engine = compute(&repo, git2::Oid::from_str(&ours).unwrap(), git2::Oid::from_str(&theirs).unwrap());
@@ -1134,6 +1146,12 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
 #[test]
 fn a_merge_with_folders_of_one_side_equals_git_merge_tree_or_is_refused_by_name() {
     compare_generated("onesided");
+}
+
+/// The same with merge attributes in the working folder.
+#[test]
+fn a_merge_with_merge_attributes_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated("attributes");
 }
 
 fn compare_generated(profile: &str) {

@@ -22,12 +22,13 @@
 
 ### Fixed
 
+- Merge and cherry-pick with the built-in engine: a file with `-merge` or `binary` in an attributes file, committed or not, keeps your side unchanged and is in conflict, as with Git, and so does a binary file. Its text was merged, or got conflict markers, when the rule was not committed or was `binary`; the other cases were refused.
 - The worktree list notices that the folder of a linked worktree is gone when its path is not UTF-8.
 - Taking a side of a conflicted file works while another conflicted file has a name that is not UTF-8.
 - Concluding a cherry-pick whose state file cannot be read stops by the file's name. The commit was made with you as its author.
 - A commit message with letters that are not UTF-8, kept by Git or left by a hook, is recorded as Git records it (the letters taken for Latin-1), and a picked commit in ISO-8859-1 or windows-1252 is converted. Such letters became replacement characters.
 - Aborting a cherry-pick whose `sequencer/abort-safety` cannot be read stops with Git's message and keeps the sequence. It ended the sequence and left the branch where it was.
-- A merge, cherry-pick or stash apply sees a merge attribute (`merge`, `-merge`, `conflict-marker-size`) in the user's and the system's attributes file, and in a file with letters that are not UTF-8, and is refused by name. It was merged as if the attribute were not there.
+- A merge, cherry-pick or stash apply sees a merge attribute (`merge`, `-merge`, `conflict-marker-size`) in the user's and the system's attributes file, and in a file with letters that are not UTF-8: it is followed, or refused by name (`conflict-marker-size`). It was merged as if the attribute were not there.
 - A conflict in a file whose name is not UTF-8 leaves the index as Git leaves it.
 - A commit or stash with an author or committer name that is not UTF-8 text (`author.name`, `GIT_AUTHOR_NAME` and the like) is refused by the setting's name. Another name was recorded instead.
 - Deleting, renaming, switching to or fetching into a branch that a rebase (`--update-refs` included) or a bisect is working on, in any worktree, is refused exactly where Git refuses it.

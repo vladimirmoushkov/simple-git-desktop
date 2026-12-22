@@ -8,7 +8,7 @@
 //! is kept.
 //!
 //! What is not reproduced is refused by name: a `reference-transaction` hook (Git announces `ORIG_HEAD`, `MERGE_HEAD`,
-//! `AUTO_MERGE` to it too), a binary file or a link that conflicts, and the conflicts of a merge whose renames were
+//! `AUTO_MERGE` to it too), a link that conflicts, and the conflicts of a merge whose renames were
 //! lifted (the messages of those are not worded here).
 
 use super::checkout_guards::{self, Change};
@@ -125,19 +125,41 @@ pub(super) fn worked_tree(
         }
         let find = |stage: u16| stages.iter().find(|e| e.stage == stage);
         let (base, ours, theirs) = (find(1), find(2), find(3));
-        let binary = |entry: &MergedEntry| repo.find_blob(entry.id).map(|b| b.content().contains(&0)).unwrap_or(true);
+        // Git takes a file with a NUL in its first 8,000 bytes as binary (xdiff-interface.c, `buffer_is_binary`)
+        let nul = |entry: &MergedEntry| {
+            repo.find_blob(entry.id).ok().map(|blob| blob.content().iter().position(|byte| *byte == 0))
+        };
+        let binary = |entry: &MergedEntry| nul(entry).is_none_or(|at| at.is_some_and(|at| at < 8000));
+        let late_nul = |entry: &MergedEntry| nul(entry).flatten().is_some_and(|at| at >= 8000);
         let is_link = |entry: &MergedEntry| entry.mode & 0o170000 == 0o120000;
         let text = match (base, ours, theirs) {
             (_, Some(o), Some(t)) => {
-                if binary(o) || binary(t) || base.is_some_and(binary) {
-                    return Err(refuse(format!("{name} is a binary file that conflicts")));
-                }
                 if is_link(o) || is_link(t) || o.mode != t.mode {
                     return Err(refuse(format!("{name} is a link or changed its mode, and it conflicts")));
                 }
                 // the name goes to the report and the state files as text
                 if std::str::from_utf8(&first.path).is_err() {
                     return Err(refuse(format!("the conflict at {name} cannot be written")));
+                }
+                let content = if base.is_some() { "content" } else { "add/add" };
+                let conflict = format!("CONFLICT ({content}): Merge conflict in {name}");
+                // a file Git does not merge by content: our side stays as it is, and the three versions are staged
+                let not_merged = super::merge_compute::is_not_merged(repo, &first.path)?.map_err(|why| {
+                    refuse(format!("{name} conflicts, and how it is to be merged is not known: {why}"))
+                })?;
+                if not_merged || binary(o) || binary(t) || base.is_some_and(binary) {
+                    let warning =
+                        format!("warning: Cannot merge binary files: {name} ({} vs. {})", labels.ours, labels.theirs);
+                    // (Git says it before the file's `Auto-merging` line)
+                    let at = report.iter().position(|(path, _)| *path == first.path).unwrap_or(report.len());
+                    report.insert(at, (first.path.clone(), warning));
+                    entries.push((first.path.clone(), o.mode, o.id));
+                    conflicted.push(name);
+                    report.push((first.path.clone(), conflict));
+                    continue;
+                }
+                if late_nul(o) || late_nul(t) || base.is_some_and(late_nul) {
+                    return Err(refuse(format!("{name} has binary content far into a text, and it conflicts")));
                 }
                 if !marker_size_asked {
                     marker_size_asked = true;
@@ -160,11 +182,7 @@ pub(super) fn worked_tree(
                 .ok_or_else(|| refuse(format!("the conflict at {name} cannot be written")))?;
                 let blob = repo.blob(&rendered).map_err(|e| super::fatal(&e))?;
                 entries.push((first.path.clone(), o.mode, blob));
-                if base.is_some() {
-                    format!("CONFLICT (content): Merge conflict in {name}")
-                } else {
-                    format!("CONFLICT (add/add): Merge conflict in {name}")
-                }
+                conflict
             }
             (Some(_), Some(o), None) => {
                 entries.push((first.path.clone(), o.mode, o.id));

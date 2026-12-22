@@ -18,8 +18,10 @@
 //! - `settings`: a setting that changes how Git merges and is not reproduced: `merge.renormalize`,
 //!   `merge.directoryRenames`, `merge.renames` or `diff.renames` other than a boolean (a false value switches rename
 //!   detection off, as in Git 2.56), `merge.renameLimit`, `diff.renameLimit`.
-//! - `attributes`: a `merge` attribute anywhere (a merge driver, `union` and `-merge`), when a file has to be merged by
-//!   content (changed on both sides, or moved and met by a change).
+//! - `attributes`: a file that has to be merged by content (changed on both sides, or moved and met by a change) has a
+//!   `merge` attribute that is not followed here. `merge`, `-merge` (the macro `binary` too), `text`, `binary` and `union`
+//!   are followed where Git reads them, for a file that kept its name. Not followed: with `merge.renormalize`, with several
+//!   merge bases (any such attribute in the trees then), for a moved file, and where libgit2 reads the files otherwise.
 //! - `merge driver`: a file has to be merged by content and a merge driver of the user's own (`merge.<name>.*`) is set
 //!   for it, by `merge.default` or a `merge` attribute the working folder or the index holds: Git runs that program,
 //!   libgit2 would merge the file as text without a word. A name nothing defines is Git's text merge, as here.
@@ -38,6 +40,7 @@
 //!   of one (with one merge base; with several, any two such paths). A clash between paths neither side touched is
 //!   merged, as Git merges it.
 
+use crate::native_patch::attributes::{Attributes, NoIndex, Setting};
 use anyhow::Result;
 use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeFileOptions, MergeOptions, Oid, Repository, Tree};
 use std::collections::{BTreeMap, BTreeSet};
@@ -457,6 +460,9 @@ pub(super) fn marker_size_attribute(repo: &Repository, computed: &Computed) -> O
     };
     let ours = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
     let trees: Vec<&Tree<'_>> = ours.iter().collect();
+    if let Some(path) = first_with_attribute(repo, &computed.conflicts, "conflict-marker-size") {
+        return Some(format!("an attributes file (for {})", path_text(path)));
+    }
     scan_attributes(repo, &trees, mentions).or_else(|| {
         let mut files =
             computed.entries.iter().filter(|e| e.path.split(|b| *b == b'/').next_back() == Some(b".gitattributes"));
@@ -497,6 +503,145 @@ fn refuse_merge_attributes(
     }
     let Some(what) = scan_attributes(repo, trees, mentions_merge) else { return Ok(()) };
     refuse("attributes", format!("{what} sets a merge attribute"))
+}
+
+/// The first of `paths` that has the attribute `name` where it is asked for as Git asks when it merges a file: in the
+/// working folder's `.gitattributes` too, committed or not, and by a macro (`binary` is `-merge`). One that cannot be
+/// asked for counts.
+fn first_with_attribute<'p>(
+    repo: &Repository,
+    paths: impl IntoIterator<Item = &'p Vec<u8>>,
+    name: &str,
+) -> Option<&'p Vec<u8>> {
+    paths.into_iter().find(|path| {
+        let Some(path) = crate::paths::from_bytes(path) else { return true };
+        !matches!(repo.get_attr_bytes(&path, name, git2::AttrCheckFlags::FILE_THEN_INDEX), Ok(None))
+    })
+}
+
+/// The `merge` attribute of a file to be merged by content, as Git's merge reads it: from the working folder's
+/// `.gitattributes` (never the index's, which its merge has none of), `info/attributes`, the person's and the system's
+/// file. libgit2, whose merge asks for itself, must read the same; where it does not, that is the reason given.
+struct MergeAttributes<'r> {
+    repo: &'r Repository,
+    /// `None`: a repository with no working folder.
+    reader: Option<std::result::Result<Attributes, String>>,
+}
+
+impl MergeAttributes<'_> {
+    fn new(repo: &Repository) -> MergeAttributes<'_> {
+        let reader = repo.workdir().map(|_| {
+            let files = crate::config_context::active_attribute_files();
+            let file = |own: bool| files.iter().find(|(_, of)| *of == own).map(|(file, _)| file.clone());
+            let config = repo.config().map_err(|error| error.message().to_string())?;
+            Attributes::for_repository(repo, &config, file(false), file(true))
+                .map_err(|decline| decline.reason().to_string())
+        });
+        MergeAttributes { repo, reader }
+    }
+
+    fn of(&self, path: &[u8]) -> std::result::Result<Setting, String> {
+        let theirs = {
+            let Some(path) = crate::paths::from_bytes(path) else { return Err("its name is not text".to_string()) };
+            let value = self
+                .repo
+                .get_attr_bytes(&path, "merge", git2::AttrCheckFlags::FILE_THEN_INDEX)
+                .map_err(|error| error.message().to_string())?;
+            match git2::AttrValue::always_bytes(value) {
+                git2::AttrValue::True => Setting::Set,
+                git2::AttrValue::False => Setting::Unset,
+                git2::AttrValue::Unspecified => Setting::Unspecified,
+                git2::AttrValue::String(name) => Setting::Value(name.to_string()),
+                git2::AttrValue::Bytes(name) => match std::str::from_utf8(name) {
+                    Ok(name) => Setting::Value(name.to_string()),
+                    Err(_) => return Err("its merge attribute is not text".to_string()),
+                },
+            }
+        };
+        let ours = match (&self.reader, std::str::from_utf8(path)) {
+            (Some(Ok(reader)), Ok(path)) => {
+                reader.resolve(path, &NoIndex).map_err(|decline| decline.reason().to_string())?.get("merge")
+            }
+            (Some(Err(reason)), _) => return Err(reason.clone()),
+            // the reader takes names that are text only
+            _ if theirs == Setting::Unspecified => Setting::Unspecified,
+            _ => return Err("its merge attribute cannot be read as Git reads it".to_string()),
+        };
+        if ours != theirs {
+            return Err(
+                "an attributes file is read in another way by Git (the index has one that the working folder has \
+                        not, or a link)"
+                    .to_string(),
+            );
+        }
+        Ok(ours)
+    }
+}
+
+/// How Git merges the content of a file, apart from a driver of the person's own ([`Drivers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltIn {
+    Text,
+    /// It does not: our side stays in the working folder and the file is in conflict.
+    Binary,
+    Union,
+}
+
+impl BuiltIn {
+    /// merge-ll.c, `find_ll_merge_driver`.
+    fn of(setting: &Setting, default: Option<&[u8]>) -> BuiltIn {
+        let name = match setting {
+            Setting::Set => return BuiltIn::Text,
+            Setting::Unset => return BuiltIn::Binary,
+            Setting::Unspecified => default.unwrap_or(b"text"),
+            Setting::Value(name) => name.as_bytes(),
+        };
+        match name {
+            b"binary" => BuiltIn::Binary,
+            b"union" => BuiltIn::Union,
+            // a name nothing defines is the text merge too
+            _ => BuiltIn::Text,
+        }
+    }
+}
+
+/// Whether Git leaves our side of the conflicted file at `path` as it is, without markers: a merge attribute (or
+/// `merge.default`) says it is not merged by content. The inner error is why that cannot be told.
+pub(super) fn is_not_merged(repo: &Repository, path: &[u8]) -> Result<std::result::Result<bool, String>> {
+    let drivers = Drivers::read(repo)?;
+    Ok(MergeAttributes::new(repo)
+        .of(path)
+        .map(|setting| BuiltIn::of(&setting, drivers.default.as_deref()) == BuiltIn::Binary))
+}
+
+/// Refuses for the files of `paths`, which have to be merged by content, whose merge attribute is not followed here: the
+/// built-in drivers are, for a file that kept its name (`at_their_name`) in a merge of one base without
+/// `merge.renormalize` (Git then reads the merged `.gitattributes`).
+fn refuse_attribute_of(
+    repo: &Repository,
+    drivers: &Drivers,
+    paths: &BTreeSet<Vec<u8>>,
+    at_their_name: &BTreeSet<Vec<u8>>,
+    renormalize: bool,
+) -> std::result::Result<(), Refusal> {
+    let attributes = MergeAttributes::new(repo);
+    for path in paths {
+        let setting = match attributes.of(path) {
+            Ok(setting) => setting,
+            Err(why) => return refuse("attributes", format!("how '{}' is to be merged: {why}", path_text(path))),
+        };
+        let followed = match BuiltIn::of(&setting, drivers.default.as_deref()) {
+            BuiltIn::Text => !renormalize || setting == Setting::Unspecified,
+            BuiltIn::Binary | BuiltIn::Union => !renormalize && at_their_name.contains(path),
+        };
+        if !followed {
+            return refuse(
+                "attributes",
+                format!("a merge attribute or merge.default is set for '{}'", path_text(path)),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether some file has to be merged by content: changed (or added) on both sides, or moved on one side and touched
@@ -1034,6 +1179,13 @@ impl FromChanges<'_> {
             }
             let stage = |stage: u16, (mode, id): (u32, Oid)| MergedEntry { path: path.clone(), stage, mode, id };
             match (eb, eo, et) {
+                // the content is one side's (the other changed only the mode): no file to merge, whatever its attributes say
+                (Some(eb), Some(eo), Some(et)) if eo.1 == et.1 || eo.1 == eb.1 || et.1 == eb.1 => {
+                    let id = if eo.1 == eb.1 { et.1 } else { eo.1 };
+                    // (of the two modes there are, a side that has not the base's changed it)
+                    let mode = if eo.0 == eb.0 { et.0 } else { eo.0 };
+                    out.push(stage(0, (mode, id)));
+                }
                 (Some(eb), Some(eo), Some(et)) => {
                     if !merged_as_text(self.repo, &path) {
                         return Ok(Err("a file a merge driver may be set for"));
@@ -1881,13 +2033,17 @@ fn compute_reading(
     let base_tree = base_commit.tree()?;
     if bases.len() > 1 {
         // before libgit2 merges anything: it reads `merge.default` without a value as an address of nothing
-        if !drivers.none() {
-            let paths = may_be_merged_by_content(repo, &bases, [&our_tree, &their_tree])?;
-            if let Err(refusal) = drivers.refuse(repo, &paths)?
-                && !skip.contains(&refusal.reason)
-            {
-                return Ok(Some(Err(refusal)));
-            }
+        let paths = may_be_merged_by_content(repo, &bases, [&our_tree, &their_tree])?;
+        if !drivers.none()
+            && let Err(refusal) = drivers.refuse(repo, &paths)?
+            && !skip.contains(&refusal.reason)
+        {
+            return Ok(Some(Err(refusal)));
+        }
+        if let Err(refusal) = refuse_attribute_of(repo, &drivers, &paths, &BTreeSet::new(), settings.renormalize)
+            && !skip.contains(&refusal.reason)
+        {
+            return Ok(Some(Err(refusal)));
         }
         // the bases are merged into one virtual base first: when that conflicts, Git and libgit2 each pick their own text
         let mut merged = repo.find_commit(bases[0])?;
@@ -1907,6 +2063,8 @@ fn compute_reading(
     // libgit2 reads the files of a rename search even when no path was added and removed on the same side (the cost
     // grows with the files changed); with nothing to pair there are no renames to find
     let mut detect_renames = settings.renames;
+    // the files whose content one side changed and whose mode the other did, with an attribute that forbids to merge them
+    let mut mode_only: Option<Vec<u8>> = None;
     // the two sides of one merge base, kept for the merge built from them
     let mut single: Option<(Side, Side)> = None;
     let mut all: Vec<Tree<'_>> = vec![base_tree.clone(), our_tree.clone(), their_tree.clone()];
@@ -1960,13 +2118,33 @@ fn compute_reading(
         auto_merged = edited_on_both_sides(&mine, &theirs_side).into_iter().collect();
         let pairable = |side: &Side| !side.added.is_empty() && !side.deleted.is_empty();
         detect_renames = settings.renames && (pairable(&mine) || pairable(&theirs_side));
-        if let Err(refusal) = refuse_merge_attributes(repo, &refs, Some((&mine, &theirs_side)))
+        // (without `merge.renormalize` Git reads none of the trees' attributes: each file is asked for below)
+        if settings.renormalize
+            && let Err(refusal) = refuse_merge_attributes(repo, &refs, Some((&mine, &theirs_side)))
             && !skip.contains(&refusal.reason)
         {
             return Ok(Some(Err(refusal)));
         }
+        let by_content = merged_by_content(&mine, &theirs_side);
         if !drivers.none()
-            && let Err(refusal) = drivers.refuse(repo, &merged_by_content(&mine, &theirs_side))?
+            && let Err(refusal) = drivers.refuse(repo, &by_content)?
+            && !skip.contains(&refusal.reason)
+        {
+            return Ok(Some(Err(refusal)));
+        }
+        let at_their_name = edited_on_both_sides(&mine, &theirs_side);
+        let attributes = MergeAttributes::new(repo);
+        mode_only = mine
+            .modified
+            .keys()
+            .filter(|path| theirs_side.modified.contains_key(*path) && !at_their_name.contains(*path))
+            .find(|path| {
+                !attributes
+                    .of(path)
+                    .is_ok_and(|setting| BuiltIn::of(&setting, drivers.default.as_deref()) != BuiltIn::Binary)
+            })
+            .cloned();
+        if let Err(refusal) = refuse_attribute_of(repo, &drivers, &by_content, &at_their_name, settings.renormalize)
             && !skip.contains(&refusal.reason)
         {
             return Ok(Some(Err(refusal)));
@@ -2062,6 +2240,15 @@ fn compute_reading(
         && !(mine.whole.is_empty() && theirs_side.whole.is_empty())
     {
         return Ok(None);
+    }
+    // (libgit2 asks the attribute for such a file too, and makes a conflict of it)
+    if let Some(path) = mode_only
+        && !skip.contains(&"mode change")
+    {
+        return Ok(Some(refuse(
+            "mode change",
+            format!("the mode of '{}' changed on one side, and it is not to be merged by content", path_text(&path)),
+        )));
     }
     let mut options = settings.algorithm.merge_options();
     options.find_renames(detect_renames).rename_threshold(50);

@@ -443,9 +443,10 @@ fn a_mode_change_that_meets_a_move_is_refused() {
     }
 }
 
-/// A merge attribute only matters for a file that both sides changed.
+/// A merge attribute only matters for a file that both sides changed, and only the rule for that file: a rule for others in
+/// the same `.gitattributes` refuses nothing. (`native_merge_attributes.rs` has the rules that are followed.)
 #[test]
-fn a_merge_attribute_refuses_only_when_a_file_must_be_merged_by_content() {
+fn a_merge_attribute_for_other_files_refuses_nothing() {
     let edited = LINES.replace("zeta six", "zeta SIX");
     let other = LINES.replace("alpha one", "alpha ONE");
     let base = [("a.txt", LINES), ("b.txt", "bee\n"), (".gitattributes", "*.dat merge=union\n")];
@@ -453,10 +454,10 @@ fn a_merge_attribute_refuses_only_when_a_file_must_be_merged_by_content() {
     let (_s, dir, o, t) =
         history("attr_apart", &base, &[("a.txt", Some(edited.as_str()))], &[("b.txt", Some("bee 2\n"))]);
     assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
-    // the same file edited on both sides: the attribute may choose the driver
+    // the same file edited on both sides, a rule for other files
     let (_s, dir, o, t) =
         history("attr_same", &base, &[("a.txt", Some(edited.as_str()))], &[("a.txt", Some(other.as_str()))]);
-    assert_eq!(answer(&dir, &o, &t), Err("attributes".to_string()));
+    assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
 }
 
 /// A rename that is close to the threshold, an edit on the other side, is refused (the two measures may differ there).

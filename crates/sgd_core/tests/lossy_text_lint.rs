@@ -456,6 +456,7 @@ const SETTINGS: &[Place] = &[
     ("native_write/index_txn.rs", "read", 1, KEYWORD),
     ("native_write/index_txn.rs", "stat_settings", 2, KEYWORD),
     ("native_write/integrate.rs", "merge_branch_run", 1, KEYWORD),
+    ("native_write/merge_compute.rs", "compute_reading", 1, KEYWORD),
     ("native_write/merge_compute.rs", "config_flag", 1, KEYWORD),
     ("native_write/merge_compute.rs", "configured", 1, OWN),
     ("native_write/merge_compute.rs", "merged_as_text", 1, PRESENCE),

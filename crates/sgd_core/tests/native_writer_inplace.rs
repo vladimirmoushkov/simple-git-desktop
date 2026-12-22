@@ -8,7 +8,6 @@ mod support;
 
 use sgd_core::Cancel;
 use sgd_core::native_write::{switch_branch, switch_branch_with_notices};
-use std::path::Path;
 use support::*;
 
 fn repository(sb: &Sandbox, name: &str) -> std::path::PathBuf {

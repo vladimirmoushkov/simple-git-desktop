@@ -27,6 +27,10 @@ struct Watch {
     _watcher: Mutex<RecommendedWatcher>,
 }
 
+/// No drain yet (FSEvents needs a cookie file, inotify is not recursive): the status reads in full (design note
+/// `speedup-native`, 3.4).
+impl sgd_workspace::platform::Watching for Watch {}
+
 /// Watches `folder` and everything below it (C#: `FileSystemFileWatcher.Watch`).
 pub fn watch(folder: &Path, changed: ChangedCallback) -> anyhow::Result<WatchHandle> {
     let spelled = folder.to_path_buf();

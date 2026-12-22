@@ -30,6 +30,7 @@ mod mutation;
 mod native;
 mod native_conflict_side;
 mod native_ignore;
+mod native_incremental;
 mod native_lfs;
 mod native_open;
 mod native_patch;
@@ -112,6 +113,7 @@ pub use native::{ReadOptions, ReadRoute};
 pub fn commit_graph_uses_for_tests() -> usize {
     commit_graph::USES.load(std::sync::atomic::Ordering::Relaxed)
 }
+pub use native_incremental::WatchJournal;
 pub use native_ignore::IgnoreAnswer;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,

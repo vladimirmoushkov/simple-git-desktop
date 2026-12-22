@@ -417,3 +417,42 @@ fn the_trust_section_lists_approvals_and_trusted_certificates_and_a_removal_wait
         "nothing is removed before Save"
     );
 }
+
+/// Under the built-in engine Repository settings offers "Refresh from file changes" (ticked until turned off) in place
+/// of Speed up Git, and, while Git's own file monitor is on in the repository, a line saying so with Turn off. A screen
+/// reader hears the box, its hint and the button; after Turn off the line is gone (design note `speedup-native`, 4).
+#[sgd_selfcheck_macros::view_test]
+fn repository_settings_offer_refresh_from_file_changes_and_turn_off_for_git_s_own_monitor(cx: &mut TestAppContext) {
+    use crate::controls::a11y::testing::A11yTree;
+    use crate::views::test_support::{Sandbox, ViewHarness, common::run as git};
+    use gpui::Role;
+    use sgd_workspace::commands::repository_commands;
+    use sgd_workspace::settings::RepositorySettingsDialog;
+
+    let sandbox = Sandbox::new("view_refresh_setting");
+    let checkout = sandbox.repository("orchard", &[("tree.txt", "pear\n")]);
+    git(&checkout, &["config", "core.fsmonitor", "true"]);
+    let mut view = ViewHarness::open(cx, &checkout);
+    assert!(view.command(repository_commands::REPOSITORY_SETTINGS));
+    view.settle();
+    let service = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    let dialog = service
+        .read_with(&view.cx, |service, _| service.current().and_then(AnyDialog::downcast::<RepositorySettingsDialog>))
+        .expect("Repository settings is open");
+    view.draw();
+    let tree = A11yTree::of(&mut view.cx);
+    let refresh = tree.expect(Role::CheckBox, "Refresh from file changes");
+    assert_eq!(refresh.toggled.as_deref(), Some("True"), "{}", tree.outline());
+    assert!(tree.nodes().iter().all(|node| node.name() != "Speed up Git"), "{}", tree.outline());
+    tree.expect(Role::Label, sgd_workspace::settings::REFRESH_HINT);
+    tree.expect(Role::Label, "Git's own file monitor is on for this repository.");
+    tree.expect(Role::Button, "Turn off");
+    assert!(tree.unnamed_controls().is_empty(), "unnamed controls in\n{}", tree.outline());
+    dialog.update(&mut view.cx, |dialog, cx| dialog.turn_off_git_speed_ups(cx));
+    view.settle();
+    let tree = A11yTree::of(&mut view.cx);
+    assert!(tree.nodes().iter().all(|node| node.name() != "Turn off"), "{}", tree.outline());
+    assert!(!std::fs::read_to_string(checkout.join(".git").join("config")).unwrap().contains("fsmonitor"));
+    assert_eq!(view.git.cli_attempts(), Vec::<String>::new());
+    view.press("escape");
+}

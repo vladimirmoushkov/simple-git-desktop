@@ -612,7 +612,7 @@ pub(crate) fn add(
 ) -> Result<()> {
     cancel.check()?;
     let ctx = context(git, location, ADD)?;
-    let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo))?;
+    let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
     let mut hooks = hooks;
     let path_text = path.to_string_lossy().into_owned();
     let full_branch = format!("refs/heads/{branch}");
@@ -750,7 +750,8 @@ pub(crate) fn add(
     };
     // post-checkout, in the new folder, as Git runs it
     let _ = admin;
-    let mut hook_set = HookSet::locate(git, &Repository::open(&work).map_err(|e| crate::native_write::fatal(&e))?);
+    let mut hook_set =
+        HookSet::locate(git, &Repository::open(&work).map_err(|e| crate::native_write::fatal(&e))?, ADD)?;
     hook_set.omit_git_dir();
     let run = hook_set.run(
         "post-checkout",

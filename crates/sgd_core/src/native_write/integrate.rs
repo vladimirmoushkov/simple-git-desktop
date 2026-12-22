@@ -479,7 +479,7 @@ fn merge_branch_run(
         write_state_file(repo.path(), "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
         return Ok(Vec::new());
     }
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
     refuse_unreproduced_hooks(&mut hooks, OP)?;
     let config = repo.config()?;

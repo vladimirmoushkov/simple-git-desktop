@@ -170,7 +170,7 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
         return Err(unsupported_error(OP, reason.reason().to_string()));
     }
     if let Ok(repo) = git2::Repository::open(location.command_directory())
-        && HookSet::locate(git, &repo).is_active("reference-transaction")
+        && HookSet::locate(git, &repo, OP)?.is_active("reference-transaction")
     {
         return Err(unsupported_error(
             OP,

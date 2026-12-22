@@ -477,7 +477,8 @@ impl<'a> Engine<'a> {
         // A `reference-transaction` hook sees every reference the fetch writes, as Git runs it (a clone's engine is the
         // person's own new repository, which has none yet: no hook runs for it).
         let mut hooks = (!self.all_tags.get())
-            .then(|| HookSet::locate(self.git, &self.repo))
+            .then(|| HookSet::locate(self.git, &self.repo, "fetch"))
+            .transpose()?
             .filter(|hooks| hooks.is_active("reference-transaction"));
         if let Some(hooks) = hooks.as_mut() {
             hooks.ensure_runnable("fetch", &["reference-transaction"])?;
@@ -953,7 +954,7 @@ impl<'a> Engine<'a> {
             };
             check_local_push_target(&absolute)?;
         }
-        let mut hooks = HookSet::locate(self.git, &self.repo);
+        let mut hooks = HookSet::locate(self.git, &self.repo, "push")?;
         hooks.ensure_runnable("push", &["pre-push"])?;
         let hooks = RefCell::new(hooks);
         self.cancel.check()?;

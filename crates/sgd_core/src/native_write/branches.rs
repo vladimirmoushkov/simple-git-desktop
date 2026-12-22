@@ -349,7 +349,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     refuse_name_conflict(&repo, name)?;
     let head = HeadState::read(&repo)?;
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let Some(tip) = head.commit() else {
         return create_on_unborn_head(&repo, &mut hooks, &head, name, cancel);
@@ -476,7 +476,7 @@ pub fn delete_branch(
             ));
         }
     }
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     // the settings are read and `config.lock` taken before the branch goes: a config that cannot be edited stops the
     // delete with nothing changed, and nobody can change it between the two steps
@@ -562,7 +562,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
         ));
     }
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let message = format!("Branch: renamed {} to {}", branch_ref(old), branch_ref(new));
     let (old_ref_name, new_ref) = (branch_ref(old), branch_ref(new));
@@ -821,7 +821,7 @@ fn rename_unborn(
     if exists(repo, new) {
         return Err(git_error(format!("fatal: a branch named '{new}' already exists"), 128));
     }
-    let mut hooks = HookSet::locate(git, repo);
+    let mut hooks = HookSet::locate(git, repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let lock = HeadLock::take(repo, OP)?;
     lock.verify(head)?;
@@ -940,7 +940,7 @@ fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, ca
         return Ok(());
     };
     let who = committer(git, repo)?;
-    let mut hooks = HookSet::locate(git, repo);
+    let mut hooks = HookSet::locate(git, repo, OP)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let lock = HeadLock::take(repo, OP)?;
     lock.verify(head)?;
@@ -1010,7 +1010,7 @@ pub fn switch_branch_with_progress(
         }
     }
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let new_commit = repo.find_commit(target_id).map_err(|e| super::fatal(&e))?;
     let new_tree = new_commit.tree().map_err(|e| super::fatal(&e))?;
@@ -1334,7 +1334,7 @@ pub fn finish_interrupted_rename(
     let common = repo.commondir().to_path_buf();
     let tip = super::format_of(&repo)?.parse(&current.tip).map_err(|e| super::fatal(&e))?;
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let (old, new) = (current.old.as_str(), current.new.as_str());
     let message = format!("Branch: renamed {} to {}", branch_ref(old), branch_ref(new));

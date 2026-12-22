@@ -271,7 +271,7 @@ pub(crate) fn push(
     let author = identity::signature(git, Role::Author, &stash_ident(git, &config, Role::Author))?;
     let committer = identity::signature(git, Role::Committer, &stash_ident(git, &config, Role::Committer))?;
     drop(config);
-    if HookSet::locate(git, &repo).is_active("reference-transaction") {
+    if HookSet::locate(git, &repo, OP)?.is_active("reference-transaction") {
         return Err(unsupported_error(
             OP,
             "the reference-transaction hook is active, and Git would announce the stash to it; nothing was changed",

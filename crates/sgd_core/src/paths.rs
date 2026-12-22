@@ -14,3 +14,16 @@ pub(crate) fn full_path(path: impl AsRef<Path>) -> PathBuf {
         absolute
     }
 }
+
+/// A path as Git holds it (bytes). `None` on Windows for one that is not UTF-8: no file there has such a name.
+pub(crate) fn from_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+}

@@ -535,7 +535,7 @@ pub(crate) fn read_sequencer_files(git_directory: &Path) -> Option<SequencerFile
             options.insert(line[..separator].trim().to_lowercase(), line[separator + 1..].trim().to_string());
         }
     }
-    let head = if todo_text.is_none() { None } else { first_line(sequencer.join("head")) };
+    let head = if todo_text.is_none() { None } else { first_line(read_text(sequencer.join("head"))) };
     Some(SequencerFiles { pick_head, todo, head, options, message: read_text(git_directory.join("MERGE_MSG")) })
 }
 

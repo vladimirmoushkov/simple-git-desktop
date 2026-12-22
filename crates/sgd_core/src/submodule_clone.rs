@@ -397,8 +397,9 @@ impl Git {
                 .set_str("core.worktree", &relative_path(&folder, &gitdir))
                 .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             cancel.check()?;
-            let repo =
-                Repository::open(&folder).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            let repo = crate::other_repository::open(&folder).map_err(|error| {
+                error.into_error("update submodules", &format!("the repository of '{}'", folder.display()))
+            })?;
             if let Some(recorded) = place.recorded {
                 if repo.find_commit(recorded).is_err() {
                     self.fetch_into_submodule(&folder, progress, cancel)?;
@@ -493,7 +494,9 @@ impl Git {
         if !index.is_file() {
             return Ok(());
         }
-        let repo = Repository::open(gitdir).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        let repo = crate::other_repository::open(gitdir).map_err(|error| {
+            error.into_error("update submodules", &format!("the repository of '{}'", gitdir.display()))
+        })?;
         let staged = (|| -> std::result::Result<bool, git2::Error> {
             let tree = match repo.head() {
                 Ok(head) => Some(head.peel_to_tree()?),

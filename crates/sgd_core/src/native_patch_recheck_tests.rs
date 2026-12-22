@@ -677,7 +677,7 @@ fn a_multi_pack_index_that_changes_the_length_refuses_an_export() {
     // Between 8,192 and 16,383 objects the length is 7; counted twice it is 8.
     let repo = repository_with_multi_pack_index("midx-doubling", 8400);
     let cache = crate::patchformat::AbbreviationCache::default();
-    let (info, doubling) = cache.cached_with_doubling(&repo.root.join(".git"));
+    let (info, doubling) = cache.cached_with_doubling(&repo.root.join(".git"), crate::object_id::Format::Sha1);
     assert_eq!(info.expect("readable").0, 7);
     assert!(doubling, "counting the covered pack twice moves the length to 8");
     repo.write("f0.txt", b"changed\n");
@@ -700,7 +700,7 @@ fn a_multi_pack_index_that_changes_the_length_refuses_an_export() {
 fn a_small_multi_pack_index_does_not() {
     let repo = repository_with_multi_pack_index("midx-small", 300);
     let cache = crate::patchformat::AbbreviationCache::default();
-    let (info, doubling) = cache.cached_with_doubling(&repo.root.join(".git"));
+    let (info, doubling) = cache.cached_with_doubling(&repo.root.join(".git"), crate::object_id::Format::Sha1);
     assert_eq!(info.expect("readable").0, 7);
     assert!(!doubling);
 }

@@ -137,10 +137,10 @@ fn length_of_an_id(code: &str) -> Option<String> {
         if let Some((from, to)) = inside.split_once("..") {
             // the bounds of a slice; a pattern or a loop over numbers has no bracket straight around it
             let before = code[..at].trim_end_matches('(');
-            if is_index || before.ends_with(".get") {
-                if let Some(number) = number_at(from).or_else(|| number_at(to.trim_start_matches('='))) {
-                    return Some(format!("a slice at {number}"));
-                }
+            if (is_index || before.ends_with(".get"))
+                && let Some(number) = number_at(from).or_else(|| number_at(to.trim_start_matches('=')))
+            {
+                return Some(format!("a slice at {number}"));
             }
         } else if is_index && number_at(inside).is_some_and(|number| number == inside) {
             return Some(format!("an index at {inside}"));

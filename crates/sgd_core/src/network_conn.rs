@@ -913,17 +913,22 @@ impl<'a> Link<'a> {
         if self.cancel.is_cancelled() {
             return anyhow::Error::new(Cancelled);
         }
+        // The code decides. Where libgit2 has none, its own words do, and only as a whole message or at its start: the rest
+        // of a message can be an address, a redirect's target or what a server said, and any of them may hold "401".
         let message = error.message().to_string();
-        let lower = message.to_ascii_lowercase();
-        // libgit2 gives a code for a timeout of its own sockets and of WinHTTP (patched, see third_party); the words are
-        // for the transports that only say so in their message (libssh2).
-        if (error.raw_code() == GIT_TIMEOUT
-            || ((lower.contains("timed out") || lower.contains("timeout")) && self.is_ssh()))
-            && !self.cancel.is_cancelled()
-        {
+        let ssh = libssh2_words(&error);
+        let net = error.class() == git2::ErrorClass::Net;
+        // libgit2 gives a code for a timeout of its own sockets and of WinHTTP (patched, see third_party), but not when it
+        // connects, nor for libssh2's
+        let words_of_a_timeout =
+            ssh.as_ref().is_some_and(|(_, said)| said.contains("timed out") || said.contains("timeout"))
+                || (net
+                    && (message.ends_with(" socket: timed out") && message.starts_with("could not ")
+                        || message.starts_with("failed to connect to ") && message.ends_with(": Operation timed out")));
+        if error.raw_code() == GIT_TIMEOUT || (words_of_a_timeout && self.is_ssh()) {
             return TimedOut { host: self.host.clone(), port: self.port }.into();
         }
-        if let Some(redirect) = redirect_refused_in(&message) {
+        if net && let Some(redirect) = redirect_refused_in(&message) {
             if let Some(crate::network_policy::proxy::ProxyChoice::DirectWithoutRedirect(setting)) =
                 &self.settings.proxy
             {
@@ -939,7 +944,7 @@ impl<'a> Link<'a> {
             }
             return redirect.into();
         }
-        if let Some(part) = control_characters_in(&message) {
+        if net && let Some(part) = control_characters_in(&message) {
             return refused(
                 "remote URL",
                 format!(
@@ -951,10 +956,13 @@ impl<'a> Link<'a> {
             );
         }
         // A fetch or clone from a folder reads the trees it sends, so the refusal of a crafted tree comes from here too
-        if let Some(refusal) = crate::native_write::duplicate_entries(&error) {
+        if error.class() != git2::ErrorClass::Ssh
+            && let Some(refusal) = crate::native_write::duplicate_entries(&error)
+        {
             return git_error(refusal, 128);
         }
-        if lower.contains("wrong passphrase") || lower.contains("unable to extract public key") {
+        let ssh_says = |words: &str| ssh.as_ref().is_some_and(|(_, said)| said.contains(words));
+        if ssh_says("wrong passphrase") || ssh_says("unable to extract public key") {
             if let Some((path, true)) = self.state.last_key.borrow().clone() {
                 return NeedsPassphrase { key_path: path, rejected: true }.into();
             }
@@ -962,7 +970,7 @@ impl<'a> Link<'a> {
                 return NeedsPassphrase { key_path: path, rejected: false }.into();
             }
         }
-        if lower.contains("unable to exchange encryption keys") && self.is_ssh() {
+        if ssh_says("unable to exchange encryption keys") {
             let known = self.known_key_types();
             let detail = if known.is_empty() {
                 String::new()
@@ -979,13 +987,7 @@ impl<'a> Link<'a> {
                 ),
             );
         }
-        if lower.contains("failed to resolve address")
-            || lower.contains("connection refused")
-            || lower.contains("timed out")
-        {
-            return git_error(format!("fatal: unable to access '{}': {message}", self.display_url), 128);
-        }
-        if lower.contains("the certificate of the proxy") {
+        if error.code() == git2::ErrorCode::Certificate && message.starts_with("the certificate of the proxy ") {
             return git_error(
                 format!(
                     "fatal: unable to access '{}': {message}. Nothing was sent. An exception can't be made for a proxy: add \
@@ -998,7 +1000,7 @@ impl<'a> Link<'a> {
         // The transport itself (WinHTTP, see third_party) stopped a request that would have gone to a server showing
         // another certificate than the one this operation accepted: nothing was sent to it.
         if error.code() == git2::ErrorCode::Certificate
-            && lower.contains("another certificate than the one that was accepted")
+            && message == "the server presented another certificate than the one that was accepted"
             && let Some(accepted) = self.state.accepted_certificate.borrow().as_ref()
         {
             return CertificateChanged {
@@ -1013,19 +1015,16 @@ impl<'a> Link<'a> {
         // only their words are left
         let certificate_refused = error.code() == git2::ErrorCode::Certificate
             || (error.class() == git2::ErrorClass::Ssl
-                && [
-                    "the ssl certificate is invalid",
-                    "hostname does not match certificate",
-                    "untrusted connection error",
-                ]
-                .iter()
-                .any(|words| lower.contains(words)));
+                && (message.starts_with("the SSL certificate is invalid")
+                    || message == "hostname does not match certificate"
+                    || message == "untrusted connection error"));
         if certificate_refused && let Some((host, der)) = self.state.pending_certificate.borrow().clone() {
             return Git::untrusted_certificate_error(&host, self.port, &der);
         }
         // The proxy's own question (407). Its sign-in stands in the proxy's address; the server's is not asked for, and is
         // never sent to the proxy.
-        if lower.contains("proxy requires authentication") {
+        let http = error.class() == git2::ErrorClass::Http;
+        if http && message.starts_with("proxy requires authentication") {
             return git_error(
                 format!(
                     "fatal: unable to access '{}': the proxy asks for a kind of sign-in that Simple Git Desktop does not have \
@@ -1035,7 +1034,10 @@ impl<'a> Link<'a> {
                 128,
             );
         }
-        if lower.contains("proxy authentication required") {
+        if http
+            && (message.starts_with("proxy authentication required")
+                || message == "request failed with status code: 407")
+        {
             return git_error(
                 format!(
                     "fatal: unable to access '{}': the proxy asks for a sign-in, or did not accept the one in its address \
@@ -1045,7 +1047,16 @@ impl<'a> Link<'a> {
                 128,
             );
         }
-        if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
+        // http.c gives the code with every refusal. winhttp.c loses it when a request can't be set up, and when no sign-in was
+        // found. The replays are counted for redirects too: they are about a sign-in only when one was asked for.
+        let refused_without_a_code = match message.as_str() {
+            "request failed with status code: 401" | "invalid authentication scheme" => http,
+            "too many redirects or authentication replays" => http && self.state.http_tries.get() != 0,
+            _ => ssh.as_ref().is_some_and(|(what, said)| {
+                *what == "failed to authenticate SSH session" && said.contains("authentication")
+            }),
+        };
+        if error.code() == git2::ErrorCode::Auth || refused_without_a_code {
             if !self.is_ssh() {
                 let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
                 // the server's last answer was a refusal: what was sent last was not accepted
@@ -1088,9 +1099,30 @@ impl<'a> Link<'a> {
     }
 }
 
+/// What libssh2 said (in small letters) after libgit2's own words, `<what>: <libssh2's>`. A message of the class SSH without
+/// these words is what the server wrote to its error output, whatever it says.
+fn libssh2_words(error: &GitError) -> Option<(&'static str, String)> {
+    const WHAT: [&str; 7] = [
+        "failed to authenticate SSH session",
+        "failed to start SSH session",
+        "failed to retrieve hostkey",
+        "Failed to open SSH channel",
+        "SSH could not execute request",
+        "SSH could not read data",
+        "SSH could not write data",
+    ];
+    if error.class() != git2::ErrorClass::Ssh {
+        return None;
+    }
+    WHAT.iter().find_map(|what| {
+        let said = error.message().strip_prefix(what)?.strip_prefix(": ")?;
+        Some((*what, said.to_ascii_lowercase()))
+    })
+}
+
 /// The `cannot redirect from '<from>' to '<to>'` of `git_net_url_apply_redirect` (libgit2, see third_party).
 fn redirect_refused_in(message: &str) -> Option<RedirectRefused> {
-    let rest = message.split("cannot redirect from '").nth(1)?;
+    let rest = message.strip_prefix("cannot redirect from '")?;
     let (from, rest) = rest.split_once("' to '")?;
     let to = rest.split('\'').next()?;
     Some(RedirectRefused { from: from.to_string(), to: to.to_string() })
@@ -1392,6 +1424,121 @@ mod tests {
             "proxy authentication required but no callback set",
         ));
         assert!(crate::needs_sign_in(&proxy).is_none() && format!("{proxy:#}").contains("407"), "{proxy:#}");
+    }
+
+    /// An address, a redirect's target and a server's own text can hold any word this function looks for.
+    #[test]
+    fn a_word_in_an_address_or_in_a_servers_text_decides_nothing() {
+        use git2::ErrorClass::{Http, Net, Ssh};
+        use git2::ErrorCode::GenericError;
+        let git = Git::native(Vec::new());
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let words = [
+            "401",
+            "407",
+            "authentication",
+            "invalid authentication scheme",
+            "request failed with status code: 401",
+            "proxy authentication required",
+            "proxy requires authentication",
+            "the certificate of the proxy x",
+            "the SSL certificate is invalid",
+            "hostname does not match certificate",
+            "timed out",
+            "timeout",
+            "connection refused",
+            "wrong passphrase",
+            "unable to extract public key",
+            "unable to exchange encryption keys",
+            "cannot redirect from 'a' to 'b'",
+            "invalid url: path contains control characters",
+            "failed to parse tree: duplicate entries - a",
+        ];
+        for url in ["https://example.test/r.git", "ssh://git@example.test/r.git"] {
+            for word in words {
+                let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+                *link.state.pending_certificate.borrow_mut() = Some(("example.test".to_string(), vec![1]));
+                *link.state.last_key.borrow_mut() = Some((PathBuf::from("key"), true));
+                link.state.http_tries.set(1);
+                let asked = format!(
+                    "unable to update url base from redirection: asked for: https://example.test/{word}/info/refs, \
+                     redirect: https://example.test/{word}"
+                );
+                let mut cases = vec![
+                    (GenericError, Net, asked),
+                    (GenericError, Net, format!("remote error: {word}")),
+                    (GenericError, Http, format!("invalid content-type: '{word}'")),
+                    (GenericError, Net, format!("failed to resolve address for {word}: unknown")),
+                ];
+                if url.starts_with("ssh:") {
+                    // the server's error output is the whole message
+                    cases.push((GenericError, Ssh, word.to_string()));
+                    cases.push((GenericError, Ssh, format!("fatal: {word}")));
+                }
+                for (code, class, message) in cases {
+                    let error = link.map_error(git2::Error::new(code, class, &message));
+                    assert_eq!(
+                        format!("{error:#}"),
+                        format!("fatal: unable to access '{url}': {message}"),
+                        "{class:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The refusals themselves, with the codes and words of http.c, winhttp.c and ssh_libssh2.c.
+    #[test]
+    fn a_refused_sign_in_is_still_known() {
+        use git2::ErrorClass::{Http, Net, Ssh};
+        use git2::ErrorCode::{Auth, GenericError};
+        let git = Git::native(Vec::new());
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = |url| Link::new(&git, &config, url, None, &cancel).unwrap();
+        let http = link("https://example.test/r.git");
+        for (code, message) in [
+            (Auth, "remote authentication required but no callback set"),
+            (Auth, "server requires authentication that we do not support"),
+            (Auth, "unexpected authentication failure"),
+            (GenericError, "request failed with status code: 401"),
+            (GenericError, "invalid authentication scheme"),
+        ] {
+            let error = http.map_error(git2::Error::new(code, Http, message));
+            assert!(crate::needs_sign_in(&error).is_some(), "{message}: {error:#}");
+        }
+        // redirects in a circle, and refused sign-ins, end in the same words
+        let replays = || git2::Error::new(GenericError, Http, "too many redirects or authentication replays");
+        assert!(crate::needs_sign_in(&http.map_error(replays())).is_none());
+        http.state.http_tries.set(2);
+        assert!(crate::needs_sign_in(&http.map_error(replays())).is_some());
+        for message in [
+            "proxy authentication required but no callback set",
+            "proxy requires authentication that we do not support",
+            "request failed with status code: 407",
+        ] {
+            let error = http.map_error(git2::Error::new(Auth, Http, message));
+            assert!(crate::needs_sign_in(&error).is_none(), "{message}");
+            assert!(format!("{error:#}").contains("the proxy asks"), "{message}: {error:#}");
+        }
+        let ssh = link("ssh://git@example.test/r.git");
+        let said = |class, message: &str| ssh.map_error(git2::Error::new(GenericError, class, message));
+        let refused = said(Ssh, "failed to authenticate SSH session: Authentication failed (publickey)");
+        assert!(format!("{refused:#}").starts_with("Permission denied: "), "{refused:#}");
+        for (class, message) in [
+            (Ssh, "failed to start SSH session: Timed out waiting for the banner"),
+            (Net, "failed to connect to example.test: Operation timed out"),
+            (Net, "could not read from socket: timed out"),
+        ] {
+            assert!(crate::timed_out(&said(class, message)).is_some(), "{message}");
+        }
+        let keys = said(Ssh, "failed to start SSH session: Unable to exchange encryption keys");
+        assert!(crate::network_refused(&keys).is_some(), "{keys:#}");
+        *ssh.state.last_key.borrow_mut() = Some((PathBuf::from("key"), true));
+        let words = "Unable to extract public key from private key file: Wrong passphrase or invalid/unrecognized key";
+        let phrase = said(Ssh, &format!("failed to authenticate SSH session: {words}"));
+        assert!(crate::needs_passphrase(&phrase).is_some_and(|needed| needed.rejected), "{phrase:#}");
     }
 
     fn typed_sign_in(link: &Link<'_>) -> NeedsSignIn {

@@ -293,3 +293,64 @@ fn a_challenge_in_an_answer_that_refuses_nothing_is_ignored() {
     }
     assert!(failed.is_empty(), "{} cases failed:\n{}", failed.len(), failed.join("\n"));
 }
+
+/// A server that gives every request the same answer.
+fn always(answer: impl Fn(&str) -> String + Send + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut stream = stream;
+            while let Some((line, ..)) = read_request(&mut reader) {
+                if stream.write_all(answer(&line).as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    port
+}
+
+/// Only an answer that refuses the sign-in asks for one: not a "401" or an "authentication" in the address, in a redirect's
+/// target or in what the server says.
+#[test]
+fn a_word_of_a_refusal_in_an_address_or_a_servers_text_asks_for_no_sign_in() {
+    let sandbox = Sandbox::new("words");
+    let repo = sandbox.init("repo");
+    sandbox.commit(&repo, "one");
+    let nothing = "Content-Length: 0\r\n\r\n";
+    let mut failed = Vec::new();
+    for word in ["401", "authentication"] {
+        // (redirected, but not to where the same thing would be asked)
+        let moved = always(move |_| format!("HTTP/1.1 301 Moved\r\nLocation: /{word}/elsewhere\r\n{nothing}"));
+        let elsewhere = always(move |_| format!("HTTP/1.1 301 Moved\r\nLocation: /elsewhere\r\n{nothing}"));
+        let says = always(move |_| {
+            let line = format!("ERR no {word} here\n");
+            let body = format!("001e# service=git-upload-pack\n0000{:04x}{line}", line.len() + 4);
+            let kind = "Content-Type: application/x-git-upload-pack-advertisement";
+            format!("HTTP/1.1 200 OK\r\n{kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        });
+        let kind = always(move |_| format!("HTTP/1.1 200 OK\r\nContent-Type: text/{word}\r\n{nothing}"));
+        let refuses =
+            always(move |_| format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n{nothing}"));
+        for (what, port, path, asks) in [
+            ("a redirect's target", moved, "a.git", false),
+            ("the address", elsewhere, word, false),
+            ("the server's text", says, "a.git", false),
+            ("the kind of the answer", kind, "a.git", false),
+            ("a refusal", refuses, "a.git", true),
+        ] {
+            let address = format!("http://127.0.0.1:{port}/{path}");
+            common::run(&repo, &["config", "remote.origin.url", &address]);
+            common::run(&repo, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+            let git = common::native(Vec::new());
+            let location = git.open(&repo).unwrap();
+            let error = git.fetch(&location, &Cancel::new(), None).unwrap_err();
+            if sgd_core::needs_sign_in(&error).is_some() != asks || !(asks || format!("{error:#}").contains(word)) {
+                failed.push(format!("{what} with {word}: {error:#}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

@@ -358,22 +358,18 @@ fn an_export_keeps_diff_suppress_blank_empty() {
     assert!(world.native.cli_attempts().is_empty());
 }
 
-/// A name Git writes in quotes is declined with a reason, never answered with a header Git would not print (the names
-/// cannot exist on Windows, so the case runs on macOS and Linux).
+/// A name Git writes in quotes is shown with the header Git prints (the names cannot exist on Windows, so the case runs
+/// on macOS and Linux).
 #[cfg(not(windows))]
 #[test]
-fn a_name_git_quotes_is_declined_with_a_reason() {
+fn a_name_git_quotes_is_shown_with_gits_header() {
     let world = world("native_quoted_name", |sandbox, path| {
         sandbox.write(path, "quote\"d.txt", "one\n");
         sandbox.commit(path, "base");
         sandbox.write(path, "quote\"d.txt", "one\ntwo\n");
     });
-    for kind in [DiffKind::Worktree] {
-        let error = world.native.patch(&world.location, &request(&world, "quote\"d.txt", kind)).expect_err("declined");
-        let found = unsupported(&error).expect("Unsupported");
-        assert!(found.requirement.contains("quotes"), "{found:?}");
-    }
-    assert!(world.native.cli_attempts().is_empty());
+    let lines = same(&world, "a quoted name", &request(&world, "quote\"d.txt", DiffKind::Worktree));
+    assert!(lines[0].text.contains(r#""a/quote\"d.txt""#), "{lines:?}");
 }
 
 /// A working file that another program holds open exclusively is "try again" (`Busy`), never "not supported", and the

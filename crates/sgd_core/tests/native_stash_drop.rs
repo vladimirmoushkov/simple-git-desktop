@@ -155,11 +155,11 @@ fn a_stash_in_packed_refs_or_a_reference_transaction_hook_is_refused_by_name() {
     assert_eq!(before, dump::dump(&s.native, &s.native_root));
     let hooks = git_dir(&s.native).join("hooks");
     std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n").unwrap();
+    crate::common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n").unwrap();
     let s2 = sides("stash_refused_hook", 2);
     let hooks = git_dir(&s2.native).join("hooks");
     std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n").unwrap();
+    crate::common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\nexit 0\n").unwrap();
     let entry = entries(&s2)[0].clone();
     let error = native().drop_stash(&location(&s2.native), &entry, &Cancel::new()).unwrap_err();
     assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");

@@ -18,6 +18,7 @@ use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_write::config::{ConfigScope, set_config};
+use crate::native_write::config_text::ConfigEdit;
 use crate::native_write::index_txn::IndexTxn;
 use crate::process::git_error;
 use crate::progress::Progress;
@@ -121,9 +122,10 @@ impl Git {
                     if let Ok(entries) = config.entries(Some(r"^remote\..*\.url$")) {
                         let mut entries = entries;
                         while let Some(Ok(entry)) = entries.next() {
-                            let key = entry.name().unwrap_or_default().to_string();
+                            let key = String::from_utf8_lossy(entry.name_bytes()).into_owned();
                             let remote = key.trim_start_matches("remote.").trim_end_matches(".url").to_string();
-                            lines.push(format!("  {remote}\t{}", entry.value().unwrap_or_default()));
+                            let address = if entry.has_value() { entry.value_bytes() } else { b"" };
+                            lines.push(format!("  {remote}\t{}", String::from_utf8_lossy(address)));
                         }
                     }
                     lines
@@ -152,6 +154,9 @@ impl Git {
         // (`get_entry`: a value that is not UTF-8 is there too)
         let had_url = config.get_entry(&url_key).is_ok();
         let had_active = config.get_entry(&active_key).is_ok();
+        let own_config = checkout.common_directory.join("config");
+        let own_before = ConfigEdit::begin_file(&own_config, "add a submodule")?.text().to_string();
+        let mut own_after = None;
         cancel.check()?;
         // 3. the repository and its files
         let mut created = Created::default();
@@ -182,10 +187,14 @@ impl Git {
                 }
             }
             set_config(self, Some(checkout), ConfigScope::Local, &url_key, Some(&realrepo))?;
-            wrote_url = !had_url;
+            wrote_url = true;
+            let written =
+                || anyhow::Ok(Some(ConfigEdit::begin_file(&own_config, "add a submodule")?.text().to_string()));
+            own_after = written()?;
             if !Self::is_active(&config, name) {
                 set_config(self, Some(checkout), ConfigScope::Local, &active_key, Some("true"))?;
-                wrote_active = !had_active;
+                wrote_active = true;
+                own_after = written()?;
             }
             cancel.check()?;
             let mut txn = IndexTxn::begin(&worktree, "add a submodule")?;
@@ -203,8 +212,21 @@ impl Git {
                 let mut left = Vec::new();
                 // a test's chance to take `config.lock` before the undo
                 let _ = crate::native_write::failpoint("submodule-add:undo");
-                for (wrote, key) in [(wrote_active, &active_key), (wrote_url, &url_key)] {
-                    if wrote && let Err(error) = set_config(self, Some(checkout), ConfigScope::Local, key, None) {
+                // the whole file, with a value that was replaced; when somebody has written it since, only what was new
+                let whole = ConfigEdit::begin_file(&own_config, "add a submodule").and_then(|held| {
+                    let ours = own_after.as_deref() == Some(held.text());
+                    if ours { held.commit(&own_before).map(|()| true) } else { Ok(false) }
+                });
+                let whole = whole.unwrap_or(false);
+                for (wrote, had, key) in [(wrote_active, had_active, &active_key), (wrote_url, had_url, &url_key)] {
+                    if whole || !wrote {
+                        continue;
+                    }
+                    if had {
+                        left.push(format!(
+                            "{key} in the repository's configuration has the value of the new submodule"
+                        ));
+                    } else if let Err(error) = set_config(self, Some(checkout), ConfigScope::Local, key, None) {
                         left.push(format!("{key} is still in the repository's configuration: {error:#}"));
                     }
                 }

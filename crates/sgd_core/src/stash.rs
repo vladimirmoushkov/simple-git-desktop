@@ -135,7 +135,7 @@ impl Git {
     ) -> Result<StashPushResult> {
         self.in_write_lock(location, WriteKind::Stash, cancel, None, || {
             let directory = require_worktree(location)?;
-            if let Some(operation) = operation(&location.git_directory) {
+            if let Some(operation) = operation(&location.git_directory)? {
                 return Err(git_error(format!("{operation}. Finish it before stashing."), 1));
             }
             if self.is_native() {
@@ -176,7 +176,7 @@ impl Git {
         ensure_object_id(&stash.id)?;
         self.in_write_lock(location, WriteKind::ApplyStash, cancel, None, || {
             let directory = require_worktree(location)?;
-            if let Some(operation) = operation(&location.git_directory) {
+            if let Some(operation) = operation(&location.git_directory)? {
                 return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
             }
             if self.is_native() {

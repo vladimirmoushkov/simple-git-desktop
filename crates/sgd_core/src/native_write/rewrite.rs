@@ -44,7 +44,7 @@ pub(super) fn verify_checkout(repo: &Repository, branch: &str, expected: Oid) ->
         HeadState::Branch { name, target: Some(tip) } if name == branch && tip == expected => {}
         _ => return Err(changed()),
     }
-    if operation(repo.path()).is_some() {
+    if operation(repo.path())?.is_some() {
         return Err(changed());
     }
     Ok(())

@@ -98,7 +98,7 @@ impl Git {
                 let active = self.run(directory, &["symbolic-ref", "--quiet", "HEAD"])?;
                 if active.exit_code != 0
                     || active.output.trim() != format!("refs/heads/{branch}")
-                    || operation(&location.git_directory).is_some()
+                    || operation(&location.git_directory)?.is_some()
                 {
                     return Err(git_error("The selected checkout changed before undo could update the index.", 1));
                 }
@@ -648,7 +648,7 @@ impl Git {
         };
         if !on_branch
             || self.resolve_tip(location)?.as_deref() != Some(expected_head)
-            || operation(&location.git_directory).is_some()
+            || operation(&location.git_directory)?.is_some()
         {
             return Err(git_error(
                 "The selected branch or HEAD changed, or Git has an operation in progress. Refresh and try again.",

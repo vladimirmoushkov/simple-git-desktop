@@ -304,6 +304,9 @@ fn main_is_bare(repo: &Repository) -> bool {
     }
 }
 
+/// The main worktree in [`BranchUse::place`]; the others have the name of their registration.
+const MAIN_PLACE: &str = "main worktree";
+
 /// Who uses `branch`? Reads the main worktree's and every `worktrees/<id>/` folder's own files the way Git does
 /// (`prepare_checked_out_branches`), instead of opening the worktrees (libgit2 skips a worktree whose folder is missing and
 /// does not know about rebase or bisect). `include_own` also reports the worktree of `repo` itself (wanted for delete and
@@ -320,7 +323,7 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
     let mut places: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
     if !main_is_bare(repo) {
         let folder = if common.ends_with(".git") { common.parent() } else { Some(common.as_path()) };
-        places.push(("main worktree".to_string(), common.clone(), folder.map(Path::to_path_buf)));
+        places.push((MAIN_PLACE.to_string(), common.clone(), folder.map(Path::to_path_buf)));
     }
     if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
         let mut ids: Vec<_> = entries.flatten().filter(|e| e.path().is_dir()).collect();
@@ -341,18 +344,16 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
         };
         let head = match crate::ref_store::head_bytes(&admin) {
             Ok(head) => head,
+            // (Git makes the folder of a new worktree before the file)
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                return Err(git_error(
-                    format!(
-                        "fatal: HEAD of the worktree '{place}' cannot be read ({error}), so the branch it uses is not \
-                         known; nothing was changed"
-                    ),
-                    128,
-                ));
-            }
+            Err(error) => return Err(unknown_branch_of(&place, path.as_deref(), &error.to_string())),
         };
-        let symbolic = head.trim_ascii().strip_prefix(b"ref: ");
+        let content = head.trim_ascii();
+        let is_id = std::str::from_utf8(content).is_ok_and(crate::parse::is_object_id);
+        if !head.is_empty() && !is_id && !content.starts_with(b"ref: ") {
+            return Err(unknown_branch_of(&place, path.as_deref(), "it holds neither a name nor an id"));
+        }
+        let symbolic = content.strip_prefix(b"ref: ");
         if let Some(branch) = symbolic.and_then(|name| name.strip_prefix(b"refs/heads/")) {
             note(branch.to_vec(), UseKind::CheckedOut);
         }
@@ -378,6 +379,31 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
         }
     }
     Ok(found)
+}
+
+/// The refusal while the branch of a worktree is not known, with the way out. (`git worktree remove --force` is none: it
+/// takes a folder whose HEAD file is damaged for no worktree. The app lists such a worktree as locked.)
+fn unknown_branch_of(place: &str, folder: Option<&Path>, why: &str) -> anyhow::Error {
+    let (name, way_out) = match folder {
+        _ if place == MAIN_PLACE => (place.to_string(), "Repair its HEAD first.".to_string()),
+        Some(folder) => {
+            let folder = folder.display().to_string().replace('\\', "/");
+            let way_out = format!(
+                "Repair it, or save what you need from '{folder}', delete that folder and run 'git worktree prune'."
+            );
+            (format!("worktree '{folder}'"), way_out)
+        }
+        None => {
+            (format!("worktree '{place}'"), "Repair it, or run 'git worktree prune' if its folder is gone.".to_string())
+        }
+    };
+    git_error(
+        format!(
+            "fatal: HEAD of the {name} cannot be read ({why}), so the branch it uses is not known; nothing was \
+             changed.\n{way_out}"
+        ),
+        128,
+    )
 }
 
 /// The folder Git names in a refusal, with its separators.

@@ -563,8 +563,11 @@ fn checked_out_in(target: &Repository) -> std::result::Result<HashSet<Vec<u8>>, 
                 let folder = entry.map_err(|error| said(&worktrees, error))?.path();
                 // (Git takes a folder without `gitdir` for no worktree)
                 if folder.join("gitdir").symlink_metadata().is_ok() {
+                    // no HEAD at all is refused here; one that can't be read by `used_branches`, with the way out
                     let head = folder.join("HEAD");
-                    std::fs::read(&head).map_err(|error| said(&head, error))?;
+                    if let Err(error) = head.symlink_metadata() {
+                        return Err(said(&head, error));
+                    }
                 }
             }
         }

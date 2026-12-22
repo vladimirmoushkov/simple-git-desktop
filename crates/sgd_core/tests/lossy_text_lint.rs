@@ -66,7 +66,7 @@ const NAMED: &str = "a value that is not text is refused by its name";
 const OWN: &str = "a switch of this engine's own, for its tests";
 
 const LOSSY: &[Place] = &[
-    ("cherry_pick.rs", "read_sequencer_files", 1, "ids and options; the subjects and the message are shown"),
+    ("cherry_pick.rs", "sequencer_files", 1, "ids and options; the subjects and the message are shown"),
     ("config_context.rs", "include_directory", 1, TEXT),
     ("config_value.rs", "shown", 1, SHOWN),
     ("index.rs", "expand_sparse_dirs", 1, "`invalid_text` goes with it and is asked before a decision"),
@@ -173,6 +173,7 @@ const LOSSY: &[Place] = &[
         1,
         "compared with ASCII words; any other value is refused, and shown",
     ),
+    ("native_write/guards.rs", "unknown_branch_of", 1, SHOWN),
     ("native_write/guards.rs", "used_branches", 1, SHOWN),
     ("native_write/hooks.rs", "configured_folder", 1, SHOWN),
     ("native_write/hooks.rs", "index_environment", 1, OPENED),

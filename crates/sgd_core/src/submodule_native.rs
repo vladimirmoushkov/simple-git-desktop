@@ -180,11 +180,14 @@ impl Git {
                 128,
             ));
         }
-        let trim = |path: &Path| PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']));
+        let trim = |path: &Path| match full_path(path).to_str() {
+            Some(text) => Ok(PathBuf::from(text.trim_end_matches(['\\', '/']))),
+            None => Err(unsupported("update submodules", format!("the path of {} is not UTF-8 text", named(folder)))),
+        };
         Ok(RepositoryLocation {
-            common_directory: trim(repo.commondir()),
-            git_directory: trim(repo.path()),
-            worktree_path: Some(trim(folder)),
+            common_directory: trim(repo.commondir())?,
+            git_directory: trim(repo.path())?,
+            worktree_path: Some(trim(folder)?),
             is_bare: false,
         })
     }

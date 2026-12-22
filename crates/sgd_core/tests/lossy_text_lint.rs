@@ -157,8 +157,8 @@ const LOSSY: &[Place] = &[
     ("native_write/branches.rs", "rename_through_a_temporary_name", 2, SHOWN),
     ("native_write/commit.rs", "git_path", 1, OPENED),
     ("native_write/commit.rs", "merge_heads", 1, ASCII),
-    ("native_write/config.rs", "set_config", 2, OPENED),
     ("native_write/config_text.rs", "begin_file", 2, SHOWN),
+    ("native_write/config_text.rs", "remove", 1, SHOWN),
     ("native_write/config_text.rs", "section_name", 1, TEXT),
     ("native_write/guards.rs", "folder_of", 1, SHOWN),
     (
@@ -322,6 +322,8 @@ const LOSSY: &[Place] = &[
     ("state.rs", "in_write_lock_with_progress", 1, OPENED),
     ("state.rs", "write_in_progress", 1, OPENED),
     ("state.rs", "writes_waiting_behind", 1, OPENED),
+    ("submodule_add.rs", "native_add_submodule", 2, SHOWN),
+    ("submodule_add.rs", "take_back_whole", 1, SHOWN),
     ("submodule_clone.rs", "place_submodule", 1, SHOWN),
     ("submodule_clone.rs", "refuse_staged_changes", 1, SHOWN),
     ("submodule_clone.rs", "relative_path", 1, OPENED),
@@ -333,7 +335,7 @@ const LOSSY: &[Place] = &[
         3,
         "compared with names of an index and shown; nothing is opened by it",
     ),
-    ("submodule_details.rs", "read_head", 2, "open LOW, submodule: the reference file that is read"),
+    ("submodule_details.rs", "read_head", 1, SHOWN),
     (
         "submodule_native.rs",
         "index_links",
@@ -341,12 +343,6 @@ const LOSSY: &[Place] = &[
         "`raw_path` keeps the bytes, and `refuse_what_is_not_text` refuses it by name",
     ),
     ("submodule_native.rs", "named", 1, SHOWN),
-    (
-        "submodule_native.rs",
-        "open_submodule",
-        1,
-        "open LOW, submodule: a Git folder that is not UTF-8 becomes another path",
-    ),
     (
         "submodule_native.rs",
         "refuse_what_needs_files",
@@ -374,9 +370,7 @@ const LOSSY: &[Place] = &[
     ),
     ("submodule_remove.rs", "undo_after", 2, SHOWN),
     ("submodule_update.rs", "add_submodule", 1, SHOWN),
-    ("submodules.rs", "read_trimmed", 1, ASCII),
     ("submodules.rs", "sets_submodule_ignore", 1, ASCII),
-    ("submodules.rs", "submodule_stamp", 1, "open LOW, submodule: the reference file that is watched"),
     ("tracked.rs", "run_tracked_command", 1, SHOWN),
     ("unpushed.rs", "list_unpushed_commits", 1, OPENED),
 ];
@@ -532,12 +526,6 @@ const SETTINGS: &[Place] = &[
     ("ref_store/refs.rs", "packed_timeout", 1, KEYWORD),
     ("speed_up.rs", "read_native_refresh", 1, KEYWORD),
     ("stamp.rs", "read_stamp", 6, "a fingerprint, no setting"),
-    (
-        "submodule_add.rs",
-        "native_add_submodule",
-        3,
-        "open LOW, submodule: an address that is not text counts as none, and an undo takes it away",
-    ),
     (
         "submodule_native.rs",
         "is_active",

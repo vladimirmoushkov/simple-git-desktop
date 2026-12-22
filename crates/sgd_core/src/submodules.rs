@@ -28,10 +28,10 @@ pub(crate) type Gitlink = (String, String);
 /// The last indexes' gitlinks, by index path, length and write time (no parsed index is kept). C#: `_gitlinks`.
 pub(crate) type GitlinkCache = Mutex<HashMap<PathBuf, (u64, SystemTime, Arc<Vec<Gitlink>>)>>;
 
-/// C#: `File.ReadAllText(..).Trim()` of a small text file; `None` on any I/O error.
-pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(String::from_utf8_lossy(&bytes).trim().to_string())
+/// The bytes of a small file without the blanks around them; `None` on any I/O error. They can be a path or the name of
+/// a reference, which need not be UTF-8. C#: `File.ReadAllText(..).Trim()`.
+pub(crate) fn read_trimmed(path: &Path) -> Option<Vec<u8>> {
+    Some(std::fs::read(path).ok()?.trim_ascii().to_vec())
 }
 
 /// A submodule path inside the checkout, with '/': not empty, not rooted, no "." or ".." part. C#: `SubmodulePath`
@@ -197,9 +197,9 @@ pub(crate) fn submodule_git_directory(directory: &Path) -> Option<PathBuf> {
         dot_git
     } else if dot_git.is_file()
         && let Some(text) = read_trimmed(&dot_git)
-        && let Some(rest) = text.strip_prefix("gitdir:")
+        && let Some(rest) = text.strip_prefix(b"gitdir:")
     {
-        full_path(directory.join(rest.trim()))
+        full_path(directory.join(crate::paths::from_bytes(rest.trim_ascii())?))
     } else {
         return None;
     };
@@ -217,11 +217,12 @@ pub(crate) fn submodule_stamp(git_directory: &Path) -> String {
     ];
     match crate::ref_store::head_bytes(git_directory) {
         Ok(bytes) => {
-            let head = String::from_utf8_lossy(&bytes).trim().to_string();
-            if let Some(name) = head.strip_prefix("ref: ") {
-                files.push(git_directory.join(name.trim()));
+            let head = bytes.trim_ascii();
+            if let Some(name) = head.strip_prefix(b"ref: ").and_then(|name| crate::paths::from_bytes(name.trim_ascii()))
+            {
+                files.push(git_directory.join(name));
             }
-            files.push(PathBuf::from(head));
+            files.push(crate::paths::from_bytes(head).unwrap_or_else(|| PathBuf::from("?")));
         }
         Err(_) => files.push(PathBuf::from("?")),
     }

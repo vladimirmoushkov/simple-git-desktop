@@ -492,45 +492,40 @@ pub(crate) fn read_submodule_head(git_directory: &Path) -> (Option<String>, Opti
 
 /// `None` on an I/O error (C#: the `catch` of `ReadSubmoduleHead`).
 fn read_head(git_directory: &Path) -> Option<(Option<String>, Option<String>)> {
-    let head = String::from_utf8_lossy(&crate::ref_store::head_bytes(git_directory).ok()?).trim().to_string();
-    if is_object_id(&head) {
-        return Some((Some(head.to_lowercase()), None));
+    let head = crate::ref_store::head_bytes(git_directory).ok()?;
+    let head = head.trim_ascii();
+    let id = |bytes: &[u8]| std::str::from_utf8(bytes).ok().filter(|id| is_object_id(id)).map(str::to_lowercase);
+    if let Some(id) = id(head) {
+        return Some((Some(id), None));
     }
-    let Some(name) = head.strip_prefix("ref: ") else { return Some((None, None)) };
-    let name = name.trim();
+    // (the name of a branch is bytes: as text only to be shown)
+    let Some(name) = head.strip_prefix(b"ref: ") else { return Some((None, None)) };
+    let name = name.trim_ascii();
     // The reftable format keeps a placeholder HEAD file; its references are not files.
-    let Some(branch) = name.strip_prefix("refs/heads/") else { return Some((None, None)) };
-    if name == "refs/heads/.invalid" {
+    let Some(branch) = name.strip_prefix(b"refs/heads/") else { return Some((None, None)) };
+    if name == b"refs/heads/.invalid" {
         return Some((None, None));
     }
-    let branch = branch.to_string();
+    let branch = String::from_utf8_lossy(branch).into_owned();
     let mut common = git_directory.to_path_buf();
     let common_file = git_directory.join("commondir");
     if common_file.is_file() {
-        common = full_path(git_directory.join(read_trimmed(&common_file)?));
+        common = full_path(git_directory.join(crate::paths::from_bytes(&read_trimmed(&common_file)?)?));
     }
-    let loose = name.split('/').fold(common.clone(), |path, part| path.join(part));
-    if loose.is_file() {
-        let value = read_trimmed(&loose)?;
-        return Some(if is_object_id(&value) {
-            (Some(value.to_lowercase()), Some(branch))
-        } else {
-            (None, Some(branch))
-        });
+    let loose = crate::paths::from_bytes(name).map(|name| common.join(name)).filter(|loose| loose.is_file());
+    if let Some(loose) = loose {
+        return Some((id(&read_trimmed(&loose)?), Some(branch)));
     }
     let packed = common.join("packed-refs");
     if packed.is_file() {
-        let text = String::from_utf8_lossy(&std::fs::read(&packed).ok()?).into_owned();
-        for line in text.lines() {
-            // id-lint: an id of either length and a space
-            if line.len() > 41
-                && !line.starts_with('#')
-                && !line.starts_with('^')
-                && let Some(space) = line.find(' ')
-                && (space == 40 || space == 64)
-                && &line[space + 1..] == name
+        let text = std::fs::read(&packed).ok()?;
+        for line in text.split(|byte| *byte == b'\n') {
+            // (a comment and the id of a tag's commit begin with `#` and `^`, which no id has)
+            if let Some(space) = line.iter().position(|byte| *byte == b' ')
+                && line[space + 1..].trim_ascii_end() == name
+                && let Some(id) = id(&line[..space])
             {
-                return Some((Some(line[..space].to_lowercase()), Some(branch)));
+                return Some((Some(id), Some(branch)));
             }
         }
     }

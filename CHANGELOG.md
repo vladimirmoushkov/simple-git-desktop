@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- On Windows, a file changed in the moment the app starts to follow a repository's files is no longer missed by the next refresh, and a repository whose folder can no longer be followed is read again each time you return to the window.
 - On Windows, a read-only file that a switch could not replace or remove keeps its read-only attribute (it was left writable).
 - Switching to a branch with two files whose names differ only in capitals, on a disk that holds one of them, always names the second one as differing only in capitals, also with several writers (it could be told it was made by another program).
 - Renaming a branch moves the HEAD of each folder that had it after the branch itself is renamed, so a `reference-transaction` hook that refuses that move stops the rename there as it does in Git (the branch renamed, HEAD still on the old name, exit 128); before, the files were written first and the refusal was ignored.

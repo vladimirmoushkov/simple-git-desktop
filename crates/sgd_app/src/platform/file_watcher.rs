@@ -1,15 +1,21 @@
 //! The checkout watch's file watcher. Port of `Desktop/Platform/FileSystemFileWatcher.cs` (C#: `FileSystemWatcher`).
 //!
-//! Windows: one thread per watched folder runs `ReadDirectoryChangesW` (recursive, overlapped, 64 KiB buffer) and
-//! waits on the read, a stop event and a drain event; a lost buffer (overflow) reports `None`. Linux and macOS use
-//! `notify_watcher` (inotify and FSEvents).
+//! Windows: one thread serves every folder of a checkout (`watch_all`; design note `speedup-native`, decision 3). Each
+//! folder has a `ReadDirectoryChangesW` read (recursive, overlapped, 64 KiB buffer); the thread waits on all of them, a
+//! stop event and a drain event. A lost buffer (overflow) reports `None`; a folder whose read fails (it went away) also
+//! reports `None` and is no longer watched, and from then on the watch's drain answers false and the watch is not whole.
+//! Linux and macOS use `notify_watcher` (inotify and FSEvents), a watch per folder.
+//!
+//! A watch has begun only when every folder's first read is with the system: Windows keeps a folder's changes from its
+//! handle's first read on, and reports nothing from before it.
 //!
 //! The drain (`Watching::drain`, design note `speedup-native` 3.4): the thread hands over every read that has completed,
 //! re-issuing each, until none has, and only then answers. A change made before the request either completed the
 //! pending read already (its event is set) or, while no read was pending, sits in the handle's kernel buffer and
-//! completes the re-issued read at once; so after the answer the callback has seen it.
+//! completes the re-issued read at once; so after the answer the callback has seen it. One thread for all the folders
+//! makes one drain request cover them all.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sgd_workspace::platform::{ChangedCallback, FileWatcher, WatchHandle};
 
@@ -19,6 +25,11 @@ pub struct PlatformFileWatcher;
 impl FileWatcher for PlatformFileWatcher {
     fn watch(&self, folder: &Path, changed: ChangedCallback) -> anyhow::Result<WatchHandle> {
         imp::watch(folder, changed)
+    }
+
+    #[cfg(windows)]
+    fn watch_all(&self, folders: Vec<(PathBuf, ChangedCallback)>) -> (WatchHandle, Vec<anyhow::Result<()>>) {
+        imp::watch_all(folders)
     }
 }
 
@@ -31,7 +42,7 @@ mod imp {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
-    use anyhow::{Result, bail};
+    use anyhow::{Result, anyhow, bail};
     use sgd_workspace::platform::{ChangedCallback, WatchHandle, Watching};
 
     type Handle = isize;
@@ -86,6 +97,8 @@ mod imp {
     const FILTER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x40;
     const INFINITE: u32 = u32::MAX;
     const BUFFER_BYTES: usize = 64 * 1024;
+    /// `WaitForMultipleObjects` takes at most 64 handles: the stop, the drain and 62 folders.
+    const MOST_FOLDERS: usize = 62;
 
     /// Stops the thread and closes its handles when dropped.
     struct Watch {
@@ -96,7 +109,8 @@ mod imp {
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    /// The drain requests, the last one the thread has served, and whether it has ended.
+    /// The drain requests, the last one the thread has served, and whether the watch can no longer answer one (the
+    /// thread ended, or a folder's watch did).
     #[derive(Default)]
     struct Drained {
         state: Mutex<DrainState>,
@@ -120,10 +134,10 @@ mod imp {
             self.lock().requested
         }
 
-        fn finish(&self, serving: u64, running: bool) {
+        fn finish(&self, serving: u64, whole: bool) {
             let mut state = self.lock();
             state.served = state.served.max(serving);
-            state.ended |= !running;
+            state.ended |= !whole;
             self.changed.notify_all();
         }
     }
@@ -146,6 +160,10 @@ mod imp {
             }
             !state.ended
         }
+
+        fn is_whole(&self) -> bool {
+            !self.drained.lock().ended
+        }
     }
 
     impl Drop for Watch {
@@ -162,122 +180,125 @@ mod imp {
         }
     }
 
-    pub fn watch(folder: &Path, changed: ChangedCallback) -> Result<WatchHandle> {
-        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` is a NUL-terminated UTF-16 path; the flags open a folder for overlapped change reads.
-        let directory = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_LIST_DIRECTORY,
-                FILE_SHARE_ALL,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                0,
-            )
-        };
-        if directory == INVALID_HANDLE_VALUE || directory == 0 {
-            bail!("cannot open {} for watching: {}", folder.display(), std::io::Error::last_os_error());
-        }
-        // SAFETY: plain events: the read's and the stop are manual-reset, the drain request auto-reset.
-        let (io, stop, drain) = unsafe {
-            (
-                CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()),
-                CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()),
-                CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()),
-            )
-        };
-        if io == 0 || stop == 0 || drain == 0 {
-            unsafe {
-                CloseHandle(directory);
-                for event in [io, stop, drain] {
-                    if event != 0 {
-                        CloseHandle(event);
-                    }
-                }
-            }
-            bail!("cannot create the watch events: {}", std::io::Error::last_os_error());
-        }
-        let root = folder.to_path_buf();
-        let drained = Arc::new(Drained::default());
-        let finished = drained.clone();
-        let thread = std::thread::Builder::new()
-            .name("checkout-watcher".into())
-            .spawn(move || run(directory, io, stop, drain, &finished, root, changed));
-        let thread = match thread {
-            Ok(thread) => thread,
-            Err(error) => {
-                unsafe {
-                    CloseHandle(directory);
-                    CloseHandle(io);
-                    CloseHandle(stop);
-                    CloseHandle(drain);
-                }
-                return Err(error.into());
-            }
-        };
-        Ok(Box::new(Watch { stop, drain, drained, thread: Some(thread) }))
-    }
-
-    /// What the completed read handed over.
-    enum Read {
-        /// Delivered (or lost and reported): issue the next read.
-        Again,
-        /// The folder went away or the read failed: the watch ends.
-        Ended,
-    }
-
-    fn run(
+    /// One watched folder: its handle, its read's event, and the buffer and OVERLAPPED the system writes while a read
+    /// is pending (both on the heap, so they stay where they are when the folder moves). Dropping it cancels a pending
+    /// read, waits until the system lets go of them, and closes the handles.
+    struct Folder {
         directory: Handle,
         io: Handle,
-        stop: Handle,
-        drain: Handle,
-        drained: &Drained,
         root: PathBuf,
         changed: ChangedCallback,
-    ) {
-        // u32-aligned, as ReadDirectoryChangesW requires DWORD alignment.
-        let mut buffer = vec![0u32; BUFFER_BYTES / 4];
-        let mut overlapped = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: io };
-        // Starts the next read; false when it cannot be started (reported as lost events).
-        let issue = |buffer: &mut Vec<u32>, overlapped: &mut Overlapped| -> bool {
-            // SAFETY: the buffer and the OVERLAPPED live until the read completes or is cancelled and waited for.
+        buffer: Vec<u32>,
+        overlapped: Box<Overlapped>,
+        pending: bool,
+    }
+
+    impl Folder {
+        fn open(root: PathBuf, changed: ChangedCallback) -> Result<Folder> {
+            let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is a NUL-terminated UTF-16 path; the flags open a folder for overlapped change reads.
+            let directory = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY,
+                    FILE_SHARE_ALL,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                    0,
+                )
+            };
+            if directory == INVALID_HANDLE_VALUE || directory == 0 {
+                bail!("cannot open {} for watching: {}", root.display(), std::io::Error::last_os_error());
+            }
+            // SAFETY: a plain manual-reset event for the read.
+            let io = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+            if io == 0 {
+                let error = std::io::Error::last_os_error();
+                // SAFETY: opened above and not used elsewhere.
+                unsafe { CloseHandle(directory) };
+                bail!("cannot create the watch event for {}: {error}", root.display());
+            }
+            Ok(Folder {
+                directory,
+                io,
+                root,
+                changed,
+                // u32-aligned, as ReadDirectoryChangesW requires DWORD alignment.
+                buffer: vec![0u32; BUFFER_BYTES / 4],
+                overlapped: Box::new(Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event: io,
+                }),
+                pending: false,
+            })
+        }
+
+        /// Starts the next read; false when it cannot be started (reported as lost events).
+        fn issue(&mut self) -> bool {
+            // SAFETY: the buffer and the OVERLAPPED live until the read completes or is cancelled and waited for
+            // (`Drop`).
             let started = unsafe {
-                ResetEvent(io);
+                ResetEvent(self.io);
                 ReadDirectoryChangesW(
-                    directory,
-                    buffer.as_mut_ptr().cast(),
+                    self.directory,
+                    self.buffer.as_mut_ptr().cast(),
                     BUFFER_BYTES as u32,
                     1,
                     FILTER,
                     std::ptr::null_mut(),
-                    overlapped,
+                    &mut *self.overlapped,
                     std::ptr::null_mut(),
                 )
             };
-            if started == 0 {
-                changed(None);
+            self.pending = started != 0;
+            if !self.pending {
+                (self.changed)(None);
             }
-            started != 0
-        };
-        // Hands over a read that signalled completion.
-        let complete = |buffer: &Vec<u32>, overlapped: &mut Overlapped| -> Read {
+            self.pending
+        }
+
+        /// Whether the pending read has completed (a zero wait only asks).
+        fn completed(&self) -> bool {
+            // SAFETY: `io` is a valid event while the folder lives.
+            self.pending && unsafe { WaitForSingleObject(self.io, 0) } == 0
+        }
+
+        /// Hands over the read that completed and issues the next; false when the folder's watch ended (the folder
+        /// went away or a read failed: reported as lost events).
+        fn complete(&mut self) -> bool {
             let mut transferred = 0u32;
             // SAFETY: the read signalled completion.
-            let ok = unsafe { GetOverlappedResult(directory, overlapped, &mut transferred, 0) };
+            let ok = unsafe { GetOverlappedResult(self.directory, &mut *self.overlapped, &mut transferred, 0) };
+            self.pending = false;
             if ok == 0 {
-                // The folder went away or the read failed: what changed is unknown.
-                changed(None);
-                return Read::Ended;
+                (self.changed)(None);
+                return false;
             }
-            if transferred == 0 {
-                // The buffer overflowed: events were lost.
-                changed(None);
-                return Read::Again;
+            if transferred != 0 {
+                self.deliver(transferred as usize);
+                #[cfg(test)]
+                super::tests::reached(super::tests::Point::BetweenReads, &self.root);
+                return self.issue();
             }
+            // The buffer overflowed: events were lost. Reported once the next read is with the system, so whatever
+            // happened before that read counts as lost too.
+            #[cfg(test)]
+            super::tests::reached(super::tests::Point::AfterLostEvents, &self.root);
+            let issued = self.issue();
+            if issued {
+                (self.changed)(None);
+            }
+            issued
+        }
+
+        fn deliver(&self, transferred: usize) {
             let bytes: &[u8] =
                 // SAFETY: `transferred` bytes of the buffer were written by the read.
-                unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), transferred as usize) };
+                unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), transferred) };
             let mut offset = 0usize;
             loop {
                 if offset + 12 > bytes.len() {
@@ -297,51 +318,228 @@ mod imp {
                     .map(|pair| u16::from_le_bytes(*pair))
                     .collect();
                 let relative = String::from_utf16_lossy(&name);
-                changed(Some(&root.join(relative)));
+                (self.changed)(Some(&self.root.join(relative)));
                 if next == 0 {
                     break;
                 }
                 offset += next;
             }
-            Read::Again
-        };
-        let mut running = issue(&mut buffer, &mut overlapped);
-        while running {
-            let handles = [io, stop, drain];
-            // SAFETY: the three handles are valid events.
-            let signalled = unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, INFINITE) };
-            match signalled {
-                0 => {
-                    running = matches!(complete(&buffer, &mut overlapped), Read::Again)
-                        && issue(&mut buffer, &mut overlapped);
-                }
-                2 => {
-                    // The drain: every read that has completed, until none has.
-                    let serving = drained.begin();
-                    // SAFETY: `io` is a valid event; a zero wait only asks.
-                    while running && unsafe { WaitForSingleObject(io, 0) } == 0 {
-                        running = matches!(complete(&buffer, &mut overlapped), Read::Again)
-                            && issue(&mut buffer, &mut overlapped);
-                    }
-                    drained.finish(serving, running);
-                }
-                _ => {
-                    // Stopped (or the wait failed): cancel the read and wait for it to let go of the buffer.
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            // SAFETY: the handles are this folder's; a pending read is cancelled and waited for before the buffer and
+            // the OVERLAPPED are freed.
+            unsafe {
+                if self.pending {
                     let mut transferred = 0u32;
-                    unsafe {
-                        CancelIoEx(directory, &mut overlapped);
-                        GetOverlappedResult(directory, &mut overlapped, &mut transferred, 1);
-                    }
-                    break;
+                    CancelIoEx(self.directory, &mut *self.overlapped);
+                    GetOverlappedResult(self.directory, &mut *self.overlapped, &mut transferred, 1);
                 }
+                CloseHandle(self.io);
+                CloseHandle(self.directory);
+            }
+        }
+    }
+
+    pub fn watch(folder: &Path, changed: ChangedCallback) -> Result<WatchHandle> {
+        let (watch, results) = watch_all(vec![(folder.to_path_buf(), changed)]);
+        results.into_iter().next().unwrap_or_else(|| Err(anyhow!("nothing was watched")))?;
+        Ok(watch)
+    }
+
+    /// Every folder on one thread. A folder that cannot be watched has its error in the list and the others are
+    /// watched. When the one thread cannot start, each folder gets a thread of its own and the watch has no drain: the
+    /// checkout is watched, and every status of it is a full read (decision 3).
+    pub fn watch_all(folders: Vec<(PathBuf, ChangedCallback)>) -> (WatchHandle, Vec<Result<()>>) {
+        let mut results = Vec::new();
+        let mut opened = Vec::new();
+        // the place in `results` of each folder in `opened`
+        let mut places = Vec::new();
+        for (root, changed) in folders {
+            results.push(Folder::open(root, changed).map(|folder| {
+                places.push(results.len());
+                opened.push(folder);
+            }));
+        }
+        if opened.is_empty() {
+            return (Box::new(()), results);
+        }
+        let (opened, why) = match serve(opened) {
+            Ok((watch, started)) => {
+                for (place, started) in places.into_iter().zip(started) {
+                    results[place] = started;
+                }
+                return (Box::new(watch), results);
+            }
+            Err(refused) => refused,
+        };
+        log::warn!("one watcher thread for the checkout did not start ({why:#}); a thread for each folder");
+        let mut watches = Vec::new();
+        for (place, folder) in places.into_iter().zip(opened) {
+            results[place] = match serve(vec![folder]) {
+                Ok((watch, started)) => {
+                    watches.push(watch);
+                    started.into_iter().collect()
+                }
+                Err((_, error)) => Err(error),
+            };
+        }
+        (Box::new(Separate { watches }), results)
+    }
+
+    /// The fallback's watches, a thread for each folder: they stop when dropped and have no drain (the default).
+    struct Separate {
+        watches: Vec<Watch>,
+    }
+
+    impl Watching for Separate {
+        fn is_whole(&self) -> bool {
+            self.watches.iter().all(Watching::is_whole)
+        }
+    }
+
+    /// The running thread's watch, and for each folder whether its first read started.
+    type Served = (Watch, Vec<Result<()>>);
+    /// The folders of a thread that did not start, and why.
+    type Refused = (Vec<Folder>, anyhow::Error);
+
+    /// Starts the thread that serves `folders` and waits until each folder's first read is with the system: Windows
+    /// keeps a folder's changes only from its handle's first read on, so a change made before it is never reported, and
+    /// a drain could not know of it. The list says which folders' first read started. When the thread does not start,
+    /// the folders come back with the reason.
+    fn serve(folders: Vec<Folder>) -> std::result::Result<Served, Refused> {
+        #[cfg(test)]
+        if super::tests::refuse_a_thread() {
+            return Err((folders, anyhow!("a test refuses the thread")));
+        }
+        if folders.len() > MOST_FOLDERS {
+            return Err((folders, anyhow!("one thread serves at most {MOST_FOLDERS} folders")));
+        }
+        // SAFETY: plain events: the stop is manual-reset, the drain request auto-reset.
+        let (stop, drain) = unsafe {
+            (
+                CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()),
+                CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()),
+            )
+        };
+        let close = || {
+            for event in [stop, drain].into_iter().filter(|event| *event != 0) {
+                // SAFETY: created above; no thread uses them.
+                unsafe { CloseHandle(event) };
+            }
+        };
+        if stop == 0 || drain == 0 {
+            let error = std::io::Error::last_os_error();
+            close();
+            return Err((folders, anyhow!("cannot create the watch events: {error}")));
+        }
+        let drained = Arc::new(Drained::default());
+        let finished = drained.clone();
+        // The folders follow once the thread runs, so they are still here when it does not start. The reads are issued
+        // by the thread that serves them: Windows cancels a thread's reads when the thread ends.
+        let (give, take) = std::sync::mpsc::channel::<Vec<Folder>>();
+        let (report, started) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("checkout-watcher".into()).spawn(move || {
+            if let Ok(folders) = take.recv() {
+                run(folders, stop, drain, &finished, &report);
+            }
+        });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                close();
+                return Err((folders, anyhow!("cannot start the watcher thread: {error}")));
+            }
+        };
+        let count = folders.len();
+        let _ = give.send(folders);
+        let watch = Watch { stop, drain, drained, thread: Some(thread) };
+        // (no answer: the thread ended with a panic, and nothing is watched)
+        let started = started.recv().unwrap_or_else(|_| vec![false; count]);
+        let started = started
+            .into_iter()
+            .map(|started| if started { Ok(()) } else { Err(anyhow!("cannot start reading the folder's changes")) })
+            .collect();
+        Ok((watch, started))
+    }
+
+    /// The thread: starts every folder's first read, reports which started, then serves them until the stop.
+    fn run(
+        mut folders: Vec<Folder>,
+        stop: Handle,
+        drain: Handle,
+        drained: &Drained,
+        report: &std::sync::mpsc::Sender<Vec<bool>>,
+    ) {
+        // Whether every folder is still watched: once one is not, a drain can no longer vouch for the checkout.
+        let mut whole = true;
+        #[cfg(test)]
+        folders.iter().for_each(|folder| super::tests::reached(super::tests::Point::BeforeTheFirstRead, &folder.root));
+        let started: Vec<bool> = folders.iter_mut().map(Folder::issue).collect();
+        folders.retain(|folder| folder.pending);
+        if folders.len() < started.len() {
+            lose(&mut whole, drained);
+        }
+        let _ = report.send(started);
+        // SAFETY: `stop` is a valid event while the thread runs (`Watch::drop` closes it after the join).
+        let stopped = || unsafe { WaitForSingleObject(stop, 0) } == 0;
+        loop {
+            let mut handles = vec![stop, drain];
+            handles.extend(folders.iter().map(|folder| folder.io));
+            // SAFETY: every handle is a valid event.
+            let signalled = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
+            match signalled {
+                1 => {
+                    // The drain: every read that has completed, until none has (or the watch stops).
+                    let serving = drained.begin();
+                    while !stopped() {
+                        let (any, ended) = service(&mut folders);
+                        if ended {
+                            lose(&mut whole, drained);
+                        }
+                        if !any {
+                            break;
+                        }
+                    }
+                    drained.finish(serving, whole);
+                }
+                folder if (2..handles.len() as u32).contains(&folder) => {
+                    // One pass over every folder, so a busy folder does not keep the others waiting.
+                    if service(&mut folders).1 {
+                        lose(&mut whole, drained);
+                    }
+                }
+                // Stopped (or the wait failed): dropping the folders cancels their reads.
+                _ => break,
             }
         }
         drained.finish(0, false);
-        // SAFETY: the thread owns these handles; the stop and drain events are closed by `Watch::drop`.
-        unsafe {
-            CloseHandle(io);
-            CloseHandle(directory);
+        drop(folders);
+    }
+
+    /// A folder is no longer watched: from now on a drain answers false.
+    fn lose(whole: &mut bool, drained: &Drained) {
+        if *whole {
+            *whole = false;
+            drained.finish(0, false);
         }
+    }
+
+    /// Hands over every read that has completed and issues the next; a folder whose watch ended leaves the list.
+    /// Whether any read had completed, and whether a folder's watch ended.
+    fn service(folders: &mut Vec<Folder>) -> (bool, bool) {
+        let before = folders.len();
+        let mut any = false;
+        folders.retain_mut(|folder| {
+            if !folder.completed() {
+                return true;
+            }
+            any = true;
+            folder.complete()
+        });
+        (any, folders.len() < before)
     }
 }
 
@@ -366,6 +564,93 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    thread_local! {
+        /// How many of this thread's next watcher threads do not start.
+        static REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Asked before each watcher thread is started.
+    pub(super) fn refuse_a_thread() -> bool {
+        REFUSED.with(|left| {
+            let refused = left.get() > 0;
+            left.set(left.get().saturating_sub(1));
+            refused
+        })
+    }
+
+    /// Where a watcher thread can be held.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Point {
+        /// The thread runs and no read was issued yet.
+        BeforeTheFirstRead,
+        /// A read was handed over and the next one is not issued yet.
+        BetweenReads,
+        /// A read came back with its events lost and the next one is not issued yet.
+        AfterLostEvents,
+    }
+
+    /// A folder's watcher thread held once at a point: it says it is there, then waits to be let go.
+    struct Hold {
+        root: PathBuf,
+        point: Point,
+        arrived: std::sync::mpsc::Sender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+
+    static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+
+    /// Called by the watcher threads at each point.
+    pub(super) fn reached(point: Point, root: &std::path::Path) {
+        let mut holds = HOLDS.lock().unwrap();
+        let Some(at) = holds.iter().position(|hold| hold.point == point && hold.root == root) else { return };
+        let hold = holds.remove(at);
+        drop(holds);
+        let _ = hold.arrived.send(());
+        // (a test that ended drops its side, which lets the thread go)
+        let _ = hold.go.recv();
+    }
+
+    /// The next time the thread of `root` is at `point`, it is held: the first of the pair waits for that, the second
+    /// lets it go.
+    fn hold(root: &std::path::Path, point: Point) -> (Box<dyn Fn()>, std::sync::mpsc::Sender<()>) {
+        let (arrived, at) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        HOLDS.lock().unwrap().push(Hold { root: root.to_path_buf(), point, arrived, go: wait });
+        let arrived = move || at.recv_timeout(Duration::from_secs(30)).expect("the watcher thread came to the point");
+        (Box::new(arrived), go)
+    }
+
+    /// A callback that adds each path to `seen`.
+    fn sink(seen: &Arc<Mutex<HashSet<PathBuf>>>) -> sgd_workspace::platform::ChangedCallback {
+        let seen = seen.clone();
+        Box::new(move |path| {
+            if let Some(path) = path {
+                seen.lock().unwrap().insert(path.to_path_buf());
+            }
+        })
+    }
+
+    /// The watch counts from the moment `watch` returns: a file written right after it is among the paths of the first
+    /// drain. 100 watches, each new (the change that is lost when the first read is issued too late is the first one).
+    #[test]
+    fn a_change_made_right_after_the_watch_began_is_among_the_first_paths() {
+        let folder = std::env::temp_dir().join(format!("simplegit-drain-first-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut lost = Vec::new();
+        for round in 0..100 {
+            let seen: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+            let file = folder.join(format!("f{round}.txt"));
+            let watch = super::imp::watch(&folder, sink(&seen)).expect("the folder is watched");
+            std::fs::write(&file, "x").unwrap();
+            assert!(watch.drain(Duration::from_secs(5)), "round {round}: the drain did not answer");
+            if !seen.lock().unwrap().contains(&file) {
+                lost.push(round);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(lost.is_empty(), "{} of 100 first changes were lost: rounds {lost:?}", lost.len());
+    }
 
     #[test]
     fn a_change_made_before_a_drain_has_reached_the_callback_when_it_returns() {
@@ -420,6 +705,216 @@ mod tests {
             rounds / 10
         );
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Decision 3 (design note `speedup-native`): one thread serves every folder of a checkout. A folder that cannot be
+    /// opened is reported and the others are watched; one drain hands over what each folder's system queue holds, also
+    /// while another program keeps one of them busy; the dropped handle stops them all. `SGD_DRAIN_ROUNDS` sets the
+    /// rounds (500).
+    #[test]
+    fn one_drain_hands_over_the_changes_of_every_folder() {
+        let base = std::env::temp_dir().join(format!("simplegit-drain-all-{}", std::process::id()));
+        let (tree, git) = (base.join("tree"), base.join("git"));
+        std::fs::create_dir_all(tree.join("deep")).unwrap();
+        std::fs::create_dir_all(&git).unwrap();
+        let seen: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+        let (watch, results) = super::imp::watch_all(vec![
+            (tree.clone(), sink(&seen)),
+            (base.join("missing"), sink(&seen)),
+            (git.clone(), sink(&seen)),
+        ]);
+        let watched: Vec<bool> = results.iter().map(Result::is_ok).collect();
+        assert_eq!(watched, [true, false, true], "{results:?}");
+        let rounds: usize = std::env::var("SGD_DRAIN_ROUNDS").ok().and_then(|text| text.parse().ok()).unwrap_or(500);
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut noise = None;
+        for round in 0..rounds {
+            if round == rounds / 2 {
+                let (busy, folder) = (busy.clone(), git.clone());
+                noise = Some(std::thread::spawn(move || {
+                    let mut n = 0;
+                    while busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::fs::write(folder.join(format!("noise{}.txt", n % 7)), n.to_string()).unwrap();
+                        n += 1;
+                        // slow enough that the folder's buffer does not overflow (its events would be lost)
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                }));
+            }
+            let mut files =
+                [tree.join("deep").join(format!("a{}.txt", round % 20)), git.join(format!("b{}.txt", round % 20))];
+            // the last change before the drain is in either folder by turns
+            files.rotate_left(round % 2);
+            seen.lock().unwrap().clear();
+            for file in &files {
+                std::fs::write(file, round.to_string()).unwrap();
+            }
+            assert!(watch.drain(Duration::from_secs(5)), "round {round}: the drain did not answer");
+            let seen = seen.lock().unwrap();
+            assert!(files.iter().all(|file| seen.contains(file)), "round {round}: {seen:?}");
+        }
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        noise.expect("the noise ran").join().unwrap();
+        drop(watch);
+        seen.lock().unwrap().clear();
+        std::fs::write(tree.join("after.txt"), "x").unwrap();
+        std::fs::write(git.join("after.txt"), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(seen.lock().unwrap().is_empty(), "the stopped watch reported {:?}", seen.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Decision 3's fallback: when the one thread does not start, each folder has a thread of its own. Changes are
+    /// still reported, and the drain says no, so every status is a full read. When no thread starts, no folder counts
+    /// as watched.
+    #[test]
+    fn without_the_one_thread_each_folder_is_watched_alone_and_nothing_drains() {
+        let base = std::env::temp_dir().join(format!("simplegit-drain-alone-{}", std::process::id()));
+        let (tree, git) = (base.join("tree"), base.join("git"));
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&git).unwrap();
+        let seen: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+        let folders =
+            || vec![(tree.clone(), sink(&seen)), (base.join("missing"), sink(&seen)), (git.clone(), sink(&seen))];
+        REFUSED.with(|left| left.set(1));
+        let (watch, results) = super::imp::watch_all(folders());
+        let watched: Vec<bool> = results.iter().map(Result::is_ok).collect();
+        assert_eq!(watched, [true, false, true], "{results:?}");
+        let files = [tree.join("a.txt"), git.join("b.txt")];
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+        let started = std::time::Instant::now();
+        while !files.iter().all(|file| seen.lock().unwrap().contains(file)) {
+            assert!(started.elapsed() < Duration::from_secs(10), "only {:?} was reported", seen.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!watch.drain(Duration::from_secs(5)), "the separate watches promised a drain");
+        drop(watch);
+        REFUSED.with(|left| left.set(3));
+        let (watch, results) = super::imp::watch_all(folders());
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+        assert!(!watch.drain(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The moments in which no read is with the system: before the first one, between a read and the next, and after a
+    /// buffer whose events were lost. The thread is held there, a status is read, a file changes, the thread goes on:
+    /// the next status has the change.
+    #[test]
+    fn a_change_made_while_no_read_is_pending_is_in_the_next_status() {
+        use sgd_workspace::platform::FileWatcher;
+        use sgd_workspace::workflow::CheckoutWatch;
+
+        use crate::views::test_support::Sandbox;
+
+        let sandbox = Sandbox::new("drain-gaps");
+        let git = sgd_core::Git::native(Vec::new());
+        let watcher: Arc<dyn FileWatcher> = Arc::new(super::PlatformFileWatcher);
+        let mut wrong = Vec::new();
+        for point in [Point::BeforeTheFirstRead, Point::BetweenReads, Point::AfterLostEvents] {
+            let checkout = sandbox.repository(&format!("{point:?}"), &[("a.txt", "one\n"), ("b.txt", "two\n")]);
+            let location = git.open(&checkout).expect("the checkout opens");
+            // the folder as the watch spells it
+            let root = CheckoutWatch::roots(&location)[0].folder.clone();
+            let root = std::path::Path::new(&root);
+            let watch = CheckoutWatch::new(Some(watcher.clone()));
+            let watching = |limit: Duration| {
+                let started = std::time::Instant::now();
+                while !watch.is_watching(&location) && started.elapsed() < limit {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                watch.is_watching(&location)
+            };
+            let mut position = watch.sequence();
+            let status = |position: &mut u64| {
+                let journal = watch.journal_since(&location, *position);
+                *position = journal.now;
+                let status = git.status_since(&location, &journal).expect("the status reads");
+                let paths: Vec<String> = status.changes.into_iter().map(|change| change.path).collect();
+                (paths, git.last_route("status").unwrap_or("none"))
+            };
+            let go = if point == Point::BeforeTheFirstRead {
+                let (arrived, go) = hold(root, point);
+                watch.watch(&location);
+                arrived();
+                // (a watch that says it began although nothing is watched yet says so at once)
+                if watching(Duration::from_millis(500)) {
+                    wrong.push(format!("{point:?}: the checkout counts as watched before the first read"));
+                }
+                go
+            } else {
+                watch.watch(&location);
+                assert!(watching(Duration::from_secs(10)), "the watch did not start");
+                status(&mut position);
+                let (arrived, mut go) = hold(root, Point::BetweenReads);
+                std::fs::write(checkout.join("b.txt"), "two, changed\n").unwrap();
+                arrived();
+                if point == Point::AfterLostEvents {
+                    // more than the system's buffer (64 KiB) holds while no read takes it
+                    let (lost, go_on) = hold(root, point);
+                    std::fs::create_dir_all(checkout.join("flood")).unwrap();
+                    for n in 0..1_500 {
+                        std::fs::write(checkout.join("flood").join(format!("{}{n}", "x".repeat(60))), "").unwrap();
+                    }
+                    let _ = go.send(());
+                    go = go_on;
+                    lost();
+                }
+                go
+            };
+            let (before, first) = status(&mut position);
+            assert!(!before.iter().any(|path| path == "a.txt"), "{point:?}: {before:?}");
+            std::fs::write(checkout.join("a.txt"), "one, changed in the gap\n").unwrap();
+            let _ = go.send(());
+            assert!(watching(Duration::from_secs(10)), "{point:?}: the watch did not go on");
+            let (after, second) = status(&mut position);
+            if !after.iter().any(|path| path == "a.txt") {
+                wrong.push(format!("{point:?}: the change is not in the next status (read {second})"));
+            }
+            // and the watch still answers: the next change alone is read
+            std::fs::write(checkout.join("c.txt"), "new\n").unwrap();
+            let (last, third) = status(&mut position);
+            assert!(last.iter().any(|path| path == "c.txt"), "{point:?}: {last:?}");
+            assert_eq!(third, "incremental", "{point:?}");
+            eprintln!("EVIDENCE|drain gaps|{point:?}: statuses read {first}, {second}, {third}");
+            watch.stop();
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A watched folder that goes away: the checkout no longer counts as watched, so every activation reads it again.
+    #[test]
+    fn a_checkout_whose_folder_went_away_no_longer_counts_as_watched() {
+        use sgd_workspace::platform::FileWatcher;
+        use sgd_workspace::workflow::CheckoutWatch;
+
+        let base = std::env::temp_dir().join(format!("simplegit-drain-gone-{}", std::process::id()));
+        let (tree, git) = (base.join("tree"), base.join("git"));
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&git).unwrap();
+        let location = sgd_core::RepositoryLocation {
+            common_directory: git.clone(),
+            git_directory: git.clone(),
+            worktree_path: Some(tree.clone()),
+            is_bare: false,
+        };
+        let watcher: Arc<dyn FileWatcher> = Arc::new(super::PlatformFileWatcher);
+        let watch = CheckoutWatch::new(Some(watcher));
+        watch.watch(&location);
+        let becomes = |wanted: bool| {
+            let started = std::time::Instant::now();
+            while watch.is_watching(&location) != wanted {
+                assert!(started.elapsed() < Duration::from_secs(10), "is_watching did not become {wanted}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        becomes(true);
+        std::fs::remove_dir(&git).unwrap();
+        becomes(false);
+        assert!(watch.journal_since(&location, watch.sequence()).paths.is_none());
+        watch.stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// T3 end to end: the platform watcher, the checkout watch's journal and `Git::status_since`. A file created or

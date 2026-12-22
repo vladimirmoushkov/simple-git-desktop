@@ -18,13 +18,13 @@
 //! Deviation: the watches start on a thread of their own (C#: `Task.Run`).
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{MAIN_SEPARATOR, Path};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sgd_core::RepositoryLocation;
 
-use crate::platform::{FileWatcher, WatchHandle};
+use crate::platform::{ChangedCallback, FileWatcher, WatchHandle};
 use crate::settings::PathKeys;
 
 /// One watched folder and the paths below it whose events do not count (folders end with a separator).
@@ -95,13 +95,21 @@ impl Root {
 
 struct Watched {
     location: RepositoryLocation,
-    watches: Vec<WatchHandle>,
-    /// The working tree's watch in `watches`, drained before the journal is read.
-    tree: Option<usize>,
+    /// Every root's watch under one handle (one thread on Windows), drained before the journal is read.
+    watch: WatchHandle,
+    /// The working tree is watched (its events feed the journal).
+    tree: bool,
     complete: bool,
     /// An event handler panicked: the platform's watcher thread would have ended with it, and the signal can no longer
     /// be trusted, so the checkout is not "watched" any more (every activation reads the status again).
     failed: Arc<AtomicBool>,
+}
+
+impl Watched {
+    /// Every root is followed, now as at the start.
+    fn is_running(&self) -> bool {
+        self.complete && self.watch.is_whole() && !self.failed.load(Ordering::SeqCst)
+    }
 }
 
 /// C#: `CheckoutWatch`.
@@ -150,8 +158,7 @@ impl CheckoutWatch {
     pub fn journal_since(&self, location: &RepositoryLocation, since: u64) -> sgd_core::WatchJournal {
         let current = self.current.lock().unwrap().clone();
         let drained = current.as_ref().is_some_and(|current| {
-            same(&current.location, location)
-                && current.tree.is_some_and(|tree| current.watches[tree].drain(DRAIN_TIMEOUT))
+            same(&current.location, location) && current.tree && current.watch.drain(DRAIN_TIMEOUT)
         });
         let watching = drained && self.is_watching(location);
         let mut journal = self.journal();
@@ -177,9 +184,11 @@ impl CheckoutWatch {
 
     /// Every root of `location` is watched, so an unchanged `sequence` means no change.
     pub fn is_watching(&self, location: &RepositoryLocation) -> bool {
-        self.current.lock().unwrap().as_ref().is_some_and(|current| {
-            current.complete && !current.failed.load(Ordering::SeqCst) && same(&current.location, location)
-        })
+        self.current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|current| current.is_running() && same(&current.location, location))
     }
 
     /// Watches `location` (the previous checkout's watches stop). The watches start on a worker; until all of them
@@ -225,13 +234,7 @@ impl CheckoutWatch {
     /// the folder was first asked about (it is followed from then on); None when nothing is watched. Equal answers
     /// mean no change below the folder in between.
     pub fn sequence_under(&self, folder: &Path) -> Option<u64> {
-        if !self
-            .current
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|current| current.complete && !current.failed.load(Ordering::SeqCst))
-        {
+        if !self.current.lock().unwrap().as_ref().is_some_and(|current| current.is_running()) {
             return None;
         }
         let key = full(&folder.to_string_lossy());
@@ -241,15 +244,14 @@ impl CheckoutWatch {
 
     fn start(self: Arc<Self>, location: RepositoryLocation, generation: u64) {
         let Some(watcher) = self.watcher.clone() else { return };
-        let mut watches = Vec::new();
-        let mut complete = true;
         let failed = Arc::new(AtomicBool::new(false));
-        let mut tree = None;
-        for root in Self::roots(&location) {
+        let roots = Self::roots(&location);
+        let mut folders: Vec<(PathBuf, ChangedCallback)> = Vec::new();
+        for root in &roots {
             let weak = Arc::downgrade(&self);
             let event_root = root.clone();
             let failed = failed.clone();
-            let callback = Box::new(move |path: Option<&Path>| {
+            let callback: ChangedCallback = Box::new(move |path: Option<&Path>| {
                 if let Some(this) = weak.upgrade() {
                     let path = path.map(|path| path.to_string_lossy().into_owned());
                     // A panic here would end the platform's watcher thread without a word. It is counted as lost events
@@ -266,21 +268,21 @@ impl CheckoutWatch {
                     }
                 }
             });
-            let working_tree = root.working_tree;
-            match watcher.watch(Path::new(&root.folder), callback) {
-                Ok(handle) => {
-                    if working_tree {
-                        tree = Some(watches.len());
-                    }
-                    watches.push(handle);
-                }
+            folders.push((PathBuf::from(&root.folder), callback));
+        }
+        let (watch, results) = watcher.watch_all(folders);
+        let mut complete = results.len() == roots.len();
+        let mut tree = false;
+        for (root, result) in roots.iter().zip(results) {
+            match result {
+                Ok(()) => tree |= root.working_tree,
                 Err(error) => {
                     log::info!("not watching {}: {error:#}", root.folder);
                     complete = false;
                 }
             }
         }
-        let watched = Arc::new(Watched { location, watches, tree, complete, failed });
+        let watched = Arc::new(Watched { location, watch, tree, complete, failed });
         let mut current = self.current.lock().unwrap();
         // A newer watch or stop came first: these watches are not needed (dropped here).
         if generation == self.generation.load(Ordering::SeqCst) {

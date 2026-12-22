@@ -35,8 +35,8 @@ use sgd_workspace::platform::{
 use sgd_workspace::selectors::RepositoryItem;
 use sgd_workspace::settings::{
     AppSettings, GitAuthentication, GitAuthenticationKind, GitIdentity, IdentitiesDialog, PathKeys, RecentRepository,
-    RepositorySettingsDialog, SettingsDialog, SettingsFeature, SettingsLocation, SettingsStore, SpeedUpFeature,
-    SpeedUpGit, WaitingWatch,
+    RepositoryPreferences, RepositorySettingsDialog, SettingsDialog, SettingsFeature, SettingsLocation, SettingsStore,
+    SpeedUpFeature, SpeedUpGit, WaitingWatch,
 };
 use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel, TitleBarViewModel};
 use sgd_workspace::threading::ManualClock;
@@ -664,6 +664,50 @@ fn repository_settings_read_a_remote_and_open_its_website_without_a_git_program(
     );
     assert!(rig.launcher.calls().contains(&"uri https://git.example.com/team/remoted".to_string()));
     rig.cancel(cx, &dialog);
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}
+
+/// Under the built-in engine Repository settings shows "Refresh from file changes" in place of Speed up Git (on until
+/// turned off, saved per repository), and a line about Git's own speed-ups an earlier version left on, whose Turn off
+/// removes them from the repository's configuration without a Git program (design note `speedup-native`, 4).
+#[gpui::test]
+fn repository_settings_turn_off_refresh_from_file_changes_and_git_s_own_file_monitor(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("repository-settings-refresh");
+    let repo = repository(&sandbox, "watched");
+    run(&repo, &["config", "core.fsmonitor", "true"]);
+    run(&repo, &["config", "core.untrackedCache", "true"]);
+    let git = Git::native(Vec::new());
+    let rig = Rig::with_git(cx, git.clone(), |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    let common = rig.common_directory(cx);
+    assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+    let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+    dialog.read_with(cx, |dialog, _| {
+        assert!(dialog.refresh_offered() && !dialog.speed_up_offered());
+        assert!(dialog.refresh_from_changes() && dialog.can_change_refresh(), "on until turned off");
+    });
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.can_turn_off_git_speed_ups())));
+    assert_eq!(
+        dialog.read_with(cx, |dialog, _| dialog.git_speed_ups_line()),
+        Some("Git's own file monitor is on for this repository.")
+    );
+    dialog.update(cx, |dialog, cx| dialog.turn_off_git_speed_ups(cx));
+    rig.wait_notice(cx, "Git's own speed-ups turned off");
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.git_speed_ups_line().is_none())));
+    let config = std::fs::read_to_string(repo.join(".git").join("config")).unwrap();
+    assert!(!config.contains("fsmonitor") && !config.contains("untrackedCache"), "{config}");
+    dialog.update(cx, |dialog, cx| dialog.set_refresh_from_changes(false, cx));
+    rig.accept(cx, &dialog);
+    assert!(!RepositoryPreferences::refreshes_from_file_changes(&rig.current_settings(cx), &common));
+    // Opened again, the box shows what was saved; ticked and saved again, the repository is off the list.
+    assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+    let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+    assert!(!dialog.read_with(cx, |dialog, _| dialog.refresh_from_changes()));
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| !dialog.is_working())));
+    dialog.update(cx, |dialog, cx| dialog.set_refresh_from_changes(true, cx));
+    rig.accept(cx, &dialog);
+    assert!(rig.current_settings(cx).refresh_from_file_changes_off.is_empty());
     assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }
 

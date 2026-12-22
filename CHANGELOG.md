@@ -7,6 +7,7 @@
 - Remote operations ask when they need something instead of failing: an unknown SSH server (trust it or cancel), a key's passphrase, a user name and password or token, the Windows account for a server that asks for it, and an untrusted certificate. A dialog opens over the clone, fetch, pull, push or connection check, the operation runs again with your answer, and Cancel ends it as cancelled. A changed SSH host key is explained and cannot be accepted. Secrets are typed into a masked field that offers no copy, undo or reveal, is cleared when the dialog closes, and is never written to the settings, the logs or the accessibility tree.
 - Settings lists the servers you approved for your Windows account and the certificates you trusted, with Remove.
 - History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
+- With the built-in engine, Repository settings has "Refresh from file changes" in place of Speed up Git: on by default, turned off per repository, and disabled on network drives. When Git's own file monitor or untracked-files cache is still on in a repository (as an earlier version's Speed up Git left it), a line says so, and its Turn off removes them from the repository's configuration as `git config --unset` does.
 
 ### Changed
 

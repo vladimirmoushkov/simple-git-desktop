@@ -380,6 +380,10 @@ pub struct AppSettings {
     pub speed_up_git: Option<bool>,
     /// The one-time offer to speed up Git for the repositories already in the list was made (whatever the answer).
     pub speed_up_git_offered: bool,
+    /// Repositories (common directories) whose "Refresh from file changes" is turned off in Repository settings: every
+    /// refresh reads their working folder in full. On for the rest (the built-in engine's speed-up). Written only
+    /// when it lists one, so the C# edition's files keep their shape.
+    pub refresh_from_file_changes_off: Vec<String>,
     /// Settings' "Check for updates": ask GitHub for the latest release at most once a day. On unless turned off;
     /// never used by the Microsoft Store edition, which the Store updates.
     pub check_for_updates: bool,
@@ -411,6 +415,7 @@ impl Default for AppSettings {
             comparison_layout: None,
             speed_up_git: None,
             speed_up_git_offered: false,
+            refresh_from_file_changes_off: Vec::new(),
             check_for_updates: true,
             last_update_check: None,
             skipped_update: None,
@@ -480,6 +485,9 @@ impl AppSettings {
             "ComparisonLayout" => self.comparison_layout = value.to()?,
             "SpeedUpGit" => self.speed_up_git = value.to()?,
             "SpeedUpGitOffered" => self.speed_up_git_offered = value.to()?,
+            "RefreshFromFileChangesOff" => {
+                self.refresh_from_file_changes_off = list::<Option<String>>(&value)?.into_iter().flatten().collect();
+            }
             "CheckForUpdates" => self.check_for_updates = value.to()?,
             "LastUpdateCheck" => {
                 self.last_update_check = match value.to::<Option<String>>()? {
@@ -548,6 +556,14 @@ impl AppSettings {
             }
         }
         self.follow_default_identity = follow;
+        let mut off: Vec<String> = Vec::new();
+        for path in &self.refresh_from_file_changes_off {
+            let normalized = PathKeys::normalize(path);
+            if !path.trim().is_empty() && !off.iter().any(|existing| PathKeys::equals(existing, &normalized)) {
+                off.push(normalized);
+            }
+        }
+        self.refresh_from_file_changes_off = off;
         let mut authors = RepositoryMap::new();
         for (key, identity) in self.author_by_repository.iter() {
             authors.insert(&PathKeys::normalize(key), identity.clone());
@@ -592,6 +608,9 @@ impl Serialize for AppSettings {
         map.serialize_entry("ComparisonLayout", &self.comparison_layout)?;
         map.serialize_entry("SpeedUpGit", &self.speed_up_git)?;
         map.serialize_entry("SpeedUpGitOffered", &self.speed_up_git_offered)?;
+        if !self.refresh_from_file_changes_off.is_empty() {
+            map.serialize_entry("RefreshFromFileChangesOff", &self.refresh_from_file_changes_off)?;
+        }
         map.serialize_entry("CheckForUpdates", &self.check_for_updates)?;
         map.serialize_entry("LastUpdateCheck", &last_check)?;
         map.serialize_entry("SkippedUpdate", &self.skipped_update)?;
@@ -684,6 +703,30 @@ mod tests {
         );
         assert_eq!(settings.serialize(), expected);
         assert_eq!(AppSettings::parse(expected).unwrap(), settings);
+    }
+
+    /// "Refresh from file changes" turned off is kept per repository, and the key is written only when it lists one
+    /// (the file keeps the C# edition's shape otherwise).
+    #[test]
+    fn refresh_from_file_changes_off_round_trips_and_is_written_only_when_used() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.serialize().contains("RefreshFromFileChangesOff"));
+        crate::settings::RepositoryPreferences::set_refresh_from_file_changes(
+            &mut settings,
+            "C:/dev/orchard/.git",
+            false,
+        );
+        let text = settings.serialize();
+        assert!(text.contains("RefreshFromFileChangesOff"), "{text}");
+        let read = AppSettings::parse(&text).unwrap();
+        assert!(!crate::settings::RepositoryPreferences::refreshes_from_file_changes(&read, "C:/dev/orchard/.git"));
+        assert!(crate::settings::RepositoryPreferences::refreshes_from_file_changes(&read, "C:/dev/meadow/.git"));
+        crate::settings::RepositoryPreferences::set_refresh_from_file_changes(
+            &mut settings,
+            "C:/dev/orchard/.git",
+            true,
+        );
+        assert!(!settings.serialize().contains("RefreshFromFileChangesOff"));
     }
 
     #[test]

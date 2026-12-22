@@ -118,6 +118,12 @@ guessed.
 - **A panic is never a value.** A panic in the middle of a path or a read becomes "not removed completely" or a refusal,
   never "clean", "safe" or "done".
 
+**Known limit of reftable repositories** (they are refused today; this counts when they open). The file `tables.list` names the
+tables that hold the references. A list that is empty, cut inside a line or names a table that is not there is an error, and
+no table is deleted (`third_party/libgit2-sys/README.md`, patches 11, 13 and 18). A list that lacks one whole line is a valid list,
+for Git too: the references of that table are missing, without an error, until the line is back, and `git pack-refs` or
+`git gc` may delete the table.
+
 ## What was rejected
 
 - **Keeping WPF and adding a second frontend later.** It would keep two interaction layers in step, and R32's code-behind holds the workflows that have to move anyway.

@@ -1694,11 +1694,12 @@ pub(super) fn parallel_chunked<T: Sync, R: Send, S>(
             if first >= items.len() {
                 break;
             }
-            for at in first..(first + chunk).min(items.len()) {
+            let end = (first + chunk).min(items.len());
+            for (offset, item) in items[first..end].iter().enumerate() {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                done.push((at, work(&mut state, &items[at])));
+                done.push((first + offset, work(&mut state, item)));
             }
         }
         done
@@ -2314,7 +2315,7 @@ mod in_place_tests {
     /// and a worker that has cleared its cache refuses a path through the link at once.
     #[test]
     fn a_folder_replaced_by_a_link_is_noticed_within_the_flush_interval() {
-        assert!(FOLDER_CACHE_FILES <= 16, "the approved interval");
+        const { assert!(FOLDER_CACHE_FILES <= 16, "the approved interval") };
         let base = folder("junction");
         let (root, outside) = (base.join("root"), base.join("outside"));
         std::fs::create_dir_all(root.join("d")).unwrap();

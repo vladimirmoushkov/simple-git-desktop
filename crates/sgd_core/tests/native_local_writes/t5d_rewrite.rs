@@ -85,6 +85,18 @@ fn assert_undo(what: &str, pair: &Pair, branch: &str, time: i64) {
     assert_equal_after(what, pair);
 }
 
+/// The first commit is packed at an older version, beside a reference whose name is not UTF-8: the branch must be gone after
+/// the undo, not back at that version.
+#[test]
+fn undo_of_the_first_commit_removes_a_packed_branch_beside_a_name_that_is_not_utf8() {
+    let sb = Sandbox::new("t5d_undo_packed_bytes");
+    let pair = Pair::empty(&sb);
+    pair.both(super::packed_bytes::first_commit_packed_and_amended);
+    assert_undo("the first commit, packed", &pair, "main", T0 + 900);
+    assert_eq!(branch_id(&pair.native, "main"), None);
+    super::packed_bytes::assert_same_packed("the first commit, packed", &pair);
+}
+
 #[test]
 fn undo_matches_git_with_a_clean_index() {
     let sb = Sandbox::new("t5d_undo_clean");

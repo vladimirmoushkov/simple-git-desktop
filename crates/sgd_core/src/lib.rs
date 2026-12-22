@@ -64,6 +64,7 @@ mod process;
 mod process_tree;
 mod progress;
 mod reads;
+mod ref_store;
 mod repository;
 mod revisions;
 mod scan_gate;

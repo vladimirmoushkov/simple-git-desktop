@@ -29,7 +29,6 @@ pub mod commit;
 pub mod config;
 pub mod config_text;
 pub mod guards;
-pub mod head;
 pub mod hooks;
 pub mod identity;
 pub mod index_txn;
@@ -43,12 +42,12 @@ pub mod merge_state;
 pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
-pub mod refs;
 pub mod rewrite;
 pub mod staging;
 pub mod worktree_guard;
 pub mod worktree_writer;
 
+pub use crate::ref_store::{head, refs};
 pub use branches::{
     BranchDeleted, InterruptedRename, create_branch, delete_branch, finish_interrupted_rename, interrupted_rename,
     rename_branch, switch_branch, switch_branch_with_notices, switch_branch_with_progress,

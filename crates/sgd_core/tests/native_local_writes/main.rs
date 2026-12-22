@@ -38,6 +38,7 @@ mod g2fix2_failures;
 mod g2fix2_worktree;
 mod g2fix3_notes;
 mod g2fix3_writer;
+mod interrupted_rename;
 mod g2fix4;
 mod g2fix5;
 mod g2fix6;

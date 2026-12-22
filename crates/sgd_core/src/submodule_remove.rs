@@ -366,8 +366,12 @@ impl Git {
         {
             let removal = remove_untracked_in(place, &[PathBuf::from(name)], None);
             if !removal.notices.is_empty() {
+                let beside = match place == git_directory {
+                    true => "",
+                    false => " It shows as untracked until you delete it; do not commit it.",
+                };
                 notes.push(format!(
-                    "The submodule is removed, but its folder could not be deleted completely. The rest is in {}: {}",
+                    "The submodule is removed, but its folder could not be deleted completely. The rest is in {}: {}.{beside}",
                     aside.display(),
                     removal.notices.join("; ")
                 ));

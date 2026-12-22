@@ -166,7 +166,17 @@ impl<D: FormModel> FormView<D> {
                 this.update(cx, |this, cx| this.change(cx, |form| form.set_text(id, path))).ok();
             }
             Ok(None) => {}
-            Err(error) => log::warn!("the file dialog failed: {error:#}"),
+            Err(error) => {
+                log::warn!("the file dialog failed: {error:#}");
+                // In the dialog's error line; the box stays usable and the next change of the form clears it.
+                this.update(cx, |this, cx| {
+                    this.dialog.update(cx, |dialog, cx| {
+                        dialog.dialog_mut().error = Some(error.to_string());
+                        cx.notify();
+                    })
+                })
+                .ok();
+            }
         })
         .detach();
     }

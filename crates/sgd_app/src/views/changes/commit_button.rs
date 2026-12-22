@@ -53,6 +53,8 @@ pub(super) fn commit_button(
         .justify_center()
         .w_full()
         .h(px(32.))
+        // the line height of `middle_text` for this size, so that the prefix and the branch sit on one line
+        .line_height(px(17.))
         .flex_none()
         .rounded(px(6.))
         .bg(bg)
@@ -68,12 +70,14 @@ pub(super) fn commit_button(
         .on_click(|_, window, cx| {
             execute(changes_commands::COMMIT, window, cx);
         })
-        .child(div().flex_none().child(prefix))
+        .child(div().flex_none().relative().child(crate::kit::probe("commit:prefix")).child(prefix))
         .when(!branch.is_empty(), |d| {
-            d.child(div().ml(px(4.)).min_w(px(0.)).flex().child(middle_text(branch, fg).weight(if enabled {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::NORMAL
-            })))
+            d.child(div().ml(px(4.)).min_w(px(0.)).flex().relative().child(crate::kit::probe("commit:branch")).child(
+                middle_text(branch, fg).weight(if enabled {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                }),
+            ))
         })
 }

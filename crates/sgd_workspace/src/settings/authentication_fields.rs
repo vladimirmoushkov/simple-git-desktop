@@ -44,6 +44,8 @@ pub struct AuthenticationFields {
     detection_ok: bool,
     is_detecting: bool,
     path_problem: Option<String>,
+    /// Why Browse could not show a dialog; gone with the next change of the key path or the mode.
+    picker_error: Option<String>,
     is_enabled: bool,
     restoring: bool,
     detection_generation: u64,
@@ -70,6 +72,7 @@ impl AuthenticationFields {
             detection_ok: false,
             is_detecting: false,
             path_problem: None,
+            picker_error: None,
             is_enabled: true,
             restoring: false,
             detection_generation: 0,
@@ -196,7 +199,8 @@ impl AuthenticationFields {
     }
 
     pub fn key_error(&self) -> Option<String> {
-        self.path_problem.clone().filter(|problem| self.show_key() && problem.contains("key"))
+        let problem = self.path_problem.clone().filter(|problem| problem.contains("key"));
+        self.picker_error.clone().or(problem).filter(|_| self.show_key())
     }
 
     /// Shows a saved mode without auto-filling or clearing anything.
@@ -248,10 +252,20 @@ impl AuthenticationFields {
         let start =
             if self.key_path.is_empty() { self.default_key_folder() } else { OsPaths::parent(os, &self.key_path) };
         let filters = [FileFilter::new("Key files", &["*"])];
+        self.picker_error = None;
+        cx.notify();
         let pick = files.pick_file("Choose the private key file", start.as_deref(), &filters, cx);
-        self.pick_task = cx.spawn(async move |this, cx| {
-            if let Ok(Some(picked)) = pick.await {
+        self.pick_task = cx.spawn(async move |this, cx| match pick.await {
+            Ok(Some(picked)) => {
                 let _ = this.update(cx, |this, cx| this.set_key_path(picked, cx));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!("the file dialog failed: {error:#}");
+                let _ = this.update(cx, |this, cx| {
+                    this.picker_error = Some(error.to_string());
+                    cx.notify();
+                });
             }
         });
     }
@@ -268,6 +282,7 @@ impl AuthenticationFields {
         }
         self.previous = self.mode.kind;
         self.path_problem = None;
+        self.picker_error = None;
         cx.notify();
         self.detect(cx);
         self.check_paths(cx);
@@ -278,6 +293,7 @@ impl AuthenticationFields {
         if self.restoring {
             return;
         }
+        self.picker_error = None;
         self.check_paths(cx);
         cx.notify();
         cx.emit(AuthenticationFieldsChanged);

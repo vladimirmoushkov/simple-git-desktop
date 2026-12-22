@@ -903,7 +903,7 @@ fn file_is_executable(stat: &std::fs::Metadata) -> bool {
 }
 
 /// An index entry with the stat fields libgit2 itself would take from `stat` (the id, mode and path are the caller's).
-fn stat_entry(stat: &std::fs::Metadata) -> IndexEntry {
+pub(crate) fn stat_entry(stat: &std::fs::Metadata) -> IndexEntry {
     let time = |t: std::io::Result<std::time::SystemTime>| {
         t.ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())

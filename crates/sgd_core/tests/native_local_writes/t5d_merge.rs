@@ -602,3 +602,128 @@ fn a_merge_with_a_date_the_engine_does_not_read_is_declined_before_it_writes() {
     );
     assert!(again.is_ok(), "{again:?}");
 }
+
+/// A folder whose files cannot be removed while this lives (its rights are taken away). `None` where rights stop
+/// nothing (Windows, or a superuser).
+struct Kept(Vec<std::path::PathBuf>);
+
+impl Kept {
+    fn folder(pair: &Pair, name: &str) -> Option<Kept> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let folders = vec![pair.git.join(name), pair.native.join(name)];
+            for folder in &folders {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            let kept = Kept(folders);
+            if std::fs::write(kept.0[0].join("probe"), "").is_err() {
+                return Some(kept);
+            }
+            std::fs::remove_file(kept.0[0].join("probe")).unwrap();
+        }
+        let _ = (pair, name);
+        evidence("merge notices", "not run: a folder's rights stop nothing here");
+        None
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for folder in &self.0 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// A file the merge removes and cannot (its folder may not be written): Git warns, leaves it and goes on. The engine
+/// does the same, and names the file: with the result when the merge is done, in the error when it stops.
+#[test]
+fn a_file_a_merge_cannot_remove_is_left_and_named_as_git_does() {
+    for (name, main_edit) in
+        [("fast_forward", None), ("clean", Some(("b.txt", "b main\n"))), ("conflict", Some(("a.txt", "main\n")))]
+    {
+        let sb = Sandbox::new(&format!("t5dm_kept_{name}"));
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            write(d, "a.txt", "a\n");
+            write(d, "b.txt", "b\n");
+            write(d, "held/x.txt", "x\n");
+            commit_all(d, T0, "base");
+            git_ok(d, &["switch", "-q", "-c", "side"]);
+            std::fs::remove_file(d.join("held/x.txt")).unwrap();
+            write(d, "a.txt", "side\n");
+            commit_all(d, T0 + 100, "side work");
+            git_ok(d, &["switch", "-q", "main"]);
+            if let Some((file, text)) = main_edit {
+                write(d, file, text);
+                commit_all(d, T0 + 200, "main work");
+            }
+        });
+        let Some(kept) = Kept::folder(&pair, "held") else { return };
+        let cancel = Cancel::new();
+        let (git_tip, native_tip) = (tip(&pair.git), tip(&pair.native));
+        let o = git_dated_try(&pair.git, T0 + 300, &["merge", "--ff", "--no-edit", "--", "refs/heads/side"]);
+        assert_ne!(git_tip, "", "{name}");
+        let n = sgd_core::native_write::integrate::merge_branch_with_notices(
+            &native_dated(T0 + 300),
+            &pair.location(),
+            "main",
+            &native_tip,
+            "side",
+            None,
+            &cancel,
+        );
+        drop(kept);
+        assert!(o.text().contains("unable to unlink 'held/x.txt'"), "{name}: {}", o.text());
+        assert_eq!(o.ok(), n.is_ok(), "{name}: git {}, native {n:?}", o.text());
+        let said = match &n {
+            Ok(notices) => notices.join("\n"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(said.matches("held/x.txt could not be removed").count(), 1, "{name}: {said}");
+        assert!(pair.native.join("held/x.txt").exists(), "{name}");
+        assert_eq!(head_commit_text(&pair.git), head_commit_text(&pair.native), "{name}: the commit differs");
+        assert_same(name, &pair);
+        assert_eq!(state_files(&pair.git), state_files(&pair.native), "{name}: the state files differ");
+    }
+}
+
+/// Git runs a merge driver of the user's own; the engine declines the merge by name and leaves everything as it was.
+#[test]
+fn a_merge_a_custom_driver_would_make_is_declined_and_changes_nothing() {
+    for (name, attributes) in [("default", ""), ("attribute", "a.txt merge=mine\n")] {
+        let sb = Sandbox::new(&format!("t5dm_driver_{name}"));
+        let pair = history(
+            &sb,
+            |d| {
+                replace_line(d, "a.txt", "line 2", "line two");
+                commit_all(d, T0 + 100, "side");
+            },
+            |d| {
+                replace_line(d, "a.txt", "line 7", "line seven");
+                commit_all(d, T0 + 200, "main");
+            },
+        );
+        pair.both(|d| {
+            git_ok(d, &["config", "merge.mine.driver", "echo DRIVER > %A"]);
+            if attributes.is_empty() {
+                git_ok(d, &["config", "merge.default", "mine"]);
+            } else {
+                write(d, ".gitattributes", attributes);
+            }
+        });
+        let before = (snapshot(&pair.native), state_files(&pair.native));
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        assert!(o.is_ok(), "{name}: {o:?}");
+        assert_eq!(read(&pair.git, "a.txt"), "DRIVER\n", "{name}: Git runs the driver");
+        let error = n.expect_err("declined");
+        assert!(sgd_core::unsupported(&error).is_some(), "{name}: {error:#}");
+        let said = error.to_string();
+        assert!(said.contains("a.txt") && said.contains("mine"), "{name}: {said}");
+        assert_eq!((snapshot(&pair.native), state_files(&pair.native)), before, "{name}: something changed");
+        assert!(lock_files(&pair.native).is_empty(), "{name}: {:?}", lock_files(&pair.native));
+    }
+}

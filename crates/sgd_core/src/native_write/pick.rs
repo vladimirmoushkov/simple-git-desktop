@@ -24,7 +24,7 @@ use super::head::LogEntry;
 use super::hooks::{HookSet, Strength};
 use super::identity::{self, Ident, Role};
 use super::integrate::{
-    MERGE_WORDING, land, land_changes, move_branch, refuse_unreproduced_hooks, staged_paths, worked_tree,
+    MERGE_WORDING, land, land_changes, move_branch, refuse_unreproduced_hooks, said_with, staged_paths, worked_tree,
     write_state_file,
 };
 use super::merge_compute::{MergedEntry, compute_with_base};
@@ -74,6 +74,8 @@ struct Run<'a> {
     comment: u8,
     advice: bool,
     created: Vec<Oid>,
+    /// The files that could not be handled and were left as they are (Git prints a warning for each).
+    notices: Vec<String>,
     progress: Option<&'a dyn Fn(Progress)>,
     cancel: &'a Cancel,
 }
@@ -125,6 +127,7 @@ impl<'a> Run<'a> {
             comment,
             advice,
             created: Vec::new(),
+            notices: Vec::new(),
             progress,
             cancel,
         })
@@ -203,6 +206,7 @@ impl<'a> Run<'a> {
             self.cancel,
         )
         .map_err(pick_failed)?;
+        self.notices.extend(landed.notices);
         if landed.rewritten {
             let _ = self.hooks.run(
                 "post-index-change",
@@ -392,8 +396,9 @@ impl<'a> Run<'a> {
 
     fn result(&self, outcome: Outcome, created: Vec<String>, summary: String) -> Result<CherryPickResult> {
         match outcome {
-            Outcome::Done => Ok(CherryPickResult::done(summary, created)),
+            Outcome::Done => Ok(CherryPickResult::done(said_with(&summary, &self.notices), created)),
             Outcome::Stopped { kind, paths, message } => {
+                let message = said_with(&message, &self.notices);
                 let state = self.git.read_cherry_pick_state(self.location)?;
                 Ok(CherryPickResult { state, stop: Some(kind), conflicted_paths: paths, message, created: Vec::new() })
             }

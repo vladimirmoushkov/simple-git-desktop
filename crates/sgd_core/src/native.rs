@@ -2990,9 +2990,14 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
 /// address there may hold a password.
 fn unread_status(repo: &Repository, error: &git2::Error) -> Decline {
     let modules = repo.workdir().map(|top| top.join(".gitmodules")).filter(|file| file.is_file());
-    match modules.and_then(|file| Some((git2::Config::open(&file).err()?, file))) {
-        Some((mistake, file)) => {
-            let line = line_of_mistake(mistake.message(), &std::fs::read(file).unwrap_or_default());
+    let bytes = match modules.as_ref().map(std::fs::read) {
+        Some(Err(reason)) => return Decline::new(format!("the file .gitmodules cannot be read ({reason})")),
+        Some(Ok(bytes)) => bytes,
+        None => Vec::new(),
+    };
+    match modules.and_then(|file| git2::Config::open(&file).err()) {
+        Some(mistake) => {
+            let line = line_of_mistake(mistake.message(), &bytes);
             let place = line.map(|line| format!(", line {line}")).unwrap_or_default();
             Decline::new(format!("the file .gitmodules has a mistake in it{place}"))
         }
@@ -3018,6 +3023,30 @@ fn line_of_mistake(said: &str, text: &[u8]) -> Option<usize> {
     };
     let comment = |line: &[u8]| matches!(line.trim_ascii_start().first(), Some(b'#' | b';'));
     text.split(|byte| *byte == b'\n').position(|line| !comment(line) && has_no_escape(line)).map(|index| index + 1)
+}
+
+#[cfg(all(test, unix))]
+mod unread_status_tests {
+    /// What is said when libgit2 gave no status: a mistake only where the bytes were read and do not parse.
+    #[test]
+    fn a_status_that_failed_names_what_is_wrong_with_gitmodules() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("sgd-unread-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = git2::Repository::init(&root).unwrap();
+        let error = git2::Error::from_str("x https://u:secret@example.invalid/");
+        let said = || super::unread_status(&repo, &error).reason().to_string();
+        assert_eq!(said(), "libgit2 could not read the status (None, GenericError)");
+        let modules = root.join(".gitmodules");
+        std::fs::write(&modules, "[a]\n\tb = c\\d\n").unwrap();
+        assert_eq!(said(), "the file .gitmodules has a mistake in it, line 2");
+        std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&modules).is_err() {
+            let said = said();
+            assert!(said.starts_with("the file .gitmodules cannot be read (Permission denied"), "{said}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[cfg(test)]

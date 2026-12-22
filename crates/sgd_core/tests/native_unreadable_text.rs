@@ -381,3 +381,148 @@ fn a_conflicted_name_that_is_not_utf_8_leaves_no_stage_0() {
     assert_eq!(git_ok(&pair.git, &["ls-files", "-s"]), git_ok(&pair.native, &["ls-files", "-s"]));
     assert_eq!(git_ok(&pair.git, &["status", "--porcelain"]), git_ok(&pair.native, &["status", "--porcelain"]));
 }
+
+/// The merge attributes of a file with a byte that is not UTF-8 count, wherever Git reads them.
+#[test]
+fn merge_attributes_count_in_a_file_that_is_not_utf_8() {
+    merge_attributes(&["info", "setting", "another user's"]);
+}
+
+/// The person's standard file is one for the whole process: its cases have a process of their own.
+#[test]
+fn merge_attributes_count_in_the_standard_file() {
+    const CHILD: &str = "SGD_STANDARD_ATTRIBUTES";
+    if std::env::var_os(CHILD).is_some() {
+        return merge_attributes(&["standard", "standard, replaced"]);
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "merge_attributes_count_in_the_standard_file", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn merge_attributes(places: &[&str]) {
+    let mut wrong = Vec::new();
+    for rule in
+        ["*.txt -merge", "*.txt merge=binary", "*.txt merge=union", "*.txt conflict-marker-size=20", "*.txt text"]
+    {
+        for &place in places {
+            let sb = Sandbox::new("unreadable_attributes");
+            let pair = Pair::empty(&sb);
+            let standard = environment().home.join("xdg/git/attributes");
+            let text = [&b"# Gr\xf6\xdfe\n"[..], rule.as_bytes(), b"\n"].concat();
+            pair.both(|d| {
+                base(d);
+                std::fs::create_dir_all(d.join(".git/info")).unwrap();
+                match place {
+                    "info" => std::fs::write(d.join(".git/info/attributes"), &text).unwrap(),
+                    "setting" => {
+                        std::fs::write(d.join(".git/mine"), &text).unwrap();
+                        git_ok(d, &["config", "core.attributesFile", d.join(".git/mine").to_str().unwrap()]);
+                    }
+                    "another user's" => {}
+                    _ => {
+                        std::fs::create_dir_all(standard.parent().unwrap()).unwrap();
+                        std::fs::write(&standard, &text).unwrap();
+                        if place == "standard, replaced" {
+                            std::fs::write(d.join(".git/mine"), "# nothing\n").unwrap();
+                            git_ok(d, &["config", "core.attributesFile", d.join(".git/mine").to_str().unwrap()]);
+                        }
+                    }
+                }
+                git_ok(d, &["switch", "-q", "-c", "side"]);
+                write(d, "a.txt", "1\nside\n3\n");
+                git_dated_ok(d, T0 + 1, &["commit", "-q", "-am", "side"]);
+                git_ok(d, &["switch", "-q", "main"]);
+                write(d, "a.txt", "1\nmain\n3\n");
+                git_dated_ok(d, T0 + 2, &["commit", "-q", "-am", "main"]);
+            });
+            let head = head_id(&pair.native);
+            if place == "another user's" {
+                pair.both(|d| append(d, b"[core]\n\tattributesFile = ~no-such-user/attributes\n"));
+            }
+            let by_git = git_dated_try(&pair.git, T0 + 9, &["merge", "--no-edit", "refs/heads/side"]);
+            let engine = native_dated(T0 + 9);
+            let at = pair.location();
+            let ours = sgd_core::native_write::merge_branch(&engine, &at, "main", &head, "side", None, &Cancel::new());
+            let declined = matches!(&ours, Err(error) if sgd_core::unsupported(error).is_some());
+            let (theirs_text, our_text) = (read(&pair.git, "a.txt"), read(&pair.native, "a.txt"));
+            let right = if declined { our_text == "1\nmain\n3\n" } else { theirs_text == our_text };
+            // (declined where no attribute asks for it would be as wrong)
+            let asked = place == "another user's" || (rule != "*.txt text" && place != "standard, replaced");
+            if !right || declined != asked {
+                wrong.push(format!(
+                    "{place}, {rule}: Git {} {theirs_text:?}, the engine {ours:?} {our_text:?}",
+                    by_git.code
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+// --------------------------------------------------------------------------------------------------------- state files
+
+/// An `abort-safety` that says nothing usable stops the abort, with the sequence and the branch as they were.
+#[test]
+fn an_abort_that_cannot_read_where_the_pick_was_keeps_the_sequence() {
+    for (name, content) in
+        [("not UTF-8", &b"\xff\xfe\n"[..]), ("empty", b""), ("a word", b"main\n"), ("a folder", b"/")]
+    {
+        let sb = Sandbox::new("unreadable_safety");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            base(d);
+            git_ok(d, &["switch", "-q", "-c", "side"]);
+            for (at, text) in ["1\nside\n3\n", "1\nside again\n3\n"].iter().enumerate() {
+                write(d, "b.txt", text);
+                write(d, "a.txt", text);
+                git_ok(d, &["add", "-A"]);
+                git_dated_ok(d, T0 + 1 + at as i64, &["commit", "-q", "-m", "side"]);
+            }
+            git_ok(d, &["switch", "-q", "main"]);
+            write(d, "a.txt", "1\nmain\n3\n");
+            git_dated_ok(d, T0 + 9, &["commit", "-q", "-am", "main"]);
+            assert_eq!(git_dated_try(d, T0 + 10, &["cherry-pick", "side~1", "side"]).code, 1, "fixture");
+            let safety = git_dir(d).join("sequencer/abort-safety");
+            std::fs::remove_file(&safety).unwrap();
+            match name {
+                "a folder" => std::fs::create_dir(&safety).unwrap(),
+                _ => std::fs::write(&safety, content).unwrap(),
+            }
+        });
+        let before = snapshot(&pair.native);
+        let by_git = git_dated_try(&pair.git, T0 + 20, &["cherry-pick", "--abort"]);
+        let ours = native_dated(T0 + 20).abort_cherry_pick(&pair.location(), None, &Cancel::new());
+        assert_eq!(by_git.code, 128, "{name}: {}", by_git.text());
+        let error = ours.expect_err(name).to_string();
+        let start = by_git.stderr.trim().split("sequencer").next().unwrap().split('/').next().unwrap();
+        assert!(error.starts_with(start.trim_end_matches(".git")), "{name}: Git {}, the engine {error}", by_git.text());
+        assert_eq!(snapshot(&pair.native), before, "{name}: something changed");
+        for d in [&pair.git, &pair.native] {
+            assert!(git_dir(d).join("sequencer/todo").is_file(), "{name}: the sequence is gone");
+        }
+    }
+}
+
+/// The stash list with a name in packed-refs that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn stashes_are_listed_beside_a_packed_name_that_is_not_utf_8() {
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new("unreadable_packed");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        base(d);
+        let tag = d.join(".git/refs/tags").join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::write(tag, format!("{}\n", head_id(d))).unwrap();
+        write(d, "a.txt", "changed\n");
+        git_dated_ok(d, T0 + 1, &["stash", "push", "-q", "-m", "mine"]);
+        git_ok(d, &["pack-refs", "--all"]);
+    });
+    assert_eq!(git_ok(&pair.git, &["stash", "list"]).lines().count(), 1);
+    let listed = native().stashes(&pair.location()).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+}

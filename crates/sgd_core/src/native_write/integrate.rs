@@ -102,6 +102,7 @@ pub(super) fn worked_tree(
     for path in &computed.auto_merged {
         report.push((path.clone(), format!("Auto-merging {}", String::from_utf8_lossy(path))));
     }
+    let mut marker_size_asked = false;
     let mut at = 0;
     while at < computed.entries.len() {
         let first = &computed.entries[at];
@@ -137,6 +138,12 @@ pub(super) fn worked_tree(
                 // the name goes to the report and the state files as text
                 if std::str::from_utf8(&first.path).is_err() {
                     return Err(refuse(format!("the conflict at {name} cannot be written")));
+                }
+                if !marker_size_asked {
+                    marker_size_asked = true;
+                    if let Some(file) = super::merge_compute::marker_size_attribute(repo, computed) {
+                        return Err(refuse(format!("{name} conflicts, and {file} sets conflict-marker-size")));
+                    }
                 }
                 // the stage's path, mode and blob: what the conflict's rendering reads
                 let entry = |m: &MergedEntry| Some(stage_entry(m));

@@ -21,6 +21,8 @@
 
 ### Fixed
 
+- Aborting a cherry-pick whose `sequencer/abort-safety` cannot be read stops with Git's message and keeps the sequence. It ended the sequence and left the branch where it was.
+- A merge, cherry-pick or stash apply sees a merge attribute (`merge`, `-merge`, `conflict-marker-size`) in the user's and the system's attributes file, and in a file with letters that are not UTF-8, and is refused by name. It was merged as if the attribute were not there.
 - A conflict in a file whose name is not UTF-8 leaves the index as Git leaves it.
 - A commit or stash with an author or committer name that is not UTF-8 text (`author.name`, `GIT_AUTHOR_NAME` and the like) is refused by the setting's name. Another name was recorded instead.
 - Deleting, renaming, switching to or fetching into a branch that a rebase (`--update-refs` included) or a bisect is working on, in any worktree, is refused exactly where Git refuses it.

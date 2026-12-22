@@ -18,7 +18,7 @@
 use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::model::{RemoteRewrite, RepositoryLocation};
-use crate::native_write::guards::{UseKind, UsesOf, branch_uses, folder_of};
+use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_conn::Link;
 use crate::network_policy::{check_local_push_target, local_path};
@@ -789,9 +789,12 @@ impl<'a> Engine<'a> {
 
     /// Git refuses to fetch into a branch any worktree of the repository uses: checked out, in a rebase or a bisect.
     fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
+        // (read once, and only for a fetch that updates branches: a mirror can have thousands)
+        let mut used = None;
         for update in &plan.updates {
             let Some(branch) = update.local.strip_prefix("refs/heads/") else { continue };
-            let mut uses = branch_uses(&self.repo, branch, true, UsesOf::Branch);
+            let used = used.get_or_insert_with(|| used_branches(&self.repo, true, UsesOf::Branch));
+            let Some(mut uses) = used.remove(branch.as_bytes()) else { continue };
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
                 uses.retain(|found| found.kind == UseKind::CheckedOut);

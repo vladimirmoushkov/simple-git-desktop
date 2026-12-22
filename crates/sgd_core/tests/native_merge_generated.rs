@@ -855,9 +855,13 @@ fn end_to_end(
     }
     let (g, n) = (snapshot(&git_copy), snapshot(&native_copy));
     // when `git merge` cannot bring back what it had put aside for itself, it has reset the checkout before: the person's
-    // staged change is gone there. The engine puts nothing aside, and a refusal of its has changed nothing
+    // staged change is gone there. The engine puts nothing aside: its refusal has changed nothing but the reflog, which has
+    // the line Git's has
     let git_lost_changes = matches!(&git_result, Err(e) if e.to_string().contains("Index was not unstashed."));
-    if g != n && git_lost_changes && n == before {
+    let split = |text: &str| text.split_once("-- reflogs\n").map(|(state, logs)| (state.to_string(), logs.to_string()));
+    let only_logged = split(&n).zip(split(&before)).is_some_and(|(now, then)| now.0 == then.0)
+        && split(&n).zip(split(&g)).is_some_and(|(ours, gits)| ours.1 == gits.1);
+    if g != n && git_lost_changes && only_logged {
         keys.push(format!("{kind}: Git lost the staged change it had put aside, the engine changed nothing"));
     } else if g != n {
         failures.push("refs, index or files");

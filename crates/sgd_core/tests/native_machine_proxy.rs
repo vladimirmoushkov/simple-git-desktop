@@ -213,3 +213,24 @@ fn machine_proxy_child() {
     unsafe { RegOverridePredefKey(HKEY_LOCAL_MACHINE, null_mut()) };
     println!("child done");
 }
+
+/// A proxy is asked for a server that is addressed by this computer's own name. WinHTTP goes past a proxy for `127.0.0.1` and
+/// the like, which are refused (`network_policy::proxy`); whether it does so for the name is what this test finds out. The
+/// name is private, so a failure says neither the address nor the engine's error.
+#[test]
+fn a_proxy_is_asked_for_a_server_with_the_name_of_this_computer() {
+    let name = std::env::var("COMPUTERNAME").expect("Windows sets COMPUTERNAME");
+    let sandbox = Sandbox::new("own_name_proxy");
+    let (port, lines) = recorder();
+    let repo = sandbox.init("repo");
+    common::run(&repo, &["config", "http.proxy", &format!("http://127.0.0.1:{port}")]);
+    common::run(&repo, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    let git = common::native(Vec::new());
+    for (form, host) in [("the name", name.clone()), ("the name in small letters", name.to_ascii_lowercase())] {
+        // (port 1: nothing listens there, if the proxy is passed by)
+        common::run(&repo, &["config", "remote.origin.url", &format!("http://{host}:1/a.git")]);
+        let failed = git.fetch(&git.open(&repo).unwrap(), &Cancel::new(), None).is_err();
+        let asked = std::mem::take(&mut *lines.lock().unwrap()).len();
+        assert!(failed && asked == 1, "{form}: the proxy was asked {asked} times (failed: {failed})");
+    }
+}

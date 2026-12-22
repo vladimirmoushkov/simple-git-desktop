@@ -61,7 +61,7 @@ impl GitAuthentication {
         }
         if self.kind == GitAuthenticationKind::OpenSshAgent
             && !cfg!(windows)
-            && std::env::var("SSH_AUTH_SOCK").unwrap_or_default().is_empty()
+            && std::env::var_os("SSH_AUTH_SOCK").is_none_or(|socket| socket.is_empty())
         {
             return Err(invalid_argument(
                 "No SSH agent is running for this session (SSH_AUTH_SOCK is not set). Start ssh-agent and add your key.",

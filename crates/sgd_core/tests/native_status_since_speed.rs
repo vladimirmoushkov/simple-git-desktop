@@ -277,7 +277,7 @@ fn change(case: usize, turn: usize, files: usize, copies: [&Path; 2]) -> Vec<Str
     for copy in copies {
         for path in &paths {
             let text = match case {
-                4 if turn % 2 == 0 => "*.bak\n".to_string(),
+                4 if turn.is_multiple_of(2) => "*.bak\n".to_string(),
                 4 => "# nothing hidden\n".to_string(),
                 3 => format!("untracked {turn}\n"),
                 _ => text_of(0, turn + 2),

@@ -122,6 +122,28 @@ struct Asked {
     marker_size: bool,
 }
 
+/// A link without conflict in `entries` that Git would not have settled: both sides have another target than the base
+/// there, and not the same one, or its target is none of a side's, there or at an end of one of the moves `renames`.
+fn merged_link(
+    repo: &Repository,
+    entries: &[MergedEntry],
+    [base, ours, theirs]: [&Tree<'_>; 3],
+    renames: &[&(Vec<u8>, Vec<u8>)],
+) -> Option<Vec<u8>> {
+    let of_a_side = |link: &MergedEntry, path: &[u8]| {
+        [ours, theirs].iter().any(|tip| entry_at(repo, tip, path).is_some_and(|(_, id)| id == link.id))
+    };
+    let mut links = entries.iter().filter(|entry| entry.stage == 0 && kind_of(entry.mode) == 1);
+    let merged = links.find(|link| {
+        let [b, o, t] = [base, ours, theirs].map(|tree| entry_at(repo, tree, &link.path));
+        let both_changed = o.is_some() && t.is_some() && o != t && o != b && t != b;
+        both_changed
+            || !of_a_side(link, &link.path)
+                && !renames.iter().any(|(from, to)| of_a_side(link, from) || of_a_side(link, to))
+    })?;
+    Some(merged.path.clone())
+}
+
 /// How many bytes of conflicting versions a merge keeps.
 const KEPT_BYTES: usize = 64 << 20;
 
@@ -2268,11 +2290,14 @@ fn compute_reading(
             return Ok(Some(Err(refusal)));
         }
         let at_their_name = edited_on_both_sides(&mine, &theirs_side);
+        // (a link has no mode to change: one both sides changed is a conflict, see `merged_link`)
         mode_only = mine
             .modified
-            .keys()
-            .filter(|path| theirs_side.modified.contains_key(*path) && !at_their_name.contains(*path))
-            .cloned()
+            .iter()
+            .filter(|(path, (_, mode))| {
+                kind_of(*mode) == 0 && theirs_side.modified.contains_key(*path) && !at_their_name.contains(*path)
+            })
+            .map(|(path, _)| path.clone())
             .collect();
         if let Err(refusal) =
             refuse_attribute_of(&drivers, &attributes, &by_content, &at_their_name, settings.renormalize)
@@ -2313,16 +2338,23 @@ fn compute_reading(
                 "merge.renormalize is on and the merge bases are several",
             )));
         }
+        let bases: Vec<&Tree<'_>> = all.iter().skip(3).chain(std::iter::once(&base_tree)).collect();
+        // the links a side changed: the merge of the bases by libgit2 may have joined their targets as text (`merged_link`)
+        let mut links: BTreeSet<Vec<u8>> = BTreeSet::new();
         // with several bases the base trees of the merge are virtual; the checks above are made against the first
         // base only, which is not enough to speak for the merge: refuse what moves
-        for base in all.iter().skip(3).chain(std::iter::once(&base_tree)) {
+        for base in &bases {
             for tip in [&our_tree, &their_tree] {
                 match side(repo, base, tip, settings.renames) {
                     Ok(side)
                         if side.renames.is_empty()
                             && side.typechanged.is_empty()
                             && (side.added.is_empty() || side.deleted.is_empty())
-                            && side.modified.values().all(|(old, new)| old == new) => {}
+                            && side.modified.values().all(|(old, new)| old == new) =>
+                    {
+                        let changed = side.modified.into_iter().filter(|(_, (_, new))| kind_of(*new) == 1);
+                        links.extend(changed.map(|(path, _)| path));
+                    }
                     Ok(_) if skip.contains(&"criss-cross: moves") => {}
                     Ok(_) => {
                         return Ok(Some(refuse(
@@ -2338,6 +2370,17 @@ fn compute_reading(
             && !skip.contains(&refusal.reason)
         {
             return Ok(Some(Err(refusal)));
+        }
+        let unsettled = |path: &&Vec<u8>| {
+            let there = |tree: &Tree<'_>| entry_at(repo, tree, path);
+            there(&our_tree) != there(&their_tree) && bases.iter().any(|base| there(base) != there(&base_tree))
+        };
+        if let Some(path) = links.iter().find(unsettled)
+            && !skip.contains(&"link")
+        {
+            let what =
+                format!("the merge bases are several and have different targets for the link '{}'", path_text(path));
+            return Ok(Some(refuse("link", what)));
         }
     }
 
@@ -2432,6 +2475,13 @@ fn compute_reading(
         )));
     }
     let entries = entries_of(&index);
+    // libgit2 merges the targets of a link both sides changed as text, by the attributes too; Git never does, it is a conflict
+    let renames: Vec<_> = single.iter().flat_map(|(mine, theirs)| mine.renames.iter().chain(&theirs.renames)).collect();
+    if let Some(path) = merged_link(repo, &entries, [&base_tree, &our_tree, &their_tree], &renames)
+        && !skip.contains(&"link")
+    {
+        return Ok(Some(refuse("link", format!("both sides changed the link '{}'", path_text(&path)))));
+    }
     let mut conflicts: Vec<Vec<u8>> = entries.iter().filter(|e| e.stage != 0).map(|e| e.path.clone()).collect();
     conflicts.dedup();
     let relocated = !lifted.is_empty();

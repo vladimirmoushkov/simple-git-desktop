@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Merge, cherry-pick and stash apply with the built-in engine: a link that both sides changed is never merged as text. With a rule such as `* merge=union`, or a link target of several lines, the two targets were joined and no conflict was reported; that is refused by name now.
 - Merge and cherry-pick with the built-in engine: a file with `-merge` or `binary` in an attributes file, committed or not, keeps your side unchanged and is in conflict, as with Git, and so does a binary file. Its text was merged, or got conflict markers, when the rule was not committed or was `binary`; the other cases were refused.
 - One linked worktree whose folder has a name that is not UTF-8 text, or whose registration cannot be read, hid the lists of branches, worktrees and remotes. It is listed now, as locked with the reason.
 - Deleting a worktree that holds files whose names are not UTF-8 text works as with Git. It stopped halfway, and could not be finished.

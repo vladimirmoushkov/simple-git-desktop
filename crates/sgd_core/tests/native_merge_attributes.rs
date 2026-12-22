@@ -235,6 +235,146 @@ fn a_file_with_a_nul_is_not_merged_as_text_when_the_edits_are_apart() {
     }
 }
 
+/// A link both sides changed is in conflict with Git, whatever an attribute says: its target is no text to merge. The
+/// computed merge has Git's three stages, or is refused by name; so do merge, cherry-pick and stash apply end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_both_sides_changed_is_never_merged() {
+    const LINES: [&str; 3] = ["1\n2\n3\n4\n5", "x\n2\n3\n4\n5", "1\n2\n3\n4\ny"];
+    // (base, ours, theirs): one line, lines whose changes are apart, added by both, a file on one side
+    let links = [
+        ("one line", Some("l:a"), "l:b", "l:c"),
+        ("lines", Some("l:1\n2\n3\n4\n5"), "l:x\n2\n3\n4\n5", "l:1\n2\n3\n4\ny"),
+        ("added", None, "l:b", "l:c"),
+        ("against a file", Some("l:a"), "f:b", "l:c"),
+        ("a file before", Some("f:a"), "l:b", "f:c"),
+    ];
+    let put = |d: &Path, what: &str| {
+        let _ = std::fs::remove_file(d.join("l"));
+        match what.split_once(':').unwrap() {
+            ("l", target) => std::os::unix::fs::symlink(target, d.join("l")).unwrap(),
+            (_, text) => std::fs::write(d.join("l"), text).unwrap(),
+        }
+        git_ok(d, &["add", "-A"]);
+    };
+    let (mut wrong, mut named) = (Vec::new(), std::collections::BTreeMap::<String, usize>::new());
+    for rule in ["", "* merge=union\n", "* merge=text\n", "* merge\n", "* text\n", "* -merge\n"] {
+        for default in ["", "union"] {
+            for (kind, base, ours, theirs) in links {
+                for way in ["merge", "pick", "stash"] {
+                    let case = format!("{kind}, {rule:?}, merge.default={default:?}, {way}");
+                    let sb = Sandbox::new("merge_link_both");
+                    let pair = Pair::empty(&sb);
+                    pair.both(|d| {
+                        let commit = |when: i64| git_dated_ok(d, T0 + when, &["commit", "-q", "-m", "link"]);
+                        write(d, ".gitattributes", rule);
+                        git_ok(d, &["add", "-A"]);
+                        commit(0);
+                        if let Some(base) = base {
+                            put(d, base);
+                            commit(1);
+                        }
+                        git_ok(d, &["switch", "-q", "-c", "side"]);
+                        put(d, theirs);
+                        if way == "stash" {
+                            git_dated_ok(d, T0 + 2, &["stash", "push", "-q"]);
+                        } else {
+                            commit(2);
+                        }
+                        git_ok(d, &["switch", "-q", "main"]);
+                        put(d, ours);
+                        commit(3);
+                        if !default.is_empty() {
+                            git_ok(d, &["config", "merge.default", default]);
+                        }
+                    });
+                    if way == "stash" {
+                        let before = state(&pair.native);
+                        let by_git = git_dated_try(&pair.git, T0 + 9, &["stash", "apply", "stash@{0}"]);
+                        assert_ne!(by_git.code, 0, "fixture: Git has a conflict, {case}");
+                        let (engine, at) = (native_dated(T0 + 9), pair.location());
+                        let stash = engine.stashes(&at).unwrap().remove(0);
+                        let applied = engine.apply_stash(&at, &stash, false, &Cancel::new());
+                        if applied.is_ok() || state(&pair.native) != before {
+                            wrong.push(format!("{case}: {applied:?}"));
+                        }
+                        continue;
+                    }
+                    if way == "merge" {
+                        let repo = git2::Repository::open(&pair.native).unwrap();
+                        let id = |name: &str| repo.revparse_single(name).unwrap().id();
+                        match sgd_core::native_write::merge_compute::compute(&repo, id("main"), id("side")).unwrap() {
+                            Ok(computed) if computed.is_clean() => wrong.push(format!("{case}: computed as clean")),
+                            Ok(_) => *named.entry(format!("{kind}: Git's conflict")).or_default() += 1,
+                            Err(refusal) => *named.entry(format!("{kind}: {}", refusal.reason)).or_default() += 1,
+                        }
+                        // the ordinary link, without a rule that joins texts, is not refused by the computation
+                        if kind == "one line"
+                            && !rule.contains("union")
+                            && (default.is_empty() || rule.contains("merge"))
+                        {
+                            let answer = sgd_core::native_write::merge_compute::compute(&repo, id("main"), id("side"));
+                            match answer.unwrap() {
+                                Ok(computed)
+                                    if computed.entries.iter().filter(|entry| entry.stage != 0).count() == 3 => {}
+                                Ok(_) => wrong.push(format!("{case}: not Git's three stages")),
+                                Err(refusal) => wrong.push(format!("{case}: refused, {refusal}")),
+                            }
+                        }
+                    }
+                    if let Err(difference) = act(&pair, way == "pick") {
+                        wrong.push(format!("{case}: {difference}"));
+                    }
+                    assert_ne!(git_ok(&pair.git, &["ls-files", "-u"]), "", "fixture: Git has a conflict, {case}");
+                }
+            }
+        }
+    }
+    println!("EVIDENCE|links both sides changed|{named:?}");
+    let first: Vec<&str> = wrong.iter().map(|text| text.lines().next().unwrap_or_default()).collect();
+    assert!(wrong.is_empty(), "{} wrong:\n{}\n\n{}", wrong.len(), first.join("\n"), wrong[0]);
+    // several merge bases: libgit2 merges those first, and a target it joined there is the base of the merge it answers
+    let joined = "x\n2\n3\n4\ny";
+    for rule in ["", "* merge=union\n"] {
+        for (ours, theirs) in [(joined, "z"), (joined, LINES[0]), (LINES[0], "z"), (joined, joined), ("w", "z")] {
+            let case = format!("several bases, {rule:?}, {ours:?} and {theirs:?}");
+            let sb = Sandbox::new("merge_link_bases");
+            let pair = Pair::empty(&sb);
+            pair.both(|d| {
+                let commit = |when: i64| git_dated_ok(d, T0 + when, &["commit", "-q", "--allow-empty", "-m", "link"]);
+                write(d, ".gitattributes", rule);
+                put(d, &format!("l:{}", LINES[0]));
+                commit(0);
+                git_ok(d, &["switch", "-q", "-c", "side"]);
+                put(d, &format!("l:{}", LINES[2]));
+                commit(1);
+                git_ok(d, &["switch", "-q", "main"]);
+                put(d, &format!("l:{}", LINES[1]));
+                commit(2);
+                let (main, side) = (head_id(d), git_ok(d, &["rev-parse", "side"]).trim().to_string());
+                for (branch, other, target, when) in [("side", &main, theirs, 3), ("main", &side, ours, 4)] {
+                    git_ok(d, &["switch", "-q", branch]);
+                    git_try(d, &["merge", "-q", "--no-commit", "-s", "ours", other]);
+                    put(d, &format!("l:{target}"));
+                    commit(when);
+                }
+            });
+            act(&pair, false).unwrap_or_else(|difference| panic!("{case}: {difference}"));
+            let repo = git2::Repository::open(&pair.native).unwrap();
+            let id = |name: &str| repo.revparse_single(name).unwrap().id();
+            if ours == theirs {
+                continue;
+            }
+            // (after `act` main may have moved: the merge is computed from what it was)
+            let answer = sgd_core::native_write::merge_compute::compute(&repo, id("main"), id("side")).unwrap();
+            let refusal = answer.err().unwrap_or_else(|| panic!("{case}: not refused"));
+            // (a rule is refused for its own sake, before that)
+            let expected = if rule.is_empty() { "link" } else { "attributes" };
+            assert!(["link", expected].contains(&refusal.reason), "{case}: {refusal}");
+        }
+    }
+}
+
 /// One side changed only the mode, the other the content: nothing is merged by content, so no attribute matters.
 #[cfg(unix)]
 #[test]

@@ -977,6 +977,16 @@ fn end_to_end(
     if refused_for_changes && native_has_none && git_dir(&git_copy).join("AUTO_MERGE").exists() {
         keys.push(format!("{kind}: AUTO_MERGE not written (its merge cannot be worked out here)"));
     }
+    // Refused for an untracked file, with changes of the person's: Git puts those aside and back (`git stash apply`, a merge
+    // of its own), and the AUTO_MERGE of that stays. The engine puts nothing aside; nothing reads the file
+    let stash_left_one = matches!(&git_result, Err(e) if e.to_string().contains("untracked working tree files would be"))
+        && matches!(variant, 3 | 6)
+        && git_dir(&git_copy).join("AUTO_MERGE").exists()
+        && native_has_none;
+    if stash_left_one {
+        keys.push(format!("{kind}: AUTO_MERGE of Git's own stash, not written here"));
+    }
+    let refused_for_changes = refused_for_changes || stash_left_one;
     // Git takes its AUTO_MERGE away again (its own `reset --hard`) when it cannot bring back what it had put aside for
     // itself, and says so; the engine puts nothing aside and leaves the file, which nothing reads
     let git_took_it_away = matches!(&git_result, Err(e) if e.to_string().contains("Index was not unstashed."))

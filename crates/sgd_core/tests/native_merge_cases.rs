@@ -1017,58 +1017,67 @@ fn a_change_of_kind_with_the_same_id_is_no_content_of_one_side() {
 }
 
 /// The whole merge (the computation, the guard, the checkout, the index and the commit) against `git merge`, in turns, with
-/// `core.ignorecase` off and on: 10,000 files, 1,000 changed on each side, loose objects. `SGD_SPEED_REPS`: the turns.
+/// `core.ignorecase` off and on: 10,000 files, loose objects; 1,000 files changed on each side and no conflict, then 20 on
+/// each side and 0, 1, 10 and 50 conflicts. `SGD_SPEED_REPS`: the turns.
 #[test]
 #[ignore = "a measurement, not a check"]
 fn whole_merge_speed_against_git_merge() {
-    let reps: usize = std::env::var("SGD_SPEED_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
-    for ignorecase in ["false", "true"] {
-        let sandbox = Sandbox::new("whole_merge_speed");
-        let dir = sandbox.path("r");
-        std::fs::create_dir_all(&dir).unwrap();
-        git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
-        git_ok(&dir, &["config", "core.ignorecase", ignorecase]);
-        git_ok(&dir, &["config", "gc.auto", "0"]);
-        let body = |i: usize| (0..12).map(|n| format!("file {i} line {n}: the quick brown fox\n")).collect::<String>();
-        for i in 0..10_000 {
-            write(&dir, &format!("d{:03}/f{i}.txt", i / 100), &body(i));
+    let reps: usize = std::env::var("SGD_SPEED_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(31);
+    for (changed, conflicts) in [(1_000, 0), (20, 0), (20, 1), (20, 10), (20, 50)] {
+        for ignorecase in ["false", "true"] {
+            measure_whole_merge(ignorecase, changed, conflicts, reps);
+        }
+    }
+}
+
+fn measure_whole_merge(ignorecase: &str, changed: usize, conflicts: usize, reps: usize) {
+    let sandbox = Sandbox::new("whole_merge_speed");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", ignorecase]);
+    git_ok(&dir, &["config", "gc.auto", "0"]);
+    let body = |i: usize| (0..12).map(|n| format!("file {i} line {n}: the quick brown fox\n")).collect::<String>();
+    let put = |i: usize, text: &str| write(&dir, &format!("d{:03}/f{i}.txt", i / 100), text);
+    for i in 0..10_000 {
+        put(i, &body(i));
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    git_ok(&dir, &["branch", "-q", "side"]);
+    for (branch, first) in [("side", 5_000), ("main", 0)] {
+        git_ok(&dir, &["switch", "-q", branch]);
+        for i in (first..first + changed).chain((0..conflicts).map(|n| 9_000 + n * 20)) {
+            put(i, &format!("{}extra {branch}\n", body(i)));
         }
         git_ok(&dir, &["add", "-A"]);
-        git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
-        git_ok(&dir, &["branch", "-q", "side"]);
-        for (branch, first) in [("side", 5_000), ("main", 0)] {
-            git_ok(&dir, &["switch", "-q", branch]);
-            for i in first..first + 1_000 {
-                write(&dir, &format!("d{:03}/f{i}.txt", i / 100), &format!("{}extra {branch}\n", body(i)));
-            }
-            git_ok(&dir, &["add", "-A"]);
-            git_dated_ok(&dir, T0 + 100, &["commit", "-q", "-m", branch]);
-        }
-        let (main, side) = (head_id(&dir), git_ok(&dir, &["rev-parse", "side"]).trim().to_string());
-        let mut times = [Vec::new(), Vec::new()];
-        for turn in 0..2 * reps {
-            let engine = (turn + turn / 2) % 2 == 1;
-            git_ok(&dir, &["reset", "-q", "--hard", &main]);
-            // (the index is older than the next change: no entry is racily clean in either)
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            git_ok(&dir, &["update-index", "-q", "--refresh"]);
-            let start = std::time::Instant::now();
-            if engine {
-                merge_or_pick(&dir, &main, &side, false).unwrap();
-            } else {
-                git_dated_ok(&dir, T0 + 5_000, &["merge", "-q", "--no-edit", "side"]);
-            }
-            times[usize::from(engine)].push(start.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(git_ok(&dir, &["status", "--porcelain"]), "");
-        }
-        let [git, engine] = times.map(|mut v| {
-            v.sort_by(f64::total_cmp);
-            (v[v.len() / 2], v[0], v[v.len() - 1])
-        });
-        println!(
-            "SPEED|whole merge|ignorecase {ignorecase}|git merge {git:.1?} ms|engine {engine:.1?} ms|median, least, most of {reps}"
-        );
+        git_dated_ok(&dir, T0 + 100, &["commit", "-q", "-m", branch]);
     }
+    let (main, side) = (head_id(&dir), git_ok(&dir, &["rev-parse", "side"]).trim().to_string());
+    let mut times = [Vec::new(), Vec::new()];
+    for turn in 0..2 * reps {
+        let engine = (turn + turn / 2) % 2 == 1;
+        git_ok(&dir, &["reset", "-q", "--hard", &main]);
+        // (the index is older than the next change: no entry is racily clean in either)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        git_ok(&dir, &["update-index", "-q", "--refresh"]);
+        let start = std::time::Instant::now();
+        let clean = if engine {
+            merge_or_pick(&dir, &main, &side, false).is_ok()
+        } else {
+            git_dated_try(&dir, T0 + 5_000, &["merge", "-q", "--no-edit", "side"]).ok()
+        };
+        times[usize::from(engine)].push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(clean, conflicts == 0);
+        assert_eq!(git_ok(&dir, &["diff", "--name-only", "--diff-filter=U"]).lines().count(), conflicts);
+    }
+    let [git, engine] = times.map(|mut v| {
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[v.len() / 4], v[0])
+    });
+    let ratio = engine.0 / git.0;
+    println!("SPEED|changed {changed}, conflicts {conflicts}, ignorecase {ignorecase}|git merge {git:.1?} ms");
+    println!("SPEED|  engine {engine:.1?} ms (median, quarter, least of {reps})|{ratio:.2} times");
 }
 
 /// A cherry-pick (a stash apply) merges with a base that is not the merge base: the picked commit's parent.
@@ -1560,8 +1569,12 @@ fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
         };
         // The whole route reads every folder, so it refuses for moves in a folder only one side changed; the other does not
         // look there, as Git does not. Its answer is then held against Git's below, alone.
-        let only_changed =
-            matches!((&on, &off), (Ok(on), Err(refusal)) if on.from_changes && refusal.reason == "similar files");
+        let only_changed = match (&on, &off) {
+            (Ok(on), Err(refusal)) => on.from_changes && refusal.reason == "similar files",
+            // (both refuse; the other finds its own reason first)
+            (Err(_), Err(refusal)) => refusal.reason == "similar files",
+            _ => false,
+        };
         assert!(
             only_changed || shown(&on) == shown(&off),
             "the routes differ: {}\nand {}\ncase {case} (merge.renames {}): base {base:?}\nours {:?}\ntheirs {:?}",

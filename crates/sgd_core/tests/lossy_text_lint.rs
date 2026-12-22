@@ -159,6 +159,7 @@ const LOSSY: &[Place] = &[
     ("native_write/commit.rs", "merge_heads", 1, ASCII),
     ("native_write/config.rs", "set_config", 2, OPENED),
     ("native_write/config_text.rs", "begin_file", 1, SHOWN),
+    ("native_write/config_text.rs", "remove", 1, SHOWN),
     ("native_write/config_text.rs", "section_name", 1, TEXT),
     ("native_write/guards.rs", "branch_uses", 1, SHOWN),
     ("native_write/guards.rs", "folder_of", 1, SHOWN),
@@ -308,6 +309,7 @@ const LOSSY: &[Place] = &[
     ("state.rs", "write_in_progress", 1, OPENED),
     ("state.rs", "writes_waiting_behind", 1, OPENED),
     ("submodule_add.rs", "native_add_submodule", 2, SHOWN),
+    ("submodule_add.rs", "take_back_whole", 1, SHOWN),
     ("submodule_clone.rs", "place_submodule", 1, SHOWN),
     ("submodule_clone.rs", "refuse_staged_changes", 1, SHOWN),
     ("submodule_clone.rs", "relative_path", 1, OPENED),
@@ -560,7 +562,6 @@ const SETTINGS: &[Place] = &[
     ("ref_store/head.rs", "take", 1, KEYWORD),
     ("speed_up.rs", "read_native_refresh", 1, KEYWORD),
     ("stamp.rs", "read_stamp", 6, "a fingerprint, no setting"),
-    ("submodule_add.rs", "native_add_submodule", 2, PRESENCE),
     (
         "submodule_native.rs",
         "is_active",

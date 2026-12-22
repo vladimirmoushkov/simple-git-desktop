@@ -167,37 +167,54 @@ pub fn restore_branch_sections(
     name: &str,
     ours: &[(&str, &str)],
 ) -> Option<String> {
+    restore_sections(text, before, after, ("branch", name), ours)
+}
+
+/// `restore_branch_sections` for the sections `[<section> "<name>"]`. The values of `ours` are as the file has them
+/// ([`section_value`]).
+pub fn restore_sections(
+    text: &str,
+    before: &Option<String>,
+    after: &Option<String>,
+    of: (&str, &str),
+    ours: &[(&str, &str)],
+) -> Option<String> {
     if let (Some(before), Some(after)) = (before, after)
         && text == after
     {
         return (text != before).then(|| before.clone());
     }
     let previous: Vec<Option<String>> =
-        ours.iter().map(|(key, _)| before.as_deref().and_then(|before| branch_value(before, name, key))).collect();
-    remove_branch_settings_with(text, name, ours, &previous)
+        ours.iter().map(|(key, _)| before.as_deref().and_then(|before| section_value(before, of, key))).collect();
+    remove_settings_with(text, of, ours, &previous)
 }
 
 /// The settings of ours that are still in `text` with another value (somebody else changed them): named by the caller.
 pub fn changed_by_others(text: &str, name: &str, ours: &[(&str, &str)]) -> Vec<String> {
+    changed_in_sections(text, ("branch", name), ours)
+}
+
+/// `changed_by_others` for the sections `[<section> "<name>"]`.
+pub fn changed_in_sections(text: &str, of: (&str, &str), ours: &[(&str, &str)]) -> Vec<String> {
     let mut found = Vec::new();
     for (key, value) in ours {
-        if let Some(now) = branch_value(text, name, key)
+        if let Some(now) = section_value(text, of, key)
             && now != *value
         {
             let now = now.replace(stands_for_a_byte, "\u{FFFD}");
-            found.push(format!("branch.{name}.{key} = {now}"));
+            found.push(format!("{}.{}.{key} = {now}", of.0, of.1));
         }
     }
     found
 }
 
-/// The last value of `key` in the `[branch "<name>"]` sections of `text`.
-fn branch_value(text: &str, name: &str, key: &str) -> Option<String> {
+/// The last value of `key` in the `[<section> "<name>"]` sections of `text`, as it is written (with its quotes).
+pub fn section_value(text: &str, (section, name): (&str, &str), key: &str) -> Option<String> {
     let mut inside = false;
     let mut found = None;
     for line in text.split_inclusive('\n') {
         if is_header(line) {
-            inside = matches_branch(line, name).is_some();
+            inside = matches_section(line, section, name).is_some();
             continue;
         }
         if inside
@@ -214,14 +231,14 @@ fn branch_value(text: &str, name: &str, key: &str) -> Option<String> {
 /// has nothing else left in it: what somebody else wrote there since (a description, a value of another key, another
 /// value of the same key) stays. None when nothing matched.
 pub fn remove_branch_settings(text: &str, name: &str, ours: &[(&str, &str)]) -> Option<String> {
-    remove_branch_settings_with(text, name, ours, &[])
+    remove_settings_with(text, ("branch", name), ours, &[])
 }
 
 /// `remove_branch_settings`, where a setting of ours that replaced a value the branch had before (`previous`, one
 /// entry for each of `ours`) puts that value back in its place.
-fn remove_branch_settings_with(
+fn remove_settings_with(
     text: &str,
-    name: &str,
+    (section, name): (&str, &str),
     ours: &[(&str, &str)],
     previous: &[Option<String>],
 ) -> Option<String> {
@@ -248,7 +265,7 @@ fn remove_branch_settings_with(
     for line in text.split_inclusive('\n') {
         if is_header(line) {
             flush(&mut out, &mut header, &mut kept, &mut took);
-            if matches_branch(line, name).is_some() {
+            if matches_section(line, section, name).is_some() {
                 header = Some(line.to_string());
             } else {
                 out.push_str(line);
@@ -342,6 +359,30 @@ impl ConfigEdit {
     /// The text of the config as it is now (empty when there is no file).
     pub fn text(&self) -> &str {
         self.text.as_deref().unwrap_or("")
+    }
+
+    /// The text with `settings` (whole names, values) set, as libgit2 writes them. Nothing is replaced yet: the lock file
+    /// is where it is worked out, so nobody else can write the config between this and [`ConfigEdit::commit`].
+    pub fn with(&self, settings: &[(&str, &str)]) -> Result<String> {
+        let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
+        std::fs::write(&self.lock, encode(self.text())).map_err(io)?;
+        let mut config = git2::Config::open(&self.lock).map_err(|e| super::fatal(&e))?;
+        for (key, value) in settings {
+            config.set_str(key, value).map_err(|e| super::fatal(&e))?;
+        }
+        drop(config);
+        std::fs::read(&self.lock).map(|bytes| decode(&bytes)).map_err(io)
+    }
+
+    /// Whether the file is there.
+    pub fn exists(&self) -> bool {
+        self.text.is_some()
+    }
+
+    /// Deletes the file. The lock is released either way.
+    pub fn remove(self) -> Result<()> {
+        std::fs::remove_file(&self.path)
+            .map_err(|e| crate::process::git_error(format!("fatal: cannot remove {}: {e}", self.path.display()), 128))
     }
 
     /// Replaces the config with `text`. The lock is released either way.

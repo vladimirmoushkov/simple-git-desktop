@@ -366,9 +366,7 @@ fn the_status_is_gits() {
         sandbox.write(&empty, "one.txt", "one\n");
         run(&empty, &["add", "one.txt"]);
         status_of(&mut twins, &place(&empty), "no commit");
-        twins.ask("the first file", |git| {
-            git.patch(&place(&empty), &request(&place(&empty), DiffKind::Index, "one.txt"))
-        });
+        patches(&mut twins, &place(&empty), &request(&place(&empty), DiffKind::Index, "one.txt"));
         twins.finish(40);
 
         // a sparse index is refused with either format
@@ -484,9 +482,7 @@ fn submodules_and_repositories_of_another_format_are_read_as_git_does() {
         });
         twins.ask("the distance from it", |git| git.count_submodule_distance(&entry.directory, &other, &head, &cancel));
         if inner == outer {
-            // (not built yet, for no repository)
-            let refused = twins.ours.patch(&at, &request(&at, DiffKind::Worktree, "library")).expect_err("a pointer");
-            assert!(unsupported(&refused).is_some_and(|r| r.requirement.contains("submodule")), "{refused:#}");
+            patches(&mut twins, &at, &request(&at, DiffKind::Worktree, "library"));
             let listed = twins.ours.list_submodules(&at).expect("the submodules");
             assert_eq!(listed.len(), 1);
             assert_eq!((&listed[0].recorded, &listed[0].head), (&entry.recorded, &entry.head));
@@ -511,5 +507,86 @@ fn an_id_of_another_length_is_refused() {
             assert!(git.read_messages(&at, &[wrong.to_string()], &Cancel::new()).is_err(), "{kind:?}: {wrong}");
         }
         assert!(git.count_commits(&at, &main).is_ok(), "{kind:?}");
+    }
+}
+
+/// The formats `Git::open` takes, for the reads that open a submodule themselves.
+const OPENED: &[Kind] = &[Kind::FilesSha1];
+
+/// Git's answer in one line for each record.
+fn git_lines(directory: &Path, args: &[&str]) -> Vec<String> {
+    run(directory, args).split(['\0', '\n']).filter(|line| !line.is_empty()).map(String::from).collect()
+}
+
+/// The unstaged change of a submodule in each state of its checkout, and what the app counts as lost with it.
+#[test]
+fn what_changed_in_a_submodule_is_gits() {
+    for &kind in OPENED {
+        let fixture = formats::make(kind, "reads_pointer");
+        let sandbox = &fixture.sandbox;
+        let entry = with_submodule(&fixture, kind);
+        let at = place(&fixture.repo);
+        let library = &entry.directory;
+        let nested = library.join("nested");
+        let mut twins = Twins::new(format!("{kind:?}"));
+        run(library, &["reset", "--quiet", "--hard", &entry.recorded]);
+        std::fs::remove_file(library.join("loose.txt")).unwrap();
+        let states: [(&str, &dyn Fn()); 11] = [
+            ("clean", &|| ()),
+            ("an ignored file", &|| {
+                std::fs::write(library.join(".git").join("info").join("exclude"), "*.log\n").unwrap();
+                sandbox.write(library, "a.log", "ignored\n");
+            }),
+            ("an untracked file", &|| drop(sandbox.write(library, "loose/one.txt", "1\n"))),
+            ("a changed file", &|| drop(sandbox.write(library, "library.txt", "changed\n"))),
+            ("a staged file", &|| drop(run(library, &["add", "library.txt"]))),
+            ("another commit", &|| drop(run(library, &["commit", "--quiet", "-m", "another"]))),
+            ("another commit and a deleted file", &|| std::fs::remove_file(library.join("library.txt")).unwrap()),
+            ("a submodule in it", &|| {
+                run(library, &["checkout", "--quiet", "--", "library.txt"]);
+                formats::init(kind, &nested, &[]);
+                sandbox.write(&nested, "n.txt", "n\n");
+                let commit = sandbox.commit(&nested, "n");
+                run(library, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},nested")]);
+                sandbox.write(library, ".gitmodules", "[submodule \"nested\"]\n\tpath = nested\n\turl = ./nested\n");
+                run(library, &["add", ".gitmodules"]);
+                run(library, &["commit", "--quiet", "-m", "nested"]);
+            }),
+            ("an untracked file two levels down", &|| drop(sandbox.write(&nested, "loose.txt", "1\n"))),
+            ("a changed file two levels down", &|| drop(sandbox.write(&nested, "n.txt", "changed\n"))),
+            ("no folder", &|| std::fs::rename(library, sandbox.path(&["away"])).unwrap()),
+        ];
+        for (state, change) in states {
+            change();
+            let pointer = request(&at, DiffKind::Worktree, "library");
+            patches(&mut twins, &at, &pointer);
+            if !library.exists() {
+                continue;
+            }
+            let checkout = entry.checkout().unwrap();
+            twins.ask(format!("{state}: any change"), |git| git.has_changes_inside(&checkout, &Cancel::new()));
+            twins.ask(format!("{state}: changes"), |git| git.count_changes_inside(&checkout, 50, &Cancel::new()));
+            let listed = |folder: &Path| {
+                let mut lines =
+                    git_lines(folder, &["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"]);
+                lines.retain(|line| folder != library || !line.ends_with(" nested"));
+                lines.len()
+            };
+            let lost = listed(library) + if nested.exists() { listed(&nested) } else { 0 };
+            twins.equal(
+                format!("{state}: lost with the submodule"),
+                format!("{:?}", twins.ours.count_lost_with_submodule(&at, "library").map_err(|e| e.to_string())),
+                format!("{:?}", Ok::<usize, String>(lost)),
+            );
+        }
+        // an empty folder in its place is no change
+        std::fs::create_dir(library).unwrap();
+        patches(&mut twins, &at, &request(&at, DiffKind::Worktree, "library"));
+        // a file there is another kind of change, refused by name
+        std::fs::remove_dir(library).unwrap();
+        std::fs::write(library, "a file\n").unwrap();
+        let refused = twins.ours.patch(&at, &request(&at, DiffKind::Worktree, "library")).expect_err("a file");
+        assert!(unsupported(&refused).is_some_and(|r| r.requirement.contains("submodule")), "{refused:#}");
+        twins.finish(70);
     }
 }

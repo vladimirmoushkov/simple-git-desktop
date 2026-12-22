@@ -53,8 +53,12 @@ impl Git {
         }
         self.used("stash", false);
         self.no_command_route("read the stash list", || {
-            "the repository uses a feature that is not followed yet (the reftable format, replaced or grafted commits, or an unusual reflog)"
-                .to_string()
+            match std::fs::read(location.common_directory.join("packed-refs")) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    format!("packed-refs cannot be read ({error})")
+                }
+                _ => "the repository uses a feature that is not followed yet (the reftable format, replaced or grafted commits, or an unusual reflog)".to_string(),
+            }
         })?;
         let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", STASH_FORMAT])?;
         result.ensure_success(&[])?;

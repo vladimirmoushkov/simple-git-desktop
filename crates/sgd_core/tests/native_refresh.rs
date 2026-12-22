@@ -362,6 +362,47 @@ fn a_side_taken_leaves_the_other_entries_as_git_does() {
     }
 }
 
+/// `git submodule update` checks the recorded commit out in the submodule, as a switch does.
+#[test]
+fn a_submodule_update_refreshes_the_submodule_s_index_as_git_does() {
+    for (setting, racy, commands) in SETTINGS {
+        for trouble in [false, true] {
+            let what = format!("submodule update, {setting}, edits {trouble}");
+            let sb = Sandbox::new("refresh_submodule");
+            let pair = Pair::empty(&sb);
+            pair.both(|d| {
+                let sub = d.join("sub");
+                std::fs::create_dir_all(&sub).unwrap();
+                git_ok(&sub, &["init", "-q", "--initial-branch=main"]);
+                git_ok(&sub, &["config", "user.name", COMMITTER.0]);
+                git_ok(&sub, &["config", "user.email", COMMITTER.1]);
+                two_branches(&sub);
+                write(d, ".gitmodules", "[submodule \"sub\"]\n\tpath = sub\n\turl = ../nowhere\n");
+                git_ok(&sub, &["switch", "-q", "other"]);
+                commit_all(d, T0 + 200, "the submodule at other");
+                git_ok(&sub, &["switch", "-q", "main"]);
+                rewrite(&sub);
+                git_ok(d, &["submodule", "--quiet", "init"]);
+                for command in commands {
+                    git_ok(&sub, command);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(1100));
+            pair.both(|d| {
+                disturb(&d.join("sub"), trouble);
+                index_time(&d.join("sub"), racy);
+            });
+            std::thread::sleep(Duration::from_millis(1100));
+            git_ok(&pair.git, &["submodule", "--quiet", "update", "--", "sub"]);
+            let git = native();
+            let at = git.open(&pair.native).unwrap();
+            git.check_out_recorded_submodules(&at, &["sub".to_string()], None, &Cancel::new())
+                .unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            compare(&what, &pair.git.join("sub"), &pair.native.join("sub"));
+        }
+    }
+}
+
 /// The same for a pull that moves the branch forward, and for one that Git refuses.
 #[test]
 fn a_pull_refreshes_the_index_as_git_does() {

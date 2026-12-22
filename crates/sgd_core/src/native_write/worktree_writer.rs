@@ -24,7 +24,8 @@ use super::path_removal::reason;
 use super::path_rules;
 use crate::native_patch::convert::{Converter, Plan};
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -940,8 +941,6 @@ enum Outcome {
 struct Worker<'a> {
     prepared: &'a Prepared,
     repo: Option<Repository>,
-    /// Paths of the move that another path of the move equals but for ASCII capitals.
-    twins: &'a HashSet<String>,
     /// How many jobs of the move are finished (a removal or a write, whatever came of it).
     finished: &'a AtomicUsize,
     /// What the move's workers created themselves.
@@ -962,13 +961,164 @@ const FOLDER_CACHE_FILES: u32 = 16;
 /// How many removals a worker makes between two looks at the working folder's identity.
 const ROOT_LOOK_EVERY: u32 = 32;
 
-/// The write paths that share their spelling, but for ASCII capitals, with another write path of the same move.
-fn fold_twins(writes: &[&Job]) -> HashSet<String> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for job in writes {
-        *seen.entry(job.path.to_ascii_lowercase()).or_default() += 1;
+/// A name as a file system that ignores capitals may compare it. It may fold more than the disk does (`ß` and `ss`): what
+/// it finds is only a suspicion, which [`Lost::is_real`] checks on the disk.
+fn fold_name(name: &str) -> String {
+    if name.is_ascii() {
+        name.to_ascii_lowercase()
+    } else {
+        name.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
     }
-    writes.iter().filter(|job| seen[&job.path.to_ascii_lowercase()] > 1).map(|job| job.path.clone()).collect()
+}
+
+/// What a disk that ignores capitals makes of the writes of one move (see [`find_clashes`]).
+#[derive(Debug, Default, PartialEq)]
+struct Clashes {
+    /// The writes another write takes the place of, by their position in the move.
+    lost: BTreeMap<usize, Lost>,
+    /// The folders that the move spells in more than one way, each as the write that makes it first spells it, a folder
+    /// before the ones inside it.
+    folders: Vec<String>,
+}
+
+/// Where one write loses its place to another.
+#[derive(Debug, PartialEq)]
+struct Lost {
+    /// The part of its path that the other one takes, as it spells it.
+    place: String,
+    /// The same place as the write that has it in the end spells it.
+    taker: String,
+}
+
+impl Lost {
+    /// Whether the disk really has one thing under both names; asked when the taker is written. A disk (or one folder of
+    /// it) that tells capitals apart has two, or nothing yet under the first. No link is followed.
+    fn is_real(&self, workdir: &Path) -> bool {
+        let (place, taker) = (workdir.join(&self.place), workdir.join(&self.taker));
+        match (super::lock_owner::file_identity(&place), super::lock_owner::file_identity(&taker)) {
+            (Some(place), Some(taker)) => place == taker,
+            // a file system without file ids: what is there is somebody's, and is not written over
+            _ => std::fs::symlink_metadata(&place).is_ok(),
+        }
+    }
+}
+
+/// What stands at one (folded) name while the writes are played through in Git's order.
+enum Place {
+    File(usize),
+    /// A folder: the write that makes it (and the length of the folder's name in its path), and the submodules it is.
+    Folder {
+        maker: (usize, usize),
+        submodules: Vec<usize>,
+    },
+}
+
+/// Which writes end up without a file on a disk that ignores capitals. Git writes a branch's files in the index's order
+/// and removes what stands in the way of each, so the last one stays: `C.TXT` goes for `c.txt`, `B/x` for a file `b`, a
+/// file `A` for `a/x`; a folder keeps the spelling it was first made with. Here the order is played through on the names
+/// alone, so that nothing has to be written only to be removed again.
+fn find_clashes(writes: &[&Job]) -> Clashes {
+    // nearly every move has no such names: one look at each path and each folder says so
+    let mut files: HashSet<String> = HashSet::with_capacity(writes.len());
+    let mut folders: HashMap<String, &str> = HashMap::new();
+    let mut last = "";
+    let mut suspected = false;
+    for job in writes {
+        suspected |= !files.insert(fold_name(&job.path));
+        let mut folder = job.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        if folder == last {
+            continue;
+        }
+        last = folder;
+        while !folder.is_empty() {
+            match folders.entry(fold_name(folder)) {
+                // the same folder as before: the ones above it are known too
+                Entry::Occupied(known) if *known.get() == folder => break,
+                Entry::Occupied(_) => suspected = true,
+                Entry::Vacant(free) => {
+                    free.insert(folder);
+                }
+            }
+            folder = folder.rsplit_once('/').map_or("", |(above, _)| above);
+        }
+    }
+    if !suspected && !folders.keys().any(|folder| files.contains(folder)) {
+        return Clashes::default();
+    }
+
+    let mut order: Vec<usize> = (0..writes.len()).collect();
+    order.sort_by(|a, b| writes[*a].path.as_bytes().cmp(writes[*b].path.as_bytes()));
+    let mut places: BTreeMap<String, Place> = BTreeMap::new();
+    let mut spellings: HashMap<String, &str> = HashMap::new();
+    let mut mixed: HashSet<String> = HashSet::new();
+    // each write that lost its place, and how many parts of its path the other one took
+    let mut lost: BTreeMap<usize, usize> = BTreeMap::new();
+    let depth = |path: &str| path.split('/').count();
+    for at in order {
+        let path = writes[at].path.as_str();
+        for (end, _) in path.match_indices('/') {
+            let key = fold_name(&path[..end]);
+            if *spellings.entry(key.clone()).or_insert(&path[..end]) != &path[..end] {
+                mixed.insert(key.clone());
+            }
+            if !matches!(places.get(&key), Some(Place::Folder { .. })) {
+                let folder = Place::Folder { maker: (at, end), submodules: Vec::new() };
+                if let Some(Place::File(other)) = places.insert(key, folder) {
+                    lost.insert(other, depth(&writes[other].path));
+                }
+            }
+        }
+        let key = fold_name(path);
+        if writes[at].new.is_some_and(|(_, mode)| mode == GITLINK) {
+            // a submodule needs a folder there, and any folder will do
+            if *spellings.entry(key.clone()).or_insert(path) != path {
+                mixed.insert(key.clone());
+            }
+            if let Some(Place::Folder { submodules, .. }) = places.get_mut(&key) {
+                submodules.push(at);
+                continue;
+            }
+            let folder = Place::Folder { maker: (at, path.len()), submodules: vec![at] };
+            if let Some(Place::File(other)) = places.insert(key, folder) {
+                lost.insert(other, depth(&writes[other].path));
+            }
+            continue;
+        }
+        // a folder goes with everything in it (`0` is the character after `/`)
+        let inside: Vec<String> =
+            places.range(format!("{key}/")..format!("{key}0")).map(|(name, _)| name.clone()).collect();
+        for name in inside.iter().chain([&key]) {
+            let others = match places.remove(name) {
+                Some(Place::File(other)) => vec![other],
+                Some(Place::Folder { submodules, .. }) => submodules,
+                None => continue,
+            };
+            lost.extend(others.into_iter().map(|other| (other, depth(path))));
+        }
+        places.insert(key, Place::File(at));
+    }
+    let mut clashes = Clashes::default();
+    for (at, parts) in lost {
+        // the name itself, or the nearest one above it that is still there: what took it may have been replaced as well
+        let names: Vec<&str> = writes[at].path.split('/').collect();
+        let found = (1..=parts).rev().find_map(|parts| {
+            let place = names[..parts].join("/");
+            let taker = match places.get(&fold_name(&place))? {
+                Place::File(other) => writes[*other].path.clone(),
+                Place::Folder { maker: (other, end), .. } => writes[*other].path[..*end].to_string(),
+            };
+            Some(Lost { place, taker })
+        });
+        clashes.lost.insert(at, found.expect("a place is lost to something"));
+    }
+    for (key, place) in &places {
+        if let Place::Folder { maker: (at, end), .. } = place
+            && mixed.contains(key)
+        {
+            clashes.folders.push(writes[*at].path[..*end].to_string());
+        }
+    }
+    clashes
 }
 
 /// How often one folder may be made by "another worker" (creating answers "exists") while looking at it still answers
@@ -1257,12 +1407,6 @@ impl Worker<'_> {
             let folder_went = job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing);
             if !folder_went {
                 let _ = std::fs::remove_file(&temporary);
-                if self.twins.contains(&job.path) && now.kind != Kind::Missing {
-                    return Outcome::Kept(format!(
-                        "{} differs only in capitals from another file of the branch, and this disk holds only one of them; it was not written",
-                        job.path
-                    ));
-                }
                 return Outcome::Kept(format!(
                     "{} changed while {} and was left as it is; it shows as changed",
                     job.path, self.prepared.during
@@ -1334,12 +1478,6 @@ impl Worker<'_> {
             // a folder that the proof saw (its files were removed, it may be gone or left empty) is not a change
             let folder_went = job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing);
             if !folder_went {
-                if self.twins.contains(&job.path) && now.kind != Kind::Missing {
-                    return Outcome::Kept(format!(
-                        "{} differs only in capitals from another file of the branch, and this disk holds only one of them; it was not written",
-                        job.path
-                    ));
-                }
                 return Outcome::Kept(format!(
                     "{} changed while {} and was left as it is; it shows as changed",
                     job.path, self.prepared.during
@@ -1881,11 +2019,9 @@ fn apply_counting(
             false,
         ));
     }
-    let twins = fold_twins(&writes);
     let make_worker = || Worker {
         prepared: &prepared,
         repo: None,
-        twins: &twins,
         finished,
         made: &made,
         since_root_look: 0,
@@ -1976,13 +2112,22 @@ fn apply_counting(
     if !prepared.root_holds() {
         return Err(replaced(changed, notices));
     }
+    // Of names that differ only in capitals the disk may hold only one: the write Git would end with is made here with
+    // the others, the ones it takes the place of wait until everything else is there. So no two writes meet, and which
+    // file stays does not depend on which worker came first. A folder spelled in several ways is made first, as Git
+    // spells it.
+    let clashes = find_clashes(&writes);
+    if !clashes.folders.is_empty() {
+        let mut worker = make_worker();
+        for folder in &clashes.folders {
+            // what stands in the way is said by the writes below it
+            let _ = worker.parent(&format!("{folder}/-"));
+        }
+    }
+    let placed = writes.iter().copied().enumerate().filter(|(at, _)| !clashes.lost.contains_key(at));
     let (links, files): (Vec<&Job>, Vec<&Job>) =
-        writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
+        placed.map(|(_, job)| job).partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
-    // Paths that differ only in capitals from another path of the move are written by one worker, in the move's order,
-    // after the other small files: which of them the disk keeps, and what the other is told ("differs only in
-    // capitals"), must not depend on which worker came first.
-    let (twinned, small): (Vec<&Job>, Vec<&Job>) = small.into_iter().partition(|job| twins.contains(&job.path));
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
         let answers = parallel_chunked(
             group,
@@ -2004,20 +2149,6 @@ fn apply_counting(
     for (job, (_, answer)) in small.iter().zip(run(&small)) {
         done.push((job, answer));
     }
-    if !stop.load(Ordering::Relaxed) && !twinned.is_empty() {
-        let mut worker = make_worker();
-        for job in &twinned {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let outcome = worker.write(job);
-            if matches!(outcome, Outcome::Full(_)) {
-                stop.store(true, Ordering::Relaxed);
-            }
-            done.push((job, Some(outcome)));
-            tick();
-        }
-    }
     if !stop.load(Ordering::Relaxed) {
         // one worker at a time: `parallel_with` over a single item runs on the calling thread
         for job in &large {
@@ -2036,8 +2167,8 @@ fn apply_counting(
     if !stop.load(Ordering::Relaxed) {
         let order_repo = Repository::open(&prepared.workdir).ok();
         let ordered = order_links(order_repo.as_ref(), &links);
-        // links are written in order on Windows, and anywhere when two of them differ only in capitals
-        if cfg!(windows) || ordered.iter().any(|job| twins.contains(&job.path)) {
+        // links are written in order on Windows
+        if cfg!(windows) {
             let mut worker = make_worker();
             for job in &ordered {
                 if stop.load(Ordering::Relaxed) {
@@ -2055,6 +2186,28 @@ fn apply_counting(
                 done.push((job, answer));
             }
         }
+    }
+    // the writes whose place another one took: on a disk that ignores capitals they stay out, as with Git
+    let mut worker = make_worker();
+    for (at, lost) in &clashes.lost {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let job = writes[*at];
+        let outcome = if lost.is_real(&prepared.workdir) {
+            finished.fetch_add(1, Ordering::Relaxed);
+            Outcome::Kept(format!(
+                "{} differs only in capitals from another path of the branch, and this disk holds only one of them; it was not written",
+                job.path
+            ))
+        } else {
+            worker.write(job)
+        };
+        if matches!(outcome, Outcome::Full(_)) {
+            stop.store(true, Ordering::Relaxed);
+        }
+        done.push((job, Some(outcome)));
+        tick();
     }
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut written: Vec<Vec<u8>> = Vec::new();
@@ -2265,20 +2418,53 @@ mod tests {
         assert_eq!(resolve_link("a/l", "../../x"), "x");
     }
 
+    /// What `find_clashes` says of new files (`path`), submodules (`path@`): each lost path, its place and who has it,
+    /// then the folders to make first.
+    fn clashes_of(paths: &[&str]) -> (Vec<String>, Vec<String>) {
+        let jobs: Vec<Job> = paths
+            .iter()
+            .map(|path| Job {
+                path: path.trim_end_matches('@').to_string(),
+                old: None,
+                new: Some((Oid::ZERO_SHA1, if path.ends_with('@') { GITLINK } else { 0o100644 })),
+                seen: MISSING,
+                plan: None,
+                size: 0,
+                already: false,
+            })
+            .collect();
+        let jobs: Vec<&Job> = jobs.iter().collect();
+        let clashes = find_clashes(&jobs);
+        let lost = clashes.lost.iter().map(|(at, l)| format!("{}: {}={}", jobs[*at].path, l.place, l.taker)).collect();
+        (lost, clashes.folders)
+    }
+
     #[test]
-    fn two_names_that_differ_only_in_capitals_are_twins() {
-        let job = |path: &str| Job {
-            path: path.to_string(),
-            old: None,
-            new: None,
-            seen: Seen { kind: Kind::Missing, len: 0, modified: None },
-            plan: None,
-            size: 0,
-            already: false,
+    fn the_last_of_the_clashing_names_in_the_index_keeps_the_place() {
+        let none: [&str; 0] = [];
+        let check = |paths: &[&str], lost: &[&str], folders: &[&str]| {
+            assert_eq!(
+                clashes_of(paths),
+                (lost.iter().map(|t| t.to_string()).collect(), folders.iter().map(|t| t.to_string()).collect()),
+                "{paths:?}"
+            );
         };
-        let (a, b, c) = (job("d/Read.txt"), job("d/read.TXT"), job("d/other"));
-        let twins = fold_twins(&[&a, &b, &c]);
-        assert!(twins.contains("d/Read.txt") && twins.contains("d/read.TXT") && !twins.contains("d/other"));
+        check(&["a", "b/c", "b/d", "e/f/g"], &none, &none);
+        check(&["C.TXT", "c.txt"], &["C.TXT: C.TXT=c.txt"], &none);
+        check(&["ABC", "Abc", "abc"], &["ABC: ABC=abc", "Abc: Abc=abc"], &none);
+        check(&["A", "a/x"], &["A: A=a"], &none);
+        check(&["B/x", "B/y", "b"], &["B/x: B=b", "B/y: B=b"], &none);
+        check(&["D/x", "d/x", "d/y"], &["D/x: D/x=d/x"], &["D"]);
+        check(&["D/x", "d/y"], &none, &["D"]);
+        // a folder that goes and comes again; a file below it stays gone
+        check(&["AB/x", "Ab", "aB/y"], &["AB/x: AB=aB", "Ab: Ab=aB"], &["aB"]);
+        // a clash below a place that is itself taken
+        check(&["P/X", "P/x", "p"], &["P/X: P=p", "P/x: P=p"], &none);
+        check(&["\u{c9}.txt", "\u{e9}.txt"], &["\u{c9}.txt: \u{c9}.txt=\u{e9}.txt"], &none);
+        // a submodule is content with a folder, and goes for a file
+        check(&["S@", "s/x"], &none, &["S"]);
+        check(&["S@", "s"], &["S: S=s"], &none);
+        check(&["S", "s@"], &["S: S=s"], &none);
     }
 }
 

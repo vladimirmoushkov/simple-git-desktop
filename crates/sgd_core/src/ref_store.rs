@@ -56,7 +56,7 @@ pub(crate) fn head_bytes(git_dir: &Path) -> std::io::Result<Vec<u8>> {
 
 /// Whether the worktree with this Git folder has its own references in a table: the folder is there, and the
 /// configuration names it.
-fn uses_tables(git_dir: &Path) -> std::io::Result<bool> {
+pub(crate) fn uses_tables(git_dir: &Path) -> std::io::Result<bool> {
     Ok(has_tables(git_dir) && tables_named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?)
 }
 

@@ -420,3 +420,60 @@ fn a_lock_left_in_a_store_is_reported() {
     locks.sort();
     assert_eq!(found, locks);
 }
+
+// ------------------------------------------------------------------------------------------------------ the stash list
+
+/// `git stash list`, with every field the list shows.
+fn stashes_by_git(checkout: &Path) -> Vec<(String, String, i64, Vec<String>)> {
+    let entry = |line: &str| {
+        let [id, subject, time, parents] = line.split('\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
+        let parents = parents.split(' ').map(str::to_string).collect();
+        (id.to_string(), subject.to_string(), time.parse().unwrap(), parents)
+    };
+    run(checkout, &["stash", "list", "--format=%H%x09%gs%x09%ct%x09%P"]).lines().map(entry).collect()
+}
+
+#[test]
+fn the_stash_list_is_what_git_says() {
+    for kind in KINDS {
+        let fixture = formats::make(kind, "stashes");
+        let git = common::native([]);
+        // (a linked worktree has the same list)
+        let check = |when: &str, count: usize| {
+            for checkout in [&fixture.repo, &fixture.side] {
+                let ours = git.stashes(&location(checkout)).unwrap();
+                assert!(ours.iter().enumerate().all(|(index, stash)| stash.index == index), "{ours:?}");
+                let ours: Vec<_> =
+                    ours.into_iter().map(|stash| (stash.id, stash.subject, stash.created, stash.parents)).collect();
+                assert_eq!(ours, stashes_by_git(checkout), "{kind:?}, {when}, {}", checkout.display());
+                assert_eq!(ours.len(), count, "{kind:?}, {when}");
+            }
+        };
+        check("two", 2);
+        fixture.sandbox.write(&fixture.repo, "notes.txt", "größer\n");
+        run(&fixture.repo, &["stash", "push", "--quiet", "-m", "größer: a  b"]);
+        check("three", 3);
+        run(&fixture.repo, &["stash", "drop", "--quiet", "stash@{1}"]);
+        check("one in the middle dropped", 2);
+        run(&fixture.repo, &["stash", "clear"]);
+        check("cleared", 0);
+    }
+}
+
+/// What cannot be read, or is not followed, is said: never an empty list.
+#[test]
+fn a_stash_list_that_cannot_be_read_is_never_empty() {
+    for kind in [Kind::ReftableSha1, Kind::ReftableSha256] {
+        let fixture = formats::make(kind, "unread_stashes");
+        let git = common::native([]);
+        let at = location(&fixture.repo);
+        run(&fixture.repo, &["replace", "side", "side~1"]);
+        let error = git.stashes(&at).expect_err("a replaced commit").to_string();
+        assert!(error.contains("replaced commits"), "{error}");
+        run(&fixture.repo, &["replace", "-d", "side"]);
+        assert_eq!(git.stashes(&at).unwrap().len(), 2);
+        damage(&at.common_directory);
+        let error = git.stashes(&at).expect_err("damaged tables").to_string();
+        assert!(error.contains("the stash list cannot be read"), "{error}");
+    }
+}

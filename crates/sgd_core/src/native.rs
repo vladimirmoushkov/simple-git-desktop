@@ -2212,7 +2212,9 @@ pub(crate) fn try_count_commits(git: &Git, location: &RepositoryLocation, tip: &
         id.ok()?;
         count += 1;
     }
-    lease.discard();
+    if count >= DISCARD_RANGE_AT as u64 {
+        lease.discard();
+    }
     Some(count)
 }
 

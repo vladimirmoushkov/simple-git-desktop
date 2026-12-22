@@ -830,3 +830,27 @@ fn a_young_entry_with_a_name_that_is_not_utf_8_is_marked_as_git_marks_it() {
         assert_eq!(size(&pair.native), size(&pair.git), "{shown}");
     }
 }
+
+/// The inventory is read again when the folder of a linked worktree goes away, whatever its path is made of.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worktree_with_a_path_that_is_not_utf_8_is_missed_when_it_goes() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [&b"linked"[..], b"link\xe9d"] {
+        let sb = Sandbox::new("unreadable_worktree");
+        let pair = Pair::empty(&sb);
+        let d = &pair.native;
+        base(d);
+        let folder = d.parent().unwrap().join(std::ffi::OsStr::from_bytes(name));
+        let added =
+            common::command().arg("-C").arg(d).args(["worktree", "add", "-q", "-b", "other"]).arg(&folder).status();
+        assert!(added.unwrap().success());
+        let git = native();
+        let before = git.read_repository_stamp(&pair.location());
+        let same = git.read_repository_stamp(&pair.location()).compare_to(Some(&before));
+        assert!(!same.intersects(sgd_core::RepositoryChanges::INVENTORY), "nothing changed");
+        std::fs::rename(&folder, d.parent().unwrap().join("gone")).unwrap();
+        let after = git.read_repository_stamp(&pair.location()).compare_to(Some(&before));
+        assert!(after.intersects(sgd_core::RepositoryChanges::INVENTORY), "{}", name.escape_ascii());
+    }
+}

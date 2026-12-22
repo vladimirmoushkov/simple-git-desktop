@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- The worktree list notices that the folder of a linked worktree is gone when its path is not UTF-8.
 - Taking a side of a conflicted file works while another conflicted file has a name that is not UTF-8.
 - Concluding a cherry-pick whose state file cannot be read stops by the file's name. The commit was made with you as its author.
 - A commit message with letters that are not UTF-8, kept by Git or left by a hook, is recorded as Git records it (the letters taken for Latin-1), and a picked commit in ISO-8859-1 or windows-1252 is converted. Such letters became replacement characters.

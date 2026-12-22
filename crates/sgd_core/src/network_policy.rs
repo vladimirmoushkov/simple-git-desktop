@@ -11,7 +11,7 @@
 pub(crate) mod proxy;
 
 use crate::Git;
-use crate::config_value::{self, Setting, Unusable, Why};
+use crate::config_value::{self, Choose, Setting, Unusable, Why};
 use crate::network_error::refused;
 use crate::other_repository::NotOpened;
 use crate::process::git_error;
@@ -35,7 +35,7 @@ fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
 /// The values of `http.<key>` that Git takes for `url`, in order: of the plain `http.<key>` and the `http.<url>.<key>` that
 /// fit it, each one that fits at least as closely as those before it. The last one counts.
 fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> {
-    Ok(proxy::fitting(config_value::settings(config, "http", key)?, url))
+    Ok(proxy::fitting(config_value::settings(config, "http", key).refused()?, url))
 }
 
 /// Whether `name` (lower case, as libgit2 reports it) is a setting the engine reads as text: Git refuses such a setting
@@ -66,7 +66,7 @@ pub(crate) fn check_values_present(config: &Config) -> Result<()> {
         }
         let name = String::from_utf8_lossy(entry.name_bytes()).to_ascii_lowercase();
         if needs_a_value(&name) {
-            return Err(Unusable { setting: config_value::shown(entry.name_bytes()), why: Why::NoValue }.into());
+            return Err(Unusable { setting: config_value::shown(entry.name_bytes()), why: Why::NoValue }.refused());
         }
     }
     Ok(())
@@ -106,9 +106,10 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
     }
     let name = protocol_name(url);
     let specific = format!("protocol.{name}.allow");
-    let mut configured = config_value::text(config, &specific)?.map(|value| (specific.clone(), value));
+    let mut configured = config_value::text(config, &specific).refused()?.map(|value| (specific.clone(), value));
     if configured.is_none() {
-        configured = config_value::text(config, "protocol.allow")?.map(|value| ("protocol.allow".to_string(), value));
+        configured =
+            config_value::text(config, "protocol.allow").refused()?.map(|value| ("protocol.allow".to_string(), value));
     }
     let (setting, value) = match configured {
         Some((setting, value)) => (setting, value.to_ascii_lowercase()),
@@ -152,7 +153,7 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
 /// `GIT_PROTOCOL_FROM_USER`, a boolean that is true when it is not set. Another word is an error, as in Git.
 fn by_the_user(git: &Git) -> Result<bool> {
     const NAME: &str = "GIT_PROTOCOL_FROM_USER";
-    let Some(value) = config_value::variable(git, NAME)? else { return Ok(true) };
+    let Some(value) = config_value::variable(git, NAME).refused()? else { return Ok(true) };
     config_value::boolean(&value)
         .ok_or_else(|| refused(NAME, format!("fatal: bad boolean environment value '{value}' for '{NAME}'")))
 }
@@ -161,7 +162,10 @@ fn by_the_user(git: &Git) -> Result<bool> {
 pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: bool) -> Result<()> {
     // (both are read, so a word Git does not know is an error in either)
     let (all, of_a_fetch) = if fetching {
-        (config_value::flag(config, "transfer.fsckObjects")?, config_value::flag(config, "fetch.fsckObjects")?)
+        (
+            config_value::flag(config, "transfer.fsckObjects").refused()?,
+            config_value::flag(config, "fetch.fsckObjects").refused()?,
+        )
     } else {
         (None, None)
     };
@@ -176,14 +180,14 @@ pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: boo
         ));
     }
     if push {
-        if config_value::flag(config, "push.followTags")? == Some(true) {
+        if config_value::flag(config, "push.followTags").refused()? == Some(true) {
             return Err(refused(
                 "push.followTags",
                 "This repository sets push.followTags, which sends the annotated tags that point into what is pushed. \
                  Simple Git Desktop does not do that yet. Turn it off, or push the tags by name.",
             ));
         }
-        if let Some(value) = config_value::text(config, "push.recurseSubmodules")?
+        if let Some(value) = config_value::text(config, "push.recurseSubmodules").refused()?
             && config_value::boolean(&value) != Some(false)
         {
             if !matches!(value.as_str(), "check" | "on-demand" | "only") {
@@ -255,7 +259,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
     if is_http(url) {
         let mut verify = true;
         for found in http_settings(config, url, "sslVerify")? {
-            verify = found.flag()?;
+            verify = found.flag().refused()?;
         }
         if !verify {
             return Err(refused(
@@ -273,7 +277,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         }
         for key in ["sslCert", "sslKey"] {
             if let Some(found) = http_settings(config, url, key)?.pop() {
-                found.text()?;
+                found.text().refused()?;
                 return Err(refused(
                     format!("http.{key}"),
                     format!(
@@ -284,7 +288,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
             }
         }
         let protected = http_settings(config, url, "sslCertPasswordProtected")?.pop().map(|found| found.flag());
-        if protected.transpose()? == Some(true) {
+        if protected.transpose().refused()? == Some(true) {
             return Err(refused(
                 "http.sslCertPasswordProtected",
                 "This repository uses a password-protected client certificate (http.sslCertPasswordProtected). \
@@ -302,7 +306,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         let mut authority = None;
         for (key, name) in [("sslCAInfo", "GIT_SSL_CAINFO"), ("sslCAPath", "GIT_SSL_CAPATH")] {
             let set = match http_settings(config, url, key)?.pop() {
-                Some(found) => (!found.text()?.is_empty()).then(|| format!("http.{key}")),
+                Some(found) => (!found.text().refused()?.is_empty()).then(|| format!("http.{key}")),
                 None => None,
             };
             let set = set.or_else(|| env_set(git, name).then(|| name.to_string()));
@@ -324,16 +328,16 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         // (an empty one empties the list before it)
         let mut headers: Vec<Setting> = Vec::new();
         for found in http_settings(config, url, "extraHeader")? {
-            match found.bytes()? {
+            match found.bytes().refused()? {
                 b"" => headers.clear(),
                 _ => headers.push(found),
             }
         }
         settings.extra_headers =
-            headers.iter().map(|found| found.text().map(String::from)).collect::<config_value::Read<_>>()?;
+            headers.iter().map(|found| found.text().map(String::from)).collect::<config_value::Read<_>>().refused()?;
     }
     if is_ssh(url) {
-        if let Some(command) = config_value::text(config, "core.sshCommand")?
+        if let Some(command) = config_value::text(config, "core.sshCommand").refused()?
             && !command.trim().is_empty()
         {
             return Err(refused(
@@ -442,7 +446,7 @@ pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
             ),
         ));
     }
-    if config_value::text(&config, "core.hooksPath")?.is_some_and(|value| !value.trim().is_empty()) {
+    if config_value::text(&config, "core.hooksPath").refused()?.is_some_and(|value| !value.trim().is_empty()) {
         return Err(refused(
             "core.hooksPath",
             format!(

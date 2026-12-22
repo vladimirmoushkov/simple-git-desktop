@@ -11,7 +11,7 @@
 //! and the program of `core.gitProxy` / `GIT_PROXY_COMMAND`.
 
 use crate::Git;
-use crate::config_value::{self, Read, Setting};
+use crate::config_value::{self, Choose, Read, Setting};
 use crate::network_error::refused;
 use anyhow::Result;
 use git2::Config;
@@ -60,7 +60,7 @@ pub(crate) fn proxy_for(git: &Git, config: &Config, url: &str, remote: &str) -> 
         }
         return Ok(ProxyChoice::Direct);
     };
-    let value = value?;
+    let value = value.refused()?;
     if value.is_empty() {
         return Ok(ProxyChoice::Direct);
     }
@@ -94,12 +94,13 @@ impl Found {
 
 /// `remote.<name>.proxy`, the last one. (Without a value it is refused earlier, by `check_values_present`, and here.)
 fn remote_proxy(config: &Config, remote: &str) -> Result<Option<Found>> {
-    Ok(Found::last_of(config_value::all(config, &format!("remote.{remote}.proxy"))?)?)
+    config_value::all(config, &format!("remote.{remote}.proxy")).and_then(Found::last_of).refused()
 }
 
 /// The `http.proxy` or `http.<url>.proxy` for `url`: the closest one, and of two that are equally close the last.
 fn http_proxy(config: &Config, url: &str) -> Result<Option<Found>> {
-    Ok(Found::last_of(fitting(config_value::settings(config, "http", "proxy")?, url))?)
+    let settings = config_value::settings(config, "http", "proxy").refused()?;
+    Found::last_of(fitting(settings, url)).refused()
 }
 
 /// Those of `settings` (`http.<key>` and `http.<url>.<key>`, in order) that Git uses for `url`: each one that fits at
@@ -279,7 +280,7 @@ fn decode(text: &str) -> Vec<u8> {
 /// Whether `no_proxy` (before `NO_PROXY`) names `host`.
 fn excepted(git: &Git, host: &str) -> Result<bool> {
     for name in ["no_proxy", "NO_PROXY"] {
-        if let Some(list) = config_value::variable(git, name)? {
+        if let Some(list) = config_value::variable(git, name).refused()? {
             return Ok(named_in(&list, host));
         }
     }
@@ -500,8 +501,8 @@ fn check_git_proxy_program(git: &Git, config: &Config, url: &str) -> Result<()> 
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     // Git compares with the host as the address has it, with its port
     let host = rest.split('/').next().unwrap_or("").as_bytes();
-    for found in config_value::all(config, "core.gitProxy")? {
-        let value = found.bytes()?;
+    for found in config_value::all(config, "core.gitProxy").refused()? {
+        let value = found.bytes().refused()?;
         let (program, domain) = match value.windows(5).position(|part| part == b" for ") {
             Some(at) => (&value[..at], Some(&value[at + 5..])),
             None => (value, None),

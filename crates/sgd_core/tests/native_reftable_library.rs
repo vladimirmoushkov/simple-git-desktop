@@ -1,5 +1,5 @@
 //! libgit2's reftable backend, called directly: the engine still refuses reftable repositories, but whatever reads them
-//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 10 to 13).
+//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 10 to 13 and 17).
 //! Git makes every repository here, and Git is asked afterwards what is in it.
 
 mod common;
@@ -225,6 +225,139 @@ fn a_list_that_is_lost_is_an_error_and_no_table_is_deleted() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+type Tables = std::collections::BTreeMap<String, Vec<u8>>;
+
+/// The table files of a store and what is in them.
+fn tables_of(store: &Path) -> Tables {
+    let files = std::fs::read_dir(store).unwrap().map(|entry| entry.unwrap().path());
+    files
+        .filter(|path| path.extension().is_some_and(|extension| extension == "ref"))
+        .map(|path| (path.file_name().unwrap().to_str().unwrap().to_string(), std::fs::read(&path).unwrap()))
+        .collect()
+}
+
+/// `tables.list` loses its names, or some of them, while a handle has the tables open or before one is opened. No read, no
+/// refused write and no closing of a handle may delete a table: with the old list put back, Git finds every reference.
+/// A list without names, with a cut line or with a damaged name is an error. One that lacks a whole line looks like any other list, to Git too.
+#[test]
+fn a_list_that_is_emptied_or_cut_short_deletes_no_table() {
+    fn cut(list: &Path, names: &str) {
+        std::fs::write(list, &names[..names.len() - 6]).unwrap();
+    }
+    fn without(list: &Path, names: &str, line: usize) {
+        let kept = names.lines().enumerate().filter(|(at, _)| *at != line).map(|(_, name)| format!("{name}\n"));
+        let new = list.with_extension("new");
+        std::fs::write(&new, kept.collect::<String>()).unwrap();
+        std::fs::rename(&new, list).unwrap();
+    }
+    type Damage = fn(&Path, &str);
+    let damages: [(&str, bool, Damage); 7] = [
+        ("truncated in place", true, |list, _| std::fs::write(list, "").unwrap()),
+        ("replaced by an empty file", true, |list, _| {
+            let new = list.with_extension("new");
+            std::fs::write(&new, "").unwrap();
+            std::fs::rename(&new, list).unwrap();
+        }),
+        ("cut inside a line", true, cut),
+        ("with a damaged name", true, |list, names| {
+            let last = names.lines().last().unwrap();
+            std::fs::write(list, names.replace(last, &last.replace(".ref", "x.ref"))).unwrap();
+        }),
+        ("without its first line", false, |list, names| without(list, names, 0)),
+        ("without its second line", false, |list, names| without(list, names, 1)),
+        ("without its last line", false, |list, names| without(list, names, names.lines().count() - 1)),
+    ];
+    let sandbox = Sandbox::new("reftable_short_list");
+    let mut wrong = Vec::new();
+    for (index, (what, is_error, damage)) in damages.iter().enumerate() {
+        for open_before in [true, false] {
+            let what = format!("{what}, {}", if open_before { "open handle" } else { "fresh handle" });
+            let repo = reftable_repository(&sandbox, &format!("repo{index}{open_before}"));
+            let head = id_of(&repo, "HEAD");
+            for name in ["refs/heads/b1", "refs/heads/b2", "refs/tags/t1"] {
+                // (a table of its own for each)
+                let alone = [("GIT_TEST_REFTABLE_AUTOCOMPACTION", "false")];
+                run_with(&alone, &repo, &["update-ref", name, "HEAD"]);
+            }
+            let store = repo.join(".git").join("reftable");
+            let list = store.join("tables.list");
+            let names = std::fs::read_to_string(&list).unwrap();
+            assert!(names.lines().count() >= 4, "fixture: {names}");
+            let (tables, references) = (tables_of(&store), git_references(&repo));
+            let open = || {
+                let handle = Repository::open(&repo).unwrap();
+                assert_eq!(handle.head().unwrap().target(), Some(head));
+                handle
+            };
+            let before = open_before.then(open);
+            damage(&list, &names);
+            let damaged = std::fs::read(&list).unwrap();
+            let handle = before.unwrap_or_else(|| Repository::open(&repo).unwrap());
+            // twice: after an error the store is opened anew
+            for look in 1..=2 {
+                let found = handle.head().map(|head| head.target());
+                let listed = handle.references().map(|references| references.count());
+                if *is_error {
+                    let refused =
+                        |error: Option<&git2::Error>| error.is_some_and(|e| e.code() == ErrorCode::GenericError);
+                    if !refused(found.as_ref().err()) || !refused(listed.as_ref().err()) {
+                        wrong.push(format!("{what}: look {look} gives {found:?} and {listed:?} references"));
+                    }
+                }
+            }
+            if *is_error && handle.reference("refs/tags/one", head, false, "").is_ok() {
+                wrong.push(format!("{what}: a write starts a new store"));
+            }
+            drop(handle);
+            if std::fs::read(&list).unwrap() != damaged {
+                wrong.push(format!("{what}: the list was written"));
+            }
+            let left = tables_of(&store);
+            if left != tables {
+                wrong.push(format!("{what}: of {:?} there is {:?}", tables.keys(), left.keys()));
+            }
+            std::fs::write(&list, &names).unwrap();
+            let again = common::command()
+                .arg("-C")
+                .arg(&repo)
+                .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+                .output()
+                .unwrap();
+            let again: BTreeSet<String> = String::from_utf8_lossy(&again.stdout).lines().map(String::from).collect();
+            if again != references {
+                wrong.push(format!("{what}: with the list put back Git finds {again:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A handle that is open while Git replaces the tables reads on, and deletes none itself: Git's own compaction does.
+#[test]
+fn a_reader_deletes_no_table_that_is_not_listed_any_more() {
+    let sandbox = Sandbox::new("reftable_reader");
+    let repo = reftable_repository(&sandbox, "repo");
+    let store = repo.join(".git").join("reftable");
+    let head = id_of(&repo, "HEAD");
+    let handle = Repository::open(&repo).unwrap();
+    assert_eq!(handle.head().unwrap().target(), Some(head));
+    let old = tables_of(&store);
+    run(&repo, &["update-ref", "refs/heads/later", "HEAD"]);
+    run(&repo, &["pack-refs"]);
+    // as on Windows, where a table that is open elsewhere stays when it is replaced
+    for (name, bytes) in &old {
+        std::fs::write(store.join(name), bytes).unwrap();
+    }
+    assert_eq!(handle.find_reference("refs/heads/later").unwrap().target(), Some(head));
+    drop(handle);
+    let left = tables_of(&store);
+    assert!(old.keys().all(|name| left.contains_key(name)), "deleted by a reader: {:?}", left.keys());
+    // Git's next clean-up takes them
+    run(&repo, &["pack-refs"]);
+    let (stored, listed) = stored_and_listed(&store);
+    assert_eq!(stored, listed);
 }
 
 // ----------------------------------------------------------------- patch 12: time zones, patterns, errors, a leak

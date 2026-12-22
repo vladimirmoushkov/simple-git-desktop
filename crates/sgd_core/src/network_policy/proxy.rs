@@ -7,7 +7,7 @@
 //!
 //! Differences from Git: a SOCKS proxy is refused (Git's libcurl speaks SOCKS), so is an address without a host
 //! (`http://`, which Git takes for "no proxy"), a host name with characters outside `A-Z a-z 0-9 . _ -` (WinHTTP reads
-//! some of them as a list of proxies and then uses none), an http address behind a proxy outside Windows (see `proxy_for`),
+//! some of them as a list of proxies and then uses none),
 //! and the program of `core.gitProxy` / `GIT_PROXY_COMMAND`.
 
 use crate::Git;
@@ -86,13 +86,6 @@ pub(crate) fn proxy_for(git: &Git, config: &Config, url: &str, remote: &str) -> 
         return Ok(ProxyChoice::Direct);
     }
     let address = usable(&parts).map_err(refuse)?;
-    // libgit2's own HTTP client (everywhere but Windows) uses a proxy for https only. For http it connects to the server
-    // itself, and writes the proxy's sign-in into that request. To be lifted with the patch of `httpclient.c`.
-    if cfg!(not(windows)) && scheme == "http" {
-        return Err(refuse(
-            "for http addresses Simple Git Desktop can't use a proxy on this system yet, only for https",
-        ));
-    }
     Ok(ProxyChoice::Url(address))
 }
 

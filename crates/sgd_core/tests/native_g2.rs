@@ -102,8 +102,13 @@ fn a_server_that_asks_for_negotiate_gets_no_windows_account_before_it_is_approve
 
     run_git(&work, &["remote", "set-url", "origin", &format!("http://127.0.0.1:{}/a.git", server.port)]);
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
-    let needed = needs_sign_in(&error).unwrap_or_else(|| panic!("not a sign-in error: {error:#}"));
-    assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved, "{needed:?}");
+    if cfg!(windows) {
+        let needed = needs_sign_in(&error).unwrap_or_else(|| panic!("not a sign-in error: {error:#}"));
+        assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved, "{needed:?}");
+    } else {
+        // there is no account to approve: refused by name (native_challenges.rs)
+        assert!(network_refused(&error).is_some_and(|refused| refused.setting == "sign-in"), "{error:#}");
+    }
     let seen = requests(&server);
     // Nothing of the account leaves before the approval: WinHTTP's own authentication is off while no credential is
     // set, so not even the first NTLM message (type 1) is sent.

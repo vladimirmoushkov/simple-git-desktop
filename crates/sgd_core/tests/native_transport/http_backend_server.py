@@ -10,7 +10,8 @@ so the Git processes it starts are not counted against the code under test.
 Prints `READY <port>` on standard output once it listens. Basic authentication is required for every request when
 --user is given (a 401 with `WWW-Authenticate: Basic` otherwise). With --tls-cert it speaks TLS (the tests use a
 self-signed certificate). Every request is appended to --log as `METHOD PATH STATUS AUTH` where AUTH is `auth` or
-`anon`, so a test can count the round trips and see which ones carried credentials.
+`anon`, so a test can count the round trips and see which ones carried credentials. With --close-silently every connection is
+closed after its answer (TLS too, without the alert that ends it), and no answer says so.
 """
 import argparse
 import base64
@@ -70,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
         return user == ARGS.user and password == ARGS.password
 
     def _handle(self):
+        if ARGS.close_silently:
+            self.close_connection = True
         parts = urlsplit(self.path)
         if ARGS.redirect_from and parts.path.startswith(ARGS.redirect_from):
             target = ARGS.redirect_to + parts.path[len(ARGS.redirect_from):] + ("?" + parts.query if parts.query else "")
@@ -96,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"{self.command} {parts.path} te={te} len={length} body=ABORTED", ".headers")
             self.close_connection = True
             return
-        log(f"{self.command} {parts.path} te={te} len={length} body={len(body)} git-protocol={self.headers.get('Git-Protocol', '-')} via={self.headers.get('Via', '-')} ua={self.headers.get('User-Agent', '-')}", ".headers")
+        log(f"{self.command} {parts.path} te={te} len={length} body={len(body)} git-protocol={self.headers.get('Git-Protocol', '-')} via={self.headers.get('Via', '-')} proxy-auth={'yes' if self.headers.get('Proxy-Authorization') else 'no'} ua={self.headers.get('User-Agent', '-')}", ".headers")
         authed = "auth" if self.headers.get("Authorization") else "anon"
         if not self._authorized():
             self.send_response(401)
@@ -181,6 +184,7 @@ def main():
     p.add_argument("--tls-cert")
     p.add_argument("--tls-key")
     p.add_argument("--log")
+    p.add_argument("--close-silently", action="store_true")
     p.add_argument("--redirect-from")
     p.add_argument("--redirect-to")
     p.add_argument("--redirect-host", help="absolute origin for the Location header, e.g. http://127.0.0.1:1234")

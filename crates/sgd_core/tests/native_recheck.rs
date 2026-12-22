@@ -251,8 +251,9 @@ fn no_negotiate_message_leaves_before_the_server_is_approved_and_the_approval_na
     let location = git.open(&work).unwrap();
 
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
-    let needed = needs_sign_in(&error).unwrap_or_else(|| panic!("not a sign-in error: {error:#}"));
-    assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved, "{needed:?}");
+    // (outside Windows there is no account to approve: refused by name, native_challenges.rs)
+    let account_asked = cfg!(windows).then_some(SignInReason::WindowsAccountNotApproved);
+    assert_eq!(needs_sign_in(&error).map(|needed| needed.reason), account_asked, "{error:#}");
     let seen = requests(&server);
     assert!(!seen.is_empty() && seen.iter().all(|line| line.ends_with("auth=none")), "a message left: {seen:?}");
 
@@ -260,7 +261,7 @@ fn no_negotiate_message_leaves_before_the_server_is_approved_and_the_approval_na
     assert!(!git.approve_windows_sign_in("127.0.0.1"), "a bare host name is not an origin");
     assert!(git.approve_windows_sign_in(&format!("http://127.0.0.1:{}", server.port + 1)));
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
-    assert_eq!(needs_sign_in(&error).map(|needed| needed.reason), Some(SignInReason::WindowsAccountNotApproved));
+    assert_eq!(needs_sign_in(&error).map(|needed| needed.reason), account_asked, "{error:#}");
     assert!(requests(&server).iter().all(|line| line.ends_with("auth=none")));
 
     // the server's own origin: the account is offered now

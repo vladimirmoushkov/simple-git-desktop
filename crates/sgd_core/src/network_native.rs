@@ -784,12 +784,22 @@ impl<'a> Engine<'a> {
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         // libgit2 connects and reads the advertisement; a name no reference has leaves it nothing to ask for (an empty
         // list would make it fetch HEAD), so no pack is requested and nothing else is sent.
-        self.download(
+        let asked = self.download(
             &mut anonymous,
             &link,
             &["refs/simple-git-desktop/no-such-reference".to_string()],
             AutotagOption::None,
-        )?;
+        );
+        // The other object format: libgit2 refuses before it asks for anything, and the connection is still open. `git
+        // ls-remote` lists such a server; here the answer is what a fetch would say, as the check is about whether the remote
+        // works. (On a closed connection the format is not known, and reads as SHA-1.)
+        if asked.is_err() && anonymous.connected() {
+            let client = self.repo.object_format();
+            if let Some(server) = anonymous.object_format().ok().filter(|server| *server != client) {
+                return Err(git_error(format!("fatal: mismatched algorithms: client {client}; server {server}"), 128));
+            }
+        }
+        asked?;
         let heads = remote_heads(&anonymous)?;
         let _ = anonymous.disconnect();
         Ok(heads)

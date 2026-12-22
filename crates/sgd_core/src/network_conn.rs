@@ -1359,6 +1359,45 @@ mod tests {
         assert_eq!(typed_sign_in(&link).reason, SignInReason::Rejected);
     }
 
+    /// A saved secret that cannot be read (it is not text) is no sign-in and no dead end: the question opens, and what the
+    /// person then saves is found the next time, with the unreadable one still there.
+    #[test]
+    fn an_unreadable_saved_secret_leads_to_the_question_and_can_be_saved_again() {
+        #[derive(Debug, Default)]
+        struct Odd(Kept);
+
+        impl crate::CredentialStore for Odd {
+            fn writable(&self) -> bool {
+                true
+            }
+
+            fn find(&self, service: &str) -> Result<Option<StoredCredential>, String> {
+                if service == "https://example.test" { Err("not text".into()) } else { self.0.find(service) }
+            }
+
+            fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+                self.0.list(prefix)
+            }
+
+            fn save(&self, service: &str, credential: &StoredCredential) -> Result<(), String> {
+                self.0.save(service, credential)
+            }
+        }
+
+        let url = "https://example.test/r.git";
+        let git = Git::native(Vec::new());
+        git.set_credential_store(std::sync::Arc::new(Odd::default()));
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let password = CredentialType::USER_PASS_PLAINTEXT;
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, password).is_err());
+        assert_eq!(typed_sign_in(&link).reason, SignInReason::NothingStored);
+        git.save_sign_in(url, "ann", "new").unwrap();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, password).is_ok(), "the saved sign-in is used");
+    }
+
     /// A sign-in store in memory that can be written (no test touches a real one).
     #[derive(Debug, Default)]
     struct Kept {

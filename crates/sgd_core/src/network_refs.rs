@@ -290,18 +290,27 @@ pub(crate) fn reflog_message(label: &str, local: &str, change: Change) -> String
 }
 
 /// Who a reflog entry is written by, as Git chooses it when it writes one (not strictly: no name is not an error):
-/// `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, then `user.name` and `user.email`, then `EMAIL` for the address, then
-/// the account the program runs as.
+/// `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, then `committer.name` and `committer.email`, then `user.name` and
+/// `user.email`, then `EMAIL` for the address, then the account the program runs as. (One that cannot be recorded was
+/// refused by [`check_committer`] before anything was sent.)
 pub(crate) fn committer(repo: &Repository) -> std::result::Result<Signature<'static>, git2::Error> {
     let config = repo.config().ok();
-    let from_config = |key: &str| config.as_ref().and_then(|config| config.get_string(key).ok());
-    let (name, email) = choose_ident(
-        &|name| std::env::var(name).ok(),
-        from_config("user.name"),
-        from_config("user.email"),
-        account_ident,
-    );
+    let text = |key: &str| config.as_ref().and_then(|config| config.get_string(key).ok());
+    let from_config = |part: &str| {
+        text(&format!("committer.{part}")).filter(|own| !own.is_empty()).or_else(|| text(&format!("user.{part}")))
+    };
+    let (name, email) =
+        choose_ident(&|name| std::env::var(name).ok(), from_config("name"), from_config("email"), account_ident);
     Signature::now(&name, &email)
+}
+
+/// A fetch writes who made it into the reflogs. A name or address that is there and that this engine cannot record is
+/// refused by its name, as for a commit, never replaced by the next one.
+pub(crate) fn check_committer(git: &crate::Git, config: &git2::Config) -> Result<()> {
+    use crate::native_write::identity::{Role, part};
+    part(git, config, Role::Committer, "name")?;
+    part(git, config, Role::Committer, "email")?;
+    Ok(())
 }
 
 /// The rule of `committer`, with its inputs given: `env` reads a variable, `account` gives the name and address of the

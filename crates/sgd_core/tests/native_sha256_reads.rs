@@ -432,7 +432,9 @@ fn with_submodule(fixture: &Fixture, inner: Kind) -> SubmoduleEntry {
     let recorded = sandbox.commit(&checkout, "two");
     if inner == fixture.kind {
         run(repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{recorded},library")]);
-        let address = format!("[submodule \"library\"]\n\tpath = library\n\turl = {}\n", library.display());
+        // (with `/`: a `\` in a configuration value starts an escape)
+        let from = library.display().to_string().replace('\\', "/");
+        let address = format!("[submodule \"library\"]\n\tpath = library\n\turl = {from}\n");
         sandbox.write(repo, ".gitmodules", &address);
     }
     run(&checkout, &["reset", "--quiet", "--hard", "HEAD~1"]);

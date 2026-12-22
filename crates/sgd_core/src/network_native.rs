@@ -537,6 +537,7 @@ impl<'a> Engine<'a> {
             (flag("prune", "fetch.prune").refused()?, flag("pruneTags", "fetch.pruneTags").refused()?);
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
+        network_refs::check_committer(self.git, &self.config)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.choose_proxy(&self.config, &name)?;
         let anonymous_merges = self.repo.find_remote(&name).is_err() && !merges_of.is_empty();
@@ -911,6 +912,47 @@ impl<'a> Engine<'a> {
 
     // ---- push ---------------------------------------------------------------------------------------------------
 
+    /// A submodule for which a commit records another state, among the commits of `pushed` that no branch of the remote is
+    /// known to have (`find_unpushed_submodules`). Git then looks into the submodule; the engine stops there.
+    fn submodule_changed_by(&self, remote_name: &str, pushed: &[Oid]) -> Result<Option<String>> {
+        let failed = |error: git2::Error| git_error(format!("fatal: {}", error.message()), 128);
+        let mut walk = self.repo.revwalk().map_err(failed)?;
+        for id in pushed.iter().filter(|id| !id.is_zero()) {
+            // (a tag of a tree or a file brings no commit)
+            let object = self.repo.find_object(*id, None).map_err(failed)?;
+            if let Ok(commit) = object.peel_to_commit() {
+                walk.push(commit.id()).map_err(failed)?;
+            }
+        }
+        walk.hide_glob(&format!("refs/remotes/{remote_name}/*")).map_err(failed)?;
+        for id in walk {
+            self.cancel.check()?;
+            let commit = self.repo.find_commit(id.map_err(failed)?).map_err(failed)?;
+            let tree = commit.tree().map_err(failed)?;
+            let parents = commit
+                .parents()
+                .map(|parent| parent.tree())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(failed)?;
+            let mut options = git2::DiffOptions::new();
+            options.ignore_submodules(false);
+            let diff = self.repo.diff_tree_to_tree(parents.first(), Some(&tree), Some(&mut options)).map_err(failed)?;
+            for delta in diff.deltas().filter(|delta| delta.new_file().mode() == git2::FileMode::Commit) {
+                let file = delta.new_file();
+                let Some(bytes) = file.path_bytes() else { continue };
+                // a merge that takes the state of one of its parents changes nothing
+                let path = crate::paths::from_bytes(bytes);
+                let same = |parent: &git2::Tree<'_>| {
+                    path.as_deref().is_some_and(|path| parent.get_path(path).is_ok_and(|entry| entry.id() == file.id()))
+                };
+                if !parents.iter().skip(1).any(same) {
+                    return Ok(Some(String::from_utf8_lossy(bytes).into_owned()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Pushes `refspec` (`[+]src:dst`, one branch) to `remote_name`. `lease` is the value the remote's reference must
     /// still have. Returns when the remote has answered.
     fn push(
@@ -942,15 +984,21 @@ impl<'a> Engine<'a> {
         let url = self.relative_to_worktree(url);
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, true, false)?;
+        let with_submodules = crate::network_policy::submodule_recurse_counts(&self.config)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.choose_proxy(&self.config, remote_name)?;
+        let mut local_target = None;
         if let Some(path) = local_path(&url) {
             let absolute = if path.is_absolute() {
                 path
             } else {
                 full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path))
             };
-            check_local_push_target(self.git, &absolute)?;
+            let target = check_local_push_target(self.git, &absolute)?;
+            if let Some(instead) = &target.instead {
+                link.connect_url = instead.clone();
+            }
+            local_target = Some(target);
         }
         let mut hooks = HookSet::locate(self.git, &self.repo, "push")?;
         hooks.ensure_runnable("push", &["pre-push"])?;
@@ -1002,6 +1050,24 @@ impl<'a> Engine<'a> {
                     if !force && !old.is_zero() && old != new && !self.is_fast_forward(old, new) {
                         *rejection.borrow_mut() = Some(push_rejected(&display, &src, &name, "non-fast-forward"));
                         return Err(git2::Error::from_str("non-fast-forward"));
+                    }
+                }
+                for update in updates.iter().filter(|update| update.src() != update.dst()) {
+                    let name = update.dst_refname().unwrap_or("");
+                    if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name)) {
+                        *rejection.borrow_mut() = Some(remote_rejected(&display, &src, name, why));
+                        return Err(git2::Error::from_str("denied by the remote's worktrees"));
+                    }
+                }
+                if with_submodules {
+                    let pushed: Vec<Oid> = updates.iter().map(|update| update.dst()).collect();
+                    let error = match self.submodule_changed_by(remote_name, &pushed) {
+                        Ok(changed) => changed.map(with_a_submodule),
+                        Err(error) => Some(error),
+                    };
+                    if error.is_some() {
+                        *rejection.borrow_mut() = error;
+                        return Err(git2::Error::from_str("the submodules would have to be pushed"));
                     }
                 }
                 // Git's pre-push hook: arguments the remote's name and address; a line per reference on its input.
@@ -1061,6 +1127,11 @@ impl<'a> Engine<'a> {
             if let Err(error) = sent {
                 if let Some(reason) = rejection.borrow_mut().take() {
                     return Err(reason);
+                }
+                if !link.is_pack_sent()
+                    && let Some(refusal) = crate::other_repository::push_between_formats(&error, self.cancel)
+                {
+                    return Err(refusal);
                 }
                 let failure = link.map_error(error);
                 if link.is_pack_sent() {
@@ -1140,6 +1211,25 @@ fn remote_heads(remote: &git2::Remote<'_>) -> Result<Vec<RemoteRef>> {
             valid_text: std::str::from_utf8(head.name_bytes()).is_ok(),
         })
         .collect())
+}
+
+/// Git's words for a branch the repository on the other side does not take.
+fn remote_rejected(url: &str, src: &str, dst: &str, why: &str) -> anyhow::Error {
+    let short = |name: &str| name.strip_prefix("refs/heads/").unwrap_or(name).to_string();
+    let what = if src.is_empty() { short(dst) } else { format!("{} -> {}", short(src), short(dst)) };
+    git_error(format!("To {url}\n ! [remote rejected] {what} ({why})\nerror: failed to push some refs to '{url}'"), 1)
+}
+
+/// The refusal of a push for which Git would push the submodule at `path` first.
+fn with_a_submodule(path: String) -> anyhow::Error {
+    crate::network_error::refused(
+        "submodule.recurse",
+        format!(
+            "This repository sets submodule.recurse, so Git pushes the submodules first, and the commits to push change \
+             the submodule '{path}'. Simple Git Desktop does not do that yet. Push the submodule yourself, and then this \
+             repository with push.recurseSubmodules set to no (after submodule.recurse, as the later one counts)."
+        ),
+    )
 }
 
 fn push_rejected(url: &str, source: &str, destination: &str, why: &str) -> anyhow::Error {
@@ -1661,6 +1751,7 @@ impl Git {
         let connect = instead_of(&global, &address).refused()?;
         crate::network_policy::check_protocol_allowed_as(self, &global, &connect, from_user)?;
         crate::network_policy::check_transfer_settings(&global, false, true)?;
+        network_refs::check_committer(self, &global)?;
         let mut link = Link::new(self, &global, &connect, profile, cancel)?;
         link.choose_proxy(&global, "origin")?;
         let report = |progress_value: Progress| {

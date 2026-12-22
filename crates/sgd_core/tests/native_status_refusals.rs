@@ -222,3 +222,51 @@ fn a_symbolic_branch_and_a_relative_worktree_are_skipped_alone() {
     assert_eq!(worktrees, 2, "the main worktree and the one with an absolute path: {:?}", inventory.worktrees);
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
+
+/// A `.gitmodules` that is no configuration (here a path with `\`, as a person on Windows types it): `git status` stops
+/// at it, and the refusal says which file it is.
+#[test]
+fn a_broken_gitmodules_is_named_by_the_refusal() {
+    let sandbox = Sandbox::new("g2_broken_gitmodules");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    let library = path.join("library");
+    run(&path, &["clone", "--quiet", ".", "library"]);
+    let id = run(&library, &["rev-parse", "HEAD"]);
+    run(&path, &["update-index", "--add", "--cacheinfo", &format!("160000,{},library", id.trim())]);
+    let modules = |url: &str| format!("[submodule \"library\"]\n\tpath = library\n\turl = {url}\n");
+    std::fs::write(path.join(".gitmodules"), modules("D:/work/library")).unwrap();
+    assert_same(&path, "a submodule");
+    // (the last one is a mistake libgit2 gives the line of itself)
+    for (url, line) in [("D:\\work\\library", 3), ("https://u:sec\\ret@example.invalid/x", 3), ("x\n[secret", 4)] {
+        std::fs::write(path.join(".gitmodules"), modules(url)).unwrap();
+        let git = std::process::Command::new(common::git_executable());
+        let theirs = { git }.args(["status", "--porcelain"]).current_dir(&path).output().unwrap();
+        let said = String::from_utf8_lossy(&theirs.stderr);
+        assert!(!theirs.status.success() && said.contains(&format!("line {line} in file")), "{said}");
+        let built_in = native();
+        let error = built_in.status(&built_in.open(&path).unwrap()).expect_err("a broken .gitmodules").to_string();
+        assert!(error.contains(&format!(".gitmodules has a mistake in it, line {line}")), "{error}");
+        assert!(!error.contains("ret") && !error.contains("work"), "{error}");
+    }
+}
+
+/// One that cannot be read does not stop the status, as in Git (which warns).
+#[cfg(unix)]
+#[test]
+fn a_gitmodules_that_cannot_be_read_does_not_stop_the_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("g2_unread_gitmodules");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    run(&path, &["clone", "--quiet", ".", "library"]);
+    let id = run(&path.join("library"), &["rev-parse", "HEAD"]);
+    run(&path, &["update-index", "--add", "--cacheinfo", &format!("160000,{},library", id.trim())]);
+    let modules = path.join(".gitmodules");
+    std::fs::write(&modules, "[submodule \"library\"]\n\tpath = library\n\turl = ./library\n").unwrap();
+    std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&modules).is_ok() {
+        println!("not run: this account reads every file");
+        return;
+    }
+    assert_same(&path, "an unreadable .gitmodules");
+    std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o644)).unwrap();
+}

@@ -1041,6 +1041,21 @@ impl Lost {
     }
 }
 
+/// The size Git records for a file that its clone writes and then replaces with another spelling of the name: that of
+/// what it wrote first; every other field of the stat stays zero. Git takes an entry whose size is not the file's for
+/// changed without reading either, so this must be the size of the writer's own conversion; 0, which makes Git compare
+/// the content, when it cannot be told (and for a submodule).
+fn written_size(prepared: &Prepared, job: &Job) -> u32 {
+    let Some((id, mode)) = job.new.filter(|(_, mode)| *mode != GITLINK) else { return 0 };
+    let Ok(repo) = Repository::open(&prepared.workdir) else { return 0 };
+    let Ok(blob) = repo.find_blob(id) else { return 0 };
+    if mode == SYMLINK {
+        return blob.content().len() as u32;
+    }
+    let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
+    prepared.converter.to_worktree(plan, blob.content(), id).len() as u32
+}
+
 /// What stands at one (folded) name while the writes are played through in Git's order.
 enum Place {
     File(usize),
@@ -2309,6 +2324,8 @@ fn apply_counting(
     // the writes whose place another one took: on a disk that ignores capitals they stay out, as with Git
     let mut worker = make_worker();
     let mut clashed: Vec<String> = Vec::new();
+    // those of them that Git's clone writes before it replaces them (the other name comes later in the index)
+    let mut replaced: HashSet<&str> = HashSet::new();
     for (at, lost) in &clashes.lost {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -2317,6 +2334,9 @@ fn apply_counting(
         let outcome = if lost.is_real(&prepared.workdir) {
             finished.fetch_add(1, Ordering::Relaxed);
             clashed.push(job.path.clone());
+            if prepared.first_checkout && job.path < lost.taker {
+                replaced.insert(&job.path);
+            }
             Outcome::Kept(format!(
                 "{} differs only in capitals from another path of the branch, and this disk holds only one of them; it was not written",
                 job.path
@@ -2344,7 +2364,11 @@ fn apply_counting(
             }
             Some(Outcome::Kept(_)) if prepared.first_checkout && left_out.contains(job.path.as_str()) => {
                 let (id, mode) = job.new.expect("a write has a target");
-                entries.push(entry_from(&job.path, mode, id, None));
+                let mut entry = entry_from(&job.path, mode, id, None);
+                if replaced.contains(job.path.as_str()) {
+                    entry.file_size = written_size(&prepared, job);
+                }
+                entries.push(entry);
             }
             Some(Outcome::Wrote(entry)) => {
                 written.push(entry.path.clone());

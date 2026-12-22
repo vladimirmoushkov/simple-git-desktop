@@ -129,9 +129,7 @@ pub(crate) fn registered(ctx: &Context) -> Vec<Registered> {
         let mut folders: Vec<_> = entries.flatten().filter(|e| e.path().is_dir()).collect();
         folders.sort_by_key(|e| e.file_name());
         for entry in folders {
-            let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir")) else {
-                continue;
-            };
+            let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir")) else { continue };
             let line = gitdir.lines().next().unwrap_or("").trim_end();
             let path = line.strip_suffix("/.git").unwrap_or(line).to_string();
             found.push(Registered { admin: entry.path(), path, main: false });
@@ -164,9 +162,7 @@ pub(crate) fn lock_reason(admin: &Path) -> Result<Option<String>> {
 /// Git's `check_candidate_path`, after "already exists": `path` is the folder of a registered worktree (whose folder is
 /// missing), locked or not, and `command` is what Git's message tells to override with.
 fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command: &str) -> Result<()> {
-    let Some(known) = find(ctx, all, path_text) else {
-        return Ok(());
-    };
+    let Some(known) = find(ctx, all, path_text) else { return Ok(()) };
     if known.main {
         return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
     }
@@ -552,16 +548,12 @@ fn tracking_for(repo: &Repository, tracking_ref: &str) -> Result<Option<(String,
     let remotes = repo.remotes().map_err(|e| crate::native_write::fatal(&e))?;
     let mut matches: Vec<(String, String)> = Vec::new();
     for remote in (0..remotes.len()).filter_map(|at| remotes.get(at).ok().flatten()) {
-        let Ok(found) = repo.find_remote(remote) else {
-            continue;
-        };
+        let Ok(found) = repo.find_remote(remote) else { continue };
         for spec in found.refspecs() {
             if spec.direction() != git2::Direction::Fetch {
                 continue;
             }
-            let (Ok(src), Ok(dst)) = (spec.src(), spec.dst()) else {
-                continue;
-            };
+            let (Ok(src), Ok(dst)) = (spec.src(), spec.dst()) else { continue };
             if let (Some(src_prefix), Some(dst_prefix)) = (src.strip_suffix('*'), dst.strip_suffix('*'))
                 && let Some(rest) = tracking_ref.strip_prefix(dst_prefix)
             {

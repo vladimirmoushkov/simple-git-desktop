@@ -190,6 +190,7 @@ pub fn restore_sections(
 }
 
 /// The settings of ours that are still in `text` with another value (somebody else changed them): named by the caller.
+/// The value is with it only when it cannot be an address, which can hold a password (`branch.<name>.remote` takes one).
 pub fn changed_by_others(text: &str, name: &str, ours: &[(&str, &str)]) -> Vec<String> {
     changed_in_sections(text, ("branch", name), ours)
 }
@@ -201,8 +202,12 @@ pub fn changed_in_sections(text: &str, of: (&str, &str), ours: &[(&str, &str)]) 
         if let Some(now) = section_value(text, of, key)
             && now != *value
         {
-            let now = now.replace(stands_for_a_byte, "\u{FFFD}");
-            found.push(format!("{}.{}.{key} = {now}", of.0, of.1));
+            let setting = format!("{}.{}.{key}", of.0, of.1);
+            let address = key.eq_ignore_ascii_case("url") || now.contains([':', '@']);
+            found.push(match address {
+                true => setting,
+                false => format!("{setting} = {}", now.replace(stands_for_a_byte, "\u{FFFD}")),
+            });
         }
     }
     found
@@ -361,17 +366,19 @@ impl ConfigEdit {
         self.text.as_deref().unwrap_or("")
     }
 
-    /// The text with `settings` (whole names, values) set, as libgit2 writes them. Nothing is replaced yet: the lock file
-    /// is where it is worked out, so nobody else can write the config between this and [`ConfigEdit::commit`].
+    /// The text with `settings` (whole names, values) set, as libgit2 writes them. Nothing is replaced yet. It is worked
+    /// out in a copy that only this user can read: libgit2 gives a file it writes the usual mode, a private one too.
     pub fn with(&self, settings: &[(&str, &str)]) -> Result<String> {
-        let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
-        std::fs::write(&self.lock, encode(self.text())).map_err(io)?;
-        let mut config = git2::Config::open(&self.lock).map_err(|e| super::fatal(&e))?;
+        let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot copy the config: {e}"), 128);
+        let folder = PrivateFolder::new().map_err(io)?;
+        let copy = folder.0.join("config");
+        std::fs::write(&copy, encode(self.text())).map_err(io)?;
+        let mut config = git2::Config::open(&copy).map_err(|e| super::fatal(&e))?;
         for (key, value) in settings {
             config.set_str(key, value).map_err(|e| super::fatal(&e))?;
         }
         drop(config);
-        std::fs::read(&self.lock).map(|bytes| decode(&bytes)).map_err(io)
+        std::fs::read(&copy).map(|bytes| decode(&bytes)).map_err(io)
     }
 
     /// Whether the file is there.
@@ -389,16 +396,40 @@ impl ConfigEdit {
     pub fn commit(mut self, text: &str) -> Result<()> {
         let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&self.lock).map_err(io)?;
+        // the new file keeps the mode of the old one (a config made private stays private), from before it has any text
+        if let Ok(meta) = std::fs::metadata(&self.path)
+            && std::fs::metadata(&self.lock).map_err(io)?.permissions() != meta.permissions()
+        {
+            std::fs::set_permissions(&self.lock, meta.permissions()).map_err(io)?;
+        }
         std::io::Write::write_all(&mut file, &encode(text)).and_then(|()| file.sync_all()).map_err(io)?;
         drop(file);
-        // the new file keeps the mode of the old one (a config made private stays private)
-        if let Ok(meta) = std::fs::metadata(&self.path) {
-            let _ = std::fs::set_permissions(&self.lock, meta.permissions());
-        }
+        super::failpoint("config:written").map_err(io)?;
         super::index_txn::rename_with_retry(&self.lock, &self.path, Duration::from_millis(300))
             .map_err(|e| super::fatal(&e))?;
         self.done = true;
         Ok(())
+    }
+}
+
+/// A new folder for temporary files that only this user can open; it goes with its content.
+struct PrivateFolder(std::path::PathBuf);
+
+impl PrivateFolder {
+    fn new() -> std::io::Result<PrivateFolder> {
+        let path = std::env::temp_dir().join(format!("simplegit-config-{}", crate::revisions::unique_name()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path)?;
+        Ok(PrivateFolder(path))
+    }
+}
+
+impl Drop for PrivateFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

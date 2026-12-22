@@ -15,6 +15,7 @@
 //! `.gitmodules` as it was (or no file), and the two settings it wrote.
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::config_value::shown_address;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_write::config_text::{ConfigEdit, changed_in_sections, restore_sections, section_value};
@@ -87,16 +88,15 @@ impl Written {
             }
         }
         let ours: Vec<(&str, &str)> = ours.iter().map(|(key, value)| (*key, value.as_str())).collect();
-        let edited =
-            ConfigEdit::begin_file(&self.file, OP).and_then(|held| {
-                left.extend(changed_in_sections(held.text(), of, &ours).into_iter().map(|now| {
-                    format!("{now} in the repository's configuration was set by another program meanwhile")
-                }));
-                match restore_sections(held.text(), &self.before, &Some(self.after.clone()), of, &ours) {
-                    Some(text) => held.commit(&text),
-                    None => Ok(()),
-                }
-            });
+        let edited = ConfigEdit::begin_file(&self.file, OP).and_then(|held| {
+            left.extend(changed_in_sections(held.text(), of, &ours).into_iter().map(|now| {
+                format!("{now} in the repository's configuration was set by another program meanwhile and stays")
+            }));
+            match restore_sections(held.text(), &self.before, &Some(self.after.clone()), of, &ours) {
+                Some(text) => held.commit(&text),
+                None => Ok(()),
+            }
+        });
         if let Err(error) = edited {
             for (key, _) in &ours {
                 left.push(format!("submodule.{name}.{key} is still in the repository's configuration: {error:#}"));
@@ -197,7 +197,7 @@ impl Git {
                             let key = String::from_utf8_lossy(entry.name_bytes()).into_owned();
                             let remote = key.trim_start_matches("remote.").trim_end_matches(".url").to_string();
                             let address = if entry.has_value() { entry.value_bytes() } else { b"" };
-                            lines.push(format!("  {remote}\t{}", String::from_utf8_lossy(address)));
+                            lines.push(format!("  {remote}\t{}", shown_address(&String::from_utf8_lossy(address))));
                         }
                     }
                     lines
@@ -206,15 +206,23 @@ impl Git {
             return Err(git_error(
                 format!(
                     "fatal: A git directory for '{name}' is found locally with remote(s):\n{}\nIf you want to reuse this \
-                     local git directory instead of cloning again from\n  {realrepo}\nuse the '--force' option. If the \
+                     local git directory instead of cloning again from\n  {}\nuse the '--force' option. If the \
                      local git directory is not the correct repo\nor you are unsure what this means choose another name \
                      with the '--name' option.",
-                    remotes.join("\n")
+                    remotes.join("\n"),
+                    shown_address(&realrepo)
                 ),
                 128,
             ));
         }
         let modules_file = worktree.join(".gitmodules");
+        // Git clones, writes through the link and then cannot stage it: an index never holds that link
+        if modules_file.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(git_error(
+                "error: invalid path '.gitmodules' (it is a symbolic link); nothing was changed",
+                128,
+            ));
+        }
         if let Err(error) = std::fs::read(&modules_file)
             && error.kind() != std::io::ErrorKind::NotFound
         {

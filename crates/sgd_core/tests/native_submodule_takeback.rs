@@ -112,15 +112,101 @@ fn a_failed_add_of_a_submodule_keeps_what_was_saved_after_it_wrote() {
 /// Another program gives the submodule's address a value of its own after the add wrote it: that one stays, and is named.
 #[test]
 fn a_failed_add_of_a_submodule_keeps_an_address_that_somebody_else_has_set_since() {
+    const URL: &str = "https://user:pa/ss@word@example.com/r.git";
     let sandbox = Sandbox::new("takeback_add_value");
     let (sup, far) = superproject(&sandbox, true, "");
     let (config, module_file) = (sup.join(".git/config"), sup.join(".gitmodules"));
     let (before, modules) = (text_of(&config), text_of(&module_file));
     let (file, ours) = (config.clone(), far.clone());
     let error = failed_add(&sup, &far, "submodule-add:undo", move || {
-        std::fs::write(&file, text_of(&file).replace(&format!("url = {ours}"), "url = /theirs")).unwrap();
+        std::fs::write(&file, text_of(&file).replace(&format!("url = {ours}"), &format!("url = {URL}"))).unwrap();
     });
-    assert_eq!(text_of(&config), format!("{before}[submodule \"libs\"]\n\turl = /theirs\n"), "{error}");
-    assert!(error.contains("submodule.libs.url = /theirs"), "{error}");
+    assert_eq!(text_of(&config), format!("{before}[submodule \"libs\"]\n\turl = {URL}\n"), "{error}");
+    assert!(error.contains("submodule.libs.url in the repository's configuration was set by another"), "{error}");
+    // (an address can hold a password)
+    assert!(!error.contains("word") && !error.contains("example.com"), "{error}");
     assert_eq!(text_of(&module_file), modules);
+}
+
+/// `.gitmodules` as a symbolic link: Git writes through it, then cannot stage it and leaves the clone behind. The add is
+/// refused before anything is done, and the link, a dangling one too, stays a link.
+#[cfg(unix)]
+#[test]
+fn an_add_of_a_submodule_is_refused_where_gitmodules_is_a_link() {
+    for target_exists in [true, false] {
+        let mut answers = Vec::new();
+        for engine in ["git", "native"] {
+            let sandbox = Sandbox::new("takeback_add_link");
+            let (sup, far) = superproject(&sandbox, false, "");
+            std::fs::remove_file(sup.join(".git/index.lock")).unwrap();
+            let (link, real) = (sup.join(".gitmodules"), sup.join("real.txt"));
+            if target_exists {
+                std::fs::write(&real, "[submodule \"old\"]\n\tpath = old\n\turl = /old\n").unwrap();
+            }
+            std::os::unix::fs::symlink("real.txt", &link).unwrap();
+            let before =
+                (text_of(&real), text_of(&sup.join(".git/config")), std::fs::read(sup.join(".git/index")).unwrap());
+            if engine == "git" {
+                let out = git_try(&sup, &["submodule", "add", &far, "libs"]);
+                let output = out.text();
+                assert!(!out.ok(), "{output}");
+                assert!(output.contains("invalid path '.gitmodules'"), "{output}");
+                answers.push(link.symlink_metadata().unwrap().is_symlink());
+                continue;
+            }
+            let result = native().add_submodule(&location(&sup), &far, "libs", None, None, &Cancel::new());
+            let error = format!("{:#}", result.expect_err("the link cannot be staged"));
+            assert!(error.contains("invalid path '.gitmodules'"), "{error}");
+            let after =
+                (text_of(&real), text_of(&sup.join(".git/config")), std::fs::read(sup.join(".git/index")).unwrap());
+            assert_eq!(after, before);
+            assert!(!sup.join("libs").exists() && !sup.join(".git/modules").exists());
+            answers.push(link.symlink_metadata().unwrap().is_symlink());
+        }
+        assert_eq!(answers, [true, true]);
+    }
+}
+
+/// Both files keep their modes, after the add as Git leaves them and after a failed one, and the lock file has the mode
+/// before the text is in it.
+#[cfg(unix)]
+#[test]
+fn an_add_of_a_submodule_keeps_the_modes_of_the_two_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+    for (config_mode, modules_mode) in [(0o600, 0o640), (0o640, 0o600), (0o444, 0o444)] {
+        for engine in ["git", "native", "failed"] {
+            let sandbox = Sandbox::new("takeback_add_modes");
+            let (sup, far) = superproject(&sandbox, true, "");
+            let files = [sup.join(".git/config"), sup.join(".gitmodules")];
+            for (file, mode) in files.iter().zip([config_mode, modules_mode]) {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            if engine != "failed" {
+                std::fs::remove_file(sup.join(".git/index.lock")).unwrap();
+            }
+            if engine == "git" {
+                git_ok(&sup, &["submodule", "add", &far, "libs"]);
+            } else {
+                let locks = files.clone().map(|file| PathBuf::from(format!("{}.lock", file.display())));
+                let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let list = seen.clone();
+                set_failpoint(Some(Box::new(move |at| {
+                    if at == "config:written" {
+                        for (index, lock) in locks.iter().enumerate().filter(|(_, lock)| lock.exists()) {
+                            list.borrow_mut()
+                                .push((index, std::fs::metadata(lock).unwrap().permissions().mode() & 0o777));
+                        }
+                    }
+                    None
+                })));
+                let result = native().add_submodule(&location(&sup), &far, "libs", None, None, &Cancel::new());
+                set_failpoint(None);
+                assert_eq!(result.is_ok(), engine == "native", "{result:?}");
+                let writes = [(1, modules_mode), (0, config_mode), (0, config_mode), (1, modules_mode)];
+                assert_eq!(*seen.borrow(), writes[..if engine == "native" { 2 } else { 4 }], "{engine}");
+            }
+            assert_eq!(files.each_ref().map(|file| mode(file)), [config_mode, modules_mode], "{engine}");
+        }
+    }
 }

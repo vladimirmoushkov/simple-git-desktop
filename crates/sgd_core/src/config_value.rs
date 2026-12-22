@@ -135,13 +135,18 @@ fn parts(name: &[u8]) -> (&[u8], Option<&[u8]>, &[u8]) {
 pub(crate) fn shown(name: &[u8]) -> String {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let (section, Some(middle), key) = parts(name) else { return text(name) };
-    let mut middle = crate::network_conn::anonymize_url(&text(middle));
-    if let Some((_, rest)) = middle.split_once("://")
-        && rest.rsplit_once('@').is_some_and(|(sign_in, _)| sign_in.contains(':'))
-    {
-        middle = without_sign_in(&middle);
+    format!("{}.{}.{}", text(section), shown_address(&text(middle)), text(key))
+}
+
+/// An address for a message: without its password.
+pub(crate) fn shown_address(address: &str) -> String {
+    let shown = crate::network_conn::anonymize_url(address);
+    match shown.split_once("://") {
+        Some((_, rest)) if rest.rsplit_once('@').is_some_and(|(sign_in, _)| sign_in.contains(':')) => {
+            without_sign_in(&shown)
+        }
+        _ => shown,
     }
-    format!("{}.{middle}.{}", text(section), text(key))
 }
 
 /// `text` without anything between the first `://` and the last `@` after it.

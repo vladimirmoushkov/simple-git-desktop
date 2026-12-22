@@ -157,7 +157,6 @@ const LOSSY: &[Place] = &[
     ("native_write/commit.rs", "commit", 1, "open MEDIUM, writer: the message of the commit"),
     ("native_write/commit.rs", "git_path", 1, OPENED),
     ("native_write/commit.rs", "merge_heads", 1, ASCII),
-    ("native_write/config.rs", "set_config", 2, OPENED),
     ("native_write/config_text.rs", "begin_file", 1, SHOWN),
     ("native_write/config_text.rs", "remove", 1, SHOWN),
     ("native_write/config_text.rs", "section_name", 1, TEXT),

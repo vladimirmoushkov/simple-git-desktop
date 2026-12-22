@@ -45,6 +45,7 @@ typedef struct {
 	const http_service *service;
 	http_state state;
 	unsigned replay_count;
+	git_str body; /* Simple Git Desktop: of a POST that can be sent again */
 } http_stream;
 
 typedef struct {
@@ -176,6 +177,20 @@ static int handle_auth(
 	return error;
 }
 
+/*
+ * Simple Git Desktop: none of the challenges is one that this libgit2 can
+ * answer. The caller tells these messages apart.
+ */
+static int unsupported_auth(const char *server_type, unsigned int schemetypes)
+{
+	if (schemetypes & (GIT_HTTP_AUTH_NTLM | GIT_HTTP_AUTH_NEGOTIATE))
+		git_error_set(GIT_ERROR_HTTP, "%s requires a Windows or Kerberos sign-in that we do not support", server_type);
+	else
+		git_error_set(GIT_ERROR_HTTP, "%s requires authentication that we do not support", server_type);
+
+	return GIT_EAUTH;
+}
+
 GIT_INLINE(int) handle_remote_auth(
 	http_stream *stream,
 	git_http_response *response)
@@ -183,10 +198,8 @@ GIT_INLINE(int) handle_remote_auth(
 	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
 	git_remote_connect_options *connect_opts = &transport->owner->connect_opts;
 
-	if (response->server_auth_credtypes == 0) {
-		git_error_set(GIT_ERROR_HTTP, "server requires authentication that we do not support");
-		return GIT_EAUTH;
-	}
+	if (response->server_auth_credtypes == 0)
+		return unsupported_auth("server", response->server_auth_schemetypes);
 
 	/* Otherwise, prompt for credentials. */
 	return handle_auth(
@@ -205,10 +218,8 @@ GIT_INLINE(int) handle_proxy_auth(
 	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
 	git_remote_connect_options *connect_opts = &transport->owner->connect_opts;
 
-	if (response->proxy_auth_credtypes == 0) {
-		git_error_set(GIT_ERROR_HTTP, "proxy requires authentication that we do not support");
-		return GIT_EAUTH;
-	}
+	if (response->proxy_auth_credtypes == 0)
+		return unsupported_auth("proxy", response->proxy_auth_schemetypes);
 
 	/* Otherwise, prompt for credentials. */
 	return handle_auth(
@@ -355,6 +366,14 @@ done:
 	return error;
 }
 
+static bool needs_probe(http_stream *stream)
+{
+	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
+
+	return (transport->server.auth_schemetypes == GIT_HTTP_AUTH_NTLM ||
+	        transport->server.auth_schemetypes == GIT_HTTP_AUTH_NEGOTIATE);
+}
+
 static int generate_request(
 	git_net_url *url,
 	git_http_request *request,
@@ -383,6 +402,14 @@ static int generate_request(
 		request->content_type = stream->service->request_type;
 		request->accept = stream->service->response_type;
 		request->expect_continue = git_http__expect_continue;
+
+		/*
+		 * Simple Git Desktop: what is pushed is sent once only. A
+		 * connection that was idle may be closed already, which shows
+		 * only after the request is on its way, so it gets a new one
+		 * (unless the sign-in belongs to the connection).
+		 */
+		request->new_connection = stream->service->chunked && !needs_probe(stream);
 	}
 
 	return 0;
@@ -431,8 +458,15 @@ static int http_stream_read(
 			transport->http_client, &request)) < 0 ||
 		    (error = git_http_client_read_response(
 			    &response, transport->http_client)) < 0 ||
-		    (error = handle_response(&complete, stream, &response, true)) < 0)
+		    (error = handle_response(&complete, stream, &response, true)) < 0) {
+			/* Simple Git Desktop: once more, on a new connection */
+			if (git_http_client_was_closed(transport->http_client)) {
+				git_error_clear();
+				continue;
+			}
+
 			goto done;
+		}
 
 		if (complete)
 			break;
@@ -461,14 +495,6 @@ done:
 	git_http_response_dispose(&response);
 
 	return error;
-}
-
-static bool needs_probe(http_stream *stream)
-{
-	http_subtransport *transport = OWNING_SUBTRANSPORT(stream);
-
-	return (transport->server.auth_schemetypes == GIT_HTTP_AUTH_NTLM ||
-	        transport->server.auth_schemetypes == GIT_HTTP_AUTH_NEGOTIATE);
 }
 
 static int send_probe(http_stream *stream)
@@ -533,6 +559,11 @@ static int http_stream_write(
 	git_http_response response = {0};
 	int error;
 
+	if (!stream->service->chunked && buffer != stream->body.ptr &&
+	    (error = git_str_set(&stream->body, buffer, len)) < 0)
+		return error;
+
+again:
 	while (stream->state == HTTP_STATE_NONE &&
 	       stream->replay_count < GIT_HTTP_REPLAY_MAX) {
 
@@ -555,8 +586,15 @@ static int http_stream_write(
 		/* Send the regular POST request. */
 		if ((error = generate_request(&url, &request, stream, len)) < 0 ||
 		    (error = git_http_client_send_request(
-			transport->http_client, &request)) < 0)
+			transport->http_client, &request)) < 0) {
+			/* Simple Git Desktop: once more, on a new connection */
+			if (git_http_client_was_closed(transport->http_client)) {
+				git_error_clear();
+				continue;
+			}
+
 			goto done;
+		}
 
 		if (request.expect_continue &&
 		    git_http_client_has_response(transport->http_client)) {
@@ -588,6 +626,13 @@ static int http_stream_write(
 
 	error = git_http_client_send_body(transport->http_client, buffer, len);
 
+	if (error < 0 && !stream->service->chunked &&
+	    git_http_client_was_closed(transport->http_client)) {
+		git_error_clear();
+		stream->state = HTTP_STATE_NONE;
+		goto again;
+	}
+
 done:
 	git_http_response_dispose(&response);
 	git_net_url_dispose(&url);
@@ -614,7 +659,24 @@ static int http_stream_read_response(
 	*out_len = 0;
 
 	if (stream->state == HTTP_STATE_SENDING_REQUEST) {
-		if ((error = git_http_client_read_response(&response, client)) < 0 ||
+		error = git_http_client_read_response(&response, client);
+
+		/*
+		 * Simple Git Desktop: once more, on a new connection. The
+		 * request asks for objects: sending it again changes nothing.
+		 */
+		if (error < 0 && !stream->service->chunked &&
+		    git_http_client_was_closed(client)) {
+			git_error_clear();
+			stream->state = HTTP_STATE_NONE;
+
+			if ((error = http_stream_write(s, stream->body.ptr, stream->body.size)) < 0)
+				goto done;
+
+			error = git_http_client_read_response(&response, client);
+		}
+
+		if (error < 0 ||
 		    (error = handle_response(&complete, stream, &response, false)) < 0)
 		    goto done;
 
@@ -637,6 +699,7 @@ done:
 static void http_stream_free(git_smart_subtransport_stream *stream)
 {
 	http_stream *s = GIT_CONTAINER_OF(stream, http_stream, parent);
+	git_str_dispose(&s->body);
 	git__free(s);
 }
 

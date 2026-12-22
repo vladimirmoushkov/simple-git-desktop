@@ -1024,6 +1024,28 @@ impl<'a> Link<'a> {
         // The proxy's own question (407). Its sign-in stands in the proxy's address; the server's is not asked for, and is
         // never sent to the proxy.
         let http = error.class() == git2::ErrorClass::Http;
+        // (http.c, patched, see third_party: on Windows it is WinHTTP that knows them)
+        if http && message == "proxy requires a Windows or Kerberos sign-in that we do not support" {
+            return refused(
+                "proxy",
+                format!(
+                    "The proxy asks for a Windows or Kerberos sign-in, which Simple Git Desktop has on Windows only (HTTP 407). \
+                     {} was not contacted. Use a proxy that takes a user name and password.",
+                    self.host
+                ),
+            );
+        }
+        if http && message == "server requires a Windows or Kerberos sign-in that we do not support" {
+            return refused(
+                "sign-in",
+                format!(
+                    "{} asks for a Windows or Kerberos sign-in (HTTP 401), which Simple Git Desktop has on Windows only, and \
+                     offers none that it has here. If the server has SSH, or HTTPS with a user name and a password or token, use that \
+                     address.",
+                    self.host
+                ),
+            );
+        }
         if http && message.starts_with("proxy requires authentication") {
             return git_error(
                 format!(
@@ -1270,6 +1292,25 @@ mod tests {
             vec![SshMethod::AgentKey { public }, SshMethod::Agent]
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The https proxy's certificate is refused while the one of the server is still a question (it was shown on an earlier
+    /// connection of the operation): the answer is about the proxy, and nobody is asked to trust anything for it.
+    #[test]
+    fn a_refused_certificate_of_the_proxy_is_never_a_question_about_the_server() {
+        let git = engine();
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, "https://git.example.test/r.git", None, &cancel).unwrap();
+        *link.state.pending_certificate.borrow_mut() = Some(("git.example.test".to_string(), vec![1, 2, 3]));
+        let error = |class, message: &str| GitError::new(git2::ErrorCode::Certificate, class, message);
+        let of_the_proxy = link
+            .map_error(error(git2::ErrorClass::Http, "the certificate of the proxy proxy.example.test is not valid"));
+        assert!(crate::untrusted_certificate(&of_the_proxy).is_none(), "{of_the_proxy:#}");
+        let said = format!("{of_the_proxy:#}");
+        assert!(said.contains("the certificate of the proxy proxy.example.test"), "{said}");
+        let of_the_server = link.map_error(error(git2::ErrorClass::Ssl, "the SSL certificate is invalid"));
+        assert!(crate::untrusted_certificate(&of_the_server).is_some(), "{of_the_server:#}");
     }
 
     #[derive(Debug, Default)]

@@ -123,6 +123,14 @@ struct git_http_client {
 	         keepalive : 1,
 	         request_chunked : 1;
 
+	/*
+	 * Simple Git Desktop: the request went on a connection that had one
+	 * before it; a part of its answer came; the connection failed before that.
+	 */
+	unsigned reused : 1,
+	         answered : 1,
+	         was_closed : 1;
+
 	/* Temporary buffers to avoid extra mallocs */
 	git_str request_msg;
 	git_str read_buf;
@@ -295,6 +303,16 @@ GIT_INLINE(bool) challenge_matches_scheme(
 	return false;
 }
 
+/*
+ * Simple Git Desktop: NTLM and Negotiate are in the list of schemes whether or
+ * not this libgit2 is built with them. One that it does not have asks for no
+ * credentials, and never stands in the way of another.
+ */
+GIT_INLINE(bool) scheme_is_supported(git_http_auth_scheme *scheme)
+{
+	return scheme->init_context != git_http_auth_dummy;
+}
+
 static git_http_auth_scheme *scheme_for_challenge(const char *challenge)
 {
 	size_t i;
@@ -322,7 +340,9 @@ GIT_INLINE(void) collect_authinfo(
 	git_vector_foreach(challenges, i, challenge) {
 		if ((scheme = scheme_for_challenge(challenge)) != NULL) {
 			*schemetypes |= scheme->type;
-			*credtypes |= scheme->credtypes;
+
+			if (scheme_is_supported(scheme))
+				*credtypes |= scheme->credtypes;
 		}
 	}
 }
@@ -431,19 +451,36 @@ GIT_INLINE(int) stream_write(
 	return git_stream__write_full(server->stream, data, len, 0);
 }
 
+/*
+ * Simple Git Desktop: writing or reading failed. When that is a connection that
+ * was used before, and nothing of the answer had come, the other side most
+ * likely closed it while it was idle (see `git_http_client_was_closed`).
+ */
+static void connection_failed(git_http_client *client, int error)
+{
+	if (client->reused && !client->answered && error != GIT_TIMEOUT)
+		client->was_closed = 1;
+}
+
 GIT_INLINE(int) client_write_request(git_http_client *client)
 {
 	git_stream *stream = client->current_server == PROXY ?
 		             client->proxy.stream : client->server.stream;
+	int error;
+
+	client->answered = 0;
 
 	git_trace(GIT_TRACE_TRACE,
 	          "Sending request:\n%.*s",
 	          (int)client->request_msg.size, client->request_msg.ptr);
 
-	return git_stream__write_full(stream,
+	if ((error = git_stream__write_full(stream,
 				      client->request_msg.ptr,
 	                              client->request_msg.size,
-				      0);
+				      0)) < 0)
+		connection_failed(client, error);
+
+	return error;
 }
 
 static const char *name_for_method(git_http_method method)
@@ -477,7 +514,8 @@ static bool best_scheme_and_challenge(
 		git_vector_foreach(challenges, j, challenge) {
 			git_http_auth_scheme *scheme = &auth_schemes[i];
 
-			if (challenge_matches_scheme(challenge, scheme) &&
+			if (scheme_is_supported(scheme) &&
+			    challenge_matches_scheme(challenge, scheme) &&
 			    (scheme->credtypes & credentials->credtype)) {
 				*scheme_out = scheme;
 				*challenge_out = challenge;
@@ -1150,9 +1188,17 @@ static int http_client_connect(
 
 	/* We're connected to our destination server; no need to reconnect */
 	if (client->connected && client->keepalive &&
-	    (client->state == NONE || client->state == DONE))
+	    (client->state == NONE || client->state == DONE) &&
+	    !request->new_connection) {
+		client->reused = 1;
 		return 0;
+	}
 
+	/* Simple Git Desktop: the tunnel ends at the old connection */
+	if (client->connected)
+		client->proxy_connected = 0;
+
+	client->reused = 0;
 	client->connected = 0;
 	client->request_count = 0;
 
@@ -1228,6 +1274,11 @@ GIT_INLINE(int) client_read(git_http_client *client)
 	}
 
 	read_len = git_stream_read(stream, buf, max_len);
+
+	if (read_len > 0)
+		client->answered = 1;
+	else
+		connection_failed(client, (int)read_len);
 
 	if (read_len >= 0) {
 		client->read_buf.size += read_len;
@@ -1375,6 +1426,8 @@ int git_http_client_send_request(
 	if (client->state == READING_BODY)
 		complete_response_body(client);
 
+	client->was_closed = 0;
+
 	/* If we're waiting for proxy auth, don't sending more requests. */
 	if (client->state == HAS_EARLY_RESPONSE)
 		return 0;
@@ -1425,6 +1478,25 @@ done:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: true, once, when the last request failed because the
+ * connection it went on, kept from an earlier request, was closed before
+ * anything of the answer came. The next request goes on a new connection.
+ */
+bool git_http_client_was_closed(git_http_client *client)
+{
+	if (!client->was_closed)
+		return false;
+
+	client->was_closed = 0;
+	client->connected = 0;
+	client->proxy_connected = 0;
+	client->keepalive = 0;
+	client->state = NONE;
+	git_str_clear(&client->read_buf);
+	return true;
+}
+
 bool git_http_client_has_response(git_http_client *client)
 {
 	return (client->state == HAS_EARLY_RESPONSE ||
@@ -1472,6 +1544,9 @@ int git_http_client_send_body(
 	}
 
 done:
+	if (error < 0)
+		connection_failed(client, error);
+
 	git_str_dispose(&hdr);
 	return error;
 }

@@ -309,15 +309,13 @@ fn a_redirect_from_http_to_https_behind_the_proxy_becomes_a_tunnel() {
 #[test]
 fn a_tunnel_gets_the_proxys_sign_in_and_not_the_servers() {
     gated!();
-    for keep in [false, true] {
+    for (keep, option) in [("close", ""), ("keep", "--keep-alive")] {
         let scratch = Scratch::new("hp_tunnel");
         let secure = &init().servers.https_auth;
         let (_, tip) = seeded(secure, &scratch, "hp-tunnel");
         let mut options = vec!["--log-heads", "--auth", PROXY_AUTH];
-        if keep {
-            options.push("--keep-alive");
-        }
-        let proxy = harness::proxy(if keep { "hp-tunnel-keep" } else { "hp-tunnel-close" }, &options);
+        options.extend(Some(option).filter(|option| !option.is_empty()));
+        let proxy = harness::proxy(&format!("hp-tunnel-{keep}"), &options);
         let at = format!("http://{PROXY_USER}:{PROXY_PASSWORD}@127.0.0.1:{}", proxy.port);
         let address = format!("https://{USER}:{PASSWORD}@git.example.test:{}/hp-tunnel.git", secure.port);
         let (theirs, ours) = pair(&scratch, &address, &at);
@@ -331,10 +329,70 @@ fn a_tunnel_gets_the_proxys_sign_in_and_not_the_servers() {
         no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_or_else(|error| panic!("{error:#}"));
         assert_eq!(run_git(&ours, &["rev-parse", "refs/remotes/origin/main"]), tip);
         let mine = requests(&proxy)[gits.len()..].to_vec();
-        assert_eq!(essence(&mine), essence(&gits), "keep-alive {keep}");
+        assert_eq!(essence(&mine), essence(&gits), "{keep}");
         assert!(mine.iter().all(|r| r.line.starts_with("CONNECT ") && r.authorization.is_none()), "{mine:?}");
         let log = secure.header_log();
         assert!(log.len() > reached && log[reached..].iter().all(|line| line.contains(" proxy-auth=no")), "{log:?}");
+    }
+}
+
+/// A proxy that closes the connection after its question for a sign-in and does not say so. Git (libcurl) does not ask for the
+/// tunnel again: "Proxy CONNECT aborted". Neither does the engine; nothing went past the proxy.
+#[test]
+fn a_tunnel_is_not_asked_for_again_when_the_proxy_hangs_up() {
+    gated!();
+    let scratch = Scratch::new("hp_hang_up");
+    let secure = &init().servers.https_auth;
+    seeded(secure, &scratch, "hp-hang-up");
+    let proxy = harness::proxy("hp-hang-up", &["--log-heads", "--auth", PROXY_AUTH, "--close-silently"]);
+    let at = format!("http://{PROXY_USER}:{PROXY_PASSWORD}@127.0.0.1:{}", proxy.port);
+    let address = format!("https://git.example.test:{}/hp-hang-up.git", secure.port);
+    let (theirs, ours) = pair(&scratch, &address, &at);
+    let reached = secure.header_log().len();
+    let (worked, said) = try_git(&theirs, &["fetch", "origin"]);
+    assert!(!worked, "Git: {said}");
+    let gits = requests(&proxy);
+    let git = engine(&[]);
+    let location = git.open(&ours).unwrap();
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    assert_eq!(essence(&requests(&proxy)[gits.len()..]), essence(&gits), "{error:#}");
+    assert!(needs_sign_in(&error).is_none() && untrusted_certificate(&error).is_none(), "{error:#}");
+    assert_eq!(secure.header_log().len(), reached, "the server was contacted");
+}
+
+/// A server that closes each connection without a word, on http and on https, directly and through a tunnel: every request but the
+/// first meets a closed connection, and the operation goes on as in Git.
+#[test]
+fn a_server_that_closes_its_connections_without_a_word_is_asked_again() {
+    gated!();
+    let tls = init().root.join("tls");
+    let (cert, key) = (tls.join("cert.pem"), tls.join("key.pem"));
+    let proxy = harness::proxy("hp-silent", &["--log-heads", "--auth", PROXY_AUTH]);
+    let at = format!("http://{PROXY_USER}:{PROXY_PASSWORD}@127.0.0.1:{}", proxy.port);
+    for (secure, through) in [(false, false), (true, false), (true, true)] {
+        let what = format!("https: {secure}, through a tunnel: {through}");
+        let scratch = Scratch::new("hp_silent");
+        let mut options = vec!["--close-silently", "--user", USER, "--password", PASSWORD];
+        if secure {
+            options.extend(["--tls-cert", cert.to_str().unwrap(), "--tls-key", key.to_str().unwrap()]);
+        }
+        let server = harness::backend(&format!("hp-silent-{secure}-{through}"), &options);
+        let (bare, tip) = seeded(&server, &scratch, "hp-silent");
+        let scheme = if secure { "https" } else { "http" };
+        let host = if through { "git.example.test" } else { "127.0.0.1" };
+        let address = format!("{scheme}://{USER}:{PASSWORD}@{host}:{}/hp-silent.git", server.port);
+        let (theirs, ours) = pair(&scratch, &address, if through { &at } else { "" });
+        run_git(&theirs, &["fetch", "--quiet", "origin"]);
+        run_git(&theirs, &["push", "--quiet", "origin", "main:refs/heads/gits"]);
+
+        let git = engine(&[]);
+        git.trust_certificate(host, server.port, &harness::der_of(&cert));
+        let location = git.open(&ours).unwrap();
+        run_git(&ours, &["checkout", "--quiet", "-b", "pushed"]);
+        no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_eq!(run_git(&ours, &["rev-parse", "refs/remotes/origin/main"]), tip, "{what}");
+        no_launch(|| git.push(&location, "pushed", Some("origin"), None)).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_eq!(run_git(&bare, &["rev-parse", "pushed"]), run_git(&ours, &["rev-parse", "pushed"]), "{what}");
     }
 }
 

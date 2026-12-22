@@ -6,6 +6,8 @@
 //! The engine runs in a child process. The server is in this one, so what proves that the child came past the challenge is what
 //! the server saw: requests after the answer that carried it. Git does the same against the same server.
 //!
+//! Further down: which sign-ins the engine can answer, and a server or a proxy that closes a connection it kept open.
+//!
 //! Not on Windows: WinHTTP reads the challenges there, and MinGit has no `git http-backend` to serve with.
 #![cfg(unix)]
 
@@ -353,4 +355,349 @@ fn a_word_of_a_refusal_in_an_address_or_a_servers_text_asks_for_no_sign_in() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// ---- what a server or a proxy does with a request, decided by the test ----------------------------------------------
+
+enum Act {
+    Serve,
+    /// This answer, whole.
+    Say(String),
+    /// This beginning of an answer, or nothing; then the connection is closed.
+    Cut(&'static str),
+}
+
+/// A request, and what was done with it.
+#[derive(Debug, Clone)]
+struct Asked {
+    line: String,
+    /// The connection's number, and the request's on that connection; both begin at 1.
+    connection: usize,
+    nth: usize,
+    /// The sign-ins it carried: the scheme only.
+    authorization: Option<String>,
+    proxy_authorization: Option<String>,
+    served: bool,
+}
+
+struct Acting {
+    port: u16,
+    asked: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Acting {
+    /// `act` decides; with `close` the connection is closed after every answer, and the answer does not say so. Requests as a
+    /// proxy gets them (with a whole address) are served too: it is proxy and server in one then.
+    fn start(root: &Path, close: bool, act: impl Fn(&Asked) -> Act + Send + Sync + 'static) -> Acting {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (log, root, act) = (asked.clone(), root.to_path_buf(), Arc::new(act));
+        std::thread::spawn(move || {
+            for (number, stream) in listener.incoming().flatten().enumerate() {
+                let (log, root, act) = (log.clone(), root.clone(), act.clone());
+                std::thread::spawn(move || act_on(stream, &root, number + 1, close, &*act, &log));
+            }
+        });
+        Acting { port, asked }
+    }
+
+    fn take(&self) -> Vec<Asked> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+}
+
+fn act_on(
+    mut stream: TcpStream,
+    root: &Path,
+    connection: usize,
+    close: bool,
+    act: &(dyn Fn(&Asked) -> Act + Send + Sync),
+    log: &Mutex<Vec<Asked>>,
+) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut nth = 0;
+    while let Some((line, fields, body)) = read_request(&mut reader) {
+        nth += 1;
+        let field =
+            |name: &str| fields.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
+        let scheme = |name: &str| field(name).map(|value| value.split(' ').next().unwrap().to_string());
+        let mut asked = Asked {
+            line: line.clone(),
+            connection,
+            nth,
+            authorization: scheme("Authorization"),
+            proxy_authorization: scheme("Proxy-Authorization"),
+            served: false,
+        };
+        let act = act(&asked);
+        asked.served = matches!(act, Act::Serve);
+        log.lock().unwrap().push(asked);
+        let reply = match act {
+            Act::Cut(part) => {
+                let _ = stream.write_all(part.as_bytes());
+                return;
+            }
+            Act::Say(text) => text.into_bytes(),
+            Act::Serve => {
+                let mut words = line.split(' ');
+                let (method, target) = (words.next().unwrap(), words.next().unwrap());
+                let target = match target.strip_prefix("http://") {
+                    Some(rest) => &rest[rest.find('/').unwrap()..],
+                    None => target,
+                };
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let (fields, payload) = backend(root, method, path, query, &field, &body);
+                let head = format!("HTTP/1.1 200 OK\r\n{fields}Content-Length: {}\r\n\r\n", payload.len());
+                [head.into_bytes(), payload].concat()
+            }
+        };
+        if stream.write_all(&reply).is_err() || close {
+            return;
+        }
+    }
+}
+
+fn refusal(proxy: bool, challenges: &[&str]) -> String {
+    let (status, name) =
+        if proxy { ("407 Refused", "Proxy-Authenticate") } else { ("401 Refused", "WWW-Authenticate") };
+    let challenges: String = challenges.iter().map(|challenge| format!("{name}: {challenge}\r\n")).collect();
+    format!("HTTP/1.1 {status}\r\n{challenges}Content-Length: 0\r\n\r\n")
+}
+
+/// Serves requests with a sign-in of the kind Basic, for the proxy or for the server, and refuses the others.
+fn wants_basic(proxy: bool, challenges: &'static [&'static str]) -> impl Fn(&Asked) -> Act {
+    move |asked| {
+        let sent = if proxy { &asked.proxy_authorization } else { &asked.authorization };
+        if sent.as_deref() == Some("Basic") { Act::Serve } else { Act::Say(refusal(proxy, challenges)) }
+    }
+}
+
+struct Pair {
+    root: PathBuf,
+    bare: PathBuf,
+    tip: String,
+    /// Has fetched nothing.
+    unfetched: PathBuf,
+    git: PathBuf,
+    ours: PathBuf,
+}
+
+impl Pair {
+    fn new(sandbox: &Sandbox) -> Pair {
+        let root = served(sandbox);
+        let bare = root.join("a.git");
+        let tip = common::run(&bare, &["rev-parse", "main"]).trim().to_string();
+        let unfetched = client(sandbox, "unfetched", "http://127.0.0.1:1/");
+        let (git, ours) = (sandbox.path(&["git"]), sandbox.path(&["engine"]));
+        Pair { root, bare, tip, unfetched, git, ours }
+    }
+
+    /// Both repositories new, with this address: of the server, or of the proxy before it.
+    fn point_to(&self, port: u16, sign_in: &str, proxy: bool) {
+        for repo in [&self.git, &self.ours] {
+            let (address, at) = if proxy {
+                ("http://git.example.test/a.git".to_string(), format!("http://{sign_in}127.0.0.1:{port}"))
+            } else {
+                (format!("http://{sign_in}127.0.0.1:{port}/a.git"), String::new())
+            };
+            // (one that has fetched already asks for nothing)
+            let _ = std::fs::remove_dir_all(repo);
+            copy(&self.unfetched, repo);
+            common::run(repo, &["remote", "set-url", "origin", &address]);
+            common::run(repo, &["config", "http.proxy", &at]);
+        }
+        self.forget_the_push();
+    }
+
+    fn forget_the_push(&self) {
+        common::run(&self.bare, &["update-ref", "-d", "refs/heads/topic"]);
+    }
+
+    fn git(&self, arguments: &[&str]) -> Result<(), String> {
+        let output = common::command().current_dir(&self.git).args(arguments).output().unwrap();
+        self.forget_the_push();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.success() { Ok(()) } else { Err(said) }
+    }
+
+    fn fetch(&self, git: &sgd_core::Git) -> anyhow::Result<()> {
+        let location = git.open(&self.ours).unwrap();
+        git.fetch(&location, &Cancel::new(), None)?;
+        assert_eq!(common::run(&self.ours, &["rev-parse", "refs/remotes/origin/main"]).trim(), self.tip);
+        Ok(())
+    }
+
+    fn push(&self, git: &sgd_core::Git) -> anyhow::Result<()> {
+        let location = git.open(&self.ours).unwrap();
+        git.push(&location, "topic", Some("origin"), None)?;
+        let pushed = common::run(&self.ours, &["rev-parse", "topic"]);
+        assert_eq!(common::run(&self.bare, &["rev-parse", "topic"]), pushed);
+        Ok(())
+    }
+}
+
+// ---- the kinds of sign-in ------------------------------------------------------------------------------------------
+
+/// libgit2 has no NTLM and no Kerberos outside Windows. A server or a proxy that asks for nothing else is refused by name:
+/// a question about a Windows account, or for a password, would lead nowhere.
+#[test]
+fn a_windows_or_kerberos_sign_in_alone_is_refused_by_name() {
+    let sandbox = Sandbox::new("windows_only");
+    let pair = Pair::new(&sandbox);
+    let mut failed = Vec::new();
+    for proxy in [false, true] {
+        for challenges in [&["Negotiate"][..], &["NTLM"], &["Negotiate", "NTLM"], &["NTLM", "Digest realm=\"x\""]] {
+            for sign_in in ["", "ann:typed@"] {
+                let what = format!("{challenges:?}, proxy: {proxy}, sign-in {sign_in:?}");
+                let server = Acting::start(&pair.root, false, wants_basic(proxy, challenges));
+                pair.point_to(server.port, sign_in, proxy);
+                let git = common::native(Vec::new());
+                git.approve_windows_sign_in(&format!("http://127.0.0.1:{}", server.port));
+                let error = pair.fetch(&git).unwrap_err();
+                let asked = server.take();
+                assert!(!asked.is_empty(), "{what}: nothing was asked");
+                let sent = |one: &Asked| one.authorization.is_some() || one.proxy_authorization.is_some();
+                assert!(!asked.iter().any(sent), "{what}: a sign-in was sent: {asked:?}");
+                let said = format!("{error:#}");
+                let named = said.contains("Windows or Kerberos sign-in") && said.contains("The proxy") == proxy;
+                if sgd_core::needs_sign_in(&error).is_some() || !named || said.contains("typed") {
+                    failed.push(format!("{what}: {said}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Basic beside the others is what is used, in whichever order they come, and the question is for a name and a password.
+#[test]
+fn basic_beside_a_windows_sign_in_is_used() {
+    let sandbox = Sandbox::new("windows_beside");
+    let pair = Pair::new(&sandbox);
+    let mut failed = Vec::new();
+    for proxy in [false, true] {
+        for challenges in [
+            &["Basic realm=\"x\"", "Negotiate", "NTLM"][..],
+            &["Negotiate", "NTLM", "Basic realm=\"x\""],
+            &["NTLM", "Basic realm=\"x\""],
+            &["Negotiate", "Basic realm=\"x\""],
+        ] {
+            let what = format!("{challenges:?}, proxy: {proxy}");
+            let server = Acting::start(&pair.root, false, wants_basic(proxy, challenges));
+            pair.point_to(server.port, "ann:typed@", proxy);
+            let git = common::native(Vec::new());
+            if let Err(error) = pair.fetch(&git).and_then(|()| pair.push(&git)) {
+                failed.push(format!("{what}: {error:#}"));
+            }
+            let sent = |one: &Asked| one.authorization.clone().or(one.proxy_authorization.clone());
+            let kinds: Vec<String> = server.take().iter().filter_map(sent).collect();
+            assert!(kinds.iter().all(|kind| kind == "Basic"), "{what}: {kinds:?}");
+
+            pair.point_to(server.port, "", proxy);
+            let error = pair.fetch(&git).unwrap_err();
+            let needed = sgd_core::needs_sign_in(&error).map(|needed| (needed.reason, needed.password_allowed));
+            let expected = (!proxy).then_some((sgd_core::SignInReason::NothingStored, true));
+            if needed != expected {
+                failed.push(format!("{what}, no sign-in: {error:#}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// ---- a connection that was kept open, and then was not --------------------------------------------------------------
+
+/// The answers of `act`, for each of: an open server, one that wants a sign-in, a proxy that wants one.
+const SIDES: [(&str, bool); 3] = [("", false), ("ann:typed@", false), ("ann:typed@", true)];
+
+/// The server or proxy closes the connection and does not say so: after each answer, or when the next request has arrived.
+/// Nothing of an answer came, so Git (libcurl) asks again on a new connection. So does the engine; what it pushes is never sent
+/// twice, as it goes on a connection of its own.
+#[test]
+fn a_connection_closed_without_a_word_is_opened_again_as_in_git() {
+    let sandbox = Sandbox::new("closed");
+    let pair = Pair::new(&sandbox);
+    let mut failed = Vec::new();
+    for (sign_in, proxy) in SIDES {
+        for at_once in [true, false] {
+            let what = format!("sign-in {sign_in:?}, proxy: {proxy}, closed at once: {at_once}");
+            let signed = wants_basic(proxy, &["Basic realm=\"x\""]);
+            let server = Acting::start(&pair.root, at_once, move |asked| {
+                if asked.nth > 1 {
+                    Act::Cut("")
+                } else if sign_in.is_empty() {
+                    Act::Serve
+                } else {
+                    signed(asked)
+                }
+            });
+            pair.point_to(server.port, sign_in, proxy);
+            pair.git(&["fetch", "--quiet", "origin"]).unwrap_or_else(|error| panic!("Git, {what}: {error}"));
+            pair.git(&["push", "--quiet", "origin", "topic"]).unwrap_or_else(|error| panic!("Git, {what}: {error}"));
+            let theirs = server.take();
+            let is_push = |asked: &&Asked| asked.line.starts_with("POST ") && asked.line.contains("git-receive-pack");
+            if !at_once {
+                assert_eq!(theirs.iter().filter(is_push).count(), 2, "{what}: Git repeats a push: {theirs:?}");
+            }
+            // (without this the case would show nothing; closed at once, it depends on who is first)
+            assert!(at_once || theirs.iter().any(|asked| asked.nth > 1), "{what}: Git kept no connection: {theirs:?}");
+
+            let git = common::native(Vec::new());
+            if let Err(error) = pair.fetch(&git).and_then(|()| pair.push(&git)) {
+                failed.push(format!("{what}: {error:#}: {:?}", server.take()));
+                continue;
+            }
+            let asked = server.take();
+            assert!(at_once || asked.iter().any(|asked| asked.nth > 1), "{what}: no connection was kept: {asked:?}");
+            let pushes: Vec<&Asked> = asked.iter().filter(is_push).collect();
+            let alone = |push: &Asked| asked.iter().filter(|other| other.connection == push.connection).count() == 1;
+            if pushes.len() != 1 || !alone(pushes[0]) {
+                failed.push(format!("{what}: not one push on a connection of its own: {asked:?}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Where a second try could not help, or is not known to be safe, there is none: a new connection that is closed, and an answer
+/// that had begun.
+#[test]
+fn a_request_is_not_repeated_on_a_new_connection_or_after_a_part_of_the_answer() {
+    let sandbox = Sandbox::new("not_repeated");
+    let pair = Pair::new(&sandbox);
+    for (sign_in, proxy) in SIDES {
+        for part in ["", "HTTP/1.1 2", "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n001e#"] {
+            for fresh in [true, false] {
+                let what = format!("sign-in {sign_in:?}, proxy: {proxy}, sent {part:?}, on a new connection: {fresh}");
+                if (part.is_empty() && !fresh) || (sign_in.is_empty() && !fresh) {
+                    continue;
+                }
+                let signed = wants_basic(proxy, &["Basic realm=\"x\""]);
+                let cut = Arc::new(Mutex::new(false));
+                let once = cut.clone();
+                let server = Acting::start(&pair.root, false, move |asked| {
+                    if *once.lock().unwrap() {
+                        return Act::Cut("");
+                    }
+                    if fresh || asked.nth > 1 {
+                        *once.lock().unwrap() = true;
+                        return Act::Cut(part);
+                    }
+                    signed(asked)
+                });
+                pair.point_to(server.port, sign_in, proxy);
+                pair.git(&["fetch", "--quiet", "origin"]).expect_err(&what);
+                let theirs = server.take().len();
+                *cut.lock().unwrap() = false;
+                pair.fetch(&common::native(Vec::new())).expect_err(&what);
+                let ours = server.take();
+                assert_eq!(ours.len(), if fresh { 1 } else { 2 }, "{what}: {ours:?}");
+                // (curl does not count a status line that is not whole, and asks again)
+                if fresh || part != "HTTP/1.1 2" {
+                    assert_eq!(ours.len(), theirs, "{what}: Git asked {theirs} times: {ours:?}");
+                }
+            }
+        }
+    }
 }

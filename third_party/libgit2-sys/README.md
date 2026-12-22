@@ -1,8 +1,8 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-five files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-seven files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
-`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb_reftable.c`,
+`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb.c`, `refdb_fs.c`, `refdb_reftable.c`,
 `include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
@@ -4247,6 +4247,150 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`a_list_that_is_e
  		err = reftable_stack_reload_once(st, (const char **) names, reuse_open);
 ```
 
+### 19. refdb.c, refdb_fs.c and refdb_reftable.c (an existing reflog always gets its line)
+
+In Git `core.logAllRefUpdates` says which logs are made; a log that exists gets every line. libgit2 differed in two ways:
+
+- With `false`, and in a bare repository without the setting, it wrote no line at all.
+- HEAD's line, when its branch moves, was written only if the branch's was. Git asks for each log by itself: HEAD's log gets
+  the line although the branch has none.
+
+HEAD is therefore looked at for every reference that is written, also a tag. That HEAD's branch cannot be read stops only a
+write that needs it, no longer one of another reference.
+
+Not changed: in a linked worktree of a reftable repository a single write puts HEAD's line in the main worktree's log. The
+batch of patch 9 does it as Git does.
+
+Test: `cargo test -p sgd_core --test native_reflog_setting` (both stores; main, linked and bare; the setting unset, `false`,
+`true` and `always`; branches, HEAD, remote-tracking branches and tags with and without a log).
+
+```diff
+--- a/libgit2/src/libgit2/refdb.c
++++ b/libgit2/src/libgit2/refdb.c
+@@ -324,7 +324,7 @@ int git_refdb_reflog_read(git_reflog **out, git_refdb *db,  const char *name)
+ 
+ int git_refdb_should_write_reflog(int *out, git_refdb *db, const git_reference *ref)
+ {
+-	int error, logall;
++	int error, logall, has_log;
+ 
+ 	error = git_repository__configmap_lookup(&logall, db->repo, GIT_CONFIGMAP_LOGALLREFUPDATES);
+ 	if (error < 0)
+@@ -334,17 +334,25 @@ int git_refdb_should_write_reflog(int *out, git_refdb *db, const git_reference *
+ 	if (logall == GIT_LOGALLREFUPDATES_UNSET)
+ 		logall = !git_repository_is_bare(db->repo);
+ 
++	/*
++	 * Simple Git Desktop: as in Git, a log that exists gets every line; the
++	 * setting only says which logs are made. "false" wrote none at all.
++	 * See third_party/libgit2-sys/README.md, patch 19.
++	 */
++	if ((has_log = git_refdb_has_log(db, ref->name)) < 0)
++		return has_log;
++
+ 	*out = 0;
+ 	switch (logall) {
+ 	case GIT_LOGALLREFUPDATES_FALSE:
+-		*out = 0;
++		*out = has_log;
+ 		break;
+ 
+ 	case GIT_LOGALLREFUPDATES_TRUE:
+ 		/* Only write if it already has a log,
+ 		 * or if it's under heads/, remotes/ or notes/
+ 		 */
+-		*out = git_refdb_has_log(db, ref->name) ||
++		*out = has_log ||
+ 			!git__prefixcmp(ref->name, GIT_REFS_HEADS_DIR) ||
+ 			!git__strcmp(ref->name, GIT_HEAD_REF) ||
+ 			!git__prefixcmp(ref->name, GIT_REFS_REMOTES_DIR) ||
+@@ -380,8 +388,10 @@ int git_refdb_should_write_head_reflog(int *out, git_refdb *db, const git_refere
+ 
+ 	/* Go down the symref chain until we find the branch */
+ 	if ((error = git_refdb_resolve(&resolved, db, git_reference_symbolic_target(head), -1)) < 0) {
+-		if (error != GIT_ENOTFOUND)
+-			goto out;
++		/*
++		 * Simple Git Desktop: asked for every reference now, so a branch
++		 * that cannot be read must not stop the others (patch 19).
++		 */
+ 		error = 0;
+ 		name = git_reference_symbolic_target(head);
+ 	} else if (git_reference_type(resolved) == GIT_REFERENCE_SYMBOLIC) {
+@@ -393,7 +403,8 @@ int git_refdb_should_write_head_reflog(int *out, git_refdb *db, const git_refere
+ 	if (strcmp(name, ref->name))
+ 		goto out;
+ 
+-	*out = 1;
++	/* HEAD's log is asked for by itself, not with the branch's (patch 19) */
++	error = git_refdb_should_write_reflog(out, db, head);
+ 
+ out:
+ 	git_reference_free(resolved);
+--- a/libgit2/src/libgit2/refdb_fs.c
++++ b/libgit2/src/libgit2/refdb_fs.c
+@@ -1750,12 +1750,13 @@ static int refdb_fs_backend__write_tail(
+ 		    (error = git_refdb_should_write_reflog(&should_write, refdb, ref)) < 0)
+ 			goto on_error;
+ 
+-		if (should_write) {
+-			if ((error = reflog_append(backend, ref, NULL, NULL, who, message)) < 0)
+-				goto on_error;
+-			if ((error = maybe_append_head(backend, ref, who, message)) < 0)
+-				goto on_error;
+-		}
++		if (should_write &&
++		    (error = reflog_append(backend, ref, NULL, NULL, who, message)) < 0)
++			goto on_error;
++
++		/* Simple Git Desktop: also when the branch has no log (README.md, patch 19) */
++		if ((error = maybe_append_head(backend, ref, who, message)) < 0)
++			goto on_error;
+ 	}
+ 
+ 	return loose_commit(file, ref);
+--- a/libgit2/src/libgit2/refdb_reftable.c
++++ b/libgit2/src/libgit2/refdb_reftable.c
+@@ -914,7 +914,7 @@ static int refdb_reftable_write_table(struct reftable_writer *writer, void *cb_d
+ 	struct reftable_ref_record ref_record = { 0 };
+ 	const char *new_target = NULL;
+ 	const git_oid *new_id = NULL;
+-	int error, write_reflog;
++	int error, write_reflog, write_head_reflog;
+ 	uint64_t update_index;
+ 	size_t logs_nr = 0, i;
+ 	git_refdb *refdb;
+@@ -1012,8 +1012,13 @@ static int refdb_reftable_write_table(struct reftable_writer *writer, void *cb_d
+ 		goto out;
+ 	}
+ 
+-	if (write_reflog) {
+-		int write_head_reflog = 0;
++	/* Simple Git Desktop: HEAD's line does not depend on the branch's (README.md, patch 19) */
++	if ((error = git_refdb_should_write_head_reflog(&write_head_reflog, refdb, data->ref)) < 0) {
++		data->error = error;
++		goto out;
++	}
++
++	if (write_reflog || write_head_reflog) {
+ 		git_oid old_id, new_id;
+ 
+ 		git_oid_clear(&old_id, data->backend->repo->oid_type);
+@@ -1043,12 +1048,6 @@ static int refdb_reftable_write_table(struct reftable_writer *writer, void *cb_d
+ 			git_oid_cpy(&new_id, git_reference_target(data->ref));
+ 		}
+ 
+-		if (write_reflog &&
+-		    (error = git_refdb_should_write_head_reflog(&write_head_reflog, refdb, data->ref)) < 0) {
+-			data->error = error;
+-			goto out;
+-		}
+-
+ 		if (write_reflog &&
+ 		    (error = refdb_reftable_log_fill(&log_records[logs_nr++], data->who, &old_id, &new_id,
+ 						     data->ref->name, data->message, update_index)) < 0) {
+```
+
 ### 20. deps/reftable/system.c (a list that cannot be replaced leaves no lock)
 
 A write puts the new list of tables in `tables.list.lock` and renames it to `tables.list`. When that rename failed, the lock was
@@ -4284,7 +4428,7 @@ Test: `cargo test -p sgd_core --test native_reftable_batch` (`a_list_that_cannot
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
-Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in three files (patches 9, 11, 13 and 18); the crate's own files are MIT OR Apache-2.0
+Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in four files (patches 9, 11, 13, 18 and 20); the crate's own files are MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.

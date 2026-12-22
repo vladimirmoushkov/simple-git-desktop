@@ -186,8 +186,12 @@ fn rename_refuses_without_changes() {
             assert_eq!(snapshot(&pair.native), before, "{old} -> {new}");
         }
     }
-    // a rebase in progress on the branch
-    write(&git_dir(&pair.native), "rebase-merge/head-name", "refs/heads/other\n");
+    // a rebase in progress on the branch: HEAD is detached then (on a branch, Git does not look at the rebase and renames)
+    pair.both(|d| {
+        git_ok(d, &["checkout", "-q", "--detach"]);
+        write(&git_dir(d), "rebase-merge/head-name", "refs/heads/other\n");
+    });
+    assert!(!git_try(&pair.git, &["branch", "-m", "other", "later"]).ok(), "Git refuses too");
     let before = snapshot(&pair.native);
     let error = rename_branch(&native(), &pair.location(), "other", "later", &Cancel::new()).expect_err("rebase");
     assert!(sgd_core::unsupported(&error).is_some(), "{error}");

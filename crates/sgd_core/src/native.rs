@@ -2388,7 +2388,6 @@ pub(crate) fn try_list_commit_files(
     let Ok(mut submodule_rules) = config.entries(Some("^submodule\\..*\\.ignore$")) else { return declined };
     if !can_read_objects(repo, location, true)
         || config_has(&config, "diff.orderFile")
-        || config.get_bool("diff.relative").unwrap_or(false)
         || config_has(&config, "diff.ignoreSubmodules")
         || submodule_rules.next().is_some()
     {

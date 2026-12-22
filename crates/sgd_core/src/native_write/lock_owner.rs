@@ -394,6 +394,7 @@ impl Owner {
                 _ => {}
             }
         }
+        // id-lint: a nonce
         (owner.pid != 0 && owner.nonce.len() == 32).then_some(owner)
     }
 }

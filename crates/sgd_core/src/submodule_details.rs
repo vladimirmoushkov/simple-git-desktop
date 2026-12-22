@@ -510,6 +510,7 @@ fn read_head(git_directory: &Path) -> Option<(Option<String>, Option<String>)> {
     if packed.is_file() {
         let text = String::from_utf8_lossy(&std::fs::read(&packed).ok()?).into_owned();
         for line in text.lines() {
+            // id-lint: an id of either length and a space
             if line.len() > 41
                 && !line.starts_with('#')
                 && !line.starts_with('^')

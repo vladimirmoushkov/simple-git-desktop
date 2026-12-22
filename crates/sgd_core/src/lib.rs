@@ -56,6 +56,7 @@ mod network_pull;
 mod network_refs;
 mod network_ssh;
 mod network_stage;
+mod object_id;
 pub mod operations;
 mod other_repository;
 mod parse;

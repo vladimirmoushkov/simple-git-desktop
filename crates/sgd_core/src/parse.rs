@@ -364,6 +364,7 @@ pub(crate) fn split_patch_lines(output: &str, limit: usize) -> Vec<String> {
 
 /// C#: a full 40 or 64 hex digit object ID (`EnsureObjectId`).
 pub(crate) fn is_object_id(value: &str) -> bool {
+    // id-lint: a whole id of either format
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

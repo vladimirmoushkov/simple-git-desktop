@@ -55,6 +55,7 @@ fn canonical_pointer(bytes: &[u8]) -> Option<Pointer> {
     }
     let oid = lines.next()?.strip_prefix("oid sha256:")?;
     let size = lines.next()?.strip_prefix("size ")?;
+    // id-lint: an LFS digest
     if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }

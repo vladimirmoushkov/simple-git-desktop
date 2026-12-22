@@ -441,6 +441,7 @@ fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
     files.extend(git.shared_config_files());
     // The files the configuration files include (and theirs, a few levels down): libgit2 reads them once per handle.
     let mut index = 0;
+    // id-lint: a count of files
     while index < files.len() && files.len() < 64 {
         let found = crate::stamp::includes(&files[index]);
         for file in found {

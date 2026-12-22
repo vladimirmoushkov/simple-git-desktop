@@ -443,6 +443,7 @@ impl IndexTxn {
                 let actual = self.fold().paths.get(&fold(&entry.path)).cloned();
                 self.adjust_dirname_case(&name) == name && actual.is_none_or(|actual| actual == entry.path)
             };
+            // id-lint: a count of entries
             if entries.len() >= 64 && same_spelling { direct.push(entry) } else { asked.push(entry) }
         }
         if !direct.is_empty() {

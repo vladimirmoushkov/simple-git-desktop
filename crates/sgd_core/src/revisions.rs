@@ -137,6 +137,7 @@ impl Git {
                 match std::fs::rename(&index_lock, &index) {
                     Ok(()) => owns_lock = false,
                     Err(error) => {
+                        // id-lint: as long as the id beside it
                         let zeros = "0".repeat(expected_head.len());
                         let restored = self.update_branch(
                             directory,

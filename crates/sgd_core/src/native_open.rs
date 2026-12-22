@@ -208,7 +208,7 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     match crate::other_repository::unread_format(&repository) {
         Ok(None) => {
             if let Ok(format) = crate::object_id::Format::of(&repository) {
-                git.remember_format(&git_directory, format);
+                git.remember_formats(&git_directory, crate::state::Formats { ids: format, tables: false });
             }
         }
         Ok(Some(format)) => {

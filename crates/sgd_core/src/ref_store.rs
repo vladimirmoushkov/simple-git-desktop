@@ -23,6 +23,20 @@ pub(crate) fn has_tables(common: &Path) -> bool {
     common.join("reftable").is_dir()
 }
 
+/// Whether the repository with this Git folder keeps its references in something else than files, by its configuration
+/// (`extensions.refStorage` in its [`own_config`](crate::object_id::own_config)), as Git decides it.
+pub(crate) fn tables_named_in(own: &Result<git2::Config, git2::Error>) -> Result<bool, git2::Error> {
+    let storage = match own {
+        Ok(config) => config.get_string("extensions.refstorage"),
+        Err(error) => Err(git2::Error::new(error.code(), error.class(), error.message())),
+    };
+    match storage {
+        Ok(storage) => Ok(!storage.eq_ignore_ascii_case("files")),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// What HEAD holds in the Git folder `git_dir`: a worktree's own folder, the common one for the main worktree, or a
 /// submodule's. As Git writes its file: `ref: <name>`, or an id, and a line break.
 pub(crate) fn head_text(git_dir: &Path) -> std::io::Result<String> {

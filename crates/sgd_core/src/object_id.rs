@@ -18,6 +18,20 @@ pub(crate) enum Format {
     Sha256,
 }
 
+/// The `config` of the common folder of the repository with this Git folder: the only file Git takes an extension from.
+pub(crate) fn own_config(git_directory: &Path) -> Result<git2::Config, git2::Error> {
+    let common = match std::fs::read(git_directory.join("commondir")) {
+        Ok(bytes) => {
+            let end = bytes.iter().rposition(|byte| !matches!(byte, b'\n' | b'\r')).map_or(0, |last| last + 1);
+            let path = crate::paths::from_bytes(&bytes[..end]);
+            git_directory.join(path.ok_or_else(|| git2::Error::from_str("commondir is no path on this system"))?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_directory.to_path_buf(),
+        Err(error) => return Err(git2::Error::from_str(&format!("commondir cannot be read ({error})"))),
+    };
+    git2::Config::open(&common.join("config"))
+}
+
 impl Format {
     /// The repository's format. A kind that is not known here is an error, not SHA-1.
     pub fn of(repo: &Repository) -> Result<Format, git2::Error> {
@@ -112,14 +126,12 @@ impl Format {
         }
     }
 
-    /// The format of the repository with this Git folder, without opening it: `extensions.objectFormat` in the `config`
-    /// of its common folder, the only file Git takes an extension from.
-    pub fn of_git_directory(git_directory: &Path) -> Result<Format, git2::Error> {
-        let common = match std::fs::read_to_string(git_directory.join("commondir")) {
-            Ok(text) => git_directory.join(text.trim_end_matches(['\n', '\r'])),
-            Err(_) => git_directory.to_path_buf(),
+    /// The format of a repository without opening it: `extensions.objectFormat` in its [`own_config`].
+    pub(crate) fn named_in(own: &Result<git2::Config, git2::Error>) -> Result<Format, git2::Error> {
+        let value = match own {
+            Ok(config) => config.get_string("extensions.objectformat"),
+            Err(error) => Err(git2::Error::new(error.code(), error.class(), error.message())),
         };
-        let value = git2::Config::open(&common.join("config")).and_then(|c| c.get_string("extensions.objectformat"));
         match value.as_deref() {
             Ok("sha1") => Ok(Format::Sha1),
             Ok("sha256") => Ok(Format::Sha256),
@@ -263,6 +275,34 @@ mod tests {
         "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60",
     ];
 
+    /// The format of a linked worktree is that of the common folder: one that is not known is an error, never SHA-1.
+    #[test]
+    fn a_commondir_that_cannot_be_read_is_an_error() {
+        let root = std::env::temp_dir().join(format!("sgd-commondir-{}", std::process::id()));
+        let own = root.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        #[cfg(unix)]
+        let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"gr\xf6sse");
+        #[cfg(not(unix))]
+        let name = std::ffi::OsStr::new("gr\u{f6}sse");
+        // (macOS has no file names that are not UTF-8)
+        let common = root.join(if cfg!(target_os = "macos") { std::ffi::OsStr::new("common") } else { name });
+        std::fs::create_dir_all(&common).unwrap();
+        let config = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n";
+        std::fs::write(common.join("config"), config).unwrap();
+        let mut text = b"../".to_vec();
+        text.extend(common.file_name().unwrap().as_encoded_bytes());
+        text.push(b'\n');
+        std::fs::write(own.join("commondir"), text).unwrap();
+        let read = Format::named_in(&own_config(&own)).map_err(|error| error.message().to_string());
+        std::fs::remove_file(own.join("commondir")).unwrap();
+        std::fs::create_dir(own.join("commondir")).unwrap();
+        let unread = Format::named_in(&own_config(&own)).map_err(|error| error.message().to_string());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(read, Ok(Format::Sha256));
+        assert!(unread.as_ref().is_err_and(|error| error.contains("commondir cannot be read")), "{unread:?}");
+    }
+
     #[test]
     fn only_an_id_of_the_whole_length_is_read() {
         for (format, id) in FORMATS.into_iter().zip(HELLO) {
@@ -356,11 +396,15 @@ mod tests {
             options.bare(true).object_format(format.to_git2());
             let repo = Repository::init_opts(top.join(format!("{format:?}")), &options).unwrap();
             assert_eq!(Format::of(&repo).unwrap(), format);
-            assert_eq!(Format::of_git_directory(repo.path()).unwrap(), format);
+            assert_eq!(Format::named_in(&own_config(repo.path())).unwrap(), format);
             let linked = repo.path().join("worktrees").join("one");
             std::fs::create_dir_all(&linked).unwrap();
             std::fs::write(linked.join("commondir"), "../..\n").unwrap();
-            assert_eq!(Format::of_git_directory(&linked).unwrap(), format, "a linked worktree has its repository's");
+            assert_eq!(
+                Format::named_in(&own_config(&linked)).unwrap(),
+                format,
+                "a linked worktree has its repository's"
+            );
         }
         std::fs::remove_dir_all(&top).unwrap();
     }

@@ -1,8 +1,9 @@
-//! Which writes may run in a repository with SHA-256 object names. [`PROVEN_WITH_SHA256`] is the one place that decides:
-//! a write that is not in it is refused by name, before it waits for the lock and before it changes anything.
+//! Which writes may run in a repository with SHA-256 object names, and in one that keeps its references in a reftable.
+//! [`PROVEN_WITH_SHA256`] and [`PROVEN_WITH_REFTABLE`] are the one place that decides: a write that is not in the list is
+//! refused by name, before it waits for the lock and before it changes anything.
 //!
 //! Every write to an existing repository goes through `Git::in_write_lock` and has to say which [`WriteKind`] it is, so a new
-//! one cannot be left out. `tests/sha256_write_guard.rs` calls each of them in a SHA-256 repository. Other repositories
+//! one cannot be left out. `tests/sha256_write_guard.rs` calls each of them in both. Other repositories
 //! met under that lock (a submodule, the target of a push) are opened by [`crate::other_repository::open`], which has a
 //! check of its own; a new repository is SHA-1, and libgit2 refuses to fetch from one format into the other.
 
@@ -10,6 +11,7 @@ use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::object_id::Format;
 use crate::process::unsupported_error;
+use crate::state::Formats;
 use anyhow::Result;
 
 /// A write to an existing repository, as the person asked for it.
@@ -57,8 +59,14 @@ pub enum WriteKind {
 /// The writes a twin test has shown to leave a SHA-256 repository as Git 2.56 leaves it. None yet.
 const PROVEN_WITH_SHA256: &[WriteKind] = &[];
 
-/// What the app says at a command that [`Git::write_blocked`] disables. The one place with these words.
+/// The writes a twin test has shown to leave a repository with a reftable as Git 2.56 leaves it. None yet.
+const PROVEN_WITH_REFTABLE: &[WriteKind] = &[];
+
+/// What the app says at a command that [`Git::write_blocked`] disables. These two are the one place with these words.
 pub const READ_ONLY: &str = "This repository uses SHA-256 object names. Simple Git Desktop can only read it for now.";
+/// As [`READ_ONLY`], for references in a reftable.
+pub const READ_ONLY_REFTABLE: &str =
+    "This repository keeps its references in the reftable format. Simple Git Desktop can only read it for now.";
 
 impl WriteKind {
     /// In the words of the refusal: "can't ... yet".
@@ -104,34 +112,51 @@ impl WriteKind {
         }
     }
 
-    fn may_run(self, ids: Format) -> bool {
-        ids == Format::Sha1 || PROVEN_WITH_SHA256.contains(&self)
+    /// What the repository has that this write is not proven for.
+    fn missing(self, kept: Formats) -> Option<Unproven> {
+        if kept.ids != Format::Sha1 && !PROVEN_WITH_SHA256.contains(&self) {
+            Some(Unproven::Sha256)
+        } else if kept.tables && !PROVEN_WITH_REFTABLE.contains(&self) {
+            Some(Unproven::Reftable)
+        } else {
+            None
+        }
     }
 
-    /// Whether the built-in engine may do this in a repository of the format.
-    fn check(self, ids: Format) -> Result<()> {
-        if self.may_run(ids) {
-            return Ok(());
-        }
-        Err(unsupported_error(
-            self.name(),
-            "this repository uses SHA-256 object names, which the built-in engine does not write yet; nothing was changed",
-        ))
+    /// Whether the built-in engine may do this in a repository of the formats.
+    fn check(self, kept: Formats) -> Result<()> {
+        let what = match self.missing(kept) {
+            None => return Ok(()),
+            Some(Unproven::Sha256) => "uses SHA-256 object names, which the built-in engine does not write yet",
+            Some(Unproven::Reftable) => {
+                "keeps its references in a reftable (extensions.refStorage), which the built-in engine does not write yet"
+            }
+        };
+        Err(unsupported_error(self.name(), format!("this repository {what}; nothing was changed")))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Unproven {
+    Sha256,
+    Reftable,
 }
 
 impl Git {
     /// Why the app offers no `write` in the repository at `location`, or None. For the state of a button, so it reads no
-    /// file: it answers from the format `Git::open` found, and None when that is not known. The write itself is
+    /// file: it answers from the formats `Git::open` found, and None when that is not known. The write itself is
     /// checked again when it runs.
     pub fn write_blocked(&self, location: &RepositoryLocation, write: WriteKind) -> Option<&'static str> {
-        let ids = self.known_format(&location.git_directory).filter(|_| self.is_native())?;
-        (!write.may_run(ids)).then_some(READ_ONLY)
+        let kept = self.known_formats(&location.git_directory).filter(|_| self.is_native())?;
+        Some(match write.missing(kept)? {
+            Unproven::Sha256 => READ_ONLY,
+            Unproven::Reftable => READ_ONLY_REFTABLE,
+        })
     }
 
     /// The check before the wait for the write lock, by the format `Git::open` found.
     pub(crate) fn check_write(&self, location: &RepositoryLocation, write: WriteKind) -> Result<()> {
-        if self.is_native() { write.check(self.format_for(location)?) } else { Ok(()) }
+        if self.is_native() { write.check(self.formats_for(location)?) } else { Ok(()) }
     }
 
     /// The check that counts, once the lock is held: another repository can be in the folder by now, so the
@@ -141,6 +166,6 @@ impl Git {
             return Ok(());
         }
         self.forget_format(&location.git_directory);
-        write.check(self.format_for(location)?)
+        write.check(self.formats_for(location)?)
     }
 }

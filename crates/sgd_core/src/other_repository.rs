@@ -7,6 +7,8 @@
 //! wrong kind into an index, or `HEAD` and a log as files into a reftable repository. [`open`] gives the same refusal
 //! with either libgit2.
 //!
+//! `write_guard` asks the same question of the repository a write is for.
+//!
 //! The two answers are apart, because `Git::open` may take a format for reading while a write still meets such a
 //! repository under another one's lock, where `write_guard` does not see it.
 
@@ -83,16 +85,8 @@ fn special_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2:
     if Format::of(repository)? != Format::Sha1 {
         return Ok(Some(UnreadFormat::Sha256));
     }
-    let storage = repository
-        .config()?
-        .open_level(git2::ConfigLevel::Local)
-        .and_then(|own| own.get_string("extensions.refstorage"));
-    match storage {
-        Ok(storage) if !storage.eq_ignore_ascii_case("files") => Ok(Some(UnreadFormat::References)),
-        Ok(_) => Ok(None),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    let own = repository.config()?.open_level(git2::ConfigLevel::Local);
+    Ok(crate::ref_store::tables_named_in(&own)?.then_some(UnreadFormat::References))
 }
 
 /// The refusal of a clone, a fetch or a pull whose source has names of the other format. `source` is the format there.

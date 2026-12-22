@@ -261,7 +261,7 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                 prune_reason: None,
                 removal_pending: false,
             },
-            head_ref: read_head_ref(&common),
+            head_ref: read_head_ref(&common)?,
         });
     } else {
         let main = head(repo, &common)?;
@@ -411,9 +411,10 @@ fn head(repo: &Repository, git_dir: &Path) -> Option<HeadState> {
     ids.is_written_id(text).then(|| HeadState { id: text.to_string(), reference: None })
 }
 
-fn read_head_ref(git_dir: &Path) -> Option<String> {
+/// The name HEAD points at, if it does. None when it cannot be read.
+fn read_head_ref(git_dir: &Path) -> Option<Option<String>> {
     let text = crate::ref_store::head_text(git_dir).ok()?;
-    text.trim_end_matches(['\n', '\r']).strip_prefix("ref: ").map(str::to_string)
+    Some(text.trim_end_matches(['\n', '\r']).strip_prefix("ref: ").map(str::to_string))
 }
 
 fn has_entries(directory: &Path) -> bool {

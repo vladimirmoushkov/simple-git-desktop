@@ -830,7 +830,10 @@ impl<'a> Engine<'a> {
         let mut used = None;
         for update in &plan.updates {
             let Some(branch) = update.local.strip_prefix("refs/heads/") else { continue };
-            let used = used.get_or_insert_with(|| used_branches(&self.repo, true, UsesOf::Branch));
+            let used = match &mut used {
+                Some(used) => used,
+                None => used.insert(used_branches(&self.repo, true, UsesOf::Branch)?),
+            };
             let Some(mut uses) = used.remove(branch.as_bytes()) else { continue };
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"

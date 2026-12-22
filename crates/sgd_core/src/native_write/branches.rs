@@ -453,7 +453,7 @@ pub fn delete_branch(
         return Err(git_error(format!("error: branch '{name}' not found"), 1));
     };
     drop(reference);
-    let uses = branch_uses(&repo, name, true, UsesOf::Branch);
+    let uses = branch_uses(&repo, name, true, UsesOf::Branch)?;
     if !uses.is_empty() {
         return Err(branch_in_use_error(&uses, name, BranchVerb::Delete));
     }
@@ -550,7 +550,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     if exists(&repo, new) {
         return Err(git_error(format!("fatal: a branch named '{new}' already exists"), 128));
     }
-    let uses = branch_uses(&repo, old, true, UsesOf::Head);
+    let uses = branch_uses(&repo, old, true, UsesOf::Head)?;
     if let Some(other) = uses.iter().find(|u| u.kind != UseKind::CheckedOut) {
         return Err(unsupported_error(
             OP,
@@ -1017,7 +1017,7 @@ pub fn switch_branch_with_progress(
             stay_on_branch(git, &repo, &head, name, cancel)?;
             return Ok(Vec::new());
         }
-        let uses = branch_uses(&repo, name, false, UsesOf::Head);
+        let uses = branch_uses(&repo, name, false, UsesOf::Head)?;
         if !uses.is_empty() {
             return Err(branch_in_use_error(&uses, name, BranchVerb::Switch));
         }

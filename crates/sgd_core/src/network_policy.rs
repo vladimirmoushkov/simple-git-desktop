@@ -569,7 +569,7 @@ fn checked_out_in(target: &Repository) -> std::result::Result<HashSet<Vec<u8>>, 
             }
         }
     }
-    Ok(used_branches(target, true, UsesOf::Head).into_keys().collect())
+    Ok(used_branches(target, true, UsesOf::Head).map_err(|error| error.to_string())?.into_keys().collect())
 }
 
 #[cfg(test)]

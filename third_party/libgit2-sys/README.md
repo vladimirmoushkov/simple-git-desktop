@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in eighteen files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`) and declarations in the crate's `lib.rs` (patches 5 and 9); the list below says which change does what. It replaces the crates.io
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -3074,6 +3074,99 @@ Tests: `cargo test -p sgd_core --test native_write_safety index_features` (each 
  	} else {
  		/* we cannot handle non-ignorable extensions */
  		git_error_set(GIT_ERROR_INDEX, "unsupported mandatory extension: '%.4s'", dest.signature);
+```
+
+### 16. merge_file.c, include/git2/merge.h and lib.rs (Git's diff for a merge, and an empty file's label)
+
+Git's merge has compared contents with the histogram diff since `ort`; libgit2 knows Myers' and the patience diff only.
+Near repeated lines (closing braces, blank lines) the result differs: a conflict laid out in another way, a conflict
+where Git merges, a merge where Git reports a conflict, and a clean merge with another text. The code of the histogram
+diff is in libgit2's xdiff already. A new flag, `GIT_MERGE_FILE_DIFF_HISTOGRAM`, passes it on; `git_merge_trees` and its
+text driver hand the flags of a merge down as they are, the merge of several merge bases included. Nothing changes
+without the flag. The app sets it, or what `diff.algorithm` says, as Git's merge, cherry-pick and stash apply do
+(`Algorithm` in `crates/sgd_core/src/native_write/merge_compute.rs`).
+
+Also, a side or a base that is an empty file kept no label at its conflict marker (`<<<<<<<` alone); Git writes it.
+
+git2 gets `histogram()` on `MergeOptions` and `MergeFileOptions` (`third_party/git2/PATCHED.md`).
+
+Tests: `cargo test -p sgd_core --test native_merge_algorithm`.
+
+```diff
+--- a/lib.rs
++++ b/lib.rs
+@@ -1754,6 +1754,7 @@ git_enum! {
+         GIT_MERGE_FILE_DIFF_MINIMAL = 1 << 7,
+         GIT_MERGE_FILE_STYLE_ZDIFF3 = 1 << 8,
+         GIT_MERGE_FILE_ACCEPT_CONFLICTS = 1 << 9,
++        GIT_MERGE_FILE_DIFF_HISTOGRAM = 1 << 10,
+     }
+ }
+ 
+--- a/libgit2/include/git2/merge.h
++++ b/libgit2/include/git2/merge.h
+@@ -183,7 +183,13 @@ typedef enum {
+ 	 * changed; keep the conflict markers in the file and accept
+ 	 * that as the merge result.
+ 	 */
+-	GIT_MERGE_FILE_ACCEPT_CONFLICTS = (1 << 9)
++	GIT_MERGE_FILE_ACCEPT_CONFLICTS = (1 << 9),
++
++	/**
++	 * Use the "histogram diff" algorithm, as Git's merge does.
++	 * Simple Git Desktop: third_party/libgit2-sys/README.md, patch 16.
++	 */
++	GIT_MERGE_FILE_DIFF_HISTOGRAM = (1 << 10)
+ } git_merge_file_flag_t;
+ 
+ /** Default size for conflict markers */
+--- a/libgit2/src/libgit2/merge_file.c
++++ b/libgit2/src/libgit2/merge_file.c
+@@ -92,23 +92,30 @@ static int merge_file__xdiff(
+ 		goto done;
+ 	}
+ 
+-	if (ancestor && ancestor->size) {
++	/* Simple Git Desktop: an empty file keeps its label (patch 16). */
++	if (ancestor)
+ 		xmparam.ancestor = (options.ancestor_label) ?
+ 			options.ancestor_label : ancestor->path;
++
++	if (ancestor && ancestor->size) {
+ 		ancestor_mmfile.ptr = (char *)ancestor->ptr;
+ 		ancestor_mmfile.size = (long)ancestor->size;
+ 	}
+ 
+-	if (ours && ours->size) {
++	if (ours)
+ 		xmparam.file1 = (options.our_label) ?
+ 			options.our_label : ours->path;
++
++	if (ours && ours->size) {
+ 		our_mmfile.ptr = (char *)ours->ptr;
+ 		our_mmfile.size = (long)ours->size;
+ 	}
+ 
+-	if (theirs && theirs->size) {
++	if (theirs)
+ 		xmparam.file2 = (options.their_label) ?
+ 			options.their_label : theirs->path;
++
++	if (theirs && theirs->size) {
+ 		their_mmfile.ptr = (char *)theirs->ptr;
+ 		their_mmfile.size = (long)theirs->size;
+ 	}
+@@ -138,6 +145,10 @@ static int merge_file__xdiff(
+ 	if (options.flags & GIT_MERGE_FILE_DIFF_PATIENCE)
+ 		xmparam.xpp.flags |= XDF_PATIENCE_DIFF;
+ 
++	/* Simple Git Desktop: third_party/libgit2-sys/README.md, patch 16. */
++	if (options.flags & GIT_MERGE_FILE_DIFF_HISTOGRAM)
++		xmparam.xpp.flags |= XDF_HISTOGRAM_DIFF;
++
+ 	if (options.flags & GIT_MERGE_FILE_DIFF_MINIMAL)
+ 		xmparam.xpp.flags |= XDF_NEED_MINIMAL;
+ 
 ```
 
 ## Licence

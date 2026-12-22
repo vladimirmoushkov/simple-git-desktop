@@ -1,7 +1,7 @@
 # git2, patched
 
-This folder is the published crate **git2 0.22.0** with changes in five source files and one new one (and its lines in `src/lib.rs`), so that text from a server (or a file name in a checkout) that is not
-UTF-8 cannot panic, so that the SSH agent can be asked for one key, and so that several references can be written at once in a reftable repository. git2 turns the bytes a server sends (reference names, push refusal reasons, the host name of a
+This folder is the published crate **git2 0.22.0** with changes in six source files and one new one (and its lines in `src/lib.rs`), so that text from a server (or a file name in a checkout) that is not
+UTF-8 cannot panic, so that the SSH agent can be asked for one key, so that several references can be written at once in a reftable repository, and so that a merge can use Git's histogram diff. git2 turns the bytes a server sends (reference names, push refusal reasons, the host name of a
 certificate) into `&str` with `from_utf8(..).unwrap()` inside callbacks that libgit2 calls from its own threads (the
 Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
 
@@ -24,6 +24,8 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
   the functions that the patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 9). Names and texts are
   bytes, a NUL byte in one is an error, ids carry their format, and a batch says whether nothing, everything, or everything but
   the linked worktree's own store was written.
+- `src/merge.rs`: `MergeOptions::histogram` and `MergeFileOptions::histogram` (new) ask for the histogram diff, which the
+  patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 16).
 
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
 `.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace

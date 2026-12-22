@@ -1754,6 +1754,7 @@ git_enum! {
         GIT_MERGE_FILE_DIFF_MINIMAL = 1 << 7,
         GIT_MERGE_FILE_STYLE_ZDIFF3 = 1 << 8,
         GIT_MERGE_FILE_ACCEPT_CONFLICTS = 1 << 9,
+        GIT_MERGE_FILE_DIFF_HISTOGRAM = 1 << 10,
     }
 }
 

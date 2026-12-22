@@ -323,6 +323,9 @@ fn writes() -> Vec<Row> {
         }),
         row("skip_cherry_pick", |git, on| done(git.skip_cherry_pick(&on.stopped, None, &Cancel::new()))),
         row("abort_cherry_pick", |git, on| git.abort_cherry_pick(&on.stopped, None, &Cancel::new())),
+        row("abort_cherry_pick_noticing", |git, on| {
+            done(git.abort_cherry_pick_noticing(&on.stopped, None, &Cancel::new()))
+        }),
         row("stash", |git, on| done(git.stash(&on.repo, Some("a stash"), true, &Cancel::new()))),
         row("apply_stash", |git, on| done(git.apply_stash(&on.side, &on.stash(0), false, &Cancel::new()))),
         row("drop_stash", |git, on| git.drop_stash(&on.repo, &on.stash(1), &Cancel::new())),

@@ -20,6 +20,9 @@
 
 ### Fixed
 
+- Merge, cherry-pick and stash apply with the built-in engine compare the contents of a file as Git does: with the histogram diff, or the one `diff.algorithm` names. Near repeated lines a conflict was laid out differently, was missing or was there without need, and a merge without a conflict could have another text than Git's.
+- A cherry-pick, its Skip and its Abort name the files they could not remove or write and left as they are, in the notice where a merge and a switch do. Only a merge and a switch did.
+- The conflict markers of an empty file keep their labels (`<<<<<<< HEAD`) with the built-in engine.
 - Merge, cherry-pick and stash apply with the built-in engine are refused by name, with nothing changed, when a file has to be merged by a merge driver of your own (`merge.<name>.driver`, named by `merge.default` or an uncommitted `.gitattributes`). They merged the file as text without saying so. A `merge.default` without a value no longer ends the app.
 - Merge, cherry-pick and stash apply with the built-in engine: when one side moved many files at once and the other side changed one of them, the merge is refused by name. A conflict was laid out at the file's old name, where Git uses the new one.
 - A merge with the built-in engine that has to leave a file as it is (a file it may not delete, for example) names it in the notice, as a switch and a pull do.

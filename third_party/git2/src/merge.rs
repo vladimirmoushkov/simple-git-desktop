@@ -176,6 +176,11 @@ impl MergeOptions {
         self.file_flag(raw::GIT_MERGE_FILE_DIFF_PATIENCE as u32, patience)
     }
 
+    /// Use the "histogram diff" algorithm
+    pub fn histogram(&mut self, histogram: bool) -> &mut MergeOptions {
+        self.file_flag(raw::GIT_MERGE_FILE_DIFF_HISTOGRAM as u32, histogram)
+    }
+
     /// Take extra time to find minimal diff
     pub fn minimal(&mut self, minimal: bool) -> &mut MergeOptions {
         self.file_flag(raw::GIT_MERGE_FILE_DIFF_MINIMAL as u32, minimal)
@@ -323,6 +328,11 @@ impl MergeFileOptions {
     /// Use the "patience diff" algorithm
     pub fn patience(&mut self, patience: bool) -> &mut MergeFileOptions {
         self.flag(raw::GIT_MERGE_FILE_DIFF_PATIENCE, patience)
+    }
+
+    /// Use the "histogram diff" algorithm
+    pub fn histogram(&mut self, histogram: bool) -> &mut MergeFileOptions {
+        self.flag(raw::GIT_MERGE_FILE_DIFF_HISTOGRAM, histogram)
     }
 
     /// Take extra time to find minimal diff

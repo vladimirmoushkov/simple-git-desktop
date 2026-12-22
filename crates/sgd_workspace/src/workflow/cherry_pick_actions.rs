@@ -24,7 +24,7 @@ use super::{
 };
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands, cherry_pick_commands as ids};
 use crate::dialogs::{ConfirmationDialog, DialogModel, DialogService};
-use crate::header::CHECKOUT_CHANGED;
+use crate::header::{CHECKOUT_CHANGED, noted};
 use crate::operations::{GitOperationProgress, NoticeAction, OperationError, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 
@@ -403,6 +403,11 @@ impl CherryPickActions {
         cx: &mut Context<Self>,
     ) {
         let suffix = if stash.is_some() { " · changes stashed" } else { "" };
+        // as a merge or a switch: the files the built-in engine left as they are, said beside the result
+        let said = |text: String| {
+            let text = format!("{text}{suffix}");
+            if result.notices.is_empty() { text } else { noted(&text, &result.notices) }
+        };
         if result.completed() {
             let created = &result.created;
             let text = if no_commit {
@@ -414,22 +419,20 @@ impl CherryPickActions {
             };
             let actions =
                 if no_commit || created.is_empty() { Vec::new() } else { vec![self.show_action(created, cx)] };
-            self.show_notice(format!("{text}{suffix}"), actions, cx);
+            self.show_notice(said(text), actions, cx);
             return;
         }
         match result.stop {
             Some(CherryPickStop::Conflicts) => {
                 let count = result.conflicted_paths.len();
                 let files = if count == 1 { "1 file has".to_string() } else { format!("{} files have", group(count)) };
-                self.show_notice(format!("Cherry-pick stopped: {files} conflicts{suffix}"), Vec::new(), cx);
+                self.show_notice(said(format!("Cherry-pick stopped: {files} conflicts")), Vec::new(), cx);
                 // The conflicts and their tools are in Changes.
                 self.workspace.update(cx, |workspace, cx| workspace.set_view(WorkspaceView::Changes, cx));
             }
-            Some(CherryPickStop::Empty) => self.show_notice(
-                format!("Cherry-pick stopped: {target} already has this change{suffix}"),
-                Vec::new(),
-                cx,
-            ),
+            Some(CherryPickStop::Empty) => {
+                self.show_notice(said(format!("Cherry-pick stopped: {target} already has this change")), Vec::new(), cx)
+            }
             _ => {
                 // the changes went to the stash first: whatever stopped the pick, they are there
                 let text = match stash {
@@ -520,14 +523,20 @@ impl CherryPickActions {
                         OperationOptions::UNCANCELLABLE_WRITE,
                         Some(SharedString::from(notice)),
                         cx,
-                        move |handle| async move { git.abort_cherry_pick(&location, None, handle.cancel()) },
+                        move |handle| async move { git.abort_cherry_pick_noticing(&location, None, handle.cancel()) },
                     ))
                 })
                 .ok()
                 .flatten();
             if let Some(run) = run {
-                run.await;
-                this.update(cx, |this, cx| this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx))).ok();
+                let notes = run.await.unwrap_or_default();
+                this.update(cx, |this, cx| {
+                    this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
+                    if !notes.is_empty() {
+                        this.show_notice(noted("Cherry-pick aborted", &notes), Vec::new(), cx);
+                    }
+                })
+                .ok();
             }
         })
     }

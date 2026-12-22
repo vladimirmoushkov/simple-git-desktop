@@ -141,9 +141,16 @@ pub(super) fn worked_tree(
                 // the stage's path, mode and blob: what the conflict's rendering reads
                 let entry = |m: &MergedEntry| Some(stage_entry(m));
                 let (b, o_entry, t_entry) = (base.and_then(entry), entry(o), entry(t));
-                let rendered =
-                    merge_state::render_conflict(repo, b.as_ref(), o_entry.as_ref(), t_entry.as_ref(), labels, style)?
-                        .ok_or_else(|| refuse(format!("the conflict at {name} cannot be written")))?;
+                let rendered = merge_state::render_conflict(
+                    repo,
+                    b.as_ref(),
+                    o_entry.as_ref(),
+                    t_entry.as_ref(),
+                    labels,
+                    style,
+                    computed.algorithm,
+                )?
+                .ok_or_else(|| refuse(format!("the conflict at {name} cannot be written")))?;
                 let blob = repo.blob(&rendered).map_err(|e| super::fatal(&e))?;
                 entries.push((first.path.clone(), o.mode, blob));
                 if base.is_some() {
@@ -456,6 +463,10 @@ fn merge_branch_run(
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
     // Git reads the cleanup mode first, whatever the merge turns out to be (a fast-forward and "Already up to date." too)
     super::commit::check_cleanup_value(&repo)?;
+    // so it does an unknown `diff.algorithm`
+    if let Err(refusal) = super::merge_compute::Algorithm::of_merges(&repo.config()?) {
+        return Err(unsupported_error(OP.to_string(), refusal.to_string()));
+    }
     let their_ref = format!("refs/heads/{source}");
     let theirs = repo
         .refname_to_id(&their_ref)

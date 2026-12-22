@@ -229,7 +229,7 @@ fn switch_notice(switched: &str, notes: &[String]) -> String {
 }
 
 /// What was done as a sentence and then each note as a sentence of its own, the first few, with the count of the rest.
-fn noted(done: &str, notes: &[String]) -> String {
+pub(crate) fn noted(done: &str, notes: &[String]) -> String {
     let sentence = |note: &str| {
         let note = note.trim();
         if note.ends_with(['.', '!', '?']) { note.to_string() } else { format!("{note}.") }

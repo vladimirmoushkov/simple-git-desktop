@@ -2,7 +2,7 @@
 
 use crate::process::git_error;
 use anyhow::Result;
-use git2::Repository;
+use git2::{Oid, Repository, Signature};
 use std::path::{Path, PathBuf};
 
 /// The file of the reflog of `full_name`, a reference all worktrees share.
@@ -79,4 +79,49 @@ impl StagedLog {
         self.keep = true; // it is the reflog now, and no longer ours to remove
         Ok(())
     }
+}
+
+/// Whether Git makes HEAD's reflog when there is none: unless `core.logAllRefUpdates` says false/never (a log that
+/// exists is appended to even then: see [`record_reset_to_head`]).
+pub(crate) fn logs_head(setting: &Option<String>) -> bool {
+    !matches!(setting.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("false" | "no" | "off" | "0" | "never"))
+}
+
+/// What `git reset` leaves of a move to HEAD: ORIG_HEAD at HEAD, and a line "reset: moving to HEAD" in HEAD's log. A
+/// log that exists is appended to whatever `core.logAllRefUpdates` says; one that does not exist is made only where the
+/// setting lets Git make it. A detached HEAD that does not move gets no line (Git skips an update that changes
+/// nothing there).
+pub(crate) fn record_reset_to_head(
+    git_directory: &Path,
+    head_id: Oid,
+    on_branch: bool,
+    setting: &Option<String>,
+    committer: &Signature<'_>,
+) {
+    let _ = std::fs::write(git_directory.join(super::Pseudo::OrigHead.name()), format!("{head_id}\n"));
+    let log = git_directory.join("logs").join("HEAD");
+    if !on_branch || !(log.is_file() || logs_head(setting)) {
+        return;
+    }
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
+        let _ = writeln!(file, "{head_id} {head_id} {}\treset: moving to HEAD", log_identity(committer));
+    }
+}
+
+/// A line of a reflog's identity: "name <email> seconds +hhmm".
+pub(crate) fn log_identity(who: &Signature<'_>) -> String {
+    let when = who.when();
+    let offset = when.offset_minutes();
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!(
+        "{} <{}> {} {}{:02}{:02}",
+        who.name().unwrap_or_default(),
+        who.email().unwrap_or_default(),
+        when.seconds(),
+        sign,
+        offset.abs() / 60,
+        offset.abs() % 60
+    )
 }

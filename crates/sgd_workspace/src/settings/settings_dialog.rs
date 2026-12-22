@@ -186,7 +186,11 @@ impl SettingsDialog {
                     host: origin.clone(),
                     port: 0,
                     title: origin.clone(),
-                    detail: "Signs in with your Windows account".into(),
+                    detail: match self.host.os() {
+                        OsFamily::Windows => "Signs in with your Windows account".into(),
+                        // (an approval made on Windows that came along with the settings; no other system uses it)
+                        _ => "Approved for a Windows account (used on Windows only)".into(),
+                    },
                 });
             }
         }
@@ -213,7 +217,14 @@ impl SettingsDialog {
     }
 
     pub fn trust_hint(&self) -> &'static str {
-        "Servers you approve for your Windows account, or whose certificate you trust, are listed here. The app asks again after you remove one."
+        match self.host.os() {
+            OsFamily::Windows => {
+                "Servers you approve for your Windows account, or whose certificate you trust, are listed here. The app asks again after you remove one."
+            }
+            OsFamily::MacOs | OsFamily::Linux => {
+                "Servers whose certificate you trust are listed here. The app asks again after you remove one."
+            }
+        }
     }
 
     pub fn editor_candidates(&self) -> &[String] {

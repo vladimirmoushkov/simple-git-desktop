@@ -11,9 +11,10 @@
 //! hand calls the public methods with that row's entry (and asks `*_blocked` for the button's state and tooltip with
 //! `Some(entry)`: C#'s command parameter). A dialog opens in the same frame as the action.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{Cancel, Git, Progress, RepositoryLocation, SubmoduleEntry, WriteKind};
@@ -25,7 +26,7 @@ use super::{
     WorkspaceController, WorkspaceEvent, WorkspaceSession, group,
 };
 use crate::commands::{CommandHandler, CommandRegistry, submodule_commands as ids};
-use crate::dialogs::{ConfirmationDialog, DialogService};
+use crate::dialogs::{ConfirmationDialog, DialogModel, DialogService};
 use crate::header::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED};
 use crate::operations::{GitOperationProgress, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
@@ -714,27 +715,41 @@ impl SubmoduleActions {
             return Task::ready(false);
         }
         let location = session.location.clone();
-        let inside = self.handles.inside_count(&entry, cx).unwrap_or(0);
-        let lost = if inside > 0 {
-            format!(
-                " Its {} inside {} discarded.",
-                if inside == 1 { "change".to_string() } else { format!("{} changes", group(inside)) },
-                if inside == 1 { "is" } else { "are" }
-            )
-        } else {
-            String::new()
-        };
+        let (name, ignored) = (entry.name().to_string(), entry.is_initialized());
         let dialog = cx.new(|_| {
-            ConfirmationDialog::new(
-                format!("Remove the submodule {}?", entry.name()),
-                format!(
-                    "Its files are deleted from this checkout and the removal is staged with .gitmodules; commit to \
-                     record it.{lost} Git keeps its repository under .git/modules, so its commits stay."
-                ),
+            let mut dialog = ConfirmationDialog::new(
+                format!("Remove the submodule {name}?"),
+                removal_message("Counting what changed inside it…", ignored),
                 Some(SharedString::from(entry.path.clone())),
                 "Remove",
                 true,
-            )
+            );
+            dialog.waiting = true;
+            dialog
+        });
+        // The number the person agrees to, file by file; the engine counts again before it removes anything.
+        let agreed = Rc::new(Cell::new(0));
+        dialog.update(cx, |dialog, cx| {
+            let (git, location, path) = (session.git.clone(), session.location.clone(), entry.path.clone());
+            let told = agreed.clone();
+            let _handled = dialog.load_behind(
+                "Counting what changed inside…",
+                move |_| async move { git.count_lost_with_submodule(&location, &path) },
+                move |dialog, lost, cx| {
+                    told.set(lost);
+                    dialog.message = removal_message(&lost_files(lost), ignored).into();
+                    dialog.waiting = false;
+                    cx.notify();
+                },
+                move |dialog, _, cx| {
+                    let unknown =
+                        "What changed inside it could not be counted; if there is anything, the removal stops.";
+                    dialog.message = removal_message(unknown, ignored).into();
+                    dialog.waiting = false;
+                    cx.notify();
+                },
+                cx,
+            );
         });
         let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog, cx));
         let path = entry.path.clone();
@@ -742,6 +757,8 @@ impl SubmoduleActions {
             if !(completion.await && this.update(cx, |this, cx| this.can_still_write(&session, cx)).unwrap_or(false)) {
                 return false;
             }
+            let notes = Arc::new(Mutex::new(Vec::new()));
+            let (left, agreed) = (notes.clone(), agreed.get());
             let Ok(write) = this.update(cx, |this, cx| {
                 let (work_path, notice) = (path.clone(), format!("Removed {path} · commit to record it"));
                 this.write(
@@ -749,14 +766,23 @@ impl SubmoduleActions {
                     format!("Removing {path}…"),
                     format!("Removing {path}"),
                     false,
-                    move |git, _, _, _| git.remove_submodule(&location, &work_path),
+                    move |git, _, _, _| {
+                        *left.lock().unwrap() = git.remove_submodule(&location, &work_path, agreed)?;
+                        Ok(())
+                    },
                     notice,
                     cx,
                 )
             }) else {
                 return false;
             };
-            write.await
+            let removed = write.await;
+            let notes = std::mem::take(&mut *notes.lock().unwrap());
+            if removed && !notes.is_empty() {
+                let notice = format!("Removed {path} · commit to record it. {}", notes.join(" "));
+                this.update(cx, |this, cx| this.show_notice(notice, cx)).ok();
+            }
+            removed
         })
     }
 
@@ -834,6 +860,24 @@ impl SubmoduleActions {
             .ok();
             ok
         })
+    }
+}
+
+/// The text of the question before a removal; `lost` is what is known about the changes inside.
+fn removal_message(lost: &str, ignored: bool) -> String {
+    let lost = if lost.is_empty() { String::new() } else { format!(" {lost}") };
+    let ignored = if ignored { " Files in it that Git ignores are deleted too." } else { "" };
+    format!(
+        "Its files are deleted from this checkout and the removal is staged with .gitmodules; commit to record it.{lost}\
+         {ignored} Git keeps its repository under .git/modules, so its commits stay."
+    )
+}
+
+fn lost_files(lost: usize) -> String {
+    match lost {
+        0 => String::new(),
+        1 => "Its 1 changed file inside is discarded.".to_string(),
+        _ => format!("Its {} changed files inside are discarded.", group(lost)),
     }
 }
 

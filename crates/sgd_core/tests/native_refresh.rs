@@ -331,6 +331,37 @@ fn a_stash_that_takes_a_rule_away_leaves_the_files_clean_as_git_does() {
     }
 }
 
+/// Taking a side of a conflict is `git checkout --ours -- <path>` and `git add`, which refresh nothing else; the write of
+/// the index compares the racily clean entries by the conversion, so a CRLF file nobody changed keeps its size.
+#[test]
+fn a_side_taken_leaves_the_other_entries_as_git_does() {
+    for racy in [false, true] {
+        let what = format!("a side taken, racy {racy}");
+        let sb = Sandbox::new("refresh_side");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            fill(d);
+            git_ok(d, &["switch", "-q", "-c", "theirs"]);
+            write(d, "a.txt", "theirs\n");
+            git_dated_ok(d, T0 + 60, &["commit", "-qam", "theirs"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            write(d, "a.txt", "ours\n");
+            git_dated_ok(d, T0 + 120, &["commit", "-qam", "ours"]);
+            rewrite(d);
+            assert!(!git_dated_try(d, T0 + 180, &["merge", "-q", "theirs"]).ok(), "the fixture conflicts");
+            index_time(d, racy);
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        git_ok(&pair.git, &["checkout", "-q", "--ours", "--", "a.txt"]);
+        git_ok(&pair.git, &["add", "--", "a.txt"]);
+        let git = native();
+        let at = git.open(&pair.native).unwrap();
+        git.take_conflict_side(&at, "a.txt", sgd_core::ConflictSide::Ours, &Cancel::new()).unwrap();
+        compare(&what, &pair.git, &pair.native);
+        assert_eq!(git_ok(&pair.native, &["diff-files", "--name-only"]), "", "{what}: nobody changed a file");
+    }
+}
+
 /// The same for a pull that moves the branch forward, and for one that Git refuses.
 #[test]
 fn a_pull_refreshes_the_index_as_git_does() {

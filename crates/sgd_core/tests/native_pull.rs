@@ -637,7 +637,7 @@ fn install_hook_log(clone: &Path) {
     for hook in ["reference-transaction", "post-index-change", "post-merge"] {
         let cat = if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() };
         let body = format!("#!/bin/sh\nprintf '%s %s\\n' '{hook}' \"$*\" >> '{log}'\n{cat}");
-        std::fs::write(clone.join(".git/hooks").join(hook), body).unwrap();
+        crate::common::write_hook(clone.join(".git/hooks").join(hook), body).unwrap();
     }
 }
 
@@ -688,7 +688,7 @@ fn the_hooks_of_a_fast_forward_are_those_of_git() {
 fn a_hook_that_refuses_the_update_leaves_the_files_and_the_branch_as_they_were() {
     // it refuses the announcement of the branch (not that of ORIG_HEAD, which comes first)
     let refuse = |clone: &Path| {
-        std::fs::write(
+        crate::common::write_hook(
             clone.join(".git/hooks/reference-transaction"),
             "#!/bin/sh\ninput=$(cat)\nif [ \"$1\" = prepared ] && echo \"$input\" | grep -q refs/heads/main; then exit 1; fi\n",
         )

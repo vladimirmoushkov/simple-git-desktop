@@ -11,6 +11,10 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// An address prefix the test home's global configuration rewrites (`url.<base>.insteadOf`) to the binary's test root:
+/// `sgd-test-mirror://<sandbox folder>/remote.git` is the `remote.git` of that sandbox.
+pub const MIRROR: &str = "sgd-test-mirror://";
+
 struct Environment {
     root: PathBuf,
     git: PathBuf,
@@ -39,10 +43,17 @@ fn environment() -> &'static Environment {
         let root = temp.join(format!("simplegit-core-tests-{}", std::process::id()));
         let home = root.join("home");
         std::fs::create_dir_all(home.join(".config").join("git")).expect("create the test home");
+        // The global file is read by every test's Git and engine at once, so nothing writes it after this point (on
+        // Windows a reader meets "Permission denied" while `git config --global` replaces it): what a test needs there
+        // is here, such as the address rewrite of `MIRROR`.
+        let mirror_base = format!("{}/", root.to_string_lossy().replace('\\', "/"));
         std::fs::write(
             home.join(".gitconfig"),
-            "[user]\n\tname = Core Tests\n\temail = core-tests@example.invalid\n[init]\n\tdefaultBranch = main\n\
-             [advice]\n\tdetachedHead = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
+            format!(
+                "[user]\n\tname = Core Tests\n\temail = core-tests@example.invalid\n[init]\n\tdefaultBranch = main\n\
+                 [advice]\n\tdetachedHead = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n\
+                 [url \"{mirror_base}\"]\n\tinsteadOf = {MIRROR}\n"
+            ),
         )
         .expect("write the test .gitconfig");
         // SAFETY: runs once, before any test of this binary reads the environment or starts Git (see above).
@@ -198,15 +209,37 @@ pub fn git() -> Git {
 pub fn native(variables: impl IntoIterator<Item = (String, String)>) -> Git {
     environment();
     let mut variables: Vec<(String, String)> = variables.into_iter().collect();
-    let names_a_system_file = variables.iter().any(|(name, _)| {
-        ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "ProgramFiles", "LOCALAPPDATA"]
-            .iter()
-            .any(|known| name.eq_ignore_ascii_case(known))
-    });
+    // (an install root is where Git for Windows is looked for: elsewhere it names nothing, and the engine would read
+    // the machine's /etc/gitconfig)
+    let known: &[&str] = if cfg!(windows) {
+        &["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "ProgramFiles", "LOCALAPPDATA"]
+    } else {
+        &["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+    };
+    let names_a_system_file =
+        variables.iter().any(|(name, _)| known.iter().any(|known| name.eq_ignore_ascii_case(known)));
     if !names_a_system_file {
         variables.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
     }
     Git::native(variables)
+}
+
+/// Writes a hook, executable where files have modes. Git (and the engine) pass over a hook that is not executable, so a
+/// test that only writes the file proves nothing outside Windows.
+pub fn write_hook(path: impl AsRef<Path>, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    std::fs::write(&path, text)?;
+    make_executable(path.as_ref())
+}
+
+/// Gives a file the executable bit where files have modes.
+pub fn make_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 /// A command-route instance whose Git processes run without the system file, as the helpers' do: for a test that compares

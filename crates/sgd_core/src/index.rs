@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 /// One index entry as stored in `.git/index` (only the fields the read paths need).
+#[derive(Clone)]
 pub(crate) struct IndexEntry {
     pub path: String,
     pub mode: u32,
@@ -52,6 +53,74 @@ pub(crate) struct IndexFile {
     /// The seconds of the index file's own modification time when it was read (0 when unknown): an entry whose file
     /// changed in that second or later is "racy", and Git compares its content.
     pub timestamp: i64,
+}
+
+/// A sparse index keeps a folder outside the sparse checkout as one entry (mode 040000, a path ending in `/`, the id
+/// of the folder's tree). Git expands such an entry into its files (marked skip-worktree) before it answers about a
+/// path inside it; this does the same, in memory, for the folders that contain one of `paths`, and leaves the other
+/// folders collapsed. Returns `index` itself when nothing needs expanding. None: a tree could not be read, or the
+/// repository's ids are not 20 bytes long (the entries hold SHA-1 ids).
+pub(crate) fn expand_sparse_dirs(
+    repo: &git2::Repository,
+    index: &Arc<IndexFile>,
+    paths: &[&str],
+) -> Option<Arc<IndexFile>> {
+    if !index.has_extension("sdir") {
+        return Some(index.clone());
+    }
+    let inside = |entry: &IndexEntry| {
+        entry.mode == 0o040000 && entry.path.ends_with('/') && paths.iter().any(|path| path.starts_with(&entry.path))
+    };
+    if !index.entries.iter().any(inside) {
+        return Some(index.clone());
+    }
+    let mut entries = Vec::with_capacity(index.entries.len());
+    for entry in &index.entries {
+        if !inside(entry) {
+            entries.push(entry.clone());
+            continue;
+        }
+        let tree = repo.find_tree(git2::Oid::from_bytes(&entry.id).ok()?).ok()?;
+        let mut failed = false;
+        tree.walk(git2::TreeWalkMode::PreOrder, |root, item| {
+            if item.kind() == Some(git2::ObjectType::Tree) {
+                return git2::TreeWalkResult::Ok;
+            }
+            let bytes = item.id();
+            let bytes = bytes.as_bytes();
+            if bytes.len() != 20 {
+                failed = true;
+                return git2::TreeWalkResult::Abort;
+            }
+            let mut name = entry.path.as_bytes().to_vec();
+            name.extend_from_slice(root.as_bytes());
+            name.extend_from_slice(item.name_bytes());
+            let mut raw = [0u8; 20];
+            raw.copy_from_slice(bytes);
+            entries.push(IndexEntry {
+                invalid_text: std::str::from_utf8(&name).is_err(),
+                path: String::from_utf8_lossy(&name).into_owned(),
+                mode: item.filemode() as u32,
+                id: raw,
+                stage: 0,
+                assume_valid: false,
+                skip_worktree: true,
+                intent_to_add: false,
+                stat: StatData::default(),
+            });
+            git2::TreeWalkResult::Ok
+        })
+        .ok()?;
+        if failed {
+            return None;
+        }
+    }
+    Some(Arc::new(IndexFile {
+        version: index.version,
+        entries,
+        extensions: index.extensions.clone(),
+        timestamp: index.timestamp,
+    }))
 }
 
 impl IndexFile {

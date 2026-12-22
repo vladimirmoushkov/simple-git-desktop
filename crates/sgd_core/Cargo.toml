@@ -5,6 +5,15 @@ version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Starts a Git program for the reads and writes the built-in engine also does (the command route). OFF in every shipped
+# build: the shipped app has no code that starts Git. The tests that compare the engine with Git turn it on through the
+# dev-dependency below (a dev-dependency feature reaches `cargo test` and examples only, never `cargo build`).
+command-git = []
+
+[dev-dependencies]
+sgd_core = { path = ".", features = ["command-git"] }
+
 [dependencies]
 anyhow.workspace = true
 git2.workspace = true

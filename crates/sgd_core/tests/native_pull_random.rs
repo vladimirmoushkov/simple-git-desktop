@@ -386,7 +386,7 @@ fn install_hooks(clone: &Path) {
             if hook == "reference-transaction" { format!("cat >> '{log}'\n") } else { String::new() }
         );
         let path = clone.join(".git").join("hooks").join(hook);
-        std::fs::write(&path, body).unwrap();
+        crate::common::write_hook(&path, body).unwrap();
     }
 }
 

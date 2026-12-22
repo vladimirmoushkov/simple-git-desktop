@@ -374,7 +374,7 @@ fn install_hooks(pair: &Pair, names: &[&str]) {
             let body = format!(
                 "#!/bin/sh\necho \"== {hook} $* [$(ls .git | grep -E '^(CHERRY_PICK_HEAD|MERGE_MSG|ORIG_HEAD|AUTO_MERGE|COMMIT_EDITMSG)$' | tr '\\n' ' ')] $(git -C . log -1 --format=%s 2>/dev/null)\" >> .git/hooklog\n"
             );
-            std::fs::write(folder.join(hook), body).unwrap();
+            crate::common::write_hook(folder.join(hook), body).unwrap();
         }
     });
 }
@@ -426,7 +426,7 @@ fn a_hook_that_refuses_stops_the_pick_like_git() {
     pair.both(|d| {
         let hook = git_dir(d).join("hooks").join("prepare-commit-msg");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
+        crate::common::write_hook(hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
     });
     let (o, n) = pick_both(&pair, &["side~2"], &options(true), T0 + 300);
     assert!(o.is_err() || matches!(&o, Ok(r) if !r.completed()), "{o:?}");
@@ -793,7 +793,7 @@ fn lock_after_each_commit(pair: &Pair) {
     pair.both(|d| {
         let folder = git_dir(d).join("hooks");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("post-commit"), "#!/bin/sh\n: > .git/index.lock\n").unwrap();
+        crate::common::write_hook(folder.join("post-commit"), "#!/bin/sh\n: > .git/index.lock\n").unwrap();
     });
 }
 
@@ -1114,4 +1114,62 @@ fn skip_and_abort_name_only_the_first_path_that_blocks_in_gits_order_whatever_th
             assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what} {name}: the state files differ");
         }
     }
+}
+
+/// G3 H1 (cherry-pick): a committer date the engine does not read is declined before the picked files are written, not after.
+#[test]
+fn a_pick_with_a_date_the_engine_does_not_read_is_declined_before_it_writes() {
+    let sb = Sandbox::new("t5d_pick_isodate");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        write(d, "a.txt", "a\n");
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "other"]);
+        write(d, "c.txt", "c\n");
+        commit_all(d, T0 + 60, "picked");
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    let before_snapshot = snapshot(&pair.native);
+    let before_state = state_files(&pair.native);
+    let id = git_ok(&pair.native, &["rev-parse", "other"]).trim().to_string();
+    let result = native_with(&[("GIT_COMMITTER_DATE", "2023-11-14T22:13:20")]).cherry_pick(
+        &pair.location(),
+        &[id],
+        &CherryPickOptions::default(),
+        None,
+        &Cancel::new(),
+    );
+    let error = result.expect_err("declined");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    assert_eq!(snapshot(&pair.native), before_snapshot, "files, index, refs and reflogs");
+    assert_eq!(state_files(&pair.native), before_state, "no CHERRY_PICK_HEAD or MERGE_MSG appeared");
+    assert!(lock_files(&pair.native).is_empty());
+}
+
+/// A pick with no identity: whatever Git does first (it writes the files and stops at the commit), the engine does the same:
+/// the answer, the files, the index, CHERRY_PICK_HEAD and the message.
+#[test]
+fn a_pick_without_an_identity_stops_where_git_does() {
+    let sb = Sandbox::new("t5d_pick_noident");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        write(d, "a.txt", "a\n");
+        git_ok(d, &["add", "."]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "other"]);
+        write(d, "c.txt", "c\n");
+        commit_all(d, T0 + 60, "picked");
+        git_ok(d, &["switch", "-q", "main"]);
+        git_ok(d, &["config", "--unset", "user.name"]);
+        git_ok(d, &["config", "--unset", "user.email"]);
+        git_ok(d, &["config", "user.useConfigOnly", "true"]);
+    });
+    let id = git_ok(&pair.git, &["rev-parse", "other"]).trim().to_string();
+    let cancel = Cancel::new();
+    let git = Git::with_environment(super::common::git_executable(), base_variables());
+    git.locations().confirmed();
+    let o = git.cherry_pick(&location(&pair.git), std::slice::from_ref(&id), &CherryPickOptions::default(), None, &cancel);
+    let n = native().cherry_pick(&pair.location(), &[id], &CherryPickOptions::default(), None, &cancel);
+    same("a pick without an identity", &pair, &o, &n, false);
 }

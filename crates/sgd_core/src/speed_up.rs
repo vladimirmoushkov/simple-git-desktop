@@ -221,6 +221,57 @@ impl Git {
         })
     }
 
+    /// Under the built-in engine: whether the checkout is on a network drive (the watcher cannot serve it), and Git's
+    /// own speed-ups in the repository's configuration file (`git config --local`; a file monitor hook is not Git's
+    /// own and is not counted). A read of one file; nothing runs in the working tree.
+    pub fn read_native_refresh(&self, checkout: &RepositoryLocation) -> Result<NativeRefreshState> {
+        let network_drive = checkout.worktree_path.as_deref().is_some_and(is_network_path);
+        let path = checkout.common_directory.join("config");
+        // Git's boolean reading (a key without a value is true); a hook path is not a boolean
+        let on = |config: &git2::Config, key: &str| config.get_bool(key).unwrap_or(false);
+        let (git_file_monitor, git_untracked_cache) = match path.exists() {
+            true => {
+                let config = git2::Config::open(&path).map_err(|e| crate::native_write::fatal(&e))?;
+                (on(&config, "core.fsmonitor"), on(&config, "core.untrackedCache"))
+            }
+            false => (false, false),
+        };
+        Ok(NativeRefreshState { network_drive, git_file_monitor, git_untracked_cache })
+    }
+
+    /// Repository settings' "Turn off" under the built-in engine: removes `core.fsmonitor` and `core.untrackedCache`
+    /// from the repository's configuration file where they are on, as `git config --local --unset-all` does for each
+    /// (the file is edited as text under `config.lock`, so it comes out as Git leaves it: a section left empty goes,
+    /// every other byte stays), under the repository's write lock. A file monitor hook is left. The index's caches are
+    /// not rewritten here: the engine's next index write leaves them out, and Git, with the keys gone, builds none
+    /// again.
+    pub fn turn_off_git_speed_ups(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<()> {
+        use crate::native_write::config_text::{edit_config, unset_all};
+        const OPERATION: &str = "turn off Git's speed-ups";
+        self.in_write_lock(checkout, cancel, Some(SPEED_UP_WRITE), || {
+            cancel.check()?;
+            let state = self.read_native_refresh(checkout)?;
+            for (on, key) in
+                [(state.git_file_monitor, "core.fsmonitor"), (state.git_untracked_cache, "core.untrackedcache")]
+            {
+                if !on {
+                    continue;
+                }
+                let mut refused = None;
+                edit_config(&checkout.common_directory, OPERATION, |text| {
+                    unset_all(text, key).unwrap_or_else(|reason| {
+                        refused = Some(reason);
+                        None
+                    })
+                })?;
+                if let Some(reason) = refused {
+                    return Err(crate::process::unsupported_error(OPERATION, format!("{reason}; nothing was changed")));
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Stops the file monitor daemon of the worktree at `worktree`, if one runs ("not running" is ignored). Before a
     /// worktree is deleted or moved: on Windows a daemon may hold its folder. C#: `StopFileMonitorAsync`.
     pub fn stop_file_monitor(&self, worktree: &Path) {

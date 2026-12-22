@@ -18,7 +18,9 @@
 use std::path::Path;
 
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Git, GitError, GitSpeedUpState, Linked, Remote, RepositoryLocation, is_cancelled};
+use sgd_core::{
+    Cancel, Git, GitError, GitSpeedUpState, Linked, NativeRefreshState, Remote, RepositoryLocation, is_cancelled,
+};
 
 use super::remote_authentication::{AuthenticationRules, RemoteAuthenticationStore, RemoteUrls, RepositoryPreferences};
 use super::settings_dialog::IdentityChoice;
@@ -34,6 +36,16 @@ use crate::platform::OsFamily;
 /// The Repository settings checkbox. What it turns on is said once, by `speed_up_hint` under it.
 /// C#: `SpeedUpFeature.SettingLabel`.
 pub const SPEED_UP_LABEL: &str = "Speed up Git";
+
+/// The built-in engine's checkbox in place of Speed up Git (design note `speedup-native`, 4).
+pub const REFRESH_LABEL: &str = "Refresh from file changes";
+
+/// The hint under "Refresh from file changes".
+pub const REFRESH_HINT: &str =
+    "Simple Git Desktop watches this repository's files and reads only what changed. Not available on network drives.";
+
+/// The Turn off button's operation, in the dialog and the status row.
+pub const TURNING_OFF_GIT_SPEED_UPS: &str = "Turning off Git's own speed-ups…";
 
 /// The hint under the checkbox: Linux has no file monitor daemon. C#: `SpeedUpFeature.Hint`.
 pub fn speed_up_hint(os: OsFamily) -> &'static str {
@@ -123,6 +135,10 @@ pub struct RepositorySettingsDialog {
     speed_up: bool,
     /// Speed up Git is not offered under the built-in engine: no checkbox, no read, nothing changed.
     speed_up_offered: bool,
+    /// Under the built-in engine: "Refresh from file changes" as the box shows it (saved per repository).
+    refresh_from_changes: bool,
+    /// Under the built-in engine: the checkout's drive and Git's own speed-ups, read with the remotes.
+    native_refresh: Option<NativeRefreshState>,
 }
 
 impl RepositorySettingsDialog {
@@ -187,12 +203,19 @@ impl RepositorySettingsDialog {
             speed_up_problem: None,
             speed_up: false,
             speed_up_offered: true,
+            refresh_from_changes: true,
+            native_refresh: None,
         };
         dialog.identity = dialog.rebuild_identity_choices(&selected, cx);
         dialog.load(cx);
         dialog.speed_up_offered = !dialog.host.engine_is_builtin(cx);
         if dialog.speed_up_offered {
             dialog.load_speed_up(cx);
+        } else {
+            dialog.refresh_from_changes = RepositoryPreferences::refreshes_from_file_changes(
+                dialog.host.settings.read(cx).current(),
+                &dialog.entry.common_directory,
+            );
         }
         dialog
     }
@@ -436,6 +459,71 @@ impl RepositorySettingsDialog {
             }
         }
         hint.to_string()
+    }
+
+    // ------------------------------------------------------------------ refresh from file changes (built-in engine)
+
+    /// Whether the dialog shows "Refresh from file changes": under the built-in engine, in place of Speed up Git.
+    pub fn refresh_offered(&self) -> bool {
+        !self.speed_up_offered
+    }
+
+    /// The checkbox: as saved for this repository; unticked on a network drive, where the watcher cannot serve it.
+    pub fn refresh_from_changes(&self) -> bool {
+        self.refresh_from_changes && !self.on_network_drive()
+    }
+
+    /// The box can be changed, except on a network drive.
+    pub fn can_change_refresh(&self) -> bool {
+        !self.on_network_drive()
+    }
+
+    pub fn set_refresh_from_changes(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.refresh_from_changes != on && self.can_change_refresh() {
+            self.refresh_from_changes = on;
+            cx.notify();
+        }
+    }
+
+    fn on_network_drive(&self) -> bool {
+        self.native_refresh.is_some_and(|state| state.network_drive)
+    }
+
+    /// The line about Git's own speed-ups an earlier version or the user's Git left on, with Turn off beside it.
+    pub fn git_speed_ups_line(&self) -> Option<&'static str> {
+        let state = self.native_refresh?;
+        if state.git_file_monitor {
+            Some("Git's own file monitor is on for this repository.")
+        } else if state.git_untracked_cache {
+            Some("Git's own untracked-files cache is on for this repository.")
+        } else {
+            None
+        }
+    }
+
+    pub fn can_turn_off_git_speed_ups(&self) -> bool {
+        self.git.is_some() && self.repository.is_some() && !self.is_working
+    }
+
+    /// Turn off: removes `core.fsmonitor` and `core.untrackedCache` from the repository's configuration file (the
+    /// engine's `turn_off_git_speed_ups`), as tracked work with the dialog's progress, then reads the state again.
+    pub fn turn_off_git_speed_ups(&mut self, cx: &mut Context<Self>) {
+        let (Some(git), Some(location)) = (self.git.clone(), self.repository.clone()) else { return };
+        self.run_work(TURNING_OFF_GIT_SPEED_UPS.into(), true, false, cx, async move |this, cx, work| {
+            let cancel = work.cancel.clone();
+            let state = cx
+                .background_executor()
+                .spawn(async move {
+                    git.turn_off_git_speed_ups(&location, &cancel)?;
+                    git.read_native_refresh(&location)
+                })
+                .await?;
+            this.update(cx, |dialog, cx| {
+                dialog.native_refresh = Some(state);
+                cx.notify();
+            })?;
+            Ok(Some("Git's own speed-ups turned off".to_string()))
+        });
     }
 
     /// The speed-up as read when the dialog opened (`None` until read): Save changes it only when the box differs.
@@ -786,6 +874,15 @@ impl RepositorySettingsDialog {
                         exit_code: 1,
                     }));
                 }
+                // Under the built-in engine: the drive and Git's own speed-ups, for Refresh from file changes.
+                if this.read_with(cx, |dialog, _| dialog.refresh_offered())? {
+                    let (reader, place) = (git.clone(), location.clone());
+                    let state = cx.background_executor().spawn(async move { reader.read_native_refresh(&place) }).await;
+                    this.update(cx, |dialog, cx| {
+                        dialog.native_refresh = state.ok();
+                        cx.notify();
+                    })?;
+                }
                 let (lister, place) = (git.clone(), location.clone());
                 let names = cx.background_executor().spawn(async move { lister.list_remotes(&place) }).await?;
                 let preferred = names.iter().find(|name| name.as_str() == "origin").or_else(|| names.first()).cloned();
@@ -1080,6 +1177,8 @@ impl RepositorySettingsDialog {
         let choice = self.identity.choice.clone();
         let edits = self.identity_edits.clone();
         let common = self.entry.common_directory.clone();
+        // On a network drive the box is shown unticked and cannot change: what was saved stays.
+        let refresh = (self.refresh_offered() && self.can_change_refresh()).then_some(self.refresh_from_changes);
         self.host.settings.update(cx, |store, cx| {
             store.update_in(cx, |settings| {
                 if let Some(edits) = &edits {
@@ -1087,6 +1186,9 @@ impl RepositorySettingsDialog {
                 }
                 RepositoryPreferences::set_alias(settings, &common, Some(&alias));
                 CommitIdentities::set_choice(settings, &common, choice);
+                if let Some(on) = refresh {
+                    RepositoryPreferences::set_refresh_from_file_changes(settings, &common, on);
+                }
             })
         });
     }

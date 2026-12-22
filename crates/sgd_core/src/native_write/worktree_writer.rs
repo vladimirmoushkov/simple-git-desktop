@@ -26,6 +26,7 @@ use crate::native_patch::convert::{Converter, Plan};
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -71,23 +72,311 @@ pub(super) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
     }
 }
 
+/// What [`see`] makes of the metadata of `path`: the kind (from the metadata's own attributes), the size and the time.
+fn seen_of(meta: &std::fs::Metadata, path: &Path) -> Seen {
+    let kind = if is_link(meta, path) {
+        Kind::Link
+    } else if meta.is_dir() {
+        Kind::Dir
+    } else {
+        Kind::File
+    };
+    Seen { kind, len: meta.len(), modified: meta.modified().ok() }
+}
+
+const MISSING: Seen = Seen { kind: Kind::Missing, len: 0, modified: None };
+
 /// [`see`], and the metadata it was made from (None unless something is there that could be looked at).
 pub(super) fn see_with_metadata(path: &Path) -> (Seen, Option<std::fs::Metadata>) {
     match std::fs::symlink_metadata(path) {
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-            (Seen { kind: Kind::Missing, len: 0, modified: None }, None)
+            (MISSING, None)
         }
         Err(_) => (Seen { kind: Kind::Unreadable, len: 0, modified: None }, None),
-        Ok(meta) => {
-            let kind = if is_link(&meta, path) {
-                Kind::Link
-            } else if meta.is_dir() {
-                Kind::Dir
-            } else {
-                Kind::File
-            };
-            (Seen { kind, len: meta.len(), modified: meta.modified().ok() }, Some(meta))
+        Ok(meta) => (seen_of(&meta, path), Some(meta)),
+    }
+}
+
+// --------------------------------------------------------------------------------- one open: look, replace, delete
+
+/// What one look at a path found: what is there, the metadata it was made from, and whether it could be removed now.
+pub(super) struct Looked {
+    pub seen: Seen,
+    pub meta: Option<std::fs::Metadata>,
+    pub replace: Replace,
+}
+
+/// [`can_replace`]'s answer as the look's own open gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replace {
+    /// The look's open asked for delete access and got it: the file can be removed now.
+    Can,
+    /// Another program holds it open without delete sharing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Held,
+    /// The look did not answer it (rights, a folder, a system without delete access to ask): [`can_replace`] asks.
+    Ask,
+}
+
+#[cfg(windows)]
+const DELETE: u32 = 0x0001_0000;
+#[cfg(windows)]
+const READ_ATTRIBUTES: u32 = 0x80;
+#[cfg(windows)]
+const WRITE_ATTRIBUTES: u32 = 0x100;
+
+/// Opens `path` itself (a link or junction as the link, a folder as a folder) with delete access and `access`, sharing
+/// everything: what `can_replace` opens, plus what the caller reads or sets on the handle.
+#[cfg(windows)]
+fn open_for_delete(path: &Path, access: u32) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    if let Some(error) = injected("open") {
+        return Err(error);
+    }
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE | access)
+        .share_mode(7)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// The proof's look: [`see`], the metadata for the stat check, and [`can_replace`]'s answer, from one open with delete
+/// access (Windows; elsewhere [`see_with_metadata`], and a held file is no obstacle). The open is the one `can_replace`
+/// makes, so its answers are the same: refused for sharing (32, 33), the file is held, and the look is taken as [`see`]
+/// takes it (an open without access, which no sharing refuses); refused for anything else (rights: 5), the look and
+/// the replace check are made as before, by [`see`] and later by `can_replace`. Only where the move removes or
+/// replaces something (`replacing`) is delete access asked for: elsewhere the look is [`see`]'s, which never stands in
+/// the way of another program's open.
+pub(super) fn look_once(path: &Path, replacing: bool) -> Looked {
+    if !replacing {
+        return Looked { seen: see(path), meta: None, replace: Replace::Ask };
+    }
+    #[cfg(windows)]
+    {
+        let file_like = |seen: &Seen| matches!(seen.kind, Kind::File | Kind::Link);
+        match open_for_delete(path, READ_ATTRIBUTES) {
+            Ok(file) => {
+                if let Ok(meta) = file.metadata() {
+                    let seen = seen_of(&meta, path);
+                    let replace = if file_like(&seen) { Replace::Can } else { Replace::Ask };
+                    return Looked { seen, meta: Some(meta), replace };
+                }
+            }
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                return Looked { seen: MISSING, meta: None, replace: Replace::Ask };
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+                let (seen, meta) = see_with_metadata(path);
+                let replace = if file_like(&seen) { Replace::Held } else { Replace::Ask };
+                return Looked { seen, meta, replace };
+            }
+            Err(_) => {}
         }
+        // the calls of before: the look, the stat check's own look and `can_replace`
+        Looked { seen: see(path), meta: None, replace: Replace::Ask }
+    }
+    #[cfg(not(windows))]
+    {
+        let (seen, meta) = see_with_metadata(path);
+        Looked { seen, meta, replace: Replace::Can }
+    }
+}
+
+/// The writer's second look, on a handle that can delete what it finds (Windows): the look and the delete are then
+/// made on one file, which cannot be exchanged in between. Without such a handle (refused, or another system) the
+/// look is [`see_with_metadata`]'s and the delete goes by name, as before.
+fn second_look(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs::File>) {
+    #[cfg(windows)]
+    {
+        match open_for_delete(path, READ_ATTRIBUTES | WRITE_ATTRIBUTES) {
+            Ok(file) => {
+                if let Ok(meta) = file.metadata() {
+                    return (seen_of(&meta, path), Some(meta), Some(file));
+                }
+            }
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                return (MISSING, None, None);
+            }
+            Err(_) => {}
+        }
+    }
+    let (seen, meta) = see_with_metadata(path);
+    (seen, meta, None)
+}
+
+/// Removes the file or link that [`second_look`] found (`held`, when it has a handle) and whose metadata is `meta`.
+fn delete_seen(held: Option<std::fs::File>, path: &Path, meta: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    let readonly = meta.is_some_and(|meta| meta.permissions().readonly());
+    #[cfg(windows)]
+    if let (Some(held), Some(meta)) = (held, meta) {
+        return delete_held(held, path, meta, readonly);
+    }
+    #[cfg(not(windows))]
+    drop(held);
+    delete_by_name(path, readonly)
+}
+
+/// The delete by name: the read-only bit cleared first, [`remove_old`] (with its short retries), and the bit put back
+/// when the file could not be removed (a refusal changes nothing).
+fn delete_by_name(path: &Path, readonly: bool) -> std::io::Result<()> {
+    if readonly {
+        clear_readonly(path);
+    }
+    let removed = remove_old(path);
+    if removed.is_err() && readonly {
+        set_readonly(path);
+    }
+    removed
+}
+
+/// The delete on the handle the look was made on, so what goes is what was looked at: the name goes at once (POSIX
+/// semantics), and a read-only file goes without its bit being changed. Each later step is taken only when the one
+/// before was not offered (an information class or flag this system or file system does not know: older Windows 10,
+/// FAT, exFAT, some network file systems): the bit cleared on this handle and the POSIX delete; the classic delete;
+/// and last, with the bit put back and the handle closed, the delete by name as before. Any other answer (rights,
+/// sharing, a file mapped as a program) is the refusal, as a delete by name would give it, with the bit put back.
+#[cfg(windows)]
+fn delete_held(held: std::fs::File, path: &Path, meta: &std::fs::Metadata, readonly: bool) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+    const EX_DELETE: u32 = 0x1;
+    const EX_POSIX_SEMANTICS: u32 = 0x2;
+    const EX_IGNORE_READONLY_ATTRIBUTE: u32 = 0x10;
+    const READONLY: u32 = 0x1;
+    const NORMAL: u32 = 0x80;
+    // the attributes a program may set (FILE_ATTRIBUTE_VALID_SET_FLAGS): not the folder, link or compression bits
+    const SETTABLE: u32 = 0x31a7;
+    let handle = held.as_raw_handle();
+    let set = |step: &str, class: i32, data: *const std::ffi::c_void, size: usize| -> std::io::Result<()> {
+        if let Some(error) = injected(step) {
+            return Err(error);
+        }
+        // SAFETY: an open handle; `data` points at `size` bytes of the class's structure, alive for the call.
+        if unsafe { SetFileInformationByHandle(handle, class, data, size as u32) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    let dispose_ex = |step: &str, flags: u32| set(step, FileDispositionInfoEx, (&raw const flags).cast(), 4);
+    let attributes = meta.file_attributes() & SETTABLE;
+    let set_attributes = |step: &str, attributes: u32| {
+        let info = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: if attributes == 0 { NORMAL } else { attributes },
+        };
+        set(step, FileBasicInfo, (&raw const info).cast(), std::mem::size_of::<FILE_BASIC_INFO>())
+    };
+    // 1. the POSIX delete that ignores the read-only bit (Windows 10 1809 and later, NTFS)
+    match dispose_ex("dispose-ex-readonly", EX_DELETE | EX_POSIX_SEMANTICS | EX_IGNORE_READONLY_ATTRIBUTE) {
+        Ok(()) => return Ok(()),
+        Err(error) if !not_offered(&error) => return Err(error),
+        Err(_) => {}
+    }
+    // 2. the read-only bit cleared on this handle; put back whenever no delete follows
+    if readonly {
+        set_attributes("clear-readonly", attributes & !READONLY)?;
+    }
+    let put_back = || {
+        if readonly {
+            let _ = set_attributes("restore-readonly", attributes);
+        }
+    };
+    // 3. the POSIX delete
+    match dispose_ex("dispose-ex", EX_DELETE | EX_POSIX_SEMANTICS) {
+        Ok(()) => return Ok(()),
+        Err(error) if !not_offered(&error) => {
+            put_back();
+            return Err(error);
+        }
+        Err(_) => {}
+    }
+    // 4. the classic delete (the name goes when the handle closes)
+    let classic: u8 = 1;
+    match set("dispose", FileDispositionInfo, (&raw const classic).cast(), 1) {
+        Ok(()) => return Ok(()),
+        Err(error) if !not_offered(&error) => {
+            put_back();
+            return Err(error);
+        }
+        Err(_) => {}
+    }
+    // 5. no delete is offered on a handle here: the bit as it was, the handle closed, the delete by name as before
+    put_back();
+    drop(held);
+    delete_by_name(path, readonly)
+}
+
+/// Whether `error` says a file information class or flag is not offered here (STATUS_INVALID_PARAMETER,
+/// STATUS_NOT_SUPPORTED, STATUS_NOT_IMPLEMENTED and STATUS_INVALID_DEVICE_REQUEST), rather than refused.
+#[cfg(windows)]
+fn not_offered(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(87 | 50 | 1))
+}
+
+#[cfg(windows)]
+fn set_readonly(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(true);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_readonly(_: &Path) {}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the steps of the open and the delete that fail on this thread, and the system error they answer.
+    static FAIL_STEPS: std::cell::RefCell<Vec<(&'static str, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Tests: the steps taken on this thread (see [`steps_taken`]).
+    static STEPS_TAKEN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: `step` answers `code` on this thread from now on (`None`: no step fails any more).
+#[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fail_step(step: Option<(&'static str, i32)>) {
+    FAIL_STEPS.with(|steps| match step {
+        Some(step) => steps.borrow_mut().push(step),
+        None => steps.borrow_mut().clear(),
+    });
+}
+
+/// Tests: the steps taken on this thread since the last call (each step of the open and the delete is recorded).
+#[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn steps_taken() -> Vec<String> {
+    STEPS_TAKEN.with(|taken| std::mem::take(&mut *taken.borrow_mut()))
+}
+
+/// The error a test made `step` answer (and, in tests, the step recorded as taken).
+#[inline]
+fn injected(step: &str) -> Option<std::io::Error> {
+    #[cfg(test)]
+    {
+        STEPS_TAKEN.with(|taken| taken.borrow_mut().push(step.to_string()));
+        FAIL_STEPS.with(|steps| {
+            steps
+                .borrow()
+                .iter()
+                .find(|(name, _)| *name == step)
+                .map(|(_, code)| std::io::Error::from_raw_os_error(*code))
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = step;
+        None
     }
 }
 
@@ -97,16 +386,13 @@ pub(super) fn see_with_metadata(path: &Path) -> (Seen, Option<std::fs::Metadata>
 fn remove_old(path: &Path) -> std::io::Result<()> {
     let started = std::time::Instant::now();
     loop {
-        let result = std::fs::remove_file(path).or_else(|error| {
-            #[cfg(windows)]
-            {
-                // a link to a folder is removed with remove_dir
-                if std::fs::remove_dir(path).is_ok() {
-                    return Ok(());
-                }
-            }
-            Err(error)
-        });
+        let result = match injected("remove-name") {
+            Some(error) => Err(error),
+            None => std::fs::remove_file(path),
+        };
+        // a link to a folder is removed with remove_dir
+        #[cfg(windows)]
+        let result = result.or_else(|error| std::fs::remove_dir(path).map_err(|_| error));
         match result {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -142,22 +428,7 @@ fn retryable(error: &std::io::Error) -> bool {
 }
 
 pub(super) fn see(path: &Path) -> Seen {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-            Seen { kind: Kind::Missing, len: 0, modified: None }
-        }
-        Err(_) => Seen { kind: Kind::Unreadable, len: 0, modified: None },
-        Ok(meta) => {
-            let kind = if is_link(&meta, path) {
-                Kind::Link
-            } else if meta.is_dir() {
-                Kind::Dir
-            } else {
-                Kind::File
-            };
-            Seen { kind, len: meta.len(), modified: meta.modified().ok() }
-        }
-    }
+    see_with_metadata(path).0
 }
 
 /// An index entry as the proof saw it: if it is the same under the lock, the proof still holds.
@@ -241,6 +512,10 @@ pub struct Stopped {
     pub cause: String,
     /// Whether any file was changed before it stopped.
     pub changed: bool,
+    /// The paths this move created itself before it stopped (see [`Applied::created`]).
+    pub created: Vec<PathBuf>,
+    /// The folders this move made itself before it stopped (see [`Applied::created_folders`]).
+    pub created_folders: Vec<PathBuf>,
 }
 
 /// What a finished move reports.
@@ -252,6 +527,34 @@ pub struct Applied {
     /// up to date when it writes the index (`checkout_entry` -> `update_ce_after_write`), so the write never reads them
     /// again. Give them to [`IndexTxn::mark_fresh`](super::index_txn::IndexTxn::mark_fresh) before the commit.
     pub written: Vec<Vec<u8>>,
+    /// The files, links and submodule folders this move created itself, in no particular order: a path is here only when
+    /// the writer's own create (`create_new`, `create_dir`, or the rename of its temporary link) made it. A path whose
+    /// create found a file somebody else had made in between is not, so a take-back that removes these removes only what
+    /// this move made.
+    pub created: Vec<PathBuf>,
+    /// The folders above those paths that this move made itself (`create_dir` answered yes), in no particular order.
+    pub created_folders: Vec<PathBuf>,
+}
+
+/// What the workers of one move created themselves (shared by all of them).
+#[derive(Default)]
+struct Made {
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
+
+impl Made {
+    fn file(made: &Mutex<Made>, path: &Path) {
+        made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files.push(path.to_path_buf());
+    }
+
+    fn folder(made: &Mutex<Made>, path: &Path) {
+        made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).folders.push(path.to_path_buf());
+    }
+
+    fn take(made: &Mutex<Made>) -> Made {
+        std::mem::take(&mut *made.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 // ----------------------------------------------------------------------------------------------- small helpers
@@ -261,6 +564,7 @@ pub(super) fn disk_full(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(112 | 39 | 28 | 122)) || error.kind() == std::io::ErrorKind::StorageFull
 }
 
+#[cfg(not(unix))]
 fn time_parts(time: std::io::Result<SystemTime>) -> (i32, u32) {
     time.ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
@@ -634,6 +938,8 @@ struct Worker<'a> {
     twins: &'a HashSet<String>,
     /// How many jobs of the move are finished (a removal or a write, whatever came of it).
     finished: &'a AtomicUsize,
+    /// What the move's workers created themselves.
+    made: &'a Mutex<Made>,
     /// How many removals this worker made since it looked at the working folder's identity.
     since_root_look: u32,
     /// The folders this worker found to be real folders (not links) since the cache was last cleared: a write does not
@@ -813,12 +1119,17 @@ impl Worker<'_> {
             self.since_flush = 0;
         }
         self.since_flush += 1;
+        let made = self.made;
         walk_folders_cached(
             &self.prepared.workdir,
             path,
             true,
             &|folder| std::fs::symlink_metadata(folder),
-            &|folder| std::fs::create_dir(folder),
+            &|folder| {
+                std::fs::create_dir(folder)?;
+                Made::folder(made, folder);
+                Ok(())
+            },
             Some(&mut self.checked),
         )
         .map(|folder| folder.expect("created"))
@@ -852,26 +1163,27 @@ impl Worker<'_> {
             Ok(Some(_)) => {}
             Err(reason) => return Outcome::Kept(format!("{} was left as it is ({reason})", job.path)),
         }
-        let now = see(&path);
-        if now.kind == Kind::Missing {
-            return Outcome::Removed;
-        }
         let was_gitlink = job.old.is_some_and(|(_, mode)| mode == GITLINK);
         if was_gitlink {
-            // a submodule's folder goes only when it is empty; the proof refused anything else
+            // a submodule's folder goes only when it is empty (or is gone already); the proof refused anything else
             let _ = std::fs::remove_dir(&path);
+            return Outcome::Removed;
+        }
+        // the second look and the delete on one handle (see `write_in_place_with`)
+        let (now, meta, held) = second_look(&path);
+        if now.kind == Kind::Missing {
             return Outcome::Removed;
         }
         if now != job.seen {
             return Outcome::Kept(format!("{} changed while {} and was left as it is", job.path, self.prepared.during));
         }
-        clear_readonly(&path);
         let removed = match now.kind {
-            Kind::Dir => std::fs::remove_dir(&path),
-            _ => std::fs::remove_file(&path).or_else(|first| {
-                // a link to a folder on Windows is removed as a folder
-                std::fs::remove_dir(&path).map_err(|_| first)
-            }),
+            Kind::Dir => {
+                drop(held);
+                clear_readonly(&path);
+                std::fs::remove_dir(&path)
+            }
+            _ => delete_seen(held, &path, meta.as_ref()),
         };
         match removed {
             Ok(()) => Outcome::Removed,
@@ -905,7 +1217,10 @@ impl Worker<'_> {
         };
         if mode == GITLINK {
             return match std::fs::create_dir(&path) {
-                Ok(()) => Outcome::Wrote(entry_from(&job.path, mode, id, None)),
+                Ok(()) => {
+                    Made::file(self.made, &path);
+                    Outcome::Wrote(entry_from(&job.path, mode, id, None))
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     Outcome::Wrote(entry_from(&job.path, mode, id, None))
                 }
@@ -966,6 +1281,7 @@ impl Worker<'_> {
             let text = error.message().to_string();
             return Outcome::Failed(format!("{} was not written ({text}); it shows as changed", job.path));
         }
+        Made::file(self.made, &path);
         let entry = entry_from(&job.path, mode, id, Some(&stat_of(&temporary_meta)));
         // the stat of the file we wrote, unless somebody saved it between the rename and now
         match std::fs::symlink_metadata(&path) {
@@ -1005,8 +1321,9 @@ impl Worker<'_> {
         };
         let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
         let content = self.prepared.converter.to_worktree(plan, blob.content(), id);
-        // the second look: the target is what the proof saw, or it stays (the kind from the metadata's own attributes)
-        let (now, meta) = see_with_metadata(path);
+        // the second look: the target is what the proof saw, or it stays (the kind from the metadata's own attributes);
+        // made on a handle that also deletes it, so what is deleted is what was looked at
+        let (now, meta, held) = second_look(path);
         if now != job.seen {
             // a folder that the proof saw (its files were removed, it may be gone or left empty) is not a change
             let folder_went = job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing);
@@ -1023,17 +1340,16 @@ impl Worker<'_> {
                 ));
             }
         }
-        if now.kind == Kind::Dir && remove_empty_tree(path).is_err() {
-            return Outcome::Failed(format!("{} is a folder with files in it and was not replaced", job.path));
-        }
         let removed_old = matches!(now.kind, Kind::File | Kind::Link);
         if removed_old {
-            if meta.as_ref().is_some_and(|meta| meta.permissions().readonly()) {
-                clear_readonly(path);
-            }
-            if let Err(error) = remove_old(path) {
+            if let Err(error) = delete_seen(held, path, meta.as_ref()) {
                 return Outcome::Failed(format!("{} was not written ({}); it shows as changed", job.path, reason(&error)));
             }
+        } else {
+            drop(held);
+        }
+        if now.kind == Kind::Dir && remove_empty_tree(path).is_err() {
+            return Outcome::Failed(format!("{} is a folder with files in it and was not replaced", job.path));
         }
         let gone_note = if removed_old { "; the old file is gone" } else { "" };
         let mut options = std::fs::OpenOptions::new();
@@ -1043,9 +1359,19 @@ impl Worker<'_> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
         }
+        if let Err(error) = super::failpoint(&format!("worktree:create:{}", job.path)) {
+            return Outcome::Failed(format!(
+                "{} was not written ({}){gone_note}; it shows as changed",
+                job.path,
+                reason(&error)
+            ));
+        }
         let created = create_after_delete(path, &options);
         let mut file = match created {
-            Ok(file) => file,
+            Ok(file) => {
+                Made::file(self.made, path);
+                file
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 // somebody made a file here between the delete and the create: it is theirs and stays
                 return Outcome::Kept(format!(
@@ -1236,6 +1562,8 @@ pub fn drive_relative_to_checkout(target: &str, root: &Path) -> Option<String> {
 }
 
 fn make_link(target_text: &[u8], temporary: &Path, symlinks: bool, root: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(not(windows))]
+    let _ = root;
     if symlinks {
         let text = std::str::from_utf8(target_text)
             .map_err(|_| std::io::Error::other("the link's target is not text".to_string()))?;
@@ -1279,7 +1607,26 @@ pub(super) fn remove_empty_tree(path: &Path) -> std::io::Result<()> {
 
 // ---------------------------------------------------------------------------------------------- parallel run
 
+thread_local! {
+    /// A measurement's number of workers for the moves, proofs and removals started on this thread.
+    static WORKERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a measurement: the moves, proofs and removals this thread starts use `count` workers, as a machine with that many
+/// processors would (never more than there are items); `None` gives back the rule of [`worker_count`].
+#[doc(hidden)]
+pub fn set_workers(count: Option<usize>) {
+    WORKERS.with(|cell| cell.set(count));
+}
+
 pub(super) fn worker_count(items: usize) -> usize {
+    // a failpoint hook belongs to this thread: the steps it names run here, in order
+    if super::failpoint_armed() {
+        return 1;
+    }
+    if let Some(count) = WORKERS.with(std::cell::Cell::get) {
+        return count.clamp(1, items.max(1));
+    }
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     (items / 24 + 1).min(cpus).min(8)
 }
@@ -1343,11 +1690,12 @@ pub(super) fn parallel_chunked<T: Sync, R: Send, S>(
             if first >= items.len() {
                 break;
             }
-            for at in first..(first + chunk).min(items.len()) {
+            let end = (first + chunk).min(items.len());
+            for (offset, item) in items[first..end].iter().enumerate() {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                done.push((at, work(&mut state, &items[at])));
+                done.push((first + offset, work(&mut state, item)));
             }
         }
         done
@@ -1494,6 +1842,11 @@ fn apply_counting(
 ) -> Result<Applied, Stopped> {
     let prepared = token.0;
     let stop = AtomicBool::new(false);
+    let made = Mutex::new(Made::default());
+    let stopped = |notices: Vec<String>, cause: String, changed: bool| {
+        let Made { files, folders } = Made::take(&made);
+        Stopped { notices, cause, changed, created: files, created_folders: folders }
+    };
     let mut notices: Vec<String> = Vec::new();
     let mut changed = false;
     let writes: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_some()).collect();
@@ -1506,11 +1859,11 @@ fn apply_counting(
         .iter()
         .find(|job| !path_rules::only_plain_components(&job.path) || path_rules::alias_problem(&job.path).is_some())
     {
-        return Err(Stopped {
+        return Err(stopped(
             notices,
-            cause: format!("{} is not a plain name inside the working folder", job.path.escape_debug()),
-            changed: false,
-        });
+            format!("{} is not a plain name inside the working folder", job.path.escape_debug()),
+            false,
+        ));
     }
     // Under the locks, with the proof behind us: the temporary files of an earlier stopped move go now, not before (a
     // refusal deletes nothing)
@@ -1518,11 +1871,11 @@ fn apply_counting(
     if writes.iter().any(|job| !job.already)
         && let Err(error) = save_record(&prepared.git_dir, &writes)
     {
-        return Err(Stopped {
+        return Err(stopped(
             notices,
-            cause: format!("the record of the files to write could not be saved ({})", reason(&error)),
-            changed: false,
-        });
+            format!("the record of the files to write could not be saved ({})", reason(&error)),
+            false,
+        ));
     }
     let twins = fold_twins(&writes);
     let make_worker = || Worker {
@@ -1530,23 +1883,26 @@ fn apply_counting(
         repo: None,
         twins: &twins,
         finished,
+        made: &made,
         since_root_look: 0,
         checked: HashSet::new(),
         since_flush: 0,
     };
     let injected = |name: &str, changed: bool, notices: Vec<String>| -> Result<(), Stopped> {
-        super::failpoint(name).map_err(|error| Stopped { notices, cause: error.to_string(), changed })
+        super::failpoint(name).map_err(|error| stopped(notices, error.to_string(), changed))
     };
 
     // 1. removals
     injected("worktree:removals", changed, notices.clone())?;
-    let replaced = |changed: bool, notices: Vec<String>| Stopped {
-        notices,
-        cause: format!(
-            "the folder was replaced by another one while {}; what was removed before this was noticed is gone",
-            prepared.during
-        ),
-        changed,
+    let replaced = |changed: bool, notices: Vec<String>| {
+        stopped(
+            notices,
+            format!(
+                "the folder was replaced by another one while {}; what was removed before this was noticed is gone",
+                prepared.during
+            ),
+            changed,
+        )
     };
     if !prepared.root_holds() {
         return Err(replaced(changed, notices));
@@ -1606,7 +1962,7 @@ fn apply_counting(
         }
     }
     if let Some(cause) = full {
-        return Err(Stopped { notices, cause: format!("the disk is full ({cause})"), changed });
+        return Err(stopped(notices, format!("the disk is full ({cause})"), changed));
     }
 
     // 2. writes: the files first (the small ones by several workers, the large ones one at a time: each worker holds a
@@ -1619,6 +1975,10 @@ fn apply_counting(
     let (links, files): (Vec<&Job>, Vec<&Job>) =
         writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
+    // Paths that differ only in capitals from another path of the move are written by one worker, in the move's order,
+    // after the other small files: which of them the disk keeps, and what the other is told ("differs only in
+    // capitals"), must not depend on which worker came first.
+    let (twinned, small): (Vec<&Job>, Vec<&Job>) = small.into_iter().partition(|job| twins.contains(&job.path));
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
         let answers = parallel_chunked(
             group,
@@ -1640,6 +2000,20 @@ fn apply_counting(
     for (job, (_, answer)) in small.iter().zip(run(&small)) {
         done.push((job, answer));
     }
+    if !stop.load(Ordering::Relaxed) && !twinned.is_empty() {
+        let mut worker = make_worker();
+        for job in &twinned {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let outcome = worker.write(job);
+            if matches!(outcome, Outcome::Full(_)) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            done.push((job, Some(outcome)));
+            tick();
+        }
+    }
     if !stop.load(Ordering::Relaxed) {
         // one worker at a time: `parallel_with` over a single item runs on the calling thread
         for job in &large {
@@ -1658,7 +2032,8 @@ fn apply_counting(
     if !stop.load(Ordering::Relaxed) {
         let order_repo = Repository::open(&prepared.workdir).ok();
         let ordered = order_links(order_repo.as_ref(), &links);
-        if cfg!(windows) {
+        // links are written in order on Windows, and anywhere when two of them differ only in capitals
+        if cfg!(windows) || ordered.iter().any(|job| twins.contains(&job.path)) {
             let mut worker = make_worker();
             for job in &ordered {
                 if stop.load(Ordering::Relaxed) {
@@ -1704,10 +2079,10 @@ fn apply_counting(
         }
     }
     if let Some(cause) = full {
-        return Err(Stopped { notices, cause: format!("the disk is full ({cause})"), changed: true });
+        return Err(stopped(notices, format!("the disk is full ({cause})"), true));
     }
     if entries.len() < writes.len() {
-        return Err(Stopped { notices, cause: "the move was stopped".to_string(), changed: true });
+        return Err(stopped(notices, "the move was stopped".to_string(), true));
     }
 
     injected("worktree:index", true, notices.clone())?;
@@ -1749,18 +2124,19 @@ fn apply_counting(
             entry
         };
         if let Err(error) = index.add(entry) {
-            return Err(Stopped {
+            return Err(stopped(
                 notices,
-                cause: format!(
+                format!(
                     "the index entry of {} could not be made ({})",
                     String::from_utf8_lossy(&entry.path),
                     error.message()
                 ),
-                changed: true,
-            });
+                true,
+            ));
         }
     }
-    Ok(Applied { notices, written })
+    let Made { files, folders } = Made::take(&made);
+    Ok(Applied { notices, written, created: files, created_folders: folders })
 }
 
 #[cfg(test)]
@@ -1935,7 +2311,7 @@ mod in_place_tests {
     /// and a worker that has cleared its cache refuses a path through the link at once.
     #[test]
     fn a_folder_replaced_by_a_link_is_noticed_within_the_flush_interval() {
-        assert!(FOLDER_CACHE_FILES <= 16, "the approved interval");
+        const { assert!(FOLDER_CACHE_FILES <= 16, "the approved interval") };
         let base = folder("junction");
         let (root, outside) = (base.join("root"), base.join("outside"));
         std::fs::create_dir_all(root.join("d")).unwrap();
@@ -1997,5 +2373,244 @@ mod in_place_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(differ, 0, "the handle's stat differs from the path's for {differ} of 2000 files");
+    }
+
+    // ------------------------------------------------------------------------------ one open (S7S3 F1 and F2)
+
+    fn stat_fields(meta: &std::fs::Metadata) -> ((i32, u32), (i32, u32), u32) {
+        let stat = stat_of(meta);
+        (stat.ctime, stat.mtime, stat.size)
+    }
+
+    /// F1: the look's one open gives what `see` gives, the stat a path's look gives, and "can be replaced".
+    #[test]
+    fn one_open_looks_as_see_does_and_answers_the_replace_check() {
+        let dir = folder("look-once");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, "content\n").unwrap();
+        let looked = look_once(&path, true);
+        assert_eq!(looked.seen, see(&path));
+        assert_eq!(looked.seen.kind, Kind::File);
+        let by_path = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(stat_fields(looked.meta.as_ref().unwrap()), stat_fields(&by_path));
+        assert_eq!(looked.replace, Replace::Can);
+        let gone = look_once(&dir.join("missing.txt"), true);
+        assert_eq!(gone.seen.kind, Kind::Missing);
+        assert!(gone.meta.is_none());
+        let folder_look = look_once(&dir, true);
+        assert_eq!(folder_look.seen.kind, Kind::Dir);
+        assert_ne!(folder_look.replace, Replace::Held);
+        // a look where nothing is replaced asks nothing: see()'s look, and the replace check left to can_replace
+        let plain = look_once(&path, false);
+        assert_eq!(plain.seen, see(&path));
+        assert_eq!(plain.replace, Replace::Ask);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1's fallbacks, each error injected into the look's open: 32 and 33 (sharing) say "held" with `see`'s look; 5
+    /// (rights) and anything else leave the question to `can_replace`, with `see`'s look.
+    #[cfg(windows)]
+    #[test]
+    fn the_looks_open_refused_falls_back_to_the_calls_of_before() {
+        let dir = folder("look-fallback");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, "content\n").unwrap();
+        for (code, replace) in [(32, Replace::Held), (33, Replace::Held), (5, Replace::Ask), (1, Replace::Ask)] {
+            fail_step(Some(("open", code)));
+            let looked = look_once(&path, true);
+            fail_step(None);
+            assert_eq!(looked.replace, replace, "error {code}");
+            assert_eq!(looked.seen, see(&path), "error {code}: the look is see()'s");
+            // held: the look's metadata serves the stat check; otherwise the stat check looks again, as before
+            assert_eq!(looked.meta.is_some(), replace == Replace::Held, "error {code}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1 without injection: a file another program holds open without delete sharing is "held", and still looked at.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_without_delete_sharing_is_held_and_still_looked_at() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("look-held");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, "content\n").unwrap();
+        let holder = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        let looked = look_once(&path, true);
+        assert_eq!(looked.replace, Replace::Held);
+        assert_eq!(looked.seen.kind, Kind::File);
+        assert_eq!(can_replace(&path), Err(HELD_OPEN.to_string()), "the answer can_replace gives");
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn read_only_file(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, "theirs\n").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn clear_after(path: &Path) {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(path, permissions);
+        }
+    }
+
+    /// F2: the second look's handle deletes the file it looked at, a read-only one too, and the name is free at once.
+    #[test]
+    fn the_second_looks_handle_deletes_what_it_saw() {
+        let dir = folder("held-delete");
+        for (name, readonly) in [("plain.txt", false), ("readonly.txt", true)] {
+            let path = if readonly { read_only_file(&dir, name) } else { dir.join(name) };
+            if !readonly {
+                std::fs::write(&path, "theirs\n").unwrap();
+            }
+            // another program reads it, sharing delete: a classic delete would leave the name "delete pending"
+            let reader = std::fs::File::open(&path).unwrap();
+            let (seen, meta, held) = second_look(&path);
+            assert_eq!(seen, see(&path));
+            assert_eq!(held.is_some(), cfg!(windows), "{name}");
+            delete_seen(held, &path, meta.as_ref()).expect("deleted");
+            assert!(std::fs::symlink_metadata(&path).is_err(), "{name} is gone");
+            // the name is free at once, while the reader still has the file open
+            let created = std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+            assert!(created.is_ok(), "{name}: the name is free at once ({:?})", created.err());
+            drop(created);
+            drop(reader);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What one run of the handle delete did, with `failing` steps injected: the steps taken (from the first delete on
+    /// the handle), whether the file was deleted, and whether the file left has its read-only bit.
+    #[cfg(windows)]
+    fn chain(dir: &Path, name: &str, readonly: bool, failing: &[(&'static str, i32)]) -> (Vec<String>, bool, bool) {
+        let path = if readonly { read_only_file(dir, name) } else { dir.join(name) };
+        if !readonly {
+            std::fs::write(&path, "theirs\n").unwrap();
+        }
+        for step in failing {
+            fail_step(Some(*step));
+        }
+        let (_, meta, held) = second_look(&path);
+        assert!(held.is_some(), "{name}: the look has its handle");
+        let _ = steps_taken();
+        let deleted = delete_seen(held, &path, meta.as_ref());
+        fail_step(None);
+        let taken = steps_taken();
+        let left = std::fs::symlink_metadata(&path);
+        assert_eq!(deleted.is_ok(), left.is_err(), "{name}: {deleted:?}");
+        let kept_bit = left.as_ref().is_ok_and(|meta| meta.permissions().readonly());
+        if left.is_ok() {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n", "{name}: unchanged");
+            clear_after(&path);
+        }
+        (taken, deleted.is_ok(), kept_bit)
+    }
+
+    #[cfg(windows)]
+    fn names(steps: &[&str]) -> Vec<String> {
+        steps.iter().map(|step| step.to_string()).collect()
+    }
+
+    /// F2, step 1: the POSIX delete that ignores the read-only bit, and nothing else; refused for rights or sharing, the
+    /// refusal stands (no later step, nothing changed).
+    #[cfg(windows)]
+    #[test]
+    fn the_handle_delete_step_1_ignores_the_read_only_bit() {
+        let dir = folder("chain-1");
+        assert_eq!(chain(&dir, "a.txt", true, &[]), (names(&["dispose-ex-readonly"]), true, false));
+        for code in [5, 32] {
+            let refused = chain(&dir, &format!("refused{code}.txt"), true, &[("dispose-ex-readonly", code)]);
+            assert_eq!(refused, (names(&["dispose-ex-readonly"]), false, true), "error {code}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F2, steps 2 and 3: only when step 1 is not offered (87, 50, 1) is the bit cleared on the handle and the plain
+    /// POSIX delete made; a file without the bit skips the clearing; a refused clearing or POSIX delete changes nothing.
+    #[cfg(windows)]
+    #[test]
+    fn the_handle_delete_steps_2_and_3_clear_the_bit_when_step_1_is_not_offered() {
+        let dir = folder("chain-23");
+        for code in [87, 50, 1] {
+            let (taken, deleted, _) = chain(&dir, &format!("a{code}.txt"), true, &[("dispose-ex-readonly", code)]);
+            assert_eq!((taken, deleted), (names(&["dispose-ex-readonly", "clear-readonly", "dispose-ex"]), true));
+        }
+        let plain = chain(&dir, "plain.txt", false, &[("dispose-ex-readonly", 87)]);
+        assert_eq!(plain, (names(&["dispose-ex-readonly", "dispose-ex"]), true, false));
+        let refused_clear = chain(&dir, "clear.txt", true, &[("dispose-ex-readonly", 87), ("clear-readonly", 5)]);
+        assert_eq!(refused_clear, (names(&["dispose-ex-readonly", "clear-readonly"]), false, true));
+        let refused = chain(&dir, "posix.txt", true, &[("dispose-ex-readonly", 87), ("dispose-ex", 5)]);
+        let expected = names(&["dispose-ex-readonly", "clear-readonly", "dispose-ex", "restore-readonly"]);
+        assert_eq!(refused, (expected, false, true), "refused: the bit is back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F2, step 4: the classic delete, only when the POSIX one is not offered; refused, the bit is back.
+    #[cfg(windows)]
+    #[test]
+    fn the_handle_delete_step_4_is_the_classic_delete() {
+        let dir = folder("chain-4");
+        let not_offered = [("dispose-ex-readonly", 87), ("dispose-ex", 87)];
+        let (taken, deleted, _) = chain(&dir, "a.txt", true, &not_offered);
+        assert_eq!(
+            (taken, deleted),
+            (names(&["dispose-ex-readonly", "clear-readonly", "dispose-ex", "dispose"]), true)
+        );
+        let refused = chain(&dir, "b.txt", true, &[not_offered[0], not_offered[1], ("dispose", 5)]);
+        let expected = names(&["dispose-ex-readonly", "clear-readonly", "dispose-ex", "dispose", "restore-readonly"]);
+        assert_eq!(refused, (expected, false, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F2, step 5: the delete by name, only when no delete is offered on the handle, with the bit put back and the
+    /// handle closed first. When that fails too, the file is as it was, read-only bit included.
+    #[cfg(windows)]
+    #[test]
+    fn the_handle_delete_step_5_is_the_delete_by_name_and_a_failure_keeps_the_bit() {
+        let dir = folder("chain-5");
+        let none = [("dispose-ex-readonly", 87), ("dispose-ex", 50), ("dispose", 1)];
+        let (taken, deleted, _) = chain(&dir, "a.txt", true, &none);
+        let expected = names(&[
+            "dispose-ex-readonly",
+            "clear-readonly",
+            "dispose-ex",
+            "dispose",
+            "restore-readonly",
+            "remove-name",
+        ]);
+        assert_eq!((taken, deleted), (expected.clone(), true));
+        let failed = chain(&dir, "b.txt", true, &[none[0], none[1], none[2], ("remove-name", 1)]);
+        assert_eq!(failed, (expected, false, true), "every step failed: the file and its bit as they were");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F2: a junction is deleted as the link it is; what it points to is not touched.
+    #[test]
+    fn the_second_looks_handle_deletes_a_link_not_its_target() {
+        let dir = folder("held-link");
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "x").unwrap();
+        let link = dir.join("link");
+        if !link_folder(&link, &target) {
+            eprintln!("skipped: cannot make a folder link here");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let (seen, meta, held) = second_look(&link);
+        assert_eq!(seen.kind, Kind::Link);
+        delete_seen(held, &link, meta.as_ref()).expect("deleted");
+        assert!(std::fs::symlink_metadata(&link).is_err(), "the link is gone");
+        assert!(target.join("keep.txt").exists(), "its target is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

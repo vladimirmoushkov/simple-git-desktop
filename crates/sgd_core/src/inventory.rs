@@ -99,7 +99,6 @@ impl Git {
             || crate::native::unreadable_include(&config).is_some()
             || has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
-            || has_link_in_path(&location.common_directory)
         {
             return None;
         }
@@ -171,7 +170,6 @@ impl Git {
         if !same_path(repo.path(), &location.common_directory)
             || !core_worktree_allows_the_checkout(&config, location)
             || crate::native::unreadable_include(&config).is_some()
-            || has_link_in_path(&location.common_directory)
         {
             return None;
         }
@@ -232,7 +230,7 @@ struct NativeWorktree {
 /// ones with a readable gitdir file, sorted by path with core.ignorecase's rule; prunable when the recorded location
 /// no longer exists (unless locked). None for anything unusual. C#: `ReadWorktrees`.
 fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Config) -> Option<Vec<NativeWorktree>> {
-    let common = PathBuf::from(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/']));
+    let common = real_path(Path::new(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/'])));
     let bare = config.get_bool("core.bare").ok() == Some(true);
     if bare != repo.is_bare() {
         return None;
@@ -385,15 +383,58 @@ fn has_entries(directory: &Path) -> bool {
     std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// Git reports real paths (symbolic links resolved); paths through links are left to Git.
-fn has_link_in_path(path: &Path) -> bool {
-    let full = full_path(path);
-    let mut current: Option<&Path> = Some(&full);
-    while let Some(directory) = current {
-        if directory.exists() && std::fs::symlink_metadata(directory).is_ok_and(|m| m.file_type().is_symlink()) {
-            return true;
-        }
-        current = directory.parent();
+/// The path as Git prints it for the main worktree (`git worktree list`). Git for Windows asks the system for the final path of
+/// the folder (`GetFinalPathNameByHandle`, which `std::fs::canonicalize` also calls): every link is resolved and the case of every
+/// name is the one on disk (a path written in other capitals comes out as the folder is named; probed against Git 2.56.1), and the
+/// verbatim prefix is taken off (`\\?\UNC\server\share` is `\\server\share`). A path that cannot be resolved stays as it is.
+fn real_path(path: &Path) -> PathBuf {
+    let lexical = full_path(path);
+    match std::fs::canonicalize(&lexical) {
+        Ok(final_path) => PathBuf::from(without_verbatim_prefix(&final_path.to_string_lossy())),
+        Err(_) => lexical,
     }
-    false
+}
+
+/// `\\?\C:\x` and `\\??\C:\x` are `C:\x`; `\\?\UNC\server\share\x` is `\\server\share\x`. Anything else is unchanged.
+pub(crate) fn without_verbatim_prefix(text: &str) -> String {
+    for prefix in [r"\\?\", r"\??\"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            if let Some(share) = rest.strip_prefix(r"UNC\") {
+                return format!(r"\\{share}");
+            }
+            return rest.to_string();
+        }
+    }
+    text.to_string()
+}
+
+#[cfg(test)]
+mod real_path_tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefixes_are_taken_off_the_way_a_path_is_written_normally() {
+        assert_eq!(without_verbatim_prefix(r"\\?\C:\Users\Ada\repo"), r"C:\Users\Ada\repo");
+        assert_eq!(without_verbatim_prefix(r"\??\C:\Users\Ada\repo"), r"C:\Users\Ada\repo");
+        assert_eq!(without_verbatim_prefix(r"\\?\UNC\srv\share\Repo\x"), r"\\srv\share\Repo\x");
+        assert_eq!(without_verbatim_prefix(r"\??\UNC\srv\share"), r"\\srv\share");
+        // a path that is written normally, a mixed-case one and a relative target stay as they are (no case folding)
+        assert_eq!(without_verbatim_prefix(r"c:\USERS\ada\Repo"), r"c:\USERS\ada\Repo");
+        assert_eq!(without_verbatim_prefix(r"\\srv\Share\x"), r"\\srv\Share\x");
+        assert_eq!(without_verbatim_prefix(r"..\other\Folder"), r"..\other\Folder");
+        assert_eq!(without_verbatim_prefix("/home/ada/repo"), "/home/ada/repo");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_in_other_capitals_comes_out_in_the_case_on_disk() {
+        let folder = std::env::temp_dir().join(format!("simplegit-realpath-{}", std::process::id()));
+        let on_disk = folder.join("MixedCase");
+        std::fs::create_dir_all(&on_disk).unwrap();
+        let swapped = PathBuf::from(on_disk.to_string_lossy().to_uppercase());
+        let said = real_path(&swapped);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(said.file_name().unwrap(), "MixedCase", "{}", said.display());
+        assert!(!said.to_string_lossy().starts_with(r"\\?\"), "{}", said.display());
+    }
 }

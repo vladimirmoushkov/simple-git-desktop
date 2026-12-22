@@ -29,6 +29,8 @@ struct Stop {
     watches: Watches,
 }
 
+impl sgd_workspace::platform::Watching for Stop {}
+
 impl Drop for Stop {
     fn drop(&mut self) {
         self.watches.lock().unwrap().retain(|(id, _, _)| *id != self.id);

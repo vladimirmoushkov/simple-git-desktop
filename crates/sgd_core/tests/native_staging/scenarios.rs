@@ -577,7 +577,7 @@ fn the_post_index_change_hook_runs_as_after_git_add() {
     rig.both(|d| {
         let hooks = git_dir(d).join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
+        crate::common::write_hook(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
         write(d, "a.txt", "a edited\n");
         // Ten seconds old, so that the entry is never racily clean, whatever the load: Git re-adds a racy entry (and
         // runs the hook again) where the engine finds nothing to do (see the test below).
@@ -611,7 +611,7 @@ fn staging_a_racily_clean_entry_again_runs_gits_hook_once_more() {
     rig.both(|d| {
         let hooks = git_dir(d).join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
+        crate::common::write_hook(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
         write(d, "a.txt", "a edited\n");
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         std::fs::File::options().write(true).open(d.join("a.txt")).unwrap().set_modified(later).unwrap();

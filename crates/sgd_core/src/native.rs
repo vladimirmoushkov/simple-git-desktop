@@ -4,6 +4,7 @@
 //! Git's own answer returns `None`, and the caller runs the command route instead.
 
 use crate::Git;
+use crate::commit_graph::CommitGraph;
 use crate::model::*;
 use crate::native_renames::{Candidate, pair_renames};
 use crate::parse::operation;
@@ -79,6 +80,8 @@ pub(crate) struct Native {
     pub scans: crate::scan_gate::ScanGate,
     /// Digests of LFS files in the working folder (`native_lfs`).
     pub lfs: crate::native_lfs::LfsCache,
+    /// The last status of the checkouts read incrementally (`native_incremental`).
+    pub statuses: crate::native_incremental::StatusCache,
 }
 
 impl std::fmt::Debug for Native {
@@ -102,6 +105,7 @@ impl Native {
             opened: AtomicUsize::new(0),
             scans: Default::default(),
             lfs: Default::default(),
+            statuses: Default::default(),
         }
     }
 }
@@ -310,6 +314,7 @@ impl Git {
         let mut files = vec![system];
         files.extend(locations.attributes_global.clone());
         // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
+        #[cfg(feature = "command-git")]
         if let Some(client) = self.local_client_path()
             && let Some(mingw) = client.parent().and_then(|bin| bin.parent())
         {
@@ -397,6 +402,12 @@ pub(crate) struct Lease<'a> {
 impl Lease<'_> {
     pub fn repository(&self) -> &Repository {
         &self.handle.as_ref().unwrap().repository
+    }
+
+    /// Gives the handle up instead of pooling it: its object cache and its pack mappings are freed now. For the reads that walk a
+    /// whole history (the count, a range against the remotes), which leave hundreds of megabytes in them.
+    pub fn discard(mut self) {
+        self.handle = None;
     }
 }
 
@@ -788,6 +799,36 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
     read_status_with(git, location, false, &|| false)
 }
 
+/// The status, read again only where `journal` says the working folder changed since the status kept for this checkout
+/// (`native_incremental`), else in full; the answer is kept for the next journal. The second value says whether only
+/// the journal's paths were read.
+pub(crate) fn read_status_since(
+    git: &Git,
+    location: &RepositoryLocation,
+    journal: &crate::native_incremental::WatchJournal,
+    stop: &dyn Fn() -> bool,
+) -> Result<(RepositoryStatus, bool), Decline> {
+    let cache = &git.engine().statuses;
+    let kept = cache.get(&location.git_directory).filter(|kept| kept.position == journal.since);
+    let previous = match (&kept, &journal.paths) {
+        (Some(kept), Some(paths)) => Some((kept, paths.as_slice())),
+        _ => None,
+    };
+    match read_status_from(git, location, false, stop, previous, true) {
+        Ok(read) => {
+            if let Some(mut kept) = read.kept {
+                kept.position = journal.now;
+                cache.put(kept);
+            }
+            Ok((read.status, read.incremental))
+        }
+        Err(decline) => {
+            cache.forget(&location.git_directory);
+            Err(decline)
+        }
+    }
+}
+
 /// Whether the workspace status may leave the submodules' content out, as the command route does for the same
 /// checkout and configuration (`Git::can_leave_submodule_content`): no configuration sets a submodule ignore rule
 /// (`submodule.<name>.ignore`, `diff.ignoreSubmodules`, an `ignore` line of `.gitmodules` or of the worktree's own
@@ -835,6 +876,40 @@ fn read_status_with(
     no_renames: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<RepositoryStatus, Decline> {
+    read_status_from(git, location, no_renames, stop, None, false).map(|read| read.status)
+}
+
+/// What `read_status_from` read.
+struct StatusRead {
+    status: RepositoryStatus,
+    /// What the next incremental status starts from (when asked to keep it).
+    kept: Option<crate::native_incremental::Kept>,
+    /// Only the journal's paths were read; the other rows are the kept status's.
+    incremental: bool,
+}
+
+/// What a scan learns besides the rows, for the kept status.
+#[derive(Default)]
+struct ScanFacts {
+    /// The walk read through a link that stands where a tracked folder was.
+    through_links: bool,
+    /// Staged additions and deletions: a rename pairs them across the checkout, so they are always read again.
+    always: Vec<String>,
+    /// Every path whose index entry differs from HEAD (`Scope::exact`).
+    staged: Vec<String>,
+}
+
+/// `read_status_with`; with `previous` (the kept status and the paths changed since), reads only those paths when the
+/// inputs are the kept ones (`native_incremental`); with `keep`, returns what the next incremental status needs.
+fn read_status_from(
+    git: &Git,
+    location: &RepositoryLocation,
+    no_renames: bool,
+    stop: &dyn Fn() -> bool,
+    previous: Option<(&crate::native_incremental::Kept, &[String])>,
+    keep: bool,
+) -> Result<StatusRead, Decline> {
+    use crate::native_incremental as incremental;
     checkpoint(stop)?;
     git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
@@ -922,18 +997,107 @@ fn read_status_with(
     // The workspace status leaves the submodules' content out where the command route does (what changed inside is read
     // apart, `Git::count_changes_inside`); the count inside a submodule (`no_renames`) is the whole status.
     let leave_content = !no_renames && can_leave_submodule_content(git, location, &config);
-    let mut changes = collect_changes(
-        repo,
-        directory,
-        index.as_deref(),
-        &config,
-        tip,
-        no_renames,
-        leave_content,
-        &mut exceptions,
-        &rules,
-        &ignore,
-    )?;
+    let fold = config_bool(&config, "core.ignorecase").unwrap_or(false);
+    let inputs = keep.then(|| {
+        let attributes = git.standard_attribute_locations().ok();
+        let info = location.common_directory.join("info").join("attributes");
+        let worktree_config = location.git_directory.join("config.worktree");
+        let sparse = [
+            git_directory.join("info").join("sparse-checkout"),
+            location.common_directory.join("info").join("sparse-checkout"),
+        ];
+        incremental::Inputs {
+            index: if index_missing { None } else { incremental::index_identity(&index_path) },
+            tip,
+            branch: branch.clone(),
+            operation: operation_before.clone(),
+            config: incremental::config_digest(&config),
+            ignore: ignore.inputs(),
+            files: incremental::files_digest(
+                attributes
+                    .iter()
+                    .flat_map(|found| [found.system.as_deref(), found.xdg.as_deref()])
+                    .flatten()
+                    .chain([info.as_path(), worktree_config.as_path()])
+                    .chain(sparse.iter().map(PathBuf::as_path)),
+            ),
+            leave_content,
+        }
+    });
+    // Only the journal's paths are read again when nothing else the rows depend on changed.
+    let area = match (previous, &inputs) {
+        (Some((kept, paths)), Some(inputs))
+            if !index_missing
+                && kept.inputs == *inputs
+                && !kept.through_links
+                && !incremental::too_many(paths.len(), kept.entries)
+                && !kept.scanned_unread.iter().any(|unread| unread.reason == NOT_TEXT) =>
+        {
+            let area = incremental::Scope::new(paths.iter().map(String::as_str), fold)
+                .with(&kept.always)
+                .with_exact(&kept.always, &kept.staged);
+            (!area.is_everything()).then_some((area, kept))
+        }
+        _ => None,
+    };
+    let unread_before = exceptions.unread.len();
+    let mut facts = ScanFacts::default();
+    let scoped = match &area {
+        Some((area, _)) => {
+            let before = exceptions.clone();
+            let changes = collect_changes(
+                repo,
+                directory,
+                index.as_deref(),
+                &config,
+                tip,
+                no_renames,
+                leave_content,
+                &mut exceptions,
+                &rules,
+                &ignore,
+                Some(area),
+                &mut facts,
+            )?;
+            if changes.is_none() {
+                exceptions = before;
+                facts = ScanFacts::default();
+            }
+            changes
+        }
+        None => None,
+    };
+    let incremental = scoped.is_some();
+    let mut changes = match scoped {
+        Some(changes) => changes,
+        None => collect_changes(
+            repo,
+            directory,
+            index.as_deref(),
+            &config,
+            tip,
+            no_renames,
+            leave_content,
+            &mut exceptions,
+            &rules,
+            &ignore,
+            None,
+            &mut facts,
+        )?
+        .or_decline("the scan of the working folder answered nothing")?,
+    };
+    let mut scanned_unread: Vec<UnreadPath> = exceptions.unread[unread_before..].to_vec();
+    if let (true, Some((area, kept))) = (incremental, &area) {
+        // the rows and unread paths outside the journal's paths are the kept status's
+        changes.extend(kept.status.changes.iter().filter(|change| !area.covers(&change.path)).cloned());
+        let outside: Vec<UnreadPath> =
+            kept.scanned_unread.iter().filter(|unread| !area.covers(&unread.path)).cloned().collect();
+        exceptions.unread.extend(outside.iter().cloned());
+        scanned_unread.extend(outside);
+        // the index and HEAD are the kept ones: so are the paths where they differ
+        facts.always = kept.always.clone();
+        facts.staged = kept.staged.clone();
+    }
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
         || operation(git_directory) != operation_before
@@ -946,7 +1110,7 @@ fn read_status_with(
             .cmp(&(b.is_untracked, b.is_unmerged))
             .then_with(|| a.path.as_bytes().cmp(b.path.as_bytes()))
     });
-    Ok(RepositoryStatus {
+    let status = RepositoryStatus {
         head: tip.map(|tip| tip.to_string()),
         branch,
         upstream: upstream_name,
@@ -960,7 +1124,27 @@ fn read_status_with(
         unread: unread_sorted(std::mem::take(&mut exceptions.unread)),
         refused: None,
         notes: notes_sorted(std::mem::take(&mut exceptions.notes)),
-    })
+    };
+    let kept = inputs.map(|inputs| {
+        let mut always = facts.always;
+        always.extend(
+            index.iter().flat_map(|index| index.entries.iter()).filter(|e| e.mode == 0o160000).map(|e| e.path.clone()),
+        );
+        always.sort();
+        always.dedup();
+        incremental::Kept {
+            git_directory: git_directory.clone(),
+            position: 0,
+            inputs,
+            status: status.clone(),
+            scanned_unread,
+            always,
+            staged: facts.staged,
+            entries: index.as_ref().map_or(0, |index| index.entries.len()),
+            through_links: facts.through_links,
+        }
+    });
+    Ok(StatusRead { status, kept, incremental })
 }
 
 /// Where HEAD stands: its commit, its branch, the branch it tracks and how far the two are apart.
@@ -1055,6 +1239,23 @@ fn short_reference(full: &str) -> String {
     full.strip_prefix("refs/remotes/").or_else(|| full.strip_prefix("refs/heads/")).unwrap_or(full).to_string()
 }
 
+/// Whether `StatusOptions::pathspec` took the path: git2 0.21 answers the options, 0.22 a result.
+trait PathAdded {
+    fn is_added(&self) -> bool;
+}
+
+impl PathAdded for &mut StatusOptions {
+    fn is_added(&self) -> bool {
+        true
+    }
+}
+
+impl<T, E> PathAdded for Result<T, E> {
+    fn is_added(&self) -> bool {
+        self.is_ok()
+    }
+}
+
 /// The records of `git status --porcelain=v2` for the checkout, from libgit2's status and the index.
 #[allow(clippy::too_many_arguments)]
 fn collect_changes(
@@ -1068,7 +1269,9 @@ fn collect_changes(
     exceptions: &mut IndexExceptions,
     rules: &ConversionRules<'_>,
     ignore: &crate::native_ignore::Ignore,
-) -> Result<Vec<Change>, Decline> {
+    area: Option<&crate::native_incremental::Scope>,
+    facts: &mut ScanFacts,
+) -> Result<Option<Vec<Change>>, Decline> {
     // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies, which are shown as
     // renames only, and the status says so.
     let renames = !no_renames
@@ -1092,6 +1295,18 @@ fn collect_changes(
         // Git pairs the deleted and the created files itself (`native_renames`), in its own order of preference.
         .renames_head_to_index(false)
         .renames_index_to_workdir(false);
+    if let Some(area) = area {
+        // only the journal's paths: each a path or a folder (libgit2's path list takes a folder for what is below it)
+        for path in area.pathspecs() {
+            // a path libgit2 cannot take would be missing from the answer: the status is read in full (a NUL is asked
+            // about first, because git2 0.21 panics on it)
+            if path.contains('\0') || !options.pathspec(path).is_added() {
+                return Ok(None);
+            }
+        }
+        options.disable_pathspec_match(true);
+    }
+    let nothing = area.is_some_and(|area| area.is_empty());
     checkpoint(rules.stop)?;
     // Beside libgit2's walk (which compares the tracked files), the untracked files are listed by Git's rules.
     let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
@@ -1102,15 +1317,32 @@ fn collect_changes(
         minimal: config.get_string("core.checkstat").is_ok_and(|value| value.eq_ignore_ascii_case("minimal")),
         index_time: index.map_or(0, |index| index.timestamp),
     };
-    let (statuses, walked) = std::thread::scope(|scope| {
-        let walking =
-            scope.spawn(|| ignore.walk(&crate::native_ignore::Tracked::new(index, fold).with_stat(stat), threads));
-        let statuses = repo.statuses(Some(&mut options));
-        let walked = walking.join().unwrap_or_else(|_| Err(Decline::new("the walk of the working folder failed")));
-        (statuses, walked)
-    });
-    let statuses = statuses.or_decline("libgit2 could not read the status")?;
-    let mut walked = walked?;
+    let (statuses, walked) = if nothing {
+        (None, Ok(Some(crate::native_ignore::Walked::default())))
+    } else {
+        std::thread::scope(|scope| {
+            let walking = scope.spawn(|| {
+                let tracked = crate::native_ignore::Tracked::new(index, fold).with_stat(stat);
+                match area {
+                    Some(area) => ignore.walk_scoped(&tracked, threads, area.roots()),
+                    None => ignore.walk(&tracked, threads).map(Some),
+                }
+            });
+            let statuses = repo.statuses(Some(&mut options));
+            let walked = walking.join().unwrap_or_else(|_| Err(Decline::new("the walk of the working folder failed")));
+            (Some(statuses), walked)
+        })
+    };
+    let statuses = match statuses {
+        Some(statuses) => Some(statuses.or_decline("libgit2 could not read the status")?),
+        None => None,
+    };
+    let Some(mut walked) = walked? else { return Ok(None) };
+    facts.through_links = !walked.through_links.is_empty();
+    if area.is_some() && facts.through_links {
+        // a link the whole walk reads through: only a full scan answers
+        return Ok(None);
+    }
     checkpoint(rules.stop)?;
     let verdicts = match index {
         Some(index) => {
@@ -1135,13 +1367,19 @@ fn collect_changes(
     let mut targets: Vec<(usize, Candidate)> = Vec::new();
     // Submodule rows, described once the renames are known (a moved submodule is no longer in `.gitmodules`).
     let mut submodules: Vec<(usize, git2::Status)> = Vec::new();
-    let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
+    let mut changes: Vec<Change> = Vec::with_capacity(statuses.as_ref().map_or(0, |statuses| statuses.len()));
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
     // tracked files that are there, below a junction in the place of a tracked folder (Git reads through it, libgit2 does not)
     let through: HashSet<String> = std::mem::take(&mut walked.through_links).into_iter().collect();
-    for (position, entry) in statuses.iter().enumerate() {
+    for (position, entry) in statuses.iter().flat_map(|statuses| statuses.iter()).enumerate() {
         if position % 256 == 255 {
             checkpoint(rules.stop)?;
+        }
+        if let (Ok(path), Some(delta)) = (entry.path(), entry.head_to_index()) {
+            facts.staged.push(path.to_string());
+            if matches!(delta.status(), Delta::Added | Delta::Deleted) {
+                facts.always.push(path.to_string());
+            }
         }
         let Ok(path) = entry.path() else {
             // A name that is not text: its file is named as unread, the others keep their rows.
@@ -1385,7 +1623,7 @@ fn collect_changes(
         row += 1;
         !gone[row - 1]
     });
-    Ok(changes)
+    Ok(Some(changes))
 }
 
 /// Git's answer for each tracked file whose stat data no longer fits its index entry (`native_stale`): a file of another
@@ -1739,7 +1977,7 @@ pub(crate) const NOT_TEXT: &str = "its name is not valid text";
 
 /// What single index entries ask of the status: files it leaves out (with the reason), and files whose working copy Git
 /// does not look at. Any other entry of the index is read as it is.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct IndexExceptions {
     /// Left out of the changes and named in `RepositoryStatus::unread`.
     unread: Vec<UnreadPath>,
@@ -1986,14 +2224,14 @@ fn commit_texts_shown(commit: &git2::Commit) -> Option<(String, String)> {
 pub(crate) fn walk_order(
     repo: &Repository,
     first: Oid,
-    within: Option<&HashSet<Oid>>,
+    within: Option<&dyn Within>,
     skip: usize,
     wanted: usize,
     keep: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<Vec<Oid>> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
-    if within.is_some_and(|set| !set.contains(&first)) {
+    if within.is_some_and(|set| !set.has(&first)) {
         return Some(Vec::new());
     }
     // Newest committer date first; among equal dates the one queued first.
@@ -2020,7 +2258,7 @@ pub(crate) fn walk_order(
             matched += 1;
         }
         for parent in current.parents() {
-            if within.is_some_and(|set| !set.contains(&parent.id())) {
+            if within.is_some_and(|set| !set.has(&parent.id())) {
                 continue;
             }
             if seen.insert(parent.id()) {
@@ -2051,16 +2289,15 @@ pub(crate) fn commit_record(repo: &Repository, id: Oid, zulu: Option<bool>) -> O
     })
 }
 
-/// A handle for reading commits, or None where Git could answer differently (a replaced or grafted commit,
-/// `log.showSignature`). A shallow repository's history ends at its boundary, as Git's does.
+/// A handle for reading commits, or None where Git could answer differently (a replaced or grafted commit;
+/// `log.showSignature` does not matter: the reads never ask for signatures). A shallow repository's history ends at its boundary, as Git's does.
 pub(crate) fn commit_reader<'a>(git: &'a Git, location: &RepositoryLocation) -> Option<(Lease<'a>, Option<bool>)> {
     git.standard_attribute_files()?;
     let zulu = date_zulu(git)?;
     let lease = git.engine().open(git, &object_directory(location), location)?;
     {
         let repo = lease.repository();
-        if !can_read_objects(repo, location, true) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false)
-        {
+        if !can_read_objects(repo, location, true) {
             return None;
         }
     }
@@ -2089,6 +2326,37 @@ pub(crate) enum RangeExclude<'a> {
     Remotes,
 }
 
+/// A set of commits that `walk_order` can be limited to.
+pub(crate) trait Within {
+    fn has(&self, id: &Oid) -> bool;
+    fn size(&self) -> usize;
+}
+
+impl Within for HashSet<Oid> {
+    fn has(&self, id: &Oid) -> bool {
+        self.contains(id)
+    }
+    fn size(&self) -> usize {
+        self.len()
+    }
+}
+
+/// The commits that every remote-tracking branch leads to (what `--remotes` names), as `git rev-list` takes them.
+fn remote_tips(repo: &Repository) -> Option<Vec<Oid>> {
+    let mut tips = Vec::new();
+    for reference in repo.references_glob("refs/remotes/*").ok()? {
+        // Git's `--remotes` skips a reference that does not lead to an object: a symbolic `origin/HEAD` whose
+        // branch is gone, a reference to a missing object.
+        let Ok(resolved) = reference.ok()?.resolve() else { continue };
+        let Some(target) = resolved.target() else { continue };
+        if repo.find_object(target, None).is_err() {
+            continue;
+        }
+        tips.push(resolved.peel_to_commit().ok()?.id());
+    }
+    Some(tips)
+}
+
 /// The commits of `include` that the excluded side does not contain, as `git rev-list` sees them.
 pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude) -> Option<HashSet<Oid>> {
     let mut walk = repo.revwalk().ok()?;
@@ -2096,15 +2364,8 @@ pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude)
     match exclude {
         RangeExclude::Commit(id) => walk.hide(Oid::from_str(id).ok()?).ok()?,
         RangeExclude::Remotes => {
-            for reference in repo.references_glob("refs/remotes/*").ok()? {
-                // Git's `--remotes` skips a reference that does not lead to an object: a symbolic `origin/HEAD` whose
-                // branch is gone, a reference to a missing object.
-                let Ok(resolved) = reference.ok()?.resolve() else { continue };
-                let Some(target) = resolved.target() else { continue };
-                if repo.find_object(target, None).is_err() {
-                    continue;
-                }
-                walk.hide(resolved.peel_to_commit().ok()?.id()).ok()?;
+            for tip in remote_tips(repo)? {
+                walk.hide(tip).ok()?;
             }
         }
     }
@@ -2114,6 +2375,151 @@ pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude)
     }
     Some(set)
 }
+
+/// The commit-graph of the repository when Git would use it for these reads and it can be read here: `core.commitGraph`
+/// is not false, the repository is not shallow (Git ignores the graph there), nothing grafts or replaces a commit
+/// (`can_read_objects` has checked), and the names are the length of this build's object ids.
+fn usable_graph(repo: &Repository, location: &RepositoryLocation) -> Option<CommitGraph> {
+    if repo.is_shallow() {
+        return None;
+    }
+    if let Ok(config) = repo.config()
+        && config.get_entry("core.commitgraph").is_ok()
+        && config.get_bool("core.commitgraph") != Ok(true)
+    {
+        return None;
+    }
+    let graph = CommitGraph::open(&location.common_directory.join("objects"))?;
+    (graph.hash_len() == 20).then_some(graph)
+}
+
+/// The commits reached from some starting commits, without the ones in `hidden`: a bit per graph commit, and the
+/// commits the graph does not have (newer than it) by name.
+struct Reached {
+    bits: Vec<u64>,
+    extra: HashSet<Oid>,
+    count: usize,
+}
+
+impl Reached {
+    fn new(graph: &CommitGraph) -> Reached {
+        Reached { bits: vec![0; (graph.len() as usize).div_ceil(64)], extra: HashSet::new(), count: 0 }
+    }
+    fn has_position(&self, position: u32) -> bool {
+        self.bits[position as usize / 64] >> (position % 64) & 1 == 1
+    }
+    fn mark_position(&mut self, position: u32) -> bool {
+        let word = &mut self.bits[position as usize / 64];
+        let mask = 1u64 << (position % 64);
+        let fresh = *word & mask == 0;
+        *word |= mask;
+        fresh
+    }
+}
+
+enum Node {
+    Position(u32),
+    Name(Oid),
+}
+
+fn node_of(graph: &CommitGraph, id: Oid) -> Node {
+    match graph.find(id.as_bytes()) {
+        Some(position) => Node::Position(position),
+        None => Node::Name(id),
+    }
+}
+
+/// Every commit reachable from `starts` that is not in `hidden` (a commit in `hidden` is not entered, so neither are
+/// its ancestors: `hidden` holds whole ancestries). None where the graph or an object cannot be read.
+fn reach(graph: &CommitGraph, repo: &Repository, starts: &[Oid], hidden: Option<&Reached>) -> Option<Reached> {
+    let mut reached = Reached::new(graph);
+    let mut stack: Vec<Node> = Vec::new();
+    let mut parents: Vec<u32> = Vec::new();
+    let push = |reached: &mut Reached, stack: &mut Vec<Node>, node: Node| match node {
+        Node::Position(position) => {
+            if hidden.is_some_and(|h| h.has_position(position)) || !reached.mark_position(position) {
+                return;
+            }
+            reached.count += 1;
+            stack.push(Node::Position(position));
+        }
+        Node::Name(id) => {
+            if hidden.is_some_and(|h| h.extra.contains(&id)) || !reached.extra.insert(id) {
+                return;
+            }
+            reached.count += 1;
+            stack.push(Node::Name(id));
+        }
+    };
+    for start in starts {
+        push(&mut reached, &mut stack, node_of(graph, *start));
+    }
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Position(position) => {
+                graph.parents(position, &mut parents)?;
+                for parent in &parents {
+                    push(&mut reached, &mut stack, Node::Position(*parent));
+                }
+            }
+            Node::Name(id) => {
+                let commit = repo.find_commit(id).ok()?;
+                for parent in commit.parent_ids() {
+                    push(&mut reached, &mut stack, node_of(graph, parent));
+                }
+            }
+        }
+    }
+    Some(reached)
+}
+
+/// A range made through the commit-graph: the commits are bits, so a million of them take 125 KB.
+struct GraphRange {
+    graph: CommitGraph,
+    reached: Reached,
+}
+
+impl Within for GraphRange {
+    fn has(&self, id: &Oid) -> bool {
+        match self.graph.find(id.as_bytes()) {
+            Some(position) => self.reached.has_position(position),
+            None => self.reached.extra.contains(id),
+        }
+    }
+    fn size(&self) -> usize {
+        self.reached.count
+    }
+}
+
+/// `range_set` for a read that may use the commit-graph: the set of commits of `include` that `exclude` does not contain,
+/// through the graph where it can be used, else by walking objects.
+pub(crate) fn range_within(
+    repo: &Repository,
+    location: &RepositoryLocation,
+    include: Oid,
+    exclude: &RangeExclude,
+) -> Option<Box<dyn Within>> {
+    if let Some(graph) = usable_graph(repo, location) {
+        let hidden_tips: Option<Vec<Oid>> = match exclude {
+            RangeExclude::Commit(id) => Oid::from_str(id).ok().map(|id| vec![id]),
+            RangeExclude::Remotes => remote_tips(repo),
+        };
+        if let Some(tips) = hidden_tips
+            && let Some(hidden) = reach(&graph, repo, &tips, None)
+            && let Some(reached) = reach(&graph, repo, &[include], Some(&hidden))
+        {
+            drop(hidden);
+            crate::commit_graph::USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(Box::new(GraphRange { graph, reached }));
+        }
+        // The graph was not good for this read: the objects are walked.
+    }
+    Some(Box::new(range_set(repo, include, exclude)?))
+}
+
+/// A range this large was walked through a large part of the history, which leaves megabytes of cache and mapped packs in the
+/// handle: it is not pooled again.
+const DISCARD_RANGE_AT: usize = 20_000;
 
 /// A range for the sync card: the first `limit` commits in log order, and the exact number of commits.
 pub(crate) fn try_read_range(
@@ -2127,11 +2533,15 @@ pub(crate) fn try_read_range(
     let repo = lease.repository();
     let first = Oid::from_str(include).ok()?;
     repo.find_commit(first).ok()?;
-    let set = range_set(repo, first, &exclude)?;
-    let ids = walk_order(repo, first, Some(&set), 0, limit + 1, None)?;
+    let set = range_within(repo, location, first, &exclude)?;
+    let ids = walk_order(repo, first, Some(&*set), 0, limit + 1, None)?;
     let commits: Vec<Commit> =
         ids.into_iter().take(limit).map(|id| commit_record(repo, id, zulu)).collect::<Option<_>>()?;
-    Some((commits, set.len()))
+    let total = set.size();
+    if total >= DISCARD_RANGE_AT {
+        lease.discard();
+    }
+    Some((commits, total))
 }
 
 /// `git rev-list --max-count=<limit + 1> <upstream>..<head>`: the IDs, newest first.
@@ -2150,8 +2560,13 @@ pub(crate) fn try_range_ids(
     }
     let first = Oid::from_str(head).ok()?;
     repo.find_commit(first).ok()?;
-    let set = range_set(repo, first, &RangeExclude::Commit(upstream))?;
-    Some(walk_order(repo, first, Some(&set), 0, limit + 1, None)?.into_iter().map(|id| id.to_string()).collect())
+    let set = range_within(repo, location, first, &RangeExclude::Commit(upstream))?;
+    let ids: Vec<String> =
+        walk_order(repo, first, Some(&*set), 0, limit + 1, None)?.into_iter().map(|id| id.to_string()).collect();
+    if set.size() >= DISCARD_RANGE_AT {
+        lease.discard();
+    }
+    Some(ids)
 }
 
 /// `git log --max-count=1 <tip> [--not --remotes]`: Some(None) when no commit qualifies.
@@ -2165,12 +2580,16 @@ pub(crate) fn try_pending_tip(
     let repo = lease.repository();
     let first = Oid::from_str(tip).ok()?;
     repo.find_commit(first).ok()?;
-    let set = if local_only { Some(range_set(repo, first, &RangeExclude::Remotes)?) } else { None };
-    let ids = walk_order(repo, first, set.as_ref(), 0, 1, None)?;
-    match ids.first() {
-        Some(id) => Some(Some(commit_record(repo, *id, zulu)?)),
-        None => Some(None),
+    let set = if local_only { Some(range_within(repo, location, first, &RangeExclude::Remotes)?) } else { None };
+    let ids = walk_order(repo, first, set.as_deref(), 0, 1, None)?;
+    let answer = match ids.first() {
+        Some(id) => Some(commit_record(repo, *id, zulu)?),
+        None => None,
+    };
+    if set.as_ref().is_some_and(|set| set.size() >= DISCARD_RANGE_AT) {
+        lease.discard();
     }
+    Some(answer)
 }
 
 /// `git rev-list --count <tip>`.
@@ -2183,12 +2602,22 @@ pub(crate) fn try_count_commits(git: &Git, location: &RepositoryLocation, tip: &
     }
     let first = Oid::from_str(tip).ok()?;
     repo.find_commit(first).ok()?;
+    // Through the commit-graph the count needs no commit object and a bit per commit.
+    if let Some(graph) = usable_graph(repo, location)
+        && let Some(reached) = reach(&graph, repo, &[first], None)
+    {
+        crate::commit_graph::USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(reached.count as u64);
+    }
     let mut walk = repo.revwalk().ok()?;
     walk.push(first).ok()?;
     let mut count = 0u64;
     for id in walk {
         id.ok()?;
         count += 1;
+    }
+    if count >= DISCARD_RANGE_AT as u64 {
+        lease.discard();
     }
     Some(count)
 }
@@ -2203,7 +2632,7 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     let zulu = date_zulu(git)?;
     let lease = git.engine().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
-    if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
+    if !can_read_commit_objects(repo, location) {
         return None;
     }
     let commit = repo.revparse_single(&format!("{search}^{{commit}}")).ok()?.peel_to_commit().ok()?;
@@ -2363,7 +2792,6 @@ pub(crate) fn try_list_commit_files(
     let Ok(mut submodule_rules) = config.entries(Some("^submodule\\..*\\.ignore$")) else { return declined };
     if !can_read_objects(repo, location, true)
         || config_has(&config, "diff.orderFile")
-        || config.get_bool("diff.relative").unwrap_or(false)
         || config_has(&config, "diff.ignoreSubmodules")
         || submodule_rules.next().is_some()
     {

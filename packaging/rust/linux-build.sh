@@ -25,5 +25,7 @@ CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=/src=/_$(printf '\037')--remap-path
 export CARGO_ENCODED_RUSTFLAGS
 # The same for the C code of the -sys crates (libgit2, tree-sitter), which the cc crate compiles with CFLAGS.
 export CFLAGS="-ffile-prefix-map=/src=/_ -ffile-prefix-map=/root/.cargo=/cargo"
+# The shipped build must not start Git (sgd_core's command-git feature is for tests only).
+bash tools/nogit/check-command-git-off.sh
 cargo build --profile dist --locked -p sgd_app
 ls -l target/dist/simple-git-desktop

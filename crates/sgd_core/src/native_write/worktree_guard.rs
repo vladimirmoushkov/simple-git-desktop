@@ -38,8 +38,8 @@ use super::guards::{self, FilterCheck, IndexView};
 use super::index_txn::Settings;
 use super::path_rules::{self, System};
 use super::worktree_writer::{
-    self as writer, GITLINK, Job, Kind, Prepared, SYMLINK, Seen, Token, can_replace, parallel, parallel_with, print_of,
-    see,
+    self as writer, GITLINK, Job, Kind, Looked, Prepared, Replace, SYMLINK, Seen, Token, can_replace, look_once,
+    parallel, parallel_with, print_of, see,
 };
 use crate::Git;
 use crate::model::RepositoryLocation;
@@ -249,8 +249,8 @@ enum Part {
 enum Look {
     /// Nothing there (or nothing below a part that is missing).
     Missing,
-    /// There, with exactly this spelling.
-    Exact(Seen),
+    /// There, with exactly this spelling: what one open found (the stat check and the replace check use it too).
+    Exact(Looked),
     /// Something answers to the name, but no entry of the listing has this spelling.
     OtherSpelling,
     /// The same, and the entry differs only in ASCII capitals: this is the name the disk has (relative path).
@@ -321,7 +321,8 @@ impl<'a> Disk<'a> {
         if text.is_empty() { ".".to_string() } else { text }
     }
 
-    fn look(&mut self, relative: &str) -> Look {
+    /// `replacing`: the change removes or replaces a file there, so the look's open also asks whether it can be deleted.
+    fn look(&mut self, relative: &str, replacing: bool) -> Look {
         let parts: Vec<&str> = relative.split('/').collect();
         let mut current = self.workdir.to_path_buf();
         for (at, part) in parts.iter().enumerate() {
@@ -362,12 +363,12 @@ impl<'a> Disk<'a> {
                 };
             }
             if last {
-                let seen = see(&next);
-                return match seen.kind {
+                let looked = look_once(&next, replacing);
+                return match looked.seen.kind {
                     Kind::Missing => Look::Missing,
                     // a name in the listing that cannot be looked at is not "not there"
                     Kind::Unreadable => Look::Unreadable(self.relative(&next)),
-                    _ => Look::Exact(seen),
+                    _ => Look::Exact(looked),
                 };
             }
             let known = match self.parts.get(&next) {
@@ -495,7 +496,8 @@ fn prelook<'a, S>(
             stale,
         },
         |disk, &position| {
-            let look = disk.look(&changes[position].path);
+            let change = &changes[position];
+            let look = disk.look(&change.path, replacing(change));
             (position, look, disk.recorded.take())
         },
         &|| {},
@@ -507,6 +509,11 @@ fn prelook<'a, S>(
         out[position] = Some((look, recorded));
     }
     out
+}
+
+/// Whether `change` removes or replaces a file (not a submodule's folder): its look also asks whether it can be deleted.
+fn replacing(change: &Change) -> bool {
+    change.old.is_some_and(|(_, mode)| mode != GITLINK)
 }
 
 /// The spelling the disk has for `relative`: each part as the listing of its folder gives it (equal, or equal but for
@@ -651,7 +658,16 @@ enum Stat {
     Changed,
 }
 
-fn stat_check(path: &Path, entry: &Entry, seen: &Seen, filemode: bool, symlinks: bool, index_time: i64) -> Stat {
+/// `looked`: the metadata the proof's look was made from (one open answers both); without it the path is looked at.
+fn stat_check(
+    path: &Path,
+    looked: Option<&std::fs::Metadata>,
+    entry: &Entry,
+    seen: &Seen,
+    filemode: bool,
+    symlinks: bool,
+    index_time: i64,
+) -> Stat {
     let want_link = entry.mode == SYMLINK;
     let kind_ok = match seen.kind {
         Kind::File => !want_link || !symlinks,
@@ -661,7 +677,17 @@ fn stat_check(path: &Path, entry: &Entry, seen: &Seen, filemode: bool, symlinks:
     if !kind_ok {
         return Stat::Changed;
     }
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return Stat::Differs };
+    let fresh;
+    let meta = match looked {
+        Some(meta) => meta,
+        None => match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                fresh = meta;
+                &fresh
+            }
+            Err(_) => return Stat::Differs,
+        },
+    };
     #[cfg(unix)]
     if filemode && entry.mode & 0o170000 == 0o100000 && seen.kind == Kind::File {
         use std::os::unix::fs::PermissionsExt;
@@ -670,7 +696,7 @@ fn stat_check(path: &Path, entry: &Entry, seen: &Seen, filemode: bool, symlinks:
         }
     }
     let _ = filemode;
-    let now = writer::stat_of(&meta);
+    let now = writer::stat_of(meta);
     let nsec_equal = entry.mtime.1 == 0 || now.mtime.1 == 0 || entry.mtime.1 == now.mtime.1;
     let ino_equal = entry.ino == 0 || now.ino == 0 || entry.ino == now.ino;
     if now.size == entry.size && now.mtime.0 == entry.mtime.0 && nsec_equal && now.ctime.0 == entry.ctime.0 && ino_equal
@@ -894,6 +920,8 @@ pub(crate) fn prove_move_with(
     let folders_arriving = folders(false);
 
     let mut jobs: Vec<Job> = Vec::new();
+    // what the look's one open found beyond the `Seen`: the metadata for the stat check and the replace answer, by path
+    let mut looked_at: HashMap<&str, (Option<std::fs::Metadata>, Replace)> = HashMap::new();
     // jobs whose old file is on the disk and must be shown unchanged: index into `jobs`
     let mut to_check: Vec<usize> = Vec::new();
     // jobs whose target path has something on the disk that only an earlier attempt can explain
@@ -969,11 +997,16 @@ pub(crate) fn prove_move_with(
                 }
                 look
             }
-            None => disk.look(path),
+            None => disk.look(path, replacing(change)),
         };
         let seen = match looked {
             Look::Missing => None,
-            Look::Exact(seen) => Some(seen),
+            Look::Exact(Looked { seen, meta, replace }) => {
+                if replacing(change) {
+                    looked_at.insert(path, (meta, replace));
+                }
+                Some(seen)
+            }
             Look::OtherSpelling => {
                 found.spelling.push(path.to_string());
                 continue;
@@ -1266,6 +1299,7 @@ pub(crate) fn prove_move_with(
     let stats = parallel(&candidates, &stop, |(at, entry)| {
         let checked = stat_check(
             &workdir.join(&jobs[*at].path),
+            looked_at.get(jobs[*at].path.as_str()).and_then(|(meta, _)| meta.as_ref()),
             entry,
             &jobs[*at].seen,
             settings.filemode,
@@ -1393,7 +1427,13 @@ pub(crate) fn prove_move_with(
         .iter()
         .filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link) && !job.already && job.old.is_some())
         .collect();
-    let answers = parallel(&replaceable, &stop, |job| can_replace(&workdir.join(&job.path)));
+    // the look's open answered it for most files (delete access given, or refused for sharing); the others are asked now
+    let answers =
+        parallel(&replaceable, &stop, |job| match looked_at.get(job.path.as_str()).map(|(_, replace)| *replace) {
+            Some(Replace::Can) => Ok(()),
+            Some(Replace::Held) => Err(writer::HELD_OPEN.to_string()),
+            Some(Replace::Ask) | None => can_replace(&workdir.join(&job.path)),
+        });
     let mut held: Vec<String> = Vec::new();
     let mut blocked: Vec<String> = Vec::new();
     for (job, answer) in replaceable.iter().zip(answers) {

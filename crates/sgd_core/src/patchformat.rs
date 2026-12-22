@@ -3,7 +3,7 @@
 //! libgit2's xdiff produces the same hunks as Git's. Git and libgit2 differ in two places that this module
 //! reproduces from Git's source: the "index" line abbreviations (diff.c, object-name.c) and the hunk header function
 //! context (xemit.c: the line is cut to 80 bytes first, then trailing white space is removed; libgit2 trims first).
-//! Paths that Git would quote are left to Git.
+//! Paths that Git writes in quotes are quoted here the same way (`quote_c_style`).
 
 use crate::process::{Decline, full_path};
 use std::collections::HashMap;
@@ -16,6 +16,34 @@ const FUNCTION_LINE_BYTES: usize = 80;
 /// C#: `GitPatchFormat.NeedsQuoting`.
 pub(crate) fn needs_quoting(path: &str) -> bool {
     path.chars().any(|c| (c as u32) < 0x20 || c == '"' || c == '\\' || c == '\u{7f}')
+}
+
+/// `quote_c_style` of Git with `core.quotepath=false` (which the app's Git always runs with): a name with a control character, a
+/// quote mark, a backslash or DEL is written in double quotes with C escapes (`\t`, `\n`, `\"`, `\\`, three-digit octal for the
+/// other control characters); letters outside ASCII are written as they are. Any other name is returned unchanged.
+pub(crate) fn quote_c_style(name: &str) -> String {
+    if !needs_quoting(name) {
+        return name.to_string();
+    }
+    let mut text = String::with_capacity(name.len() + 2);
+    text.push('"');
+    for c in name.chars() {
+        match c {
+            '\u{7}' => text.push_str("\\a"),
+            '\u{8}' => text.push_str("\\b"),
+            '\t' => text.push_str("\\t"),
+            '\n' => text.push_str("\\n"),
+            '\u{b}' => text.push_str("\\v"),
+            '\u{c}' => text.push_str("\\f"),
+            '\r' => text.push_str("\\r"),
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => text.push_str(&format!("\\{:03o}", c as u32)),
+            c => text.push(c),
+        }
+    }
+    text.push('"');
+    text
 }
 
 /// What follows the extended header lines of a file pair.
@@ -51,7 +79,11 @@ pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
     let from_path = pair.rename.map_or(path, |(from, _)| from);
     let tab = if path.contains(' ') { "\t" } else { "" };
     let from_tab = if from_path.contains(' ') { "\t" } else { "" };
-    let mut text = format!("diff --git a/{from_path} b/{path}\n");
+    let mut text = format!(
+        "diff --git {} {}\n",
+        quote_c_style(&format!("a/{from_path}")),
+        quote_c_style(&format!("b/{path}"))
+    );
     match (pair.old_mode, pair.new_mode) {
         (None, Some(mode)) => text.push_str(&format!("new file mode {mode:06o}\n")),
         (Some(mode), None) => text.push_str(&format!("deleted file mode {mode:06o}\n")),
@@ -59,7 +91,11 @@ pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
         _ => {}
     }
     if let Some((from, percent)) = pair.rename {
-        text.push_str(&format!("similarity index {percent}%\nrename from {from}\nrename to {path}\n"));
+        text.push_str(&format!(
+            "similarity index {percent}%\nrename from {}\nrename to {}\n",
+            quote_c_style(from),
+            quote_c_style(path)
+        ));
     }
     if !pair.same_object {
         let mode = match (pair.old_mode, pair.new_mode) {
@@ -68,8 +104,8 @@ pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
         };
         text.push_str(&format!("index {}..{}{mode}\n", pair.old_abbreviation, pair.new_abbreviation));
     }
-    let from = if pair.old_mode.is_some() { format!("a/{from_path}") } else { "/dev/null".to_string() };
-    let to = if pair.new_mode.is_some() { format!("b/{path}") } else { "/dev/null".to_string() };
+    let from = if pair.old_mode.is_some() { quote_c_style(&format!("a/{from_path}")) } else { "/dev/null".to_string() };
+    let to = if pair.new_mode.is_some() { quote_c_style(&format!("b/{path}")) } else { "/dev/null".to_string() };
     match pair.body {
         Body::Hunks => {
             let from_tab = if pair.old_mode.is_some() { from_tab } else { "" };

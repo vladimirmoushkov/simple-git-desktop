@@ -108,6 +108,8 @@ unicode-segmentation = "1"
 test-support = []
 
 [dev-dependencies]
+# The tests compare the built-in engine with a command Git (see sgd_core's `command-git`).
+sgd_core = { workspace = true, features = ["command-git"] }
 tempfile.workspace = true
 # The integration tests use the fake system probe.
 sgd_workspace = { workspace = true, features = ["test-support"] }

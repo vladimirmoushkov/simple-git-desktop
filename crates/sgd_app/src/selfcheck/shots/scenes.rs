@@ -15,6 +15,8 @@ pub enum FixtureKind {
     Orchard,
     /// The Changes fixture with enough branches for the drop-down lists' filter field.
     Branches,
+    /// The Changes fixture with Git's own file monitor and untracked-files cache on, as an earlier version left them.
+    GitSpeedUps,
 }
 
 pub fn make_fixture(kind: FixtureKind) -> Fixture {
@@ -29,6 +31,13 @@ pub fn make_fixture(kind: FixtureKind) -> Fixture {
             run(dir, &["remote", "add", "origin", "."]);
             run(dir, &["update-ref", "refs/remotes/origin/main", "HEAD^"]);
             run(dir, &["branch", "--set-upstream-to=origin/main", "main"]);
+            fixture
+        }
+        FixtureKind::GitSpeedUps => {
+            let fixture = fixture::changes("shots-git-speed-ups", false, false);
+            use crate::views::test_support::common::run;
+            run(&fixture.checkout, &["config", "core.fsmonitor", "true"]);
+            run(&fixture.checkout, &["config", "core.untrackedCache", "true"]);
             fixture
         }
         FixtureKind::Branches => {
@@ -359,6 +368,13 @@ pub fn of_area(area: &str) -> Vec<Scene> {
         "speedup" => vec![
             scene("notice-two", vec![Step::Status("notice-two"), Step::Shot("")]),
             scene("notice", vec![Step::Status("notice"), Step::Shot("")]),
+            // The built-in engine's Repository settings: "Refresh from file changes" and Git's own speed-ups with
+            // Turn off.
+            Scene {
+                name: "repository-settings",
+                fixture: Some(FixtureKind::GitSpeedUps),
+                steps: vec![Step::Command(repo::REPOSITORY_SETTINGS), Step::Wait(300), Step::Shot("")],
+            },
         ],
         _ => Vec::new(),
     }

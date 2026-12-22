@@ -443,6 +443,16 @@ fn merge_branch_run(
     // ORIG_HEAD is there before anything else is checked, and stays when the merge is refused
     *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
     write_state_file(repo.path(), "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
+    // Git asks for the committer's identity (strictly) before it merges anything ("We are going to make a new commit"), so a
+    // missing identity or a date this engine cannot read stops the merge here, with the files and the index untouched (ORIG_HEAD
+    // stays, as Git leaves it; a decline by name puts it back, see `merge_branch`). Both signatures are made now, date included.
+    let (committer, author) = {
+        let config = repo.config()?;
+        let committer =
+            identity::signature(git, Role::Committer, &identity::resolve(git, &config, None, Role::Committer)?)?;
+        let author = identity::signature(git, Role::Author, &identity::resolve(git, &config, None, Role::Author)?)?;
+        (committer, author)
+    };
     // a true merge needs the index to be HEAD's (Git: "Your local changes ... would be overwritten by merge")
     let staged = staged_paths(&repo, head_tree)?;
     if !staged.is_empty() {
@@ -537,6 +547,7 @@ fn merge_branch_run(
         &message,
         worked.tree,
         &who,
+        (&author, &committer),
         cancel,
     )
 }
@@ -614,7 +625,7 @@ pub(super) fn move_branch(
 /// The merge commit of a clean merge: hooks, the message, the commit and the branch.
 #[allow(clippy::too_many_arguments)]
 fn finish_merge(
-    git: &Git,
+    _git: &Git,
     _location: &RepositoryLocation,
     repo: &Repository,
     hooks: &mut HookSet,
@@ -625,14 +636,10 @@ fn finish_merge(
     message: &str,
     tree_id: Oid,
     who: &Ident,
+    (author, committer): (&git2::Signature<'_>, &git2::Signature<'_>),
     cancel: &Cancel,
 ) -> Result<()> {
     let git_dir = repo.path().to_path_buf();
-    let config = repo.config()?;
-    let committer =
-        identity::signature(git, Role::Committer, &identity::resolve(git, &config, None, Role::Committer)?)?;
-    let author = identity::signature(git, Role::Author, &identity::resolve(git, &config, None, Role::Author)?)?;
-    drop(config);
     let drop_state = |git_dir: &std::path::Path| clear_merge_files(git_dir);
     let environment = super::commit::commit_environment(repo);
     let shown = git_path(repo, "MERGE_MSG");
@@ -697,7 +704,7 @@ fn finish_merge(
         repo.find_commit(theirs).map_err(|e| super::fatal(&e))?,
     ];
     let new_id = repo
-        .commit(None, &author, &committer, &text, &tree, &[&parents[0], &parents[1]])
+        .commit(None, author, committer, &text, &tree, &[&parents[0], &parents[1]])
         .map_err(|e| super::fatal(&e))?;
     let reflog = format!("merge {their_ref}: Merge made by the 'ort' strategy.");
     let moved = move_branch(repo, branch, head_id, new_id, who, &reflog);

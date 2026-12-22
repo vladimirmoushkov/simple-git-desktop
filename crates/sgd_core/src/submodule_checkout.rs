@@ -69,8 +69,8 @@ fn changes_between(repo: &Repository, from: Option<Oid>, to: Oid) -> Result<Vec<
 }
 
 /// The files of the commit HEAD names, into the working folder of `location` that is empty, whose repository has no
-/// index: Git's initial checkout. `written` receives every path the move can create, before the first is written, so that
-/// the caller can take them back if a later step fails.
+/// index: Git's initial checkout. `written` receives every path the move can create once the proof has passed and before the first is
+/// written (a refusal before that records nothing), so that the caller can take them back if a later step fails.
 pub(crate) fn write_new_files(
     git: &Git,
     location: &RepositoryLocation,
@@ -83,6 +83,18 @@ pub(crate) fn write_new_files(
     guards::refuse_sparse_checkout(&repo, OP)?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
     let changes = changes_between(&repo, None, commit)?;
+    let request = MoveRequest { git, location, operation: OP, wording: CHECKOUT, changes: &changes };
+    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)?;
+    cancel.check()?;
+    let mut txn = IndexTxn::begin(&native_write::resolved_folder(&workdir), OP)?;
+    let token = if first.still_valid(&txn.index) {
+        first
+    } else {
+        worktree_guard::prove_move(&request, &txn.repo, &txn.index)?
+    };
+    // Recorded only now, after the proof: a path the proof refused (a file another program made in the folder while the clone
+    // ran) was never this call's, and the take-back must not remove it. Before the proof the plan was recorded, and a refusal
+    // took back files the engine had not written (G3 H2).
     for change in &changes {
         if let Some((_, mode)) = change.new {
             let path = workdir.join(&change.path);
@@ -93,15 +105,6 @@ pub(crate) fn write_new_files(
             }
         }
     }
-    let request = MoveRequest { git, location, operation: OP, wording: CHECKOUT, changes: &changes };
-    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)?;
-    cancel.check()?;
-    let mut txn = IndexTxn::begin(&native_write::resolved_folder(&workdir), OP)?;
-    let token = if first.still_valid(&txn.index) {
-        first
-    } else {
-        worktree_guard::prove_move(&request, &txn.repo, &txn.index)?
-    };
     let git_dir = repo.path().to_path_buf();
     let applied = worktree_writer::apply(token, &mut txn.index).map_err(|stopped| {
         if stopped.changed {

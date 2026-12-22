@@ -336,7 +336,8 @@ fn a_merge_setting_without_a_value_stops_the_fetch_like_git() {
 fn follow_remote_head_warn_and_the_fetch_wide_setting_are_git_s() {
     // (remote setting, fetch-wide setting, advice.fetchRemoteHEADWarn, where origin/HEAD points before: None = missing,
     // Some("feature") a branch, Some("#") a detached id)
-    let cases: [(Option<&str>, Option<&str>, Option<&str>, Option<&str>); 13] = [
+    type Case = (Option<&'static str>, Option<&'static str>, Option<&'static str>, Option<&'static str>);
+    let cases: [Case; 13] = [
         (Some("warn"), None, None, Some("feature")),
         (Some("warn"), None, Some("false"), Some("feature")),
         (Some("warn"), None, None, Some("main")),

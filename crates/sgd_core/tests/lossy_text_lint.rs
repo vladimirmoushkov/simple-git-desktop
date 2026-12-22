@@ -554,13 +554,6 @@ const SETTINGS: &[Place] = &[
         3,
         "open LOW, submodule: an address that is not text counts as none, and an undo takes it away",
     ),
-    ("submodule_native.rs", "default_remote_of", 1, "open MEDIUM, submodule: origin is used instead of the remote"),
-    (
-        "submodule_native.rs",
-        "init_one",
-        2,
-        "open HIGH, submodule: with `update = none` the person's address is overwritten (it is not looked at first)",
-    ),
     (
         "submodule_native.rs",
         "is_active",

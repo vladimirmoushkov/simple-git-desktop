@@ -17,7 +17,9 @@ use common::Sandbox;
 use sgd_core::{Cancel, Git, network_refused};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -575,6 +577,7 @@ fn every_operation_refuses_an_unusable_proxy() {
     }
 }
 
+#[cfg(unix)]
 const CHILD: &str = "SGD_PROXY_CHILD";
 
 /// What only the process or the person's own configuration can hold: a variable and a global setting that are not UTF-8,

@@ -11,6 +11,7 @@ use crate::model::*;
 use crate::native::{
     RangeExclude, can_read_objects, charset_of, commit_record, date_zulu, decode_text, object_directory, walk_order,
 };
+use crate::object_id::Format;
 use crate::process::{Decline, OrDecline};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -35,6 +36,10 @@ fn commit_handle<'a>(
     Ok((lease, zulu))
 }
 
+fn format_of(repo: &Repository) -> Result<Format, Decline> {
+    Format::of(repo).or_decline("the format of the object ids is not known")
+}
+
 /// The full messages of `commits` as `git log --no-walk=unsorted --format=%B` prints them, trailing line breaks
 /// trimmed; None for an ID that is not a commit.
 pub(crate) fn read_messages(
@@ -44,9 +49,10 @@ pub(crate) fn read_messages(
 ) -> Result<Vec<Option<String>>, Decline> {
     let (lease, _) = commit_handle(git, location)?;
     let repo = lease.repository();
+    let ids = format_of(repo)?;
     let mut found = Vec::with_capacity(commits.len());
     for id in commits {
-        let Some(commit) = Oid::from_str(id).ok().and_then(|id| repo.find_commit(id).ok()) else {
+        let Some(commit) = ids.parse(id).ok().and_then(|id| repo.find_commit(id).ok()) else {
             found.push(None);
             continue;
         };
@@ -84,7 +90,7 @@ pub(crate) fn cherry_pick_commits(
     let mut applied = Vec::new();
     if let Some(original) = original {
         let head = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
-        let hidden = Oid::from_str(original).ok().filter(|id| repo.find_commit(*id).is_ok());
+        let hidden = format_of(repo)?.parse(original).ok().filter(|id| repo.find_commit(*id).is_ok());
         if let (Some(head), Some(_)) = (head, hidden) {
             let ids = crate::native::range_walk(repo, head.id(), RangeExclude::Commit(original), usize::MAX)
                 .or_decline("the commits of the sequence could not be listed")?;
@@ -166,7 +172,8 @@ pub(crate) fn missing_commits(
 ) -> Result<(HashSet<String>, bool), Decline> {
     let (lease, _) = commit_handle(git, location)?;
     let repo = lease.repository();
-    let tip_id = Oid::from_str(tip).ok().filter(|id| repo.find_commit(*id).is_ok());
+    let ids = format_of(repo)?;
+    let tip_id = ids.parse(tip).ok().filter(|id| repo.find_commit(*id).is_ok());
     let Some(tip_id) = tip_id else { return Err(Decline::new("the tip is not a commit this read can find")) };
     let stop = |cancel: &Cancel| -> Result<(), Decline> {
         if cancel.is_cancelled() { Err(Decline::new("cancelled")) } else { Ok(()) }
@@ -183,7 +190,7 @@ pub(crate) fn missing_commits(
         }
         return Ok((missing, true));
     };
-    let head_id = Oid::from_str(head).ok().filter(|id| repo.find_commit(*id).is_ok());
+    let head_id = ids.parse(head).ok().filter(|id| repo.find_commit(*id).is_ok());
     let Some(head_id) = head_id else { return Err(Decline::new("HEAD is not a commit this read can find")) };
     let right = crate::native::range_walk(repo, tip_id, RangeExclude::Commit(&head_id.to_string()), usize::MAX)
         .or_decline("the commits of the tip could not be listed")?;
@@ -455,8 +462,9 @@ pub(crate) fn divergence(
             "the repository has replace refs or grafts, which libgit2 does not apply as Git does",
         ));
     }
-    let local = Oid::from_str(local).or_decline("a commit ID is not valid")?;
-    let remote = Oid::from_str(remote).or_decline("a commit ID is not valid")?;
+    let ids = format_of(&repo)?;
+    let local = ids.parse(local).or_decline("a commit ID is not valid")?;
+    let remote = ids.parse(remote).or_decline("a commit ID is not valid")?;
     let count = |tip: Oid, hidden: Oid| -> Result<usize, Decline> {
         let mut walk = repo.revwalk().or_decline("the commits could not be walked")?;
         walk.push(tip).or_decline("a commit cannot be found")?;

@@ -39,6 +39,7 @@ use crate::native_write::checkout_guards::Change;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
@@ -288,7 +289,7 @@ fn marker_state(repo: &Repository, index: &git2::Index) -> Option<String> {
         Err(error) if matches!(error.code(), git2::ErrorCode::UnbornBranch) => "unborn".to_string(),
         Err(_) => return None,
     };
-    let entries = entries_hash(index)?;
+    let entries = entries_hash(index, Format::of(repo).ok()?)?;
     // whose registration and folder: a marker copied into another worktree's registration is not trusted there
     let admin = repo.path().file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
     let folder = repo
@@ -299,7 +300,7 @@ fn marker_state(repo: &Repository, index: &git2::Index) -> Option<String> {
 }
 
 /// A hash of what the index means: for each entry its path, stage, mode, id and flags, never stat data or extensions.
-fn entries_hash(index: &git2::Index) -> Option<Oid> {
+fn entries_hash(index: &git2::Index, ids: Format) -> Option<Oid> {
     let mut bytes: Vec<u8> = Vec::new();
     for entry in index.iter() {
         bytes.extend_from_slice(&entry.path);
@@ -311,7 +312,7 @@ fn entries_hash(index: &git2::Index) -> Option<Oid> {
         bytes.extend_from_slice(entry.id.as_bytes());
         bytes.push(b'\n');
     }
-    Oid::hash_object(ObjectType::Blob, &bytes).ok()
+    ids.hash(ObjectType::Blob, &bytes).ok()
 }
 
 /// The marker of a registration whose folder is gone (a removal that stopped after the folder was deleted): the
@@ -327,24 +328,25 @@ fn marker_matches_missing_folder(ctx: &crate::native_worktrees::Context, admin: 
         },
         Err(_) => return false,
     };
-    marker_matches_gone(admin, &head)
+    Format::of(&ctx.repo).is_ok_and(|ids| marker_matches_gone(admin, &head, ids))
 }
 
 /// [`marker_matches_missing_folder`] with HEAD's id already read (the id, or any text of zeros or "unborn" for a branch
-/// that has no commit): what the worktree list calls for each Missing row, on its worker.
-pub(crate) fn marker_matches_gone(admin: &Path, head_id: &str) -> bool {
+/// that has no commit): what the worktree list calls for each Missing row, on its worker. The format is the main
+/// repository's, because the worktree itself is gone.
+pub(crate) fn marker_matches_gone(admin: &Path, head_id: &str, ids: Format) -> bool {
     let Ok(text) = std::fs::read_to_string(admin.join(MARKER)) else { return false };
     let name = admin.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
     let head = if head_id.chars().all(|c| c == '0') { "unborn" } else { head_id };
-    let index = match git2::Index::open(&admin.join("index")) {
+    let index = match ids.open_index(&admin.join("index")) {
         Ok(index) => index,
-        Err(_) if !admin.join("index").exists() => match git2::Index::new() {
+        Err(_) if !admin.join("index").exists() => match ids.new_index() {
             Ok(index) => index,
             Err(_) => return false,
         },
         Err(_) => return false,
     };
-    let Some(entries) = entries_hash(&index) else { return false };
+    let Some(entries) = entries_hash(&index, ids) else { return false };
     let wanted = [format!("registration {name}"), format!("head {head}"), format!("entries {entries}")];
     wanted.iter().all(|line| text.lines().any(|have| have == line))
 }
@@ -353,9 +355,10 @@ pub(crate) fn marker_matches_gone(admin: &Path, head_id: &str) -> bool {
 /// asked, which another program may have changed).
 fn marker_state_of_disk(repo: &Repository) -> Option<String> {
     let path = repo.path().join("index");
-    let index = match git2::Index::open(&path) {
+    let ids = Format::of(repo).ok()?;
+    let index = match ids.open_index(&path) {
         Ok(index) => index,
-        Err(_) if !path.exists() => git2::Index::new().ok()?,
+        Err(_) if !path.exists() => ids.new_index().ok()?,
         Err(_) => return None,
     };
     marker_state(repo, &index)

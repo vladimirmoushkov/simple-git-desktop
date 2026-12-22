@@ -120,16 +120,19 @@ fn plain_config_problem(config: &git2::Config) -> Option<&'static str> {
 
 /// `core.abbrev`: the shortest abbreviation Git prints (the object ids are still lengthened until they are unique).
 /// Ok(None): automatic. Err: a value Git would reject.
-fn abbrev_setting(config: &git2::Config) -> Route<Option<usize>> {
+fn abbrev_setting(config: &git2::Config, ids: Format) -> Route<Option<usize>> {
     let Ok(entry) = config.get_entry("core.abbrev") else { return Ok(None) };
     let value = if entry.has_value() { std::str::from_utf8(entry.value_bytes()).ok() } else { None };
     match value {
         Some(value) if value.eq_ignore_ascii_case("auto") => Ok(None),
-        Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => Ok(Some(40)),
+        Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => {
+            Ok(Some(ids.hex_len()))
+        }
         Some(value) => match config.get_i32("core.abbrev") {
-            Ok(length) if (4..=40).contains(&length) => Ok(Some(length as usize)),
+            Ok(length) if (4..=ids.hex_len() as i32).contains(&length) => Ok(Some(length as usize)),
             _ => unsupported(format!(
-                "core.abbrev has a value ({value}) that is not a number from 4 to 40, \"no\" or \"auto\""
+                "core.abbrev has a value ({value}) that is not a number from 4 to {}, \"no\" or \"auto\"",
+                ids.hex_len()
             )),
         },
         None => unsupported("core.abbrev has no value or a value that is not text"),
@@ -606,6 +609,7 @@ fn request_file_path(path: &str) -> Option<()> {
 struct Prepared<'a> {
     lease: Lease<'a>,
     config: git2::Config,
+    ids: Format,
     abbreviation: (usize, std::sync::Arc<Vec<PathBuf>>),
     index: std::sync::Arc<IndexFile>,
     limit: u64,
@@ -716,7 +720,7 @@ impl Prepared<'_> {
             Working::Missing => Ok(None),
             Working::File { bytes, executable } => {
                 let bytes = self.convert(path, bytes)?;
-                Ok(Some(Side::new(mode_of(executable), hash_blob(&bytes)?, bytes)))
+                Ok(Some(Side::new(mode_of(executable), hash_blob(self.ids, &bytes)?, bytes)))
             }
             Working::Large { prefix, size, modified, executable } => {
                 let action = self.conversion(path)?;
@@ -729,7 +733,9 @@ impl Prepared<'_> {
                         self.limit / 1024
                     ));
                 }
-                let id = Oid::hash_file(git2::ObjectType::Blob, &self.file)
+                let id = self
+                    .ids
+                    .hash_file(git2::ObjectType::Blob, &self.file)
                     .map_err(|error| Stop::Failed(format!("the working file could not be hashed ({error})")))?;
                 let after = std::fs::metadata(&self.file).map_err(|error| io_stop(&self.file, &error))?;
                 if after.len() != size || after.modified().ok() != modified {
@@ -822,7 +828,7 @@ fn prepare<'a>(
     }
     let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory, ids);
     let mut abbreviation = abbreviation?;
-    if let Some(length) = abbrev_setting(&config)? {
+    if let Some(length) = abbrev_setting(&config, ids)? {
         abbreviation.0 = length;
     }
     let big_file_threshold = match config.get_entry("core.bigfilethreshold") {
@@ -846,7 +852,7 @@ fn prepare<'a>(
         worktree.clone(),
         fallback,
     )?);
-    let abbreviation_uncertain = doubling && abbrev_setting(&config)?.is_none();
+    let abbreviation_uncertain = doubling && abbrev_setting(&config, ids)?.is_none();
     // Without a Git program a larger text file has nowhere else to go: it is read and compared here, up to the size from which Git
     // itself prints a file as binary (`core.bigFileThreshold`, 512 MiB by default). With one, the limit is the speed budget.
     let limit =
@@ -854,6 +860,7 @@ fn prepare<'a>(
     Ok(Prepared {
         lease,
         config,
+        ids,
         abbreviation,
         index,
         limit,
@@ -955,8 +962,8 @@ fn working_mode(config: &git2::Config, entry_mode: Option<u32>, executable: bool
     entry_mode.filter(|mode| matches!(mode, 0o100644 | 0o100755)).unwrap_or(0o100644)
 }
 
-fn hash_blob(bytes: &[u8]) -> Route<Oid> {
-    Oid::hash_object(git2::ObjectType::Blob, bytes)
+fn hash_blob(ids: Format, bytes: &[u8]) -> Route<Oid> {
+    ids.hash(git2::ObjectType::Blob, bytes)
         .map_err(|error| Stop::Failed(format!("the content could not be hashed ({error})")))
 }
 
@@ -1015,10 +1022,10 @@ pub(crate) fn try_small_commit_patch(
     purpose: &Purpose,
 ) -> Route<Vec<u8>> {
     let commit_id = request.commit.as_deref().unwrap_or("");
-    if request.kind != DiffKind::Commit || commit_id.len() != 40 {
+    if request.kind != DiffKind::Commit || !crate::parse::is_object_id(commit_id) {
         return unsupported("the commit is not named by its full id");
     }
-    if request.parent.as_deref().is_some_and(|p| p.len() != 40) {
+    if request.parent.as_deref().is_some_and(|p| !crate::parse::is_object_id(p)) {
         return unsupported("the parent commit is not named by its full id");
     }
     let prepared = prepare(git, location, request, purpose, true)?;
@@ -1031,12 +1038,12 @@ pub(crate) fn try_small_commit_patch(
             .tree()
             .map_err(|error| Stop::Failed(format!("the tree of commit {} could not be read ({error})", commit.id())))
     }
-    let after_commit = read_commit(Oid::from_str(commit_id).map_err(|e| Stop::Unsupported(e.to_string()))?)?;
+    let after_commit = read_commit(prepared.ids.parse(commit_id).map_err(|e| Stop::Unsupported(e.to_string()))?)?;
     let after = read_tree(&after_commit)?;
     let before = match request.parent.as_deref() {
         Some(parent) => {
             // The parent must be one of the commit's parents: anything else is not "the actual selected parent".
-            let parent = Oid::from_str(parent).map_err(|e| Stop::Unsupported(e.to_string()))?;
+            let parent = prepared.ids.parse(parent).map_err(|e| Stop::Unsupported(e.to_string()))?;
             if !after_commit.parent_ids().any(|id| id == parent) {
                 return unsupported("the chosen parent is not a parent of the commit");
             }

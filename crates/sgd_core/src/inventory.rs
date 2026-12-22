@@ -4,6 +4,7 @@
 use crate::Git;
 use crate::model::*;
 use crate::native::{ReadRoute, config_has, same_path};
+use crate::object_id::Format;
 use crate::parse::lines;
 use crate::process::full_path;
 use anyhow::Result;
@@ -325,7 +326,10 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                     is_prunable: prunable,
                     prune_reason: prunable.then(|| "gitdir file points to non-existent location".to_string()),
                     // a removal of ours that stopped after it deleted the folder (this runs on the worker that lists)
-                    removal_pending: prunable && crate::native_worktree_remove::marker_matches_gone(&entry, &state.id),
+                    removal_pending: prunable
+                        && Format::of(repo).is_ok_and(|ids| {
+                            crate::native_worktree_remove::marker_matches_gone(&entry, &state.id, ids)
+                        }),
                 },
                 head_ref: state.reference,
             });
@@ -353,6 +357,7 @@ struct HeadState {
 
 /// C#: `Head`.
 fn head(repo: &Repository, head_file: &Path) -> Option<HeadState> {
+    let ids = Format::of(repo).ok()?;
     let text = std::fs::read_to_string(head_file).ok()?;
     let text = text.trim_end_matches(['\n', '\r']);
     if let Some(target) = text.strip_prefix("ref: ") {
@@ -361,17 +366,16 @@ fn head(repo: &Repository, head_file: &Path) -> Option<HeadState> {
         }
         return match repo.find_reference(target) {
             Err(error) if error.code() == git2::ErrorCode::NotFound => {
-                Some(HeadState { id: "0".repeat(40), reference: Some(target.to_string()) })
+                Some(HeadState { id: ids.zero_hex().to_string(), reference: Some(target.to_string()) })
             }
             Err(_) => None,
             Ok(reference) => {
                 let id = reference.target().filter(|_| reference.kind() == Some(ReferenceType::Direct))?.to_string();
-                (id.len() == 40).then(|| HeadState { id, reference: Some(target.to_string()) })
+                Some(HeadState { id, reference: Some(target.to_string()) })
             }
         };
     }
-    (text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        .then(|| HeadState { id: text.to_string(), reference: None })
+    ids.is_written_id(text).then(|| HeadState { id: text.to_string(), reference: None })
 }
 
 fn read_head_ref(head_file: &Path) -> Option<String> {

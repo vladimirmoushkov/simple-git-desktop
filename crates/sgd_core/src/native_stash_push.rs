@@ -41,7 +41,7 @@ use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
-use git2::{Index, IndexEntry, IndexTime, Oid, Repository, Signature};
+use git2::{IndexEntry, IndexTime, Oid, Repository, Signature};
 use std::path::Path;
 
 const OP: &str = "create a stash";
@@ -339,7 +339,7 @@ pub(crate) fn push(
     if include_untracked {
         txn.stage_paths_with(git, OP, &untracked, cancel)
             .map_err(|e| with_note(e, "Cannot save the untracked files"))?;
-        let mut only = Index::new().map_err(|e| native_write::fatal(&e))?;
+        let mut only = Format::of_id(head_id).new_index().map_err(|e| native_write::fatal(&e))?;
         for path in &untracked {
             let Some(entry) = txn.index.get_path(Path::new(path), 0) else {
                 return Err(nothing_changed(format!("{path} could not be read")));

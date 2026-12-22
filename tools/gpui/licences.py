@@ -710,7 +710,7 @@ def main() -> int:
     if args.command == "generate":
         BUNDLE.parent.mkdir(parents=True, exist_ok=True)
         BUNDLE.write_bytes(text.encode("utf-8"))
-        print(f"wrote {BUNDLE.relative_to(REPO)} ({len(text.encode("utf-8")) // 1024} KiB, {sum(1 for e in entries.values() if not e["ours"])} third-party crates)")
+        print(f"wrote {BUNDLE.relative_to(REPO)} ({len(text.encode()) // 1024} KiB, {sum(1 for e in entries.values() if not e['ours'])} third-party crates)")
         return 0
     if args.command == "check":
         current = BUNDLE.read_bytes().decode("utf-8") if BUNDLE.is_file() else ""

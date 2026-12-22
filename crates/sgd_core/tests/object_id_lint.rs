@@ -20,8 +20,6 @@ const NOT_MOVED_YET: &[&str] = &[
     "network_packed.rs",
     "network_refs.rs",
     "stash.rs",
-    "submodule_checkout.rs",
-    "submodule_details.rs",
 ];
 
 /// Calls that pick SHA-1 silently or name a format of git2's, and what to use.

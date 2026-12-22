@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
 # The night's functional suites, through the build slot. The coordinator starts it (in the background):
-#     SGD_WORKTREES=<folder> SGD_SLOT=<build slot script> bash tools/nogit/night-suites.sh
-# Windows only as it stands (see the no-Git handover notes): SGD_WORKTREES holds the script's two worktrees, SGD_SLOT is a
-# pwsh script that runs the given cargo command, and the OPENSSL_* variables are the caller's. Results go to
+#     SGD_WORKTREES=<folder> SGD_SLOT=<build slot script> bash tools/nogit/night-suites.sh        (Windows, Git Bash)
+#     SGD_WORKTREES=<folder> SGD_CARGO=<cargo wrapper> bash tools/nogit/night-suites.sh           (Linux)
+# SGD_WORKTREES holds the script's two worktrees. Exactly one of these says how cargo runs:
+#   SGD_SLOT    a pwsh script that runs the given cargo command (Windows);
+#   SGD_CARGO   a program that takes cargo's arguments and is run inside a worktree. It queues the builds, has the
+#               test Git and the build folder of that worktree, and is put on PATH.
+# With SGD_CARGO, these are optional:
+#   SGD_SUITE         a program "<n>/<of> <log>" that runs share n of sgd_core's functional tests of the worktree it is
+#                     started in (after that worktree's build); it replaces the core steps below, in SGD_SUITE_SHARES
+#                     shares (2). The transport binaries are Windows only, so none is left out.
+# Always optional:
+#   SGD_BRANCHES      replaces the list below: "<branch> <yes|no>;<branch> <yes|no>"
+#   SGD_ONLY          a regular expression: only the steps whose name matches run. Such a run writes no record.
+#   SGD_ANY_TIME=1    no waiting for 19:00 and no end at 06:45 (a machine nobody works on).
+# The OPENSSL_* variables are the caller's. Results go to
 # SGD_SUITES_OUT (default: artifacts/nogit/suites of this checkout, where packaging/release.ps1 looks for the records).
-# Started by day it waits for 19:00 and starts nothing after 06:10. No step runs past 06:45 (owner's rule): each step's
+# Without SGD_ANY_TIME: started by day it waits for 19:00 and starts nothing after 06:10. No step runs past 06:45 (owner's rule): each step's
 # time limit is cut to the time left, a step with less than its usual time left is not started, and a step stopped for
 # this counts as NOTSTARTED, not FAIL. Nothing here measures: SGD_MEASURE is unset.
 #
@@ -19,7 +31,8 @@
 # Every step that did not pass runs once more at the end, alone.
 #
 # Results, in this folder: night-suites-MMDD.log (one line per step, a summary at the end; MMDD is the evening's date),
-# night-suites-MMDD/ (the full output of each step), night-suites.pid (its Windows PID: stop it by that PID only),
+# night-suites-MMDD/ (the full output of each step), night-suites.pid (its PID, on Windows the Windows one: stop it by
+# that PID only),
 # durations.tsv (how long each step took when it passed), and records/<commit>.txt for each branch whose every step
 # passed on an unchanged tree (release.ps1 reads these).
 #
@@ -34,11 +47,31 @@ BRANCHES=(
   "nogit/sha256      no"
 )
 # ----------------------------------------------------------------------------------------------------------------------
+if [ -n "${SGD_BRANCHES:-}" ]; then IFS=';' read -r -a BRANCHES <<< "$SGD_BRANCHES"; fi
 
-export PATH=$PATH:/usr/bin:/bin:/mingw64/bin     # openssl and ssh-keygen for the transport tests
+# Git Bash has a Windows PID for each of its processes; elsewhere there is none.
+WINDOWS=0; [ -r /proc/$$/winpid ] && WINDOWS=1
+if [ "$WINDOWS" = 1 ]; then
+  export PATH=$PATH:/usr/bin:/bin:/mingw64/bin     # openssl and ssh-keygen for the transport tests
+  SYSTEM=windows-x64
+  here_pwd() { pwd -W; }
+else
+  SYSTEM=$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m | sed 's/^x86_64$/x64/; s/^aarch64$/arm64/')
+  here_pwd() { pwd; }
+fi
 WTS=${SGD_WORKTREES:?the folder that holds the worktrees}
-SLOT=${SGD_SLOT:?the build slot script}
-HERE=${SGD_SUITES_OUT:-$(cd "$(dirname "$0")/../.." && pwd -W)/artifacts/nogit/suites}
+SLOT=${SGD_SLOT:-}
+CARGO_RUN=${SGD_CARGO:-}
+SUITE=${SGD_SUITE:-}
+SHARES=${SGD_SUITE_SHARES:-2}
+ONLY=${SGD_ONLY:-}
+ANY_TIME=${SGD_ANY_TIME:-}
+if [ -n "$SLOT" ] && [ -n "$CARGO_RUN" ] || [ -z "$SLOT$CARGO_RUN" ]; then
+  echo "night-suites.sh: set SGD_SLOT or SGD_CARGO (one of them)" >&2; exit 2
+fi
+if [ -n "$SUITE" ] && [ -z "$CARGO_RUN" ]; then echo "night-suites.sh: SGD_SUITE needs SGD_CARGO" >&2; exit 2; fi
+if [ -n "$CARGO_RUN" ]; then PATH=$(dirname "$CARGO_RUN"):$PATH; export PATH; fi
+HERE=${SGD_SUITES_OUT:-$(cd "$(dirname "$0")/../.." && here_pwd)/artifacts/nogit/suites}
 mkdir -p "$HERE"
 SUITES_A=$WTS/nogit-suites-a
 SUITES_B=$WTS/nogit-suites-b
@@ -52,14 +85,18 @@ WORKSPACE_GROUP=5
 TEST_LIMIT=10800   # seconds: a call that takes longer (its wait for a slot included) is stopped, with its children
 CHECK_LIMIT=3600
 
+running() {
+  if [ "$WINDOWS" = 1 ]; then tasklist //FI "PID eq $1" //NH 2>/dev/null | grep -qi 'bash'
+  else tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -q 'night-suites'; fi
+}
 if [ -f "$HERE/night-suites.pid" ]; then
   old=$(cat "$HERE/night-suites.pid")
-  if tasklist //FI "PID eq $old" //NH 2>/dev/null | grep -qi 'bash'; then
+  if running "$old"; then
     echo "night-suites.sh is already running (PID $old)" >&2
     exit 1
   fi
 fi
-cat /proc/$$/winpid > "$HERE/night-suites.pid"
+if [ "$WINDOWS" = 1 ]; then cat /proc/$$/winpid; else echo $$; fi > "$HERE/night-suites.pid"
 
 # The night is named after its evening.
 if [ "$(date +%H%M)" -lt 0610 ]; then NIGHT=$(date -d yesterday +%m%d); else NIGHT=$(date +%m%d); fi
@@ -68,7 +105,7 @@ OUT=$HERE/night-suites-$NIGHT
 RECORDS=$HERE/records
 DURATIONS=$HERE/durations.tsv
 mkdir -p "$OUT" "$RECORDS"
-rm -rf "$OUT"/claim.*
+rm -rf "$OUT"/claim.* "$OUT"/running.*
 rm -f "$OUT"/*.changed "$OUT"/*.start
 touch "$DURATIONS"
 RES=$OUT/results.tsv      # name step status passed failed ignored
@@ -81,6 +118,7 @@ say() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 # night that is ending gets nothing: the run waits for the evening.
 if [ "$(date +%H%M)" -lt 0610 ]; then DEADLINE=$(date -d "today 06:10" +%s); else DEADLINE=$(date -d "tomorrow 06:10" +%s); fi
 END=$((DEADLINE + 34 * 60))
+[ -z "$ANY_TIME" ] || { DEADLINE=$(($(date +%s) + 7 * 86400)); END=$DEADLINE; }
 late() { [ "$(date +%s)" -ge "$DEADLINE" ]; }
 
 # This script's Git calls in a worktree; the ceiling keeps them from finding any checkout above the worktrees.
@@ -139,19 +177,38 @@ TIMED_OUT=0
 invoke() {
   local limit=$1 out=$2; shift 2
   TIMED_OUT=0
-  ( cd "$WT" || exit 97; exec pwsh -NoProfile -File "$SLOT" "$@" ) > "$out" 2>&1 &
+  # Outside Windows the call gets a process group of its own (setsid), so that stopping it stops its children.
+  (
+    cd "$WT" || exit 97
+    if [ "$1" = suite ]; then
+      # the suite writes cargo's output to a file of its own: put it behind its summary, where counts() reads it
+      setsid "$SUITE" "$2" "$out.tests" &
+      trap 'kill -TERM -- "-$!" 2>/dev/null' TERM
+      wait "$!"; rc=$?
+      cat "$out.tests" 2>/dev/null
+      exit "$rc"
+    elif [ -n "$CARGO_RUN" ]; then shift; exec setsid "$CARGO_RUN" "$@"
+    else exec pwsh -NoProfile -File "$SLOT" "$@"; fi
+  ) > "$out" 2>&1 &
   local pid=$! begun=$SECONDS win
+  # outside Windows the call is not in this script's process group: it is noted so that a stopped run stops it too
+  [ "$WINDOWS" = 1 ] || echo "$1" > "$OUT/running.$pid"
   while kill -0 "$pid" 2>/dev/null; do
     if [ $((SECONDS - begun)) -ge "$limit" ]; then
-      win=$(cat "/proc/$pid/winpid" 2>/dev/null)
-      [ -n "$win" ] && taskkill //T //F //PID "$win" >> "$out" 2>&1
+      if [ "$WINDOWS" = 1 ]; then
+        win=$(cat "/proc/$pid/winpid" 2>/dev/null)
+        [ -n "$win" ] && taskkill //T //F //PID "$win" >> "$out" 2>&1
+      elif [ "$1" = suite ]; then kill -TERM "$pid" 2>/dev/null   # its trap stops the suite's group
+      else kill -TERM -- "-$pid" 2>/dev/null; fi
       echo "night-suites: stopped after $limit s" >> "$out"
       TIMED_OUT=1
       break
     fi
     sleep 3
   done
-  wait "$pid"
+  wait "$pid"; local rc=$?
+  rm -f "$OUT/running.$pid"
+  return $rc
 }
 
 # "<passed> <failed> <ignored>" from cargo's result lines, or from the self-check's "--- N passed, M failed" lines.
@@ -177,6 +234,7 @@ usual_of() {
 # step <name> <limit> <run once more when it does not pass: 1 or 0> <cargo arguments...>   (NAME and WT are set)
 step() {
   local name=$1 limit=$2 again=$3; shift 3
+  if [ -n "$ONLY" ] && ! [[ ${name%+again} =~ $ONLY ]]; then return; fi
   local out=$OUT/$NAME-$name.log stamp=$OUT/$NAME.stamp usual left cut=0 reason=""
   usual=$(usual_of "${name%+again}")
   left=$((END - $(date +%s)))
@@ -269,6 +327,14 @@ branch_run() {
   [ "$tip" = "$COMMIT" ] || say "branch=$BRANCH note: it has moved to ${tip:0:8} since the start; ${COMMIT:0:8} is tested"
 
   # sgd_core: the binaries that use the transport tests' servers go together, one test at a time (as in CI).
+  if [ -n "$SUITE" ]; then
+    # the suite runs after a build of this worktree; it covers the library and every test binary of sgd_core
+    step core-build $TEST_LIMIT 1 cargo build -p sgd_core $OPTS --tests --examples
+    local share
+    for ((share = 1; share <= SHARES; share++)); do
+      step "core-share-$share" $TEST_LIMIT 1 suite "$share/$SHARES"
+    done
+  else
   local all served plain
   all=$(targets sgd_core)
   served=$(cd "$WT/crates/sgd_core/tests" 2>/dev/null && grep -l 'native_transport/harness.rs' -- *.rs | sed 's/\.rs$//' | LC_ALL=C sort)
@@ -279,6 +345,7 @@ branch_run() {
     local t list=()
     for t in $served; do list+=(--test "$t"); done
     step core-transport $TEST_LIMIT 1 cargo test -p sgd_core $OPTS --no-fail-fast "${list[@]}" -- $SKIP --test-threads=1
+  fi
   fi
   step core-doc $TEST_LIMIT 1 cargo test -p sgd_core $OPTS --no-fail-fast --doc -- $SKIP
 
@@ -311,7 +378,10 @@ worker() {
   done
 }
 
-say "night suites: pid $(cat "$HERE/night-suites.pid"); nothing starts after $(date -d "@$DEADLINE" '+%H:%M on %d %b'), nothing runs after 06:45"
+say "night suites on $SYSTEM${ONLY:+, only the steps matching '$ONLY' (no record)}${ANY_TIME:+, at any time}"
+limits="nothing starts after $(date -d "@$DEADLINE" '+%H:%M on %d %b'), nothing runs after 06:45"
+[ -z "$ANY_TIME" ] || limits="no time of day limits"
+say "night suites: pid $(cat "$HERE/night-suites.pid"); $limits"
 for ((i = 0; i < ${#BRANCHES[@]}; i++)); do
   entry $i
   COMMITS[$NAME]=$(GIT_CEILING_DIRECTORIES=$WTS git -C "$SUITES_A" rev-parse --verify -q "refs/heads/$BRANCH^{commit}" || true)
@@ -320,14 +390,31 @@ for ((i = 0; i < ${#BRANCHES[@]}; i++)); do
   [ -n "$COMMIT" ] && note_uncommitted
 done
 
-if [ "$(date +%H%M)" -ge 0610 ] && [ "$(date +%H%M)" -lt 1900 ]; then
+if [ -z "$ANY_TIME" ] && [ "$(date +%H%M)" -ge 0610 ] && [ "$(date +%H%M)" -lt 1900 ]; then
   say "waiting for 19:00"
   begin=$(date -d "today 19:00" +%s)
   while [ "$(date +%s)" -lt "$begin" ]; do sleep 60; done
 fi
 
+# Outside Windows, stopping the script by its PID (TERM) stops what runs: its workers and their cargo calls.
+stop_all() {
+  trap - TERM INT
+  local file pid
+  pkill -TERM -P $$ 2>/dev/null
+  for file in "$OUT"/running.*; do
+    [ -f "$file" ] || continue
+    pid=${file##*.}
+    if [ "$(cat "$file")" = suite ]; then kill -TERM "$pid" 2>/dev/null; else kill -TERM -- "-$pid" 2>/dev/null; fi
+    rm -f "$file"
+  done
+  say "night suites: stopped"
+  exit 143
+}
+[ "$WINDOWS" = 1 ] || trap stop_all TERM INT
+
 # The first branch alone, then the rest two at a time.
-( WT=$SUITES_A; branch_run 0 )
+( WT=$SUITES_A; branch_run 0 ) &
+wait
 worker "$SUITES_A" &
 worker "$SUITES_B" &
 wait
@@ -372,14 +459,14 @@ for ((i = 0; i < ${#BRANCHES[@]}; i++)); do
     rm -f "$RECORDS/$start.txt"; say "record: records/$start.txt removed (this run of the commit failed)"
   fi
   # The record of a commit whose every step passed.
-  if [ -z "$changed" ] && [ "${total:-0}" -gt 0 ] && [ "${failed:-1}" -eq 0 ]; then
+  if [ -z "$ONLY" ] && [ -z "$changed" ] && [ "${total:-0}" -gt 0 ] && [ "${failed:-1}" -eq 0 ]; then
     selfchecks=not-run
     [ "$CHECKS" = yes ] && [ "${checks:-0}" -gt 0 ] && [ "${checkbad:-1}" -eq 0 ] && selfchecks=passed
     {
       echo "commit=$start"
       echo "branch=$BRANCH"
       echo "finished=$(date '+%Y-%m-%dT%H:%M:%S')"
-      echo "system=windows-x64"
+      echo "system=$SYSTEM"
       echo "suites=passed"
       echo "selfchecks=$selfchecks"
       echo "flaky=$flaky"

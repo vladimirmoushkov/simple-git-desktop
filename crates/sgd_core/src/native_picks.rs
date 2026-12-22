@@ -279,15 +279,6 @@ pub(crate) fn missing_commits(
     Ok((missing, true))
 }
 
-impl crate::native::Within for IdSet {
-    fn has(&self, id: &Oid) -> bool {
-        self.contains(id)
-    }
-    fn size(&self) -> usize {
-        self.len()
-    }
-}
-
 /// Every commit reachable from `tip`, in Git's order.
 fn range_all(repo: &Repository, tip: Oid) -> Option<Vec<Oid>> {
     let mut walk = repo.revwalk().ok()?;

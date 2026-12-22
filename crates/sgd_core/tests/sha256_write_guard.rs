@@ -681,6 +681,7 @@ fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one
 #[test]
 fn no_read_changes_a_repository() {
     let mut wrong = Vec::new();
+    let mut errors = Vec::new();
     for kind in [Kind::FilesSha256, Kind::FilesSha1] {
         let mut failed = Vec::new();
         for with_submodule in [false, true] {
@@ -704,8 +705,20 @@ fn no_read_changes_a_repository() {
             }
         }
         println!("{kind:?}: {} reads gave an error:\n{}", failed.len(), failed.join("\n"));
+        errors.push(failed.iter().map(|text| text.split(':').next().unwrap().to_string()).collect::<Vec<_>>());
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // what was not read was not tried either: only what the engine has for no repository may fail
+    let opens = [
+        "open",
+        "get_remote",
+        "count_changes_inside",
+        "has_changes_inside",
+        "compare_submodule_commits",
+        "count_submodule_distance",
+    ];
+    errors[0].retain(|name| !opens.contains(&name.as_str())); // `Git::open` refuses SHA-256 for now
+    assert_eq!(errors[0], errors[1], "reads that fail with SHA-256 (left) and with SHA-1 (right)");
 }
 
 /// Another repository can be put into the folder after it was opened: the format is read again under the lock.

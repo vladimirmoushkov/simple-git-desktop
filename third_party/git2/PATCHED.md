@@ -26,6 +26,9 @@ Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
   the linked worktree's own store was written.
 - `src/merge.rs`: `MergeOptions::histogram` and `MergeFileOptions::histogram` (new) ask for the histogram diff, which the
   patched libgit2-sys adds (`third_party/libgit2-sys/README.md`, section 16).
+- `src/repo.rs`: `Repository::remote_exact` and `remote_anonymous_exact` (new) make a remote with an address that is final:
+  `git_remote_create_with_opts` with `GIT_REMOTE_CREATE_SKIP_INSTEADOF`, so that no `url.<base>.insteadOf` rule is applied to
+  it a second time. The three declarations they need are added to libgit2-sys's `lib.rs`; no C source changes for this.
 
 Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
 `.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace

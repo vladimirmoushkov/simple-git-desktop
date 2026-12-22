@@ -307,6 +307,16 @@ fn n3_a_link_in_the_way_stops_the_sweep_and_a_refusal_deletes_nothing() {
     std::fs::create_dir_all(&outside).unwrap();
     let temp = temp_name_for(dead, "Docs/a.txt");
     std::fs::write(outside.join(&temp), "not ours to delete").unwrap();
+    pair.both(|d| {
+        git_ok(d, &["config", "core.ignorecase", "true"]);
+        git_ok(d, &["switch", "-q", "-c", "t", "main"]);
+        write(d, "Docs/a.txt", "a\n");
+        git_ok(d, &["add", "Docs/a.txt"]);
+        git_dated_ok(d, T0 + 500, &["commit", "-q", "-m", "docs"]);
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+    // the link comes after the branches: on a disk that ignores capitals it is in the way of `Docs`, and Git itself
+    // would refuse to add a file through it
     let link = pair.native.join("docs");
     #[cfg(windows)]
     let made = Command::new("cmd")
@@ -319,14 +329,6 @@ fn n3_a_link_in_the_way_stops_the_sweep_and_a_refusal_deletes_nothing() {
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
     assert!(made, "a link for the test");
-    pair.both(|d| {
-        git_ok(d, &["config", "core.ignorecase", "true"]);
-        git_ok(d, &["switch", "-q", "-c", "t", "main"]);
-        write(d, "Docs/a.txt", "a\n");
-        git_ok(d, &["add", "Docs/a.txt"]);
-        git_dated_ok(d, T0 + 500, &["commit", "-q", "-m", "docs"]);
-        git_ok(d, &["switch", "-q", "main"]);
-    });
     std::fs::write(
         git_dir(&pair.native).join("sgd-written"),
         format!("sgd-written 1\nowner {dead}\n100644 0000000000000000000000000000000000000000 Docs/a.txt\n"),

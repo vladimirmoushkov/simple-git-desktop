@@ -316,10 +316,10 @@ impl Git {
 
     /// HEAD's commit read in-process: None for an unborn branch.
     fn resolve_tip_native(&self, location: &RepositoryLocation) -> Result<Option<String>> {
-        let directory = native::object_directory(location);
+        // (the checkout, not the common folder: a linked worktree has a HEAD of its own)
         let lease = self
             .engine()
-            .open(self, &directory, location)
+            .open(self, location.command_directory(), location)
             .ok_or_else(|| unsupported_error("read HEAD", "the repository cannot be opened"))?;
         let repository = lease.repository();
         match repository.head() {

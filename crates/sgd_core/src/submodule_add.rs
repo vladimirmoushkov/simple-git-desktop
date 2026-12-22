@@ -221,29 +221,35 @@ impl Git {
 
 /// Removes the header `[submodule "<name>"]` of `config` when no setting is left under it (the header an unset leaves).
 /// The file is read under `config.lock`, as Git's own rewrite does, so a change made between the read and the rename cannot
-/// be lost; a lock somebody else holds leaves the (harmless) header where it is.
+/// be lost; a lock somebody else holds leaves the (harmless) header where it is. The file is bytes, not text (a name in it
+/// can be Latin-1): every byte outside the header's line stays. A program that writes without the lock is looked for just
+/// before the rename.
 fn remove_empty_section(config: &Path, name: &str) {
-    let lock = config.with_file_name("config.lock");
+    // (a config that is a link: Git locks and replaces the file it leads to)
+    let Ok(config) = std::fs::canonicalize(config) else { return };
+    let Some(file_name) = config.file_name() else { return };
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".lock");
+    let lock = config.with_file_name(lock_name);
     let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) else { return };
     let replaced = (|| {
-        let bytes = std::fs::read(config).ok()?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let header = format!("[submodule \"{name}\"]");
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let at = lines.iter().position(|line| line.trim_end_matches(['\r', '\n']) == header)?;
-        let end = lines[at + 1..]
-            .iter()
-            .position(|line| line.trim_start().starts_with('['))
-            .map_or(lines.len(), |offset| at + 1 + offset);
-        if lines[at + 1..end].iter().any(|line| !line.trim().is_empty()) {
+        let bytes = std::fs::read(&config).ok()?;
+        let header = format!("[submodule \"{}\"]", name.replace('\\', "\\\\").replace('"', "\\\""));
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+        let at = lines.iter().position(|line| line.trim_ascii_end() == header.as_bytes())?;
+        // what follows up to the next section is blank, or the section is not empty
+        let next = lines[at + 1..].iter().map(|line| line.trim_ascii_start()).find(|line| !line.is_empty());
+        if next.is_some_and(|line| !line.starts_with(b"[")) {
             return None;
         }
-        let kept: String = lines[..at].iter().chain(lines[end..].iter()).copied().collect();
-        std::io::Write::write_all(&mut file, kept.as_bytes()).and_then(|()| file.sync_all()).ok()?;
-        Some(())
+        let kept = [lines[..at].concat(), lines[at + 1..].concat()].concat();
+        std::io::Write::write_all(&mut file, &kept).and_then(|()| file.sync_all()).ok()?;
+        // the new file keeps the mode of the old one (a config made private stays private)
+        std::fs::set_permissions(&lock, std::fs::metadata(&config).ok()?.permissions()).ok()?;
+        (std::fs::read(&config).ok()? == bytes).then_some(())
     })();
     drop(file);
-    if replaced.is_none() || std::fs::rename(&lock, config).is_err() {
+    if replaced.is_none() || std::fs::rename(&lock, &config).is_err() {
         let _ = std::fs::remove_file(&lock);
     }
 }
@@ -276,6 +282,14 @@ mod config_tests {
             "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = x\n"
         );
         assert!(!root.join("config.lock").exists(), "the lock is released");
+        // bytes that are not UTF-8, line ends and blank lines stay as they are
+        let bytes = b"[user]\r\n\tname = J\xf6rg\r\n[submodule \"li\\\"bs\"]\n\n\n[x \"\xe9\"]\n\ty = \xff";
+        std::fs::write(&config, bytes).unwrap();
+        remove_empty_section(&config, "li\"bs");
+        assert_eq!(
+            std::fs::read(&config).unwrap().escape_ascii().to_string(),
+            b"[user]\r\n\tname = J\xf6rg\r\n\n\n[x \"\xe9\"]\n\ty = \xff".escape_ascii().to_string()
+        );
         // a section with a setting stays
         std::fs::write(&config, "[submodule \"libs\"]\n\turl = y\n").unwrap();
         remove_empty_section(&config, "libs");

@@ -11,6 +11,7 @@
 //! Refused by name, before any file changes: a `refs/stash` that is in `packed-refs`, the reftable format, an active
 //! `reference-transaction` hook (Git announces the update; this does not).
 
+use super::refs::{lock_packed, read_if_there};
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::native_write::hooks::HookSet;
@@ -110,6 +111,12 @@ fn read_log(log: &Path, ids: Format) -> Result<Vec<(String, String, String)>> {
     Ok(lines)
 }
 
+/// What the file of `refs/stash` holds, `None` when there is none. One that cannot be read stops the write.
+fn read_reference(reference: &Path) -> Result<Option<String>> {
+    let bytes = read_if_there(reference, "refs/stash", "stash:read-ref")?;
+    Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string()))
+}
+
 /// Makes `new` the newest stash: the reference moves to it and the reflog gets a line `<old> <new> <who>\t<message>`
 /// (`old` is the value the reference had, zeros when there was none; `expected` is what the caller saw, and a
 /// reference that holds another value is a "no" with nothing changed). Both files go through their lock files, as
@@ -131,7 +138,7 @@ pub(crate) fn push_entry(
     let mut log_lock = Held::take(&log, "logs/refs/stash")?;
     let ids = Format::of_id(new);
     let lines = read_log(&log, ids)?;
-    let loose = std::fs::read_to_string(&reference).ok().map(|t| t.trim().to_string());
+    let loose = read_reference(&reference)?;
     // the value the reference has now: its file, or (after a `git gc`) the packed one, which the caller read
     let current = loose.clone().or_else(|| expected.map(|id| id.to_string()));
     if loose.is_some() && loose.as_deref() != expected.map(|id| id.to_string()).as_deref() {
@@ -154,6 +161,15 @@ pub(crate) fn push_entry(
     Ok(())
 }
 
+/// Refuses a `refs/stash` that is in `packed-refs`.
+fn refuse_packed(common: &Path, step: &str) -> Result<()> {
+    let packed = read_if_there(&common.join("packed-refs"), "packed-refs", step)?.unwrap_or_default();
+    if packed.split(|byte| *byte == b'\n').any(|line| line.trim_ascii_end().ends_with(b" refs/stash")) {
+        return Err(unsupported_error(OP, "refs/stash is in packed-refs, which is not rewritten yet"));
+    }
+    Ok(())
+}
+
 /// Drops the entry at `index` (0 is the newest) when it is the commit `id`; false when the list holds another commit
 /// there (nothing is changed then).
 pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize, id: &str) -> Result<bool> {
@@ -161,11 +177,7 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
     if super::has_tables(common) {
         return Err(unsupported_error(OP, "the repository uses the reftable format"));
     }
-    if std::fs::read_to_string(common.join("packed-refs"))
-        .is_ok_and(|text| text.lines().any(|l| l.ends_with(" refs/stash")))
-    {
-        return Err(unsupported_error(OP, "refs/stash is in packed-refs, which is not rewritten yet"));
-    }
+    refuse_packed(common, "stash:read-packed")?;
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(OP, reason.reason().to_string()));
     }
@@ -187,7 +199,7 @@ fn drop_line(common: &Path, ids: Format, index: usize, id: &str) -> Result<bool>
     let mut ref_lock = Held::take(&reference, "refs/stash")?;
     let mut log_lock = Held::take(&log, "logs/refs/stash")?;
     let lines = read_log(&log, ids)?;
-    let current = std::fs::read_to_string(&reference).ok().map(|t| t.trim().to_string());
+    let current = read_reference(&reference)?;
     if current.as_deref() != lines.last().map(|(_, new, _)| new.as_str()) {
         // the reference and its reflog disagree: Git would answer by its own rules
         return Err(unsupported_error(OP, "refs/stash and its reflog do not agree"));
@@ -210,7 +222,11 @@ fn drop_line(common: &Path, ids: Format, index: usize, id: &str) -> Result<bool>
         last_new = new.clone();
     }
     if !any {
-        std::fs::remove_file(&reference)
+        // held until the file is gone, as in `delete_ref`: a `git gc` must not pack the reference meanwhile
+        let _packed_lock = lock_packed(common, OP)?;
+        refuse_packed(common, "stash:read-packed-again")?;
+        super::failpoint("stash:remove-ref")
+            .and_then(|()| std::fs::remove_file(&reference))
             .map_err(|e| git_error(format!("fatal: cannot delete refs/stash: {e}"), 128))?;
         std::fs::remove_file(&log).map_err(|e| git_error(format!("fatal: cannot delete the stash list: {e}"), 128))?;
         return Ok(true);

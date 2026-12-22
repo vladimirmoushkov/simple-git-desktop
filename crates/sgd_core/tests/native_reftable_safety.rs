@@ -445,7 +445,8 @@ fn a_merging_that_fails_after_the_write_is_no_failed_write() {
 
 /// The shared store is written, the linked worktree's cannot be: its folder becomes read-only in between. This is timed by
 /// the lock of the shared list: it is free for a moment after the first store is written, and whoever takes it then makes
-/// the batch wait before it merges tables and goes on to the second store.
+/// the batch wait before it merges tables and goes on to the second store. The moment is short, and a busy computer misses
+/// it in most turns: the writes go on until it was met a few times.
 #[cfg(unix)]
 #[test]
 fn a_batch_that_stops_between_the_stores_says_what_is_written() {
@@ -460,12 +461,19 @@ fn a_batch_that_stops_between_the_stores_says_what_is_written() {
     let set_mode = |mode| std::fs::set_permissions(&own, std::fs::Permissions::from_mode(mode)).unwrap();
     let own_list = || std::fs::read(own.join("tables.list")).unwrap();
     let head_log = || reftable_read_log(handle.path(), ObjectFormat::Sha1, b"HEAD").unwrap().len();
+    let locks_in = |store: &Path| -> Vec<PathBuf> {
+        let files = std::fs::read_dir(store).unwrap().map(|entry| entry.unwrap().path());
+        files.filter(|path| path.extension().is_some_and(|extension| extension == "lock")).collect()
+    };
     let mut partly = 0;
-    for turn in 1..ids.len() {
+    let mut turn = 0;
+    while partly < 3 && turn < 5_000 {
+        turn += 1;
+        let (old, new) = (ids[(turn - 1) % ids.len()], ids[turn % ids.len()]);
         let (before, lines) = (own_list(), head_log());
         let edits = [
-            moves("refs/heads/side", Some(ids[turn - 1]), ids[turn], format!("turn {turn}")),
-            RefEdit { lines: vec![line(ids[turn - 1], ids[turn], format!("turn {turn}"))], ..RefEdit::new("HEAD") },
+            moves("refs/heads/side", Some(old), new, format!("turn {turn}")),
+            RefEdit { lines: vec![line(old, new, format!("turn {turn}"))], ..RefEdit::new("HEAD") },
         ];
         let over = AtomicBool::new(false);
         let applied = std::thread::scope(|scope| {
@@ -487,18 +495,28 @@ fn a_batch_that_stops_between_the_stores_says_what_is_written() {
             applied
         });
         set_mode(0o755);
-        let _ = std::fs::remove_file(own.join("tables.list.lock"));
-        assert_eq!(value(&main, "refs/heads/side"), Some(ids[turn]), "turn {turn}");
-        match applied.unwrap() {
+        let applied = applied.unwrap();
+        assert_eq!(locks_in(&store_of(&main)), Vec::<PathBuf>::new(), "turn {turn}");
+        // nobody can remove a file from a folder that has become read-only: a write that was stopped there leaves the
+        // lock of the list, and one that was done already and merged its tables leaves the locks of those
+        for lock in locks_in(&own) {
+            println!("turn {turn}, {applied:?}: {} is left", lock.file_name().unwrap().display());
+            let of_the_list = lock.ends_with("tables.list.lock");
+            assert!(of_the_list || applied == ReftableApplied::Done, "turn {turn}: {}", lock.display());
+            std::fs::remove_file(lock).unwrap();
+        }
+        assert_eq!(value(&main, "refs/heads/side"), Some(new), "turn {turn}");
+        match applied {
             ReftableApplied::Done => assert_eq!(head_log(), lines + 1),
             ReftableApplied::WorktreeStoreNotWritten => {
                 partly += 1;
                 assert_eq!(own_list(), before);
                 assert_eq!(head_log(), lines);
-                assert_eq!(run(&linked, &["rev-parse", "HEAD"]).trim(), ids[turn].to_string());
+                assert_eq!(run(&linked, &["rev-parse", "HEAD"]).trim(), new.to_string());
             }
         }
     }
+    println!("{partly} of {turn} writes stopped between the stores");
     assert!(partly > 0, "the folder was never read-only at the right moment");
     git_is_content(&linked);
     git_is_content(&main);

@@ -21,8 +21,12 @@
 //!    commits hold what was reverted) and says so.
 //! 4. The index is saved (HEAD's entries). A stop here keeps the stash and says that the index was not saved.
 //!
-//! Refused by name, before anything changes: no commit yet (Git says so as well), a conflicted index, a submodule
-//! with changes (Git records its commit, and `reset` leaves its files), files that name a filter, an assume-unchanged
+//! **A submodule's folder is never looked into or changed**, and what is new in it (commits, edited or untracked files)
+//! is not in the stash, as with Git. A submodule whose commit is *staged* is: the index goes back to HEAD's commit. Git
+//! does not take a submodule's changes alone for something to save.
+//!
+//! Refused by name, before anything changes: no commit yet (Git says so as well), a conflicted index, a submodule that
+//! was added or removed or whose folder is gone, files that name a filter, an assume-unchanged
 //! or skip-worktree file, a checkout with sparse rules, names that are not text, an active `reference-transaction`
 //! hook, and a status that could not be read exactly.
 
@@ -40,11 +44,15 @@ use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
+use crate::ref_store::log_identity;
+pub(crate) use crate::ref_store::record_reset_to_head;
 use anyhow::Result;
-use git2::{IndexEntry, IndexTime, Oid, Repository, Signature};
+use git2::{IndexEntry, IndexTime, Oid, Repository};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 const OP: &str = "create a stash";
+const GITLINK: u32 = 0o160000;
 const WORDING: Wording =
     Wording { verb: "stash", keep_advice: "", move_advice: "", during: "the stash was being made", ..Wording::SWITCH };
 
@@ -96,51 +104,6 @@ pub(crate) fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Resul
         name: pick("name")?.unwrap_or_else(|| "git stash".into()),
         email: pick("email")?.unwrap_or_else(|| "git@stash".into()),
     })
-}
-
-/// Whether Git makes HEAD's reflog when there is none: unless `core.logAllRefUpdates` says false/never (a log that
-/// exists is appended to even then: see [`record_reset_to_head`]).
-pub(crate) fn logs_head(setting: &Option<String>) -> bool {
-    !matches!(setting.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("false" | "no" | "off" | "0" | "never"))
-}
-
-/// What `git reset` leaves of a move to HEAD: ORIG_HEAD at HEAD, and a line "reset: moving to HEAD" in HEAD's log. A
-/// log that exists is appended to whatever `core.logAllRefUpdates` says; one that does not exist is made only where the
-/// setting lets Git make it. A detached HEAD that does not move gets no line (Git skips an update that changes
-/// nothing there).
-pub(crate) fn record_reset_to_head(
-    git_directory: &Path,
-    head_id: Oid,
-    on_branch: bool,
-    setting: &Option<String>,
-    committer: &Signature<'_>,
-) {
-    let _ = std::fs::write(git_directory.join("ORIG_HEAD"), format!("{head_id}\n"));
-    let log = git_directory.join("logs").join("HEAD");
-    if !on_branch || !(log.is_file() || logs_head(setting)) {
-        return;
-    }
-    use std::io::Write;
-    let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
-    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
-        let _ = writeln!(file, "{head_id} {head_id} {}\treset: moving to HEAD", log_identity(committer));
-    }
-}
-
-/// A line of a reflog's identity: "name <email> seconds +hhmm".
-pub(crate) fn log_identity(who: &Signature<'_>) -> String {
-    let when = who.when();
-    let offset = when.offset_minutes();
-    let sign = if offset < 0 { '-' } else { '+' };
-    format!(
-        "{} <{}> {} {}{:02}{:02}",
-        who.name().unwrap_or_default(),
-        who.email().unwrap_or_default(),
-        when.seconds(),
-        sign,
-        offset.abs() / 60,
-        offset.abs() % 60
-    )
 }
 
 /// The index entry for a path of a tree that `Index::add` takes: the id and mode, no stat.
@@ -198,14 +161,23 @@ pub(crate) fn push(
     if status.changes.iter().any(|c| c.is_unmerged) {
         return Err(git_error("error: could not write index; resolve the conflicts first (needs merge)", 1));
     }
-    if status.changes.iter().any(|c| c.is_submodule) {
-        return Err(unsupported_error(
-            OP,
-            "a submodule has changes, and Git records its commit in the stash while its files stay; this engine does \
-             not do that yet; nothing was changed",
-        ));
+    // Git leaves submodules out when it asks whether there is anything to save, and the stash takes only their staged
+    // commits (in the index's tree). What is new inside them is not looked at
+    for change in status.changes.iter().filter(|c| c.is_submodule) {
+        let known = |code: char| matches!(code, '.' | ' ' | 'M');
+        if !known(change.index_code) || !known(change.worktree_code) {
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "the submodule {} was added or removed, or its folder is gone, which this engine does not put in a \
+                     stash yet; nothing was changed",
+                    change.path
+                ),
+            ));
+        }
     }
-    let tracked: Vec<&crate::model::Change> = status.changes.iter().filter(|c| !c.is_untracked).collect();
+    let tracked: Vec<&crate::model::Change> =
+        status.changes.iter().filter(|c| !c.is_untracked && !c.is_submodule).collect();
     let untracked: Vec<&str> = if include_untracked {
         status.changes.iter().filter(|c| c.is_untracked).map(|c| c.path.as_str()).collect()
     } else {
@@ -357,7 +329,7 @@ pub(crate) fn push(
     // a path that is in the stash but gone from the disk has nothing to remove there; the index loses it afterwards
     moves.retain(|change| !kept_missing.contains(&change.path));
     drop((work_tree_object, head_tree_in_txn));
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     if let Some(twice) = moves.iter().find(|change| !seen.insert(change.path.as_str())) {
         return Err(unsupported_error(
             OP,
@@ -389,7 +361,11 @@ pub(crate) fn push(
     }
     let work_commit = commit(work_tree, &parents, &stash_message)?;
     step("stash:ref")?;
-    let expected = repo.refname_to_id("refs/stash").ok();
+    let expected = match repo.refname_to_id("refs/stash") {
+        Ok(id) => Some(id),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+        Err(e) => return Err(nothing_changed(format!("cannot read refs/stash: {}", e.message()))),
+    };
     crate::ref_store::stash_log::push_entry(
         &location.common_directory,
         expected,
@@ -427,7 +403,11 @@ pub(crate) fn push(
     txn.mark_fresh(applied.written.iter().cloned());
     // `reset --hard` leaves the index with its cache tree primed (HEAD's tree), which Git's own next read uses
     if include_untracked && applied.notices.is_empty() {
-        remove_empty_untracked_folders(&txn.repo, &workdir);
+        // (the empty folder of a submodule that is not checked out is the submodule's)
+        let any_case = crate::ref_store::refs::disk_ignores_case(txn.repo.commondir());
+        let folders = txn.index.iter().filter(|entry| entry.mode == GITLINK).map(|entry| entry.path);
+        let submodules = SubmoduleFolders::new(folders, any_case);
+        remove_empty_untracked_folders(&txn.repo, &workdir, &submodules);
     }
     for path in &kept_missing {
         // the index becomes HEAD's, which does not have the path
@@ -469,11 +449,32 @@ pub(crate) fn push(
     Ok(StashPushResult { created: true, id: Some(work_commit.to_string()) })
 }
 
+/// The folders of the index's submodules, by the name they have on the disk: one that ignores case may spell a folder
+/// in other capitals than the index does.
+struct SubmoduleFolders {
+    paths: BTreeSet<Vec<u8>>,
+    any_case: bool,
+}
+
+impl SubmoduleFolders {
+    fn new(paths: impl Iterator<Item = Vec<u8>>, any_case: bool) -> SubmoduleFolders {
+        let spelled = |path: Vec<u8>| if any_case { path.to_ascii_lowercase() } else { path };
+        SubmoduleFolders { paths: paths.map(spelled).collect(), any_case }
+    }
+
+    fn holds(&self, folder: &str) -> bool {
+        match self.any_case {
+            true => self.paths.contains(folder.to_ascii_lowercase().as_bytes()),
+            false => self.paths.contains(folder.as_bytes()),
+        }
+    }
+}
+
 /// `git clean -d` after the reset: the untracked folders that hold nothing (the ones an untracked file left empty, and
 /// the ones that were empty) are removed, the deepest first. Ignored folders, links and other repositories stay, and
-/// a folder that is not empty is never touched (`remove_dir` fails on it).
-fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path) {
-    fn walk(repo: &Repository, base: &Path, relative: &str) {
+/// a folder that is not empty is never touched (`remove_dir` fails on it). `submodules`: the folders that are submodules.
+fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path, submodules: &SubmoduleFolders) {
+    fn walk(repo: &Repository, base: &Path, relative: &str, submodules: &SubmoduleFolders) {
         let at = if relative.is_empty() { base.to_path_buf() } else { base.join(relative) };
         let Ok(entries) = std::fs::read_dir(&at) else { return };
         for entry in entries.flatten() {
@@ -488,7 +489,7 @@ fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path) {
             if !meta.is_dir() || meta.file_type().is_symlink() || crate::native::is_reparse_point(&path) {
                 continue;
             }
-            if path.join(".git").exists() {
+            if submodules.holds(&child) || path.join(".git").exists() {
                 continue;
             }
             // a folder that is ignored as a whole stays as it is, and nothing in it is looked at (Git's clean does not
@@ -497,18 +498,31 @@ fn remove_empty_untracked_folders(repo: &Repository, workdir: &Path) {
                 continue;
             }
             let _ = crate::native_write::failpoint(&format!("stash:folder:{child}"));
-            walk(repo, base, &child);
+            walk(repo, base, &child, submodules);
             let empty = std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none());
             if empty {
                 let _ = std::fs::remove_dir(&path);
             }
         }
     }
-    walk(repo, workdir, "");
+    walk(repo, workdir, "", submodules);
 }
 
 /// The Git folder `forget_record` takes, for a caller that has a repository.
 #[allow(dead_code)]
 fn git_dir_of(repo: &Repository) -> &Path {
     repo.path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubmoduleFolders;
+
+    #[test]
+    fn a_submodules_folder_is_known_in_other_capitals_only_where_the_disk_ignores_case() {
+        let folders = |any_case| SubmoduleFolders::new([b"Deep/Sub".to_vec()].into_iter(), any_case);
+        assert!(folders(false).holds("Deep/Sub") && !folders(false).holds("deep/sub"));
+        assert!(folders(true).holds("Deep/Sub") && folders(true).holds("deep/sub"));
+        assert!(!folders(true).holds("deep"), "the folder it is in is not the submodule's");
+    }
 }

@@ -50,6 +50,7 @@ mod hooks;
 mod init;
 mod l1_twins;
 mod l19_setup_include;
+mod packed_bytes;
 mod r2_findings;
 mod t5d_commit_pick;
 mod t5d_merge;

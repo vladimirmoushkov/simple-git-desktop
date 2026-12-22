@@ -287,7 +287,7 @@ fn updates_ref(file: &Path, full: &str) -> bool {
         lines.pop();
     }
     let is_id = |line: &&[u8]| std::str::from_utf8(line).is_ok_and(crate::parse::is_object_id);
-    lines.len() % 3 == 0
+    lines.len().is_multiple_of(3)
         && lines.chunks(3).all(|record| record[1..].iter().all(is_id))
         && lines.chunks(3).any(|record| record[0] == full.as_bytes())
 }

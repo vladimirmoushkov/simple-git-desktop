@@ -485,6 +485,53 @@ fn a_failed_add_takes_back_exactly_what_it_made() {
     assert!(ours.join("libs/extra/inner.txt").is_file());
 }
 
+/// The configuration with a value that is not UTF-8, which Git reads: the undo of a failed add still takes its two
+/// settings out, and every other byte stays.
+#[test]
+fn a_failed_add_takes_its_settings_out_of_a_configuration_that_is_not_utf_8() {
+    let fixture = fixture("sm_add_undo_latin1");
+    let ours = fixture.copy("ours");
+    let inner = text(&fixture.sandbox.path(&["inner"]));
+    let file = ours.join(".git").join("config");
+    let mut before = std::fs::read(&file).unwrap();
+    before.extend_from_slice(b"[note]\n\tauthor = J\xf6rg\n");
+    std::fs::write(&file, &before).unwrap();
+    std::fs::write(ours.join(".git").join("index.lock"), "").unwrap();
+    let git = native();
+    let error = git
+        .add_submodule(&location(&git, &ours), &inner, "libs/extra", None, None, &Cancel::new())
+        .expect_err("the index is locked");
+    assert!(format!("{error:#}").contains("index.lock"), "{error:#}");
+    let after = std::fs::read(&file).unwrap();
+    assert_eq!(after.escape_ascii().to_string(), before.escape_ascii().to_string(), "{error:#}");
+}
+
+/// The undo of a failed add cannot remove the settings (another program holds `config.lock` by then): the error names
+/// what is still there.
+#[test]
+fn a_failed_add_names_the_settings_it_could_not_take_back() {
+    let fixture = fixture("sm_add_undo_locked");
+    let ours = fixture.copy("ours");
+    let inner = text(&fixture.sandbox.path(&["inner"]));
+    let lock = ours.join(".git").join("config.lock");
+    std::fs::write(ours.join(".git").join("index.lock"), "").unwrap();
+    let held = lock.clone();
+    sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+        if name == "submodule-add:undo" {
+            std::fs::write(&held, "").unwrap();
+        }
+        None
+    })));
+    let git = native();
+    let result = git.add_submodule(&location(&git, &ours), &inner, "libs/extra", None, None, &Cancel::new());
+    sgd_core::native_write::set_failpoint(None);
+    let error = format!("{:#}", result.expect_err("the index is locked"));
+    assert!(lock.exists(), "the other writer's lock was removed");
+    for part in ["index.lock", "submodule.libs/extra.url", "submodule.libs/extra.active", "config.lock"] {
+        assert!(error.contains(part), "{part} is not named: {error}");
+    }
+}
+
 // ---- update: a populated submodule moves to another commit ---------------------------------------------------------
 
 /// Both copies are cloned, and their submodules populated by Git (the old commits); then the libraries get a second
@@ -687,8 +734,11 @@ fn update_with_a_failing_post_checkout_hook_leaves_the_move_and_fails_as_git_doe
     let modules = |copy: &Path| copy.join(".git/modules/libs/lib");
     for copy in [&m.oracle, &m.ours] {
         std::fs::create_dir_all(modules(copy).join("hooks")).unwrap();
-        crate::common::write_hook(modules(copy).join("hooks/post-checkout"), "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 3\n")
-            .unwrap();
+        crate::common::write_hook(
+            modules(copy).join("hooks/post-checkout"),
+            "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 3\n",
+        )
+        .unwrap();
     }
     let (worked, said) = git_update(&m.oracle, &["--", "libs/lib"]);
     println!("Git: worked {worked}: {said}");
@@ -1034,8 +1084,11 @@ fn a_hook_that_refuses_the_move_of_a_submodule_s_head_stops_the_update_with_128_
     let refuse = |copy: &Path| {
         let hooks = copy.join(".git/modules/libs/lib/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        crate::common::write_hook(hooks.join("reference-transaction"), "#!/bin/sh\n[ \"$1\" = prepared ] && exit 1\nexit 0\n")
-            .unwrap();
+        crate::common::write_hook(
+            hooks.join("reference-transaction"),
+            "#!/bin/sh\n[ \"$1\" = prepared ] && exit 1\nexit 0\n",
+        )
+        .unwrap();
     };
     let m = moved_with("sm_n4_hook_refuses", &Shape { two: true, ..Shape::default() }, refuse);
     let (worked, said) = git_update(&m.oracle, &[]);
@@ -1139,7 +1192,8 @@ fn a_hook_refuses_the_library_fetch(only_remote_branches: bool) {
     println!("Git: worked {worked}: {said}");
     let before = (files_of(&m.ours), run(&m.ours.join("libs/lib"), &["rev-parse", "HEAD"]));
     let git = native_with_shell();
-    let result = git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new());
+    let result =
+        git.check_out_recorded_submodules(&location(&git, &m.ours), &["libs/lib".to_string()], None, &Cancel::new());
     println!("ours: {result:?}");
     // The engine cannot ask for a commit by its id; it refuses by name, and the folders are as they were
     let error = result.expect_err("the engine does not go on after a refused fetch");

@@ -392,3 +392,100 @@ fn stash_and_cherry_pick_gives_the_changes_back_beside_a_submodule() {
     assert_eq!(read(&s.native, "a.txt"), "one\nTWO\n");
     assert_eq!(read(&s.native, "u.txt"), "new\n");
 }
+
+/// Stashes on both sides after `edit`: the same answer, the same stash and the same state, and the folder of the
+/// submodule as it was.
+#[test]
+fn a_stash_is_made_beside_a_submodule_as_git_makes_it_and_its_folder_stays() {
+    let edit = |dir: &Path| write(dir, "a.txt", "one\nTWO\n");
+    let cases: Vec<(&str, Step)> = vec![
+        ("clean", |_, _| {}),
+        ("edited inside", |d, _| {
+            write(d, "sub/l.txt", "mine\n");
+            write(d, "sub/new.txt", "mine\n");
+        }),
+        ("new commits", |d, ids| at(d, &ids[1])),
+        ("new commits, staged", |d, ids| {
+            at(d, &ids[1]);
+            git_ok(d, &["add", "sub"]);
+        }),
+        ("staged, and at another commit", |d, ids| {
+            at(d, &ids[1]);
+            git_ok(d, &["add", "sub"]);
+            at(d, &ids[2]);
+        }),
+        ("not checked out", |d, _| {
+            git_ok(d, &["submodule", "--quiet", "deinit", "--force", "sub"]);
+        }),
+        ("not checked out, another commit staged", |d, ids| {
+            git_ok(d, &["submodule", "--quiet", "deinit", "--force", "sub"]);
+            git_ok(d, &["update-index", "--cacheinfo", &format!("160000,{},sub", ids[1])]);
+        }),
+    ];
+    all(cases, |label, before| {
+        for (untracked, edited) in [(false, true), (true, true), (false, false), (true, false)] {
+            let label = format!("{label}, untracked {untracked}, edited {edited}");
+            let s = sides("stash_push_submodule");
+            for dir in [&s.command, &s.native] {
+                before(dir, &s.ids);
+                if edited {
+                    edit(dir);
+                    write(dir, "u.txt", "new\n");
+                }
+            }
+            let engine = native_dated(T0 + 500);
+            let push = |git: &Git, dir: &Path| git.stash(&location(dir), None, untracked, &Cancel::new());
+            let theirs = push(&oracle(T0 + 500), &s.command).unwrap_or_else(|error| panic!("{label}: Git: {error:#}"));
+            let ours = push(&engine, &s.native).unwrap_or_else(|error| panic!("{label}: {error:#}"));
+            assert!(engine.cli_attempts().is_empty(), "{label}: a Git program was asked for");
+            assert_eq!(ours, theirs, "{label}: the result (right: Git's)");
+            assert_eq!(ours.created, edited, "{label}: a submodule alone is nothing to save");
+            assert_same_state(&s, &label);
+        }
+    });
+}
+
+/// `git stash -u` takes the untracked file and leaves the empty folder of the submodule beside it, and so the folder both
+/// are in.
+#[test]
+fn the_folder_of_a_submodule_that_is_not_checked_out_stays_when_untracked_files_beside_it_are_stashed() {
+    let s = sides("stash_push_submodule_deep");
+    for dir in [&s.command, &s.native] {
+        git_ok(dir, &["-c", ALLOW, "submodule", "--quiet", "add", &library_of(dir), "deep/sub"]);
+        commit_all(dir, T0 + 30, "a deep one");
+        git_ok(dir, &["submodule", "--quiet", "deinit", "--force", "deep/sub"]);
+        write(dir, "deep/u.txt", "new\n");
+        write(dir, "deep/more/u.txt", "new\n");
+    }
+    let engine = native_dated(T0 + 500);
+    let push = |git: &Git, dir: &Path| git.stash(&location(dir), None, true, &Cancel::new()).unwrap();
+    let theirs = push(&oracle(T0 + 500), &s.command);
+    assert_eq!(push(&engine, &s.native), theirs, "the result (right: Git's)");
+    for dir in [&s.command, &s.native] {
+        assert!(dir.join("deep/sub").is_dir(), "{}: the submodule's folder", dir.display());
+        assert!(!dir.join("deep/more").exists() && !dir.join("deep/u.txt").exists(), "{}", dir.display());
+    }
+    assert_same_state(&s, "a submodule below a folder");
+}
+
+#[test]
+fn a_submodule_that_was_added_or_removed_is_not_stashed_and_nothing_changes() {
+    let cases: Vec<(&str, Step)> = vec![
+        ("taken out of the index", |d, _| {
+            git_ok(d, &["rm", "-q", "--cached", "sub"]);
+        }),
+        ("its folder is gone", |d, _| std::fs::remove_dir_all(d.join("sub")).unwrap()),
+        ("another one added", |d, _| {
+            git_ok(d, &["-c", ALLOW, "submodule", "--quiet", "add", &library_of(d), "more"]);
+        }),
+    ];
+    all(cases, |label, before| {
+        let s = sides("stash_push_submodule_kind");
+        before(&s.native, &s.ids);
+        write(&s.native, "a.txt", "one\nTWO\n");
+        let untouched = state(&s.native);
+        let error = native_dated(T0 + 500).stash(&location(&s.native), None, false, &Cancel::new()).unwrap_err();
+        assert!(format!("{error:#}").contains("submodule"), "{label}: {error:#}");
+        assert_eq!(state(&s.native), untouched, "{label}: the refusal changed something");
+    });
+}

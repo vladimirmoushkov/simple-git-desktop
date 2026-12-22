@@ -6,6 +6,10 @@
 //! line byte for byte, comments included. The file is replaced through `config.lock`, Git's protocol: a lock somebody
 //! else holds is reported, never removed.
 //!
+//! Git does not ask a configuration file to be UTF-8 (a name may be in Latin-1), and neither does this. The functions
+//! here work on the file's text as [`decode`] gives it: valid UTF-8 stays itself, so names and values compare as they
+//! are, and every other byte is a character of its own that [`encode`] turns back into that byte.
+//!
 //! What Git does, and this does with it (the oracle tests compare the resulting file byte for byte):
 //! - only sections spelled `[branch "<name>"]` with the section name in lower case and the subsection exactly the old
 //!   name are touched;
@@ -13,10 +17,56 @@
 //!   its own, indented with a tab;
 //! - a removed section is its header line and every line up to the next header, comments inside it included.
 
-use crate::process::unsupported_error;
 use anyhow::Result;
 use std::path::Path;
 use std::time::Duration;
+
+/// Where the characters that stand for bytes outside UTF-8 begin (byte `b` is `BYTE + b`): the end of the last private
+/// use plane, which no text uses. A file that has one of them all the same keeps its bytes too.
+const BYTE: u32 = 0x10_FF00;
+
+fn stands_for_a_byte(c: char) -> bool {
+    (BYTE + 0x80..=BYTE + 0xFF).contains(&u32::from(c))
+}
+
+fn byte_character(byte: u8) -> char {
+    char::from_u32(BYTE + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// The text of a configuration file of any bytes (see the module's head). Never shown to anybody as it is.
+fn decode(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if stands_for_a_byte(c) {
+                text.extend(c.encode_utf8(&mut [0; 4]).bytes().map(byte_character));
+            } else {
+                text.push(c);
+            }
+        }
+        text.extend(chunk.invalid().iter().map(|&byte| byte_character(byte)));
+    }
+    text
+}
+
+/// The bytes of a text that [`decode`] gave, edited or not.
+fn encode(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if stands_for_a_byte(c) {
+            bytes.push((u32::from(c) - BYTE) as u8);
+        } else {
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    bytes
+}
+
+/// The configuration file at `file` as the functions here take it; None when it cannot be read. For what a caller keeps
+/// to compare with [`ConfigEdit::text`] later, or to put back.
+pub fn read_text(file: &Path) -> Option<String> {
+    std::fs::read(file).ok().map(|bytes| decode(&bytes))
+}
 
 /// `[section "subsection"] rest`: the section, the subsection when there is one, and the text after the `]`.
 fn parse_header(line: &str) -> Option<(String, Option<String>, String)> {
@@ -64,10 +114,12 @@ pub fn rename_branch_sections(text: &str, old: &str, new: &str) -> Option<String
         match matches_branch(line, old) {
             Some(rest) => {
                 changed = true;
-                let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
-                out.push_str(&format!("[branch \"{}\"]{eol}", quoted(new)));
+                // as Git writes it (`store_write_section`): the header ends with LF whatever the file's lines end with,
+                // and what followed the old header goes to a line of its own as it was
+                out.push_str(&format!("[branch \"{}\"]\n", quoted(new)));
                 if !rest.trim().is_empty() {
-                    out.push_str(&format!("\t{}{eol}", rest.trim()));
+                    let eol = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                    out.push_str(&format!("\t{}{eol}", rest.trim_start()));
                 }
             }
             None => out.push_str(line),
@@ -122,6 +174,7 @@ pub fn changed_by_others(text: &str, name: &str, ours: &[(&str, &str)]) -> Vec<S
         if let Some(now) = branch_value(text, name, key)
             && now != *value
         {
+            let now = now.replace(stands_for_a_byte, "\u{FFFD}");
             found.push(format!("branch.{name}.{key} = {now}"));
         }
     }
@@ -236,32 +289,35 @@ impl Drop for ConfigEdit {
 }
 
 impl ConfigEdit {
-    /// Takes `config.lock` and reads the config. A file that is not UTF-8 is refused (nothing changed).
+    /// Takes `config.lock` and reads the config.
     pub fn begin(common_directory: &Path, operation: &str) -> Result<ConfigEdit> {
-        let path = common_directory.join("config");
-        let lock = common_directory.join("config.lock");
+        ConfigEdit::begin_file(&common_directory.join("config"), operation)
+    }
+
+    /// `begin` for the configuration file at `file`. Through a link it is the file named that is locked and replaced,
+    /// as Git's lock does it, and the link stays.
+    pub fn begin_file(file: &Path, operation: &str) -> Result<ConfigEdit> {
+        let path = match std::fs::symlink_metadata(file) {
+            Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(file)
+                .map_err(|e| crate::process::git_error(format!("fatal: cannot read config: {e}"), 128))?,
+            _ => file.to_path_buf(),
+        };
+        let mut lock = path.clone().into_os_string();
+        lock.push(".lock");
+        let lock = std::path::PathBuf::from(lock);
+        let name = lock.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match super::lock_file::create_exclusive(&lock) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(super::lock_error(operation, "config.lock"));
+                return Err(super::lock_error(operation, name));
             }
             Err(e) => {
-                return Err(crate::process::git_error(format!("fatal: unable to create config.lock: {e}"), 128));
+                return Err(crate::process::git_error(format!("fatal: unable to create {name}: {e}"), 128));
             }
         }
         let mut edit = ConfigEdit { path, lock, text: None, done: false };
         match std::fs::read(&edit.path) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => edit.text = Some(text),
-                Err(_) => {
-                    return Err(unsupported_error(
-                        operation.to_string(),
-                        "the repository's config file is not UTF-8, so its branch settings cannot be moved safely; \
-                         nothing was changed"
-                            .to_string(),
-                    ));
-                }
-            },
+            Ok(bytes) => edit.text = Some(decode(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(crate::process::git_error(
@@ -282,7 +338,7 @@ impl ConfigEdit {
     pub fn commit(mut self, text: &str) -> Result<()> {
         let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&self.lock).map_err(io)?;
-        std::io::Write::write_all(&mut file, text.as_bytes()).and_then(|()| file.sync_all()).map_err(io)?;
+        std::io::Write::write_all(&mut file, &encode(text)).and_then(|()| file.sync_all()).map_err(io)?;
         drop(file);
         // the new file keeps the mode of the old one (a config made private stays private)
         if let Ok(meta) = std::fs::metadata(&self.path) {
@@ -573,6 +629,11 @@ fn maybe_remove_section(events: &[Event], seen: &[usize], begin: &mut usize, end
     *end = if i < events.len() { events[i].begin } else { events[events.len() - 1].end };
 }
 
+/// How many variables named `key` (as for [`unset_all`]) `text` has; None where Git would not read the file.
+pub fn count_of(text: &str, key: &str) -> Option<usize> {
+    Some(events(text, key)?.iter().filter(|event| event.kind == Kind::Entry { matched: true }).count())
+}
+
 /// `text` as `git config --unset-all <key>` leaves it (`git_config_set_multivar_in_file_gently` with no value, Git
 /// 2.18 and later): every variable named `key` (lower case, `section.name`) is removed with the white space before
 /// it on its line, and a section left with nothing in it goes too unless a comment is in or around it; text left
@@ -632,6 +693,17 @@ mod tests {
             remove_branch_sections(TEXT, "x").unwrap(),
             "# top\n[Branch \"x\"]\n\textra=1\n[core]\n\tbare = false\n"
         );
+    }
+
+    #[test]
+    fn bytes_outside_utf_8_come_back_as_they_were() {
+        // Latin-1, a cut UTF-8 sequence, a surrogate's bytes, real UTF-8, and a character of the range used for bytes
+        let mut bytes = b"[a]\n\tname = J\xf6rg \xc9\x80 \xe2\x82 \xed\xa0\x80 \xff\n".to_vec();
+        bytes.extend_from_slice("\u{e9}\u{10FFC3}\u{FFFD}\n".as_bytes());
+        let text = decode(&bytes);
+        assert_eq!(encode(&text), bytes);
+        assert!(text.contains("\u{e9}") && text.contains('\u{240}'));
+        assert_eq!(decode(b"plain \xc3\xa9"), "plain \u{e9}");
     }
 
     #[test]

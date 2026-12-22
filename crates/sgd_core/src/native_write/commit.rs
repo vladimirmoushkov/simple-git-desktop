@@ -172,6 +172,7 @@ pub fn commit(
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
     let pick = pick_in_progress(&repo)?;
     let ids = super::format_of(&repo)?;
+    merge_heads(&repo)?;
     let from_merge_msg = request.message.trim().is_empty();
     if from_merge_msg && !(pick.is_some() && repo.path().join("MERGE_MSG").is_file()) {
         anyhow::bail!("A commit message is required.");
@@ -454,11 +455,33 @@ fn pick_in_progress(repo: &Repository) -> Result<Option<Pick>> {
     Ok(Some(Pick { id, author }))
 }
 
+/// The commits a merge in progress brings in (none when there is no `MERGE_HEAD`). Each line becomes a parent, so one that
+/// is not understood stops the commit: a merge committed without it would lose that side for good. Git also takes what
+/// it can resolve to a commit (a shortened id, a name), which no Git writes there: refused by name.
 fn merge_heads(repo: &Repository) -> Result<Vec<Oid>> {
+    let text = match std::fs::read(repo.path().join("MERGE_HEAD")) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(git_error(format!("fatal: could not open MERGE_HEAD for reading: {e}"), 128)),
+    };
     let ids = super::format_of(repo)?;
-    Ok(std::fs::read_to_string(repo.path().join("MERGE_HEAD"))
-        .map(|text| text.lines().filter_map(|line| ids.parse(line.trim()).ok()).collect())
-        .unwrap_or_default())
+    text.lines()
+        .map(|line| {
+            let line = line.trim();
+            if let Ok(id) = ids.parse(line)
+                && repo.find_commit(id).is_ok()
+            {
+                return Ok(id);
+            }
+            if repo.revparse_single(line).is_ok_and(|object| object.peel_to_commit().is_ok()) {
+                return Err(crate::process::unsupported_error(
+                    "commit",
+                    format!("MERGE_HEAD has '{line}', which is not the full id of a commit; nothing was changed"),
+                ));
+            }
+            Err(git_error(format!("fatal: Corrupt MERGE_HEAD file ({line})"), 128))
+        })
+        .collect()
 }
 
 #[allow(dead_code)]

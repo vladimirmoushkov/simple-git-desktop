@@ -6,8 +6,6 @@
 //! short text and pads it with zeros. A zero id comes from the format too, because in libgit2 2.0 the zero of one kind is
 //! not equal to the zero of the other.
 
-#![allow(dead_code)] // the callers move here file by file (tests/object_id_lint.rs has the list)
-
 use git2::{Index, ObjectFormat, ObjectType, Oid, Repository};
 use std::ops::Deref;
 use std::path::Path;

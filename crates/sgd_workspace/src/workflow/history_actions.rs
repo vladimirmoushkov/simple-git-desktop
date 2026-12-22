@@ -1272,17 +1272,23 @@ mod tests {
 
     #[test]
     fn a_failed_write_patch_keeps_the_existing_target_and_removes_the_temporary_file() {
-        // Over the export limit for the built-in engine: the export fails before the first byte is written.
-        let big = "a line of text that is long enough\n".repeat(150_000);
-        let checkout = Checkout::new("failed", &big, &format!("{big}one more\n"));
+        // A comparison that cannot be read (the checkout's objects are gone): the export fails before the first byte.
+        let checkout = Checkout::new("failed", "one\n", "one\ntwo\n");
+        let git = sgd_core::Git::native(Vec::new());
+        let location = git.open(&checkout.repo()).expect("opened");
         let target = checkout.folder().join("a.patch");
         std::fs::write(&target, "old patch\n").unwrap();
-        export(&checkout, &target, &Cancel::new()).expect_err("over the export limit");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old patch\n", "the existing patch is kept");
-        assert_eq!(checkout.names(), ["a.patch"], "the temporary file is removed");
-        // And where no target exists, none appears.
         let fresh = checkout.folder().join("fresh.patch");
-        export(&checkout, &fresh, &Cancel::new()).expect_err("over the export limit");
-        assert_eq!(checkout.names(), ["a.patch"]);
+        let missing = request(&checkout.repo().display().to_string(), "a.txt");
+        let objects = checkout.repo().join(".git").join("objects");
+        let moved = checkout.root.join("objects-moved");
+        std::fs::rename(&objects, &moved).expect("objects moved away");
+        let first = write_patch(&git, &location, &missing, &target, &Cancel::new());
+        let second = write_patch(&git, &location, &missing, &fresh, &Cancel::new());
+        std::fs::rename(&moved, &objects).expect("objects restored");
+        first.expect_err("unreadable comparison");
+        second.expect_err("unreadable comparison");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old patch\n", "the existing patch is kept");
+        assert_eq!(checkout.names(), ["a.patch"], "the temporary file is removed, and no target appears");
     }
 }

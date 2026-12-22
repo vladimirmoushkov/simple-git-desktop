@@ -149,15 +149,24 @@ impl Git {
     /// checkout) says something changed; the rest is the last answer's. Anything the journal cannot vouch for (another
     /// index, HEAD or configuration, a lost event, a journal that does not start where the last answer was read) is a
     /// full read, so the answer is always the full read's. `last_route("status")` is `"incremental"` when only the
-    /// journal's paths were read. A command-route instance without the in-process status reads `status`.
+    /// journal's paths were read. A command-route instance without the in-process status reads `status`. A working
+    /// folder on a network drive or share is always read in full: its change notifications are not to be trusted
+    /// (design note `speedup-native`, 3.6).
     pub fn status_since(
         &self,
         location: &RepositoryLocation,
         journal: &crate::WatchJournal,
     ) -> Result<RepositoryStatus> {
-        if location.worktree_path.is_none() {
+        let Some(worktree) = &location.worktree_path else {
             return self.status(location);
-        }
+        };
+        let untrusted;
+        let journal = if journal.paths.is_some() && crate::speed_up::is_network_path(worktree) {
+            untrusted = crate::WatchJournal { paths: None, ..journal.clone() };
+            &untrusted
+        } else {
+            journal
+        };
         let route = |incremental: bool| if incremental { "incremental" } else { "native" };
         if self.is_native() {
             if self.read_options().status == ReadRoute::Command {
@@ -198,7 +207,20 @@ impl Git {
     /// the upstream and the operation are read without the working folder, and `refused` carries the reason for
     /// Changes to show. Any other failure is returned as it is.
     pub fn status_or_refusal(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
-        match self.status(location) {
+        self.or_refusal(location, self.status(location))
+    }
+
+    /// `status_or_refusal` read with `status_since`: only the journal's paths again when it can vouch for the rest.
+    pub fn status_since_or_refusal(
+        &self,
+        location: &RepositoryLocation,
+        journal: &crate::WatchJournal,
+    ) -> Result<RepositoryStatus> {
+        self.or_refusal(location, self.status_since(location, journal))
+    }
+
+    fn or_refusal(&self, location: &RepositoryLocation, read: Result<RepositoryStatus>) -> Result<RepositoryStatus> {
+        match read {
             Err(error) if self.is_native() && unsupported(&error).is_some() => {
                 native::read_status_basics(self, location, format!("{error:#}")).map_err(|_| error)
             }

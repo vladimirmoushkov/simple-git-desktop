@@ -190,6 +190,8 @@ fn history_modes(
         git_ok(dir, &["add", "-A"]);
         for path in executable {
             git_ok(dir, &["update-index", "--chmod=+x", "--", path]);
+            // (the file too, or it differs from the commit where files have modes)
+            common::make_executable(&dir.join(path)).unwrap();
         }
         git_dated_ok(dir, when, &["commit", "-q", "-m", "change"]);
     };
@@ -903,7 +905,7 @@ fn a_merge_with_the_base_given_is_merged_like_merge_tree_with_merge_base() {
     git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
     git_ok(&dir, &["switch", "-q", "-c", "side"]);
     write(&dir, "a.txt", &LINES.replace("alpha one", "alpha ONE"));
-    git_ok(&dir, &["commit", "-qam", "first on the side"]);
+    git_dated_ok(&dir, T0 + 50, &["commit", "-qam", "first on the side"]);
     let parent = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
     write(&dir, "b.txt", &LINES.replace("zeta six", "zeta SIX"));
     git_dated_ok(&dir, T0 + 100, &["commit", "-qam", "second on the side"]);

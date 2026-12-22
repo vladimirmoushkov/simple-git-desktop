@@ -754,12 +754,12 @@ fn end_to_end(
             7 => {
                 let folder = git_dir(copy).join("hooks");
                 std::fs::create_dir_all(&folder).unwrap();
-                std::fs::write(folder.join("pre-merge-commit"), "#!/bin/sh\necho 'not now'\nexit 1\n").unwrap();
+                crate::common::write_hook(folder.join("pre-merge-commit"), "#!/bin/sh\necho 'not now'\nexit 1\n").unwrap();
             }
             8 => {
                 let folder = git_dir(copy).join("hooks");
                 std::fs::create_dir_all(&folder).unwrap();
-                std::fs::write(
+                crate::common::write_hook(
                     folder.join("prepare-commit-msg"),
                     "#!/bin/sh\nprintf '# a comment\\nSigned-off-by: Hook <hook@example.com>\\n' >> \"$1\"\n",
                 )

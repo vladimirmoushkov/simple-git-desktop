@@ -34,7 +34,7 @@ fn facts(repository: Option<RepositoryDiagnostics>, open: bool) -> DiagnosticsFa
         runtime: "Rust 1.100".into(),
         process_architecture: "x64".into(),
         os_architecture: "x64".into(),
-        git_engine: "built-in (libgit2 1.9.7)".into(),
+        git_engine: "built-in (libgit2 1.9.8)".into(),
         ui_scale: 1.5,
         theme: ThemePreference::System,
         is_dark: true,
@@ -60,7 +60,7 @@ fn the_text_has_one_fact_per_line_and_the_home_folder_as_a_tilde() {
         "OS: Windows 11 (10.0.26100)".into(),
         "Runtime: Rust 1.100".into(),
         "Architecture: x64".into(),
-        "Git engine: built-in (libgit2 1.9.7)".into(),
+        "Git engine: built-in (libgit2 1.9.8)".into(),
         "UI scale: 150 %".into(),
         "Theme: dark (follows the system)".into(),
         "Repository: open".into(),
@@ -92,7 +92,7 @@ fn unknown_facts_say_so_and_a_bare_repository_has_no_speed_up_lines() {
     open.is_dark = false;
     let text = DiagnosticsReport::format(&open, Some(HOME), Some("mira"));
     assert!(text.contains("\nArchitecture: arm64 (OS x64)\n"));
-    assert!(text.contains("\nGit engine: built-in (libgit2 1.9.7)\n"));
+    assert!(text.contains("\nGit engine: built-in (libgit2 1.9.8)\n"));
     assert!(!text.contains("Git path"));
     assert!(text.contains("\nTheme: light (Light chosen)\n"));
     assert!(text.contains(

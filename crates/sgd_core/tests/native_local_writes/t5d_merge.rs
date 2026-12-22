@@ -310,7 +310,7 @@ fn the_hooks_a_merge_runs_are_gits_and_in_its_order() {
                 let body = format!(
                     "#!/bin/sh\necho \"== {hook} $* [$(ls .git | grep -E '^(MERGE_HEAD|MERGE_MODE|MERGE_MSG|ORIG_HEAD|AUTO_MERGE)$' | tr '\\n' ' ')] $(head -1 .git/MERGE_MSG 2>/dev/null)\" >> .git/hooklog\n"
                 );
-                std::fs::write(folder.join(hook), body).unwrap();
+                crate::common::write_hook(folder.join(hook), body).unwrap();
             }
         });
         let (o, n) = merge_both(&pair, "side", T0 + 300);
@@ -348,7 +348,7 @@ fn install_hook(pair: &Pair, name: &str, body: &str) {
     pair.both(|d| {
         let folder = git_dir(d).join("hooks");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+        crate::common::write_hook(folder.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
     });
 }
 
@@ -519,4 +519,86 @@ fn an_invalid_cleanup_value_stops_every_merge_before_anything_changes() {
             same_text(&what, &pair, &o, &n);
         }
     }
+}
+
+/// A diverged history whose two sides touch different files: a true merge, which needs an identity for its commit (G3 H1).
+fn diverged(sb: &Sandbox, name: &str) -> Pair {
+    let _ = name;
+    history(
+        sb,
+        |d| {
+            replace_line(d, "a.txt", "line 2", "line 2 side");
+            commit_all(d, T0 + 60, "side");
+        },
+        |d| {
+            write(d, "b.txt", "b main\n");
+            commit_all(d, T0 + 120, "main");
+        },
+    )
+}
+
+/// G3 H1: with no identity Git refuses a true merge before it merges: the files, the index, the state files and the locks stay as they
+/// were. The engine looked for the identity after it had written the merged files and staged them.
+#[test]
+fn a_merge_without_an_identity_changes_nothing_like_git() {
+    let sb = Sandbox::new("t5d_merge_noident");
+    let pair = diverged(&sb, "noident");
+    pair.both(|d| {
+        git_ok(d, &["config", "--unset", "user.name"]);
+        git_ok(d, &["config", "--unset", "user.email"]);
+        git_ok(d, &["config", "user.useConfigOnly", "true"]);
+    });
+    let before = snapshot(&pair.native);
+    let cancel = Cancel::new();
+    let (git_tip, native_tip) = (tip(&pair.git), tip(&pair.native));
+    let mut plain = base_variables();
+    let git = Git::with_environment(super::common::git_executable(), std::mem::take(&mut plain));
+    git.locations().confirmed();
+    let o = git.merge_branch(&location(&pair.git), "main", &git_tip, "side", None, &cancel);
+    let n = native().merge_branch(&pair.location(), "main", &native_tip, "side", None, &cancel);
+    let (o, n) = (o.expect_err("git refuses"), n.expect_err("the engine refuses"));
+    assert!(o.to_string().contains("identity unknown"), "{o}");
+    assert!(n.to_string().contains("identity unknown"), "{n}");
+    assert_eq!(read(&pair.native, "a.txt"), read(&pair.git, "a.txt"), "the file");
+    assert_same("a merge without an identity", &pair);
+    assert_eq!(state_files(&pair.git), state_files(&pair.native), "the state files");
+    assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
+    // nothing but ORIG_HEAD (which Git writes first) differs from before
+    let after = snapshot(&pair.native);
+    assert_eq!(before, after, "the repository is as it was (ORIG_HEAD is not in the snapshot)");
+    assert!(!state_files(&pair.native).contains("[MERGE_HEAD]") && !state_files(&pair.native).contains("[AUTO_MERGE]"));
+}
+
+/// G3 H1: a committer date Git reads and the engine does not (ISO, no zone) is declined by name before anything is written; Git merges.
+#[test]
+fn a_merge_with_a_date_the_engine_does_not_read_is_declined_before_it_writes() {
+    let sb = Sandbox::new("t5d_merge_isodate");
+    let pair = diverged(&sb, "isodate");
+    let before_snapshot = snapshot(&pair.native);
+    let before_state = state_files(&pair.native);
+    let cancel = Cancel::new();
+    let native_tip = tip(&pair.native);
+    let n = native_with(&[("GIT_COMMITTER_DATE", "2023-11-14T22:13:20")]).merge_branch(
+        &pair.location(),
+        "main",
+        &native_tip,
+        "side",
+        None,
+        &cancel,
+    );
+    let error = n.expect_err("declined");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    assert_eq!(snapshot(&pair.native), before_snapshot, "files, index, refs and reflogs");
+    assert_eq!(state_files(&pair.native), before_state, "no ORIG_HEAD, MERGE_HEAD or AUTO_MERGE appeared");
+    assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
+    // the same date with a raw form: the merge is made
+    let again = native_with(&[("GIT_COMMITTER_DATE", "1700000300 +0000")]).merge_branch(
+        &pair.location(),
+        "main",
+        &native_tip,
+        "side",
+        None,
+        &cancel,
+    );
+    assert!(again.is_ok(), "{again:?}");
 }

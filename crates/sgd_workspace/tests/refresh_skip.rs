@@ -23,14 +23,22 @@ struct FakeWatcher {
     watches: Watches,
     next: std::sync::atomic::AtomicU64,
     fails: bool,
+    /// The watches drain (their events are raised as they are made, so nothing is ever queued): the status reads only
+    /// the journal's paths. Without, every status is a full read.
+    drains: bool,
 }
 
 struct Stop {
     id: u64,
     watches: Watches,
+    drains: bool,
 }
 
-impl sgd_workspace::platform::Watching for Stop {}
+impl sgd_workspace::platform::Watching for Stop {
+    fn drain(&self, _: Duration) -> bool {
+        self.drains
+    }
+}
 
 impl Drop for Stop {
     fn drop(&mut self) {
@@ -45,7 +53,7 @@ impl FileWatcher for FakeWatcher {
         }
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.watches.lock().unwrap().push((id, folder.to_path_buf(), Arc::new(changed)));
-        Ok(Box::new(Stop { id, watches: self.watches.clone() }))
+        Ok(Box::new(Stop { id, watches: self.watches.clone(), drains: self.drains }))
     }
 }
 
@@ -206,11 +214,25 @@ struct Fixture {
 
 impl Fixture {
     fn new(cx: &mut TestAppContext, name: &str) -> Fixture {
+        Self::with(cx, name, FakeWatcher::default())
+    }
+
+    /// With watches that drain: a status after the first reads only what the watcher reported.
+    fn draining(cx: &mut TestAppContext, name: &str) -> Fixture {
+        Self::with(cx, name, FakeWatcher { drains: true, ..FakeWatcher::default() })
+    }
+
+    fn with(cx: &mut TestAppContext, name: &str, watcher: FakeWatcher) -> Fixture {
         let sandbox = Sandbox::new(name);
         let repo = sandbox.repository("repo", &[("a.txt", "one\n"), ("b.txt", "two\n")]);
         sandbox.write(&repo, "a.txt", "one edited\n");
-        let watcher = Arc::new(FakeWatcher::default());
-        let harness = Harness::open_with(cx, &repo, Some(watcher.clone()));
+        let watcher = Arc::new(watcher);
+        // the watches that drain are the built-in engine's speed-up: it reads the journal
+        let harness = if watcher.drains {
+            Harness::open_native_with(cx, &repo, watcher.clone()).0
+        } else {
+            Harness::open_with(cx, &repo, Some(watcher.clone()))
+        };
         let controller = harness.controller.clone();
         assert!(pump(cx, |cx| controller
             .read_with(cx, |c, _| { c.session().is_some_and(|session| c.watch().is_watching(&session.location)) })));
@@ -225,6 +247,11 @@ impl Fixture {
         self.harness.controller.read_with(cx, |c, _| {
             c.session().and_then(|session| session.location.worktree_path.clone()).expect("a worktree is open")
         })
+    }
+
+    /// How the last status was read: `"incremental"` when only the journal's paths were.
+    fn route(&self, cx: &mut TestAppContext) -> Option<&'static str> {
+        self.harness.controller.read_with(cx, |c, _| c.session().and_then(|session| session.git.last_route("status")))
     }
 
     /// Activation as the shell does it after its debounce; returns whether a status was read.
@@ -312,4 +339,64 @@ fn f5_always_reads(cx: &mut TestAppContext) {
     assert_ne!(controller.read_with(cx, |c, _| c.generation()), generation);
     // F5's read is a baseline too.
     assert!(!fixture.activate(cx));
+}
+
+/// The speed-up (design note `speedup-native`, 3.3): with watches that drain, a refresh reads again only the paths the
+/// watcher reported, and the answer is the full read's. The read right after opening and the one after the watches
+/// started are full (a change made before they ran raised no event); a commit made in a terminal (another index) is
+/// read in full again.
+#[gpui::test]
+fn an_edit_the_watcher_reports_is_all_that_is_read_again(cx: &mut TestAppContext) {
+    let fixture = Fixture::draining(cx, "edit_alone");
+    assert_ne!(fixture.route(cx), Some("incremental"), "the first reads are full");
+    fixture.sandbox.write(&fixture.repo, "b.txt", "two edited\n");
+    fixture.watcher.raise(Some(&fixture.worktree(cx).join("b.txt")));
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("incremental"));
+    let mut paths = fixture.harness.unstaged_paths(cx);
+    paths.sort();
+    assert_eq!(paths, ["a.txt", "b.txt"], "the kept row and the one read again");
+    fixture.sandbox.write(&fixture.repo, "c.txt", "new\n");
+    fixture.watcher.raise(Some(&fixture.worktree(cx).join("c.txt")));
+    fixture.harness.refresh(cx);
+    assert_eq!(fixture.route(cx), Some("incremental"), "F5 reads only what changed too");
+    assert!(fixture.harness.unstaged_paths(cx).iter().any(|path| path == "c.txt"));
+    run(&fixture.repo, &["add", "c.txt"]);
+    run(&fixture.repo, &["commit", "-q", "-am", "Commit from a terminal"]);
+    assert!(fixture.activate(cx));
+    assert_ne!(fixture.route(cx), Some("incremental"), "another index is read in full");
+    assert!(fixture.harness.unstaged_paths(cx).is_empty());
+}
+
+/// T4 (design note `speedup-native`, section 7): events the watcher lost (an injected None) and a flood of 200,000
+/// events (past the journal's bound) both end in a full read with the right answer; the next edit is read alone again.
+#[gpui::test]
+fn lost_events_and_a_flood_of_events_end_in_a_full_read(cx: &mut TestAppContext) {
+    let fixture = Fixture::draining(cx, "flood");
+    let worktree = fixture.worktree(cx);
+    fixture.sandbox.write(&fixture.repo, "b.txt", "two edited\n");
+    fixture.watcher.raise(Some(&worktree.join("b.txt")));
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("incremental"));
+
+    fixture.sandbox.write(&fixture.repo, "lost.txt", "written while events were lost\n");
+    fixture.watcher.raise(None);
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("native"), "lost events: a full read");
+    assert!(fixture.harness.unstaged_paths(cx).iter().any(|path| path == "lost.txt"));
+
+    fixture.sandbox.write(&fixture.repo, "flood/kept.txt", "kept\n");
+    for n in 0..200_000 {
+        fixture.watcher.raise(Some(&worktree.join(format!("flood/gone{}.tmp", n % 1000))));
+    }
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("native"), "a flood: a full read");
+    let mut paths = fixture.harness.unstaged_paths(cx);
+    paths.sort();
+    assert_eq!(paths, ["a.txt", "b.txt", "flood/kept.txt", "lost.txt"]);
+
+    fixture.sandbox.write(&fixture.repo, "a.txt", "one edited again\n");
+    fixture.watcher.raise(Some(&worktree.join("a.txt")));
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("incremental"), "after the full read the journal answers again");
 }

@@ -149,13 +149,12 @@ fn a_patch_that_is_not_made_in_process_is_unsupported_with_its_reason() {
     full.full_context = true;
     assert!(!f.git.patch(&f.location, &full).expect("full context").is_empty());
     assert!(f.git.cli_attempts().is_empty());
-    // An untracked text file over the size limit (4 MiB).
+    // An untracked text file of 4 MiB is made in-process too (large text files are read like Git reads them).
     std::fs::write(f.path.join("big.txt"), "a line of text that repeats\n".repeat(160_000)).unwrap();
     let mut big = worktree_request(&f, DiffKind::Untracked);
     big.path = "big.txt".into();
-    let found = assert_declined(f.git.patch(&f.location, &big), &f.git, "untracked, large");
-    assert_eq!(found.operation, "read the patch of a file");
-    assert!(found.requirement.contains("larger than"), "{found:?}");
+    assert!(!f.git.patch(&f.location, &big).expect("untracked, large").is_empty());
+    assert!(f.git.cli_attempts().is_empty());
     // A renamed file that is not staged (only staged changes and commits pair a rename).
     let mut renamed = worktree_request(&f, DiffKind::Worktree);
     renamed.old_path = Some("old.txt".into());

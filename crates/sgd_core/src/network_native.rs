@@ -91,28 +91,67 @@ fn is_missing_remote(name: &str) -> anyhow::Error {
     )
 }
 
-/// The replacement of the longest `url.<base>.<suffix>` prefix that `url` starts with, as Git's `alias_url` does it.
-fn replace_prefix(config: &Config, url: &str, suffix: &str) -> Option<String> {
-    let mut entries = config.entries(Some(&format!(r"url\..*\.{suffix}"))).ok()?;
-    let mut best: Option<(usize, String)> = None;
+/// The `url.<base>.<suffix>` rules: each base with its values, the bases in the order they were first named.
+fn url_rules(config: &Config, suffix: &str) -> Vec<(String, Vec<String>)> {
+    let mut rules: Vec<(String, Vec<String>)> = Vec::new();
+    let Ok(mut entries) = config.entries(Some(&format!(r"url\..*\.{suffix}"))) else { return rules };
+    let dotted = format!(".{suffix}");
     while let Some(Ok(entry)) = entries.next() {
         // a setting without a value has none to compare (and `value()` panics for it)
         if !entry.has_value() {
             continue;
         }
         let (Ok(name), Ok(value)) = (entry.name(), entry.value()) else { continue };
-        if value.is_empty()
-            || !url.starts_with(value)
-            || best.as_ref().is_some_and(|(length, _)| value.len() <= *length)
-        {
-            continue;
-        }
-        let base = name.strip_prefix("url.").and_then(|rest| rest.strip_suffix(&format!(".{suffix}")));
-        if let Some(base) = base {
-            best = Some((value.len(), format!("{base}{}", &url[value.len()..])));
+        let Some(base) = name.strip_prefix("url.").and_then(|rest| rest.strip_suffix(&dotted)) else { continue };
+        match rules.iter_mut().find(|(known, _)| known == base) {
+            Some((_, values)) => values.push(value.to_string()),
+            None => rules.push((base.to_string(), vec![value.to_string()])),
         }
     }
-    best.map(|(_, replaced)| replaced)
+    rules
+}
+
+/// The replacement of the longest `url.<base>.<suffix>` prefix that `url` starts with, as Git's `alias_url` does it: of
+/// two equally long prefixes the one whose base was named first wins, and an empty value starts every address.
+fn replace_prefix(config: &Config, url: &str, suffix: &str) -> Option<String> {
+    let rules = url_rules(config, suffix);
+    let mut best: Option<(usize, &str)> = None;
+    for (base, values) in &rules {
+        for value in values {
+            if url.starts_with(value.as_str()) && best.is_none_or(|(length, _)| value.len() > length) {
+                best = Some((value.len(), base));
+            }
+        }
+    }
+    best.map(|(length, base)| format!("{base}{}", &url[length..]))
+}
+
+/// libgit2 applies `url.<base>.insteadOf` (and, for a push, `pushInsteadOf`) once more to whatever address it is given
+/// (`git_remote_create_anonymous`, the clone's `origin`), where Git rewrites an address once. When a rule would move the
+/// address the engine worked out, the operation is refused: it never contacts another repository than Git does.
+fn refuse_second_rewrite(config: &Config, address: &str, push: bool) -> Result<()> {
+    let suffixes: &[&str] = if push { &["pushinsteadof", "insteadof"] } else { &["insteadof"] };
+    for suffix in suffixes {
+        for (base, values) in url_rules(config, suffix) {
+            // (libgit2 passes over an empty value)
+            let moves = values.iter().any(|value| {
+                !value.is_empty()
+                    && address.strip_prefix(value.as_str()).is_some_and(|rest| format!("{base}{rest}") != address)
+            });
+            if moves {
+                let setting = format!("url.{}.{suffix}", crate::network_conn::anonymize_url(&base));
+                return Err(crate::network_error::refused(
+                    setting.clone(),
+                    format!(
+                        "The setting '{setting}' would rewrite the address a second time, after Git's own rules were \
+                         applied, so Simple Git Desktop could reach another repository than Git does. Nothing was sent. \
+                         Set the remote's address to the final one, or remove the rule."
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `url.<base>.insteadOf` applied to an address (the longest matching prefix wins).
@@ -134,19 +173,31 @@ fn config_values(config: &Config, key: &str) -> Vec<String> {
     found
 }
 
-/// The addresses of a remote the way Git works them out: every `remote.<name>.url` with `insteadOf` applied; for a
-/// push the `pushurl` ones (with `insteadOf`), else the urls with `insteadOf` and then `pushInsteadOf`.
-fn remote_addresses(config: &Config, name: &str, push: bool) -> Vec<String> {
-    let urls: Vec<String> =
-        config_values(config, &format!("remote.{name}.url")).iter().map(|url| instead_of(config, url)).collect();
-    if !push {
-        return urls;
+/// `remote.<name>.url` or `.pushurl` as Git lists them: an empty value empties the list before it.
+fn address_list(config: &Config, key: &str) -> Vec<String> {
+    let mut values = config_values(config, key);
+    if let Some(last_empty) = values.iter().rposition(String::is_empty) {
+        values.drain(..=last_empty);
     }
-    let push_urls = config_values(config, &format!("remote.{name}.pushurl"));
-    if !push_urls.is_empty() {
-        return push_urls.iter().map(|url| instead_of(config, url)).collect();
+    values
+}
+
+/// The addresses of a remote the way Git works them out (`remote.c`, `alias_all_urls`). A fetch uses the `url`s after
+/// `insteadOf`. A push uses the `pushurl`s after `insteadOf` (`pushInsteadOf` never touches them); without one, the
+/// `url`s a `pushInsteadOf` rule matches as they are written, those only; without such a rule, the fetch addresses.
+pub(crate) fn remote_addresses(config: &Config, name: &str, push: bool) -> Vec<String> {
+    let urls = address_list(config, &format!("remote.{name}.url"));
+    if push {
+        let own = address_list(config, &format!("remote.{name}.pushurl"));
+        if !own.is_empty() {
+            return own.iter().map(|url| instead_of(config, url)).collect();
+        }
+        let matched: Vec<String> = urls.iter().filter_map(|url| replace_prefix(config, url, "pushinsteadof")).collect();
+        if !matched.is_empty() {
+            return matched;
+        }
     }
-    urls.into_iter().map(|url| replace_prefix(config, &url, "pushinsteadof").unwrap_or(url)).collect()
+    urls.iter().map(|url| instead_of(config, url)).collect()
 }
 
 /// A name that is no configured remote but names a place: `.`, a path or an address.
@@ -476,6 +527,7 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
+        refuse_second_rewrite(&self.config, &link.connect_url, false)?;
         link.use_remote_proxy(self.config.get_string(&format!("remote.{name}.proxy")).ok());
         let anonymous_merges = self.repo.find_remote(&name).is_err() && !merges_of.is_empty();
         let mut specs: Vec<Spec> = specs.iter().filter_map(|text| Spec::parse(text)).collect();
@@ -715,6 +767,7 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
+        refuse_second_rewrite(&self.config, &link.connect_url, false)?;
         if saved {
             link.use_remote_proxy(self.config.get_string(&format!("remote.{name}.proxy")).ok());
         }
@@ -886,6 +939,7 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, true, false)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
+        refuse_second_rewrite(&self.config, &link.connect_url, true)?;
         link.use_remote_proxy(self.config.get_string(&format!("remote.{remote_name}.proxy")).ok());
         if let Some(path) = local_path(&url) {
             let absolute = if path.is_absolute() {
@@ -1238,25 +1292,14 @@ impl Git {
         if remote != rewrite.remote || merge != rewrite.remote_ref {
             return Err(upstream_changed());
         }
-        let found = engine.repo.find_remote(&remote).map_err(|_| upstream_changed())?;
-        let count = |key: String| -> usize {
-            let mut count = 0;
-            if let Ok(mut entries) = engine.config.multivar(&key, None) {
-                while let Some(Ok(_)) = entries.next() {
-                    count += 1;
-                }
-            }
-            count
-        };
-        let push_urls = count(format!("remote.{remote}.pushurl"));
-        if (if push_urls > 0 { push_urls } else { count(format!("remote.{remote}.url")) }) != 1 {
+        engine.repo.find_remote(&remote).map_err(|_| upstream_changed())?;
+        let mut addresses = remote_addresses(&engine.config, &remote, true);
+        if addresses.len() != 1 {
             return Err(git_error("Remote rewrite requires a single push URL.", 1));
         }
-        let push_url = found.pushurl().ok().flatten().or_else(|| found.url().ok()).unwrap_or_default().to_string();
-        if push_url != rewrite.push_url {
+        if addresses.pop().as_ref() != Some(&rewrite.push_url) {
             return Err(upstream_changed());
         }
-        drop(found);
         engine.require_small_rewrite(local, expected)?;
         cancel.check()?;
         let source = format!("refs/heads/{}", rewrite.branch);
@@ -1353,9 +1396,12 @@ impl Git {
                         });
                     }
                 });
-                repository
-                    .checkout_head(Some(&mut options))
-                    .map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
+                repository.checkout_head(Some(&mut options)).map_err(|error| {
+                    match crate::native_write::duplicate_entries(&error) {
+                        Some(refusal) => git_error(refusal, 1),
+                        None => git_error(format!("error: {}", error.message()), 1),
+                    }
+                })?;
                 // Files with attributes libgit2 does not honour are written as Git writes them, or named for the notice
                 let mut notes = std::mem::take(&mut clone_notes);
                 notes.extend(crate::network_clone_files::after_checkout(self, &repository));
@@ -1588,6 +1634,7 @@ impl Git {
         crate::network_policy::check_protocol_allowed_as(self, &global, &connect, from_user)?;
         crate::network_policy::check_transfer_settings(&global, false, true)?;
         let link = Link::new(self, &global, &connect, profile, cancel)?;
+        refuse_second_rewrite(&global, &link.connect_url, false)?;
         let report = |progress_value: Progress| {
             if let Some(report) = progress {
                 report(progress_value);
@@ -1688,8 +1735,11 @@ impl Git {
     /// `git remote get-url -- <remote>`.
     pub(crate) fn native_remote_url(&self, location: &RepositoryLocation, remote: &str) -> Result<String> {
         let repo = open_repository(self, location)?;
-        let found = repo.find_remote(remote).map_err(|_| git_error(format!("error: No such remote '{remote}'"), 2))?;
-        Ok(found.url().unwrap_or_default().to_string())
+        let config = repo.config().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        // libgit2 loads the remote below, and ends the process on an address rule without a value
+        crate::network_policy::check_values_present(&config)?;
+        repo.find_remote(remote).map_err(|_| git_error(format!("error: No such remote '{remote}'"), 2))?;
+        Ok(remote_addresses(&config, remote, false).into_iter().next().unwrap_or_default())
     }
 
     /// The web page of a branch's remote (see `get_remote_page`).

@@ -79,7 +79,7 @@ fn git_guards(main: &Path, wt: &Path, branch: &str) -> Vec<(String, Out)> {
     ]
 }
 
-/// libgit2 (1.9.7) refuses `Branch::delete` of a branch checked out in a linked worktree; it does not guard a plain
+/// libgit2 (1.9.8) refuses `Branch::delete` of a branch checked out in a linked worktree; it does not guard a plain
 /// reference update or setting HEAD, and the guard that is there has a hole (next tests).
 #[test]
 fn libgit2_refuses_to_delete_a_branch_of_a_linked_worktree_but_guards_nothing_else() {
@@ -108,7 +108,7 @@ fn libgit2_refuses_to_delete_a_branch_of_a_linked_worktree_but_guards_nothing_el
     let repo = Repository::open(&pair.native).unwrap();
     let mut feat = repo.find_branch("feat", BranchType::Local).unwrap();
     let deleted = feat.delete();
-    assert!(deleted.is_err(), "libgit2 1.9.7 refuses Branch::delete of a linked worktree's branch");
+    assert!(deleted.is_err(), "libgit2 1.9.8 refuses Branch::delete of a linked worktree's branch");
     assert!(ref_id(&pair.native, "feat").is_some(), "the refused delete removed the branch");
     let delete_error = describe(&deleted.unwrap_err());
     // the other routes are not guarded

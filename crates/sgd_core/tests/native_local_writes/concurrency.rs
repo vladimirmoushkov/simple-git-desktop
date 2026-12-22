@@ -60,7 +60,7 @@ fn a_branch_that_moved_underneath_is_never_overwritten() {
     let script = format!("git update-ref refs/heads/main {other}");
     let folder = git_dir(&pair.native).join("hooks");
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("commit-msg"), format!("#!/bin/sh\n{script}\n")).unwrap();
+    crate::common::write_hook(folder.join("commit-msg"), format!("#!/bin/sh\n{script}\n")).unwrap();
     let request = CommitRequest { message: "race".into(), default_identity: None };
     let error = commit(&native_dated(T0), &pair.location(), &request, &Cancel::new()).expect_err("moved");
     assert!(error.to_string().contains("different value than expected"), "{error}");
@@ -245,7 +245,7 @@ fn a_cancel_in_the_middle_of_a_switch_waiting_for_nothing_is_not_possible_after_
     let sb = Sandbox::new("conc_after_durable");
     let pair = Pair::new(&sb);
     staged(&pair);
-    write(&git_dir(&pair.native), "hooks/post-commit", "#!/bin/sh\nexit 1\n");
+    crate::common::write_hook(git_dir(&pair.native).join("hooks/post-commit"), "#!/bin/sh\nexit 1\n").unwrap();
     let request = CommitRequest { message: "durable".into(), default_identity: None };
     let outcome =
         commit(&native_dated(T0 + 10), &pair.location(), &request, &Cancel::new()).expect("the commit stands");

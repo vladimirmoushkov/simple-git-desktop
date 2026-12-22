@@ -915,6 +915,21 @@ impl<'a> Link<'a> {
         if let Some(redirect) = redirect_refused_in(&message) {
             return redirect.into();
         }
+        if let Some(part) = control_characters_in(&message) {
+            return refused(
+                "remote URL",
+                format!(
+                    "The address of {} has an encoded control character, such as %00 or a line break, in its {part}. \
+                     Such a character could add lines to what is sent to the server, so nothing was sent. Correct the \
+                     remote's address and try again.",
+                    self.display_url
+                ),
+            );
+        }
+        // A fetch or clone from a folder reads the trees it sends, so the refusal of a crafted tree comes from here too
+        if let Some(refusal) = crate::native_write::duplicate_entries(&error) {
+            return git_error(refusal, 128);
+        }
         if lower.contains("wrong passphrase") || lower.contains("unable to extract public key") {
             if let Some((path, true)) = self.state.last_key.borrow().clone() {
                 return NeedsPassphrase { key_path: path, rejected: true }.into();
@@ -1041,6 +1056,24 @@ impl Git {
         let port = if key.alias.is_some() { 22 } else { key.port };
         crate::network_ssh::append_known_host(&key.known_hosts_file, name, port, &key.key_type, &key.key)
     }
+}
+
+/// The part of an address libgit2 (1.9.8 and later) refused for a control character once decoded: "invalid url:
+/// username contains control characters" (also password, host, port, path, query and fragment). Git connects with an
+/// address whose user name is `%00` (it drops the empty name); the engine sends nothing, a known difference from Git
+/// (docs/ARCHITECTURE.md).
+fn control_characters_in(message: &str) -> Option<&'static str> {
+    let part = message.strip_prefix("invalid url: ")?.strip_suffix(" contains control characters")?;
+    Some(match part {
+        "username" => "user name",
+        "password" => "password",
+        "host" => "host name",
+        "port" => "port",
+        "path" => "path",
+        "query" => "query",
+        "fragment" => "fragment",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

@@ -18,13 +18,13 @@
 //! Deviation: the watches start on a thread of their own (C#: `Task.Run`).
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{MAIN_SEPARATOR, Path};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sgd_core::RepositoryLocation;
 
-use crate::platform::{FileWatcher, WatchHandle};
+use crate::platform::{ChangedCallback, FileWatcher, WatchHandle};
 use crate::settings::PathKeys;
 
 /// One watched folder and the paths below it whose events do not count (folders end with a separator).
@@ -95,13 +95,21 @@ impl Root {
 
 struct Watched {
     location: RepositoryLocation,
-    watches: Vec<WatchHandle>,
-    /// The working tree's watch in `watches`, drained before the journal is read.
-    tree: Option<usize>,
+    /// Every root's watch under one handle (one thread on Windows), drained before the journal is read.
+    watch: WatchHandle,
+    /// The working tree is watched (its events feed the journal).
+    tree: bool,
     complete: bool,
     /// An event handler panicked: the platform's watcher thread would have ended with it, and the signal can no longer
     /// be trusted, so the checkout is not "watched" any more (every activation reads the status again).
     failed: Arc<AtomicBool>,
+}
+
+impl Watched {
+    /// Every root is followed, now as at the start.
+    fn is_running(&self) -> bool {
+        self.complete && self.watch.is_whole() && !self.failed.load(Ordering::SeqCst)
+    }
 }
 
 /// C#: `CheckoutWatch`.
@@ -114,6 +122,8 @@ pub struct CheckoutWatch {
     /// Working-tree events are numbered and recorded under this lock, so a position read under it has every path
     /// before it.
     journal: Mutex<Journal>,
+    /// Where the last status's journal ended (`journal_for_status`).
+    status_position: Mutex<u64>,
 }
 
 impl CheckoutWatch {
@@ -125,7 +135,19 @@ impl CheckoutWatch {
             sequence: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             journal: Mutex::new(Journal::default()),
+            status_position: Mutex::new(0),
         })
+    }
+
+    /// The journal for the next status of `location` (`sgd_core::Git::status_since`): from where the last one ended to
+    /// now, and that position moves to now. A status whose answer is lost (cancelled, failed, read in the wrong order)
+    /// costs nothing but a full read next time: the engine reads only the journal's paths when the journal starts where
+    /// its last answer was read.
+    pub fn journal_for_status(&self, location: &RepositoryLocation) -> sgd_core::WatchJournal {
+        let mut position = self.status_position.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let journal = self.journal_since(location, *position);
+        *position = journal.now;
+        journal
     }
 
     /// What changed in the working tree of `location` after the position `since` (a `now` this call returned before),
@@ -136,8 +158,7 @@ impl CheckoutWatch {
     pub fn journal_since(&self, location: &RepositoryLocation, since: u64) -> sgd_core::WatchJournal {
         let current = self.current.lock().unwrap().clone();
         let drained = current.as_ref().is_some_and(|current| {
-            same(&current.location, location)
-                && current.tree.is_some_and(|tree| current.watches[tree].drain(DRAIN_TIMEOUT))
+            same(&current.location, location) && current.tree && current.watch.drain(DRAIN_TIMEOUT)
         });
         let watching = drained && self.is_watching(location);
         let mut journal = self.journal();
@@ -163,9 +184,11 @@ impl CheckoutWatch {
 
     /// Every root of `location` is watched, so an unchanged `sequence` means no change.
     pub fn is_watching(&self, location: &RepositoryLocation) -> bool {
-        self.current.lock().unwrap().as_ref().is_some_and(|current| {
-            current.complete && !current.failed.load(Ordering::SeqCst) && same(&current.location, location)
-        })
+        self.current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|current| current.is_running() && same(&current.location, location))
     }
 
     /// Watches `location` (the previous checkout's watches stop). The watches start on a worker; until all of them
@@ -211,13 +234,7 @@ impl CheckoutWatch {
     /// the folder was first asked about (it is followed from then on); None when nothing is watched. Equal answers
     /// mean no change below the folder in between.
     pub fn sequence_under(&self, folder: &Path) -> Option<u64> {
-        if !self
-            .current
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|current| current.complete && !current.failed.load(Ordering::SeqCst))
-        {
+        if !self.current.lock().unwrap().as_ref().is_some_and(|current| current.is_running()) {
             return None;
         }
         let key = full(&folder.to_string_lossy());
@@ -227,15 +244,14 @@ impl CheckoutWatch {
 
     fn start(self: Arc<Self>, location: RepositoryLocation, generation: u64) {
         let Some(watcher) = self.watcher.clone() else { return };
-        let mut watches = Vec::new();
-        let mut complete = true;
         let failed = Arc::new(AtomicBool::new(false));
-        let mut tree = None;
-        for root in Self::roots(&location) {
+        let roots = Self::roots(&location);
+        let mut folders: Vec<(PathBuf, ChangedCallback)> = Vec::new();
+        for root in &roots {
             let weak = Arc::downgrade(&self);
             let event_root = root.clone();
             let failed = failed.clone();
-            let callback = Box::new(move |path: Option<&Path>| {
+            let callback: ChangedCallback = Box::new(move |path: Option<&Path>| {
                 if let Some(this) = weak.upgrade() {
                     let path = path.map(|path| path.to_string_lossy().into_owned());
                     // A panic here would end the platform's watcher thread without a word. It is counted as lost events
@@ -252,26 +268,29 @@ impl CheckoutWatch {
                     }
                 }
             });
-            let working_tree = root.working_tree;
-            match watcher.watch(Path::new(&root.folder), callback) {
-                Ok(handle) => {
-                    if working_tree {
-                        tree = Some(watches.len());
-                    }
-                    watches.push(handle);
-                }
+            folders.push((PathBuf::from(&root.folder), callback));
+        }
+        let (watch, results) = watcher.watch_all(folders);
+        let mut complete = results.len() == roots.len();
+        let mut tree = false;
+        for (root, result) in roots.iter().zip(results) {
+            match result {
+                Ok(()) => tree |= root.working_tree,
                 Err(error) => {
                     log::info!("not watching {}: {error:#}", root.folder);
                     complete = false;
                 }
             }
         }
-        let watched = Arc::new(Watched { location, watches, tree, complete, failed });
+        let watched = Arc::new(Watched { location, watch, tree, complete, failed });
         let mut current = self.current.lock().unwrap();
         // A newer watch or stop came first: these watches are not needed (dropped here).
         if generation == self.generation.load(Ordering::SeqCst) {
-            // The journal answers from here on: a change before the watches ran raised no event.
+            // The journal answers from here on: a change before the watches ran raised no event. The step makes every
+            // position handed out before this one older than what the journal holds, so no status read then is
+            // trusted with it.
             let mut journal = self.journal();
+            self.bump();
             let now = self.sequence();
             journal.clear_from(now);
             drop(journal);
@@ -404,12 +423,17 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct Fake {
         callbacks: Mutex<Vec<crate::platform::ChangedCallback>>,
+        /// While set, a watch does not start (it waits).
+        hold: AtomicBool,
     }
 
     struct Shared(Arc<Fake>);
 
     impl FileWatcher for Shared {
         fn watch(&self, _: &Path, changed: crate::platform::ChangedCallback) -> anyhow::Result<WatchHandle> {
+            while self.0.hold.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             self.0.callbacks.lock().unwrap().push(changed);
             Ok(Box::new(Drains))
         }
@@ -502,6 +526,41 @@ pub(crate) mod tests {
         let before = watch.sequence();
         watch.stop();
         assert_eq!(watch.journal_since(&location, before).paths, None);
+    }
+
+    /// A status read while the watches were starting (the open's first read) is not trusted with the journal: a change
+    /// made then raised no event. The read after it is full too, and from then on the journal answers.
+    #[test]
+    fn a_status_read_before_the_watches_ran_is_not_trusted_with_the_journal() {
+        let root = std::env::temp_dir().join("sgd-watch-early").join("repo");
+        let git = root.join(".git");
+        let location = RepositoryLocation {
+            common_directory: git.clone(),
+            git_directory: git,
+            worktree_path: Some(root.clone()),
+            is_bare: false,
+        };
+        let fake = Arc::new(Fake::default());
+        let watch = CheckoutWatch::new(Some(Arc::new(Shared(fake.clone()))));
+        fake.hold.store(true, Ordering::SeqCst);
+        watch.watch(&location);
+        let early = watch.journal_for_status(&location);
+        assert_eq!(early.paths, None, "nothing is watched yet");
+        fake.hold.store(false, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !watch.is_watching(&location) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the watches never started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let next = watch.journal_for_status(&location);
+        assert_eq!(next.since, early.now);
+        assert_eq!(next.paths, None, "a change made while the watches started raised no event");
+        let tree = full(&root.to_string_lossy()) + &format!("{MAIN_SEPARATOR}a.txt");
+        (fake.callbacks.lock().unwrap()[0])(Some(Path::new(&tree)));
+        let after = watch.journal_for_status(&location);
+        assert_eq!(after.since, next.now);
+        assert_eq!(after.paths, Some(vec!["a.txt".to_string()]));
+        assert_eq!(watch.journal_for_status(&location).paths, Some(Vec::new()));
     }
 
     /// More paths than the journal holds: it answers only for positions after the one where it filled up.

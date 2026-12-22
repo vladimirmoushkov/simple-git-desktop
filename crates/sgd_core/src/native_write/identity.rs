@@ -163,6 +163,21 @@ fn parse_iso(text: &str) -> Option<Moment> {
 }
 
 /// The signature for a commit: the identity at `GIT_{role}_DATE` or now (local zone). An unreadable date is an error.
+/// Refuses, before anything is written, a `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` (by `role`) that Git reads and this engine does not
+/// (what `signature` would refuse later): a write that makes a commit after changing files must not find that out afterwards.
+pub(crate) fn refuse_unreadable_date(git: &Git, role: Role) -> Result<()> {
+    let variable = role.variable("DATE");
+    match git.variable(&variable).filter(|v| !v.trim().is_empty()) {
+        Some(text) if parse_date(&text).is_none() => Err(crate::process::unsupported_error(
+            "commit",
+            format!(
+                "{variable} is in a form that is not read yet ({text:?}); use a raw `seconds +hhmm` date; nothing was changed"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn signature(git: &Git, role: Role, ident: &Ident) -> Result<Signature<'static>> {
     let variable = role.variable("DATE");
     let signature = match git.variable(&variable).filter(|v| !v.trim().is_empty()) {

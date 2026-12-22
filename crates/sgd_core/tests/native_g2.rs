@@ -285,4 +285,43 @@ fn a_server_that_never_answers_ends_the_operation_with_a_timeout() {
     let waited = started.elapsed();
     assert!(timed_out(&error).is_some(), "not a timeout: {error:#}");
     assert!(waited < std::time::Duration::from_secs(30), "waited {waited:?}");
+
+    // the same server under an https address: the handshake is what is never answered
+    run_git(&work, &["remote", "set-url", "origin", &format!("https://127.0.0.1:{}/a.git", server.port)]);
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    assert!(timed_out(&error).is_some(), "not a timeout: {error:#}");
+}
+
+/// A server that keeps the connection after its first answer and never answers the POST. That is a timeout, with http and with
+/// https; it is not a connection that was closed, so the request is sent once.
+#[test]
+fn a_request_that_is_never_answered_is_a_timeout_and_is_sent_once() {
+    gated!();
+    let tls = init().root.join("tls");
+    let (cert, key) = (tls.join("cert.pem"), tls.join("key.pem"));
+    for secure in [false, true] {
+        let scratch = Scratch::new("g2_hang_post");
+        let mut options = vec!["--hang-post"];
+        if secure {
+            options.extend(["--tls-cert", cert.to_str().unwrap(), "--tls-key", key.to_str().unwrap()]);
+        }
+        let server = harness::backend(if secure { "hang-post-tls" } else { "hang-post" }, &options);
+        let bare = server.bare("a");
+        let seed = scratch.work("seed");
+        harness::commit(&seed, "served.txt", "served", "served");
+        run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+        let work = scratch.work("work");
+        let scheme = if secure { "https" } else { "http" };
+        run_git(&work, &["remote", "add", "origin", &format!("{scheme}://127.0.0.1:{}/a.git", server.port)]);
+        let git = engine();
+        git.set_credential_store(Arc::new(FakeStore::default()));
+        git.trust_certificate("127.0.0.1", server.port, &harness::der_of(&cert));
+        git.set_network_timeouts(std::time::Duration::from_secs(5), std::time::Duration::from_secs(2));
+        let location = git.open(&work).unwrap();
+        let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+        let log = server.header_log();
+        let posts = log.iter().filter(|line| line.starts_with("POST ")).count();
+        assert_eq!(posts, 1, "{scheme}: {error:#}: {log:?}");
+        assert!(timed_out(&error).is_some(), "{scheme}: not a timeout: {error:#}");
+    }
 }

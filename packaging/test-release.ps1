@@ -80,9 +80,12 @@ switch -Regex ($line) {
     '^release list' { Reply @($world.releases | ForEach-Object { @{ tagName = $_.tagName; isLatest = $_.isLatest; isPrerelease = $_.isPrerelease; isDraft = $_.isDraft } }); exit 0 }
     '^release view' { Reply @{ assets = @(@($world.releases | Where-Object { $_.tagName -eq $a[2] })[0].assets) }; exit 0 }
     '^release create' {
-        $assets = @($a | Select-Object -Skip 3 | Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and $_ -notlike '*notes.md' } | ForEach-Object { @{ name = (Split-Path $_ -Leaf); size = (Get-Item -LiteralPath $_).Length } })
-        $sums = @($a | Where-Object { $_ -like '*SHA256SUMS' })[0]
-        $world.releases = @($world.releases) + @(@{ tagName = $a[2]; isLatest = $false; isPrerelease = $true; isDraft = $false; assets = $assets; sums = [IO.File]::ReadAllText($sums) })
+        New-Item -ItemType Directory -Force "$path.assets" | Out-Null
+        $assets = @($a | Select-Object -Skip 3 | Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and $_ -notlike '*notes.md' } | ForEach-Object {
+                Copy-Item -LiteralPath $_ -Destination "$path.assets" -Force
+                @{ name = (Split-Path $_ -Leaf); size = (Get-Item -LiteralPath $_).Length; digest = "sha256:$((Get-FileHash -LiteralPath $_).Hash.ToLowerInvariant())" }
+            })
+        $world.releases = @($world.releases) + @(@{ tagName = $a[2]; isLatest = $false; isPrerelease = $true; isDraft = $false; assets = $assets })
         $world.runs = @($world.runs) + @(@{ databaseId = 900; workflow = 'release-smoke.yml'; workflowName = 'Release smoke test'; event = 'release'; branch = $a[2]; headSha = ''; status = 'completed'; conclusion = $world.smoke; url = 'https://example.com/900' })
         Save; 'https://example.com/release'; exit 0
     }
@@ -91,8 +94,7 @@ switch -Regex ($line) {
         Save; exit 0
     }
     '^release download' {
-        $release = @($world.releases | Where-Object { $_.tagName -eq $a[2] })[0]
-        [IO.File]::WriteAllText((Join-Path (Option '--dir') 'SHA256SUMS'), $release.sums)
+        Copy-Item -LiteralPath (Join-Path "$path.assets" (Option '--pattern')) -Destination (Option '--dir') -Force
         exit 0
     }
 }
@@ -311,6 +313,12 @@ try {
     $fx = New-Fixture 'preflight'
     $before = Get-RemoteRefs $fx
     $dry = Expect $fx 'a dry run of a good checkout passes every check' 0 'every check passes now'
+    Check 'preflight says that there is no list of accepted text' ($dry.Text -match 'note: privacy: there is no list of accepted text \(\S+privacy-accepted\.txt\)') $dry.Text
+    $accepted = Join-Path $fx.Repo 'artifacts/handoff/privacy-accepted.txt'
+    Write-Text $accepted "# public on purpose`nCopyright Fixture`n"
+    $shown = Invoke-Release $fx
+    Check 'preflight prints each line of the list' ($shown.Text -match 'accepted: # public on purpose\r?\n\s*note:\s+accepted: Copyright Fixture') $shown.Text
+    Remove-Item -LiteralPath $accepted
     Check 'the dry run names all 15 stages' ([regex]::Matches($dry.Text, '(?m)^\[\d+/15\] \S+: would ').Count -eq 15) $dry.Text
     Check 'the dry run writes and sends nothing' (-not (Test-Path -LiteralPath $fx.Release) -and (Get-RemoteRefs $fx) -eq $before -and -not (Get-Calls $fx $outwardCalls))
     $only = @{ Run = $true; Through = 'preflight' }
@@ -494,6 +502,33 @@ try {
     Set-World $fx { param($w) $w.smoke = 'failure' }
     $null = Expect $fx 'a failed smoke test stops before latest' 1 'release smoke test failed' $all
     Check 'the release is still a pre-release' (-not (Get-Calls $fx '^release edit'))
+
+    # the released files are compared by SHA-256, not by name and size alone
+    $dmg = "SimpleGitDesktop-$version-osx-arm64.dmg"
+    Set-World $fx { param($w) foreach ($asset in $w.releases[0].assets) { if ($asset.name -eq $dmg) { $asset.digest = 'sha256:' + ('0' * 64) } } }
+    $null = Expect $fx 'an asset of the same name and size with another digest stops' 1 'osx-arm64\.dmg is not the checked file: another SHA-256' $all
+    Set-World $fx { param($w) foreach ($asset in $w.releases[0].assets) { $asset.Remove('digest') } }
+    $null = Expect $fx 'without a digest the assets are downloaded and hashed' 1 'prerelease: done \([\s\S]*release smoke test failed' $all
+    Check 'every asset was downloaded' (@(Get-Calls $fx '^release download .* --pattern \S+ ').Count -eq 9) ((Get-Calls $fx '^release download') -join "`n")
+    $released = Join-Path "$($fx.World).assets" $dmg
+    $kept = [IO.File]::ReadAllText($released)
+    [IO.File]::WriteAllText($released, $kept.ToUpperInvariant())
+    $null = Expect $fx 'a downloaded asset with other bytes stops' 1 'osx-arm64\.dmg is not the checked file: another SHA-256' $all
+    [IO.File]::WriteAllText($released, $kept)
+
+    # a full release this run did not make is not adopted
+    $stateFile = Join-Path $fx.Release 'state.json'
+    $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json -AsHashtable
+    $state.stages.Remove('prerelease')
+    Write-Text $stateFile ($state | ConvertTo-Json -Depth 6)
+    Set-World $fx { param($w) $w.releases[0].isPrerelease = $false; $w.releases[0].isLatest = $true }
+    $creates = @(Get-Calls $fx '^release create').Count
+    $null = Expect $fx 'a full release that this run did not make stops at prerelease' 1 'a full release of \S+ exists that this run did not make' $all
+    Check 'it was neither created again nor edited' (@(Get-Calls $fx '^release create').Count -eq $creates -and -not (Get-Calls $fx '^release edit'))
+    Set-World $fx { param($w) $w.releases[0].isPrerelease = $true; $w.releases[0].isLatest = $false }
+    $null = Expect $fx 'as a pre-release with these files it is adopted' 1 'prerelease: done[\s\S]*release smoke test failed' $all
+    Check 'without a second create' (@(Get-Calls $fx '^release create').Count -eq $creates)
+
     Set-World $fx { param($w) foreach ($run in $w.runs) { if ($run.workflow -eq 'release-smoke.yml') { $run.conclusion = 'success' } } }
 
     # latest

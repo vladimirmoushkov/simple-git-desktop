@@ -551,6 +551,12 @@ function Invoke-Preflight {
         if ($LASTEXITCODE -ne 0) { $problems.Add('gh is not signed in (gh auth status fails)') }
     }
     if (-not (Test-Path -LiteralPath $PrivacyPattern)) { $problems.Add("the privacy pattern file is missing: $PrivacyPattern") }
+    # what weakens the sweep is shown each time
+    if (Test-Path -LiteralPath $PrivacyAccepted) {
+        $notes.Add("privacy: the sweep accepts the text of these lines of ${PrivacyAccepted}:")
+        foreach ($line in Get-Content -LiteralPath $PrivacyAccepted) { $notes.Add("  accepted: $line") }
+    } else { $notes.Add("privacy: there is no list of accepted text ($PrivacyAccepted)") }
+    if (@(Get-AcceptedText) -match '^github') { $notes.Add("privacy: the project's own GitHub page (from $Remote) is accepted too") }
     [pscustomobject]@{ Problems = $problems; Notes = $notes; Head = $head }
 }
 
@@ -634,8 +640,21 @@ function Assert-ReleaseIsOurs($Release) {
         Fail "a release of $tag exists with other files (or as a draft): $($have -join ', ')" 'Look at it on GitHub. The script never deletes or edits a release.'
     }
     foreach ($asset in $Release.Assets) {
-        if ($asset.size -ne (Get-Item -LiteralPath (Join-Path $files $asset.name)).Length) { Fail "the release's $($asset.name) has another size than the checked file" 'Look at it on GitHub.' }
+        $checked = Join-Path $files $asset.name
+        if ($asset.size -ne (Get-Item -LiteralPath $checked).Length) { Fail "the release's $($asset.name) has another size than the checked file" 'Look at it on GitHub.' }
+        if ((Get-AssetHash $asset) -ne (Get-FileHash -LiteralPath $checked).Hash) { Fail "the release's $($asset.name) is not the checked file: another SHA-256" 'Look at it on GitHub.' }
     }
+}
+
+# The SHA-256 of a release's asset: GitHub's digest, or, where it gives none, that of the downloaded asset.
+function Get-AssetHash($Asset) {
+    if ($Asset.PSObject.Properties['digest'] -and "$($Asset.digest)" -match '^sha256:([0-9a-fA-F]{64})$') { return $Matches[1] }
+    $folder = Join-Path ([IO.Path]::GetTempPath()) "sgd-release-asset-$PID"
+    try {
+        New-Item -ItemType Directory -Force $folder | Out-Null
+        Invoke-Gh release download $tag --pattern $Asset.name --dir $folder --clobber | Out-Null
+        (Get-FileHash -LiteralPath (Join-Path $folder $Asset.name)).Hash
+    } finally { if (Test-Path -LiteralPath $folder) { Remove-Item -Recurse -Force -LiteralPath $folder } }
 }
 
 # The files of the released Windows zip that are missing or differ in the installed folder.
@@ -802,7 +821,8 @@ $stages = @(
            if ((Get-RemoteCommit "refs/tags/$tag") -ne $script:state.commit) { Fail "the tag $tag is not at the released commit" }
            $release = Get-Release
            if ($release) {
-               if (-not $release.IsPrerelease -and -not $release.IsLatest) { Fail "a release of $tag exists and is not a pre-release" 'Look at GitHub.' }
+               # a pre-release with exactly these files is adopted; a full one only after this run's own smoke stage
+               if (-not $release.IsPrerelease -and -not (Test-Done 'smoke')) { Fail "a full release of $tag exists that this run did not make" 'A person looks at it on GitHub. The script never edits or deletes a release.' }
            } else {
                $arguments = @{ Tag = $tag; NotesFile = $notesPath; OutputDirectory = $assets; RunId = (Get-Evidence 'packages' 'run'); GhPath = $GhPath; Reuse = $true; Create = $true }
                Invoke-Publish $arguments

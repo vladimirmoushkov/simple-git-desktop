@@ -62,10 +62,14 @@ fn encode(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// The configuration file at `file` as the functions here take it; None when it cannot be read. For what a caller keeps
+/// The configuration file at `file` as the functions here take it; None when there is no file. For what a caller keeps
 /// to compare with [`ConfigEdit::text`] later, or to put back.
-pub fn read_text(file: &Path) -> Option<String> {
-    std::fs::read(file).ok().map(|bytes| decode(&bytes))
+pub fn read_text(file: &Path) -> Result<Option<String>> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(decode(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::process::git_error(format!("fatal: cannot read config: {e}; nothing was changed"), 128)),
+    }
 }
 
 /// `[section "subsection"] rest`: the section, the subsection when there is one, and the text after the `]`.
@@ -724,6 +728,45 @@ mod tests {
         assert_eq!(encode(&text), bytes);
         assert!(text.contains("\u{e9}") && text.contains('\u{240}'));
         assert_eq!(decode(b"plain \xc3\xa9"), "plain \u{e9}");
+    }
+
+    /// The lock is taken before the file is read: a setting another writer commits while ours is edited is not lost.
+    #[test]
+    fn a_setting_committed_during_an_edit_is_not_lost() {
+        let folder = std::env::temp_dir().join(format!("simplegit-confedit-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (config, lock) = (folder.join("config"), folder.join("config.lock"));
+        std::fs::write(&config, "").unwrap();
+        let writer = {
+            let (config, lock) = (config.clone(), lock.clone());
+            std::thread::spawn(move || {
+                for index in 0..200 {
+                    // Git's order: take the lock, read, write the lock, rename it over the file
+                    while std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() {
+                        std::thread::yield_now();
+                    }
+                    // (on Windows a rename over a file is not one step for a reader)
+                    let mut text = loop {
+                        if let Ok(text) = std::fs::read_to_string(&config) {
+                            break text;
+                        }
+                    };
+                    text.push_str(&format!("[extra \"{index}\"]\n\tkey = 1\n"));
+                    std::fs::write(&lock, text).unwrap();
+                    while std::fs::rename(&lock, &config).is_err() {
+                        std::thread::yield_now();
+                    }
+                }
+            })
+        };
+        while !writer.is_finished() {
+            // refused while the writer holds the lock
+            let _ = edit_config(&folder, "test", |text| Some(format!("{text}#\n")));
+        }
+        writer.join().unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(text.matches("[extra ").count(), 200);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

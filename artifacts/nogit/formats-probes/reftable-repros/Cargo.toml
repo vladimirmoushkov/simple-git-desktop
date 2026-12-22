@@ -1,0 +1,13 @@
+[package]
+name = "reftable-repro"
+version = "0.0.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+[workspace]
+[dependencies]
+libgit2-sys = { version = "0.19", default-features = false }
+[build-dependencies]
+cc = "1"
+[patch.crates-io]
+libgit2-sys = { path = "../pristine/sys" }

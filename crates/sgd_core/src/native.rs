@@ -555,7 +555,7 @@ fn setup_setting_through_include(config: &git2::Config) -> Option<Decline> {
     None
 }
 
-/// Why a configuration cannot be trusted: libgit2 1.9.7 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
+/// Why a configuration cannot be trusted: libgit2 1.9.8 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
 /// `onbranch:` only. A `hasconfig:remote.*.url:` include is silently not followed, where Git follows it when one of
 /// the configured remote URLs matches its pattern, so a value it brings (a work e-mail address, a filter) would
 /// silently differ. An include whose pattern matches no remote URL brings nothing in Git either and is ignored here;

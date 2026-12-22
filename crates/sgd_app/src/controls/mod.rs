@@ -16,7 +16,7 @@ pub mod text_area;
 pub mod widgets;
 
 pub use a11y::{A11y, AccessibleExt, LiveSetting};
-pub use button::{Button, ButtonKind, icon_button};
+pub use button::{Button, ButtonKind, focus_stop, icon_button};
 pub use check_box::CheckBox;
 pub use combo_text::{ComboText, ComboTextEvent};
 pub use dropdown::{DropItem, Dropdown, DropdownEvent};

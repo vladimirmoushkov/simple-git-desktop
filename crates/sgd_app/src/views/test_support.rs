@@ -194,6 +194,30 @@ impl ViewHarness {
         self.workspace.read_with(&self.cx, |workspace, cx| f(workspace, cx))
     }
 
+    /// Which of the controls `names` (their probes) the focus ring of a button is around.
+    pub fn ringed<'a>(&mut self, names: &[&'a str]) -> Option<&'a str> {
+        let ring = self.bounds("button:focus-ring")?;
+        names.iter().copied().find(|name| {
+            self.bounds(name).is_some_and(|control| {
+                ring.contains(&control.center()) && ring.size.width < control.size.width + gpui::px(10.)
+            })
+        })
+    }
+
+    /// Presses Tab until a screen reader hears `name` as the focused control (false after 60 presses).
+    pub fn tab_to(&mut self, name: &str) -> bool {
+        (0..60).any(|_| {
+            self.press("tab");
+            self.focused_name().as_deref() == Some(name)
+        })
+    }
+
+    /// The name of the focused control, as a screen reader hears it.
+    pub fn focused_name(&mut self) -> Option<String> {
+        let tree = crate::controls::a11y::testing::A11yTree::of(&mut self.cx);
+        tree.focused().map(|node| node.name().to_string())
+    }
+
     /// The window bounds of the probe `id` in the latest frame, if it was drawn.
     pub fn bounds(&mut self, id: &str) -> Option<Bounds<Pixels>> {
         self.cx.update(|_, cx| UiBounds::of(cx).get(id))

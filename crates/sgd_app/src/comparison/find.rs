@@ -2,13 +2,15 @@
 //! positions, so a change of document, layout or query invalidates the whole set.
 
 use gpui::{
-    ClickEvent, Context, Entity, Focusable, IntoElement, KeyDownEvent, Subscription, Task, Window, div, prelude::*, px,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Subscription, Task, Window,
+    div, prelude::*, px,
 };
 use sgd_core::Cancel;
 use sgd_workspace::comparison::find::{Matches, find};
 
 use super::ComparisonPane;
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
+use crate::controls::focus_stop;
 use crate::kit::{ic, icon_button_named, probe};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent, field_frame};
@@ -19,6 +21,8 @@ pub(super) struct FindBar {
     hits: Matches,
     pending: Option<Task<()>>,
     cancel: Cancel,
+    /// Previous, Next and Close, each a tab stop.
+    stops: [FocusHandle; 3],
 }
 
 impl Drop for FindBar {
@@ -50,6 +54,7 @@ impl ComparisonPane {
                 hits: Matches::default(),
                 pending: None,
                 cancel: Cancel::new(),
+                stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             }
         });
         window.focus(&bar.input.read(cx).focus_handle(cx), cx);
@@ -134,7 +139,9 @@ impl ComparisonPane {
             bar.hits.status()
         };
         let enabled = bar.hits.current().is_some();
-        let step = |previous: bool| {
+        let pane = cx.entity();
+        let stops = bar.stops.clone();
+        let step = |previous: bool, cx: &mut Context<Self>| {
             let (id, name, icon) = if previous {
                 ("find:previous", "Previous match (Shift+Enter)", ic::CHEVRON_UP)
             } else {
@@ -142,7 +149,7 @@ impl ComparisonPane {
             };
             let fg = if enabled { palette.text } else { palette.text_disabled };
             let hover = if enabled { palette.row_hover } else { palette.panel_bg };
-            crate::kit::icon_button(id, icon, 16., 28., fg, hover, fg, 4.)
+            let button = crate::kit::icon_button(id, icon, 16., 28., fg, hover, fg, 4.)
                 .when(!enabled, |d| d.cursor_default())
                 .a11y(A11y::button(name).disabled(!enabled))
                 .tooltip(crate::kit::tip(name))
@@ -152,7 +159,12 @@ impl ComparisonPane {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.move_match(previous, window, cx);
                     }))
-                })
+                });
+            let pane = pane.clone();
+            let press = move |window: &mut Window, cx: &mut App| {
+                pane.update(cx, |this, cx| this.move_match(previous, window, cx))
+            };
+            focus_stop(button, &stops[usize::from(!previous)], enabled, press, window, cx)
         };
         Some(
             div()
@@ -189,9 +201,9 @@ impl ComparisonPane {
                             .child(status),
                     ),
                 )
-                .child(step(true))
-                .child(step(false))
-                .child(
+                .child(step(true, cx))
+                .child(step(false, cx))
+                .child(focus_stop(
                     icon_button_named(
                         "find:close",
                         "Close find (Esc)",
@@ -206,7 +218,12 @@ impl ComparisonPane {
                     .relative()
                     .child(probe("find:close"))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx))),
-                ),
+                    &bar.stops[2],
+                    true,
+                    move |window, cx| pane.update(cx, |this, cx| this.close_find(window, cx)),
+                    window,
+                    cx,
+                )),
         )
     }
 }
@@ -266,6 +283,39 @@ mod tests {
         let tree = A11yTree::of(&mut view.cx);
         tree.expect(Role::Group, "Comparison");
         assert_eq!(tree.focused().map(|node| node.name()), Some("Comparison"));
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn tab_reaches_the_find_bar_s_buttons(cx: &mut TestAppContext) {
+        let sandbox = Sandbox::new("view_find_tab");
+        let checkout = sandbox.repository("orchard", &[("tree.txt", "pear\nold apple\n")]);
+        sandbox.write(&checkout, "tree.txt", "pear\nnew apple apple\n");
+        let mut view = ViewHarness::open(cx, &checkout);
+        assert!(
+            view.wait_until(|workspace, cx| workspace
+                .changes_comparison()
+                .unwrap()
+                .read(cx)
+                .document_rows(cx)
+                .is_some())
+        );
+        view.press("f6");
+        view.press(&format!("{}-f", primary()));
+        view.cx.simulate_input("apple");
+        assert_eq!(shown(&mut view).0, "1 / 3");
+        let buttons = ["find:previous", "find:next", "find:close"];
+        for wanted in buttons {
+            view.press("tab");
+            assert_eq!(view.ringed(&buttons), Some(wanted));
+        }
+        view.press("shift-tab");
+        view.press("enter");
+        assert_eq!(shown(&mut view).0, "2 / 3", "Enter on Next");
+        // (a move gives the field the keyboard again)
+        assert!(view.tab_to("Close find (Esc)"));
+        view.press("space");
+        view.draw();
+        assert!(view.bounds("find:next").is_none(), "Space on Close");
     }
 
     #[sgd_selfcheck_macros::view_test]

@@ -6,7 +6,9 @@
 //! after it"), the explanation, and Continue, Skip this commit and Abort… bound to their commands
 //! (`cherry_pick_commands`). The primary button is the one `continue_is_default` / `skip_is_default` name.
 
-use gpui::{Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, FocusHandle, IntoElement, ParentElement, Render, Styled, Subscription, Window, div, prelude::*, px,
+};
 use sgd_workspace::commands::cherry_pick_commands;
 use sgd_workspace::workflow::{CherryPickBanner, CherryPickStep, CherryPickStepKind};
 
@@ -21,6 +23,8 @@ use crate::views::sidebar_pane::{command_button, probed, text_node};
 /// An entity the window shows between the status row and the body, uncached.
 pub struct CherryPickBannerView {
     banner: Entity<CherryPickBanner>,
+    /// Continue, Skip and Abort, each a tab stop.
+    stops: [FocusHandle; 3],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -31,7 +35,8 @@ impl CherryPickBannerView {
         if let Some(registry) = command::registry(cx) {
             subscriptions.push(redraw_on(&registry, cx));
         }
-        CherryPickBannerView { banner, _subscriptions: subscriptions }
+        let stops = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        CherryPickBannerView { banner, stops, _subscriptions: subscriptions }
     }
 }
 
@@ -83,11 +88,14 @@ impl Render for CherryPickBannerView {
             kind(continue_primary),
             cx,
         )
+        .focus(&self.stops[0])
         .min_width(80.);
         let skip_button =
-            command_button("cherry-pick-skip", cherry_pick_commands::SKIP, "Skip this commit", kind(skip_primary), cx);
+            command_button("cherry-pick-skip", cherry_pick_commands::SKIP, "Skip this commit", kind(skip_primary), cx)
+                .focus(&self.stops[1]);
         let abort_button =
-            command_button("cherry-pick-abort", cherry_pick_commands::ABORT, "Abort…", ButtonKind::Danger, cx);
+            command_button("cherry-pick-abort", cherry_pick_commands::ABORT, "Abort…", ButtonKind::Danger, cx)
+                .focus(&self.stops[2]);
         div()
             .id("cherry-pick-band")
             .flex_none()

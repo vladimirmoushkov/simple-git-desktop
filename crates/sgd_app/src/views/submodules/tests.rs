@@ -383,3 +383,29 @@ fn the_detail_body_shows_a_ring_when_tab_reaches_it(cx: &mut TestAppContext) {
     });
     assert!(seen, "Tab reached the body without a ring");
 }
+
+/// Back, Update all and More of the Submodules list are tab stops before the list, each with a ring.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_the_header_buttons_of_the_submodules_list(cx: &mut TestAppContext) {
+    let (_fixture, mut view, list) = open(cx, "submodules_tab_buttons");
+    open_list(&mut view, &list);
+    let buttons = ["submodules-back", "submodules:update-all", "submodules:more"];
+    for wanted in buttons.iter().rev() {
+        view.press("shift-tab");
+        assert_eq!(view.ringed(&buttons), Some(*wanted), "backwards");
+    }
+    for wanted in &buttons[1..] {
+        view.press("tab");
+        assert_eq!(view.ringed(&buttons), Some(*wanted), "forwards");
+    }
+    view.press("enter");
+    assert!(!view.probes("menu:").is_empty(), "Enter opens the menu");
+    view.press("escape");
+    view.press("tab");
+    assert_eq!(view.ringed(&buttons), None);
+    assert!(view.bounds("list:focus-ring").is_some(), "the list follows the header");
+    view.press("shift-tab shift-tab shift-tab");
+    assert_eq!(view.ringed(&buttons), Some("submodules-back"));
+    view.press("enter");
+    assert!(view.wait_until(|_, cx| !list.read(cx).is_open()), "Enter on Back closes the list");
+}

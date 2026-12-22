@@ -919,3 +919,98 @@ fn a_file_that_cannot_be_deleted_is_left_with_a_notice() {
     assert!(said.len() == 1 && said[0].contains("new/n.txt could not be removed"), "{said:?}");
     assert_whole("stuck", &pair);
 }
+
+/// Somebody saves a file in conflict while the abort is at work: until the files are written it is seen, and kept.
+#[test]
+fn a_file_saved_while_a_merge_is_aborted_is_not_lost() {
+    let mut lost = Vec::new();
+    for step in ["abort:locked", "abort:between", "abort:settled", "worktree:removals", "worktree:writes"] {
+        let sb = Sandbox::new("abort_merge_saved");
+        let pair = stopped_merge(&sb, &[], |_| {});
+        let native = pair.native.clone();
+        assert_eq!(count(&native), Vec::<String>::new());
+        let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, file) = (hit.clone(), native.join("a.txt"));
+        set_failpoint(Some(Box::new(move |name| {
+            if name == step {
+                seen.set(true);
+                std::fs::write(&file, "saved meanwhile\n").unwrap();
+            }
+            None
+        })));
+        let outcome = abort_merge(&native, &[]);
+        set_failpoint(None);
+        assert!(hit.get(), "{step} was not reached");
+        println!("{step}: {outcome:?}");
+        if read(&native, "a.txt") != "saved meanwhile\n" {
+            lost.push(step);
+        }
+        // before the first file is written nothing else has changed either
+        if step.starts_with("abort:") && !lost.contains(&step) {
+            assert!(outcome.is_err(), "{step}");
+            assert!(git_dir(&native).join("MERGE_HEAD").exists(), "{step}");
+            assert_eq!(read(&native, "b.txt"), "b of side\n", "{step}");
+            assert!(lock_files(&native).is_empty(), "{step}");
+        }
+    }
+    assert!(lost.is_empty(), "lost when saved at {lost:?}");
+}
+
+/// A `filter` attribute: it cannot be told whether the file is what the merge left, so it counts, and the abort is refused.
+#[test]
+fn a_file_in_conflict_with_a_filter_counts_and_nothing_changes() {
+    let sb = Sandbox::new("abort_merge_filter");
+    let pair = stopped_merge(&sb, &[], |d| {
+        git_ok(d, &["config", "filter.x.smudge", "sed s/^/x/"]);
+        git_ok(d, &["config", "filter.x.clean", "sed s/^x//"]);
+        write(&git_dir(d), "info/attributes", "a.txt filter=x\n");
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+        git_ok(d, &["checkout", "-q", "--", "a.txt"]);
+    });
+    let native = &pair.native;
+    assert!(read(native, "a.txt").starts_with("x1\n"));
+    let start = whole(native);
+    assert_eq!(count(native), ["a.txt"]);
+    let error = abort_merge(native, &[]).unwrap_err().to_string();
+    assert!(error.contains("more would be lost than you confirmed: a.txt."), "{error}");
+    assert_eq!(whole(native), start);
+    let error = format!("{:#}", abort_merge(native, &count(native)).unwrap_err());
+    assert!(error.contains("a.txt") && error.contains("filter"), "{error}");
+    assert_eq!(whole(native), start);
+}
+
+#[test]
+fn a_branch_without_a_commit_is_refused_by_name() {
+    let sb = Sandbox::new("abort_merge_unborn");
+    let pair = stopped_merge(&sb, &[], |_| {});
+    let native = &pair.native;
+    git_ok(native, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    let files = (worktree_files(native), index_bytes(native), git_files(native));
+    let counted = native_dated(T0).count_lost_with_merge(&location(native)).map(|_| ());
+    for outcome in [counted, abort_merge(native, &[]).map(|_| ())] {
+        let error = outcome.unwrap_err();
+        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+        assert!(error.to_string().contains("the branch has no commit yet"), "{error:#}");
+    }
+    assert_eq!((worktree_files(native), index_bytes(native), git_files(native)), files);
+}
+
+/// The edition that starts Git has neither: its abort would not look at what was confirmed.
+#[test]
+fn the_git_edition_refuses_both_by_name() {
+    let sb = Sandbox::new("abort_merge_git_edition");
+    let pair = stopped_merge(&sb, &[], |_| {});
+    let native = &pair.native;
+    let start = whole(native);
+    let mut variables = base_variables();
+    variables.extend(dated(T0 + 40));
+    let git = sgd_core::Git::with_environment(common::git_executable(), variables);
+    git.locations().confirmed();
+    let counted = git.count_lost_with_merge(&location(native)).map(|_| ());
+    for outcome in [counted, git.abort_merge(&location(native), &["a.txt".into()], None, &Cancel::new()).map(|_| ())] {
+        let error = outcome.unwrap_err();
+        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+        assert!(error.to_string().contains("only the built-in engine"), "{error:#}");
+    }
+    assert_eq!(whole(native), start);
+}

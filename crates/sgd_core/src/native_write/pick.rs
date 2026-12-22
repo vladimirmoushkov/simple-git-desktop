@@ -789,7 +789,7 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         progress: run.progress,
         cancel: run.cancel,
     };
-    let went = go_back(&how, repo, &|_| Ok(()))?;
+    let went = go_back(&how, repo, &|| Ok(()))?;
     run.notices.extend(went.notices);
     if went.rewritten {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);

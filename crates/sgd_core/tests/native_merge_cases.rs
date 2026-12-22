@@ -1093,10 +1093,11 @@ fn a_submodule_changed_on_one_or_both_sides_is_judged_from_the_changed_paths() {
 /// random three-way histories: adds, deletes, mode changes, a file against a folder, links, submodules, names in other
 /// capitals, and both sides changing one file, cleanly and in conflict. Half the histories give the merge base, half let
 /// it be found; a third merge with `merge.renames=false`, where a file against a folder takes the new route too.
-/// `SGD_MERGE_CASES` sets the number of histories (100).
+/// The files reported as merged by content are those Git says `Auto-merging` for.
+/// `SGD_MERGE_CASES` sets the number of histories (300).
 #[test]
 fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
-    let cases: u64 = std::env::var("SGD_MERGE_CASES").ok().and_then(|text| text.parse().ok()).unwrap_or(100);
+    let cases: u64 = std::env::var("SGD_MERGE_CASES").ok().and_then(|text| text.parse().ok()).unwrap_or(300);
     let sandbox = Sandbox::new("merge_routes");
     let dir = sandbox.path("r");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1112,14 +1113,16 @@ fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
         let renames_off = case % 3 == 2;
         git_ok(&dir, &["config", "merge.renames", if renames_off { "false" } else { "true" }]);
         let base = random_files(&mut rng, &repo);
-        let shared = base.keys().filter(|path| base[*path].0 == 0o100644).cloned().collect::<Vec<_>>();
+        // the files of eight lines, where edits of other lines merge cleanly
+        let eight_lines = repo.blob(edited(9, 0).as_bytes()).unwrap();
+        let shared = base.keys().filter(|path| base[*path] == (0o100644, eight_lines)).cloned().collect::<Vec<_>>();
         let mut sides = [base.clone(), base.clone()];
         for (n, side) in sides.iter_mut().enumerate() {
             for _ in 0..1 + rng.below(3) {
                 mutate(&mut rng, &repo, side);
             }
             // both sides edit one file: other lines (clean) or the same line (a conflict)
-            if !shared.is_empty() && rng.below(2) == 0 {
+            if !shared.is_empty() && rng.below(4) != 0 {
                 let path = &shared[(case as usize) % shared.len()];
                 if side.get(path).is_some_and(|(mode, _)| *mode == 0o100644) {
                     let line = if rng.below(3) == 0 { 4 } else { 2 + 4 * n };
@@ -1191,6 +1194,18 @@ fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
             None => run_oracle(&dir, &o.to_string(), &t.to_string()),
         };
         let from_changes = on.from_changes;
+        if !on.relocated {
+            let base = given.map(|base| format!("--merge-base={base}"));
+            let (o, t) = (o.to_string(), t.to_string());
+            let mut args = vec!["merge-tree", "--write-tree", "--messages", "--name-only"];
+            args.extend(base.as_deref());
+            args.extend([o.as_str(), t.as_str()]);
+            let told = git_try(&dir, &args);
+            let said =
+                told.stdout.lines().filter_map(|line| line.strip_prefix("Auto-merging ")).collect::<BTreeSet<_>>();
+            let ours = on.auto_merged.iter().map(|path| std::str::from_utf8(path).unwrap()).collect::<BTreeSet<_>>();
+            assert_eq!(ours, said, "case {case}: the files Git says it merges by content");
+        }
         match (judge(&oracle, &dir, &repo, on), judge(&oracle, &dir, &repo, off)) {
             (Ok(_), Ok(_)) => {}
             (Err(on), Err(_)) => both_differ.push(format!("case {case} (from changes {from_changes}): {on}")),
@@ -1205,7 +1220,8 @@ fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
     }
     assert!(both_differ.is_empty(), "both routes differ from Git: {both_differ:#?}");
     // The first run of 100 took the new route in 41: with conflicts 9, a file both sides edited merged 9, a folder taken
-    // whole 39, and each kind of change in 8 to 34. The limits are those counts less a margin for another number of cases.
+    // whole 39, and each kind of change in 8 to 34. The limits are those counts less a margin for another number of cases;
+    // a run is 300 since a mode change beside an edit no longer counts as a file merged.
     let at_least =
         |count: Option<&usize>, percent: usize| count.copied().unwrap_or(0) * 100 >= cases as usize * percent;
     for (what, percent) in [

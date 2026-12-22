@@ -727,3 +727,37 @@ fn a_merge_a_custom_driver_would_make_is_declined_and_changes_nothing() {
         assert!(lock_files(&pair.native).is_empty(), "{name}: {:?}", lock_files(&pair.native));
     }
 }
+
+/// A file whose content one side changed and whose mode the other did is not merged by content: Git takes the content
+/// and the mode, and does not say `Auto-merging` for it. (Its report shows when another file conflicts.)
+#[test]
+fn a_mode_change_beside_an_edit_is_not_reported_as_merged() {
+    for (name, on_side) in [("mode_ours", false), ("mode_theirs", true)] {
+        let sb = Sandbox::new(&format!("t5dm_{name}"));
+        let edit = |d: &Path, whose: &str, mode: bool| {
+            replace_line(d, "a.txt", "line 2", &format!("line {whose}"));
+            if mode {
+                git_ok(d, &["update-index", "--chmod=+x", "b.txt"]);
+                crate::common::make_executable(&d.join("b.txt")).unwrap();
+            } else {
+                write(d, "b.txt", "b edited\n");
+            }
+        };
+        let pair = history(
+            &sb,
+            |d| {
+                edit(d, "side", on_side);
+                commit_all(d, T0 + 100, "side");
+            },
+            |d| {
+                edit(d, "main", !on_side);
+                commit_all(d, T0 + 200, "main");
+            },
+        );
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        let said = o.as_ref().unwrap_err().to_string();
+        assert!(said.contains("Auto-merging a.txt") && !said.contains("Auto-merging b.txt"), "{name}: {said}");
+        same_text(name, &pair, &o, &n);
+        assert!(git_ok(&pair.native, &["ls-files", "-s", "b.txt"]).starts_with("100755"), "{name}");
+    }
+}

@@ -93,7 +93,7 @@ pub struct Computed {
     pub conflicts: Vec<Vec<u8>>,
     /// The trees of our side, their side and the base: folders the merge left as one of them are not written again.
     pub known_trees: Vec<Oid>,
-    /// Paths both sides changed to different content: Git says `Auto-merging <path>` for each (empty with several bases).
+    /// Regular files both sides changed, each to another content: Git says `Auto-merging <path>` for each (empty with several bases).
     pub auto_merged: Vec<Vec<u8>>,
     /// Some rename was lifted: the conflicts are laid out as Git's relocation does, and their messages are not worded.
     pub relocated: bool,
@@ -494,17 +494,18 @@ impl Drivers {
     }
 }
 
-/// The files Git merges by content when it merges two sides of one base, with both names of a file that moved: a
-/// regular file both sides changed (or added) to different contents. A file only one side gave a new content, or both
-/// the same, is taken as it is.
-fn merged_by_content(mine: &Side, theirs: &Side) -> BTreeSet<Vec<u8>> {
+/// The new blob of a regular file whose content the side changed at its own name.
+fn edited(side: &Side, path: &[u8]) -> Option<Oid> {
+    let (old, new) = side.blobs.get(path)?;
+    let (_, mode) = side.modified.get(path)?;
+    (old != new && kind_of(*mode) == 0).then_some(*new)
+}
+
+/// The regular files both sides changed (or added), each to another content, at their own names: what Git merges by
+/// content and says `Auto-merging` for. A file only one side gave a new content is taken as it is, also when the other
+/// side changed its mode.
+fn edited_on_both_sides(mine: &Side, theirs: &Side) -> BTreeSet<Vec<u8>> {
     let mut paths = BTreeSet::new();
-    // the new blob of a regular file whose content the side changed at its own name
-    let edited = |side: &Side, path: &[u8]| {
-        let (old, new) = side.blobs.get(path)?;
-        let (_, mode) = side.modified.get(path)?;
-        (old != new && kind_of(*mode) == 0).then_some(*new)
-    };
     for path in mine.blobs.keys() {
         if let (Some(ours), Some(their)) = (edited(mine, path), edited(theirs, path))
             && ours != their
@@ -521,6 +522,13 @@ fn merged_by_content(mine: &Side, theirs: &Side) -> BTreeSet<Vec<u8>> {
             paths.insert(path.clone());
         }
     }
+    paths
+}
+
+/// The files Git merges by content when it merges two sides of one base: [`edited_on_both_sides`], and both names of a
+/// file that moved and met an edit.
+fn merged_by_content(mine: &Side, theirs: &Side) -> BTreeSet<Vec<u8>> {
+    let mut paths = edited_on_both_sides(mine, theirs);
     for (a, b) in [(mine, theirs), (theirs, mine)] {
         // whether the move also changed the content
         let changed = |side: &Side, src: &[u8], dst: &[u8]| {
@@ -1771,21 +1779,7 @@ fn compute_inner(
                 return Ok(Err(refusal));
             }
         }
-        for (path, (_, mine_new)) in &mine.blobs {
-            if let Some((_, their_new)) = theirs_side.blobs.get(path)
-                && mine_new != their_new
-            {
-                auto_merged.push(path.clone());
-            }
-        }
-        for (path, (_, mine_id)) in &mine.added {
-            if let Some((_, their_id)) = theirs_side.added.get(path)
-                && mine_id != their_id
-            {
-                auto_merged.push(path.clone());
-            }
-        }
-        auto_merged.sort();
+        auto_merged = edited_on_both_sides(&mine, &theirs_side).into_iter().collect();
         let pairable = |side: &Side| !side.added.is_empty() && !side.deleted.is_empty();
         detect_renames = settings.renames && (pairable(&mine) || pairable(&theirs_side));
         if let Err(refusal) = refuse_merge_attributes(repo, &refs, Some((&mine, &theirs_side)))

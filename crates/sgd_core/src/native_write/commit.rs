@@ -32,6 +32,7 @@ use crate::model::{Identity, RepositoryLocation};
 use crate::object_id::Format;
 use crate::process::git_error;
 pub(crate) use crate::ref_store::ref_error;
+use crate::ref_store::{self, Batch, Pseudo, has_pseudo, pseudo_bytes, remove_pseudo};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -334,26 +335,18 @@ pub fn commit(
     transaction.prepare(&mut hooks, cancel)?;
     // On a branch, HEAD must still be what it was when the commit started: its lock is held for the update, so
     // nobody can point it elsewhere between the check and the write.
+    let batch = Batch::new("commit", &committer_id, &reflog).set(&ref_name, new_id, old);
     let updated = match (&head, old) {
         (HeadState::Branch { .. }, _) => HeadLock::take(&repo, "commit").and_then(|lock| {
             lock.verify(&head)?;
-            Ok(identity::update_ref(&repo, &ref_name, new_id, old, &committer_id, &reflog))
+            lock.update(&repo, &batch)
         }),
-        (HeadState::Detached(_), Some(old)) => {
-            Ok(identity::update_ref(&repo, &ref_name, new_id, Some(old), &committer_id, &reflog))
-        }
+        (HeadState::Detached(_), Some(_)) => ref_store::update(&repo, &batch),
         (HeadState::Detached(_), None) => Err(moved("HEAD")),
-    };
-    let updated = match updated {
-        Ok(result) => result,
-        Err(error) => {
-            transaction.aborted(&mut hooks);
-            return Err(error);
-        }
     };
     if let Err(error) = updated {
         transaction.aborted(&mut hooks);
-        return Err(ref_error("commit", &repo, &ref_name, error));
+        return Err(error);
     }
     // From here the commit exists: nothing below fails the call.
     if let Some(run) = transaction.committed(&mut hooks) {
@@ -365,16 +358,19 @@ pub fn commit(
     // `sequencer_post_commit_cleanup` does: the folder goes with the pick head. Git's test is on the bytes of the todo
     // list: no line feed, or only one that ends the file (a blank line after it, or a todo that cannot be read, keeps
     // the folder)
-    if repo.path().join("CHERRY_PICK_HEAD").is_file() && repo.path().join("sequencer").is_dir() {
+    if has_pseudo(repo.path(), Pseudo::CherryPickHead) && repo.path().join("sequencer").is_dir() {
         let finished = std::fs::read(repo.path().join("sequencer").join("todo"))
             .is_ok_and(|todo| todo.iter().position(|byte| *byte == b'\n').is_none_or(|eol| eol + 1 == todo.len()));
         if finished {
             let _ = std::fs::remove_dir_all(repo.path().join("sequencer"));
         }
     }
-    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR"] {
         let _ = std::fs::remove_file(repo.path().join(name));
     }
+    remove_pseudo(repo.path(), Pseudo::AutoMerge);
+    let _ = std::fs::remove_file(repo.path().join("SQUASH_MSG"));
+    remove_pseudo(repo.path(), Pseudo::CherryPickHead);
     if let Ok(Some(run)) = hooks.run("post-commit", &[], None, &hook_environment, Strength::Reports, cancel) {
         reported.push(run);
     }
@@ -433,7 +429,8 @@ struct Pick {
 }
 
 fn pick_in_progress(repo: &Repository) -> Result<Option<Pick>> {
-    let Ok(text) = std::fs::read_to_string(repo.path().join("CHERRY_PICK_HEAD")) else { return Ok(None) };
+    let Ok(bytes) = pseudo_bytes(repo.path(), Pseudo::CherryPickHead) else { return Ok(None) };
+    let Ok(text) = String::from_utf8(bytes) else { return Ok(None) };
     let id = super::format_of(repo)?
         .parse(text.lines().next().unwrap_or("").trim())
         .map_err(|_| git_error("fatal: CHERRY_PICK_HEAD does not name a commit", 128))?;

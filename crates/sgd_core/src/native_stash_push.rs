@@ -44,8 +44,10 @@ use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
+use crate::ref_store::log_identity;
+pub(crate) use crate::ref_store::record_reset_to_head;
 use anyhow::Result;
-use git2::{IndexEntry, IndexTime, Oid, Repository, Signature};
+use git2::{IndexEntry, IndexTime, Oid, Repository};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -102,51 +104,6 @@ pub(crate) fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Resul
         name: pick("name")?.unwrap_or_else(|| "git stash".into()),
         email: pick("email")?.unwrap_or_else(|| "git@stash".into()),
     })
-}
-
-/// Whether Git makes HEAD's reflog when there is none: unless `core.logAllRefUpdates` says false/never (a log that
-/// exists is appended to even then: see [`record_reset_to_head`]).
-pub(crate) fn logs_head(setting: &Option<String>) -> bool {
-    !matches!(setting.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("false" | "no" | "off" | "0" | "never"))
-}
-
-/// What `git reset` leaves of a move to HEAD: ORIG_HEAD at HEAD, and a line "reset: moving to HEAD" in HEAD's log. A
-/// log that exists is appended to whatever `core.logAllRefUpdates` says; one that does not exist is made only where the
-/// setting lets Git make it. A detached HEAD that does not move gets no line (Git skips an update that changes
-/// nothing there).
-pub(crate) fn record_reset_to_head(
-    git_directory: &Path,
-    head_id: Oid,
-    on_branch: bool,
-    setting: &Option<String>,
-    committer: &Signature<'_>,
-) {
-    let _ = std::fs::write(git_directory.join("ORIG_HEAD"), format!("{head_id}\n"));
-    let log = git_directory.join("logs").join("HEAD");
-    if !on_branch || !(log.is_file() || logs_head(setting)) {
-        return;
-    }
-    use std::io::Write;
-    let _ = std::fs::create_dir_all(log.parent().expect("logs folder"));
-    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
-        let _ = writeln!(file, "{head_id} {head_id} {}\treset: moving to HEAD", log_identity(committer));
-    }
-}
-
-/// A line of a reflog's identity: "name <email> seconds +hhmm".
-pub(crate) fn log_identity(who: &Signature<'_>) -> String {
-    let when = who.when();
-    let offset = when.offset_minutes();
-    let sign = if offset < 0 { '-' } else { '+' };
-    format!(
-        "{} <{}> {} {}{:02}{:02}",
-        who.name().unwrap_or_default(),
-        who.email().unwrap_or_default(),
-        when.seconds(),
-        sign,
-        offset.abs() / 60,
-        offset.abs() % 60
-    )
 }
 
 /// The index entry for a path of a tree that `Index::add` takes: the id and mode, no stat.

@@ -437,7 +437,7 @@ fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
         location.git_directory.join("commondir"),
         location.common_directory.join("objects").join("pack"),
         // `includeIf "onbranch:"` is decided by HEAD when the configuration is loaded.
-        location.git_directory.join("HEAD"),
+        crate::ref_store::files::head_stamp_file(&location.git_directory),
     ];
     files.extend(git.shared_config_files());
     // The files the configuration files include (and theirs, a few levels down): libgit2 reads them once per handle.

@@ -14,7 +14,7 @@
 //! a hook that refuses (or a cancel) leaves the files and the branch as they were.
 
 use crate::native_write::checkout_guards::{self, Change};
-use crate::native_write::commit::{ref_error, transaction_line};
+use crate::native_write::commit::transaction_line;
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
@@ -24,6 +24,7 @@ use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
+use crate::ref_store::{self, Batch, Pseudo, pseudo_exists};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
 use git2::{Oid, Repository, RepositoryState};
@@ -83,7 +84,7 @@ pub(crate) fn refuse_before_fetch(repo: &Repository) -> Result<()> {
 
 /// Git's `merge` stops at an unfinished cherry-pick, whether there is something to merge or not.
 pub(crate) fn refuse_cherry_pick(repo: &Repository) -> Result<()> {
-    if repo.path().join("CHERRY_PICK_HEAD").exists() {
+    if pseudo_exists(repo.path(), Pseudo::CherryPickHead) {
         // the second line is advice (`advice.resolveConflict`)
         let hints =
             repo.config().ok().and_then(|config| config.get_bool("advice.resolveconflict").ok()).unwrap_or(true);
@@ -170,8 +171,7 @@ fn write_orig_head(repo: &Repository, hooks: &mut HookSet, who: &Ident, head: Oi
         native_write::failpoint("pull:orig-head")
             .map_err(|e| git_error(format!("fatal: cannot write ORIG_HEAD: {e}"), 128))
             .and_then(|()| {
-                identity::update_ref(repo, "ORIG_HEAD", head, before, who, "updating ORIG_HEAD")
-                    .map_err(|e| ref_error(OP, repo, "ORIG_HEAD", e))
+                ref_store::update(repo, &Batch::new(OP, who, "updating ORIG_HEAD").set("ORIG_HEAD", head, before))
             })
     }));
     match wrote {
@@ -272,7 +272,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
 
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
     let lock = HeadLock::take(&repo, OP)?;
-    owner.locked_head(&repo.path().join("HEAD.lock"))?;
+    owner.locked_head(lock.lock_file())?;
     lock.verify_symref(&branch_ref)?;
     if repo.refname_to_id(&branch_ref).ok() != Some(m.head) {
         return Err(moved(&branch_ref));
@@ -371,10 +371,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     let message = format!("{}: Fast-forward", m.action);
     let moved_ok = native_write::failpoint("pull:branch")
         .map_err(|e| git_error(format!("fatal: cannot write the branch: {e}"), 128))
-        .and_then(|()| {
-            identity::update_ref(&repo, &branch_ref, m.target, Some(m.head), &who, &message)
-                .map_err(|e| ref_error(OP, &repo, &branch_ref, e))
-        });
+        .and_then(|()| lock.update(&repo, &Batch::new(OP, &who, &message).set(&branch_ref, m.target, Some(m.head))));
     if let Err(error) = moved_ok {
         return Err(stop(&mut hooks, moved_to(error.to_string())));
     }

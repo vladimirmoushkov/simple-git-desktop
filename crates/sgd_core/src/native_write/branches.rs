@@ -36,7 +36,7 @@
 //! the repository as it was.
 
 use super::checkout_guards::{self, Change};
-use super::commit::{ref_error, transaction_line};
+use super::commit::transaction_line;
 use super::config_text;
 use super::guards::{self, BranchVerb, UseKind, UsesOf, branch_in_use_error, branch_uses};
 use super::head::{HeadLock, LogEntry, now_line};
@@ -49,7 +49,7 @@ use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
-use crate::ref_store::{StagedLog, remove_log};
+use crate::ref_store::{Batch, Pseudo, StagedLog, ensure_log, files, log_file, remove_log, remove_pseudo, update};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -93,9 +93,10 @@ fn symbolic_line(ids: Format, new_branch: &str) -> Vec<u8> {
 /// committed, a squash message, the recorded resolutions' pointer and the `AUTO_MERGE` tree. `ORIG_HEAD`, `FETCH_HEAD`
 /// and `COMMIT_EDITMSG` stay. A merge, cherry-pick or revert in progress has already stopped the move.
 pub(super) fn clear_branch_state(git_dir: &Path) {
-    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG", "AUTO_MERGE"] {
+    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG"] {
         let _ = std::fs::remove_file(git_dir.join(name));
     }
+    remove_pseudo(git_dir, Pseudo::AutoMerge);
 }
 
 /// What a person is told about finishing a switch that stopped: the files that were written already show as changes,
@@ -124,14 +125,8 @@ pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
     let Ok(who) = committer(git, repo) else { return Vec::new() };
     let current = repo.find_reference("refs/stash").ok().and_then(|r| r.target());
     // `git stash store` makes the log even where the setting would not
-    let log = repo.path().join("logs").join("refs").join("stash");
-    if let Some(folder) = log.parent() {
-        let _ = std::fs::create_dir_all(folder);
-    }
-    if !log.exists() {
-        let _ = std::fs::write(&log, b"");
-    }
-    if identity::update_ref(repo, "refs/stash", id, current, &who, "autostash").is_err() {
+    ensure_log(repo.path(), "refs/stash");
+    if update(repo, &Batch::new("store the autostash", &who, "autostash").set("refs/stash", id, current)).is_err() {
         return Vec::new();
     }
     let _ = std::fs::remove_file(&file);
@@ -180,9 +175,9 @@ fn make_ref(
 ) -> Result<()> {
     let line = transaction_line(Format::of_id(tip), None, Some(tip), target);
     prepared(hooks, &line, cancel)?;
-    if let Err(error) = identity::update_ref(repo, target, tip, None, who, message) {
+    if let Err(error) = update(repo, &Batch::new("create a branch", who, message).set(target, tip, None)) {
         ended(hooks, "aborted", &line);
-        return Err(ref_error("create a branch", repo, target, error));
+        return Err(error);
     }
     ended(hooks, "committed", &line);
     Ok(())
@@ -191,8 +186,7 @@ fn make_ref(
 /// Creates the new name of a rename. Git (2.56.1) does not announce it to `reference-transaction`: a rename tells the hook
 /// of the old name going away (with the id it had) and, for each HEAD that follows, of the symbolic ref moving.
 fn make_ref_quiet(repo: &Repository, target: &str, tip: Oid, who: &Ident, message: &str) -> Result<()> {
-    identity::update_ref(repo, target, tip, None, who, message)
-        .map_err(|error| ref_error("rename a branch", repo, target, error))
+    update(repo, &Batch::new("rename a branch", who, message).set(target, tip, None))
 }
 
 /// Deletes `target` (still at `tip`) and its reflog, announcing it the way Git does: zeros for both values, and an
@@ -582,7 +576,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
         .map_err(|e| git_error(format!("fatal: unable to create config.lock: {e}"), 128))?;
     let config = config_text::ConfigEdit::begin(&location.common_directory, OP)?;
     let new_config = config_text::rename_branch_sections(config.text(), old, new);
-    let old_log_path = repo.commondir().join("logs").join(&old_ref_name);
+    let old_log_path = log_file(repo.commondir(), &old_ref_name);
     let old_log: Vec<u8> = match std::fs::read(&old_log_path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -601,7 +595,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     let mut staged = StagedLog::write(repo.commondir(), &text)?;
     cancel.check()?;
 
-    let new_log = repo.commondir().join("logs").join(&new_ref);
+    let new_log = log_file(repo.commondir(), &new_ref);
     let conflict = names_conflict(old, new);
     // what the caller is told when a step after the first ref change fails: what is really there
     let mut old_gone = false;
@@ -743,7 +737,7 @@ fn rename_through_a_temporary_name(
         .find(|name| repo.find_reference(name).is_err())
         .expect("an unused name");
     super::failpoint("rename:temporary-ref").map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
-    identity::update_ref(repo, &temporary, tip, None, who, message).map_err(|e| ref_error(OP, repo, &temporary, e))?;
+    update(repo, &Batch::new(OP, who, message).set(&temporary, tip, None))?;
     let (old_ref, new_ref) = (branch_ref(old), branch_ref(new));
     let drop_temporary = |repo: &Repository| {
         if refs::delete_ref(repo, &temporary, tip, OP).is_ok() {
@@ -774,10 +768,10 @@ fn rename_through_a_temporary_name(
         .and_then(|()| make_ref_quiet(repo, &new_ref, tip, who, message));
     if let Err(error) = made {
         // put the old name back, with its reflog, byte for byte
-        let back = identity::update_ref(repo, &old_ref, tip, None, who, message)
-            .map_err(|e| e.message().to_string())
+        let back = update(repo, &Batch::new(OP, who, message).set(&old_ref, tip, None))
+            .map_err(|e| e.to_string())
             .and_then(|()| {
-                let log = repo.commondir().join("logs").join(&old_ref);
+                let log = log_file(repo.commondir(), &old_ref);
                 log.parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
                     .and_then(|()| std::fs::write(&log, old_log))
@@ -1030,7 +1024,7 @@ pub fn switch_branch_with_progress(
 
     // HEAD is locked first and checked: from here on nobody can move it, and a failure to move it later is not a surprise.
     let lock = HeadLock::take(&repo, OP)?;
-    owner.locked_head(&repo.path().join("HEAD.lock"))?;
+    owner.locked_head(lock.lock_file())?;
     lock.verify(&head)?;
     let head_line = symbolic_line(Format::of_id(target_id), name);
     let mut lines: Vec<Vec<u8>> = Vec::new();
@@ -1073,15 +1067,8 @@ pub fn switch_branch_with_progress(
         let made = (|| -> Result<()> {
             super::failpoint("switch:branch-ref")
                 .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
-            identity::update_ref(
-                &repo,
-                &branch_ref(name),
-                *id,
-                None,
-                &who,
-                &format!("branch: Created from {tracking_ref}"),
-            )
-            .map_err(|e| ref_error(OP, &repo, &branch_ref(name), e))?;
+            let message = format!("branch: Created from {tracking_ref}");
+            lock.update(&repo, &Batch::new(OP, &who, &message).set(&branch_ref(name), *id, None))?;
             made_branch = true;
             super::failpoint("switch:upstream")
                 .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))?;
@@ -1255,12 +1242,15 @@ fn admin_folders(repo: &Repository) -> Vec<(PathBuf, String)> {
 
 /// The interrupted rename of the repository at `location`, if there is one. Call it while no write runs in this
 /// repository (a rename that is running has a live owner and is skipped, but the caller's own process is not asked).
-pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRename> {
-    let repo = Repository::open(&location.git_directory).ok()?;
+/// An error when one is there whose reflog, which says what was renamed, cannot be read.
+pub fn interrupted_rename(location: &RepositoryLocation) -> Result<Option<InterruptedRename>> {
+    let Ok(repo) = Repository::open(&location.git_directory) else { return Ok(None) };
+    let mut unreadable = None;
     let common = repo.commondir().to_path_buf();
     let names: Vec<String> = repo
         .references_glob("refs/heads/sgd-renaming-*")
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|reference| reference.name().ok().map(str::to_string))
         .collect();
@@ -1276,12 +1266,21 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRe
             continue;
         }
         let Some(tip) = repo.find_reference(&temporary).ok().and_then(|r| r.target()) else { continue };
-        let log = common.join("logs").join(&temporary);
-        let Ok(text) = std::fs::read_to_string(&log) else { continue };
-        let Some(message) = text.lines().last().and_then(|line| line.split_once('\t')).map(|(_, m)| m.to_string())
-        else {
-            continue;
+        let log = log_file(&common, &temporary);
+        let text = match std::fs::read(&log) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let error =
+                    format!("fatal: an interrupted rename left {temporary}, and its reflog cannot be read: {e}");
+                unreadable.get_or_insert(git_error(error, 128));
+                continue;
+            }
         };
+        // The committer's name before the tab is bytes; the message names two branches, so it must be text.
+        let last = text.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
+        let Some(tab) = last.iter().position(|byte| *byte == b'\t') else { continue };
+        let Ok(message) = std::str::from_utf8(&last[tab + 1..]) else { continue };
         let Some((old, new)) =
             message.strip_prefix("Branch: renamed refs/heads/").and_then(|rest| rest.split_once(" to refs/heads/"))
         else {
@@ -1295,15 +1294,15 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRe
         let mut stale_locks = Vec::new();
         for (admin, prefix) in admin_folders(&repo) {
             let head = crate::ref_store::head_text(&admin).unwrap_or_default();
-            let lock = admin.join("HEAD.lock");
+            let lock = admin.join(files::HEAD_LOCK);
             if head.trim() == format!("ref: refs/heads/{old}") && lock.exists() && older(&lock) {
-                stale_locks.push(format!("{prefix}HEAD.lock"));
+                stale_locks.push(format!("{prefix}{}", files::HEAD_LOCK));
             }
         }
         if common.join("config.lock").exists() && older(&common.join("config.lock")) {
             stale_locks.push("config.lock".to_string());
         }
-        return Some(InterruptedRename {
+        return Ok(Some(InterruptedRename {
             old: old.to_string(),
             new: new.to_string(),
             tip: tip.to_string(),
@@ -1311,9 +1310,9 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRe
             old_is_gone: !exists(&repo, old),
             new_exists: exists(&repo, new),
             stale_locks,
-        });
+        }));
     }
-    None
+    unreadable.map_or(Ok(None), Err)
 }
 
 /// Finishes an interrupted rename: the new name (with the old name's reflog), the branch's settings, every HEAD that
@@ -1328,7 +1327,7 @@ pub fn finish_interrupted_rename(
     const OP: &str = "finish a branch rename";
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
-    let current = interrupted_rename(location)
+    let current = interrupted_rename(location)?
         .filter(|c| c.temporary == found.temporary)
         .ok_or_else(|| git_error("fatal: the rename is no longer interrupted; nothing was changed", 128))?;
     let common = repo.commondir().to_path_buf();
@@ -1355,7 +1354,7 @@ pub fn finish_interrupted_rename(
             make_ref(&repo, &mut hooks, &branch_ref(new), tip, &who, &message, cancel)?;
         }
         if let Some(kept) = &kept {
-            let target = common.join("logs").join(branch_ref(new));
+            let target = log_file(&common, &branch_ref(new));
             if let Some(parent) = target.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }

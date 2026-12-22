@@ -354,7 +354,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     lock.verify(&head)?;
 
     // the settings as they are now: what the undo puts back, byte for byte (a branch of this name may have left some)
-    let before_config = std::fs::read_to_string(location.common_directory.join("config")).ok();
+    let before_config = config_text::read_text(&location.common_directory.join("config"));
     super::failpoint("create:ref").map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
     make_ref(&repo, &mut hooks, &target, tip, &who, "branch: Created from HEAD", cancel)?;
     let undo = |repo: &Repository| take_back_branch(repo, location, name, tip, &before_config, OP);
@@ -1061,7 +1061,7 @@ pub fn switch_branch_with_progress(
     };
     // The branch of a remote-only name is made before any file changes, so that a refusal or a failure of the move
     // takes it back and a second switch has nothing left to do but the files.
-    let before_config = std::fs::read_to_string(location.common_directory.join("config")).ok();
+    let before_config = config_text::read_text(&location.common_directory.join("config"));
     let mut made_branch = false;
     if let Target::Remote { id, tracking_ref, remote, merge } = &target {
         let made = (|| -> Result<()> {

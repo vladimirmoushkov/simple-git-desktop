@@ -411,6 +411,27 @@ fn a_clone_never_goes_to_a_repository_git_does_not_ask() {
     assert!(!ours.exists(), "a refused clone leaves nothing");
 }
 
+#[test]
+fn the_prepared_rewrite_names_the_address_git_names() {
+    let built_in = native();
+    let oracle = common::git();
+    let mut failures = Vec::new();
+    for case in PUSH_CASES {
+        let side = Side::new();
+        side.configure(&side.work, case.settings);
+        let local = head(&side.work);
+        let rewrite = |git: &Git| {
+            git.prepare_remote_rewrite(&git.open(&side.work).unwrap(), "main", &local, &Cancel::new())
+                .map_err(|error| format!("{error:#}"))
+        };
+        let (want, got) = (rewrite(&oracle), rewrite(&built_in));
+        if want != got {
+            failures.push(format!("{}: Git {want:?}, built in {got:?}", case.name));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// KNOWN REFUSAL, to be lifted before release: a mirror rule whose result matches its own pattern. Git rewrites once and
 /// uses `https://mirror.invalid/https://host.invalid/team/work.git`; libgit2 would rewrite the result again, so the
 /// engine refuses the fetch and the push before it connects. Once the engine hands libgit2 an address that is not

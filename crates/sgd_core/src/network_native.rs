@@ -1735,8 +1735,10 @@ impl Git {
     /// `git remote get-url -- <remote>`.
     pub(crate) fn native_remote_url(&self, location: &RepositoryLocation, remote: &str) -> Result<String> {
         let repo = open_repository(self, location)?;
-        repo.find_remote(remote).map_err(|_| git_error(format!("error: No such remote '{remote}'"), 2))?;
         let config = repo.config().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        // libgit2 loads the remote below, and ends the process on an address rule without a value
+        crate::network_policy::check_values_present(&config)?;
+        repo.find_remote(remote).map_err(|_| git_error(format!("error: No such remote '{remote}'"), 2))?;
         Ok(remote_addresses(&config, remote, false).into_iter().next().unwrap_or_default())
     }
 

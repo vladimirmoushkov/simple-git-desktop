@@ -11,10 +11,11 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, point, px};
+use gpui::{App, AppContext as _, Modifiers, MouseButton, Task, TestAppContext, point, px};
 use sgd_workspace::commands::{repository_commands, settings_commands};
 use sgd_workspace::header::NewBranchDialog;
 use sgd_workspace::operations::OperationOptions;
+use sgd_workspace::platform::{FileFilter, FilePicker};
 
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::test_support::{Sandbox, ViewHarness, primary};
@@ -366,6 +367,47 @@ fn with_nothing_open_the_welcome_view_replaces_the_sidebar_and_focus_starts_on_a
             .all(|id| registry.can_execute(id, cx))
     });
     assert!(enabled, "the three actions can run");
+}
+
+/// The system's file dialogs where there are none (a Linux desktop without a portal).
+struct NoFileDialogs;
+
+impl FilePicker for NoFileDialogs {
+    fn pick_folder(&self, _: &str, _: Option<&str>, _: &mut App) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Err(anyhow::anyhow!("File dialogs are not available.")))
+    }
+
+    fn pick_file(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &[FileFilter],
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        self.pick_folder("", None, cx)
+    }
+
+    fn pick_save_file(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: &[FileFilter],
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        self.pick_folder("", None, cx)
+    }
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn add_existing_says_when_no_folder_dialog_can_be_shown(cx: &mut TestAppContext) {
+    let mut view = ViewHarness::open_welcome_with_files(cx, Rc::new(NoFileDialogs));
+    let error = |view: &mut ViewHarness| {
+        view.shell.read_with(&view.cx, |shell, cx| shell.operations().read(cx).error().map(|e| e.summary.clone()))
+    };
+    assert_eq!(error(&mut view), None);
+    view.press(&format!("{}-o", primary()));
+    assert_eq!(error(&mut view).as_deref(), Some("File dialogs are not available."));
 }
 
 #[sgd_selfcheck_macros::view_test]

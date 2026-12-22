@@ -305,12 +305,24 @@ pub(super) fn land_changes(
             });
         }
     };
-    let notices = match worktree_writer::apply_with_progress(
+    // The racily clean entries are compared with their files where Git compares them. A merge and a fast-forward refresh
+    // the index before they move files and take an entry found clean there, by the attributes the files were written
+    // with, as up to date from then on. A cherry-pick (and its abort) compares them when it writes the index, by the
+    // attributes that are there then: a file whose line ends no rule explains any more shows as changed, in Git too.
+    let compared_first = operation == "merge";
+    if compared_first && let Err(error) = super::staging::smudge_racy_entries(&mut txn, git, operation) {
+        let cause = error.message();
+        return Err(git_error(
+            format!("fatal: the index could not be compared with the files ({cause}); nothing was changed"),
+            128,
+        ));
+    }
+    let applied = match worktree_writer::apply_with_progress(
         token,
         &mut txn.index,
         progress.map(|_| &files_done as &dyn Fn(usize, usize)),
     ) {
-        Ok(applied) => applied.notices,
+        Ok(applied) => applied,
         Err(stopped) => {
             return Err(if stopped.changed {
                 super::partial_error(
@@ -326,12 +338,15 @@ pub(super) fn land_changes(
             });
         }
     };
+    // the files the write made are up to date, as Git marks them (a converted one keeps its size)
+    txn.mark_fresh(applied.written.iter().cloned());
     set_stages(&mut txn.index, stages)?;
     // `AUTO_MERGE` is there before the index is saved, as Git has it
     if let Some(tree) = auto_merge {
         write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes())?;
     }
-    let rewritten = match txn.commit_if_changed() {
+    let compared = if compared_first { Ok(()) } else { super::staging::smudge_racy_entries(&mut txn, git, operation) };
+    let rewritten = match compared.and_then(|()| txn.commit_if_changed()) {
         Ok(rewritten) => rewritten,
         Err(error) => {
             return Err(super::partial_error(
@@ -341,7 +356,7 @@ pub(super) fn land_changes(
         }
     };
     worktree_writer::forget_record(&git_dir);
-    Ok(Landed { rewritten, notices })
+    Ok(Landed { rewritten, notices: applied.notices })
 }
 
 /// The conflicted paths hold stages 1 to 3 and no stage 0.

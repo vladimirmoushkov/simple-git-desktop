@@ -632,6 +632,10 @@ impl IndexTxn {
             }
             candidates.push(entry);
         }
+        // (a change time that the settings leave out must not pass for a change every status sees)
+        let (trust_ctime, check_stat) = stat_settings(&self.repo);
+        let counts =
+            Counts { change_time: trust_ctime && check_stat, executable: self.settings.filemode && !cfg!(windows) };
         warm_up(&workdir, &candidates);
         let mut smudge: Vec<IndexEntry> = Vec::new();
         for entry in candidates {
@@ -639,7 +643,7 @@ impl IndexTxn {
             // `ce_match_stat_basic` first: a file whose size or time is no longer the entry's is a change Git (and
             // every later status) sees at once, so its content is not read; the entry keeps its stat data. The file
             // is opened once for both, as Git opens it once.
-            let same = match read_racy_file(&workdir.join(&name), &entry) {
+            let same = match read_racy_file(&workdir.join(&name), &entry, counts) {
                 RacyRead::StatDiffers | RacyRead::Gone => continue,
                 RacyRead::Bytes(bytes) => blob_id(&self.repo, &self.index, &name, bytes, &entry) == Some(entry.id),
                 RacyRead::Unreadable => false,
@@ -830,13 +834,23 @@ enum RacyRead {
 /// A file bigger than this is not read to compare it: its entry is smudged.
 const COMPARE_LIMIT: u64 = 256 * 1024 * 1024;
 
-/// Whether `meta` is no longer what `entry` describes, as far as `ce_match_stat_basic` looks (with `trust_ctime`, the
-/// default): the kind, the size, and the whole seconds of the modification and of the creation (change) time. The
-/// inode and the device are left out, which only means that fewer entries are left alone.
-fn stat_differs(meta: &std::fs::Metadata, entry: &IndexEntry) -> bool {
+/// Which of a file's stat data count (`core.trustctime` with `core.checkstat`, `core.filemode`).
+#[derive(Clone, Copy)]
+struct Counts {
+    change_time: bool,
+    executable: bool,
+}
+
+/// Whether `meta` is no longer what `entry` describes, as far as `ce_match_stat_basic` looks: the kind, the size, the
+/// executable bit, and the whole seconds of the modification and of the creation (change) time, each where it counts. The
+/// inode and the owner are left out, which only means that fewer entries are left alone.
+fn stat_differs(meta: &std::fs::Metadata, entry: &IndexEntry, counts: Counts) -> bool {
     let link_entry = entry.mode & 0o170000 == 0o120000;
     let kind_differs = if link_entry { !(meta.file_type().is_symlink() || meta.is_file()) } else { !meta.is_file() };
     if kind_differs || entry.file_size != meta.len() as u32 {
+        return true;
+    }
+    if counts.executable && !link_entry && (entry.mode & 0o100 != 0) != file_is_executable(meta) {
         return true;
     }
     let seconds = |time: Option<std::time::SystemTime>| {
@@ -847,7 +861,7 @@ fn stat_differs(meta: &std::fs::Metadata, entry: &IndexEntry) -> bool {
     {
         return true;
     }
-    matches!(change_seconds(meta), Some(changed) if i64::from(entry.ctime.seconds()) != changed)
+    counts.change_time && matches!(change_seconds(meta), Some(changed) if i64::from(entry.ctime.seconds()) != changed)
 }
 
 /// The "ctime" Git records: the creation time on Windows, the inode change time elsewhere.
@@ -865,17 +879,17 @@ fn change_seconds(meta: &std::fs::Metadata) -> Option<i64> {
 /// Opens the file at `path` once, as itself (a link is not followed), and answers from that handle: the stat fields
 /// first, then, when they match, the content. A file that cannot be opened (held by another program, which only
 /// `lstat` can look at) is compared by its stat data alone, as Git does.
-fn read_racy_file(path: &Path, entry: &IndexEntry) -> RacyRead {
+fn read_racy_file(path: &Path, entry: &IndexEntry, counts: Counts) -> RacyRead {
     let link_entry = entry.mode & 0o170000 == 0o120000;
     let Some((file, meta)) = open_itself(path) else {
         // a folder cannot be opened as a file, a held file cannot be opened at all: the stat data tell
         return match std::fs::symlink_metadata(path) {
-            Ok(meta) if stat_differs(&meta, entry) => RacyRead::StatDiffers,
+            Ok(meta) if stat_differs(&meta, entry, counts) => RacyRead::StatDiffers,
             Ok(_) => RacyRead::Unreadable,
             Err(_) => RacyRead::Gone,
         };
     };
-    if stat_differs(&meta, entry) {
+    if stat_differs(&meta, entry, counts) {
         return RacyRead::StatDiffers;
     }
     if link_entry && meta.file_type().is_symlink() {

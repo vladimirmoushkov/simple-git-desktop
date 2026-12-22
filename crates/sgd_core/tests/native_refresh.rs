@@ -213,6 +213,39 @@ const SETTINGS: [Setting; 7] = [
     ("no stat data in the index", false, &[&["read-tree", "HEAD"]]),
 ];
 
+/// Every write of the index marks a racily clean entry whose file was edited (size 0), so that no later status takes it
+/// for clean. Whether the change time counts is the repository's setting: where it does not, an edit that keeps the size and
+/// the time is one of them.
+#[test]
+fn staging_another_file_never_hides_an_edited_one() {
+    for (setting, racy, commands) in SETTINGS {
+        let what = format!("staging, {setting}");
+        let sb = Sandbox::new("refresh_stage");
+        let pair = Pair::empty(&sb);
+        pair.both(fill);
+        std::thread::sleep(Duration::from_millis(1100));
+        pair.both(|d| {
+            disturb(d, true);
+            write(d, "a.txt", "a.txt\r\nmine\r\n");
+            for command in commands {
+                git_ok(d, command);
+            }
+            index_time(d, racy);
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        git_ok(&pair.git, &["add", "a.txt"]);
+        let mut txn = IndexTxn::begin(&pair.native, "stage").unwrap();
+        txn.stage_paths(&native(), "stage", &["a.txt"]).unwrap();
+        txn.commit().unwrap();
+        for d in [&pair.git, &pair.native] {
+            let index = std::fs::File::options().write(true).open(git_dir(d).join("index")).unwrap();
+            index.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        }
+        let status = |d: &Path| git_ok(d, &["status", "--porcelain"]);
+        assert_eq!(status(&pair.git), status(&pair.native), "{what}: the status (Git, ours)");
+    }
+}
+
 /// A repository with `count` committed files and an index newer than them.
 fn many_files(sb: &Sandbox, count: usize) -> std::path::PathBuf {
     let repo = git2::Repository::init(sb.path("repo")).unwrap();

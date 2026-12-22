@@ -18,7 +18,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Cancel, Git};
+use sgd_core::{Cancel, Git, network_refused};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -107,7 +107,9 @@ fn a_clone_of_a_link_and_a_folder_of_one_name_writes_nothing_outside() {
     assert_eq!(names(&case.outside), Vec::<String>::new(), "the clone wrote outside its folder: {result:?}");
     // libgit2 1.9.8 refuses to read the tree (1.9.7 read it and checked out the link)
     let error = result.expect_err("the crafted tree is refused").to_string();
-    assert!(error.contains("duplicate entries"), "{error}");
+    // in the person's words, not libgit2's ("failed to parse tree: duplicate entries - a")
+    assert!(error.contains("lists the name \"a\" twice"), "{error}");
+    assert!(!error.contains("failed to parse tree"), "{error}");
     assert!(!target.join("a").exists(), "nothing of the crafted tree is written: {:?}", names(&target));
 }
 
@@ -126,7 +128,9 @@ fn a_new_worktree_of_a_link_and_a_folder_of_one_name_writes_nothing_outside() {
     let result = git.add_worktree(&location, &folder, "main", None, None, &Cancel::new());
     assert_eq!(names(&case.outside), Vec::<String>::new(), "the worktree wrote outside its folder: {result:?}");
     let error = result.expect_err("the crafted tree is refused").to_string();
-    assert!(error.contains("duplicate entries"), "{error}");
+    // in the person's words, not libgit2's ("failed to parse tree: duplicate entries - a")
+    assert!(error.contains("lists the name \"a\" twice"), "{error}");
+    assert!(!error.contains("failed to parse tree"), "{error}");
     assert!(!folder.join("a").exists(), "nothing of the crafted tree is written: {:?}", names(&folder));
 }
 
@@ -178,14 +182,35 @@ fn an_address_with_a_line_break_is_refused_before_anything_is_sent() {
     // port 9 (discard) on this machine: nothing answers, so a refusal that came from a connection attempt would say so.
     // The user name is refused by the engine itself (no user information in an address), the host by libgit2 (1.9.8:
     // "contains control characters"; 1.9.7 already refused this host as malformed). Neither reaches the network.
-    for (n, address) in
-        ["http://user%0d%0aX-Injected:%20yes@127.0.0.1:9/repo.git", "http://127.0.0.1%0d%0aX-Injected:%20yes:9/repo.git"]
-            .iter()
-            .enumerate()
+    for (n, address) in [
+        "http://user%0d%0aX-Injected:%20yes@127.0.0.1:9/repo.git",
+        "http://127.0.0.1%0d%0aX-Injected:%20yes:9/repo.git",
+    ]
+    .iter()
+    .enumerate()
     {
         let target = sandbox.path(&[&format!("clone{n}")]);
         let error = native().clone_repository(address, &target, &Cancel::new(), None).expect_err("refused").to_string();
         assert!(!error.contains("failed to connect") && !error.contains("timed out"), "{address}: {error}");
         assert!(!target.join(".git").exists(), "{address}: nothing is made");
     }
+}
+
+/// A remote whose address has `%00` as its user name (an old way to ask for "no user"): libgit2 1.9.8 refuses it before
+/// connecting, where Git drops the empty name and connects. The person reads why, in plain words, and nothing is sent.
+#[test]
+fn a_remote_whose_address_has_a_control_character_is_refused_in_plain_words() {
+    let sandbox = Sandbox::new("libgit2_198_remote_address");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "a\n");
+    sandbox.commit(&repo, "first");
+    run(&repo, &["remote", "add", "origin", "http://%00:%00@127.0.0.1:9/a.git"]);
+    let git = native();
+    let location = git.open(&repo).unwrap();
+    let error = git.fetch(&location, &Cancel::new(), None).expect_err("refused");
+    let refusal = network_refused(&error).unwrap_or_else(|| panic!("not a plain refusal: {error:#}"));
+    assert!(refusal.message.contains("control character") && refusal.message.contains("user name"), "{refusal:?}");
+    assert!(!refusal.message.contains("%00:%00"), "the address is shown without its user part: {refusal:?}");
+    let text = format!("{error:#}");
+    assert!(!text.contains("failed to connect") && !text.contains("invalid url"), "{text}");
 }

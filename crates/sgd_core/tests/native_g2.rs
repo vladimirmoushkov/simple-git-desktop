@@ -12,8 +12,8 @@ mod harness;
 
 use harness::{PASSWORD, Scratch, USER, commit, count_launches, init, run_git, serial};
 use sgd_core::{
-    Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, redirect_refused,
-    timed_out, untrusted_certificate,
+    Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, network_refused,
+    redirect_refused, timed_out, untrusted_certificate,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -97,7 +97,7 @@ fn a_server_that_asks_for_negotiate_gets_no_windows_account_before_it_is_approve
     let location = git.open(&work).unwrap();
 
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
-    assert!(format!("{error:#}").contains("control characters"), "{error:#}");
+    assert!(network_refused(&error).is_some_and(|refused| refused.message.contains("control character")), "{error:#}");
     assert!(requests(&server).is_empty(), "a request left for an address with %00 in it: {:?}", requests(&server));
 
     run_git(&work, &["remote", "set-url", "origin", &format!("http://127.0.0.1:{}/a.git", server.port)]);

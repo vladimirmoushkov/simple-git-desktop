@@ -59,22 +59,14 @@ impl<'repo> Odb<'repo> {
     /// See [`Odb::new`] for more details.
     pub fn new_ext<'a>(format: ObjectFormat) -> Result<Odb<'a>, Error> {
         crate::init();
+        let mut out = ptr::null_mut();
+        let mut opts: raw::git_odb_options = unsafe { std::mem::zeroed() };
+        opts.version = raw::GIT_ODB_OPTIONS_VERSION;
+        opts.oid_type = format.raw();
         unsafe {
-            let mut out = ptr::null_mut();
-            #[cfg(not(feature = "unstable-sha256"))]
-            {
-                let _ = format;
-                try_call!(raw::git_odb_new(&mut out));
-            }
-            #[cfg(feature = "unstable-sha256")]
-            {
-                let mut opts: raw::git_odb_options = std::mem::zeroed();
-                opts.version = raw::GIT_ODB_OPTIONS_VERSION;
-                opts.oid_type = format.raw();
-                try_call!(raw::git_odb_new(&mut out, &opts));
-            }
-            Ok(Odb::from_raw(out))
+            try_call!(raw::git_odb_new_ext(&mut out, &opts));
         }
+        Ok(unsafe { Odb::from_raw(out) })
     }
 
     /// Create object database reading stream.
@@ -123,18 +115,18 @@ impl<'repo> Odb<'repo> {
     where
         C: FnMut(&Oid) -> bool,
     {
+        let mut data = ForeachCbData {
+            callback: &mut callback,
+        };
+        let cb: raw::git_odb_foreach_cb = Some(foreach_cb);
         unsafe {
-            let mut data = ForeachCbData {
-                callback: &mut callback,
-            };
-            let cb: raw::git_odb_foreach_cb = Some(foreach_cb);
             try_call!(raw::git_odb_foreach(
                 self.raw(),
                 cb,
                 &mut data as *mut _ as *mut _
             ));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Read an object from the database.
@@ -159,15 +151,14 @@ impl<'repo> Odb<'repo> {
                 self.raw,
                 oid.raw()
             ));
-
-            Ok((size, ObjectType::from_raw(kind_id).unwrap()))
         }
+        Ok((size, ObjectType::from_raw(kind_id).unwrap()))
     }
 
     /// Write an object to the database.
     pub fn write(&self, kind: ObjectType, data: &[u8]) -> Result<Oid, Error> {
+        let mut out = crate::util::zeroed_raw_oid();
         unsafe {
-            let mut out = crate::util::zeroed_raw_oid();
             try_call!(raw::git_odb_write(
                 &mut out,
                 self.raw,
@@ -186,6 +177,20 @@ impl<'repo> Odb<'repo> {
         let progress_payload = Box::new(OdbPackwriterCb { cb: None });
         let progress_payload_ptr = Box::into_raw(progress_payload);
 
+        // TODO: Use DropGuard once MSRV is 1.100+
+        // and/or use Box::as_mut_ptr() once MSRV is 1.98+
+        struct DropGuard<F: FnMut()>(F);
+        impl<F: FnMut()> Drop for DropGuard<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let guard = DropGuard(|| {
+            // SAFETY: Extracted with Box::into_raw() a few lines above
+            let _ = unsafe { Box::from_raw(progress_payload_ptr) };
+        });
+
+        // If this call returns, the DropGuard will run
         unsafe {
             try_call!(raw::git_odb_write_pack(
                 &mut out,
@@ -194,6 +199,10 @@ impl<'repo> Odb<'repo> {
                 progress_payload_ptr as *mut c_void
             ));
         }
+
+        // We are going to track the payload pointer in OdbPackwriter, no need
+        // to restore it
+        std::mem::forget(guard);
 
         Ok(OdbPackwriter {
             raw: out,
@@ -214,8 +223,8 @@ impl<'repo> Odb<'repo> {
 
     /// Potentially finds an object that starts with the given prefix.
     pub fn exists_prefix(&self, short_oid: Oid, len: usize) -> Result<Oid, Error> {
+        let mut out = crate::util::zeroed_raw_oid();
         unsafe {
-            let mut out = crate::util::zeroed_raw_oid();
             try_call!(raw::git_odb_exists_prefix(
                 &mut out,
                 self.raw,
@@ -235,17 +244,17 @@ impl<'repo> Odb<'repo> {
     pub fn refresh(&self) -> Result<(), Error> {
         unsafe {
             try_call!(raw::git_odb_refresh(self.raw));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Adds an alternate disk backend to the object database.
     pub fn add_disk_alternate(&self, path: &str) -> Result<(), Error> {
+        let path = CString::new(path)?;
         unsafe {
-            let path = CString::new(path)?;
             try_call!(raw::git_odb_add_disk_alternate(self.raw, path));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Create a new mempack backend, and add it to this odb with the given
@@ -262,10 +271,7 @@ impl<'repo> Odb<'repo> {
     /// ```compile_fail
     /// use git2::Odb;
     /// let mempack = {
-    ///     #[cfg(not(feature = "unstable-sha256"))]
     ///     let odb = Odb::new().unwrap();
-    ///     #[cfg(feature = "unstable-sha256")]
-    ///     let odb = Odb::new_ext(git2::ObjectFormat::Sha1).unwrap();
     ///     odb.add_new_mempack_backend(1000).unwrap()
     /// };
     /// ```
@@ -273,8 +279,8 @@ impl<'repo> Odb<'repo> {
         &'odb self,
         priority: i32,
     ) -> Result<Mempack<'odb>, Error> {
+        let mut mempack = ptr::null_mut();
         unsafe {
-            let mut mempack = ptr::null_mut();
             // The mempack backend object in libgit2 is only ever freed by an
             // odb that has the backend in its list. So to avoid potentially
             // leaking the mempack backend, this API ensures that the backend
@@ -331,13 +337,17 @@ impl<'a> OdbObject<'a> {
         unsafe { raw::git_odb_object_size(self.raw) }
     }
 
+    /// Check if the data is empty
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Get the object data.
     pub fn data(&self) -> &[u8] {
+        let size = self.len();
         unsafe {
-            let size = self.len();
             let ptr: *const u8 = raw::git_odb_object_data(self.raw) as *const u8;
-            let buffer = slice::from_raw_parts(ptr, size);
-            return buffer;
+            slice::from_raw_parts(ptr, size)
         }
     }
 
@@ -379,15 +389,13 @@ impl<'repo> Drop for OdbReader<'repo> {
 
 impl<'repo> io::Read for OdbReader<'repo> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        unsafe {
-            let ptr = buf.as_ptr() as *mut c_char;
-            let len = buf.len();
-            let res = raw::git_odb_stream_read(self.raw, ptr, len);
-            if res < 0 {
-                Err(io::Error::new(io::ErrorKind::Other, "Read error"))
-            } else {
-                Ok(res as _)
-            }
+        let ptr = buf.as_ptr() as *mut c_char;
+        let len = buf.len();
+        let res = unsafe { raw::git_odb_stream_read(self.raw, ptr, len) };
+        if res < 0 {
+            Err(io::Error::other("Read error"))
+        } else {
+            Ok(res as _)
         }
     }
 }
@@ -408,8 +416,7 @@ impl<'repo> OdbWriter<'repo> {
     /// This method can be used to finalize writing object to the database and get an identifier.
     /// The object will take its final name and will be available to the odb.
     /// This method will fail if the total number of received bytes differs from the size declared with odb_writer()
-    /// Attempting write after finishing will be ignored.
-    pub fn finalize(&mut self) -> Result<Oid, Error> {
+    pub fn finalize(self) -> Result<Oid, Error> {
         let mut raw = crate::util::zeroed_raw_oid();
         unsafe {
             try_call!(raw::git_odb_stream_finalize_write(&mut raw, self.raw));
@@ -440,15 +447,13 @@ impl<'repo> Drop for OdbWriter<'repo> {
 
 impl<'repo> io::Write for OdbWriter<'repo> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        unsafe {
-            let ptr = buf.as_ptr() as *const c_char;
-            let len = buf.len();
-            let res = raw::git_odb_stream_write(self.raw, ptr, len);
-            if res < 0 {
-                Err(io::Error::new(io::ErrorKind::Other, "Write error"))
-            } else {
-                Ok(buf.len())
-            }
+        let ptr = buf.as_ptr() as *const c_char;
+        let len = buf.len();
+        let res = unsafe { raw::git_odb_stream_write(self.raw, ptr, len) };
+        if res < 0 {
+            Err(io::Error::other("Write error"))
+        } else {
+            Ok(buf.len())
         }
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -470,18 +475,16 @@ pub struct OdbPackwriter<'repo> {
 impl<'repo> OdbPackwriter<'repo> {
     /// Finish writing the packfile
     pub fn commit(&mut self) -> Result<i32, Error> {
-        unsafe {
-            let writepack = &*self.raw;
-            let res = match writepack.commit {
-                Some(commit) => commit(self.raw, &mut self.progress),
-                None => -1,
-            };
+        let writepack = unsafe { &*self.raw };
+        let res = match writepack.commit {
+            Some(commit) => unsafe { commit(self.raw, &mut self.progress) },
+            None => -1,
+        };
 
-            if res < 0 {
-                Err(Error::last_error(res))
-            } else {
-                Ok(res)
-            }
+        if res < 0 {
+            Err(Error::last_error(res))
+        } else {
+            Ok(res)
         }
     }
 
@@ -501,21 +504,17 @@ impl<'repo> OdbPackwriter<'repo> {
 
 impl<'repo> io::Write for OdbPackwriter<'repo> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        unsafe {
-            let ptr = buf.as_ptr() as *mut c_void;
-            let len = buf.len();
-
-            let writepack = &*self.raw;
-            let res = match writepack.append {
-                Some(append) => append(self.raw, ptr, len, &mut self.progress),
-                None => -1,
-            };
-
-            if res < 0 {
-                Err(io::Error::new(io::ErrorKind::Other, "Write error"))
-            } else {
-                Ok(buf.len())
-            }
+        let ptr = buf.as_ptr() as *mut c_void;
+        let len = buf.len();
+        let writepack = unsafe { &*self.raw };
+        let res = match writepack.append {
+            Some(append) => append(self.raw, ptr, len, &mut self.progress),
+            None => -1,
+        };
+        if res < 0 {
+            Err(io::Error::other("Write error"))
+        } else {
+            Ok(buf.len())
         }
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -525,15 +524,12 @@ impl<'repo> io::Write for OdbPackwriter<'repo> {
 
 impl<'repo> Drop for OdbPackwriter<'repo> {
     fn drop(&mut self) {
-        unsafe {
-            let writepack = &*self.raw;
-            match writepack.free {
-                Some(free) => free(self.raw),
-                None => (),
-            };
+        let writepack = unsafe { &*self.raw };
+        if let Some(free) = writepack.free {
+            unsafe { free(self.raw) };
+        };
 
-            drop(Box::from_raw(self.progress_payload_ptr));
-        }
+        drop(unsafe { Box::from_raw(self.progress_payload_ptr) });
     }
 }
 
@@ -544,11 +540,11 @@ struct ForeachCbData<'a> {
 }
 
 extern "C" fn foreach_cb(id: *const raw::git_oid, payload: *mut c_void) -> c_int {
-    panic::wrap(|| unsafe {
-        let data = &mut *(payload as *mut ForeachCbData<'_>);
+    panic::wrap(|| {
+        let data = unsafe { &mut *(payload as *mut ForeachCbData<'_>) };
         let res = {
             let callback = &mut data.callback;
-            callback(&Binding::from_raw(id))
+            callback(unsafe { &Binding::from_raw(id) })
         };
 
         if res {
@@ -564,15 +560,15 @@ pub(crate) extern "C" fn write_pack_progress_cb(
     stats: *const raw::git_indexer_progress,
     payload: *mut c_void,
 ) -> c_int {
-    let ok = panic::wrap(|| unsafe {
-        let payload = &mut *(payload as *mut OdbPackwriterCb<'_>);
+    let ok = panic::wrap(|| {
+        let payload = unsafe { &mut *(payload as *mut OdbPackwriterCb<'_>) };
 
         let callback = match payload.cb {
             Some(ref mut cb) => cb,
             None => return true,
         };
 
-        let progress: Progress<'_> = Binding::from_raw(stats);
+        let progress: Progress<'_> = unsafe { Binding::from_raw(stats) };
         callback(progress)
     });
     if ok == Some(true) {
@@ -677,7 +673,9 @@ mod tests {
         t!(builder.write_buf(&mut buf));
         let db = repo_target.odb().unwrap();
         let mut packwriter = db.packwriter().unwrap();
-        packwriter.write(&buf).unwrap();
+        let expected_len = buf.len();
+        let written_bytes = packwriter.write(&buf).unwrap();
+        assert_eq!(expected_len, written_bytes);
         packwriter.commit().unwrap();
         let commit_target = repo_target.find_commit(commit_source_id).unwrap();
         assert_eq!(commit_target.id(), commit_source_id);
@@ -700,10 +698,12 @@ mod tests {
                 progress_called = true;
                 true
             });
-            packwriter.write(&buf).unwrap();
+            let expected_len = buf.len();
+            let written_bytes = packwriter.write(&buf).unwrap();
+            assert_eq!(expected_len, written_bytes);
             packwriter.commit().unwrap();
         }
-        assert_eq!(progress_called, true);
+        assert!(progress_called);
     }
 
     #[test]
@@ -741,7 +741,9 @@ mod tests {
         // Write the buf into a packfile in the repo. This brings back the
         // missing objects, and we verify everything is good again.
         let mut packwriter = odb.packwriter().unwrap();
-        packwriter.write(&buf).unwrap();
+        let expected_len = buf.len();
+        let written_bytes = packwriter.write(&buf).unwrap();
+        assert_eq!(expected_len, written_bytes);
         packwriter.commit().unwrap();
         t!(repo.reset(commit1.as_object(), ResetType::Hard, None));
         assert!(foo_file.exists());
@@ -786,5 +788,23 @@ mod tests {
         let r = reader.read(&mut x).unwrap();
         assert_eq!(r, 14);
         assert_eq!(&x[..FOO_TEXT.len()], FOO_TEXT);
+    }
+
+    #[test]
+    fn packwriter_leak() {
+        // Regression test for https://github.com/rust-lang/git2-rs/issues/1346
+        let odb = crate::Odb::new().expect("Should be able to create new Odb");
+        let packwriter_err = match odb.packwriter() {
+            Err(e) => e,
+            Ok(_) => panic!("Expected packwriter() to fail"),
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::Odb,
+                "cannot write pack - unsupported in the loaded odb backends"
+            ),
+            packwriter_err
+        );
     }
 }

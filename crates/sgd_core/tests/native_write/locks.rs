@@ -4,6 +4,7 @@ use super::index_txn::IndexTxn;
 use super::*;
 use git2::{ErrorCode, Oid, Repository};
 use std::path::Path;
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

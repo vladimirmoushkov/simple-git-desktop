@@ -8,6 +8,7 @@ use crate::index::IndexFile;
 use crate::index::index_stamp;
 use crate::model::*;
 use crate::native::*;
+use crate::object_id::{Format, zero_beside};
 use crate::patchformat as format;
 use crate::process::{Decline, full_path};
 use git2::{DiffOptions, Oid, Repository};
@@ -119,16 +120,19 @@ fn plain_config_problem(config: &git2::Config) -> Option<&'static str> {
 
 /// `core.abbrev`: the shortest abbreviation Git prints (the object ids are still lengthened until they are unique).
 /// Ok(None): automatic. Err: a value Git would reject.
-fn abbrev_setting(config: &git2::Config) -> Route<Option<usize>> {
+fn abbrev_setting(config: &git2::Config, ids: Format) -> Route<Option<usize>> {
     let Ok(entry) = config.get_entry("core.abbrev") else { return Ok(None) };
     let value = if entry.has_value() { std::str::from_utf8(entry.value_bytes()).ok() } else { None };
     match value {
         Some(value) if value.eq_ignore_ascii_case("auto") => Ok(None),
-        Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => Ok(Some(40)),
+        Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => {
+            Ok(Some(ids.hex_len()))
+        }
         Some(value) => match config.get_i32("core.abbrev") {
-            Ok(length) if (4..=40).contains(&length) => Ok(Some(length as usize)),
+            Ok(length) if (4..=ids.hex_len() as i32).contains(&length) => Ok(Some(length as usize)),
             _ => unsupported(format!(
-                "core.abbrev has a value ({value}) that is not a number from 4 to 40, \"no\" or \"auto\""
+                "core.abbrev has a value ({value}) that is not a number from 4 to {}, \"no\" or \"auto\"",
+                ids.hex_len()
             )),
         },
         None => unsupported("core.abbrev has no value or a value that is not text"),
@@ -147,8 +151,10 @@ fn blob_within(repo: &Repository, id: Oid, limit: u64) -> Option<git2::Blob<'_>>
 
 fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
     let mut options = DiffOptions::new();
+    // git2 0.22 refuses a path with a NUL byte, which no Git path has; the comparison reads two buffers, which no pathspec
+    // narrows, so a refusal changes nothing.
+    let _ = options.pathspec(path);
     options
-        .pathspec(path)
         .disable_pathspec_match(true)
         .context_lines(3)
         .interhunk_lines(config.get_i32("diff.interhunkcontext").ok().filter(|lines| *lines > 0).unwrap_or(0) as u32)
@@ -204,10 +210,10 @@ fn pair_abbreviations(
     old: Option<Oid>,
     new: Option<Oid>,
 ) -> Route<(String, String)> {
-    let zeros = "0".repeat(40);
+    // at least one side is there; the zero id of the other is of the same kind
+    let absent = old.or(new).map(zero_beside).or_stop("a comparison without two sides has no object ids")?;
     let name = |id: Option<Oid>| {
-        let id = id.map(|id| id.to_string()).unwrap_or_else(|| zeros.clone());
-        format::abbreviate(&location.common_directory, &abbreviation.1, &id, abbreviation.0)
+        format::abbreviate(&location.common_directory, &abbreviation.1, id.unwrap_or(absent), abbreviation.0)
             .or_stop("a pack index of the repository could not be read to shorten the object ids")
     };
     Ok((name(old)?, name(new)?))
@@ -386,14 +392,13 @@ fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64, gitl
         if !gitlinks {
             return unsupported(format!("{path} is a submodule"));
         }
-        let id =
-            Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+        let id = index.oid(entry).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
         return Ok(Some(gitlink_side(id)));
     }
     if !is_file_mode(entry.mode) {
         return unsupported(format!("{path} has a mode other than a file or a link"));
     }
-    let id = Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+    let id = index.oid(entry).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
     let (bytes, size) = blob_for(repo, id, limit, path)?;
     Ok(Some(Side { mode: entry.mode, id, bytes, size }))
 }
@@ -604,6 +609,7 @@ fn request_file_path(path: &str) -> Option<()> {
 struct Prepared<'a> {
     lease: Lease<'a>,
     config: git2::Config,
+    ids: Format,
     abbreviation: (usize, std::sync::Arc<Vec<PathBuf>>),
     index: std::sync::Arc<IndexFile>,
     limit: u64,
@@ -644,8 +650,7 @@ impl attributes::IndexBlobs for IndexAccess<'_> {
         if entry.mode & 0o170000 != 0o100000 {
             return Ok(attributes::IndexBlob::Other);
         }
-        let id =
-            Oid::from_bytes(&entry.id).map_err(|_| Decline::new(format!("the index holds a bad id for {path}")))?;
+        let id = self.index.oid(entry).map_err(|_| Decline::new(format!("the index holds a bad id for {path}")))?;
         let blob = blob_within(self.repo, id, SMALL_WORKING_FILE_LIMIT)
             .ok_or_else(|| Decline::new(format!("the index's {path} could not be read or is large")))?;
         Ok(attributes::IndexBlob::Regular(blob.content().to_vec()))
@@ -715,7 +720,7 @@ impl Prepared<'_> {
             Working::Missing => Ok(None),
             Working::File { bytes, executable } => {
                 let bytes = self.convert(path, bytes)?;
-                Ok(Some(Side::new(mode_of(executable), hash_blob(&bytes)?, bytes)))
+                Ok(Some(Side::new(mode_of(executable), hash_blob(self.ids, &bytes)?, bytes)))
             }
             Working::Large { prefix, size, modified, executable } => {
                 let action = self.conversion(path)?;
@@ -728,7 +733,9 @@ impl Prepared<'_> {
                         self.limit / 1024
                     ));
                 }
-                let id = Oid::hash_file(git2::ObjectType::Blob, &self.file)
+                let id = self
+                    .ids
+                    .hash_file(git2::ObjectType::Blob, &self.file)
                     .map_err(|error| Stop::Failed(format!("the working file could not be hashed ({error})")))?;
                 let after = std::fs::metadata(&self.file).map_err(|error| io_stop(&self.file, &error))?;
                 if after.len() != size || after.modified().ok() != modified {
@@ -775,13 +782,12 @@ fn prepare<'a>(
     let file = request_file(request).or_stop("the file's name is not a path inside the checkout")?;
     let index_path = location.git_directory.join("index");
     let index_before = index_stamp(&index_path);
+    let ids = git.format_at(&location.git_directory).or_stop("the format of the object ids could not be read")?;
     // A repository that never staged anything has no index file: that is an empty index, not an unknown one.
     let index = match std::fs::metadata(&index_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::sync::Arc::new(IndexFile { version: 2, entries: Vec::new(), extensions: Vec::new(), timestamp: 0 })
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::sync::Arc::new(IndexFile::empty(ids)),
         Err(error) => return Err(io_stop(&index_path, &error)),
-        Ok(_) => match git.engine().indexes.read(&index_path) {
+        Ok(_) => match git.engine().indexes.read(&index_path, ids) {
             Some(index) => index,
             // A changed stamp: another program was writing it. Otherwise it is in a form that is not read.
             None if index_stamp(&index_path) != index_before => {
@@ -820,9 +826,9 @@ fn prepare<'a>(
     if let Some(problem) = plain_config_problem(&config) {
         return unsupported(problem);
     }
-    let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory);
+    let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory, ids);
     let mut abbreviation = abbreviation?;
-    if let Some(length) = abbrev_setting(&config)? {
+    if let Some(length) = abbrev_setting(&config, ids)? {
         abbreviation.0 = length;
     }
     let big_file_threshold = match config.get_entry("core.bigfilethreshold") {
@@ -846,13 +852,15 @@ fn prepare<'a>(
         worktree.clone(),
         fallback,
     )?);
-    let abbreviation_uncertain = doubling && abbrev_setting(&config)?.is_none();
+    let abbreviation_uncertain = doubling && abbrev_setting(&config, ids)?.is_none();
     // Without a Git program a larger text file has nowhere else to go: it is read and compared here, up to the size from which Git
     // itself prints a file as binary (`core.bigFileThreshold`, 512 MiB by default). With one, the limit is the speed budget.
-    let limit = if git.is_native() { limit.max(big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD)) } else { limit };
+    let limit =
+        if git.is_native() { limit.max(big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD)) } else { limit };
     Ok(Prepared {
         lease,
         config,
+        ids,
         abbreviation,
         index,
         limit,
@@ -954,8 +962,8 @@ fn working_mode(config: &git2::Config, entry_mode: Option<u32>, executable: bool
     entry_mode.filter(|mode| matches!(mode, 0o100644 | 0o100755)).unwrap_or(0o100644)
 }
 
-fn hash_blob(bytes: &[u8]) -> Route<Oid> {
-    Oid::hash_object(git2::ObjectType::Blob, bytes)
+fn hash_blob(ids: Format, bytes: &[u8]) -> Route<Oid> {
+    ids.hash(git2::ObjectType::Blob, bytes)
         .map_err(|error| Stop::Failed(format!("the content could not be hashed ({error})")))
 }
 
@@ -1014,10 +1022,10 @@ pub(crate) fn try_small_commit_patch(
     purpose: &Purpose,
 ) -> Route<Vec<u8>> {
     let commit_id = request.commit.as_deref().unwrap_or("");
-    if request.kind != DiffKind::Commit || commit_id.len() != 40 {
+    if request.kind != DiffKind::Commit || !crate::parse::is_object_id(commit_id) {
         return unsupported("the commit is not named by its full id");
     }
-    if request.parent.as_deref().is_some_and(|p| p.len() != 40) {
+    if request.parent.as_deref().is_some_and(|p| !crate::parse::is_object_id(p)) {
         return unsupported("the parent commit is not named by its full id");
     }
     let prepared = prepare(git, location, request, purpose, true)?;
@@ -1030,12 +1038,12 @@ pub(crate) fn try_small_commit_patch(
             .tree()
             .map_err(|error| Stop::Failed(format!("the tree of commit {} could not be read ({error})", commit.id())))
     }
-    let after_commit = read_commit(Oid::from_str(commit_id).map_err(|e| Stop::Unsupported(e.to_string()))?)?;
+    let after_commit = read_commit(prepared.ids.parse(commit_id).map_err(|e| Stop::Unsupported(e.to_string()))?)?;
     let after = read_tree(&after_commit)?;
     let before = match request.parent.as_deref() {
         Some(parent) => {
             // The parent must be one of the commit's parents: anything else is not "the actual selected parent".
-            let parent = Oid::from_str(parent).map_err(|e| Stop::Unsupported(e.to_string()))?;
+            let parent = prepared.ids.parse(parent).map_err(|e| Stop::Unsupported(e.to_string()))?;
             if !after_commit.parent_ids().any(|id| id == parent) {
                 return unsupported("the chosen parent is not a parent of the commit");
             }
@@ -1283,7 +1291,10 @@ pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, req
         if !can_read_commit_objects(lease.repository(), location) {
             return Some("the repository is shallow or uses grafts or replacement refs".to_string());
         }
-        let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
+        let index = git
+            .engine()
+            .indexes
+            .read(&location.git_directory.join("index"), git.format_at(&location.git_directory)?)?;
         if index.has_extension("link") {
             return Some("the repository uses a split index".to_string());
         }
@@ -1312,19 +1323,22 @@ pub(crate) fn try_blob_side(
         return None;
     }
     let oid = if revision.is_empty() {
-        let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
+        let index = git
+            .engine()
+            .indexes
+            .read(&location.git_directory.join("index"), git.format_at(&location.git_directory)?)?;
         if index.has_extension("link") {
             return None;
         }
         let index = crate::index::expand_sparse_dirs(repo, &index, &[path])?;
         match index.find(path) {
-            Some(entry) => Oid::from_bytes(&entry.id).ok()?,
+            Some(entry) => index.oid(entry).ok()?,
             None => return Some(None),
         }
     } else {
         // HEAD belongs to this worktree; the handle is on the common directory, so name what HEAD points at.
         let target = if revision == "HEAD" {
-            let head = std::fs::read_to_string(location.git_directory.join("HEAD")).ok()?;
+            let head = crate::ref_store::head_text(&location.git_directory).ok()?;
             head.trim().strip_prefix("ref: ").unwrap_or(head.trim()).to_string()
         } else {
             revision.to_string()

@@ -11,8 +11,9 @@
 
 [package]
 edition = "2021"
+rust-version = "1.87"
 name = "git2"
-version = "0.21.0"
+version = "0.22.0"
 authors = [
     "Josh Triplett <josh@joshtriplett.org>",
     "Alex Crichton <alex@alexcrichton.com>",
@@ -42,7 +43,10 @@ features = [
 ]
 
 [features]
-cred = ["dep:url"]
+cred = [
+    "dep:url",
+    "dep:log",
+]
 default = []
 https = [
     "libgit2-sys/https",
@@ -55,7 +59,6 @@ ssh = [
     "cred",
 ]
 unstable = []
-unstable-sha256 = ["libgit2-sys/unstable-sha256"]
 vendored-libgit2 = ["libgit2-sys/vendored"]
 vendored-openssl = [
     "openssl-sys/vendored",
@@ -148,6 +151,10 @@ name = "add_extensions"
 path = "tests/add_extensions.rs"
 
 [[test]]
+name = "compile_fail"
+path = "tests/compile_fail.rs"
+
+[[test]]
 name = "end_to_end"
 path = "tests/end_to_end.rs"
 
@@ -160,6 +167,14 @@ name = "global_state"
 path = "tests/global_state.rs"
 
 [[test]]
+name = "progress_payload_leak"
+path = "tests/progress_payload_leak.rs"
+
+[[test]]
+name = "reftable"
+path = "tests/reftable.rs"
+
+[[test]]
 name = "remove_extensions"
 path = "tests/remove_extensions.rs"
 
@@ -170,10 +185,11 @@ version = "2.1.0"
 version = "0.2"
 
 [dependencies.libgit2-sys]
-version = "0.18.4"
+version = "0.19.0"
 
 [dependencies.log]
 version = "0.4.8"
+optional = true
 
 [dependencies.url]
 version = "2.5.4"
@@ -187,8 +203,11 @@ features = ["derive"]
 version = "3.1.0"
 
 [dev-dependencies.time]
-version = "0.3.47"
+version = "0.3.45"
 features = ["formatting"]
+
+[dev-dependencies.trybuild]
+version = "1.0.117"
 
 [dev-dependencies.url]
 version = "2.5.4"

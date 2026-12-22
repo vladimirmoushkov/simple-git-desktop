@@ -8,6 +8,7 @@
 #define INCLUDE_sys_git_refdb_backend_h__
 
 #include "git2/common.h"
+#include "git2/buffer.h"
 #include "git2/types.h"
 #include "git2/oid.h"
 
@@ -56,9 +57,47 @@ struct git_reference_iterator {
 		git_reference_iterator *iter);
 };
 
+typedef enum {
+	/**
+	 * The refdb that is to be initialized is for a worktree.
+	 */
+	GIT_REFDB_BACKEND_INIT_IS_WORKTREE = (1u << 0),
+
+	/*
+	 * Force-overwrite HEAD in case the refdb is already (partially)
+	 * initialized.
+	 */
+	GIT_REFDB_BACKEND_INIT_FORCE_HEAD = (1u << 1)
+} git_refdb_backend_init_flag_t;
+
 /** An instance for a custom backend */
 struct git_refdb_backend {
 	unsigned int version; /**< The backend API version */
+
+	/**
+	 * Create a new refdb and initialize its structures.
+	 *
+	 * A refdb implementation may provide this function; if it is not
+	 * provided, no data structures will be initialized for the refdb when
+	 * a new repository is created.
+	 *
+	 * @param path The path of the Git directory that shall be initialized.
+	 * @param initial_head The target that HEAD should point to. This value
+	 *             should only be applied when there isn't yet a HEAD
+	 *             reference, or when `GIT_REFDB_BACKEND_INIT_FORCE_HEAD`
+	 *             is passed. Optional, if unset the backend should not set
+	 *             up HEAD, either.
+	 * @param mode The mode that shall be used to create files and
+	 *             directories. May be one of `git_repository_init_mode_t`
+	 *             or normal Unix permission bits.
+	 * @param flags A combination of `git_refdb_backend_init_flag_t` flags.
+	 * @return `0` on success, a negative error value code.
+	 */
+	int GIT_CALLBACK(init)(
+		git_refdb_backend *backend,
+		const char *head_target,
+		mode_t mode,
+		uint32_t flags);
 
 	/**
 	 * Queries the refdb backend for the existence of a reference.
@@ -98,7 +137,7 @@ struct git_refdb_backend {
 	 *
 	 * A refdb implementation must provide this function.
 	 *
-	 * @param out The implementation shall set this to the allocated
+	 * @param iter The implementation shall set this to the allocated
 	 *          reference iterator. A custom structure may be used with an
 	 *          embedded `git_reference_iterator` structure. Both `next`
 	 *          and `next_name` functions of `git_reference_iterator` need
@@ -301,7 +340,7 @@ struct git_refdb_backend {
 	 * @param update_reflog `1` in case the reflog should be updated, `0`
 	 *                    otherwise.
 	 * @param ref The reference which should be unlocked.
-	 * @param who The person updating the reference. Shall be used to create
+	 * @param sig The person updating the reference. Shall be used to create
 	 *          a reflog entry in case `update_reflog` is set.
 	 * @param message The message detailing what kind of reference update is
 	 *              performed. Shall be used to create a reflog entry in
@@ -337,11 +376,26 @@ GIT_EXTERN(int) git_refdb_init_backend(
  * opened / created, but you can use this to explicitly construct a
  * filesystem refdb backend for a repository.
  *
- * @param backend_out Output pointer to the git_refdb_backend object
+ * @param[out] backend_out Output pointer to the git_refdb_backend object
  * @param repo Git repository to access
  * @return 0 on success, <0 error code on failure
  */
 GIT_EXTERN(int) git_refdb_backend_fs(
+	git_refdb_backend **backend_out,
+	git_repository *repo);
+
+/**
+ * Constructor for the reftable-based refdb backend
+ *
+ * Under normal usage, this is called for you when the repository is
+ * opened / created that uses the reftable format, but you can use this to
+ * explicitly construct a reftable refdb backend for a repository.
+ *
+ * @param[out] backend_out Output pointer to the git_refdb_backend object
+ * @param repo Git repository to access
+ * @return 0 on success, <0 error code on failure
+ */
+GIT_EXTERN(int) git_refdb_backend_reftable(
 	git_refdb_backend **backend_out,
 	git_repository *repo);
 
@@ -358,6 +412,118 @@ GIT_EXTERN(int) git_refdb_backend_fs(
 GIT_EXTERN(int) git_refdb_set_backend(
 	git_refdb *refdb,
 	git_refdb_backend *backend);
+
+/*
+ * Simple Git Desktop: reads and writes of a reftable store that the reference
+ * API above has no words for. See third_party/libgit2-sys/README.md, patch 9.
+ */
+
+/** What a reference has to be for `git_reftable_apply` to go on. Ids are of the repository's format. */
+typedef enum {
+	GIT_REFTABLE_EXPECT_ANY = 0,
+	GIT_REFTABLE_EXPECT_ABSENT = 1,
+	GIT_REFTABLE_EXPECT_ID = 2,
+	GIT_REFTABLE_EXPECT_SYMBOLIC = 3
+} git_reftable_expect_t;
+
+/** What `git_reftable_apply` does with a reference. */
+typedef enum {
+	GIT_REFTABLE_KEEP = 0,
+	GIT_REFTABLE_SET_ID = 1,
+	GIT_REFTABLE_SET_SYMBOLIC = 2,
+	GIT_REFTABLE_DELETE = 3
+} git_reftable_change_t;
+
+/** A line of a reference's log. `key` is its place in the store. */
+typedef struct {
+	uint64_t key;
+	git_oid old_id;
+	git_oid new_id;
+	const char *name;
+	const char *email;
+	const char *message;
+	int64_t time;
+	int offset; /**< minutes */
+} git_reftable_log_line;
+
+typedef struct {
+	const char *refname;
+	int expect; /**< a git_reftable_expect_t */
+	int change; /**< a git_reftable_change_t */
+	git_oid expect_id;
+	git_oid id;
+	const char *expect_target;
+	const char *target;
+
+	/** Take over the whole log of this reference, which loses it. */
+	const char *log_from;
+	/** Delete the log that is there. */
+	int drop_log;
+
+	/**
+	 * Lines to write, the oldest first. A line with the key 0 is
+	 * appended; one with another key replaces the line with that key.
+	 */
+	const git_reftable_log_line *lines;
+	size_t lines_len;
+	/** Keys of the lines to delete. */
+	const uint64_t *drop_keys;
+	size_t drop_keys_len;
+} git_reftable_edit;
+
+/** Zero means the default everywhere. */
+typedef struct {
+	long lock_timeout_ms;
+	unsigned int permissions;
+	uint32_t block_size;
+	uint16_t restart_interval;
+	uint8_t compaction_factor;
+	uint8_t skip_index_objects;
+} git_reftable_options;
+
+/** The store of the shared references was written, the worktree's was not. */
+#define GIT_REFTABLE_PARTLY 1
+
+/**
+ * Apply all edits, as one table for each store they concern: the shared
+ * references' and, in a linked worktree, the worktree's own. All stores are
+ * locked before anything is compared, and nothing is written when an
+ * expectation does not hold or a name is in the way.
+ *
+ * @param failed the index of the edit that was refused, `SIZE_MAX` if none was
+ * @return 0, `GIT_REFTABLE_PARTLY`, or an error; after an error nothing changed
+ */
+GIT_EXTERN(int) git_reftable_apply(
+	size_t *failed,
+	git_repository *repo,
+	const git_reftable_edit *edits,
+	size_t edits_len,
+	const git_reftable_options *options);
+
+/**
+ * Read one reference from the store of the Git folder `folder`, which need not
+ * belong to an open repository (another worktree, a submodule).
+ *
+ * @param target set for a symbolic reference; dispose it with `git_buf_dispose`
+ * @return 0, `GIT_ENOTFOUND`, or an error
+ */
+GIT_EXTERN(int) git_reftable_read(
+	git_oid *id,
+	git_buf *target,
+	const char *folder,
+	git_oid_t oid_type,
+	const char *refname);
+
+typedef int GIT_CALLBACK(git_reftable_log_cb)(
+	const git_reftable_log_line *line, void *payload);
+
+/** Read the log of a reference, the newest line first; see `git_reftable_read`. */
+GIT_EXTERN(int) git_reftable_read_log(
+	const char *folder,
+	git_oid_t oid_type,
+	const char *refname,
+	git_reftable_log_cb callback,
+	void *payload);
 
 /** @} */
 GIT_END_DECL

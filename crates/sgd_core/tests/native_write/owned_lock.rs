@@ -9,7 +9,9 @@ use super::rawindex::RawIndex;
 use super::*;
 use git2::Repository;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 fn raw(dir: &Path) -> RawIndex {
     RawIndex::read(&git_dir(dir).join("index")).expect("raw index")

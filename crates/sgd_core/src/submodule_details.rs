@@ -7,6 +7,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
 use crate::native::{self, RangeExclude};
+use crate::object_id::Format;
 use crate::parse::{ensure_object_id, is_object_id, lines};
 use crate::process::{RunOptions, full_path};
 use crate::submodules::{read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
@@ -260,7 +261,8 @@ impl Git {
         use git2::Oid;
         let (lease, zulu) = native::reader_at(self, directory)?;
         let repo = lease.repository();
-        let (from_id, to_id) = (Oid::from_str(from).ok()?, Oid::from_str(to).ok()?);
+        let ids = Format::of(repo).ok()?;
+        let (from_id, to_id) = (ids.parse(from).ok()?, ids.parse(to).ok()?);
         let present = |id: Oid| repo.find_commit(id).is_ok();
         let record = |id: Oid| native::commit_record(repo, id, zulu);
         let empty = |from: Option<Commit>, to: Option<Commit>, from_missing, to_missing| SubmoduleCommits {
@@ -336,9 +338,10 @@ impl Git {
         ensure_object_id(to)?;
         cancel.check()?;
         if let Some((lease, _)) = native::reader_at(self, directory)
-            && let (Ok(from_id), Ok(to_id)) = (git2::Oid::from_str(from), git2::Oid::from_str(to))
+            && let repo = lease.repository()
+            && let Ok(ids) = Format::of(repo)
+            && let (Ok(from_id), Ok(to_id)) = (ids.parse(from), ids.parse(to))
         {
-            let repo = lease.repository();
             if repo.find_commit(from_id).is_err() || repo.find_commit(to_id).is_err() {
                 return Ok(None);
             }
@@ -480,7 +483,7 @@ pub(crate) fn read_submodule_head(git_directory: &Path) -> (Option<String>, Opti
 
 /// `None` on an I/O error (C#: the `catch` of `ReadSubmoduleHead`).
 fn read_head(git_directory: &Path) -> Option<(Option<String>, Option<String>)> {
-    let head = String::from_utf8_lossy(&std::fs::read(git_directory.join("HEAD")).ok()?).trim().to_string();
+    let head = String::from_utf8_lossy(&crate::ref_store::head_bytes(git_directory).ok()?).trim().to_string();
     if is_object_id(&head) {
         return Some((Some(head.to_lowercase()), None));
     }
@@ -510,6 +513,7 @@ fn read_head(git_directory: &Path) -> Option<(Option<String>, Option<String>)> {
     if packed.is_file() {
         let text = String::from_utf8_lossy(&std::fs::read(&packed).ok()?).into_owned();
         for line in text.lines() {
+            // id-lint: an id of either length and a space
             if line.len() > 41
                 && !line.starts_with('#')
                 && !line.starts_with('^')

@@ -24,6 +24,7 @@ use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{self, HeadState};
 use crate::model::{Identity, RepositoryLocation, UndoCommitResult};
+use crate::object_id::{Format, zero_beside};
 use crate::parse::{ensure_object_id, operation};
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git};
@@ -78,7 +79,7 @@ fn move_branch(
     let full = format!("refs/heads/{branch}");
     // `update-ref refs/heads/<branch>`: Git 2.56 announces the branch alone (see `RefTransaction`)
     let transaction = match new {
-        Some(new) => RefTransaction::new(transaction_line(Some(old), Some(new), &full)),
+        Some(new) => RefTransaction::new(transaction_line(Format::of_id(new), Some(old), Some(new), &full)),
         None => RefTransaction::deletion(old, &full),
     };
     if new.is_none() {
@@ -94,7 +95,7 @@ fn move_branch(
         }
         None => step(failpoint, "cannot delete the branch").and_then(|()| {
             refs::delete_ref(repo, &full, old, "undo the last commit")?;
-            head_lock.append_log(&LogEntry { old, new: Oid::ZERO_SHA1, who, message: "" });
+            head_lock.append_log(&LogEntry { old, new: zero_beside(old), who, message: "" });
             let log = repo.commondir().join("logs").join(&full);
             let _ = std::fs::remove_file(log);
             Ok(())
@@ -122,7 +123,7 @@ fn save_orig_head(
     cancel: &Cancel,
 ) -> Result<()> {
     let current = repo.refname_to_id("ORIG_HEAD").ok();
-    let line = transaction_line(current, Some(commit), "ORIG_HEAD");
+    let line = transaction_line(Format::of_id(commit), current, Some(commit), "ORIG_HEAD");
     prepared(hooks, &line, cancel)?;
     let result = step("undo:orig-head", "cannot write ORIG_HEAD").and_then(|()| {
         identity::update_ref(repo, "ORIG_HEAD", commit, current, who, message)
@@ -154,7 +155,7 @@ pub fn undo_commit(
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
     guards::refuse_sparse_checkout(&repo, OP)?;
-    let expected = Oid::from_str(expected_head).map_err(|e| super::fatal(&e))?;
+    let expected = super::format_of(&repo)?.parse(expected_head).map_err(|e| super::fatal(&e))?;
     verify_checkout(&repo, branch, expected)?;
     let commit = repo.find_commit(expected).map_err(|_| changed())?;
     let parent = commit.parent(0).ok();
@@ -309,7 +310,7 @@ pub fn squash_commits(
     }
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
-    let expected = Oid::from_str(expected_head).map_err(|e| super::fatal(&e))?;
+    let expected = super::format_of(&repo)?.parse(expected_head).map_err(|e| super::fatal(&e))?;
     verify_checkout(&repo, branch, expected)?;
     {
         let config = repo.config()?;
@@ -324,7 +325,7 @@ pub fn squash_commits(
     // the selection: every id names a commit, none is repeated, none is a merge, and they form one line
     let mut selected: Vec<git2::Commit> = Vec::new();
     for id in commits {
-        let oid = Oid::from_str(id).map_err(|e| super::fatal(&e))?;
+        let oid = super::format_of(&repo)?.parse(id).map_err(|e| super::fatal(&e))?;
         let commit = repo.find_commit(oid).map_err(|_| consecutive())?;
         if selected.iter().any(|known| known.id() == commit.id()) {
             anyhow::bail!("An item with the same key has already been added.");

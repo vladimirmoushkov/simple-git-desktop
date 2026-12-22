@@ -23,6 +23,7 @@ use super::worktree_guard::content_id;
 use super::worktree_writer::{Stat, parallel_chunked, parallel_with, stat_of};
 use crate::Git;
 use crate::native_patch::convert::{Crlf, Plan};
+use crate::object_id::Format;
 use git2::{Error, IndexEntry, ObjectType, Oid, Repository};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -74,7 +75,7 @@ impl Rules {
         if !kind {
             return Look::Changed;
         }
-        let now = stat_entry(meta);
+        let now = stat_entry(meta, entry.id);
         let read = |racy| Look::Read { stat: stat_of(meta), racy };
         if entry.file_size == 0 && (now.file_size != 0 || !is_empty_blob(entry.id)) {
             // never filled, or smudged: the size says nothing
@@ -98,7 +99,7 @@ impl Rules {
 }
 
 fn is_empty_blob(id: Oid) -> bool {
-    Oid::hash_object(ObjectType::Blob, b"").is_ok_and(|empty| empty == id)
+    Format::of_id(id).hash(ObjectType::Blob, b"").is_ok_and(|empty| empty == id)
 }
 
 /// Compares every entry of the transaction's index with its file, as Git does before it moves files. To be called under

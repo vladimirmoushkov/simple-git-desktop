@@ -20,9 +20,10 @@
 //! - A missing index file is an empty index. An index libgit2 cannot read (a `link` split index, an `sdir` sparse
 //!   index, an unknown mandatory extension) is declined *before* any file is created.
 
+use crate::object_id::Format;
 use crate::process::unsupported_error;
 use anyhow::Result;
-use git2::{Error, ErrorClass, ErrorCode, Index, IndexEntry, IndexTime, Repository};
+use git2::{Error, ErrorClass, ErrorCode, Index, IndexEntry, IndexTime, Oid, Repository};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -128,6 +129,7 @@ pub type BlobIdOf<'a> = dyn FnMut(&Repository, &Index, &str, Vec<u8>, &IndexEntr
 pub struct IndexTxn {
     /// A repository handle of its own, whose index is the locked copy.
     pub repo: Repository,
+    pub(crate) ids: Format,
     pub index: Index,
     pub settings: Settings,
     guard: Guard,
@@ -213,6 +215,7 @@ impl IndexTxn {
         let dir = super::resolved_folder(dir);
         let repo =
             Repository::open(&dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
+        let ids = super::format_of(&repo)?;
         let git_dir = repo.path().to_path_buf();
         let target = git_dir.join("index");
         let lock = git_dir.join("index.lock");
@@ -225,7 +228,7 @@ impl IndexTxn {
         let read_index = || -> Result<Option<Vec<u8>>> {
             match std::fs::read(&target) {
                 Ok(bytes) => {
-                    Index::open(&target).map_err(|e| unreadable(&e))?;
+                    ids.open_index(&target).map_err(|e| unreadable(&e))?;
                     Ok(Some(bytes))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -269,11 +272,12 @@ impl IndexTxn {
             .and_then(|_| std::fs::metadata(&target).and_then(|m| m.modified()).ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64);
-        let mut index = Index::open(&work).map_err(|e| unreadable(&e))?;
+        let mut index = ids.open_index(&work).map_err(|e| unreadable(&e))?;
         repo.set_index(&mut index).map_err(|e| unreadable(&e))?;
         let settings = Settings::read(&repo);
         Ok(IndexTxn {
             repo,
+            ids,
             index,
             settings,
             guard,
@@ -427,10 +431,9 @@ impl IndexTxn {
             }
         }
         let from_stat = if file_is_executable(stat) { MODE_EXEC } else { MODE_FILE };
-        let mut entry = stat_entry(stat);
+        let mut entry = stat_entry(stat, id);
         entry.mode = self.mode_like_git(existing.as_ref().map(|e| e.mode), from_stat);
         entry.path = path;
-        entry.id = id;
         self.fresh.insert(entry.path.clone());
         self.index.add(&entry)?;
         if self.settings.ignorecase
@@ -458,11 +461,12 @@ impl IndexTxn {
                 let actual = self.fold().paths.get(&fold(&entry.path)).cloned();
                 self.adjust_dirname_case(&name) == name && actual.is_none_or(|actual| actual == entry.path)
             };
+            // id-lint: a count of entries
             if entries.len() >= 64 && same_spelling { direct.push(entry) } else { asked.push(entry) }
         }
         if !direct.is_empty() {
             self.write_unscanned()?;
-            let mut plain = Index::open(&self.guard.work)?;
+            let mut plain = self.ids.open_index(&self.guard.work)?;
             for entry in direct {
                 plain.add(entry)?;
             }
@@ -716,7 +720,7 @@ impl IndexTxn {
     /// (`Repository::set_index` takes the old index's owner away; an index with no owner does not look objects up and
     /// does not compare racily clean entries with their files when it is written.)
     fn without_repository<T>(&mut self, edit: impl FnOnce(&mut Index) -> Result<T, Error>) -> Result<T, Error> {
-        let mut detached = Index::new()?;
+        let mut detached = self.ids.new_index()?;
         self.repo.set_index(&mut detached)?;
         let done = edit(&mut self.index);
         self.repo.set_index(&mut self.index)?;
@@ -738,7 +742,8 @@ impl IndexTxn {
         if self.smudged {
             return Ok(());
         }
-        self.smudge_racy(&mut |_, _, _, bytes, _| git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok())
+        let ids = self.ids;
+        self.smudge_racy(&mut |_, _, _, bytes, _| ids.hash(git2::ObjectType::Blob, &bytes).ok())
     }
 
     /// Writes the edited index and moves it into place, unless its bytes equal what was there (then the lock is
@@ -980,7 +985,7 @@ pub(super) fn file_is_executable(stat: &std::fs::Metadata) -> bool {
 }
 
 /// An index entry with the stat fields libgit2 itself would take from `stat` (the id, mode and path are the caller's).
-pub(crate) fn stat_entry(stat: &std::fs::Metadata) -> IndexEntry {
+pub(crate) fn stat_entry(stat: &std::fs::Metadata, id: Oid) -> IndexEntry {
     let time = |t: std::io::Result<std::time::SystemTime>| {
         t.ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -1014,7 +1019,7 @@ pub(crate) fn stat_entry(stat: &std::fs::Metadata) -> IndexEntry {
         uid,
         gid,
         file_size: stat.len() as u32,
-        id: git2::Oid::ZERO_SHA1,
+        id,
         flags: 0,
         flags_extended: 0,
         path: Vec::new(),

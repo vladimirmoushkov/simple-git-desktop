@@ -1,0 +1,274 @@
+//! `git stash drop` without a Git program: `refs/stash` and its reflog `logs/refs/stash`, as Git's `reflog_delete`
+//! changes them (the oracle tests in `tests/native_stash_drop.rs` compare the files).
+//!
+//! The list is the reflog, newest line last: `stash@{0}` is the last line. Dropping a line removes it, the line after it
+//! gets the previous kept line's new value as its old value (zeros at the top of the file), `refs/stash` is set to the
+//! new value of the last line left, and when none is left both files are deleted. Both files are replaced through
+//! their own `.lock` files (`refs/stash.lock` and `logs/refs/stash.lock`, created exclusively, never removed when
+//! somebody else holds them). The caller names the entry by position **and** commit; a list in which that position
+//! holds another commit is a "no", with nothing touched.
+//!
+//! Refused by name, before any file changes: a `refs/stash` that is in `packed-refs`, the reftable format, an active
+//! `reference-transaction` hook (Git announces the update; this does not).
+
+use crate::Git;
+use crate::model::RepositoryLocation;
+use crate::native_write::hooks::HookSet;
+use crate::process::{git_error, unsupported_error};
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+const OP: &str = "drop a stash";
+const ZERO: &str = "0000000000000000000000000000000000000000";
+
+struct Held {
+    lock: PathBuf,
+    /// The lock was renamed over its target: the name is free again, and a lock that appears under it now is somebody
+    /// else's, not ours to remove.
+    done: bool,
+}
+
+impl Held {
+    fn take(path: &Path, name: &str) -> Result<Held> {
+        let lock = PathBuf::from(format!("{}.lock", path.display()));
+        if let Some(parent) = lock.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(file) => {
+                drop(file);
+                Ok(Held { lock, done: false })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(crate::native_write::lock_error(OP, format!("{name}.lock")))
+            }
+            Err(e) => Err(git_error(format!("fatal: unable to create '{name}.lock': {e}"), 128)),
+        }
+    }
+
+    /// Fills the lock file and renames it over `target`.
+    fn replace(&mut self, target: &Path, content: &str) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&self.lock)
+            .map_err(|e| git_error(format!("fatal: cannot write {}: {e}", self.lock.display()), 128))?;
+        std::io::Write::write_all(&mut file, content.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| git_error(format!("fatal: cannot write {}: {e}", self.lock.display()), 128))?;
+        drop(file);
+        crate::native_write::index_txn::rename_with_retry(&self.lock, target, std::time::Duration::from_millis(300))
+            .map_err(|e| crate::native_write::fatal(&e))?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.lock);
+        }
+    }
+}
+
+/// Git's `copy_reflog_msg`: runs of white space (space, tab, line breaks) become one space, and the ends are trimmed. A
+/// message pasted with a line break never reaches the list as one.
+pub(crate) fn reflog_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut was_space = true;
+    for c in message.chars() {
+        let space = matches!(c, ' ' | '\t' | '\n' | '\r');
+        if was_space && space {
+            continue;
+        }
+        was_space = space;
+        out.push(if space { ' ' } else { c });
+    }
+    while out.ends_with([' ', '\t', '\n', '\r']) {
+        out.pop();
+    }
+    out
+}
+
+/// The reflog's lines, oldest first, each `(old, new, whole line without its end)`.
+fn read_log(log: &Path) -> Result<Vec<(String, String, String)>> {
+    let bytes = match std::fs::read(log) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(git_error(format!("fatal: cannot read the stash list: {e}"), 128)),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| unsupported_error(OP, "the stash list is not text, so it cannot be rewritten safely"))?;
+    let mut lines = Vec::new();
+    for line in text.split('\n').filter(|l| !l.is_empty()) {
+        let (head, _) = line.split_at(line.len().min(82));
+        let (old, new) = (head.get(..40), head.get(41..81));
+        let (Some(old), Some(new)) = (old, new) else {
+            return Err(unsupported_error(OP, "a line of the stash list has a form this code does not rewrite"));
+        };
+        let valid = |id: &str| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid(old) || !valid(new) || line.as_bytes().get(40) != Some(&b' ') {
+            return Err(unsupported_error(OP, "a line of the stash list has a form this code does not rewrite"));
+        }
+        lines.push((old.to_string(), new.to_string(), line.to_string()));
+    }
+    Ok(lines)
+}
+
+/// Makes `new` the newest stash: the reference moves to it and the reflog gets a line `<old> <new> <who>\t<message>`
+/// (`old` is the value the reference had, zeros when there was none; `expected` is what the caller saw, and a
+/// reference that holds another value is a "no" with nothing changed). Both files go through their lock files, as
+/// Git's own update does.
+pub(crate) fn push_entry(
+    common: &Path,
+    expected: Option<git2::Oid>,
+    new: git2::Oid,
+    who: &str,
+    message: &str,
+) -> Result<()> {
+    const OP: &str = "create a stash";
+    if super::has_tables(common) {
+        return Err(unsupported_error(OP, "the repository uses the reftable format; nothing was changed"));
+    }
+    let reference = common.join("refs").join("stash");
+    let log = common.join("logs").join("refs").join("stash");
+    let mut ref_lock = Held::take(&reference, "refs/stash")?;
+    let mut log_lock = Held::take(&log, "logs/refs/stash")?;
+    let lines = read_log(&log)?;
+    let loose = std::fs::read_to_string(&reference).ok().map(|t| t.trim().to_string());
+    // the value the reference has now: its file, or (after a `git gc`) the packed one, which the caller read
+    let current = loose.clone().or_else(|| expected.map(|id| id.to_string()));
+    if loose.is_some() && loose.as_deref() != expected.map(|id| id.to_string()).as_deref() {
+        return Err(git_error("The stash list changed. Try again.", 1));
+    }
+    match (lines.last(), &current) {
+        (Some((_, last, _)), Some(now)) if last != now => {
+            return Err(unsupported_error(OP, "refs/stash and its reflog do not agree; nothing was changed"));
+        }
+        (None, Some(_)) => {
+            return Err(unsupported_error(OP, "refs/stash has no reflog; nothing was changed"));
+        }
+        _ => {}
+    }
+    let old = current.unwrap_or_else(|| ZERO.to_string());
+    let mut text: String = lines.iter().map(|(_, _, line)| format!("{line}\n")).collect();
+    text.push_str(&format!("{old} {new} {who}\t{}\n", reflog_message(message)));
+    log_lock.replace(&log, &text)?;
+    ref_lock.replace(&reference, &format!("{new}\n"))?;
+    Ok(())
+}
+
+/// Drops the entry at `index` (0 is the newest) when it is the commit `id`; false when the list holds another commit
+/// there (nothing is changed then).
+pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize, id: &str) -> Result<bool> {
+    let common = &location.common_directory;
+    if super::has_tables(common) {
+        return Err(unsupported_error(OP, "the repository uses the reftable format"));
+    }
+    if std::fs::read_to_string(common.join("packed-refs"))
+        .is_ok_and(|text| text.lines().any(|l| l.ends_with(" refs/stash")))
+    {
+        return Err(unsupported_error(OP, "refs/stash is in packed-refs, which is not rewritten yet"));
+    }
+    if let Err(reason) = git.config_context().activate() {
+        return Err(unsupported_error(OP, reason.reason().to_string()));
+    }
+    if let Ok(repo) = git2::Repository::open(location.command_directory())
+        && HookSet::locate(git, &repo).is_active("reference-transaction")
+    {
+        return Err(unsupported_error(
+            OP,
+            "the reference-transaction hook is active, and Git would announce this update to it",
+        ));
+    }
+    let reference = common.join("refs").join("stash");
+    let log = common.join("logs").join("refs").join("stash");
+    let mut ref_lock = Held::take(&reference, "refs/stash")?;
+    let mut log_lock = Held::take(&log, "logs/refs/stash")?;
+    let lines = read_log(&log)?;
+    let current = std::fs::read_to_string(&reference).ok().map(|t| t.trim().to_string());
+    if current.as_deref() != lines.last().map(|(_, new, _)| new.as_str()) {
+        // the reference and its reflog disagree: Git would answer by its own rules
+        return Err(unsupported_error(OP, "refs/stash and its reflog do not agree"));
+    }
+    let Some(at) = lines.len().checked_sub(index + 1) else { return Ok(false) };
+    if lines[at].1 != id {
+        return Ok(false);
+    }
+    let mut kept = String::new();
+    let mut last_new = ZERO.to_string();
+    let mut any = false;
+    for (position, (_, new, line)) in lines.iter().enumerate() {
+        if position == at {
+            continue;
+        }
+        any = true;
+        kept.push_str(&last_new);
+        kept.push_str(&line[40..]);
+        kept.push('\n');
+        last_new = new.clone();
+    }
+    if !any {
+        std::fs::remove_file(&reference)
+            .map_err(|e| git_error(format!("fatal: cannot delete refs/stash: {e}"), 128))?;
+        std::fs::remove_file(&log).map_err(|e| git_error(format!("fatal: cannot delete the stash list: {e}"), 128))?;
+        return Ok(true);
+    }
+    log_lock.replace(&log, &kept)?;
+    if current.as_deref() != Some(last_new.as_str()) {
+        ref_lock.replace(&reference, &format!("{last_new}\n"))?;
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of its own in the temporary folder, removed when it goes out of scope.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let path = std::env::temp_dir().join(format!("sgd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Folder(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_lock_somebody_else_took_after_the_rename_is_not_removed() {
+        let folder = Folder::new("held-after");
+        let target = folder.path().join("stash");
+        let mut held = Held::take(&target, "stash").unwrap();
+        held.replace(&target, "after\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after\n");
+        // another Git takes the lock between the rename and the end of the call
+        let foreign = folder.path().join("stash.lock");
+        std::fs::write(&foreign, "theirs").unwrap();
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn a_lock_that_was_not_used_is_removed() {
+        let folder = Folder::new("held-unused");
+        let target = folder.path().join("stash");
+        let held = Held::take(&target, "stash").unwrap();
+        assert!(folder.path().join("stash.lock").exists());
+        drop(held);
+        assert!(!folder.path().join("stash.lock").exists());
+    }
+}

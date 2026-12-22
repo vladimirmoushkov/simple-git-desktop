@@ -263,7 +263,7 @@ pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool) -> Vec<Br
         if !include_own && same_folder(&admin, repo.path()) {
             continue;
         }
-        if text(&admin.join("HEAD")).as_deref().and_then(|h| h.strip_prefix("ref: ")) == Some(full.as_str()) {
+        if crate::ref_store::head_text(&admin).is_ok_and(|h| h.trim().strip_prefix("ref: ") == Some(full.as_str())) {
             found.push(BranchUse { place: place.clone(), path: path.clone(), reason: "checked out" });
         }
         for state in ["rebase-merge", "rebase-apply"] {

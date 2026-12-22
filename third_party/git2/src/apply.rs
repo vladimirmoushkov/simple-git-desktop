@@ -47,10 +47,10 @@ type HunkCB<'a> = dyn FnMut(Option<DiffHunk<'_>>) -> bool + 'a;
 type DeltaCB<'a> = dyn FnMut(Option<DiffDelta<'_>>) -> bool + 'a;
 
 extern "C" fn delta_cb_c(delta: *const raw::git_diff_delta, data: *mut c_void) -> c_int {
-    panic::wrap(|| unsafe {
-        let delta = Binding::from_raw_opt(delta as *mut _);
+    panic::wrap(|| {
+        let delta = unsafe { Binding::from_raw_opt(delta as *mut _) };
 
-        let payload = &mut *(data as *mut ApplyOptions<'_>);
+        let payload = unsafe { &mut *(data as *mut ApplyOptions<'_>) };
         let callback = match payload.delta_cb {
             Some(ref mut c) => c,
             None => return -1,
@@ -67,10 +67,10 @@ extern "C" fn delta_cb_c(delta: *const raw::git_diff_delta, data: *mut c_void) -
 }
 
 extern "C" fn hunk_cb_c(hunk: *const raw::git_diff_hunk, data: *mut c_void) -> c_int {
-    panic::wrap(|| unsafe {
-        let hunk = Binding::from_raw_opt(hunk);
+    panic::wrap(|| {
+        let hunk = unsafe { Binding::from_raw_opt(hunk) };
 
-        let payload = &mut *(data as *mut ApplyOptions<'_>);
+        let payload = unsafe { &mut *(data as *mut ApplyOptions<'_>) };
         let callback = match payload.hunk_cb {
             Some(ref mut c) => c,
             None => return -1,
@@ -124,7 +124,6 @@ impl<'cb> ApplyOptions<'cb> {
         self.hunk_cb = Some(Box::new(cb) as Box<HunkCB<'cb>>);
 
         self.raw.hunk_cb = Some(hunk_cb_c);
-        self.raw.payload = self as *mut _ as *mut _;
 
         self
     }
@@ -137,14 +136,28 @@ impl<'cb> ApplyOptions<'cb> {
         self.delta_cb = Some(Box::new(cb) as Box<DeltaCB<'cb>>);
 
         self.raw.delta_cb = Some(delta_cb_c);
-        self.raw.payload = self as *mut _ as *mut _;
 
         self
     }
 
     /// Pointer to a raw git_stash_apply_options
+    ///
+    /// # Safety
+    ///
+    /// The provided pointer must not be used to manipulate the options, and
+    /// must not outlive the [`ApplyOptions`] instance.
     pub unsafe fn raw(&mut self) -> *const raw::git_apply_options {
+        // Set the payload here instead of when a callback is registered, so
+        // that it still points at `self` if the options have been moved since.
+        self.raw.payload = self as *mut _ as *mut _;
         &self.raw as *const _
+    }
+}
+
+impl<'cb> Default for ApplyOptions<'cb> {
+    /// Creates a new set of empty options (zeroed).
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -180,11 +193,11 @@ mod tests {
         let file_path = Path::new("foo.txt");
         let (td, repo) = crate::test::repo_init();
         // create new file
-        t!(t!(File::create(&td.path().join(file_path))).write_all(b"bar"));
+        t!(t!(File::create(td.path().join(file_path))).write_all(b"bar"));
         // stage the new file
         t!(t!(repo.index()).add_path(file_path));
         // now change workdir version
-        t!(t!(File::create(&td.path().join(file_path))).write_all(b"foo\nbar"));
+        t!(t!(File::create(td.path().join(file_path))).write_all(b"foo\nbar"));
 
         let diff = t!(repo.diff_index_to_workdir(None, None));
         assert_eq!(diff.deltas().len(), 1);
@@ -201,6 +214,36 @@ mod tests {
                 true
             });
             t!(repo.apply(&diff, ApplyLocation::Index, Some(&mut opts)));
+        }
+        assert_eq!(count_delta, 1);
+        assert_eq!(count_hunks, 1);
+    }
+
+    #[test]
+    fn callbacks_after_options_moved() {
+        let file_path = Path::new("foo.txt");
+        let (td, repo) = crate::test::repo_init();
+        t!(t!(File::create(td.path().join(file_path))).write_all(b"bar"));
+        t!(t!(repo.index()).add_path(file_path));
+        t!(t!(File::create(td.path().join(file_path))).write_all(b"foo\nbar"));
+
+        let diff = t!(repo.diff_index_to_workdir(None, None));
+        let mut count_hunks = 0;
+        let mut count_delta = 0;
+        {
+            let mut opts = ApplyOptions::new();
+            opts.hunk_callback(|_hunk| {
+                count_hunks += 1;
+                true
+            });
+            opts.delta_callback(|_delta| {
+                count_delta += 1;
+                true
+            });
+            // Move the callbacks to another value after registering them.
+            let mut moved = ApplyOptions::new();
+            std::mem::swap(&mut opts, &mut moved);
+            t!(repo.apply(&diff, ApplyLocation::Index, Some(&mut moved)));
         }
         assert_eq!(count_delta, 1);
         assert_eq!(count_hunks, 1);

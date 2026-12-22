@@ -38,9 +38,10 @@ use crate::native_write::refs::HeadState;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
-use git2::{Index, IndexEntry, IndexTime, Oid, Repository, Signature};
+use git2::{IndexEntry, IndexTime, Oid, Repository, Signature};
 use std::path::Path;
 
 const OP: &str = "create a stash";
@@ -232,7 +233,8 @@ pub(crate) fn push(
 
     // the names of the commits
     let config = repo.config().map_err(|e| native_write::fatal(&e))?;
-    let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory);
+    let (abbreviation, doubling) =
+        git.engine().abbreviations.cached_with_doubling(&location.common_directory, Format::of_id(head_id));
     let mut abbreviation =
         abbreviation.map_err(|d| unsupported_error(OP, format!("{}; nothing was changed", d.reason())))?;
     match config.get_entry("core.abbrev") {
@@ -250,13 +252,10 @@ pub(crate) fn push(
         }
         Err(_) => {}
     }
-    let short = crate::patchformat::abbreviate(
-        &location.common_directory,
-        &abbreviation.1,
-        &head_id.to_string(),
-        abbreviation.0,
-    )
-    .ok_or_else(|| unsupported_error(OP, "the abbreviation of HEAD could not be worked out; nothing was changed"))?;
+    let short = crate::patchformat::abbreviate(&location.common_directory, &abbreviation.1, head_id, abbreviation.0)
+        .ok_or_else(|| {
+            unsupported_error(OP, "the abbreviation of HEAD could not be worked out; nothing was changed")
+        })?;
     abbreviation.0 = short.len();
     let branch = match &head {
         HeadState::Branch { name, .. } => name.clone(),
@@ -278,7 +277,7 @@ pub(crate) fn push(
             "the reference-transaction hook is active, and Git would announce the stash to it; nothing was changed",
         ));
     }
-    if location.common_directory.join("reftable").is_dir() {
+    if crate::ref_store::has_tables(&location.common_directory) {
         return Err(unsupported_error(OP, "the repository uses the reftable format; nothing was changed"));
     }
     cancel.check()?;
@@ -345,7 +344,7 @@ pub(crate) fn push(
     if include_untracked {
         txn.stage_paths_with(git, OP, &untracked, cancel)
             .map_err(|e| with_note(e, "Cannot save the untracked files"))?;
-        let mut only = Index::new().map_err(|e| native_write::fatal(&e))?;
+        let mut only = Format::of_id(head_id).new_index().map_err(|e| native_write::fatal(&e))?;
         for path in &untracked {
             let Some(entry) = txn.index.get_path(Path::new(path), 0) else {
                 return Err(nothing_changed(format!("{path} could not be read")));
@@ -400,7 +399,7 @@ pub(crate) fn push(
     let work_commit = commit(work_tree, &parents, &stash_message)?;
     step("stash:ref")?;
     let expected = repo.refname_to_id("refs/stash").ok();
-    crate::native_stash::push_entry(
+    crate::ref_store::stash_log::push_entry(
         &location.common_directory,
         expected,
         work_commit,
@@ -409,7 +408,7 @@ pub(crate) fn push(
     )?;
     let taken_back = |error: anyhow::Error| -> anyhow::Error {
         // nothing of the working folder changed: the stash is taken out again, so that a second push is not a copy
-        let _ = crate::native_stash::drop_entry(git, &opened, 0, &work_commit.to_string());
+        let _ = crate::ref_store::stash_log::drop_entry(git, &opened, 0, &work_commit.to_string());
         error
     };
 

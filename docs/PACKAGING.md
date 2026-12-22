@@ -341,29 +341,66 @@ Microsoft Store's MSIX (`SimpleGitDesktop-1.0.0-rc.1-win-x64.msix`) is **not** o
 Store signs it. The script puts it in `<output>/store/` for Partner Center. The `.manifest.json` files are not on the
 release either (the smoke tests take the `SHA256SUMS` instead).
 
-**Steps** (the maintainer runs them; GitHub keeps the workflow's artifacts 14 days):
+**One command runs the steps** (the maintainer runs it; nothing runs it by itself):
 
-1. On `main` with the version in `Cargo.toml` (and the `CHANGELOG.md` entry) committed, and the push of `main` done by
-   the owner: tag the commit and push the tag (`git tag -a v1.0.0-rc.1 -m "Simple Git Desktop 1.0.0-rc.1"`, then
-   `git push origin v1.0.0-rc.1`). The tag starts `rust-packages.yml` on the three systems (20 to 40 minutes each).
-2. Wait for that run to succeed (`gh run list --workflow rust-packages.yml --branch v1.0.0-rc.1`). It built the packages
-   and ran the zip, tar.gz, deb, rpm, Arch, macOS zip and DMG checks; it did not install the MSI.
-3. Write the release notes (a Markdown file; start from the `CHANGELOG.md` entry).
-4. Assemble and check, without creating anything:
-   `pwsh packaging/publish-release.ps1 -Tag v1.0.0-rc.1 -NotesFile <notes.md>`.
-   It finds the run, checks its commit against the tag, downloads the three artifacts, checks every package against its
-   artifact's `SHA256SUMS`, copies the eight files and writes the release's `SHA256SUMS` into
-   `artifacts/release/v1.0.0-rc.1/files`, then prints the `gh release create` command.
-5. Create the pre-release: the same command with `-Create`
-   (`gh release create v1.0.0-rc.1 --prerelease --verify-tag --title ... --notes-file ... <files> SHA256SUMS`). The default title of an `rc.N` of a `X.Y.0` version is "Simple Git Desktop 1.0 RC1"; `-Title` overrides it.
-6. Publishing it starts **Release smoke test** (`release: published` includes pre-releases). Look at all of its jobs
-   (Windows: zip and MSI; Linux: tar.gz and the deb on Ubuntu 24.04 and Debian 12, rpm on Fedora 45, Arch; macOS: zip and
-   DMG). To run it again: `gh workflow run release-smoke.yml -f tag=v1.0.0-rc.1` (a tag is required: the latest-release
-   default ignores pre-releases).
-7. When it passes, mark the release the latest: `gh release edit v1.0.0-rc.1 --prerelease=false --latest`. If a package
-   turns out broken, delete that asset, put a note at the top of the release notes and fix it in a patch release; never
-   move or reuse a tag (AGENTS.md, "Releases").
-8. Submit the MSIX in `store/` to Partner Center, with a version above the last submission.
+```
+pwsh packaging/release.ps1 -Version 1.0.0-rc.2                      # a dry run: what each stage would do
+pwsh packaging/release.ps1 -Version 1.0.0-rc.2 -Run                 # up to the push, which it does not do
+pwsh packaging/release.ps1 -Version 1.0.0-rc.2 -Run -ApprovePush    # and so on, one switch for each step others see
+```
+
+Without `-Run` nothing is changed or sent: the read-only checks run and every stage says what it would do. A stage
+marked below with a switch runs only when that switch is given; without it the script stops there (exit code 2). A
+failed stage says why and what to do next (exit code 1). What is done is recorded in
+`artifacts/release/v<version>/state.json`, so the same command goes on where it stopped, and a finished stage does
+nothing. No outward step is retried by itself.
+
+| Stage | What it does | Switch |
+| --- | --- | --- |
+| `preflight` | On `main`; no uncommitted change to a tracked file (untracked files are listed: a push does not send them); `origin/main` is an ancestor; LF endings; the version is `Cargo.toml`'s; `CHANGELOG.md` has its section and nothing under Unreleased; the tag is free; the licences check; the suites and benchmarks records (below); `gh` signed in | |
+| `notes` | The `CHANGELOG.md` section becomes `notes.md`; edit it there if you like | |
+| `sweep-commits` | Searches what the push would send, and the notes, for private text (AGENTS.md, "Pushing to GitHub") | |
+| `push` | `git push origin <commit>:refs/heads/main`, a fast-forward only | `-ApprovePush` |
+| `ci` | Waits for the `CI` and `Rust` runs of the commit | |
+| `tag` | Tags the commit and pushes the tag, which starts `rust-packages.yml` | `-ApproveTag` |
+| `packages` | Waits for that run | |
+| `assemble` | `publish-release.ps1` without `-Create`: downloads, checks, writes `SHA256SUMS`, puts the MSIX aside | |
+| `sweep-packages` | Unpacks every package and searches it (the DMG is not unpacked: the Mac job checks that its app is the zip's) | |
+| `prerelease` | `publish-release.ps1 -Create`: the pre-release | `-ApprovePrerelease` |
+| `smoke` | Waits for the release smoke test | |
+| `latest` | `gh release edit <tag> --prerelease=false --latest` | `-ApproveLatest` |
+| `store` | Copies the MSIX to `-StoreDirectory` and prints its SHA-256; the owner submits it | |
+| `install` | Installs the released MSI over this PC's copy. While the app runs it stops and asks: it never closes it | `-ApproveInstall` |
+| `verify-installed` | The installed files are the released zip's; the version; no code that starts Git (`tools/nogit`), and the process gate for startup, refresh, History, a file selection and a self-check | |
+
+**The records preflight wants**, in `artifacts/nogit/suites/records`:
+
+- `<commit>.txt`: the full suites and self-checks passed for that commit (written by the night's suites script). Steps
+  that passed only on their second try are printed, and need `-AcceptFlaky` with exactly their names.
+- `bench-<commit>.txt`: made from the benchmark runner's logs with
+  `pwsh packaging/release.ps1 -Version <v> -RecordBenchmarks <log folder>`. Every cell of
+  `packaging/release-cells.txt` must be there, every ratio to Git at most 1.00, and that list marked final.
+
+Both must be of the released commit. The one exception, printed when it applies: the commits since change only
+`CHANGELOG.md` and files under `docs/`, and none of those is compiled into the app. A version change is a change like
+any other, so make it before the night's runs.
+
+**The privacy sweep** matches the local, ignored pattern file `artifacts/handoff/privacy-pattern.txt`, GitHub tokens,
+user folders and addresses (not the reserved ones such as `example.com`), in the messages and added lines of the
+outgoing commits, in the notes and in the unpacked packages. It reports places, never the matched text. Names that are
+public on purpose (a copyright line) go, one regular expression a line, into `artifacts/handoff/privacy-accepted.txt`,
+also local; the project's own GitHub page is accepted without it. Addresses and user folders are not looked for in
+`third_party` and `licenses`.
+
+The sign-in is the one of `GH_CONFIG_DIR` (by default `%USERPROFILE%\.local-secrets\gh-simple-git-desktop`, with
+`gh.exe` in its `bin` folder); the token is never read or printed. `pwsh packaging/test-release.ps1` tests every stage,
+a failure at each, and resuming, with a fake `gh` and a local repository as the remote.
+
+**By hand**, what the script does not do: submit the MSIX in the store folder to Partner Center, with a version above
+the last submission; and, if a package turns out broken, delete that asset, put a note at the top of the release notes
+and fix it in a patch release. Never move or reuse a tag (AGENTS.md, "Releases"). To run the smoke test again:
+`gh workflow run release-smoke.yml -f tag=v1.0.0-rc.1` (a tag is required: the latest-release default ignores
+pre-releases). GitHub keeps the packages workflow's artifacts 14 days.
 
 **What the release smoke test does for a Rust release.** The `release` job tells the editions apart: 1.0.0 and later, pre-releases included, is
 Rust, and the tag's sources must agree (a `Cargo.toml` at the root; a disagreement stops the run, and `-f edition=rust` or

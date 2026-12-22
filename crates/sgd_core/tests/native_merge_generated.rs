@@ -735,7 +735,8 @@ fn end_to_end(
                 if let Some(file) = git_ok(copy, &["ls-files"]).lines().next().map(str::to_string) {
                     if variant == 6 {
                         let _ = std::fs::remove_file(copy.join(&file));
-                    } else if !git_try(copy, &["ls-files", "-s", "--", &file]).stdout.starts_with("120000") {
+                    } else if git_try(copy, &["ls-files", "-s", "--", &file]).stdout.starts_with("100") {
+                        // (a regular file: not a link, nor a submodule, whose path is a folder)
                         let mut text = std::fs::read(copy.join(&file)).unwrap_or_default();
                         text.extend_from_slice(b"\nmy own line\n");
                         std::fs::write(copy.join(&file), text).unwrap();
@@ -748,13 +749,22 @@ fn end_to_end(
             5 => {
                 // an untracked file where the other side adds one (or, failing that, a plain one)
                 let added = git_ok(copy, &["diff", "--name-only", "--diff-filter=A", &start, &side]);
-                let file = added.lines().next().unwrap_or("untracked-mine.txt").to_string();
+                // (not one that is a folder here, or below something that is no folder: a kind change)
+                let free = |file: &&str| {
+                    !copy.join(file).is_dir()
+                        && Path::new(file).ancestors().skip(1).all(|above| {
+                            let above = copy.join(above);
+                            std::fs::symlink_metadata(&above).is_err() || (above.is_dir() && !above.is_symlink())
+                        })
+                };
+                let file = added.lines().find(free).unwrap_or("untracked-mine.txt").to_string();
                 write(copy, &file, "mine\n");
             }
             7 => {
                 let folder = git_dir(copy).join("hooks");
                 std::fs::create_dir_all(&folder).unwrap();
-                crate::common::write_hook(folder.join("pre-merge-commit"), "#!/bin/sh\necho 'not now'\nexit 1\n").unwrap();
+                crate::common::write_hook(folder.join("pre-merge-commit"), "#!/bin/sh\necho 'not now'\nexit 1\n")
+                    .unwrap();
             }
             8 => {
                 let folder = git_dir(copy).join("hooks");
@@ -818,6 +828,19 @@ fn end_to_end(
     }
     match (&git_result, &native_result) {
         (Ok(()), Ok(())) => {}
+        (Err(a), Err(b))
+            if a.to_string() != b.to_string() && beside_the_point(&a.to_string(), &git_copy) == b.to_string() =>
+        {
+            keys.push(format!("{kind}: Git says more, about nothing it did"));
+        }
+        // Git reads the `.gitattributes` it has just left in conflict and complains about its marker lines on the error
+        // output, which is then all the command route reports; the rest of the result is compared below
+        (Err(a), Err(b))
+            if a.to_string().lines().all(|line| line.contains(" is not a valid attribute name: "))
+                && b.to_string().contains("Merge conflict in .gitattributes") =>
+        {
+            keys.push(format!("{kind}: Git complains about its conflict markers in .gitattributes"));
+        }
         (Err(a), Err(b)) if a.to_string() == b.to_string() => {}
         (a, b) => {
             violations.push(say(format!("the answers differ:\n  git: {a:?}\n  native: {b:?}")));
@@ -851,6 +874,13 @@ fn end_to_end(
     if refused_for_changes && native_has_none && git_dir(&git_copy).join("AUTO_MERGE").exists() {
         keys.push(format!("{kind}: AUTO_MERGE not written (its merge cannot be worked out here)"));
     }
+    // Git takes its AUTO_MERGE away again (its own `reset --hard`) when it cannot bring back what it had put aside for
+    // itself, and says so; the engine puts nothing aside and leaves the file, which nothing reads
+    let git_took_it_away = matches!(&git_result, Err(e) if e.to_string().contains("Index was not unstashed."))
+        && !git_dir(&git_copy).join("AUTO_MERGE").exists();
+    if refused_for_changes && git_took_it_away && !native_has_none {
+        keys.push(format!("{kind}: AUTO_MERGE left, where Git could not bring back its own stash"));
+    }
     let masked = |text: String| {
         if !refused_for_changes {
             return text;
@@ -859,7 +889,7 @@ fn end_to_end(
         let mut skip_blank = false;
         for line in text.lines() {
             if line.starts_with("[AUTO_MERGE]") {
-                if native_has_none {
+                if native_has_none || git_took_it_away {
                     skip_blank = true;
                     continue;
                 }
@@ -896,6 +926,34 @@ fn end_to_end(
     (keys, violations)
 }
 
+/// Git's text without two things it says that are not so, which the engine does not repeat:
+/// - `directory in the way of <file> from <side>; moving it to <name> instead`, for a file only one side turned into a
+///   folder, while no `<name>` is made (`ort` says it when it has opened the folders, also in a merge that is clean);
+/// - the refusal for local changes a second time with `Index was not unstashed.`, when `git merge` cannot bring back the
+///   changes it had put aside for itself (a file whose line endings always read as changed).
+fn beside_the_point(text: &str, dir: &Path) -> String {
+    let listed = git_ok(dir, &["ls-files"]);
+    let moved_nowhere = |line: &str| {
+        line.strip_prefix("CONFLICT (file/directory): directory in the way of ")
+            .and_then(|rest| rest.split_once("; moving it to "))
+            .and_then(|(_, rest)| rest.strip_suffix(" instead."))
+            .is_some_and(|name| {
+                std::fs::symlink_metadata(dir.join(name)).is_err() && !listed.lines().any(|path| path == name)
+            })
+    };
+    let text = text.split('\n').filter(|line| !moved_nowhere(line)).collect::<Vec<_>>().join("\n");
+    const NOT_BACK: &str = "\nIndex was not unstashed.";
+    if let Some(at) = text.find(NOT_BACK) {
+        let (said, rest) = (&text[..at], &text[at + NOT_BACK.len()..]);
+        let half = said.len() / 2;
+        if said.is_char_boundary(half) && said.as_bytes().get(half) == Some(&b'\n') && said[..half] == said[half + 1..]
+        {
+            return format!("{}{rest}", &said[..half]);
+        }
+    }
+    text
+}
+
 /// Compares an answer of the engine with Git's. `Ok` names the kind of agreement, `Err` the difference.
 fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Computed) -> Result<&'static str, String> {
     match oracle {
@@ -908,8 +966,12 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                 ));
             }
             let written = computed.write_tree(repo).unwrap().to_string();
-            let mut index = computed.index;
-            let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            // libgit2's index, when libgit2 made the merge, written by libgit2 (the merge built from the changed
+            // folders has none: its tree is compared with Git's below)
+            let ours_tree = match computed.index {
+                Some(mut index) => index.write_tree_to(repo).unwrap().to_string(),
+                None => written.clone(),
+            };
             if written != ours_tree {
                 return Err(format!("the engine's two tree writers differ: {written} and {ours_tree}"));
             }
@@ -930,7 +992,8 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
             let conflicted: BTreeSet<String> = stages.iter().map(|s| s.3.clone()).collect();
             let git_clean = tree_entries(dir, tree, &conflicted);
             let engine_clean: Vec<(String, String, String)> = computed
-                .entries
+                .files(repo)
+                .unwrap()
                 .iter()
                 .filter(|e| e.stage == 0)
                 .map(|e| (String::from_utf8_lossy(&e.path).into_owned(), mode_text(e.mode), e.id.to_string()))
@@ -981,12 +1044,7 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
     // libgit2 reads no configuration of the person running the test
     {
         let home = environment().home.clone();
-        for level in [
-            git2::ConfigLevel::Global,
-            git2::ConfigLevel::XDG,
-            git2::ConfigLevel::System,
-            git2::ConfigLevel::ProgramData,
-        ] {
+        for level in [git2::ConfigLevel::Global, git2::ConfigLevel::XDG, git2::ConfigLevel::System] {
             // SAFETY: called before any repository is opened by this test process
             unsafe {
                 let _ = git2::opts::set_search_path(level, &home);

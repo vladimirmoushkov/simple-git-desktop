@@ -1,12 +1,13 @@
 //! A removal accepts a file that is on the disk under another spelling of capitals when the disk does not tell
 //! capitals apart (what `git rm` and `git worktree remove` do); a write still refuses.
 
+#![cfg(any(windows, target_os = "macos"))]
+
 use super::support::*;
 use sgd_core::native_write::checkout_guards::changes_for;
 use sgd_core::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
 use sgd_core::native_write::worktree_writer;
 
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_removal_takes_a_file_whose_capitals_changed_on_the_disk_like_git_rm() {
     let sb = Sandbox::new("g2fix11_case");
@@ -45,7 +46,6 @@ fn a_removal_takes_a_file_whose_capitals_changed_on_the_disk_like_git_rm() {
 }
 
 /// The same spelling difference in a folder's name, and a write still refused.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_removal_below_a_folder_with_other_capitals_is_taken_and_a_write_is_not() {
     let sb = Sandbox::new("g2fix11_case_folder");

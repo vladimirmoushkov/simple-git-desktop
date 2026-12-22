@@ -6,6 +6,7 @@ use crate::Git;
 use crate::model::{RepositoryLocation, RepositoryStamp};
 use crate::native::same_path;
 use crate::process::full_path;
+use crate::ref_store::files as ref_files;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -68,10 +69,12 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
     let linked = !same_path(common, git);
 
     let mut references = Fnv::new();
-    references.add(&file_stamp_of(&common.join("packed-refs")));
-    add_tree(&mut references, &common.join("refs"));
-    if linked {
-        add_tree(&mut references, &git.join("refs"));
+    let inputs = ref_files::stamp_inputs(common, git, linked);
+    for file in &inputs.files {
+        references.add(&file_stamp_of(file));
+    }
+    for tree in &inputs.trees {
+        add_tree(&mut references, tree);
     }
 
     let mut configuration = Fnv::new();
@@ -91,7 +94,7 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
     configuration.add(&file_stamp_of(&common.join("remotes"))).add(&file_stamp_of(&common.join("branches")));
 
     let mut worktrees = Fnv::new();
-    worktrees.add(&file_stamp_of(&common.join("HEAD")));
+    worktrees.add(&file_stamp_of(&ref_files::head_stamp_file(common)));
     let metadata = common.join("worktrees");
     worktrees.add(&file_stamp_of(&metadata));
     if let Ok(entries) = std::fs::read_dir(&metadata) {
@@ -99,7 +102,8 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
         folders.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for entry in folders {
             worktrees.add(&entry.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-            for name in ["HEAD", "gitdir", "locked", "commondir"] {
+            worktrees.add(&file_stamp_of(&ref_files::head_stamp_file(&entry)));
+            for name in ["gitdir", "locked", "commondir"] {
                 worktrees.add(&file_stamp_of(&entry.join(name)));
             }
             // A worktree whose folder disappeared becomes "prunable".
@@ -116,7 +120,7 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
     let mut fetch = Fnv::new();
     fetch.add(&file_stamp_of(&git.join("FETCH_HEAD"))).add(&file_stamp_of(&common.join("FETCH_HEAD")));
     let mut head = Fnv::new();
-    head.add(&file_stamp_of(&git.join("HEAD")));
+    head.add(&file_stamp_of(&ref_files::head_stamp_file(git)));
     let mut index = Fnv::new();
     index.add(&file_stamp_of(&git.join("index")));
     RepositoryStamp {

@@ -203,6 +203,24 @@ fn another_object_format_is_unsupported_not_guessed() {
     assert!(unsupported(&error).is_some(), "{error:#}");
 }
 
+/// libgit2 1.9 refused the `refStorage` extension; libgit2 2.0 reads reftables, but the engine's writers keep references
+/// as files, so a reftable repository stays unsupported until the formats work reads and writes it.
+#[test]
+fn a_reftable_repository_is_unsupported_not_guessed() {
+    let sandbox = Sandbox::new("open_reftable");
+    let repo = sandbox.path(&["repo"]);
+    std::fs::create_dir_all(&repo).unwrap();
+    let made = common::command()
+        .current_dir(&repo)
+        .args(["init", "--quiet", "--ref-format=reftable"])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    assert!(made, "this Git cannot make a reftable repository (git init --ref-format=reftable needs Git 2.45+)");
+    let error = native().open(&repo).unwrap_err();
+    assert!(unsupported(&error).is_some(), "{error:#}");
+}
+
 #[test]
 fn git_ceiling_directories_stop_the_search_like_git() {
     let sandbox = Sandbox::new("open_ceiling");

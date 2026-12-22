@@ -105,6 +105,47 @@ fn a_commit_that_concludes_a_merge_matches_git() {
     assert!(!git_dir(&pair.native).join("MERGE_MSG").exists());
 }
 
+/// Each line of `MERGE_HEAD` is a parent. One that is not a commit's id stops the commit with Git's words; one that Git
+/// would resolve (a shortened id, a branch) is refused by name. Neither changes anything, and the merge can still be made.
+#[test]
+fn a_merge_head_that_is_not_understood_never_costs_a_parent() {
+    let sb = Sandbox::new("commit_merge_head");
+    let pair = Pair::new(&sb);
+    pair.both(|d| git_ok(d, &["merge", "--no-commit", "--no-ff", "-q", "other"]));
+    let right = read(&git_dir(&pair.native), "MERGE_HEAD");
+    let set = |text: &str| pair.both(|d| std::fs::write(git_dir(d).join("MERGE_HEAD"), text).unwrap());
+    let (head, id) = (head_id(&pair.native), right.trim());
+    let before = snapshot(&pair.native);
+
+    for wrong in ["not an id".to_string(), format!("{id} and more"), "1".repeat(id.len())] {
+        set(&format!("{right}{wrong}\n"));
+        let (oracle, native) = commit_pair(&pair, "Merge other", T0 + 710);
+        let native = native.expect_err("a line of MERGE_HEAD is no commit").to_string();
+        let corrupt = format!("fatal: Corrupt MERGE_HEAD file ({wrong})");
+        assert!(!oracle.ok() && oracle.text().contains(&corrupt), "Git: {}", oracle.text());
+        assert!(native.contains(&corrupt), "{native}");
+        assert_eq!(head_id(&pair.git), head, "Git commits nothing");
+        set(&right);
+        assert_eq!(snapshot(&pair.native), before, "{wrong}: nothing changed");
+    }
+    for resolved in [&id[..12], "other", &format!("{id}0")] {
+        set(&format!("{resolved}\n"));
+        let request = CommitRequest { message: "Merge other".into(), default_identity: None };
+        let error = commit(&native(), &pair.location(), &request, &Cancel::new()).expect_err("not a full id");
+        assert!(sgd_core::unsupported(&error).is_some_and(|why| why.to_string().contains(resolved)), "{error}");
+        set(&right);
+        assert_eq!(snapshot(&pair.native), before, "{resolved}: nothing changed");
+    }
+    // Git resolves a shortened id: the merge has both parents
+    set(&format!("{}\n", &id[..12]));
+    assert!(git_dated_try(&pair.git, T0 + 720, &["commit", "-q", "-m", "Merge other"]).ok());
+    assert_eq!(git_ok(&pair.git, &["rev-parse", "HEAD^2"]).trim(), id);
+    set(&right);
+    let request = CommitRequest { message: "Merge other".into(), default_identity: None };
+    commit(&native_dated(T0 + 720), &pair.location(), &request, &Cancel::new()).expect("the merge is made after all");
+    assert_eq!(head_id(&pair.native), head_id(&pair.git));
+}
+
 #[test]
 fn the_identity_of_the_app_overrides_everything() {
     let sb = Sandbox::new("commit_identity");

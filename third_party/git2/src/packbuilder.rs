@@ -92,8 +92,10 @@ impl<'repo> PackBuilder<'repo> {
     pub fn write(&mut self, path: &Path, mode: u32) -> Result<(), Error> {
         let path = path.into_c_string()?;
         let progress_cb: raw::git_indexer_progress_cb = Some(write_pack_progress_cb);
-        let progress_payload = Box::new(OdbPackwriterCb { cb: None });
-        let progress_payload_ptr = Box::into_raw(progress_payload);
+        // libgit2 only uses the payload while `git_packbuilder_write` runs, so
+        // it can live on the stack and is dropped on every return path.
+        let mut progress_payload = OdbPackwriterCb { cb: None };
+        let progress_payload_ptr = &mut progress_payload as *mut OdbPackwriterCb<'_>;
 
         unsafe {
             try_call!(raw::git_packbuilder_write(
@@ -159,8 +161,8 @@ impl<'repo> PackBuilder<'repo> {
                 None,
                 ptr::null_mut()
             ));
-            self._progress = None;
         }
+        self._progress = None;
         Ok(())
     }
 
@@ -181,19 +183,6 @@ impl<'repo> PackBuilder<'repo> {
         unsafe { raw::git_packbuilder_written(self.raw) }
     }
 
-    /// Get the packfile's hash. A packfile's name is derived from the sorted
-    /// hashing of all object names. This is only correct after the packfile
-    /// has been written.
-    #[deprecated = "use `name()` to retrieve the filename"]
-    #[allow(deprecated)]
-    pub fn hash(&self) -> Option<Oid> {
-        if self.object_count() == 0 {
-            unsafe { Some(Binding::from_raw(raw::git_packbuilder_hash(self.raw))) }
-        } else {
-            None
-        }
-    }
-
     /// Get the unique name for the resulting packfile.
     ///
     /// The packfile's name is derived from the packfile's content. This is only
@@ -202,7 +191,7 @@ impl<'repo> PackBuilder<'repo> {
     /// Returns `Ok(None)` if the packfile has not been written.
     pub fn name(&self) -> Result<Option<&str>, Error> {
         match self.name_bytes() {
-            Some(nb) => str::from_utf8(nb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(nb) => str::from_utf8(nb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -257,18 +246,17 @@ impl Binding for PackBuilderStage {
 }
 
 extern "C" fn foreach_c(buf: *const c_void, size: size_t, data: *mut c_void) -> c_int {
-    unsafe {
-        let buf = slice::from_raw_parts(buf as *const u8, size as usize);
+    let buf = unsafe { slice::from_raw_parts(buf as *const u8, size as usize) };
 
-        let r = panic::wrap(|| {
-            let data = data as *mut &mut ForEachCb<'_>;
-            (*data)(buf)
-        });
-        if r == Some(true) {
-            0
-        } else {
-            -1
-        }
+    let r = panic::wrap(|| {
+        let data = data as *mut &mut ForEachCb<'_>;
+        unsafe { (*data)(buf) }
+    });
+
+    if r == Some(true) {
+        0
+    } else {
+        -1
     }
 }
 
@@ -278,18 +266,17 @@ extern "C" fn progress_c(
     total: c_uint,
     data: *mut c_void,
 ) -> c_int {
-    unsafe {
-        let stage = Binding::from_raw(stage);
+    let stage = unsafe { Binding::from_raw(stage) };
 
-        let r = panic::wrap(|| {
-            let data = data as *mut Box<ProgressCb<'_>>;
-            (*data)(stage, current, total)
-        });
-        if r == Some(true) {
-            0
-        } else {
-            -1
-        }
+    let r = panic::wrap(|| {
+        let data = data as *mut Box<ProgressCb<'_>>;
+        unsafe { (*data)(stage, current, total) }
+    });
+
+    if r == Some(true) {
+        0
+    } else {
+        -1
     }
 }
 
@@ -319,7 +306,6 @@ mod tests {
             .collect::<Vec<u8>>()
     }
 
-    #[cfg(feature = "unstable-sha256")]
     fn empty_pack_header_sha256() -> Vec<u8> {
         pack_header(0)
             .iter()
@@ -348,16 +334,11 @@ mod tests {
         let mut builder = t!(repo.packbuilder());
         let mut buf = Buf::new();
         t!(builder.write_buf(&mut buf));
-        #[allow(deprecated)]
-        {
-            assert!(builder.hash().unwrap().is_zero());
-        }
         assert!(builder.name().expect("Should return Ok result").is_none());
         assert_eq!(&*buf, &*empty_pack_header());
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn smoke_write_buf_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut builder = t!(repo.packbuilder());
@@ -375,17 +356,10 @@ mod tests {
         let (_td, repo) = crate::test::repo_init();
         let mut builder = t!(repo.packbuilder());
         t!(builder.write(repo.path(), 0));
-        #[cfg(not(feature = "unstable-sha256"))]
-        #[allow(deprecated)]
-        {
-            let oid = crate::Oid::from_str(EMPTY_PACKFILE_OID).unwrap();
-            assert_eq!(builder.hash().unwrap(), oid);
-        }
         assert_eq!(builder.name().unwrap(), Some(EMPTY_PACKFILE_OID));
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn smoke_write_object_format() {
         // SHA256 hash of a packfile constructed without any objects in it
         const EMPTY_PACKFILE_OID_SHA256: &str =
@@ -410,7 +384,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn smoke_foreach_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut builder = t!(repo.packbuilder());
@@ -436,7 +409,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn insert_write_buf_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut builder = t!(repo.packbuilder());
@@ -464,7 +436,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn insert_tree_write_buf_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut builder = t!(repo.packbuilder());
@@ -493,7 +464,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn insert_commit_write_buf_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut builder = t!(repo.packbuilder());
@@ -519,7 +489,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn insert_write_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut builder = t!(repo.packbuilder());
@@ -543,7 +512,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn insert_tree_write_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut builder = t!(repo.packbuilder());
@@ -568,7 +536,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn insert_commit_write_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut builder = t!(repo.packbuilder());
@@ -594,7 +561,7 @@ mod tests {
             t!(builder.insert_commit(commit));
             t!(builder.write_buf(&mut Buf::new()));
         }
-        assert_eq!(progress_called, true);
+        assert!(progress_called);
     }
 
     #[test]
@@ -612,7 +579,7 @@ mod tests {
             t!(builder.insert_commit(commit));
             t!(builder.write_buf(&mut Buf::new()));
         }
-        assert_eq!(progress_called, false);
+        assert!(!progress_called);
     }
 
     #[test]
@@ -629,7 +596,7 @@ mod tests {
             t!(builder.insert_commit(commit));
             t!(builder.write(repo.path(), 0));
         }
-        assert_eq!(progress_called, true);
+        assert!(progress_called);
     }
 
     #[test]

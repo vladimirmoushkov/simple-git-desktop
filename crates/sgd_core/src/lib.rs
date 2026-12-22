@@ -10,6 +10,7 @@
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
 mod branch_details;
+mod cache_tree;
 mod cancel;
 mod cherry_pick;
 mod commit_graph;
@@ -38,7 +39,6 @@ mod native_picks;
 mod native_remote_config;
 mod native_renames;
 mod native_stale;
-mod native_stash;
 mod native_stash_apply;
 mod native_stash_push;
 mod native_worktree_remove;
@@ -56,7 +56,9 @@ mod network_pull;
 mod network_refs;
 mod network_ssh;
 mod network_stage;
+mod object_id;
 pub mod operations;
+mod other_repository;
 mod parse;
 mod paths;
 mod patchformat;
@@ -64,6 +66,7 @@ mod process;
 mod process_tree;
 mod progress;
 mod reads;
+mod ref_store;
 mod repository;
 mod revisions;
 mod scan_gate;
@@ -120,7 +123,9 @@ pub use network_auth::{
     SystemCredentialStore, normalize_origin, origin_of,
 };
 #[doc(hidden)]
-pub use network_clone_files::{set_clone_rewrite_panic_for_tests, set_clone_worker_panic_for_tests};
+pub use network_clone_files::{
+    set_clone_own_writer_for_tests, set_clone_rewrite_panic_for_tests, set_clone_worker_panic_for_tests,
+};
 pub use network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,
     TimedOut, UnknownHostKey, UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase,
@@ -149,7 +154,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// What reads repositories in this app, for Settings and the diagnostics: "built-in (libgit2 1.9.8)".
+/// What reads repositories in this app, for Settings and the diagnostics: "built-in (libgit2 2.0.0)".
 pub fn engine_description() -> String {
     let (major, minor, revision) = git2::Version::get().libgit2_version();
     format!("built-in (libgit2 {major}.{minor}.{revision})")

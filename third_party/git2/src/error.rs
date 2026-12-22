@@ -34,33 +34,31 @@ impl Error {
     /// call. This code will later be returned from the `code` function.
     pub fn last_error(code: c_int) -> Error {
         crate::init();
-        unsafe {
-            // Note that whenever libgit2 returns an error any negative value
-            // indicates that an error happened. Auxiliary information is
-            // *usually* in `git_error_last` but unfortunately that's not always
-            // the case. Sometimes a negative error code is returned from
-            // libgit2 *without* calling `git_error_set` internally to configure
-            // the error.
-            //
-            // To handle this case and hopefully provide better error messages
-            // on our end we unconditionally call `git_error_clear` when we're done
-            // with an error. This is an attempt to clear it as aggressively as
-            // possible when we can to ensure that error information from one
-            // api invocation doesn't leak over to the next api invocation.
-            //
-            // Additionally if `git_error_last` returns null then we returned a
-            // canned error out.
-            let ptr = raw::git_error_last();
-            let err = if ptr.is_null() {
-                let mut error = Error::from_str("an unknown git error occurred");
-                error.code = code;
-                error
-            } else {
-                Error::from_raw(code, ptr)
-            };
-            raw::git_error_clear();
-            err
-        }
+        // Note that whenever libgit2 returns an error any negative value
+        // indicates that an error happened. Auxiliary information is
+        // *usually* in `git_error_last` but unfortunately that's not always
+        // the case. Sometimes a negative error code is returned from
+        // libgit2 *without* calling `git_error_set` internally to configure
+        // the error.
+        //
+        // To handle this case and hopefully provide better error messages
+        // on our end we unconditionally call `git_error_clear` when we're done
+        // with an error. This is an attempt to clear it as aggressively as
+        // possible when we can to ensure that error information from one
+        // api invocation doesn't leak over to the next api invocation.
+        //
+        // Additionally if `git_error_last` returns null then we returned a
+        // canned error out.
+        let ptr = unsafe { raw::git_error_last() };
+        let err = if ptr.is_null() {
+            let mut error = Error::from_str("an unknown git error occurred");
+            error.code = code;
+            error
+        } else {
+            unsafe { Error::from_raw(code, ptr) }
+        };
+        unsafe { raw::git_error_clear() };
+        err
     }
 
     unsafe fn from_raw(code: c_int, ptr: *const raw::git_error) -> Error {
@@ -77,6 +75,7 @@ impl Error {
     ///
     /// The error returned will have the code `GIT_ERROR` and the class
     /// `GIT_ERROR_NONE`.
+    #[expect(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Error {
         Error {
             code: raw::GIT_ERROR as c_int,
@@ -205,7 +204,7 @@ impl Error {
             raw::GIT_ERROR_FILESYSTEM => super::ErrorClass::Filesystem,
             raw::GIT_ERROR_PATCH => super::ErrorClass::Patch,
             raw::GIT_ERROR_WORKTREE => super::ErrorClass::Worktree,
-            raw::GIT_ERROR_SHA1 => super::ErrorClass::Sha1,
+            raw::GIT_ERROR_SHA => super::ErrorClass::Sha1,
             raw::GIT_ERROR_HTTP => super::ErrorClass::Http,
             _ => super::ErrorClass::None,
         }
@@ -250,7 +249,7 @@ impl Error {
             ErrorClass::Filesystem => raw::GIT_ERROR_FILESYSTEM,
             ErrorClass::Patch => raw::GIT_ERROR_PATCH,
             ErrorClass::Worktree => raw::GIT_ERROR_WORKTREE,
-            ErrorClass::Sha1 => raw::GIT_ERROR_SHA1,
+            ErrorClass::Sha1 => raw::GIT_ERROR_SHA,
             ErrorClass::Http => raw::GIT_ERROR_HTTP,
         } as c_int;
     }
@@ -344,7 +343,7 @@ impl Error {
             GIT_ERROR_FILESYSTEM,
             GIT_ERROR_PATCH,
             GIT_ERROR_WORKTREE,
-            GIT_ERROR_SHA1,
+            GIT_ERROR_SHA,
             GIT_ERROR_HTTP,
         )
     }

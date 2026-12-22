@@ -77,11 +77,13 @@ pub struct RemoteConnection<'repo, 'connection, 'cb> {
 ///
 /// By default, git will follow a redirect on the initial request
 /// (`/info/refs`), but not subsequent requests.
+#[derive(Default)]
 pub enum RemoteRedirect {
     /// Do not follow any off-site redirects at any stage of the fetch or push.
     None,
     /// Allow off-site redirects only upon the initial request. This is the
     /// default.
+    #[default]
     Initial,
     /// Allow redirects at any stage in the fetch or push.
     All,
@@ -97,7 +99,10 @@ impl<'repo> Remote<'repo> {
     /// Ensure the remote name is well-formed.
     pub fn is_valid_name(remote_name: &str) -> bool {
         crate::init();
-        let remote_name = CString::new(remote_name).unwrap();
+        let remote_name = match CString::new(remote_name) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
         let mut valid: libc::c_int = 0;
         unsafe {
             call::c_try(raw::git_remote_name_is_valid(
@@ -130,7 +135,7 @@ impl<'repo> Remote<'repo> {
     /// Returns `Ok(None)` if this remote has not yet been named.
     pub fn name(&self) -> Result<Option<&str>, Error> {
         match self.name_bytes() {
-            Some(nb) => str::from_utf8(nb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(nb) => str::from_utf8(nb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -157,7 +162,7 @@ impl<'repo> Remote<'repo> {
     /// Returns `Ok(None)` if no special url for pushing is set.
     pub fn pushurl(&self) -> Result<Option<&str>, Error> {
         match self.pushurl_bytes() {
-            Some(pb) => str::from_utf8(pb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(pb) => str::from_utf8(pb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -176,11 +181,11 @@ impl<'repo> Remote<'repo> {
     /// connection to the remote is initiated and it remains available after
     /// disconnecting.
     pub fn default_branch(&self) -> Result<Buf, Error> {
+        let buf = Buf::new();
         unsafe {
-            let buf = Buf::new();
             try_call!(raw::git_remote_default_branch(buf.raw(), self.raw));
-            Ok(buf)
         }
+        Ok(buf)
     }
 
     /// Get the remote's object format (hash algorithm).
@@ -220,8 +225,8 @@ impl<'repo> Remote<'repo> {
         cb: Option<RemoteCallbacks<'cb>>,
         proxy_options: Option<ProxyOptions<'cb>>,
     ) -> Result<RemoteConnection<'repo, 'connection, 'cb>, Error> {
-        let cb = Box::new(cb.unwrap_or_else(RemoteCallbacks::new));
-        let proxy_options = proxy_options.unwrap_or_else(ProxyOptions::new);
+        let cb = Box::new(cb.unwrap_or_default());
+        let proxy_options = proxy_options.unwrap_or_default();
         unsafe {
             try_call!(raw::git_remote_connect(
                 self.raw,
@@ -298,7 +303,7 @@ impl<'repo> Remote<'repo> {
     /// Get the `nth` refspec from this remote.
     ///
     /// The `refspecs` iterator can be used to iterate over all refspecs.
-    pub fn get_refspec(&self, i: usize) -> Option<Refspec<'repo>> {
+    pub fn get_refspec(&self, i: usize) -> Option<Refspec<'_>> {
         unsafe {
             let ptr = raw::git_remote_get_refspec(&*self.raw, i as libc::size_t);
             Binding::from_raw_opt(ptr)
@@ -398,22 +403,24 @@ impl<'repo> Remote<'repo> {
         let mut base = ptr::null_mut();
         unsafe {
             try_call!(raw::git_remote_ls(&mut base, &mut size, self.raw));
-            assert_eq!(
-                mem::size_of::<RemoteHead<'_>>(),
-                mem::size_of::<*const raw::git_remote_head>()
-            );
-            if base.is_null() {
-                // We cannot use slice::from_raw_parts() since that requires
-                // that the pointer be non-null, but that is fine since the size
-                // should be zero
-                if size != 0 {
-                    return Err(Error::from_str(&format!(
-                        "git_remote_ls() set a null pointer for a list of size {}",
-                        size
-                    )));
-                }
-                return Ok(&[]);
+        }
+        assert_eq!(
+            mem::size_of::<RemoteHead<'_>>(),
+            mem::size_of::<*const raw::git_remote_head>()
+        );
+        if base.is_null() {
+            // We cannot use slice::from_raw_parts() since that requires
+            // that the pointer be non-null, but that is fine since the size
+            // should be zero
+            if size != 0 {
+                return Err(Error::from_str(&format!(
+                    "git_remote_ls() set a null pointer for a list of size {}",
+                    size
+                )));
             }
+            return Ok(&[]);
+        }
+        unsafe {
             let slice = slice::from_raw_parts(base as *const _, size as usize);
             Ok(mem::transmute::<
                 &[*const raw::git_remote_head],
@@ -424,7 +431,7 @@ impl<'repo> Remote<'repo> {
 
     /// Prune tracking refs that are no longer present on remote
     pub fn prune(&mut self, callbacks: Option<RemoteCallbacks<'_>>) -> Result<(), Error> {
-        let cbs = Box::new(callbacks.unwrap_or_else(RemoteCallbacks::new));
+        let cbs = Box::new(callbacks.unwrap_or_default());
         unsafe {
             try_call!(raw::git_remote_prune(self.raw, &cbs.raw()));
         }
@@ -433,8 +440,8 @@ impl<'repo> Remote<'repo> {
 
     /// Get the remote's list of fetch refspecs
     pub fn fetch_refspecs(&self) -> Result<StringArray, Error> {
+        let mut raw: raw::git_strarray = unsafe { mem::zeroed() };
         unsafe {
-            let mut raw: raw::git_strarray = mem::zeroed();
             try_call!(raw::git_remote_get_fetch_refspecs(&mut raw, self.raw));
             Ok(StringArray::from_raw(raw))
         }
@@ -442,8 +449,8 @@ impl<'repo> Remote<'repo> {
 
     /// Get the remote's list of push refspecs
     pub fn push_refspecs(&self) -> Result<StringArray, Error> {
+        let mut raw: raw::git_strarray = unsafe { mem::zeroed() };
         unsafe {
-            let mut raw: raw::git_strarray = mem::zeroed();
             try_call!(raw::git_remote_get_push_refspecs(&mut raw, self.raw));
             Ok(StringArray::from_raw(raw))
         }
@@ -597,7 +604,6 @@ impl<'cb> FetchOptions<'cb> {
 
     /// Set fetch depth, a value less or equal to 0 is interpreted as pull
     /// everything (effectively the same as not declaring a limit depth).
-
     // FIXME(blyxyas): We currently don't have a test for shallow functions
     // because libgit2 doesn't support local shallow clones.
     // https://github.com/rust-lang/git2-rs/pull/979#issuecomment-1716299900
@@ -626,13 +632,13 @@ impl<'cb> FetchOptions<'cb> {
     }
 
     /// Set extra headers for this fetch operation.
-    pub fn custom_headers(&mut self, custom_headers: &[&str]) -> &mut Self {
+    pub fn custom_headers(&mut self, custom_headers: &[&str]) -> Result<&mut Self, Error> {
         self.custom_headers = custom_headers
             .iter()
-            .map(|&s| CString::new(s).unwrap())
-            .collect();
+            .map(|&s| CString::new(s))
+            .collect::<Result<Vec<_>, _>>()?;
         self.custom_headers_ptrs = self.custom_headers.iter().map(|s| s.as_ptr()).collect();
-        self
+        Ok(self)
     }
 }
 
@@ -726,27 +732,30 @@ impl<'cb> PushOptions<'cb> {
     }
 
     /// Set extra headers for this push operation.
-    pub fn custom_headers(&mut self, custom_headers: &[&str]) -> &mut Self {
+    pub fn custom_headers(&mut self, custom_headers: &[&str]) -> Result<&mut Self, Error> {
         self.custom_headers = custom_headers
             .iter()
-            .map(|&s| CString::new(s).unwrap())
-            .collect();
+            .map(|&s| CString::new(s))
+            .collect::<Result<Vec<_>, _>>()?;
         self.custom_headers_ptrs = self.custom_headers.iter().map(|s| s.as_ptr()).collect();
-        self
+        Ok(self)
     }
 
     /// Set "push options" to deliver to the remote.
-    pub fn remote_push_options(&mut self, remote_push_options: &[&str]) -> &mut Self {
+    pub fn remote_push_options(
+        &mut self,
+        remote_push_options: &[&str],
+    ) -> Result<&mut Self, Error> {
         self.remote_push_options = remote_push_options
             .iter()
-            .map(|&s| CString::new(s).unwrap())
-            .collect();
+            .map(|&s| CString::new(s))
+            .collect::<Result<Vec<_>, _>>()?;
         self.remote_push_options_ptrs = self
             .remote_push_options
             .iter()
             .map(|s| s.as_ptr())
             .collect();
-        self
+        Ok(self)
     }
 }
 
@@ -814,12 +823,6 @@ impl<'repo, 'connection, 'cb> RemoteConnection<'repo, 'connection, 'cb> {
 impl<'repo, 'connection, 'cb> Drop for RemoteConnection<'repo, 'connection, 'cb> {
     fn drop(&mut self) {
         drop(self.remote.disconnect());
-    }
-}
-
-impl Default for RemoteRedirect {
-    fn default() -> Self {
-        RemoteRedirect::Initial
     }
 }
 
@@ -897,7 +900,7 @@ mod tests {
             assert_eq!(remotes.len(), 1);
             assert_eq!(remotes.get(0), Ok(Some("origin")));
             assert_eq!(remotes.iter().count(), 1);
-            assert_eq!(remotes.iter().next().unwrap(), Ok(Some("origin")));
+            assert_eq!(remotes.iter().next().unwrap(), Ok("origin"));
         }
 
         origin.connect(Direction::Push).unwrap();
@@ -988,19 +991,16 @@ mod tests {
     fn is_valid_name() {
         assert!(Remote::is_valid_name("foobar"));
         assert!(!Remote::is_valid_name("\x01"));
-    }
 
-    #[test]
-    #[should_panic]
-    fn is_valid_name_for_invalid_remote() {
-        Remote::is_valid_name("ab\012");
+        // Previously would panic, see #1294
+        assert!(!Remote::is_valid_name("ab\x0012"));
     }
 
     #[test]
     fn transfer_cb() {
         let (td, _repo) = crate::test::repo_init();
         let td2 = TempDir::new().unwrap();
-        let url = crate::test::path2url(&td.path());
+        let url = crate::test::path2url(td.path());
 
         let repo = Repository::init(td2.path()).unwrap();
         let progress_hit = Cell::new(false);
@@ -1036,7 +1036,7 @@ mod tests {
     fn connect_list() {
         let (td, _repo) = crate::test::repo_init();
         let td2 = TempDir::new().unwrap();
-        let url = crate::test::path2url(&td.path());
+        let url = crate::test::path2url(td.path());
 
         let repo = Repository::init(td2.path()).unwrap();
         let mut callbacks = RemoteCallbacks::new();
@@ -1068,11 +1068,11 @@ mod tests {
         let (_td, repo) = crate::test::repo_init();
         let td2 = TempDir::new().unwrap();
         let td3 = TempDir::new().unwrap();
-        let url = crate::test::path2url(&td2.path());
+        let url = crate::test::path2url(td2.path());
 
         let mut opts = crate::RepositoryInitOptions::new();
         opts.bare(true);
-        opts.initial_head("main");
+        opts.initial_head("main").expect("valid initial head");
         Repository::init_opts(td2.path(), &opts).unwrap();
         // git push
         let mut remote = repo.remote("origin", &url).unwrap();
@@ -1107,14 +1107,14 @@ mod tests {
         remote_repo.branch("stale", &commit, true).unwrap();
 
         let td2 = TempDir::new().unwrap();
-        let url = crate::test::path2url(&td.path());
+        let url = crate::test::path2url(td.path());
         let repo = Repository::clone(&url, &td2).unwrap();
 
         fn assert_branch_count(repo: &Repository, count: usize) {
             assert_eq!(
                 repo.branches(Some(crate::BranchType::Remote))
                     .unwrap()
-                    .filter(|b| b.as_ref().unwrap().0.name().unwrap() == Some("origin/stale"))
+                    .filter(|b| b.as_ref().unwrap().0.name() == Ok("origin/stale"))
                     .count(),
                 count,
             );
@@ -1150,7 +1150,7 @@ mod tests {
         let url = crate::test::path2url(td2.path());
         let mut opts = crate::RepositoryInitOptions::new();
         opts.bare(true);
-        opts.initial_head("main");
+        opts.initial_head("main").expect("valid initial head");
         let remote_repo = Repository::init_opts(td2.path(), &opts).unwrap();
 
         // reject pushing a branch
@@ -1229,5 +1229,56 @@ mod tests {
         assert!(updated);
         assert_eq!(flag, 7);
         assert_eq!(remote_repo.branches(None).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn invalid_fetch_options_custom_headers() {
+        let mut options = FetchOptions::new();
+        let result = match options.custom_headers(&["abc\x00xyz"]) {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_push_options_custom_headers() {
+        let mut options = PushOptions::new();
+        let result = match options.custom_headers(&["abc\x00xyz"]) {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_push_options_remote_push_options() {
+        let mut options = PushOptions::new();
+        let result = match options.remote_push_options(&["abc\x00xyz"]) {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
     }
 }

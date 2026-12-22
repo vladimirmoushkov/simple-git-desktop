@@ -53,7 +53,8 @@ pub fn is_partial(error: &anyhow::Error) -> bool {
 
 /// Whether this machine's Git treats the working folder's names without regard to case.
 pub fn ignorecase(dir: &Path) -> bool {
-    git_ok(dir, &["config", "--bool", "core.ignorecase"]).trim() == "true"
+    // (not set at all on a disk that tells capitals apart)
+    git_try(dir, &["config", "--bool", "core.ignorecase"]).stdout.trim() == "true"
 }
 
 pub fn install_hook(dir: &Path, name: &str, body: &str) {

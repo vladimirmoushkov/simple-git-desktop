@@ -4,7 +4,10 @@
 //! checkout; reading denied on an edited file is "local changes".
 
 use super::g2_common::*;
-use super::g2fix3_writer::{can_make_links, commit_all};
+#[cfg(windows)]
+use super::g2fix3_writer::can_make_links;
+use super::g2fix3_writer::commit_all;
+#[cfg(windows)]
 use super::g2fix4::link_branch;
 use super::support::*;
 use sgd_core::Cancel;

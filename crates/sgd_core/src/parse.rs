@@ -3,6 +3,7 @@
 
 use crate::model::*;
 use crate::process::{full_path, git_error};
+use crate::ref_store::{Pseudo, has_pseudo};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -196,10 +197,10 @@ pub(crate) fn operation(git_directory: &Path) -> Option<String> {
     if git_directory.join("MERGE_HEAD").is_file() {
         return Some("Merge in progress".into());
     }
-    if git_directory.join("CHERRY_PICK_HEAD").is_file() {
+    if has_pseudo(git_directory, Pseudo::CherryPickHead) {
         return Some("Cherry-pick in progress".into());
     }
-    if git_directory.join("REVERT_HEAD").is_file() {
+    if has_pseudo(git_directory, Pseudo::RevertHead) {
         return Some("Revert in progress".into());
     }
     // A sequence that stopped without CHERRY_PICK_HEAD is still in progress (C#: `SequencerCommand`).
@@ -364,6 +365,7 @@ pub(crate) fn split_patch_lines(output: &str, limit: usize) -> Vec<String> {
 
 /// C#: a full 40 or 64 hex digit object ID (`EnsureObjectId`).
 pub(crate) fn is_object_id(value: &str) -> bool {
+    // id-lint: a whole id of either format
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

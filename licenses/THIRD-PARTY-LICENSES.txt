@@ -17,14 +17,18 @@ Part 1: components that are not crates, and source code
 * libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the
   libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,
   under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the
-  published libgit2-sys release with small changes to ten files of libgit2 (sysdir.c: no look-up of a
+  published libgit2-sys release with small changes to eighteen files of libgit2 (sysdir.c: no look-up of a
   Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and
   timeouts;
   config.c and config_file.c: no crash on a setting without a value; transports/credential.c, ssh_libssh2.c and
   include/git2/credential.h: the SSH agent's key that a public key file names; attr.c: no path resolution for every
-  attribute lookup); the changed source is
+  attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest
+  repository folder on Windows as in 1.9; deps/reftable/reftable-system.h, reftable-stack.h and stack.c, include/git2/sys/refdb_backend.h and
+  refdb_reftable.c: a store of references that cannot be read is an error, not an empty one,
+  time zones and name patterns are read as Git does, a written reflog keeps the store's order, and several references are written at once; index.c: an extension libgit2 does not know is not written back);
+  the changed source is
   that folder, and its README has the diffs.
-* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.21.0 with changes to five source
+* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to five source
   files (remote.rs, remote_callbacks.rs, repo.rs: text from a server that is not UTF-8 no longer ends the
   program; util.rs: nor does a file name that is not UTF-8 in a checkout callback; cred.rs: the SSH agent's key that a public key file names). The changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files
   are unchanged.
@@ -182,7 +186,7 @@ getrandom 0.3.4: MIT OR Apache-2.0  =>  MIT
 getrandom 0.4.1: MIT OR Apache-2.0  =>  MIT
 gif 0.14.2: MIT OR Apache-2.0  =>  MIT
 gimli 0.32.3: MIT OR Apache-2.0  =>  MIT  [Linux, macOS only]
-git2 0.21.0: MIT OR Apache-2.0  =>  MIT  [source: third_party/git2 in the repository: the crates.io release with the changes its README.md (libgit2-sys) or PATCHED.md (git2) lists]
+git2 0.22.0: MIT OR Apache-2.0  =>  MIT  [source: third_party/git2 in the repository: the crates.io release with the changes its README.md (libgit2-sys) or PATCHED.md (git2) lists]
 glow 0.18.0: MIT OR Apache-2.0 OR Zlib  =>  MIT  [Linux only]
 gpu-allocator 0.28.0: MIT OR Apache-2.0  =>  MIT  [Linux only]
 gpui 0.3.0: Apache-2.0
@@ -248,7 +252,7 @@ kurbo 0.13.1: Apache-2.0 OR MIT  =>  MIT
 lazy_static 1.5.0: MIT OR Apache-2.0  =>  MIT  [Linux, macOS only]
 lebe 0.5.3: BSD-3-Clause
 libc 0.2.186: MIT OR Apache-2.0  =>  MIT
-libgit2-sys 0.18.9+1.9.8: MIT OR Apache-2.0  =>  MIT  (includes libgit2: GPL-2.0 with the linking exception, and the licences of the libraries it bundles)  [source: third_party/libgit2-sys in the repository: the crates.io release with the changes its README.md (libgit2-sys) or PATCHED.md (git2) lists]
+libgit2-sys 0.19.0+2.0.0: MIT OR Apache-2.0  =>  MIT  (includes libgit2: GPL-2.0 with the linking exception, and the licences of the libraries it bundles)  [source: third_party/libgit2-sys in the repository: the crates.io release with the changes its README.md (libgit2-sys) or PATCHED.md (git2) lists]
 libloading 0.8.9: ISC  [Linux only]
 libm 0.2.16: MIT
 libssh2-sys 0.3.4: MIT OR Apache-2.0  =>  MIT  (includes libssh2 (BSD-3-Clause))
@@ -642,7 +646,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Used by: addr2line 0.25.1, ahash 0.8.12, arrayvec 0.7.6, async-channel 2.5.0, async-executor 1.13.3, async-fs 2.2.0, async-io 2.6.0, async-lock 3.4.2, async-net 2.0.0, async-process 2.6.0, async-signal 0.2.13, async-task 4.8.0, atomic 0.5.3, atomic-waker 1.1.2, backtrace 0.3.76, base64 0.23.1, bitflags 2.13.2, blocking 1.6.2, cfg-if 1.0.4, concurrent-queue 2.5.0, const-random 0.1.18, core-foundation 0.10.0, core-foundation-sys 0.8.7, core-graphics 0.24.0, core-graphics-types 0.2.0, core-text 21.0.0, core_detect 1.0.0, crossbeam-deque 0.8.6, crossbeam-epoch 0.9.20, crossbeam-queue 0.3.14, crossbeam-utils 0.8.21, data-url 0.3.2, either 1.15.0, equivalent 1.0.2, errno 0.3.14, euclid 0.22.14, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.3.0, fixedbitset 0.5.9, flate2 1.1.8, fnv 1.0.7, form_urlencoded 1.2.3, futures-lite 2.6.1, gethostname 1.1.0, gif 0.14.2, gimli 0.32.3, git2 0.21.0, glow 0.18.0, hash32 0.3.1, hashbrown 0.14.5, hashbrown 0.16.1, hashbrown 0.17.1, heapless 0.9.2, httparse 1.10.1, idna 1.1.0, idna_adapter 1.2.1, indexmap 2.14.2, itertools 0.14.0, khronos-egl 6.0.0, lazy_static 1.5.0, libgit2-sys 0.18.9+1.9.8, libssh2-sys 0.3.4, libz-sys 1.1.33, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.29, num 0.4.3, num-bigint 0.4.8, num-bigint-dig 0.9.1, num-complex 0.4.6, num-integer 0.1.46, num-iter 0.1.45, num-rational 0.4.2, num-traits 0.2.19, num_cpus 1.17.0, object 0.37.3, once_cell 1.21.4, openssl-probe 0.1.6, openssl-probe 0.2.2, openssl-src 300.6.1+3.6.3, ordered-stream 0.2.0, parking 2.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, piper 0.2.5, png 0.18.0, polling 3.11.0, pollster 0.2.5, pollster 0.4.0, proptest 1.12.0, rayon 1.11.0, rayon-core 1.13.0, regex 1.12.3, regex-automata 0.4.18, regex-syntax 0.8.11, renderdoc-sys 1.1.0, ring 0.17.14, roxmltree 0.20.0, roxmltree 0.21.2, rustc-demangle 0.1.26, rustc-hash 1.1.0, rustix 1.1.6, rustls 0.23.48, rustls-native-certs 0.8.5, rusty-fork 0.3.1, scoped-tls 1.0.1, scopeguard 1.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, signal-hook-registry 1.4.6, simplecss 0.2.2, smallvec 1.16.1, smol 2.0.2, smol_str 0.3.6, socket2 0.6.5, stable_deref_trait 1.2.1, svgtypes 0.16.2, swash 0.2.10, tempfile 3.27.0, ttf-parser 0.25.1, unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-vo 0.1.0, unicode-width 0.2.3, url 2.5.9, uuid 1.18.1, wait-timeout 0.2.1, waker-fn 1.2.0, weezl 0.1.10, yazi 0.2.1, zed-font-kit 0.3.0, zeno 0.3.3
+Used by: addr2line 0.25.1, ahash 0.8.12, arrayvec 0.7.6, async-channel 2.5.0, async-executor 1.13.3, async-fs 2.2.0, async-io 2.6.0, async-lock 3.4.2, async-net 2.0.0, async-process 2.6.0, async-signal 0.2.13, async-task 4.8.0, atomic 0.5.3, atomic-waker 1.1.2, backtrace 0.3.76, base64 0.23.1, bitflags 2.13.2, blocking 1.6.2, cfg-if 1.0.4, concurrent-queue 2.5.0, const-random 0.1.18, core-foundation 0.10.0, core-foundation-sys 0.8.7, core-graphics 0.24.0, core-graphics-types 0.2.0, core-text 21.0.0, core_detect 1.0.0, crossbeam-deque 0.8.6, crossbeam-epoch 0.9.20, crossbeam-queue 0.3.14, crossbeam-utils 0.8.21, data-url 0.3.2, either 1.15.0, equivalent 1.0.2, errno 0.3.14, euclid 0.22.14, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.3.0, fixedbitset 0.5.9, flate2 1.1.8, fnv 1.0.7, form_urlencoded 1.2.3, futures-lite 2.6.1, gethostname 1.1.0, gif 0.14.2, gimli 0.32.3, git2 0.22.0, glow 0.18.0, hash32 0.3.1, hashbrown 0.14.5, hashbrown 0.16.1, hashbrown 0.17.1, heapless 0.9.2, httparse 1.10.1, idna 1.1.0, idna_adapter 1.2.1, indexmap 2.14.2, itertools 0.14.0, khronos-egl 6.0.0, lazy_static 1.5.0, libgit2-sys 0.19.0+2.0.0, libssh2-sys 0.3.4, libz-sys 1.1.33, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.29, num 0.4.3, num-bigint 0.4.8, num-bigint-dig 0.9.1, num-complex 0.4.6, num-integer 0.1.46, num-iter 0.1.45, num-rational 0.4.2, num-traits 0.2.19, num_cpus 1.17.0, object 0.37.3, once_cell 1.21.4, openssl-probe 0.1.6, openssl-probe 0.2.2, openssl-src 300.6.1+3.6.3, ordered-stream 0.2.0, parking 2.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, piper 0.2.5, png 0.18.0, polling 3.11.0, pollster 0.2.5, pollster 0.4.0, proptest 1.12.0, rayon 1.11.0, rayon-core 1.13.0, regex 1.12.3, regex-automata 0.4.18, regex-syntax 0.8.11, renderdoc-sys 1.1.0, ring 0.17.14, roxmltree 0.20.0, roxmltree 0.21.2, rustc-demangle 0.1.26, rustc-hash 1.1.0, rustix 1.1.6, rustls 0.23.48, rustls-native-certs 0.8.5, rusty-fork 0.3.1, scoped-tls 1.0.1, scopeguard 1.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, signal-hook-registry 1.4.6, simplecss 0.2.2, smallvec 1.16.1, smol 2.0.2, smol_str 0.3.6, socket2 0.6.5, stable_deref_trait 1.2.1, svgtypes 0.16.2, swash 0.2.10, tempfile 3.27.0, ttf-parser 0.25.1, unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-vo 0.1.0, unicode-width 0.2.3, url 2.5.9, uuid 1.18.1, wait-timeout 0.2.1, waker-fn 1.2.0, weezl 0.1.10, yazi 0.2.1, zed-font-kit 0.3.0, zeno 0.3.3
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -2621,7 +2625,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Used by: backtrace 0.3.76, cfg-if 1.0.4, git2 0.21.0, libgit2-sys 0.18.9+1.9.8, libssh2-sys 0.3.4, openssl-probe 0.1.6, openssl-probe 0.2.2, openssl-src 300.6.1+3.6.3, openssl-sys 0.9.118, rustc-demangle 0.1.26, scoped-tls 1.0.1, socket2 0.6.5, wait-timeout 0.2.1
+Used by: backtrace 0.3.76, cfg-if 1.0.4, git2 0.22.0, libgit2-sys 0.19.0+2.0.0, libssh2-sys 0.3.4, openssl-probe 0.1.6, openssl-probe 0.2.2, openssl-src 300.6.1+3.6.3, openssl-sys 0.9.118, rustc-demangle 0.1.26, scoped-tls 1.0.1, socket2 0.6.5, wait-timeout 0.2.1
 File: LICENSE-MIT
 ==============================================================================
 
@@ -8875,7 +8879,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: libgit2-sys 0.18.9+1.9.8
+Used by: libgit2-sys 0.19.0+2.0.0
 File: libgit2/deps/pcre2/LICENCE.md
 ==============================================================================
 
@@ -8985,63 +8989,7 @@ includes package A, the condition is not imposed on package B unless it uses
 PCRE2 independently.
 
 ==============================================================================
-Used by: libgit2-sys 0.18.9+1.9.8, libz-sys 1.1.33
-File: libgit2/deps/zlib/LICENSE
-==============================================================================
-
-Copyright notice:
-
- (C) 1995-2026 Jean-loup Gailly and Mark Adler
-
-  This software is provided 'as-is', without any express or implied
-  warranty.  In no event will the authors be held liable for any damages
-  arising from the use of this software.
-
-  Permission is granted to anyone to use this software for any purpose,
-  including commercial applications, and to alter it and redistribute it
-  freely, subject to the following restrictions:
-
-  1. The origin of this software must not be misrepresented; you must not
-     claim that you wrote the original software. If you use this software
-     in a product, an acknowledgment in the product documentation would be
-     appreciated but is not required.
-  2. Altered source versions must be plainly marked as such, and must not be
-     misrepresented as being the original software.
-  3. This notice may not be removed or altered from any source distribution.
-
-  Jean-loup Gailly        Mark Adler
-  jloup@gzip.org          madler@alumni.caltech.edu
-
-==============================================================================
-Used by: libgit2-sys 0.18.9+1.9.8
-File: libgit2/deps/llhttp/LICENSE-MIT
-==============================================================================
-
-This software is licensed under the MIT License.
-
-Copyright Fedor Indutny, 2018.
-
-Permission is hereby granted, free of charge, to any person obtaining a
-copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to permit
-persons to whom the Software is furnished to do so, subject to the
-following conditions:
-
-The above copyright notice and this permission notice shall be included
-in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
-NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
-OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
-USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-==============================================================================
-Used by: libgit2-sys 0.18.9+1.9.8
+Used by: libgit2-sys 0.19.0+2.0.0
 File: libgit2/COPYING
 ==============================================================================
 
@@ -10118,138 +10066,19 @@ SOFTWARE.
 
 ----------------------------------------------------------------------
 
-The bundled wildmatch code is licensed under the BSD license:
-
-Copyright Rich Salz.
-All rights reserved.
-
-Redistribution and use in any form are permitted provided that the
-following restrictions are are met:
-
-1.  Source distributions must retain this entire copyright notice
-    and comment.
-2.  Binary distributions must include the acknowledgement ``This
-    product includes software developed by Rich Salz'' in the
-    documentation or other materials provided with the
-    distribution.  This must not be represented as an endorsement
-   or promotion without specific prior written permission.
-3.  The origin of this software must not be misrepresented, either
-    by explicit claim or by omission.  Credits must appear in the
-    source and documentation.
-4.  Altered versions must be plainly marked as such in the source
-    and documentation and must not be misrepresented as being the
-    original software.
-
-THIS SOFTWARE IS PROVIDED ``AS IS'' AND WITHOUT ANY EXPRESS OR IMPLIED
-WARRANTIES, INCLUDING, WITHOUT LIMITATION, THE IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.
+The bundled wildmatch code was originally written by Rich $alz and is
+available in the public domain.
 
 ----------------------------------------------------------------------
 
 Portions of the OpenSSL headers are included under the OpenSSL license:
 
-Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
-All rights reserved.
+Copyright 1995-2021 The OpenSSL Project Authors. All Rights Reserved.
 
-This package is an SSL implementation written
-by Eric Young (eay@cryptsoft.com).
-The implementation was written so as to conform with Netscapes SSL.
-
-This library is free for commercial and non-commercial use as long as
-the following conditions are aheared to.  The following conditions
-apply to all code found in this distribution, be it the RC4, RSA,
-lhash, DES, etc., code; not just the SSL code.  The SSL documentation
-included with this distribution is covered by the same copyright terms
-except that the holder is Tim Hudson (tjh@cryptsoft.com).
-
-Copyright remains Eric Young's, and as such any Copyright notices in
-the code are not to be removed.
-If this package is used in a product, Eric Young should be given attribution
-as the author of the parts of the library used.
-This can be in the form of a textual message at program startup or
-in documentation (online or textual) provided with the package.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-1. Redistributions of source code must retain the copyright
-   notice, this list of conditions and the following disclaimer.
-2. Redistributions in binary form must reproduce the above copyright
-   notice, this list of conditions and the following disclaimer in the
-   documentation and/or other materials provided with the distribution.
-3. All advertising materials mentioning features or use of this software
-   must display the following acknowledgement:
-   "This product includes cryptographic software written by
-    Eric Young (eay@cryptsoft.com)"
-   The word 'cryptographic' can be left out if the rouines from the library
-   being used are not cryptographic related :-).
-4. If you include any Windows specific code (or a derivative thereof) from
-   the apps directory (application code) you must include an acknowledgement:
-   "This product includes software written by Tim Hudson (tjh@cryptsoft.com)"
-
-THIS SOFTWARE IS PROVIDED BY ERIC YOUNG ``AS IS'' AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
-OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
-HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
-OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
-SUCH DAMAGE.
-
-The licence and distribution terms for any publically available version or
-derivative of this code cannot be changed.  i.e. this code cannot simply be
-copied and put under another distribution licence
-[including the GNU Public Licence.]
-
-====================================================================
-Copyright (c) 1998-2007 The OpenSSL Project.  All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-1. Redistributions of source code must retain the above copyright
-   notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright
-   notice, this list of conditions and the following disclaimer in
-   the documentation and/or other materials provided with the
-   distribution.
-
-3. All advertising materials mentioning features or use of this
-   software must display the following acknowledgment:
-   "This product includes software developed by the OpenSSL Project
-   for use in the OpenSSL Toolkit. (http://www.openssl.org/)"
-
-4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
-   endorse or promote products derived from this software without
-   prior written permission. For written permission, please contact
-   openssl-core@openssl.org.
-
-5. Products derived from this software may not be called "OpenSSL"
-   nor may "OpenSSL" appear in their names without prior written
-   permission of the OpenSSL Project.
-
-6. Redistributions of any form whatsoever must retain the following
-   acknowledgment:
-   "This product includes software developed by the OpenSSL Project
-   for use in the OpenSSL Toolkit (http://www.openssl.org/)"
-
-THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
-EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
-PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
-ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
-NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
-HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
-STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
-OF THE POSSIBILITY OF SUCH DAMAGE.
+Licensed under the Apache License 2.0 (the "License").  You may not use
+this file except in compliance with the License.  You can obtain a copy
+in the file LICENSE in the source distribution or at
+https://www.openssl.org/source/license.html
 
 ----------------------------------------------------------------------
 
@@ -10506,6 +10335,99 @@ documentation and/or software.
 ----------------------------------------------------------------------
 
 The bundled llhttp dependency is licensed under the MIT license:
+
+Copyright Fedor Indutny, 2018.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+Used by: libgit2-sys 0.19.0+2.0.0
+File: libgit2/deps/reftable/LICENSE
+==============================================================================
+
+BSD License
+
+Copyright (c) 2020, Google LLC
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+* Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+* Neither the name of Google LLC nor the names of its contributors may
+be used to endorse or promote products derived from this software
+without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+Used by: libgit2-sys 0.19.0+2.0.0, libz-sys 1.1.33
+File: libgit2/deps/zlib/LICENSE
+==============================================================================
+
+Copyright notice:
+
+ (C) 1995-2026 Jean-loup Gailly and Mark Adler
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Jean-loup Gailly        Mark Adler
+  jloup@gzip.org          madler@alumni.caltech.edu
+
+==============================================================================
+Used by: libgit2-sys 0.19.0+2.0.0
+File: libgit2/deps/llhttp/LICENSE-MIT
+==============================================================================
+
+This software is licensed under the MIT License.
 
 Copyright Fedor Indutny, 2018.
 

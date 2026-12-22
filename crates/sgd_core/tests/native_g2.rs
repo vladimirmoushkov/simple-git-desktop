@@ -5,7 +5,7 @@
 //!
 //! One test per finding (the review's numbers in the names' comments): each was written so that it fails on the code
 //! the review looked at (`06599d1`) and passes on the fix.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -114,7 +114,12 @@ fn a_server_that_asks_for_negotiate_gets_no_windows_account_before_it_is_approve
     assert!(git.approve_windows_sign_in(&format!("http://127.0.0.1:{}", server.port)));
     let _ = no_launch(|| git.fetch(&location, &Cancel::new(), None));
     let seen = requests(&server);
-    assert!(negotiate(&seen) >= 2, "the approved host was not offered the Windows account: {seen:?}");
+    if cfg!(windows) {
+        assert!(negotiate(&seen) >= 2, "the approved host was not offered the Windows account: {seen:?}");
+    } else {
+        // libgit2 is built without Kerberos and NTLM here: there is no account to offer
+        assert_eq!(negotiate(&seen), 0, "{seen:?}");
+    }
 }
 
 // ---- 2: a redirect stays on the server the person chose --------------------------------------------------------------

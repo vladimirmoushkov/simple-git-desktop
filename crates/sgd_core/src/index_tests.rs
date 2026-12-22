@@ -5,11 +5,26 @@
 pub(crate) mod common;
 
 use crate::index::{read_index, read_index_header};
+use crate::object_id::Format;
 use common::{Sandbox, run};
 
 fn entries_match_ls_files(version: u32) {
-    let sandbox = Sandbox::new(&format!("entries_match_ls_files_{version}"));
-    let repo = sandbox.init("repo");
+    entries_match_ls_files_in(version, Format::Sha1);
+    entries_match_ls_files_in(version, Format::Sha256);
+}
+
+fn entries_match_ls_files_in(version: u32, ids: Format) {
+    let sandbox = Sandbox::new(&format!("entries_match_ls_files_{version}_{ids:?}"));
+    let repo = match ids {
+        Format::Sha1 => sandbox.init("repo"),
+        Format::Sha256 => {
+            let repo = sandbox.path(&["repo"]);
+            std::fs::create_dir_all(&repo).unwrap();
+            run(&repo, &["init", "--quiet", "--initial-branch=main", "--object-format=sha256"]);
+            run(&repo, &["config", "core.autocrlf", "false"]);
+            repo
+        }
+    };
     for index in 0..300 {
         sandbox.write(&repo, &format!("dir{}/sub {}/file-{index:04}.txt", index % 7, index % 3), &format!("{index}\n"));
     }
@@ -25,7 +40,7 @@ fn entries_match_ls_files(version: u32) {
     run(&repo, &["update-index", "--index-version", &version.to_string()]);
 
     let path = repo.join(".git").join("index");
-    let parsed = read_index(&path).expect("the index parses");
+    let parsed = read_index(&path, ids).expect("the index parses");
     assert_eq!(parsed.version, version);
     let expected: Vec<String> =
         run(&repo, &["ls-files", "--stage", "-z"]).split('\0').filter(|e| !e.is_empty()).map(String::from).collect();
@@ -33,11 +48,13 @@ fn entries_match_ls_files(version: u32) {
         .entries
         .iter()
         .map(|entry| {
-            let id: String = entry.id.iter().map(|byte| format!("{byte:02x}")).collect();
+            let id = parsed.oid(entry).unwrap();
             format!("{:o} {id} {}\t{}", entry.mode, entry.stage, entry.path)
         })
         .collect();
     assert_eq!(expected, actual);
+    let other = if ids == Format::Sha1 { Format::Sha256 } else { Format::Sha1 };
+    assert!(read_index(&path, other).is_none(), "an index is not read with the ids of the other format");
     if version >= 3 {
         assert!(parsed.entries.iter().find(|e| e.path == "intent.txt").unwrap().intent_to_add);
         assert!(parsed.entries.iter().find(|e| e.path == "dir1/sub 1/file-0001.txt").unwrap().skip_worktree);
@@ -79,7 +96,7 @@ fn conflict_stages_are_reported_and_have_no_stage_zero_entry() {
     let merge =
         common::command().current_dir(&repo).args(["merge", "--quiet", "other"]).env("LC_ALL", "C").output().unwrap();
     assert!(!merge.status.success(), "the merge conflicts");
-    let parsed = read_index(&repo.join(".git").join("index")).unwrap();
+    let parsed = read_index(&repo.join(".git").join("index"), Format::Sha1).unwrap();
     let stages: Vec<u8> = parsed.entries.iter().filter(|e| e.path == "c.txt").map(|e| e.stage).collect();
     assert_eq!(stages, [1, 2, 3]);
     assert!(parsed.find("c.txt").is_none());

@@ -6,6 +6,7 @@ use super::g2fix3_writer::{can_make_links, commit_all, disk_ignores_case, stage_
 use super::support::*;
 use sgd_core::Cancel;
 use sgd_core::native_write::{path_rules, switch_branch};
+#[cfg(windows)]
 use std::path::Path;
 
 /// A branch `name` on top of `main` with one more entry, `link`, a symbolic link to `target`: the tree is written raw,

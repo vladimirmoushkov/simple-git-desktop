@@ -6,10 +6,13 @@
 //! `http.sslCAInfo` and `http.sslCAPath` on Windows and macOS (WinHTTP and SecureTransport read the system store only),
 //! `core.sshCommand` and `GIT_SSH_COMMAND` (they name a program this engine never starts), custom remote helpers
 //! (`ext::`, `name::address`), and a push to a local repository that has a working tree, hooks or `receive.*`
-//! settings (libgit2's local push runs none of them).
+//! settings (libgit2's local push runs none of them). The proxy is in `proxy`.
+
+pub(crate) mod proxy;
 
 use crate::Git;
 use crate::network_error::refused;
+use crate::other_repository::NotOpened;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::Config;
@@ -18,8 +21,8 @@ use std::path::{Path, PathBuf};
 /// What the settings of a remote ask for that the engine can honour.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RemoteSettings {
-    /// `remote.<name>.proxy`: None is unset (the system's and `http.proxy` apply), Some("") turns the proxy off.
-    pub remote_proxy: Option<String>,
+    /// The proxy, once `Link::choose_proxy` found it.
+    pub proxy: Option<proxy::ProxyChoice>,
     /// `http.extraHeader` lines, in order.
     pub extra_headers: Vec<String>,
 }
@@ -80,24 +83,6 @@ fn needs_a_value(name: &str) -> bool {
     false
 }
 
-/// `http.proxy` (or `http.<url>.proxy`) without a value, for an http(s) address: Git stops with `missing value`; it does
-/// not read the setting for any other kind of address.
-fn check_http_proxy_present(config: &Config) -> Result<()> {
-    let Ok(mut entries) = config.entries(Some("^http\\.")) else { return Ok(()) };
-    while let Some(Ok(entry)) = entries.next() {
-        let Ok(name) = entry.name() else { continue };
-        if !entry.has_value() && name.to_ascii_lowercase().ends_with(".proxy") {
-            return Err(refused(
-                name.to_string(),
-                format!(
-                    "fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Refuses, naming the setting, a text setting of the repository's configuration that has no value. libgit2 reads some
 /// of them without looking (and the engine would otherwise act on half a configuration).
 pub(crate) fn check_values_present(config: &Config) -> Result<()> {
@@ -117,22 +102,6 @@ pub(crate) fn check_values_present(config: &Config) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// What an operation does with the proxy: the settings of `http.proxy` and the environment, none at all, or an address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ProxyChoice {
-    Auto,
-    Off,
-    Url(String),
-}
-
-pub(crate) fn proxy_choice(remote_proxy: Option<&str>) -> ProxyChoice {
-    match remote_proxy {
-        None => ProxyChoice::Auto,
-        Some(value) if value.trim().is_empty() => ProxyChoice::Off,
-        Some(value) => ProxyChoice::Url(value.trim().to_string()),
-    }
 }
 
 /// The scheme name `protocol.<name>.allow` is about: the address's scheme, `file` for a path.
@@ -292,7 +261,6 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
     }
     let mut settings = RemoteSettings::default();
     if is_http(url) {
-        check_http_proxy_present(config)?;
         if http_values(config, url, "sslVerify").last().is_some_and(|value| is_false(value)) {
             return Err(refused(
                 "http.sslVerify",
@@ -436,8 +404,11 @@ const SERVER_HOOKS: [&str; 8] = [
 /// setting is read. Plain bare repositories are fine; anything that would have changed the outcome is refused.
 pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
     let name = path.display();
-    let target = git2::Repository::open(path).map_err(|error| {
-        crate::process::git_error(format!("The repository {name} could not be opened: {}.", error.message()), 128)
+    let target = crate::other_repository::open(path).map_err(|error| match error {
+        NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
+        NotOpened::Git(error) => {
+            crate::process::git_error(format!("The repository {name} could not be opened: {}.", error.message()), 128)
+        }
     })?;
     if !target.is_bare() {
         return Err(refused(
@@ -577,16 +548,6 @@ mod tests {
             Some("push.recurseSubmodules")
         );
         assert_eq!(refused_by("[push]\n\trecurseSubmodules = no\n", true, false), None);
-    }
-
-    #[test]
-    fn the_proxy_of_a_remote_decides_between_automatic_none_and_an_address() {
-        assert_eq!(proxy_choice(None), ProxyChoice::Auto);
-        assert_eq!(proxy_choice(Some("")), ProxyChoice::Off);
-        assert_eq!(
-            proxy_choice(Some(" http://proxy.example.com:8080 ")),
-            ProxyChoice::Url("http://proxy.example.com:8080".into())
-        );
     }
 
     #[test]

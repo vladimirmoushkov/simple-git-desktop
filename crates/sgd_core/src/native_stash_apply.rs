@@ -354,6 +354,11 @@ pub(crate) fn apply(
         .filter_map(|change| txn.index.get_path(Path::new(&change.path), 0).map(|entry| (change.path.clone(), entry)))
         .collect();
     step("stash-apply:files")?;
+    // the racily clean entries are compared with their files before the move, by the attributes the files were written
+    // with: Git refreshes the index first and takes an entry found clean there as up to date
+    if let Err(error) = native_write::staging::smudge_racy_entries(&mut txn, git, OP) {
+        return Err(nothing_changed(format!("the index could not be compared with the files ({})", error.message())));
+    }
     let applied = match worktree_writer::apply(token, &mut txn.index) {
         Ok(applied) => applied,
         Err(stopped) => {
@@ -396,6 +401,8 @@ pub(crate) fn apply(
             )
         })?;
     }
+    // the files the write made are up to date, as Git marks them (a converted one keeps its size)
+    txn.mark_fresh(applied.written.iter().cloned());
     // the index: the files the stash only changes stay as they were, the files it adds are staged, and the staged
     // state comes back where it could
     let restored_paths: BTreeSet<&String> = restored.keys().collect();
@@ -452,7 +459,7 @@ pub(crate) fn apply(
     let dropped = if drop {
         match git
             .open(&workdir)
-            .and_then(|current| crate::native_stash::drop_entry(git, &current, stash.index, &stash.id))
+            .and_then(|current| crate::ref_store::stash_log::drop_entry(git, &current, stash.index, &stash.id))
         {
             Ok(dropped) => dropped,
             Err(error) => {

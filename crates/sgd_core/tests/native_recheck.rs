@@ -6,7 +6,7 @@
 //! owner's credentials, SSH setup or certificate store.
 //!
 //! Each test was written to fail on the code the recheck looked at (`2bd99b4`) and to pass on the fix.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -190,8 +190,11 @@ fn a_header_is_not_sent_to_a_server_with_another_certificate_than_the_accepted_o
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
     assert!(certificate_changed(&error).is_some(), "not a certificate-changed error: {error:#}");
     let seen = requests(&server);
+    // WinHTTP shows the engine a certificate only after a first attempt, so nothing is sent on connection 0 either. The
+    // other clients do: that is the server the person trusted. Every later connection shows the other certificate.
+    let trusted = |line: &str| !cfg!(windows) && line.starts_with("REQ 0 ") && line.contains(" auth=none");
     assert!(
-        seen.iter().all(|line| !line.contains("secret=yes") && line.ends_with("auth=none")),
+        seen.iter().all(|line| trusted(line) || (!line.contains("secret=yes") && line.ends_with("auth=none"))),
         "something was sent to a server with another certificate: {seen:?}"
     );
     assert!(
@@ -214,7 +217,7 @@ fn a_timeout_after_the_pack_was_sent_says_the_push_may_have_reached_the_server()
     let seed = scratch.work("seed-timeout");
     run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
     // the server holds the answer back: its hook runs after the pack arrived and before the report is sent
-    std::fs::write(bare.join("hooks").join("pre-receive"), "#!/bin/sh\nsleep 12\nexit 0\n").unwrap();
+    harness::write_hook(&bare, "pre-receive", "#!/bin/sh\nsleep 12\nexit 0\n");
     let git = engine();
     let target = scratch.path("clone");
     let address = format!("http://127.0.0.1:{}/recheck-push-timeout.git", servers.http.port);
@@ -263,5 +266,7 @@ fn no_negotiate_message_leaves_before_the_server_is_approved_and_the_approval_na
     // the server's own origin: the account is offered now
     assert!(git.approve_windows_sign_in(&origin));
     let _ = no_launch(|| git.fetch(&location, &Cancel::new(), None));
-    assert!(requests(&server).iter().any(|line| line.ends_with("auth=Negotiate")), "{:?}", requests(&server));
+    // (libgit2 is built without Kerberos and NTLM outside Windows, so there is no account to offer there)
+    let offered = requests(&server).iter().any(|line| line.ends_with("auth=Negotiate"));
+    assert_eq!(offered, cfg!(windows), "{:?}", requests(&server));
 }

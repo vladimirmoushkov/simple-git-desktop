@@ -27,7 +27,7 @@ impl Git {
 
         let mut commits: Option<Vec<Commit>> = None;
         if options.history != ReadRoute::Command
-            && tip.len() == 40
+            && is_object_id(&tip)
             && let Some(page) = native::try_read_history(self, location, &tip, skip, wanted, None)
         {
             commits = Some(page);
@@ -117,7 +117,7 @@ impl Git {
             None => None,
         };
         let options = self.read_options();
-        if options.commit_files != ReadRoute::Command && commit.len() == 40 {
+        if options.commit_files != ReadRoute::Command && is_object_id(&commit) {
             match native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
                 Ok(Some(files)) => {
                     self.used("commit_files", true);

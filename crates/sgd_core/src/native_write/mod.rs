@@ -29,7 +29,6 @@ pub mod commit;
 pub mod config;
 pub mod config_text;
 pub mod guards;
-pub mod head;
 pub mod hooks;
 pub mod identity;
 pub mod index_txn;
@@ -44,12 +43,12 @@ pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
 pub mod refresh;
-pub mod refs;
 pub mod rewrite;
 pub mod staging;
 pub mod worktree_guard;
 pub mod worktree_writer;
 
+pub use crate::ref_store::{head, refs};
 pub use branches::{
     BranchDeleted, InterruptedRename, create_branch, delete_branch, finish_interrupted_rename, interrupted_rename,
     rename_branch, switch_branch, switch_branch_with_notices, switch_branch_with_progress,
@@ -58,12 +57,13 @@ pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
 pub use init::{init, init_with_step};
-pub use integrate::merge_branch;
+pub use integrate::{merge_branch, merge_branch_with_notices};
 pub use path_removal::{Removal, remove_untracked, remove_untracked_in};
 pub use rewrite::{squash_commits, undo_commit};
 
 use crate::Git;
 use crate::model::RepositoryLocation;
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Repository;
@@ -198,6 +198,11 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
         return Err(unsupported_error(operation.to_string(), decline.reason().to_string()));
     }
     Ok(repo)
+}
+
+/// The format of a repository's object ids; one that is not known here ends the write before it starts.
+pub(crate) fn format_of(repo: &Repository) -> Result<Format> {
+    Format::of(repo).map_err(|e| fatal(&e))
 }
 
 /// A git2 error as Git would word a failed command (exit 128), or the refusal of a tree with two entries of one name in

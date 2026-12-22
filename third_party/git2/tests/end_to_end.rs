@@ -1,4 +1,7 @@
 //! Tests for some end-to-end logic about certain operations
+
+#![allow(unused_variables)]
+
 use git2::{
     Error, ReferenceType, Repository, RepositoryInitOptions, StashFlags, Status, StatusOptions,
 };
@@ -21,7 +24,7 @@ fn non_utf8_branch() {
     let path = td.path();
     {
         let mut opts = RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").expect("valid initial head");
         let repo = Repository::init_opts(path, &opts).unwrap();
 
         let mut config = repo.config().unwrap();
@@ -137,6 +140,24 @@ fn non_utf8_branch() {
     );
     assert_eq!(Some(Ok("refs/heads/main")), names.next());
     assert_eq!(None, names.next());
+
+    // Also try examining the reference name via Branch::name()
+    let mut branches = repo.branches(None).expect("Should have branches");
+    let branch1 = branches.next().expect("Has a branch").expect("No error").0;
+    assert_eq!(
+        Err(Error::from_str(
+            "invalid utf-8 sequence of 1 bytes from index 1"
+        )),
+        branch1.name()
+    );
+
+    let branch2 = branches
+        .next()
+        .expect("Has another branch")
+        .expect("No error")
+        .0;
+    assert_eq!(Ok("main"), branch2.name());
+    assert!(branches.next().is_none());
 }
 
 #[test]
@@ -146,10 +167,12 @@ fn stash_length() {
     let path = td.path();
 
     let mut opts = RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").expect("valid initial head");
     let mut repo = Repository::init_opts(path, &opts).unwrap();
 
-    let initial_reflog = repo.reflog("refs/stash").expect("Should work");
+    // Read snapshots through a separate handle so they can span mutable stash operations.
+    let reader = Repository::open(path).unwrap();
+    let initial_reflog = reader.reflog("refs/stash").expect("Should work");
     assert_eq!(0, initial_reflog.len());
 
     let mut config = repo.config().unwrap();
@@ -173,7 +196,7 @@ fn stash_length() {
     // Existing reflog references are not updated
     assert_eq!(0, initial_reflog.len());
 
-    let after_stash1 = repo.reflog("refs/stash").expect("Should work");
+    let after_stash1 = reader.reflog("refs/stash").expect("Should work");
     assert_eq!(1, after_stash1.len());
 
     fs::write(path.join("README.md2"), "README content").unwrap();
@@ -183,7 +206,7 @@ fn stash_length() {
     assert_eq!(0, initial_reflog.len());
     assert_eq!(1, after_stash1.len());
 
-    let after_stash2 = repo.reflog("refs/stash").expect("Should work");
+    let after_stash2 = reader.reflog("refs/stash").expect("Should work");
     assert_eq!(2, after_stash2.len());
 
     repo.stash_drop(1).expect("Should succeed");
@@ -191,7 +214,7 @@ fn stash_length() {
     assert_eq!(0, initial_reflog.len());
     assert_eq!(1, after_stash1.len());
     assert_eq!(2, after_stash2.len());
-    let after_drop1 = repo.reflog("refs/stash").expect("Should work");
+    let after_drop1 = reader.reflog("refs/stash").expect("Should work");
     assert_eq!(1, after_drop1.len());
 
     repo.stash_drop(0).expect("Should succeed");
@@ -200,7 +223,7 @@ fn stash_length() {
     assert_eq!(1, after_stash1.len());
     assert_eq!(2, after_stash2.len());
     assert_eq!(1, after_drop1.len());
-    let after_drop2 = repo.reflog("refs/stash").expect("Should work");
+    let after_drop2 = reader.reflog("refs/stash").expect("Should work");
     assert_eq!(0, after_drop2.len());
 }
 
@@ -214,7 +237,7 @@ fn branch_name_on_init() {
         let path = td.path();
 
         let mut opts = RepositoryInitOptions::new();
-        opts.initial_head("main");
+        opts.initial_head("main").expect("valid initial head");
         let repo = Repository::init_opts(path, &opts).unwrap();
 
         let head_ref = repo.find_reference("HEAD").unwrap();
@@ -230,7 +253,8 @@ fn branch_name_on_init() {
         let path = td.path();
 
         let mut opts = RepositoryInitOptions::new();
-        opts.initial_head("somerandombranchnamehere");
+        opts.initial_head("somerandombranchnamehere")
+            .expect("valid initial head");
         let repo = Repository::init_opts(path, &opts).unwrap();
 
         let head_ref = repo.find_reference("HEAD").unwrap();
@@ -248,7 +272,7 @@ fn repo_status() {
     let path = td.path();
 
     let mut opts = RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").expect("valid initial head");
     let repo = Repository::init_opts(path, &opts).unwrap();
 
     let mut config = repo.config().unwrap();
@@ -269,17 +293,17 @@ fn repo_status() {
     fs::write(path.join(".gitignore"), "ignored-*").unwrap();
 
     let mut index = repo.index().unwrap();
-    index.add_path(&Path::new("BothModified")).unwrap();
-    index.add_path(&Path::new("IndexModified")).unwrap();
-    index.add_path(&Path::new("IndexDeleted")).unwrap();
-    index.add_path(&Path::new("IndexRenamed")).unwrap();
-    index.add_path(&Path::new("IndexTypechange")).unwrap();
-    index.add_path(&Path::new("Unchanged")).unwrap();
-    index.add_path(&Path::new("WorktreeDeleted")).unwrap();
-    index.add_path(&Path::new("WorktreeModified")).unwrap();
-    index.add_path(&Path::new("WorktreeRenamed")).unwrap();
-    index.add_path(&Path::new("WorktreeTypechange")).unwrap();
-    index.add_path(&Path::new(".gitignore")).unwrap();
+    index.add_path(Path::new("BothModified")).unwrap();
+    index.add_path(Path::new("IndexModified")).unwrap();
+    index.add_path(Path::new("IndexDeleted")).unwrap();
+    index.add_path(Path::new("IndexRenamed")).unwrap();
+    index.add_path(Path::new("IndexTypechange")).unwrap();
+    index.add_path(Path::new("Unchanged")).unwrap();
+    index.add_path(Path::new("WorktreeDeleted")).unwrap();
+    index.add_path(Path::new("WorktreeModified")).unwrap();
+    index.add_path(Path::new("WorktreeRenamed")).unwrap();
+    index.add_path(Path::new("WorktreeTypechange")).unwrap();
+    index.add_path(Path::new(".gitignore")).unwrap();
 
     let id = index.write_tree().unwrap();
 
@@ -306,13 +330,13 @@ fn repo_status() {
 
     fs::rename(path.join("IndexRenamed"), path.join("IndexRenamed-new")).unwrap();
 
-    index.add_path(&Path::new("BothModified")).unwrap();
-    index.remove_path(&Path::new("IndexDeleted")).unwrap();
-    index.add_path(&Path::new("IndexModified")).unwrap();
-    index.add_path(&Path::new("IndexNew")).unwrap();
-    index.remove_path(&Path::new("IndexRenamed")).unwrap();
-    index.add_path(&Path::new("IndexRenamed-new")).unwrap();
-    index.add_path(&Path::new("IndexTypechange")).unwrap();
+    index.add_path(Path::new("BothModified")).unwrap();
+    index.remove_path(Path::new("IndexDeleted")).unwrap();
+    index.add_path(Path::new("IndexModified")).unwrap();
+    index.add_path(Path::new("IndexNew")).unwrap();
+    index.remove_path(Path::new("IndexRenamed")).unwrap();
+    index.add_path(Path::new("IndexRenamed-new")).unwrap();
+    index.add_path(Path::new("IndexTypechange")).unwrap();
 
     // And between index and worktree
     fs::write(path.join("ignored-random"), "ignored-random").unwrap();
@@ -391,7 +415,7 @@ fn repo_status_clean() {
     let path = td.path();
 
     let mut opts = RepositoryInitOptions::new();
-    opts.initial_head("main");
+    opts.initial_head("main").expect("valid initial head");
     let repo = Repository::init_opts(path, &opts).unwrap();
 
     let mut config = repo.config().unwrap();
@@ -402,7 +426,7 @@ fn repo_status_clean() {
     fs::write(path.join("MyFile"), "content").unwrap();
 
     let mut index = repo.index().unwrap();
-    index.add_path(&Path::new("MyFile")).unwrap();
+    index.add_path(Path::new("MyFile")).unwrap();
 
     let id = index.write_tree().unwrap();
 
@@ -435,7 +459,7 @@ fn repo_status_clean() {
     }
 
     // Add it to the index
-    index.add_path(&Path::new("OtherFile")).unwrap();
+    index.add_path(Path::new("OtherFile")).unwrap();
 
     // Still dirty
     {
@@ -459,7 +483,7 @@ fn repo_status_clean() {
     }
 
     // After removing from the index, it should be clean again
-    index.remove_path(&Path::new("OtherFile")).unwrap();
+    index.remove_path(Path::new("OtherFile")).unwrap();
 
     {
         let status = repo.statuses(Some(&mut opts)).unwrap();

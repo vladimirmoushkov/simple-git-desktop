@@ -28,7 +28,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::process::Command;
+use std::process::Stdio;
 use support::*;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -638,7 +640,7 @@ fn init_embedded(dir: &Path, at: &str) -> bool {
     }
     let made = (|| -> Result<(), git2::Error> {
         let mut options = git2::RepositoryInitOptions::new();
-        options.initial_head("main");
+        options.initial_head("main")?;
         let repo = git2::Repository::init_opts(&target, &options)?;
         std::fs::write(target.join("inner.txt"), format!("inner of {at}\n"))
             .map_err(|e| git2::Error::from_str(&e.to_string()))?;

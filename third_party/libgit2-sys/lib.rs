@@ -1,4 +1,4 @@
-#![doc(html_root_url = "https://docs.rs/libgit2-sys/0.18")]
+#![doc(html_root_url = "https://docs.rs/libgit2-sys/0.19")]
 #![allow(non_camel_case_types, unused_extern_crates)]
 
 // This is required to link libz when libssh2-sys is not included.
@@ -9,25 +9,11 @@ use libc::{c_char, c_int, c_uchar, c_uint, c_ushort, c_void, size_t};
 use libssh2_sys as libssh2;
 use std::ffi::CStr;
 
-#[cfg(not(feature = "unstable-sha256"))]
-#[deprecated(note = "use `GIT_OID_SHA1_SIZE` instead")]
-pub const GIT_OID_RAWSZ: usize = GIT_OID_SHA1_SIZE;
-#[cfg(not(feature = "unstable-sha256"))]
-#[deprecated(note = "use `GIT_OID_SHA1_HEXSIZE` instead")]
-pub const GIT_OID_HEXSZ: usize = GIT_OID_SHA1_HEXSIZE;
 pub const GIT_OID_SHA1_SIZE: usize = 20;
 pub const GIT_OID_SHA1_HEXSIZE: usize = GIT_OID_SHA1_SIZE * 2;
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_OID_SHA256_SIZE: usize = 32;
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_OID_SHA256_HEXSIZE: usize = GIT_OID_SHA256_SIZE * 2;
-#[cfg(not(feature = "unstable-sha256"))]
-pub const GIT_OID_MAX_SIZE: usize = GIT_OID_SHA1_SIZE;
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_OID_MAX_SIZE: usize = GIT_OID_SHA256_SIZE;
-#[cfg(not(feature = "unstable-sha256"))]
-pub const GIT_OID_MAX_HEXSIZE: usize = GIT_OID_SHA1_HEXSIZE;
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_OID_MAX_HEXSIZE: usize = GIT_OID_SHA256_HEXSIZE;
 
 pub const GIT_CLONE_OPTIONS_VERSION: c_uint = 1;
@@ -137,6 +123,13 @@ pub struct git_config_backend {
     pub free: Option<extern "C" fn(*mut git_config_backend)>,
 }
 
+#[repr(C)]
+pub struct git_config_backend_memory_options {
+    pub version: c_uint,
+    pub backend_type: *const c_char,
+    pub origin_path: *const c_char,
+}
+
 pub const GIT_CONFIG_BACKEND_VERSION: c_uint = 1;
 
 pub enum git_index {}
@@ -166,7 +159,9 @@ pub enum git_treebuilder {}
 pub enum git_push {}
 pub enum git_note {}
 pub enum git_note_iterator {}
-pub enum git_status_list {}
+pub enum git_status {}
+#[deprecated(since = "0.19.0", note = "use `git_status`")]
+pub type git_status_list = git_status;
 pub enum git_pathspec {}
 pub enum git_pathspec_match_list {}
 pub enum git_diff {}
@@ -184,7 +179,6 @@ pub struct git_odb_stream {
     pub backend: *mut git_odb_backend,
     pub mode: c_uint,
     pub hash_ctx: *mut c_void,
-    #[cfg(feature = "unstable-sha256")]
     pub oid_type: git_oid_t,
     pub declared_size: git_object_size_t,
     pub received_bytes: git_object_size_t,
@@ -207,6 +201,7 @@ pub enum git_worktree {}
 pub enum git_transaction {}
 pub enum git_mailmap {}
 pub enum git_indexer {}
+pub enum git_filter_list {}
 
 #[repr(C)]
 pub struct git_revspec {
@@ -224,7 +219,6 @@ pub struct git_error {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct git_oid {
-    #[cfg(feature = "unstable-sha256")]
     pub kind: c_uchar,
     pub id: [u8; GIT_OID_MAX_SIZE],
 }
@@ -273,12 +267,21 @@ pub type git_time_t = i64;
 pub type git_object_size_t = u64;
 
 git_enum! {
-    pub enum git_revparse_mode_t {
-        GIT_REVPARSE_SINGLE = 1 << 0,
-        GIT_REVPARSE_RANGE = 1 << 1,
-        GIT_REVPARSE_MERGE_BASE = 1 << 2,
+    pub enum git_revspec_t {
+        GIT_REVSPEC_SINGLE = 1 << 0,
+        GIT_REVSPEC_RANGE = 1 << 1,
+        GIT_REVSPEC_MERGE_BASE = 1 << 2,
     }
 }
+
+#[deprecated(since = "0.19.0", note = "use `git_revspec_t`")]
+pub type git_revparse_mode_t = git_revspec_t;
+#[deprecated(since = "0.19.0", note = "use `GIT_REVSPEC_SINGLE`")]
+pub const GIT_REVPARSE_SINGLE: git_revspec_t = GIT_REVSPEC_SINGLE;
+#[deprecated(since = "0.19.0", note = "use `GIT_REVSPEC_RANGE`")]
+pub const GIT_REVPARSE_RANGE: git_revspec_t = GIT_REVSPEC_RANGE;
+#[deprecated(since = "0.19.0", note = "use `GIT_REVSPEC_MERGE_BASE`")]
+pub const GIT_REVPARSE_MERGE_BASE: git_revspec_t = GIT_REVSPEC_MERGE_BASE;
 
 git_enum! {
     pub enum git_error_code: c_int {
@@ -356,10 +359,13 @@ git_enum! {
         GIT_ERROR_FILESYSTEM,
         GIT_ERROR_PATCH,
         GIT_ERROR_WORKTREE,
-        GIT_ERROR_SHA1,
+        GIT_ERROR_SHA,
         GIT_ERROR_HTTP,
     }
 }
+
+#[deprecated(since = "0.19.0", note = "use `GIT_ERROR_SHA`")]
+pub const GIT_ERROR_SHA1: git_error_t = GIT_ERROR_SHA;
 
 git_enum! {
     pub enum git_repository_state_t {
@@ -394,9 +400,12 @@ pub struct git_clone_options {
     pub local: git_clone_local_t,
     pub checkout_branch: *const c_char,
     pub repository_cb: git_repository_create_cb,
-    pub repository_cb_payload: *mut c_void,
     pub remote_cb: git_remote_create_cb,
+    #[deprecated(since = "0.19.0", note = "use `payload`")]
+    pub repository_cb_payload: *mut c_void,
+    #[deprecated(since = "0.19.0", note = "use `payload`")]
     pub remote_cb_payload: *mut c_void,
+    pub payload: *mut c_void,
 }
 
 git_enum! {
@@ -418,9 +427,7 @@ pub struct git_checkout_options {
     pub file_open_flags: c_int,
     pub notify_flags: c_uint,
     pub notify_cb: git_checkout_notify_cb,
-    pub notify_payload: *mut c_void,
     pub progress_cb: git_checkout_progress_cb,
-    pub progress_payload: *mut c_void,
     pub paths: git_strarray,
     pub baseline: *mut git_tree,
     pub baseline_index: *mut git_index,
@@ -429,7 +436,13 @@ pub struct git_checkout_options {
     pub our_label: *const c_char,
     pub their_label: *const c_char,
     pub perfdata_cb: git_checkout_perfdata_cb,
+    #[deprecated(since = "0.19.0", note = "use `payload`")]
+    pub notify_payload: *mut c_void,
+    #[deprecated(since = "0.19.0", note = "use `payload`")]
+    pub progress_payload: *mut c_void,
+    #[deprecated(since = "0.19.0", note = "use `payload`")]
     pub perfdata_payload: *mut c_void,
+    pub payload: *mut c_void,
 }
 
 pub type git_checkout_notify_cb = Option<
@@ -443,7 +456,7 @@ pub type git_checkout_notify_cb = Option<
     ) -> c_int,
 >;
 pub type git_checkout_progress_cb =
-    Option<extern "C" fn(*const c_char, size_t, size_t, *mut c_void)>;
+    Option<extern "C" fn(*const c_char, size_t, size_t, *mut c_void) -> c_int>;
 
 pub type git_checkout_perfdata_cb =
     Option<extern "C" fn(*const git_checkout_perfdata, *mut c_void)>;
@@ -470,24 +483,17 @@ pub struct git_indexer_progress {
 pub type git_indexer_progress_cb =
     Option<extern "C" fn(*const git_indexer_progress, *mut c_void) -> c_int>;
 
-#[deprecated(
-    since = "0.10.0",
-    note = "renamed to `git_indexer_progress` to match upstream"
-)]
-pub type git_transfer_progress = git_indexer_progress;
-
 #[repr(C)]
 pub struct git_indexer_options {
     pub version: c_uint,
-    #[cfg(feature = "unstable-sha256")]
     pub mode: c_uint,
-    #[cfg(feature = "unstable-sha256")]
     pub oid_type: git_oid_t,
-    #[cfg(feature = "unstable-sha256")]
     pub odb: *mut git_odb,
     pub progress_cb: git_indexer_progress_cb,
-    pub progress_cb_payload: *mut c_void,
     pub verify: c_uchar,
+    #[deprecated(since = "0.19.0", note = "use `payload`")]
+    pub progress_cb_payload: *mut c_void,
+    pub payload: *mut c_void,
 }
 
 pub type git_remote_ready_cb = Option<extern "C" fn(*mut git_remote, c_int, *mut c_void) -> c_int>;
@@ -503,14 +509,14 @@ git_enum! {
 pub struct git_remote_callbacks {
     pub version: c_uint,
     pub sideband_progress: git_transport_message_cb,
-    pub completion: Option<extern "C" fn(git_remote_completion_type, *mut c_void) -> c_int>,
-    pub credentials: git_cred_acquire_cb,
+    pub completion: Option<extern "C" fn(git_remote_completion_t, *mut c_void) -> c_int>,
+    pub credentials: git_credential_acquire_cb,
     pub certificate_check: git_transport_certificate_check_cb,
     pub transfer_progress: git_indexer_progress_cb,
     pub update_tips:
         Option<extern "C" fn(*const c_char, *const git_oid, *const git_oid, *mut c_void) -> c_int>,
     pub pack_progress: git_packbuilder_progress,
-    pub push_transfer_progress: git_push_transfer_progress,
+    pub push_transfer_progress: git_push_transfer_progress_cb,
     pub push_update_reference: git_push_update_reference_cb,
     pub push_negotiation: git_push_negotiation,
     pub transport: git_transport_cb,
@@ -568,24 +574,38 @@ git_enum! {
 }
 
 git_enum! {
-    pub enum git_remote_completion_type {
+    pub enum git_remote_completion_t {
         GIT_REMOTE_COMPLETION_DOWNLOAD,
         GIT_REMOTE_COMPLETION_INDEXING,
         GIT_REMOTE_COMPLETION_ERROR,
     }
 }
 
+#[deprecated(since = "0.19.0", note = "use `git_remote_completion_t`")]
+pub type git_remote_completion_type = git_remote_completion_t;
+
 pub type git_transport_message_cb =
     Option<extern "C" fn(*const c_char, c_int, *mut c_void) -> c_int>;
-pub type git_cred_acquire_cb = Option<
-    extern "C" fn(*mut *mut git_cred, *const c_char, *const c_char, c_uint, *mut c_void) -> c_int,
+pub type git_credential_acquire_cb = Option<
+    extern "C" fn(
+        *mut *mut git_credential,
+        *const c_char,
+        *const c_char,
+        c_uint,
+        *mut c_void,
+    ) -> c_int,
 >;
+#[deprecated(since = "0.19.0", note = "use `git_credential_acquire_cb`")]
+pub type git_cred_acquire_cb = git_credential_acquire_cb;
+#[deprecated(since = "0.19.0", note = "use `git_indexer_progress_cb`")]
 pub type git_transfer_progress_cb =
     Option<extern "C" fn(*const git_indexer_progress, *mut c_void) -> c_int>;
 pub type git_packbuilder_progress =
     Option<extern "C" fn(git_packbuilder_stage_t, c_uint, c_uint, *mut c_void) -> c_int>;
-pub type git_push_transfer_progress =
+pub type git_push_transfer_progress_cb =
     Option<extern "C" fn(c_uint, c_uint, size_t, *mut c_void) -> c_int>;
+#[deprecated(since = "0.19.0", note = "use `git_push_transfer_progress_cb`")]
+pub type git_push_transfer_progress = git_push_transfer_progress_cb;
 pub type git_transport_certificate_check_cb =
     Option<extern "C" fn(*mut git_cert, c_int, *const c_char, *mut c_void) -> c_int>;
 pub type git_push_negotiation =
@@ -711,40 +731,111 @@ git_enum! {
         GIT_STATUS_INDEX_DELETED = 1 << 2,
         GIT_STATUS_INDEX_RENAMED = 1 << 3,
         GIT_STATUS_INDEX_TYPECHANGE = 1 << 4,
+        GIT_STATUS_INDEX_COPIED = 1 << 5,
 
-        GIT_STATUS_WT_NEW = 1 << 7,
-        GIT_STATUS_WT_MODIFIED = 1 << 8,
-        GIT_STATUS_WT_DELETED = 1 << 9,
-        GIT_STATUS_WT_TYPECHANGE = 1 << 10,
-        GIT_STATUS_WT_RENAMED = 1 << 11,
-        GIT_STATUS_WT_UNREADABLE = 1 << 12,
+        GIT_STATUS_WORKDIR_NEW = 1 << 7,
+        GIT_STATUS_WORKDIR_MODIFIED = 1 << 8,
+        GIT_STATUS_WORKDIR_DELETED = 1 << 9,
+        GIT_STATUS_WORKDIR_TYPECHANGE = 1 << 10,
+        GIT_STATUS_WORKDIR_RENAMED = 1 << 11,
+        GIT_STATUS_WORKDIR_UNREADABLE = 1 << 12,
+        GIT_STATUS_WORKDIR_COPIED = 1 << 13,
 
         GIT_STATUS_IGNORED = 1 << 14,
         GIT_STATUS_CONFLICTED = 1 << 15,
     }
 }
 
-git_enum! {
-    pub enum git_status_opt_t {
-        GIT_STATUS_OPT_INCLUDE_UNTRACKED                = 1 << 0,
-        GIT_STATUS_OPT_INCLUDE_IGNORED                  = 1 << 1,
-        GIT_STATUS_OPT_INCLUDE_UNMODIFIED               = 1 << 2,
-        GIT_STATUS_OPT_EXCLUDE_SUBMODULES               = 1 << 3,
-        GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS           = 1 << 4,
-        GIT_STATUS_OPT_DISABLE_PATHSPEC_MATCH           = 1 << 5,
-        GIT_STATUS_OPT_RECURSE_IGNORED_DIRS             = 1 << 6,
-        GIT_STATUS_OPT_RENAMES_HEAD_TO_INDEX            = 1 << 7,
-        GIT_STATUS_OPT_RENAMES_INDEX_TO_WORKDIR         = 1 << 8,
-        GIT_STATUS_OPT_SORT_CASE_SENSITIVELY            = 1 << 9,
-        GIT_STATUS_OPT_SORT_CASE_INSENSITIVELY          = 1 << 10,
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_WORKDIR_NEW`")]
+pub const GIT_STATUS_WT_NEW: git_status_t = GIT_STATUS_WORKDIR_NEW;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_WORKDIR_MODIFIED`")]
+pub const GIT_STATUS_WT_MODIFIED: git_status_t = GIT_STATUS_WORKDIR_MODIFIED;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_WORKDIR_DELETED`")]
+pub const GIT_STATUS_WT_DELETED: git_status_t = GIT_STATUS_WORKDIR_DELETED;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_WORKDIR_TYPECHANGE`")]
+pub const GIT_STATUS_WT_TYPECHANGE: git_status_t = GIT_STATUS_WORKDIR_TYPECHANGE;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_WORKDIR_RENAMED`")]
+pub const GIT_STATUS_WT_RENAMED: git_status_t = GIT_STATUS_WORKDIR_RENAMED;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_WORKDIR_UNREADABLE`")]
+pub const GIT_STATUS_WT_UNREADABLE: git_status_t = GIT_STATUS_WORKDIR_UNREADABLE;
 
-        GIT_STATUS_OPT_RENAMES_FROM_REWRITES            = 1 << 11,
-        GIT_STATUS_OPT_NO_REFRESH                       = 1 << 12,
-        GIT_STATUS_OPT_UPDATE_INDEX                     = 1 << 13,
-        GIT_STATUS_OPT_INCLUDE_UNREADABLE               = 1 << 14,
-        GIT_STATUS_OPT_INCLUDE_UNREADABLE_AS_UNTRACKED  = 1 << 15,
+git_enum! {
+    pub enum git_status_option_t {
+        GIT_STATUS_DEFAULT = 0,
+        GIT_STATUS_INCLUDE_UNTRACKED = 1 << 0,
+        GIT_STATUS_INCLUDE_IGNORED = 1 << 1,
+        GIT_STATUS_INCLUDE_UNMODIFIED = 1 << 2,
+        GIT_STATUS_EXCLUDE_SUBMODULES = 1 << 3,
+        GIT_STATUS_RECURSE_UNTRACKED_DIRS = 1 << 4,
+        GIT_STATUS_DISABLE_PATHSPEC_MATCH = 1 << 5,
+        GIT_STATUS_RECURSE_IGNORED_DIRS = 1 << 6,
+        GIT_STATUS_SORT_CASE_SENSITIVELY = 1 << 9,
+        GIT_STATUS_SORT_CASE_INSENSITIVELY = 1 << 10,
+        GIT_STATUS_RENAMES_FROM_REWRITES = 1 << 11,
+        GIT_STATUS_NO_RELOAD_INDEX = 1 << 12,
+        GIT_STATUS_INCLUDE_UNREADABLE = 1 << 14,
+        GIT_STATUS_INCLUDE_UNREADABLE_AS_UNTRACKED = 1 << 15,
+        GIT_STATUS_EXCLUDE_UNTRACKED = 1 << 16,
+        GIT_STATUS_FIND_COPIES = 1 << 17,
     }
 }
+
+git_enum! {
+    pub enum git_status_renames_t {
+        GIT_STATUS_RENAMES_DEFAULT = 0,
+        GIT_STATUS_RENAMES_NONE = 1 << 0,
+        GIT_STATUS_RENAMES_HEAD_TO_INDEX = 1 << 7,
+        GIT_STATUS_RENAMES_INDEX_TO_WORKDIR = 1 << 8,
+        GIT_STATUS_RENAMES_ALL = (1 << 7) | (1 << 8),
+    }
+}
+
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_INCLUDE_UNTRACKED`")]
+pub const GIT_STATUS_OPT_INCLUDE_UNTRACKED: git_status_option_t = GIT_STATUS_INCLUDE_UNTRACKED;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_INCLUDE_IGNORED`")]
+pub const GIT_STATUS_OPT_INCLUDE_IGNORED: git_status_option_t = GIT_STATUS_INCLUDE_IGNORED;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_INCLUDE_UNMODIFIED`")]
+pub const GIT_STATUS_OPT_INCLUDE_UNMODIFIED: git_status_option_t = GIT_STATUS_INCLUDE_UNMODIFIED;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_EXCLUDE_SUBMODULES`")]
+pub const GIT_STATUS_OPT_EXCLUDE_SUBMODULES: git_status_option_t = GIT_STATUS_EXCLUDE_SUBMODULES;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_RECURSE_UNTRACKED_DIRS`")]
+pub const GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS: git_status_option_t =
+    GIT_STATUS_RECURSE_UNTRACKED_DIRS;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_DISABLE_PATHSPEC_MATCH`")]
+pub const GIT_STATUS_OPT_DISABLE_PATHSPEC_MATCH: git_status_option_t =
+    GIT_STATUS_DISABLE_PATHSPEC_MATCH;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_RECURSE_IGNORED_DIRS`")]
+pub const GIT_STATUS_OPT_RECURSE_IGNORED_DIRS: git_status_option_t =
+    GIT_STATUS_RECURSE_IGNORED_DIRS;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_RENAMES_HEAD_TO_INDEX`")]
+pub const GIT_STATUS_OPT_RENAMES_HEAD_TO_INDEX: git_status_renames_t =
+    GIT_STATUS_RENAMES_HEAD_TO_INDEX;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_RENAMES_INDEX_TO_WORKDIR`")]
+pub const GIT_STATUS_OPT_RENAMES_INDEX_TO_WORKDIR: git_status_renames_t =
+    GIT_STATUS_RENAMES_INDEX_TO_WORKDIR;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_SORT_CASE_SENSITIVELY`")]
+pub const GIT_STATUS_OPT_SORT_CASE_SENSITIVELY: git_status_option_t =
+    GIT_STATUS_SORT_CASE_SENSITIVELY;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_SORT_CASE_INSENSITIVELY`")]
+pub const GIT_STATUS_OPT_SORT_CASE_INSENSITIVELY: git_status_option_t =
+    GIT_STATUS_SORT_CASE_INSENSITIVELY;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_RENAMES_FROM_REWRITES`")]
+pub const GIT_STATUS_OPT_RENAMES_FROM_REWRITES: git_status_option_t =
+    GIT_STATUS_RENAMES_FROM_REWRITES;
+// libgit2 defines this as the undefined `GIT_STATUS_NO_REFRESH`;
+// `GIT_STATUS_NO_RELOAD_INDEX` has its old value.
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_NO_RELOAD_INDEX`")]
+pub const GIT_STATUS_OPT_NO_REFRESH: git_status_option_t = GIT_STATUS_NO_RELOAD_INDEX;
+#[deprecated(since = "0.19.0", note = "use `git_status_options::update_index`")]
+pub const GIT_STATUS_OPT_UPDATE_INDEX: c_uint = 1 << 13;
+#[deprecated(since = "0.19.0", note = "use `GIT_STATUS_INCLUDE_UNREADABLE`")]
+pub const GIT_STATUS_OPT_INCLUDE_UNREADABLE: git_status_option_t = GIT_STATUS_INCLUDE_UNREADABLE;
+#[deprecated(
+    since = "0.19.0",
+    note = "use `GIT_STATUS_INCLUDE_UNREADABLE_AS_UNTRACKED`"
+)]
+pub const GIT_STATUS_OPT_INCLUDE_UNREADABLE_AS_UNTRACKED: git_status_option_t =
+    GIT_STATUS_INCLUDE_UNREADABLE_AS_UNTRACKED;
 
 git_enum! {
     pub enum git_status_show_t {
@@ -770,14 +861,19 @@ git_enum! {
     }
 }
 
+pub type git_status_cb =
+    Option<extern "C" fn(path: *const c_char, status_flags: c_uint, payload: *mut c_void) -> c_int>;
+
 #[repr(C)]
 pub struct git_status_options {
     pub version: c_uint,
     pub show: git_status_show_t,
     pub flags: c_uint,
+    pub update_index: git_index_update_t,
+    pub renames: git_status_renames_t,
+    pub rename_threshold: u16,
     pub pathspec: git_strarray,
     pub baseline: *mut git_tree,
-    pub rename_threshold: u16,
 }
 
 #[repr(C)]
@@ -839,8 +935,6 @@ git_enum! {
         GIT_OBJECT_TREE = 2,
         GIT_OBJECT_BLOB = 3,
         GIT_OBJECT_TAG = 4,
-        GIT_OBJECT_OFS_DELTA = 6,
-        GIT_OBJECT_REF_DELTA = 7,
     }
 }
 
@@ -1008,7 +1102,6 @@ pub struct git_config_entry {
 
 git_enum! {
     pub enum git_config_level_t: c_int {
-        GIT_CONFIG_LEVEL_PROGRAMDATA = 1,
         GIT_CONFIG_LEVEL_SYSTEM = 2,
         GIT_CONFIG_LEVEL_XDG = 3,
         GIT_CONFIG_LEVEL_GLOBAL = 4,
@@ -1074,24 +1167,50 @@ pub const GIT_ATTR_CHECK_NO_SYSTEM: u32 = 1 << 2;
 pub const GIT_ATTR_CHECK_INCLUDE_HEAD: u32 = 1 << 3;
 
 #[repr(C)]
-pub struct git_cred {
-    pub credtype: git_credtype_t,
-    pub free: Option<extern "C" fn(*mut git_cred)>,
+pub struct git_credential {
+    pub credtype: git_credential_t,
+    pub free: Option<extern "C" fn(*mut git_credential)>,
+}
+
+#[repr(C)]
+pub struct git_credential_userpass_plaintext {
+    pub parent: git_credential,
+    pub username: *mut c_char,
+    pub password: *mut c_char,
 }
 
 git_enum! {
-    pub enum git_credtype_t {
-        GIT_CREDTYPE_USERPASS_PLAINTEXT = 1 << 0,
-        GIT_CREDTYPE_SSH_KEY = 1 << 1,
-        GIT_CREDTYPE_SSH_CUSTOM = 1 << 2,
-        GIT_CREDTYPE_DEFAULT = 1 << 3,
-        GIT_CREDTYPE_SSH_INTERACTIVE = 1 << 4,
-        GIT_CREDTYPE_USERNAME = 1 << 5,
-        GIT_CREDTYPE_SSH_MEMORY = 1 << 6,
+    pub enum git_credential_t {
+        GIT_CREDENTIAL_USERPASS_PLAINTEXT = 1 << 0,
+        GIT_CREDENTIAL_SSH_KEY = 1 << 1,
+        GIT_CREDENTIAL_SSH_CUSTOM = 1 << 2,
+        GIT_CREDENTIAL_DEFAULT = 1 << 3,
+        GIT_CREDENTIAL_SSH_INTERACTIVE = 1 << 4,
+        GIT_CREDENTIAL_USERNAME = 1 << 5,
+        GIT_CREDENTIAL_SSH_MEMORY = 1 << 6,
     }
 }
 
-pub type git_cred_ssh_interactive_callback = Option<
+#[deprecated(since = "0.19.0", note = "use `git_credential`")]
+pub type git_cred = git_credential;
+#[deprecated(since = "0.19.0", note = "use `git_credential_t`")]
+pub type git_credtype_t = git_credential_t;
+#[deprecated(since = "0.19.0", note = "use `GIT_CREDENTIAL_USERPASS_PLAINTEXT`")]
+pub const GIT_CREDTYPE_USERPASS_PLAINTEXT: git_credential_t = GIT_CREDENTIAL_USERPASS_PLAINTEXT;
+#[deprecated(since = "0.19.0", note = "use `GIT_CREDENTIAL_SSH_KEY`")]
+pub const GIT_CREDTYPE_SSH_KEY: git_credential_t = GIT_CREDENTIAL_SSH_KEY;
+#[deprecated(since = "0.19.0", note = "use `GIT_CREDENTIAL_SSH_CUSTOM`")]
+pub const GIT_CREDTYPE_SSH_CUSTOM: git_credential_t = GIT_CREDENTIAL_SSH_CUSTOM;
+#[deprecated(since = "0.19.0", note = "use `GIT_CREDENTIAL_DEFAULT`")]
+pub const GIT_CREDTYPE_DEFAULT: git_credential_t = GIT_CREDENTIAL_DEFAULT;
+#[deprecated(since = "0.19.0", note = "use `GIT_CREDENTIAL_SSH_INTERACTIVE`")]
+pub const GIT_CREDTYPE_SSH_INTERACTIVE: git_credential_t = GIT_CREDENTIAL_SSH_INTERACTIVE;
+#[deprecated(since = "0.19.0", note = "use `GIT_CREDENTIAL_USERNAME`")]
+pub const GIT_CREDTYPE_USERNAME: git_credential_t = GIT_CREDENTIAL_USERNAME;
+#[deprecated(since = "0.19.0", note = "use `GIT_CREDENTIAL_SSH_MEMORY`")]
+pub const GIT_CREDTYPE_SSH_MEMORY: git_credential_t = GIT_CREDENTIAL_SSH_MEMORY;
+
+pub type git_credential_ssh_interactive_cb = Option<
     extern "C" fn(
         name: *const c_char,
         name_len: c_int,
@@ -1104,7 +1223,10 @@ pub type git_cred_ssh_interactive_callback = Option<
     ),
 >;
 
-pub type git_cred_sign_callback = Option<
+#[deprecated(since = "0.19.0", note = "use `git_credential_ssh_interactive_cb`")]
+pub type git_cred_ssh_interactive_callback = git_credential_ssh_interactive_cb;
+
+pub type git_credential_sign_cb = Option<
     extern "C" fn(
         session: *mut LIBSSH2_SESSION,
         sig: *mut *mut c_uchar,
@@ -1114,6 +1236,9 @@ pub type git_cred_sign_callback = Option<
         abstrakt: *mut *mut c_void,
     ),
 >;
+
+#[deprecated(since = "0.19.0", note = "use `git_credential_sign_cb`")]
+pub type git_cred_sign_callback = git_credential_sign_cb;
 
 pub enum LIBSSH2_SESSION {}
 pub enum LIBSSH2_USERAUTH_KBDINT_PROMPT {}
@@ -1143,6 +1268,15 @@ git_enum! {
 }
 
 git_enum! {
+    pub enum git_index_update_t {
+        GIT_INDEX_UPDATE_DEFAULT = 0,
+        GIT_INDEX_UPDATE_NONE = 1,
+        GIT_INDEX_UPDATE_BEST_EFFORT = 2,
+        GIT_INDEX_UPDATE_REQUIRED = 3,
+    }
+}
+
+git_enum! {
     pub enum git_repository_open_flag_t {
         GIT_REPOSITORY_OPEN_NO_SEARCH = 1 << 0,
         GIT_REPOSITORY_OPEN_CROSS_FS = 1 << 1,
@@ -1162,53 +1296,44 @@ pub struct git_repository_init_options {
     pub template_path: *const c_char,
     pub initial_head: *const c_char,
     pub origin_url: *const c_char,
-    #[cfg(feature = "unstable-sha256")]
     pub oid_type: git_oid_t,
+    pub refdb_type: git_refdb_t,
 }
 
 pub const GIT_REPOSITORY_INIT_OPTIONS_VERSION: c_uint = 1;
 
-#[cfg(feature = "unstable-sha256")]
 #[repr(C)]
 pub struct git_repository_new_options {
     pub version: c_uint,
     pub oid_type: git_oid_t,
 }
 
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_REPOSITORY_NEW_OPTIONS_VERSION: c_uint = 1;
 
-#[cfg(feature = "unstable-sha256")]
 #[repr(C)]
 pub struct git_index_options {
     pub version: c_uint,
     pub oid_type: git_oid_t,
 }
 
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_INDEX_OPTIONS_VERSION: c_uint = 1;
 
-#[cfg(feature = "unstable-sha256")]
 #[repr(C)]
 pub struct git_odb_options {
     pub version: c_uint,
     pub oid_type: git_oid_t,
 }
 
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_ODB_OPTIONS_VERSION: c_uint = 1;
 
-#[cfg(feature = "unstable-sha256")]
 #[repr(C)]
 pub struct git_odb_backend_pack_options {
     pub version: c_uint,
     pub oid_type: git_oid_t,
 }
 
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_ODB_BACKEND_PACK_OPTIONS_VERSION: c_uint = 1;
 
-#[cfg(feature = "unstable-sha256")]
 #[repr(C)]
 pub struct git_odb_backend_loose_options {
     pub version: c_uint,
@@ -1219,24 +1344,37 @@ pub struct git_odb_backend_loose_options {
     pub oid_type: git_oid_t,
 }
 
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_ODB_BACKEND_LOOSE_OPTIONS_VERSION: c_uint = 1;
 
-#[cfg(feature = "unstable-sha256")]
 #[repr(C)]
 pub struct git_diff_parse_options {
     pub version: c_uint,
     pub oid_type: git_oid_t,
 }
 
-#[cfg(feature = "unstable-sha256")]
 pub const GIT_DIFF_PARSE_OPTIONS_VERSION: c_uint = 1;
+
+#[repr(C)]
+pub struct git_object_id_options {
+    pub version: c_uint,
+    pub object_type: git_object_t,
+    pub oid_type: git_oid_t,
+    pub filters: *mut git_filter_list,
+}
+
+pub const GIT_OBJECT_ID_OPTIONS_VERSION: c_uint = 1;
+
+git_enum! {
+    pub enum git_refdb_t {
+        GIT_REFDB_FILES = 1,
+        GIT_REFDB_REFTABLE = 2,
+    }
+}
 
 git_enum! {
     pub enum git_repository_init_flag_t {
         GIT_REPOSITORY_INIT_BARE              = 1 << 0,
         GIT_REPOSITORY_INIT_NO_REINIT         = 1 << 1,
-        GIT_REPOSITORY_INIT_NO_DOTGIT_DIR     = 1 << 2,
         GIT_REPOSITORY_INIT_MKDIR             = 1 << 3,
         GIT_REPOSITORY_INIT_MKPATH            = 1 << 4,
         GIT_REPOSITORY_INIT_EXTERNAL_TEMPLATE = 1 << 5,
@@ -1366,12 +1504,12 @@ pub struct git_diff_options {
     pub max_size: git_off_t,
     pub old_prefix: *const c_char,
     pub new_prefix: *const c_char,
+    pub update_index: git_index_update_t,
 }
 
 git_enum! {
     pub enum git_oid_t {
         GIT_OID_SHA1 = 1,
-        #[cfg(feature = "unstable-sha256")]
         GIT_OID_SHA256 = 2,
     }
 }
@@ -1421,7 +1559,6 @@ git_enum! {
         GIT_DIFF_DISABLE_PATHSPEC_MATCH = 1 << 12,
         GIT_DIFF_SKIP_BINARY_CHECK = 1 << 13,
         GIT_DIFF_ENABLE_FAST_UNTRACKED_DIRS = 1 << 14,
-        GIT_DIFF_UPDATE_INDEX = 1 << 15,
         GIT_DIFF_INCLUDE_UNREADABLE = 1 << 16,
         GIT_DIFF_INCLUDE_UNREADABLE_AS_UNTRACKED = 1 << 17,
         GIT_DIFF_INDENT_HEURISTIC = 1 << 18,
@@ -1438,6 +1575,9 @@ git_enum! {
         GIT_DIFF_SHOW_BINARY = 1 << 30,
     }
 }
+
+#[deprecated(since = "0.19.0", note = "use `git_diff_options::update_index`")]
+pub const GIT_DIFF_UPDATE_INDEX: c_uint = 1 << 15;
 
 #[repr(C)]
 pub struct git_diff_find_options {
@@ -1490,6 +1630,7 @@ pub const GIT_DIFF_FIND_EXACT_MATCH_ONLY: u32 = 1 << 14;
 pub const GIT_DIFF_BREAK_REWRITES_FOR_RENAMES_ONLY: u32 = 1 << 15;
 pub const GIT_DIFF_FIND_REMOVE_UNMODIFIED: u32 = 1 << 16;
 
+#[deprecated(since = "0.19.0", note = "use `git_email_create_from_diff`")]
 #[repr(C)]
 pub struct git_diff_format_email_options {
     pub version: c_uint,
@@ -1502,9 +1643,12 @@ pub struct git_diff_format_email_options {
     pub author: *const git_signature,
 }
 
+#[deprecated(since = "0.19.0", note = "use `git_email_create_from_diff`")]
 pub const GIT_DIFF_FORMAT_EMAIL_OPTIONS_VERSION: c_uint = 1;
 
+#[deprecated(since = "0.19.0", note = "use `git_email_create_from_diff`")]
 pub const GIT_DIFF_FORMAT_EMAIL_NONE: u32 = 0;
+#[deprecated(since = "0.19.0", note = "use `git_email_create_from_diff`")]
 pub const GIT_DIFF_FORMAT_EMAIL_EXCLUDE_SUBJECT_PATCH_MARKER: u32 = 1 << 0;
 
 #[repr(C)]
@@ -1658,7 +1802,6 @@ pub struct git_transport {
     >,
     pub capabilities:
         Option<extern "C" fn(capabilities: *mut c_uint, transport: *mut git_transport) -> c_int>,
-    #[cfg(feature = "unstable-sha256")]
     pub oid_type:
         Option<extern "C" fn(object_type: *mut git_oid_t, transport: *mut git_transport) -> c_int>,
     pub ls: Option<
@@ -1823,9 +1966,78 @@ pub struct git_odb_writepack {
     pub free: Option<unsafe extern "C" fn(*mut git_odb_writepack)>,
 }
 
+// Simple Git Desktop: reftable batches (README.md, patch 9; include/git2/sys/refdb_backend.h)
+pub const GIT_REFTABLE_EXPECT_ANY: c_int = 0;
+pub const GIT_REFTABLE_EXPECT_ABSENT: c_int = 1;
+pub const GIT_REFTABLE_EXPECT_ID: c_int = 2;
+pub const GIT_REFTABLE_EXPECT_SYMBOLIC: c_int = 3;
+pub const GIT_REFTABLE_KEEP: c_int = 0;
+pub const GIT_REFTABLE_SET_ID: c_int = 1;
+pub const GIT_REFTABLE_SET_SYMBOLIC: c_int = 2;
+pub const GIT_REFTABLE_DELETE: c_int = 3;
+pub const GIT_REFTABLE_PARTLY: c_int = 1;
+
+#[repr(C)]
+pub struct git_reftable_log_line {
+    pub key: u64,
+    pub old_id: git_oid,
+    pub new_id: git_oid,
+    pub name: *const c_char,
+    pub email: *const c_char,
+    pub message: *const c_char,
+    pub time: i64,
+    pub offset: c_int,
+}
+
+#[repr(C)]
+pub struct git_reftable_edit {
+    pub refname: *const c_char,
+    pub expect: c_int,
+    pub change: c_int,
+    pub expect_id: git_oid,
+    pub id: git_oid,
+    pub expect_target: *const c_char,
+    pub target: *const c_char,
+    pub log_from: *const c_char,
+    pub drop_log: c_int,
+    pub lines: *const git_reftable_log_line,
+    pub lines_len: size_t,
+    pub drop_keys: *const u64,
+    pub drop_keys_len: size_t,
+}
+
+#[repr(C)]
+pub struct git_reftable_options {
+    pub lock_timeout_ms: libc::c_long,
+    pub permissions: c_uint,
+    pub block_size: u32,
+    pub restart_interval: u16,
+    pub compaction_factor: u8,
+    pub skip_index_objects: u8,
+}
+
+pub type git_reftable_log_cb = Option<extern "C" fn(*const git_reftable_log_line, *mut c_void) -> c_int>;
+
+// `mode_t` in the `init` callback; on Windows libgit2 defines it itself as
+// `unsigned short`.
+#[cfg(unix)]
+pub type git_refdb_mode_t = libc::mode_t;
+#[cfg(not(unix))]
+pub type git_refdb_mode_t = c_ushort;
+
+git_enum! {
+    pub enum git_refdb_backend_init_flag_t {
+        GIT_REFDB_BACKEND_INIT_IS_WORKTREE = 1 << 0,
+        GIT_REFDB_BACKEND_INIT_FORCE_HEAD = 1 << 1,
+    }
+}
+
 #[repr(C)]
 pub struct git_refdb_backend {
     pub version: c_uint,
+    pub init: Option<
+        extern "C" fn(*mut git_refdb_backend, *const c_char, git_refdb_mode_t, u32) -> c_int,
+    >,
     pub exists: Option<extern "C" fn(*mut c_int, *mut git_refdb_backend, *const c_char) -> c_int>,
     pub lookup: Option<
         extern "C" fn(*mut *mut git_reference, *mut git_refdb_backend, *const c_char) -> c_int,
@@ -1897,7 +2109,7 @@ pub struct git_proxy_options {
     pub version: c_uint,
     pub kind: git_proxy_t,
     pub url: *const c_char,
-    pub credentials: git_cred_acquire_cb,
+    pub credentials: git_credential_acquire_cb,
     pub certificate_check: git_transport_certificate_check_cb,
     pub payload: *mut c_void,
 }
@@ -2040,7 +2252,9 @@ pub struct git_stash_apply_options {
     pub flags: u32,
     pub checkout_options: git_checkout_options,
     pub progress_cb: git_stash_apply_progress_cb,
+    #[deprecated(since = "0.19.0", note = "use `payload`")]
     pub progress_payload: *mut c_void,
+    pub payload: *mut c_void,
 }
 
 pub type git_stash_apply_progress_cb =
@@ -2061,6 +2275,7 @@ pub type git_packbuilder_foreach_cb =
 pub type git_odb_foreach_cb =
     Option<extern "C" fn(id: *const git_oid, payload: *mut c_void) -> c_int>;
 
+#[deprecated(since = "0.19.0", note = "use `git_commit_create_cb`")]
 pub type git_commit_signing_cb = Option<
     extern "C" fn(
         signature: *mut git_buf,
@@ -2084,7 +2299,7 @@ pub type git_commit_create_cb = Option<
     ) -> c_int,
 >;
 
-pub const GIT_REBASE_NO_OPERATION: usize = usize::max_value();
+pub const GIT_REBASE_NO_OPERATION: usize = usize::MAX;
 
 #[repr(C)]
 pub struct git_rebase_options {
@@ -2095,7 +2310,14 @@ pub struct git_rebase_options {
     pub merge_options: git_merge_options,
     pub checkout_options: git_checkout_options,
     pub commit_create_cb: git_commit_create_cb,
-    pub signing_cb: git_commit_signing_cb,
+    pub signing_cb: Option<
+        extern "C" fn(
+            signature: *mut git_buf,
+            signature_field: *mut git_buf,
+            commit_content: *const c_char,
+            payload: *mut c_void,
+        ) -> c_int,
+    >,
     pub payload: *mut c_void,
 }
 
@@ -2288,6 +2510,15 @@ git_enum! {
         GIT_FEATURE_HTTPS   = 1 << 1,
         GIT_FEATURE_SSH     = 1 << 2,
         GIT_FEATURE_NSEC    = 1 << 3,
+        GIT_FEATURE_HTTP_PARSER = 1 << 4,
+        GIT_FEATURE_REGEX = 1 << 5,
+        GIT_FEATURE_I18N = 1 << 6,
+        GIT_FEATURE_AUTH_NTLM = 1 << 7,
+        GIT_FEATURE_AUTH_NEGOTIATE = 1 << 8,
+        GIT_FEATURE_COMPRESSION = 1 << 9,
+        GIT_FEATURE_SHA1 = 1 << 10,
+        GIT_FEATURE_SHA256 = 1 << 11,
+        GIT_FEATURE_HTTP = 1 << 12,
     }
 }
 
@@ -2333,10 +2564,8 @@ extern "C" {
     pub fn git_libgit2_shutdown() -> c_int;
 
     // repository
-    #[cfg(not(feature = "unstable-sha256"))]
     pub fn git_repository_new(out: *mut *mut git_repository) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_repository_new(
+    pub fn git_repository_new_ext(
         out: *mut *mut git_repository,
         opts: *mut git_repository_new_options,
     ) -> c_int;
@@ -2364,7 +2593,12 @@ extern "C" {
         repo_path: *const c_char,
         opts: *mut git_repository_init_options,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_repository_init_options_init`")]
     pub fn git_repository_init_init_options(
+        opts: *mut git_repository_init_options,
+        version: c_uint,
+    ) -> c_int;
+    pub fn git_repository_init_options_init(
         opts: *mut git_repository_init_options,
         version: c_uint,
     ) -> c_int;
@@ -2466,14 +2700,6 @@ extern "C" {
 
     // object
     pub fn git_object_dup(dest: *mut *mut git_object, source: *mut git_object) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_object_rawcontent_is_valid(
-        valid: *mut c_int,
-        buf: *const c_char,
-        len: size_t,
-        object_type: git_object_t,
-    ) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
     pub fn git_object_rawcontent_is_valid(
         valid: *mut c_int,
         buf: *const c_char,
@@ -2505,38 +2731,35 @@ extern "C" {
     pub fn git_object_short_id(out: *mut git_buf, obj: *const git_object) -> c_int;
     pub fn git_object_type2string(kind: git_object_t) -> *const c_char;
     pub fn git_object_string2type(s: *const c_char) -> git_object_t;
-    pub fn git_object_typeisloose(kind: git_object_t) -> c_int;
+    pub fn git_object_type_is_valid(kind: git_object_t) -> c_int;
+    pub fn git_object_id_options_init(opts: *mut git_object_id_options, version: c_uint) -> c_int;
+    pub fn git_object_id_from_buffer(
+        out: *mut git_oid,
+        buf: *const c_void,
+        len: size_t,
+        opts: *const git_object_id_options,
+    ) -> c_int;
+    pub fn git_object_id_from_file(
+        out: *mut git_oid,
+        path: *const c_char,
+        opts: *const git_object_id_options,
+    ) -> c_int;
 
     // oid
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_oid_fromraw(out: *mut git_oid, raw: *const c_uchar) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_oid_fromstrn(out: *mut git_oid, str: *const c_char, len: size_t) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_oid_fromstr(out: *mut git_oid, str: *const c_char) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_oid_fromstrp(out: *mut git_oid, str: *const c_char) -> c_int;
-
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_oid_fromraw(out: *mut git_oid, raw: *const c_uchar, oid_type: git_oid_t) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_oid_fromstrn(
+    pub fn git_oid_from_string(out: *mut git_oid, str: *const c_char, oid_type: git_oid_t)
+        -> c_int;
+    pub fn git_oid_from_prefix(
         out: *mut git_oid,
         str: *const c_char,
         len: size_t,
         oid_type: git_oid_t,
     ) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_oid_fromstr(out: *mut git_oid, str: *const c_char, oid_type: git_oid_t) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_oid_fromstrp(out: *mut git_oid, str: *const c_char, oid_type: git_oid_t) -> c_int;
+    pub fn git_oid_from_raw(out: *mut git_oid, raw: *const c_uchar, oid_type: git_oid_t) -> c_int;
 
     pub fn git_oid_tostr(out: *mut c_char, n: size_t, id: *const git_oid) -> *mut c_char;
     pub fn git_oid_cmp(a: *const git_oid, b: *const git_oid) -> c_int;
     pub fn git_oid_equal(a: *const git_oid, b: *const git_oid) -> c_int;
     pub fn git_oid_streq(id: *const git_oid, str: *const c_char) -> c_int;
-    #[deprecated = "use `git_oid_is_zero`"]
-    pub fn git_oid_iszero(id: *const git_oid) -> c_int;
     pub fn git_oid_is_zero(id: *const git_oid) -> c_int;
 
     // error
@@ -2582,6 +2805,7 @@ extern "C" {
         proxy_opts: *const git_proxy_options,
         custom_headers: *const git_strarray,
     ) -> c_int;
+    pub fn git_remote_connect_options_dispose(opts: *mut git_remote_connect_options);
     pub fn git_remote_connected(remote: *const git_remote) -> c_int;
     pub fn git_remote_disconnect(remote: *mut git_remote) -> c_int;
     pub fn git_remote_add_fetch(
@@ -2610,6 +2834,7 @@ extern "C" {
         remote: *const git_remote,
     ) -> c_int;
     pub fn git_remote_get_refspec(remote: *const git_remote, n: size_t) -> *const git_refspec;
+    #[deprecated(since = "0.19.0", note = "use `git_remote_name_is_valid`")]
     pub fn git_remote_is_valid_name(remote_name: *const c_char) -> c_int;
     pub fn git_remote_name_is_valid(valid: *mut c_int, remote_name: *const c_char) -> c_int;
     pub fn git_remote_list(out: *mut git_strarray, repo: *mut git_repository) -> c_int;
@@ -2648,7 +2873,9 @@ extern "C" {
         pushurl: *const c_char,
     ) -> c_int;
     pub fn git_remote_init_callbacks(opts: *mut git_remote_callbacks, version: c_uint) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_fetch_options_init`")]
     pub fn git_fetch_init_options(opts: *mut git_fetch_options, version: c_uint) -> c_int;
+    pub fn git_fetch_options_init(opts: *mut git_fetch_options, version: c_uint) -> c_int;
     pub fn git_remote_stats(remote: *mut git_remote) -> *const git_indexer_progress;
     pub fn git_remote_ls(
         out: *mut *mut *const git_remote_head,
@@ -2687,10 +2914,14 @@ extern "C" {
     ) -> c_int;
 
     // strarray
+    #[deprecated(since = "0.19.0", note = "use `git_strarray_dispose`")]
     pub fn git_strarray_free(array: *mut git_strarray);
+    pub fn git_strarray_dispose(array: *mut git_strarray);
 
     // oidarray
+    #[deprecated(since = "0.19.0", note = "use `git_oidarray_dispose`")]
     pub fn git_oidarray_free(array: *mut git_oidarray);
+    pub fn git_oidarray_dispose(array: *mut git_oidarray);
 
     // signature
     pub fn git_signature_default(out: *mut *mut git_signature, repo: *mut git_repository) -> c_int;
@@ -2715,18 +2946,33 @@ extern "C" {
     pub fn git_signature_dup(dest: *mut *mut git_signature, sig: *const git_signature) -> c_int;
 
     // status
+    pub fn git_status_workdir(
+        out: *mut *mut git_status,
+        repo: *mut git_repository,
+        opts: *const git_status_options,
+    ) -> c_int;
+    pub fn git_status_workdir_foreach(
+        repo: *mut git_repository,
+        opts: *const git_status_options,
+        callback: git_status_cb,
+        payload: *mut c_void,
+    ) -> c_int;
+    pub fn git_status_entrycount(status: *mut git_status) -> size_t;
+    pub fn git_status_free(status: *mut git_status);
+    #[deprecated(since = "0.19.0", note = "use `git_status_workdir`")]
     pub fn git_status_list_new(
-        out: *mut *mut git_status_list,
+        out: *mut *mut git_status,
         repo: *mut git_repository,
         options: *const git_status_options,
     ) -> c_int;
-    pub fn git_status_list_entrycount(list: *mut git_status_list) -> size_t;
-    pub fn git_status_byindex(
-        statuslist: *mut git_status_list,
-        idx: size_t,
-    ) -> *const git_status_entry;
-    pub fn git_status_list_free(list: *mut git_status_list);
+    #[deprecated(since = "0.19.0", note = "use `git_status_entrycount`")]
+    pub fn git_status_list_entrycount(list: *mut git_status) -> size_t;
+    pub fn git_status_byindex(status: *mut git_status, idx: size_t) -> *const git_status_entry;
+    #[deprecated(since = "0.19.0", note = "use `git_status_free`")]
+    pub fn git_status_list_free(list: *mut git_status);
+    #[deprecated(since = "0.19.0", note = "use `git_status_options_init`")]
     pub fn git_status_init_options(opts: *mut git_status_options, version: c_uint) -> c_int;
+    pub fn git_status_options_init(opts: *mut git_status_options, version: c_uint) -> c_int;
     pub fn git_status_file(
         status_flags: *mut c_uint,
         repo: *mut git_repository,
@@ -2745,7 +2991,9 @@ extern "C" {
         local_path: *const c_char,
         options: *const git_clone_options,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_clone_options_init`")]
     pub fn git_clone_init_options(opts: *mut git_clone_options, version: c_uint) -> c_int;
+    pub fn git_clone_options_init(opts: *mut git_clone_options, version: c_uint) -> c_int;
 
     // reset
     pub fn git_reset(
@@ -2769,6 +3017,7 @@ extern "C" {
     pub fn git_reference_is_note(r: *const git_reference) -> c_int;
     pub fn git_reference_is_remote(r: *const git_reference) -> c_int;
     pub fn git_reference_is_tag(r: *const git_reference) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_reference_name_is_valid`")]
     pub fn git_reference_is_valid_name(name: *const c_char) -> c_int;
     pub fn git_reference_name_is_valid(valid: *mut c_int, refname: *const c_char) -> c_int;
     pub fn git_reference_lookup(
@@ -2896,7 +3145,12 @@ extern "C" {
         options: *const git_stash_save_options,
     ) -> c_int;
 
+    #[deprecated(since = "0.19.0", note = "use `git_stash_apply_options_init`")]
     pub fn git_stash_apply_init_options(
+        opts: *mut git_stash_apply_options,
+        version: c_uint,
+    ) -> c_int;
+    pub fn git_stash_apply_options_init(
         opts: *mut git_stash_apply_options,
         version: c_uint,
     ) -> c_int;
@@ -2987,7 +3241,12 @@ extern "C" {
         init: c_int,
         options: *mut git_submodule_update_options,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_submodule_update_options_init`")]
     pub fn git_submodule_update_init_options(
+        options: *mut git_submodule_update_options,
+        version: c_uint,
+    ) -> c_int;
+    pub fn git_submodule_update_options_init(
         options: *mut git_submodule_update_options,
         version: c_uint,
     ) -> c_int;
@@ -3022,28 +3281,58 @@ extern "C" {
     ) -> c_int;
     pub fn git_blob_rawcontent(blob: *const git_blob) -> *const c_void;
     pub fn git_blob_rawsize(blob: *const git_blob) -> git_object_size_t;
+    #[deprecated(since = "0.19.0", note = "use `git_blob_create_from_buffer`")]
     pub fn git_blob_create_frombuffer(
         id: *mut git_oid,
         repo: *mut git_repository,
         buffer: *const c_void,
         len: size_t,
     ) -> c_int;
+    pub fn git_blob_create_from_buffer(
+        id: *mut git_oid,
+        repo: *mut git_repository,
+        buffer: *const c_void,
+        len: size_t,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_blob_create_from_disk`")]
     pub fn git_blob_create_fromdisk(
         id: *mut git_oid,
         repo: *mut git_repository,
         path: *const c_char,
     ) -> c_int;
+    pub fn git_blob_create_from_disk(
+        id: *mut git_oid,
+        repo: *mut git_repository,
+        path: *const c_char,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_blob_create_from_workdir`")]
     pub fn git_blob_create_fromworkdir(
         id: *mut git_oid,
         repo: *mut git_repository,
         relative_path: *const c_char,
     ) -> c_int;
+    pub fn git_blob_create_from_workdir(
+        id: *mut git_oid,
+        repo: *mut git_repository,
+        relative_path: *const c_char,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_blob_create_from_stream`")]
     pub fn git_blob_create_fromstream(
         out: *mut *mut git_writestream,
         repo: *mut git_repository,
         hintpath: *const c_char,
     ) -> c_int;
+    pub fn git_blob_create_from_stream(
+        out: *mut *mut git_writestream,
+        repo: *mut git_repository,
+        hintpath: *const c_char,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_blob_create_from_stream_commit`")]
     pub fn git_blob_create_fromstream_commit(
+        id: *mut git_oid,
+        stream: *mut git_writestream,
+    ) -> c_int;
+    pub fn git_blob_create_from_stream_commit(
         id: *mut git_oid,
         stream: *mut git_writestream,
     ) -> c_int;
@@ -3125,7 +3414,15 @@ extern "C" {
 
     // buf
     pub fn git_buf_dispose(buffer: *mut git_buf);
+    #[deprecated(
+        since = "0.19.0",
+        note = "deprecated by libgit2, which keeps it only for backward compatibility"
+    )]
     pub fn git_buf_grow(buffer: *mut git_buf, target_size: size_t) -> c_int;
+    #[deprecated(
+        since = "0.19.0",
+        note = "deprecated by libgit2, which keeps it only for backward compatibility"
+    )]
     pub fn git_buf_set(buffer: *mut git_buf, data: *const c_void, datalen: size_t) -> c_int;
 
     // commit
@@ -3315,7 +3612,14 @@ extern "C" {
         payload: *mut c_void,
     ) -> c_int;
     pub fn git_index_add_bypath(index: *mut git_index, path: *const c_char) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_index_add_from_buffer`")]
     pub fn git_index_add_frombuffer(
+        index: *mut git_index,
+        entry: *const git_index_entry,
+        buffer: *const c_void,
+        len: size_t,
+    ) -> c_int;
+    pub fn git_index_add_from_buffer(
         index: *mut git_index,
         entry: *const git_index_entry,
         buffer: *const c_void,
@@ -3364,20 +3668,15 @@ extern "C" {
         stage: c_int,
     ) -> *const git_index_entry;
     pub fn git_index_has_conflicts(index: *const git_index) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
     pub fn git_index_new(index: *mut *mut git_index) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_index_new(index: *mut *mut git_index, opts: *const git_index_options) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
+    pub fn git_index_new_ext(index: *mut *mut git_index, opts: *const git_index_options) -> c_int;
     pub fn git_index_open(index: *mut *mut git_index, index_path: *const c_char) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_index_open(
+    pub fn git_index_open_ext(
         index: *mut *mut git_index,
         index_path: *const c_char,
         opts: *const git_index_options,
     ) -> c_int;
-    // #[cfg(feature = "unstable-sha256")]
-    // pub fn git_index_options_init(opts: *mut git_index_options, version: c_uint) -> c_int;
+    pub fn git_index_options_init(opts: *mut git_index_options, version: c_uint) -> c_int;
     pub fn git_index_path(index: *const git_index) -> *const c_char;
     pub fn git_index_read(index: *mut git_index, force: c_int) -> c_int;
     pub fn git_index_read_tree(index: *mut git_index, tree: *const git_tree) -> c_int;
@@ -3429,7 +3728,6 @@ extern "C" {
         name: *const c_char,
         regexp: *const c_char,
     ) -> c_int;
-    pub fn git_config_find_programdata(out: *mut git_buf) -> c_int;
     pub fn git_config_find_global(out: *mut git_buf) -> c_int;
     pub fn git_config_find_system(out: *mut git_buf) -> c_int;
     pub fn git_config_find_xdg(out: *mut git_buf) -> c_int;
@@ -3470,6 +3768,12 @@ extern "C" {
         name: *const c_char,
     ) -> c_int;
     pub fn git_config_init_backend(backend: *mut git_config_backend, version: c_uint) -> c_int;
+    pub fn git_config_backend_from_string(
+        backend: *mut *mut git_config_backend,
+        cfg: *const c_char,
+        len: size_t,
+        opts: *mut git_config_backend_memory_options,
+    ) -> c_int;
     pub fn git_config_iterator_free(iter: *mut git_config_iterator);
     pub fn git_config_iterator_glob_new(
         out: *mut *mut git_config_iterator,
@@ -3530,56 +3834,121 @@ extern "C" {
     pub fn git_attr_value(value: *const c_char) -> git_attr_value_t;
 
     // cred
-    pub fn git_cred_default_new(out: *mut *mut git_cred) -> c_int;
-    pub fn git_cred_has_username(cred: *mut git_cred) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_default_new`")]
+    pub fn git_cred_default_new(out: *mut *mut git_credential) -> c_int;
+    pub fn git_credential_default_new(out: *mut *mut git_credential) -> c_int;
+    pub fn git_credential_free(cred: *mut git_credential);
+    pub fn git_credential_get_username(cred: *mut git_credential) -> *const c_char;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_has_username`")]
+    pub fn git_cred_has_username(cred: *mut git_credential) -> c_int;
+    pub fn git_credential_has_username(cred: *mut git_credential) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_ssh_custom_new`")]
     pub fn git_cred_ssh_custom_new(
-        out: *mut *mut git_cred,
+        out: *mut *mut git_credential,
         username: *const c_char,
         publickey: *const c_char,
         publickey_len: size_t,
-        sign_callback: git_cred_sign_callback,
+        sign_callback: git_credential_sign_cb,
         payload: *mut c_void,
     ) -> c_int;
-    pub fn git_cred_ssh_interactive_new(
-        out: *mut *mut git_cred,
+    pub fn git_credential_ssh_custom_new(
+        out: *mut *mut git_credential,
         username: *const c_char,
-        prompt_callback: git_cred_ssh_interactive_callback,
+        publickey: *const c_char,
+        publickey_len: size_t,
+        sign_callback: git_credential_sign_cb,
         payload: *mut c_void,
     ) -> c_int;
-    pub fn git_cred_ssh_key_from_agent(out: *mut *mut git_cred, username: *const c_char) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_ssh_interactive_new`")]
+    pub fn git_cred_ssh_interactive_new(
+        out: *mut *mut git_credential,
+        username: *const c_char,
+        prompt_callback: git_credential_ssh_interactive_cb,
+        payload: *mut c_void,
+    ) -> c_int;
+    pub fn git_credential_ssh_interactive_new(
+        out: *mut *mut git_credential,
+        username: *const c_char,
+        prompt_callback: git_credential_ssh_interactive_cb,
+        payload: *mut c_void,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_ssh_key_from_agent`")]
+    pub fn git_cred_ssh_key_from_agent(
+        out: *mut *mut git_credential,
+        username: *const c_char,
+    ) -> c_int;
+    pub fn git_credential_ssh_key_from_agent(
+        out: *mut *mut git_credential,
+        username: *const c_char,
+    ) -> c_int;
     /// Simple Git Desktop: the agent, offering only the key whose public half is `publickey` (base64).
     pub fn git_credential_ssh_key_from_agent_matching(
-        out: *mut *mut git_cred,
+        out: *mut *mut git_credential,
         username: *const c_char,
         publickey: *const c_char,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_ssh_key_new`")]
     pub fn git_cred_ssh_key_new(
-        out: *mut *mut git_cred,
+        out: *mut *mut git_credential,
         username: *const c_char,
         publickey: *const c_char,
         privatekey: *const c_char,
         passphrase: *const c_char,
     ) -> c_int;
+    pub fn git_credential_ssh_key_new(
+        out: *mut *mut git_credential,
+        username: *const c_char,
+        publickey: *const c_char,
+        privatekey: *const c_char,
+        passphrase: *const c_char,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_ssh_key_memory_new`")]
     pub fn git_cred_ssh_key_memory_new(
-        out: *mut *mut git_cred,
+        out: *mut *mut git_credential,
         username: *const c_char,
         publickey: *const c_char,
         privatekey: *const c_char,
         passphrase: *const c_char,
     ) -> c_int;
+    pub fn git_credential_ssh_key_memory_new(
+        out: *mut *mut git_credential,
+        username: *const c_char,
+        publickey: *const c_char,
+        privatekey: *const c_char,
+        passphrase: *const c_char,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_userpass`")]
     pub fn git_cred_userpass(
-        cred: *mut *mut git_cred,
+        cred: *mut *mut git_credential,
         url: *const c_char,
         user_from_url: *const c_char,
         allowed_types: c_uint,
         payload: *mut c_void,
     ) -> c_int;
+    pub fn git_credential_userpass(
+        cred: *mut *mut git_credential,
+        url: *const c_char,
+        user_from_url: *const c_char,
+        allowed_types: c_uint,
+        payload: *mut c_void,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_userpass_plaintext_new`")]
     pub fn git_cred_userpass_plaintext_new(
-        out: *mut *mut git_cred,
+        out: *mut *mut git_credential,
         username: *const c_char,
         password: *const c_char,
     ) -> c_int;
-    pub fn git_cred_username_new(cred: *mut *mut git_cred, username: *const c_char) -> c_int;
+    pub fn git_credential_userpass_plaintext_new(
+        out: *mut *mut git_credential,
+        username: *const c_char,
+        password: *const c_char,
+    ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_credential_username_new`")]
+    pub fn git_cred_username_new(cred: *mut *mut git_credential, username: *const c_char) -> c_int;
+    pub fn git_credential_username_new(
+        cred: *mut *mut git_credential,
+        username: *const c_char,
+    ) -> c_int;
 
     // tags
     pub fn git_tag_annotation_create(
@@ -3599,7 +3968,14 @@ extern "C" {
         message: *const c_char,
         force: c_int,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_tag_create_from_buffer`")]
     pub fn git_tag_create_frombuffer(
+        oid: *mut git_oid,
+        repo: *mut git_repository,
+        buffer: *const c_char,
+        force: c_int,
+    ) -> c_int;
+    pub fn git_tag_create_from_buffer(
         oid: *mut git_oid,
         repo: *mut git_repository,
         buffer: *const c_char,
@@ -3659,7 +4035,9 @@ extern "C" {
         treeish: *const git_object,
         opts: *const git_checkout_options,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_checkout_options_init`")]
     pub fn git_checkout_init_options(opts: *mut git_checkout_options, version: c_uint) -> c_int;
+    pub fn git_checkout_options_init(opts: *mut git_checkout_options, version: c_uint) -> c_int;
 
     // merge
     pub fn git_annotated_commit_id(commit: *const git_annotated_commit) -> *const git_oid;
@@ -3677,7 +4055,9 @@ extern "C" {
         oid: *const git_oid,
     ) -> c_int;
     pub fn git_annotated_commit_free(commit: *mut git_annotated_commit);
+    #[deprecated(since = "0.19.0", note = "use `git_merge_options_init`")]
     pub fn git_merge_init_options(opts: *mut git_merge_options, version: c_uint) -> c_int;
+    pub fn git_merge_options_init(opts: *mut git_merge_options, version: c_uint) -> c_int;
     pub fn git_merge(
         repo: *mut git_repository,
         their_heads: *mut *const git_annotated_commit,
@@ -3781,12 +4161,20 @@ extern "C" {
     ) -> c_int;
     pub fn git_blame_free(blame: *mut git_blame);
 
+    #[deprecated(since = "0.19.0", note = "use `git_blame_options_init`")]
     pub fn git_blame_init_options(opts: *mut git_blame_options, version: c_uint) -> c_int;
+    pub fn git_blame_options_init(opts: *mut git_blame_options, version: c_uint) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_blame_hunkcount`")]
     pub fn git_blame_get_hunk_count(blame: *mut git_blame) -> u32;
 
+    #[deprecated(since = "0.19.0", note = "use `git_blame_hunk_byline`")]
     pub fn git_blame_get_hunk_byline(blame: *mut git_blame, lineno: usize)
         -> *const git_blame_hunk;
+    #[deprecated(since = "0.19.0", note = "use `git_blame_hunk_byindex`")]
     pub fn git_blame_get_hunk_byindex(blame: *mut git_blame, index: u32) -> *const git_blame_hunk;
+    pub fn git_blame_hunkcount(blame: *mut git_blame) -> size_t;
+    pub fn git_blame_hunk_byindex(blame: *mut git_blame, index: size_t) -> *const git_blame_hunk;
+    pub fn git_blame_hunk_byline(blame: *mut git_blame, lineno: size_t) -> *const git_blame_hunk;
 
     // revwalk
     pub fn git_revwalk_new(out: *mut *mut git_revwalk, repo: *mut git_repository) -> c_int;
@@ -3958,14 +4346,12 @@ extern "C" {
         line_cb: git_diff_line_cb,
         payload: *mut c_void,
     ) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
     pub fn git_diff_from_buffer(
         diff: *mut *mut git_diff,
         content: *const c_char,
         content_len: size_t,
     ) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_diff_from_buffer(
+    pub fn git_diff_from_buffer_ext(
         diff: *mut *mut git_diff,
         content: *const c_char,
         content_len: size_t,
@@ -3975,7 +4361,9 @@ extern "C" {
         diff: *mut git_diff,
         options: *const git_diff_find_options,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_diff_find_options_init`")]
     pub fn git_diff_find_init_options(opts: *mut git_diff_find_options, version: c_uint) -> c_int;
+    pub fn git_diff_find_options_init(opts: *mut git_diff_find_options, version: c_uint) -> c_int;
     pub fn git_diff_foreach(
         diff: *mut git_diff,
         file_cb: git_diff_file_cb,
@@ -4000,7 +4388,9 @@ extern "C" {
         index: *mut git_index,
         opts: *const git_diff_options,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_diff_options_init`")]
     pub fn git_diff_init_options(opts: *mut git_diff_options, version: c_uint) -> c_int;
+    pub fn git_diff_options_init(opts: *mut git_diff_options, version: c_uint) -> c_int;
     pub fn git_diff_is_sorted_icase(diff: *const git_diff) -> c_int;
     pub fn git_diff_merge(onto: *mut git_diff, from: *const git_diff) -> c_int;
     pub fn git_diff_num_deltas(diff: *const git_diff) -> size_t;
@@ -4063,11 +4453,15 @@ extern "C" {
         ancestor: *const git_oid,
     ) -> c_int;
 
+    #[deprecated(since = "0.19.0", note = "use `git_email_create_from_diff`")]
+    #[allow(deprecated)] // the options struct is deprecated too
     pub fn git_diff_format_email(
         out: *mut git_buf,
         diff: *mut git_diff,
         opts: *const git_diff_format_email_options,
     ) -> c_int;
+    #[deprecated(since = "0.19.0", note = "use `git_email_create_from_diff`")]
+    #[allow(deprecated)] // the options struct is deprecated too
     pub fn git_diff_format_email_options_init(
         opts: *mut git_diff_format_email_options,
         version: c_uint,
@@ -4195,6 +4589,22 @@ extern "C" {
         owner: *mut git_remote,
         payload: *mut c_void,
     ) -> c_int;
+    pub fn git_transport_smart_certificate_check(
+        transport: *mut git_transport,
+        cert: *mut git_cert,
+        valid: c_int,
+        hostname: *const c_char,
+    ) -> c_int;
+    pub fn git_transport_smart_credentials(
+        out: *mut *mut git_credential,
+        transport: *mut git_transport,
+        user: *const c_char,
+        methods: c_int,
+    ) -> c_int;
+    pub fn git_transport_remote_connect_options(
+        out: *mut git_remote_connect_options,
+        transport: *mut git_transport,
+    ) -> c_int;
 
     // describe
     pub fn git_describe_commit(
@@ -4251,10 +4661,8 @@ extern "C" {
         path: *const c_char,
         mode: c_uint,
         progress_cb: git_indexer_progress_cb,
-        progress_cb_payload: *mut c_void,
+        payload: *mut c_void,
     ) -> c_int;
-    #[deprecated = "use `git_packbuilder_name` to retrieve the filename"]
-    pub fn git_packbuilder_hash(pb: *mut git_packbuilder) -> *const git_oid;
     pub fn git_packbuilder_name(pb: *mut git_packbuilder) -> *const c_char;
     pub fn git_packbuilder_foreach(
         pb: *mut git_packbuilder,
@@ -4266,20 +4674,11 @@ extern "C" {
     pub fn git_packbuilder_set_callbacks(
         pb: *mut git_packbuilder,
         progress_cb: git_packbuilder_progress,
-        progress_cb_payload: *mut c_void,
+        payload: *mut c_void,
     ) -> c_int;
     pub fn git_packbuilder_free(pb: *mut git_packbuilder);
 
     // indexer
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_indexer_new(
-        out: *mut *mut git_indexer,
-        path: *const c_char,
-        mode: c_uint,
-        odb: *mut git_odb,
-        opts: *mut git_indexer_options,
-    ) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
     pub fn git_indexer_new(
         out: *mut *mut git_indexer,
         path: *const c_char,
@@ -4292,8 +4691,6 @@ extern "C" {
         stats: *mut git_indexer_progress,
     ) -> c_int;
     pub fn git_indexer_commit(idx: *mut git_indexer, stats: *mut git_indexer_progress) -> c_int;
-    #[deprecated = "use `git_indexer_name` to retrieve the filename"]
-    pub fn git_indexer_hash(idx: *const git_indexer) -> *const git_oid;
     pub fn git_indexer_name(idx: *const git_indexer) -> *const c_char;
     pub fn git_indexer_free(idx: *mut git_indexer);
 
@@ -4301,14 +4698,10 @@ extern "C" {
 
     // odb
     pub fn git_repository_odb(out: *mut *mut git_odb, repo: *mut git_repository) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
     pub fn git_odb_new(db: *mut *mut git_odb) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_odb_new(db: *mut *mut git_odb, opts: *const git_odb_options) -> c_int;
-    #[cfg(not(feature = "unstable-sha256"))]
+    pub fn git_odb_new_ext(db: *mut *mut git_odb, opts: *const git_odb_options) -> c_int;
     pub fn git_odb_open(out: *mut *mut git_odb, objects_dir: *const c_char) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_odb_open(
+    pub fn git_odb_open_ext(
         out: *mut *mut git_odb,
         objects_dir: *const c_char,
         opts: *const git_odb_options,
@@ -4367,33 +4760,7 @@ extern "C" {
         out: *mut *mut git_odb_writepack,
         odb: *mut git_odb,
         progress_cb: git_indexer_progress_cb,
-        progress_payload: *mut c_void,
-    ) -> c_int;
-
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_odb_hash(
-        out: *mut git_oid,
-        data: *const c_void,
-        len: size_t,
-        otype: git_object_t,
-    ) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_odb_hash(
-        out: *mut git_oid,
-        data: *const c_void,
-        len: size_t,
-        otype: git_object_t,
-        oid_type: git_oid_t,
-    ) -> c_int;
-
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_odb_hashfile(out: *mut git_oid, path: *const c_char, otype: git_object_t) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
-    pub fn git_odb_hashfile(
-        out: *mut git_oid,
-        path: *const c_char,
-        otype: git_object_t,
-        oid_type: git_oid_t,
+        payload: *mut c_void,
     ) -> c_int;
 
     pub fn git_odb_exists_prefix(
@@ -4423,24 +4790,12 @@ extern "C" {
         priority: c_int,
     ) -> c_int;
 
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_odb_backend_pack(
-        out: *mut *mut git_odb_backend,
-        objects_dir: *const c_char,
-    ) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
     pub fn git_odb_backend_pack(
         out: *mut *mut git_odb_backend,
         objects_dir: *const c_char,
         opts: *const git_odb_backend_pack_options,
     ) -> c_int;
 
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_odb_backend_one_pack(
-        out: *mut *mut git_odb_backend,
-        index_file: *const c_char,
-    ) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
     pub fn git_odb_backend_one_pack(
         out: *mut *mut git_odb_backend,
         index_file: *const c_char,
@@ -4449,16 +4804,6 @@ extern "C" {
 
     pub fn git_odb_add_disk_alternate(odb: *mut git_odb, path: *const c_char) -> c_int;
 
-    #[cfg(not(feature = "unstable-sha256"))]
-    pub fn git_odb_backend_loose(
-        out: *mut *mut git_odb_backend,
-        objects_dir: *const c_char,
-        compression_level: c_int,
-        do_fsync: c_int,
-        dir_mode: c_uint,
-        file_mode: c_uint,
-    ) -> c_int;
-    #[cfg(feature = "unstable-sha256")]
     pub fn git_odb_backend_loose(
         out: *mut *mut git_odb_backend,
         objects_dir: *const c_char,
@@ -4470,9 +4815,6 @@ extern "C" {
         backend: *mut git_odb_backend,
         priority: c_int,
     ) -> c_int;
-
-    #[deprecated(note = "only kept for compatibility; prefer git_odb_backend_data_alloc")]
-    pub fn git_odb_backend_malloc(backend: *mut git_odb_backend, len: size_t) -> *mut c_void;
 
     pub fn git_odb_backend_data_alloc(backend: *mut git_odb_backend, len: size_t) -> *mut c_void;
     pub fn git_odb_backend_data_free(backend: *mut git_odb_backend, data: *mut c_void);
@@ -4504,9 +4846,33 @@ extern "C" {
     pub fn git_refdb_set_backend(refdb: *mut git_refdb, backend: *mut git_refdb_backend) -> c_int;
     pub fn git_refdb_compress(refdb: *mut git_refdb) -> c_int;
     pub fn git_refdb_free(refdb: *mut git_refdb);
+    // Simple Git Desktop: README.md, patch 9
+    pub fn git_reftable_apply(
+        failed: *mut size_t,
+        repo: *mut git_repository,
+        edits: *const git_reftable_edit,
+        edits_len: size_t,
+        options: *const git_reftable_options,
+    ) -> c_int;
+    pub fn git_reftable_read(
+        id: *mut git_oid,
+        target: *mut git_buf,
+        folder: *const c_char,
+        oid_type: git_oid_t,
+        refname: *const c_char,
+    ) -> c_int;
+    pub fn git_reftable_read_log(
+        folder: *const c_char,
+        oid_type: git_oid_t,
+        refname: *const c_char,
+        callback: git_reftable_log_cb,
+        payload: *mut c_void,
+    ) -> c_int;
 
     // rebase
+    #[deprecated(since = "0.19.0", note = "use `git_rebase_options_init`")]
     pub fn git_rebase_init_options(opts: *mut git_rebase_options, version: c_uint) -> c_int;
+    pub fn git_rebase_options_init(opts: *mut git_rebase_options, version: c_uint) -> c_int;
     pub fn git_rebase_init(
         out: *mut *mut git_rebase,
         repo: *mut git_repository,
@@ -4546,7 +4912,10 @@ extern "C" {
     pub fn git_rebase_free(rebase: *mut git_rebase);
 
     // cherrypick
+    #[deprecated(since = "0.19.0", note = "use `git_cherrypick_options_init`")]
     pub fn git_cherrypick_init_options(opts: *mut git_cherrypick_options, version: c_uint)
+        -> c_int;
+    pub fn git_cherrypick_options_init(opts: *mut git_cherrypick_options, version: c_uint)
         -> c_int;
     pub fn git_cherrypick(
         repo: *mut git_repository,
@@ -4764,15 +5133,4 @@ fn ssh_init() {}
 #[doc(hidden)]
 pub fn vendored() -> bool {
     cfg!(libgit2_vendored)
-}
-
-#[doc(hidden)]
-pub fn experimental_features() -> Vec<&'static str> {
-    let mut features = vec![];
-
-    if cfg!(libgit2_experimental_sha256) {
-        features.push("sha256");
-    }
-
-    features
 }

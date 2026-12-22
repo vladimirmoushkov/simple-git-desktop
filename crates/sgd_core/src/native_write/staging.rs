@@ -48,6 +48,7 @@ use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
 use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
 use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
 use crate::native_patch::{Stop, try_export_patch};
+use crate::other_repository::{self, NotOpened, UnreadFormat};
 use crate::process::{Decline, busy_error, git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
@@ -210,15 +211,16 @@ pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str
     let Ok(names) = ConversionNames::new(git, &txn.repo, operation) else { return Ok(()) };
     let Ok(converter) = names.converter(operation) else { return Ok(()) };
     let converter = converter.without_safecrlf();
+    let ids = txn.ids;
     txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
         // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its
         // path need not be read (that costs about a millisecond a path)
         if !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id") {
-            return git2::Oid::hash_object(ObjectType::Blob, &bytes).ok();
+            return ids.hash(ObjectType::Blob, &bytes).ok();
         }
         let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
         let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
-        git2::Oid::hash_object(ObjectType::Blob, &content).ok()
+        ids.hash(ObjectType::Blob, &content).ok()
     })
 }
 
@@ -345,7 +347,7 @@ fn no_match(path: &str) -> anyhow::Error {
 
 fn is_embedded_repository(workdir: &Path, path: &str) -> bool {
     let inner = workdir.join(path);
-    inner.join(".git").exists() && Repository::open(&inner).is_ok()
+    inner.join(".git").exists() && other_repository::is_repository(&inner)
 }
 
 /// With `core.ignorecase`: whether the index tracks `path` under a spelling that differs only in ASCII case.
@@ -599,7 +601,8 @@ fn plan_folder(
         .renames_head_to_index(false)
         .renames_index_to_workdir(false)
         .disable_pathspec_match(true)
-        .pathspec(path);
+        .pathspec(path)
+        .map_err(|e| super::fatal(&e))?;
     let statuses = txn.repo.statuses(Some(&mut options)).map_err(|e| super::fatal(&e))?;
     // (path, whether Git's rules must still be asked)
     let mut found_adds: Vec<(String, bool)> = Vec::new();
@@ -708,9 +711,36 @@ fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<St
     }
 }
 
+/// The repositories a pointer is staged for, opened before anything is written: one with other object names than this
+/// repository is refused as Git refuses it, one the engine cannot read by name.
+fn open_embedded<'a>(workdir: &Path, paths: &'a [String]) -> Result<Vec<(&'a str, Repository)>> {
+    let mut opened = Vec::with_capacity(paths.len());
+    for path in paths {
+        match other_repository::open(&workdir.join(path)) {
+            Ok(repository) => opened.push((path.as_str(), repository)),
+            Err(NotOpened::Format(UnreadFormat::Sha256)) => {
+                return Err(git_error(
+                    format!(
+                        "error: cannot add a submodule of a different hash algorithm\nerror: unable to index file \
+                         '{path}/'\nfatal: adding files failed"
+                    ),
+                    128,
+                ));
+            }
+            Err(NotOpened::Format(format)) => {
+                return Err(unsupported_error(
+                    STAGE,
+                    format!("the repository in {path} {}; nothing was changed", format.reason()),
+                ));
+            }
+            Err(NotOpened::Git(error)) => return Err(super::fatal(&error)),
+        }
+    }
+    Ok(opened)
+}
+
 /// Git's `add_to_index` of a folder that is a repository: a pointer at its HEAD commit.
-fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str) -> Result<()> {
-    let inner = Repository::open(workdir.join(path)).map_err(|e| super::fatal(&e))?;
+fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str, inner: &Repository) -> Result<()> {
     let head = inner.head().and_then(|head| head.peel_to_commit()).map_err(|_| {
         // Git 2.56 adds the `unable to index file` line between the two
         git_error(
@@ -723,7 +753,7 @@ fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str) -> Result<()> {
     // Git records the folder's own stat data for a pointer (it changes nothing about what is staged).
     let entry = match std::fs::symlink_metadata(workdir.join(path)) {
         Ok(meta) => {
-            IndexEntry { mode: MODE_GITLINK, id: head.id(), path: path.as_bytes().to_vec(), ..stat_entry(&meta) }
+            IndexEntry { mode: MODE_GITLINK, path: path.as_bytes().to_vec(), ..stat_entry(&meta, head.id()) }
         }
         Err(_) => zero_entry(path, MODE_GITLINK, head.id()),
     };
@@ -740,7 +770,7 @@ const PARALLEL_FROM: usize = 64;
 /// What a worker made of one file: its object is stored, or the file is left to libgit2's `add_path` (a link, a
 /// file that vanished, an assume-unchanged file: `stage` does nothing with that one).
 enum Added {
-    Stored(git2::Oid, std::fs::Metadata),
+    Stored(git2::Oid, Box<std::fs::Metadata>),
     LeftToLibgit2,
 }
 
@@ -800,15 +830,15 @@ fn store_file(
             ));
         }
         let id = stream_blob(&odb, &full, meta.len())?;
-        return Ok(Added::Stored(id, meta));
+        return Ok(Added::Stored(id, Box::new(meta)));
     }
     let Ok(bytes) = std::fs::read(&full) else { return Ok(Added::LeftToLibgit2) };
     let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
-    let id = git2::Oid::hash_object(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
+    let id = super::format_of(repo)?.hash(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     if !odb.exists(id) {
         odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     }
-    Ok(Added::Stored(id, meta))
+    Ok(Added::Stored(id, Box::new(meta)))
 }
 
 /// The blob of a large file that is stored as it is: copied in pieces, never held.
@@ -1036,6 +1066,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     refuse_inside_submodule(&txn.index, &paths)?;
     let plan = plan_stage(git, location, &txn, &workdir, &paths, cancel)?;
     phase("planned");
+    let embedded = open_embedded(&workdir, &plan.embedded)?;
     let (converter, plans) = {
         let names = ConversionNames::new(git, &txn.repo, STAGE)?;
         let converter = names.converter(STAGE)?;
@@ -1107,8 +1138,8 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
         add_files(&mut txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
     }
     phase("files added");
-    for path in &plan.embedded {
-        stage_pointer(&mut txn, &workdir, path)?;
+    for (path, inner) in &embedded {
+        stage_pointer(&mut txn, &workdir, path, inner)?;
     }
     cancel.check()?;
     let txn_advice = advice_setting(&txn.repo);

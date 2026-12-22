@@ -269,13 +269,7 @@ fn verified_folder(
 }
 
 /// Removes `name` inside `parent`; whether it is gone. What stays is told in `notes`.
-fn delete_entry(
-    root: &Path,
-    parent: &Folder,
-    name: &OsStr,
-    rel: &str,
-    notes: &mut Notes,
-) -> bool {
+fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &mut Notes) -> bool {
     let path = wide(&parent.path.join(name));
     if let Err(error) = super::failpoint(&format!("remove-untracked:entry:{rel}")) {
         notes.add(format!("{rel} was left as it is ({error})"));
@@ -335,7 +329,7 @@ thread_local! {
 }
 
 /// Tests: the entries deleted by their name below a held folder (on any thread).
-#[cfg(test)]
+#[cfg(all(test, windows))]
 static RELATIVE_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether the pinned walk deletes by names below the held folder (S3 F4): an experiment, compared with the deletes by
@@ -933,7 +927,9 @@ mod pin_tests {
             assert!(!moved.exists());
         }
         // and nothing can take their place
-        assert!(!junction(&base.join("top/mid/leaf"), &outside) || std::fs::read_dir(&outside).unwrap().next().is_none());
+        assert!(
+            !junction(&base.join("top/mid/leaf"), &outside) || std::fs::read_dir(&outside).unwrap().next().is_none()
+        );
         assert!(std::fs::symlink_metadata(&leaf).unwrap().is_dir(), "still a plain folder");
         drop(held);
         assert!(std::fs::rename(&leaf, base.join("moved-after")).is_ok(), "released: it can be renamed again");

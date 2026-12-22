@@ -115,15 +115,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 # libgit2 for the built-in Git engine of sgd_core: reads, writes and the network (clone, fetch, push over HTTPS and SSH).
-# HTTPS is WinHTTP on Windows, SecureTransport on macOS and OpenSSL 3 on Linux; SSH is libssh2 on OpenSSL 3 everywhere
+# HTTPS is WinHTTP on Windows, OpenSSL 3 checked against the system trust store (SecTrust) on macOS and OpenSSL 3 on Linux;
+# SSH is libssh2 on OpenSSL 3 everywhere
 # (crates/sgd_core/Cargo.toml says where OpenSSL comes from; tools/gpui/licences.py says why that is allowed).
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2", "https", "ssh"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2", "https", "ssh"] }
 
 [patch.crates-io]
-# libgit2-sys 0.18.9+1.9.8 as published, with one change: libgit2 no longer looks for git.exe on PATH or in the registry to guess a
+# libgit2-sys 0.19.0+2.0.0 as published, with one change: libgit2 no longer looks for git.exe on PATH or in the registry to guess a
 # system folder (third_party/libgit2-sys/README.md). Cargo applies only the root workspace's patches.
 libgit2-sys = { path = "third_party/libgit2-sys" }
-# git2 0.21.0 as published, with changes so that text from a server that is not UTF-8 no longer panics in a callback
+# git2 0.22.0 as published, with changes so that text from a server that is not UTF-8 no longer panics in a callback
 # (third_party/git2/PATCHED.md). Cargo applies only the root workspace's patches.
 git2 = { path = "third_party/git2" }
 # The grammar crates' `tree-sitter-language` from the tree-sitter revision above.

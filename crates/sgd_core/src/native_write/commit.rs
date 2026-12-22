@@ -31,9 +31,10 @@ use super::refs::{HeadState, moved, subject};
 use crate::model::{Identity, RepositoryLocation};
 use crate::object_id::Format;
 use crate::process::git_error;
+pub(crate) use crate::ref_store::ref_error;
 use crate::{Cancel, Git};
 use anyhow::Result;
-use git2::{ErrorCode, Oid, Repository};
+use git2::{Oid, Repository};
 use std::path::Path;
 use std::time::Duration;
 
@@ -136,20 +137,6 @@ fn same(a: &Path, b: &Path) -> bool {
 
 pub(crate) fn commit_environment(repo: &Repository) -> Vec<(String, String)> {
     vec![("GIT_INDEX_FILE".into(), git_path(repo, "index")), ("GIT_EDITOR".into(), ":".into())]
-}
-
-/// Maps a failed ref update to Git's wording or to a held lock.
-pub(crate) fn ref_error(operation: &str, repo: &Repository, name: &str, error: git2::Error) -> anyhow::Error {
-    if super::is_locked(&error) {
-        return super::lock_error(operation, format!("{}.lock", name));
-    }
-    match error.code() {
-        ErrorCode::Modified | ErrorCode::Exists | ErrorCode::NotFound => {
-            let _ = repo;
-            moved(name)
-        }
-        _ => super::fatal(&error),
-    }
 }
 
 /// The line `<old> <new> <ref>` of a `reference-transaction` hook; no id is the zeros of the repository's format.

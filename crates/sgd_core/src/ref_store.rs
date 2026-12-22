@@ -3,19 +3,19 @@
 //! Today there is one backend, Git's files, and repositories with reftables are refused when they are opened
 //! (`native_open.rs`).
 
+mod batch;
 pub(crate) mod files;
 pub mod head;
 mod logs;
 pub mod refs;
 pub(crate) mod stash_log;
 
+pub(crate) use batch::{Batch, ref_error, update, update_ref};
 pub(crate) use logs::{StagedLog, remove_log};
 
 // what the modules below reach as `super::..`
 use crate::native_write::{failpoint, fatal, identity, index_txn, lock_error, lock_file, merge_state};
 use anyhow::Result;
-use git2::{Repository, Signature};
-use identity::Ident;
 use std::path::Path;
 
 /// Whether the repository with this common folder keeps its references in reftables instead of files.
@@ -65,39 +65,17 @@ pub(crate) fn pseudo_bytes(git_dir: &Path, which: Pseudo) -> std::io::Result<Vec
     std::fs::read(git_dir.join(which.name()))
 }
 
+/// Whether anything of that name is there, a folder too.
+pub(crate) fn pseudo_exists(git_dir: &Path, which: Pseudo) -> bool {
+    git_dir.join(which.name()).exists()
+}
+
+/// Removes it, if it is there.
+pub(crate) fn remove_pseudo(git_dir: &Path, which: Pseudo) {
+    let _ = std::fs::remove_file(git_dir.join(which.name()));
+}
+
 /// Sets it to `id`, under a lock of its own.
 pub(crate) fn set_pseudo(git_dir: &Path, which: Pseudo, id: git2::Oid) -> Result<()> {
     merge_state::write_file(&git_dir.join(which.name()), format!("{id}\n").as_bytes())
-}
-
-/// One ref update with the reflog identity given directly (libgit2 would take `user.name` and `user.email`, or
-/// "unknown", which is not what Git does when `committer.*` or the environment name someone else). The ref is locked
-/// first and its value checked under the lock: `expected` is the value it must have (`None`: it must not exist), so a
-/// competing writer that won is never overwritten. Errors keep libgit2's codes (`Locked`, `Modified`, `Exists`).
-pub(crate) fn update_ref(
-    repo: &Repository,
-    name: &str,
-    new: git2::Oid,
-    expected: Option<git2::Oid>,
-    who: &Ident,
-    message: &str,
-) -> std::result::Result<(), git2::Error> {
-    let signature = Signature::now(&who.name, &who.email)?;
-    let mut transaction = repo.transaction()?;
-    transaction.lock_ref(name)?;
-    let current = match repo.find_reference(name) {
-        Ok(reference) => reference.target(),
-        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    if current != expected {
-        let (code, what) = if expected.is_none() {
-            (git2::ErrorCode::Exists, "already exists")
-        } else {
-            (git2::ErrorCode::Modified, "is at a different value than expected")
-        };
-        return Err(git2::Error::new(code, git2::ErrorClass::Reference, format!("reference '{name}' {what}")));
-    }
-    transaction.set_target(name, new, Some(&signature), message)?;
-    transaction.commit()
 }

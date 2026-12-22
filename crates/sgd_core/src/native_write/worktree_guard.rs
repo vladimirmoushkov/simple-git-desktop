@@ -44,9 +44,9 @@ use super::worktree_writer::{
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
-use crate::native_patch::attributes::{IndexBlobs, ReadOrder};
+use crate::native_patch::attributes::{IndexBlob, IndexBlobs, ReadOrder};
 use crate::native_patch::convert::{Converter, Plan};
-use crate::process::{git_error, unsupported_error};
+use crate::process::{Decline, git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, IndexEntry, Oid, Repository};
 use std::collections::{HashMap, HashSet};
@@ -836,20 +836,10 @@ pub(crate) fn prove_move_with(
     // The names come from trees, which are data from a server: before any other rule, and on every system, a name that
     // Git itself would not write (a `..` part, `.git` in any spelling) or that this system cannot hold refuses the
     // move. libgit2's checkout did this for us; the writer of this engine does not use it.
-    let mut named: Vec<String> = Vec::new();
-    // `core.protectNTFS` and `core.protectHFS` as Git reads them, over each system's default
-    let protect = repo
-        .config()
-        .map(|config| path_rules::Protect::from_config(&config, System::here()))
-        .unwrap_or(path_rules::Protect::default_for(System::here()));
-    for change in changes {
-        for side in [change.old, change.new].into_iter().flatten() {
-            if let Some(problem) = path_rules::refuse_path_with(&change.path, side.1, System::here(), protect) {
-                named.push(format!("{} ({problem})", change.path.escape_debug()));
-                break;
-            }
-        }
-    }
+    let named: Vec<String> = forbidden_names(repo, changes)
+        .into_iter()
+        .map(|(path, problem)| format!("{} ({problem})", path.escape_debug()))
+        .collect();
     if !named.is_empty() {
         return Err(unsupported_error(
             operation.to_string(),
@@ -861,15 +851,7 @@ pub(crate) fn prove_move_with(
     // Windows cannot create a long path unless `core.longpaths` is on: Git for Windows stops there ("Filename too
     // long"), so this refuses before a file is written
     {
-        let longpaths = config.get_bool("core.longpaths").unwrap_or(false);
-        let base = workdir.to_string_lossy();
-        let base_len = base.trim_end_matches(['/', '\\']).encode_utf16().count();
-        let long: Vec<String> = changes
-            .iter()
-            .filter(|c| matches!(c.new, Some((_, mode)) if mode != GITLINK))
-            .filter(|c| path_rules::too_long_for(base_len, &c.path, System::here(), longpaths))
-            .map(|c| c.path.clone())
-            .collect();
+        let long = too_long(workdir, &config, changes);
         if !long.is_empty() {
             return Err(unsupported_error(
                 operation.to_string(),
@@ -1488,7 +1470,221 @@ pub(crate) fn prove_move_with(
         stale_temps: stale.into_iter().collect(),
         during: request.wording.during,
         root_identity: super::lock_owner::file_identity(workdir),
+        first_checkout: false,
     }))
+}
+
+/// The names of a move that `repo`'s settings and this system forbid (rule 6): each with the reason.
+fn forbidden_names(repo: &Repository, changes: &[Change]) -> Vec<(String, &'static str)> {
+    // `core.protectNTFS` and `core.protectHFS` as Git reads them, over each system's default
+    let protect = repo
+        .config()
+        .map(|config| path_rules::Protect::from_config(&config, System::here()))
+        .unwrap_or(path_rules::Protect::default_for(System::here()));
+    let problem = |change: &Change| {
+        [change.old, change.new]
+            .into_iter()
+            .flatten()
+            .find_map(|side| path_rules::refuse_path_with(&change.path, side.1, System::here(), protect))
+    };
+    changes.iter().filter_map(|change| Some((change.path.clone(), problem(change)?))).collect()
+}
+
+/// The paths of the move that Windows cannot create in `workdir` (`core.longpaths` is not on).
+fn too_long(workdir: &Path, config: &git2::Config, changes: &[Change]) -> Vec<String> {
+    let longpaths = config.get_bool("core.longpaths").unwrap_or(false);
+    let base = workdir.to_string_lossy();
+    let base_len = base.trim_end_matches(['/', '\\']).encode_utf16().count();
+    changes
+        .iter()
+        .filter(|c| matches!(c.new, Some((_, mode)) if mode != GITLINK))
+        .filter(|c| path_rules::too_long_for(base_len, &c.path, System::here(), longpaths))
+        .map(|c| c.path.clone())
+        .collect()
+}
+
+/// What [`prove_first_checkout`] answers.
+pub(crate) struct FirstCheckout {
+    pub token: Token,
+    /// Files that name a filter or an encoding: written as they are stored. The path, the attribute and its value.
+    pub stored: Vec<(String, &'static str, String)>,
+    /// Files whose conversion could not be decided, each with the reason: written as they are stored.
+    pub undecided: Vec<String>,
+}
+
+/// The `.gitattributes` files of the tree a first checkout writes, as Git's checkout reads them: from the index, by their
+/// exact names. Git doesn't look at the mode there, so the target of a link of that name is read as its rules; a submodule
+/// has none. Nothing is on the disk yet, so nothing is read there.
+struct TreeRules<'a> {
+    repo: &'a Repository,
+    files: HashMap<&'a str, (Oid, u32)>,
+}
+
+impl IndexBlobs for TreeRules<'_> {
+    fn attribute_blob(&self, path: &str) -> Result<IndexBlob, Decline> {
+        match self.files.get(path) {
+            None => Ok(IndexBlob::Removed),
+            Some((_, mode)) if *mode == GITLINK => Ok(IndexBlob::Removed),
+            Some((id, _)) => {
+                let small = self.repo.odb().and_then(|odb| odb.read_header(*id)).is_ok_and(|(size, kind)| {
+                    kind == git2::ObjectType::Blob && size as u64 <= crate::native::SMALL_WORKING_FILE_LIMIT
+                });
+                let blob = small.then(|| self.repo.find_blob(*id).ok()).flatten();
+                blob.map(|blob| IndexBlob::Regular(blob.content().to_vec()))
+                    .ok_or_else(|| Decline::new(format!("{path} could not be read or is large")))
+            }
+        }
+    }
+}
+
+/// The proof of a clone's first checkout: `changes` adds every file of HEAD's tree to the working folder of `repo`, which
+/// holds nothing but `.git` and has no index yet (`index` is the locked, empty copy). There is nothing of the user's to
+/// lose, so no path is looked at and nothing is compared; what comes from the server is checked as for any move: every
+/// name, before the first file is written, and every object. What Git converts and this engine does not is no reason to
+/// refuse a clone: the file is written as stored, and the answer names it.
+pub(crate) fn prove_first_checkout(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    changes: &[Change],
+    during: &'static str,
+) -> Result<FirstCheckout> {
+    const NOTHING: &str = "no file was written";
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| git_error(format!("fatal: the repository has no working folder; {NOTHING}"), 128))?;
+    let named = forbidden_names(repo, changes);
+    if !named.is_empty() {
+        let mut text = String::new();
+        for (path, problem) in named.iter().take(5) {
+            text.push_str(&format!("error: invalid path '{}' ({problem})\n", path.escape_debug()));
+        }
+        if named.len() > 5 {
+            text.push_str(&format!("and {} more\n", named.len() - 5));
+        }
+        return Err(git_error(format!("{text}fatal: unable to checkout working tree; {NOTHING}"), 128));
+    }
+    // The writer's own lock, which no setting turns off (a name that is another file's on this system): said here, by
+    // name, since the writer would stop at it.
+    let aliases: Vec<String> = changes
+        .iter()
+        .filter_map(|change| {
+            let problem = path_rules::alias_problem(&change.path)
+                .or_else(|| (!path_rules::only_plain_components(&change.path)).then_some("not a plain name"))?;
+            Some(format!("{} ({problem})", change.path.escape_debug()))
+        })
+        .collect();
+    if !aliases.is_empty() {
+        return Err(git_error(
+            format!(
+                "error: {} cannot be written safely, whatever core.protectNTFS says; {NOTHING}. Git writes such names \
+                 when that setting is off",
+                shown(&aliases)
+            ),
+            128,
+        ));
+    }
+    let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|e| super::fatal(&e))?;
+    let long = too_long(workdir, &config, changes);
+    if !long.is_empty() {
+        return Err(git_error(
+            format!("error: {TOO_LONG}: {}; {NOTHING}. Git needs core.longpaths for these as well", shown(&long)),
+            128,
+        ));
+    }
+    let root_identity = super::lock_owner::file_identity(workdir);
+    let mut others: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(workdir)? {
+        let name = entry?.file_name();
+        if name != ".git" {
+            others.push(name.to_string_lossy().into_owned());
+        }
+    }
+    if !others.is_empty() || !index.is_empty() {
+        others.sort();
+        let what = if others.is_empty() { "its index has entries".to_string() } else { shown(&others) };
+        return Err(git_error(
+            format!("fatal: another program put something in the new folder ({what}); {NOTHING}"),
+            128,
+        ));
+    }
+
+    // Every file is written once, with the bytes Git gives it by the rules of the tree being written.
+    let mut stored = Vec::new();
+    let mut undecided = Vec::new();
+    let converter = Converter::from_config(&config);
+    let attributes = FilterCheck::new(git, repo, "clone", ReadOrder::IndexThenFile).map_err(|error| error.to_string());
+    let rules = TreeRules {
+        repo,
+        files: changes
+            .iter()
+            .filter(|change| change.path == ".gitattributes" || change.path.ends_with("/.gitattributes"))
+            .filter_map(|change| Some((change.path.as_str(), change.new?)))
+            .collect(),
+    };
+    let odb = repo.odb().map_err(|e| super::fatal(&e))?;
+    let mut absent: Vec<String> = Vec::new();
+    let mut jobs: Vec<Job> = Vec::with_capacity(changes.len());
+    for change in changes {
+        let Some((id, mode)) = change.new else { continue };
+        let mut plan = None;
+        if mode & 0o170000 == 0o100000 {
+            let planned = match (&converter, &attributes) {
+                (Err(reason), _) | (_, Err(reason)) => Err(reason.clone()),
+                (Ok(converter), Ok(attributes)) => attributes
+                    .resolve(&change.path, &rules)
+                    .map(|resolved| converter.plan(&resolved))
+                    .map_err(|decline| decline.to_string()),
+            };
+            match planned {
+                Ok(Ok(found)) => plan = Some(found),
+                Ok(Err(unconverted)) => {
+                    stored.push((change.path.clone(), unconverted.attribute, unconverted.value));
+                }
+                Err(reason) => undecided.push(format!("{}: {reason}", change.path)),
+            }
+        }
+        let mut size = 0;
+        if mode != GITLINK {
+            // the object is there, and how large it is (large files are written one at a time)
+            match odb.read_header(id) {
+                Ok((found, _)) => size = found as u64,
+                Err(_) => absent.push(change.path.clone()),
+            }
+        }
+        jobs.push(Job {
+            path: change.path.clone(),
+            old: None,
+            new: change.new,
+            seen: Seen { kind: Kind::Missing, len: 0, modified: None },
+            plan,
+            size,
+            already: false,
+        });
+    }
+    if !absent.is_empty() {
+        return Err(git_error(format!("fatal: {MISSING}: {}; {NOTHING}", shown(&absent)), 128));
+    }
+    // (with settings Git refuses no file has a plan, so the converter of an empty configuration converts nothing)
+    let converter = match converter {
+        Ok(converter) => converter,
+        Err(_) => git2::Config::new()
+            .map_err(|e| super::fatal(&e))
+            .and_then(|empty| Converter::from_config(&empty).map_err(|reason| git_error(reason, 128)))?,
+    };
+    let token = Token(Prepared {
+        workdir: workdir.to_path_buf(),
+        git_dir: repo.path().to_path_buf(),
+        settings: Settings::read(repo),
+        converter,
+        jobs,
+        prints: changes.iter().map(|change| (change.path.clone(), None)).collect(),
+        stale_temps: Vec::new(),
+        during,
+        root_identity,
+        first_checkout: true,
+    });
+    Ok(FirstCheckout { token, stored, undecided })
 }
 
 fn shown(paths: &[String]) -> String {

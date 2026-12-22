@@ -405,12 +405,26 @@ fn remove_old(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether creating `path` failed with `error` because something has that name. Windows answers "access denied", not
+/// "exists", where a folder, a folder link or a junction has it, so then the name itself is looked at (no link is
+/// followed).
+fn taken(error: &std::io::Error, path: &Path) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || (error.kind() == std::io::ErrorKind::PermissionDenied && std::fs::symlink_metadata(path).is_ok())
+}
+
 /// Creates the file at `path` after the old one was removed. On Windows the name of a file that is delete pending
-/// answers "access denied" for a moment; that is retried for a short time, and then reported by name.
-fn create_after_delete(path: &Path, options: &std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+/// answers "access denied" for a moment; that is retried for a short time, and then reported by name. With
+/// `nothing_deleted` (a first checkout) a name that is there is not waited for.
+fn create_after_delete(
+    path: &Path,
+    options: &std::fs::OpenOptions,
+    nothing_deleted: bool,
+) -> std::io::Result<std::fs::File> {
     let started = std::time::Instant::now();
     loop {
         match super::lock_file::create_exclusive_with(path, |path| options.open(path)) {
+            Err(error) if nothing_deleted && taken(&error, path) => return Err(error),
             Err(error) if retryable(&error) && started.elapsed() < REPLACE_RETRY => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -476,9 +490,20 @@ pub(super) struct Prepared {
     /// What the system calls the working folder when the proof was made (its volume and file id): a plain folder that is
     /// renamed into its name has the same canonical path and another id. None where it could not be read.
     pub root_identity: Option<String>,
+    /// The first checkout of a clone: the folder held nothing but `.git` when the proof was made. Nothing is ever removed
+    /// or replaced then, so no path is looked at again before it is made (the system's exclusive create answers whether
+    /// something is there); no record is kept, since there is no second try; and the index entries, the files that
+    /// failed and the names the disk cannot hold beside another go back to the caller (see [`Applied`]).
+    pub first_checkout: bool,
 }
 
 impl Prepared {
+    /// What a file that was not written looks like afterwards, for the end of a notice. A first checkout that fails has
+    /// no index, so there is nothing to say.
+    fn shows(&self) -> &'static str {
+        if self.first_checkout { "" } else { "; it shows as changed" }
+    }
+
     /// The working folder is still the one the proof saw.
     fn root_holds(&self) -> bool {
         self.root_identity.is_none() || super::lock_owner::file_identity(&self.workdir) == self.root_identity
@@ -535,6 +560,13 @@ pub struct Applied {
     pub created: Vec<PathBuf>,
     /// The folders above those paths that this move made itself (`create_dir` answered yes), in no particular order.
     pub created_folders: Vec<PathBuf>,
+    /// A first checkout only: the index entries of every path, which are not in the index yet.
+    pub entries: Vec<IndexEntry>,
+    /// A first checkout only: the files that could not be written, each with the reason (not in `notices`).
+    pub failed: Vec<String>,
+    /// A first checkout only: the paths the disk cannot hold beside another that differs only in capitals (not in
+    /// `notices`).
+    pub clashed: Vec<String>,
 }
 
 /// What the workers of one move created themselves (shared by all of them).
@@ -1011,7 +1043,10 @@ enum Place {
 /// and removes what stands in the way of each, so the last one stays: `C.TXT` goes for `c.txt`, `B/x` for a file `b`, a
 /// file `A` for `a/x`; a folder keeps the spelling it was first made with. Here the order is played through on the names
 /// alone, so that nothing has to be written only to be removed again.
-fn find_clashes(writes: &[&Job]) -> Clashes {
+///
+/// `first_checkout`: Git's *clone* differs from its switch in one case. A folder with files in it stays where a link of
+/// the same name comes after it (`D/x`, then a link `d`: the switch ends with the link, the clone with `D/x`).
+fn find_clashes(writes: &[&Job], first_checkout: bool) -> Clashes {
     // nearly every move has no such names: one look at each path and each folder says so
     let mut files: HashSet<String> = HashSet::with_capacity(writes.len());
     let mut folders: HashMap<String, &str> = HashMap::new();
@@ -1081,6 +1116,10 @@ fn find_clashes(writes: &[&Job]) -> Clashes {
         // a folder goes with everything in it (`0` is the character after `/`)
         let inside: Vec<String> =
             places.range(format!("{key}/")..format!("{key}0")).map(|(name, _)| name.clone()).collect();
+        if first_checkout && !inside.is_empty() && writes[at].new.is_some_and(|(_, mode)| mode == SYMLINK) {
+            lost.insert(at, depth(path));
+            continue;
+        }
         for name in inside.iter().chain([&key]) {
             let others = match places.remove(name) {
                 Some(Place::File(other)) => vec![other],
@@ -1292,6 +1331,9 @@ impl Worker<'_> {
     }
 
     fn write(&mut self, job: &Job) -> Outcome {
+        if self.prepared.first_checkout {
+            crate::network_clone_files::inject_writer_panic();
+        }
         let outcome = self.write_job(job);
         self.finished.fetch_add(1, Ordering::Relaxed);
         outcome
@@ -1366,16 +1408,29 @@ impl Worker<'_> {
             Err(reason) => return Outcome::Failed(format!("{} was not written ({reason})", job.path)),
         };
         if mode == GITLINK {
+            // (Git never compares a submodule by the stat of its folder; a clone's entry has it as Git's has)
+            let entry = || {
+                let meta = std::fs::symlink_metadata(&path).ok().filter(|_| self.prepared.first_checkout);
+                entry_from(&job.path, mode, id, meta.map(|meta| stat_of(&meta)).as_ref())
+            };
             return match std::fs::create_dir(&path) {
                 Ok(()) => {
                     Made::file(self.made, &path);
-                    Outcome::Wrote(entry_from(&job.path, mode, id, None))
+                    Outcome::Wrote(entry())
                 }
+                // a folder is what a submodule needs; a link in its place is never taken for one
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Outcome::Wrote(entry_from(&job.path, mode, id, None))
+                    if see(&path).kind == Kind::Dir {
+                        Outcome::Wrote(entry())
+                    } else {
+                        self.in_the_way(job)
+                    }
                 }
                 Err(error) => Outcome::Failed(format!("{} was not made ({})", job.path, reason(&error))),
             };
+        }
+        if mode == SYMLINK && self.prepared.first_checkout {
+            return self.link_in_place(job, &path, id);
         }
         if mode != SYMLINK {
             return self.write_in_place(job, &path, id, mode);
@@ -1441,6 +1496,43 @@ impl Worker<'_> {
         }
     }
 
+    /// Something this move did not put there has the name: it is somebody's, and stays.
+    fn in_the_way(&self, job: &Job) -> Outcome {
+        Outcome::Kept(format!(
+            "{} was made by another program while {} and was left as it is; it shows as changed",
+            job.path, self.prepared.during
+        ))
+    }
+
+    /// A link of a first checkout, made at its own name: creating a link never replaces what is there, where the rename
+    /// of a temporary one would. Without `core.symlinks` it is a plain file that holds the target, as Git writes it.
+    fn link_in_place(&mut self, job: &Job, path: &Path, id: Oid) -> Outcome {
+        if !self.prepared.settings.symlinks {
+            return self.write_in_place(job, path, id, SYMLINK);
+        }
+        let failed = |text: String| Outcome::Failed(format!("{} was not written ({text})", job.path));
+        if let Err(error) = super::failpoint(&format!("worktree:create:{}", job.path)) {
+            return failed(reason(&error));
+        }
+        let root = self.prepared.workdir.clone();
+        let made = match self.repo() {
+            Ok(repo) => match repo.find_blob(id) {
+                Ok(blob) => make_link(blob.content(), path, true, &root),
+                Err(error) => return failed(error.message().to_string()),
+            },
+            Err(text) => return failed(text),
+        };
+        match made {
+            Ok(meta) => {
+                Made::file(self.made, path);
+                Outcome::Wrote(entry_from(&job.path, SYMLINK, id, Some(&stat_of(&meta))))
+            }
+            Err(error) if disk_full(&error) => Outcome::Full(reason(&error)),
+            Err(error) if taken(&error, path) => self.in_the_way(job),
+            Err(error) => failed(reason(&error)),
+        }
+    }
+
     /// A regular file or an executable, as Git writes it: the old file (what the proof saw, looked at once more) is
     /// removed, the new one is created at its own name (`create_new`: a file somebody made in between is never
     /// replaced) and written, and its stat is taken from the open handle. No temporary file and no rename.
@@ -1467,7 +1559,7 @@ impl Worker<'_> {
         let content = self.prepared.converter.to_worktree(plan, blob.content(), id);
         // the second look: the target is what the proof saw, or it stays (the kind from the metadata's own attributes);
         // made on a handle that also deletes it, so what is deleted is what was looked at
-        let (now, meta, held) = second_look(path);
+        let (now, meta, held) = if self.prepared.first_checkout { (MISSING, None, None) } else { second_look(path) };
         if now != job.seen {
             // a folder that the proof saw (its files were removed, it may be gone or left empty) is not a change
             let folder_went = job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing);
@@ -1481,7 +1573,11 @@ impl Worker<'_> {
         let removed_old = matches!(now.kind, Kind::File | Kind::Link);
         if removed_old {
             if let Err(error) = delete_seen(held, path, meta.as_ref()) {
-                return Outcome::Failed(format!("{} was not written ({}); it shows as changed", job.path, reason(&error)));
+                return Outcome::Failed(format!(
+                    "{} was not written ({}); it shows as changed",
+                    job.path,
+                    reason(&error)
+                ));
             }
         } else {
             drop(held);
@@ -1490,6 +1586,7 @@ impl Worker<'_> {
             return Outcome::Failed(format!("{} is a folder with files in it and was not replaced", job.path));
         }
         let gone_note = if removed_old { "; the old file is gone" } else { "" };
+        let shows = self.prepared.shows();
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1498,32 +1595,20 @@ impl Worker<'_> {
             options.mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
         }
         if let Err(error) = super::failpoint(&format!("worktree:create:{}", job.path)) {
-            return Outcome::Failed(format!(
-                "{} was not written ({}){gone_note}; it shows as changed",
-                job.path,
-                reason(&error)
-            ));
+            return Outcome::Failed(format!("{} was not written ({}){gone_note}{shows}", job.path, reason(&error)));
         }
-        let created = create_after_delete(path, &options);
+        let created = create_after_delete(path, &options, self.prepared.first_checkout);
         let mut file = match created {
             Ok(file) => {
                 Made::file(self.made, path);
                 file
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // somebody made a file here between the delete and the create: it is theirs and stays
-                return Outcome::Kept(format!(
-                    "{} was made by another program while {} and was left as it is; it shows as changed",
-                    job.path, self.prepared.during
-                ));
-            }
+            // somebody made a file here between the delete (or the proof) and the create: it is theirs and stays
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return self.in_the_way(job),
+            Err(error) if self.prepared.first_checkout && taken(&error, path) => return self.in_the_way(job),
             Err(error) if disk_full(&error) => return Outcome::Full(format!("{}{gone_note}", reason(&error))),
             Err(error) => {
-                return Outcome::Failed(format!(
-                    "{} was not written ({}){gone_note}; it shows as changed",
-                    job.path,
-                    reason(&error)
-                ));
+                return Outcome::Failed(format!("{} was not written ({}){gone_note}{shows}", job.path, reason(&error)));
             }
         };
         if let Err(error) = std::io::Write::write_all(&mut file, &content) {
@@ -1532,7 +1617,7 @@ impl Worker<'_> {
                 Outcome::Full(format!("{}{gone_note}", reason(&error)))
             } else {
                 Outcome::Failed(format!(
-                    "{} was not written completely ({}){gone_note}; it shows as changed",
+                    "{} was not written completely ({}){gone_note}{shows}",
                     job.path,
                     reason(&error)
                 ))
@@ -2011,7 +2096,8 @@ fn apply_counting(
     // Under the locks, with the proof behind us: the temporary files of an earlier stopped move go now, not before (a
     // refusal deletes nothing)
     remove_stale_temps(&prepared.workdir, &prepared.stale_temps, index);
-    if writes.iter().any(|job| !job.already)
+    if !prepared.first_checkout
+        && writes.iter().any(|job| !job.already)
         && let Err(error) = save_record(&prepared.git_dir, &writes)
     {
         return Err(stopped(
@@ -2117,7 +2203,7 @@ fn apply_counting(
     // the others, the ones it takes the place of wait until everything else is there. So no two writes meet, and which
     // file stays does not depend on which worker came first. A folder spelled in several ways is made first, as Git
     // spells it.
-    let clashes = find_clashes(&writes);
+    let clashes = find_clashes(&writes, prepared.first_checkout);
     if !clashes.folders.is_empty() {
         let mut worker = make_worker();
         for folder in &clashes.folders {
@@ -2190,6 +2276,7 @@ fn apply_counting(
     }
     // the writes whose place another one took: on a disk that ignores capitals they stay out, as with Git
     let mut worker = make_worker();
+    let mut clashed: Vec<String> = Vec::new();
     for (at, lost) in &clashes.lost {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -2197,6 +2284,7 @@ fn apply_counting(
         let job = writes[*at];
         let outcome = if lost.is_real(&prepared.workdir) {
             finished.fetch_add(1, Ordering::Relaxed);
+            clashed.push(job.path.clone());
             Outcome::Kept(format!(
                 "{} differs only in capitals from another path of the branch, and this disk holds only one of them; it was not written",
                 job.path
@@ -2212,8 +2300,20 @@ fn apply_counting(
     }
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut written: Vec<Vec<u8>> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let left_out: HashSet<&str> = clashed.iter().map(String::as_str).collect();
     for (job, answer) in done {
         match answer {
+            // the caller words these itself; the entries are as below
+            Some(Outcome::Failed(text)) if prepared.first_checkout => {
+                failed.push(text);
+                let (id, mode) = job.new.expect("a write has a target");
+                entries.push(entry_from(&job.path, mode, id, None));
+            }
+            Some(Outcome::Kept(_)) if prepared.first_checkout && left_out.contains(job.path.as_str()) => {
+                let (id, mode) = job.new.expect("a write has a target");
+                entries.push(entry_from(&job.path, mode, id, None));
+            }
             Some(Outcome::Wrote(entry)) => {
                 written.push(entry.path.clone());
                 entries.push(entry);
@@ -2244,6 +2344,10 @@ fn apply_counting(
     }
 
     injected("worktree:index", true, notices.clone())?;
+    if prepared.first_checkout {
+        let Made { files, folders } = Made::take(&made);
+        return Ok(Applied { notices, written, created: files, created_folders: folders, entries, failed, clashed });
+    }
     // 3. the index: removals first (the entries that had the skip-worktree flag are noted before they go)
     let old_skip: HashMap<&str, ()> = writes
         .iter()
@@ -2294,7 +2398,7 @@ fn apply_counting(
         }
     }
     let Made { files, folders } = Made::take(&made);
-    Ok(Applied { notices, written, created: files, created_folders: folders })
+    Ok(Applied { notices, written, created: files, created_folders: folders, ..Applied::default() })
 }
 
 #[cfg(test)]
@@ -2419,15 +2523,20 @@ mod tests {
         assert_eq!(resolve_link("a/l", "../../x"), "x");
     }
 
-    /// What `find_clashes` says of new files (`path`), submodules (`path@`): each lost path, its place and who has it,
+    /// What `find_clashes` says of new files (`path`), submodules (`path@`) and links (`path>`): each lost path, its place and who has it,
     /// then the folders to make first.
-    fn clashes_of(paths: &[&str]) -> (Vec<String>, Vec<String>) {
+    fn clashes_of(paths: &[&str], first_checkout: bool) -> (Vec<String>, Vec<String>) {
+        let mode = |path: &str| match path.as_bytes().last() {
+            Some(b'@') => GITLINK,
+            Some(b'>') => SYMLINK,
+            _ => 0o100644,
+        };
         let jobs: Vec<Job> = paths
             .iter()
             .map(|path| Job {
-                path: path.trim_end_matches('@').to_string(),
+                path: path.trim_end_matches(['@', '>']).to_string(),
                 old: None,
-                new: Some((Oid::ZERO_SHA1, if path.ends_with('@') { GITLINK } else { 0o100644 })),
+                new: Some((Oid::ZERO_SHA1, mode(path))),
                 seen: MISSING,
                 plan: None,
                 size: 0,
@@ -2435,7 +2544,7 @@ mod tests {
             })
             .collect();
         let jobs: Vec<&Job> = jobs.iter().collect();
-        let clashes = find_clashes(&jobs);
+        let clashes = find_clashes(&jobs, first_checkout);
         let lost = clashes.lost.iter().map(|(at, l)| format!("{}: {}={}", jobs[*at].path, l.place, l.taker)).collect();
         (lost, clashes.folders)
     }
@@ -2445,7 +2554,7 @@ mod tests {
         let none: [&str; 0] = [];
         let check = |paths: &[&str], lost: &[&str], folders: &[&str]| {
             assert_eq!(
-                clashes_of(paths),
+                clashes_of(paths, false),
                 (lost.iter().map(|t| t.to_string()).collect(), folders.iter().map(|t| t.to_string()).collect()),
                 "{paths:?}"
             );
@@ -2466,6 +2575,18 @@ mod tests {
         check(&["S@", "s/x"], &none, &["S"]);
         check(&["S@", "s"], &["S: S=s"], &none);
         check(&["S", "s@"], &["S: S=s"], &none);
+        check(&["D/x", "d>"], &["D/x: D=d"], &none);
+    }
+
+    /// The one row in which Git's clone differs from its switch: a folder with files stays where a link comes after it.
+    #[test]
+    fn a_clone_keeps_a_folders_files_where_a_link_has_its_name() {
+        let lost = |paths: &[&str]| clashes_of(paths, true).0;
+        assert_eq!(lost(&["D/x", "D/y", "d>"]), ["d: d=D"]);
+        assert_eq!(lost(&["D>", "d/x"]), ["D: D=d"]);
+        assert_eq!(lost(&["D>", "d"]), ["D: D=d"]);
+        assert_eq!(lost(&["G", "g>"]), ["G: G=g"]);
+        assert_eq!(lost(&["B/x", "b"]), ["B/x: B=b"]);
     }
 }
 
@@ -2539,7 +2660,7 @@ mod in_place_tests {
         std::fs::write(&path, "theirs").unwrap();
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        let error = create_after_delete(&path, &options).expect_err("the name is taken");
+        let error = create_after_delete(&path, &options, false).expect_err("the name is taken");
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,0 +1,750 @@
+//! A clone's files written by the engine's own writer (`SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=writer`), compared with what the
+//! installed Git's own clone leaves: the files, links, folders and their modes, the index's entries, the status, and
+//! nothing left behind in `.git`. Every tree is cloned with one writer and with eight. Then the failures: a clone whose
+//! checkout fails has no index and names the files, and what another program put there stays.
+//!
+//! The tests take turns: some change the test home's global configuration, the umask or a hook of the whole process.
+
+mod common;
+
+use common::{Sandbox, run, run_with};
+use sgd_core::native_write::set_failpoint;
+use sgd_core::native_write::worktree_writer::set_workers;
+use sgd_core::{Cancel, Git, set_clone_own_writer_for_tests, set_clone_worker_panic_for_tests};
+use std::cell::RefCell;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
+
+static TURN: Mutex<()> = Mutex::new(());
+
+/// One test at a time, with the test home's configuration and the hooks as they were when it ends.
+struct Turn {
+    config: PathBuf,
+    original: String,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Turn {
+    fn take() -> Turn {
+        let turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        common::git_executable();
+        let config = PathBuf::from(std::env::var_os("HOME").expect("the test home")).join(".gitconfig");
+        let original = std::fs::read_to_string(&config).unwrap();
+        set_clone_own_writer_for_tests(Some(true));
+        Turn { config, original, _turn: turn }
+    }
+
+    fn global(&self, extra: &str) {
+        std::fs::write(&self.config, format!("{}{extra}", self.original)).unwrap();
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.config, &self.original);
+        set_clone_own_writer_for_tests(None);
+        set_clone_worker_panic_for_tests(false);
+        set_failpoint(None);
+        set_workers(None);
+    }
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+struct Entry {
+    mode: &'static str,
+    path: Vec<u8>,
+    content: Vec<u8>,
+}
+
+fn file(path: &str, content: &str) -> Entry {
+    Entry { mode: "100644", path: path.into(), content: content.into() }
+}
+
+fn program(path: &str, content: &str) -> Entry {
+    Entry { mode: "100755", path: path.into(), content: content.into() }
+}
+
+fn link(path: &str, target: impl AsRef<[u8]>) -> Entry {
+    Entry { mode: "120000", path: path.into(), content: target.as_ref().to_vec() }
+}
+
+fn submodule(path: &str) -> Entry {
+    Entry { mode: "160000", path: path.into(), content: Vec::new() }
+}
+
+/// So many plain files that eight writers have work, in a few folders.
+fn others(count: usize) -> Vec<Entry> {
+    (0..count).map(|n| file(&format!("m{}/n{}/o{n:04}.txt", n % 7, n % 3), &format!("other {n}\n"))).collect()
+}
+
+/// A path as `fast-import` reads it.
+fn quoted(path: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'"'];
+    for byte in path {
+        match byte {
+            b'"' | b'\\' => out.extend([b'\\', *byte]),
+            0x20..=0x7e => out.push(*byte),
+            other => out.extend(format!("\\{other:03o}").into_bytes()),
+        }
+    }
+    out.push(b'"');
+    out
+}
+
+/// A repository whose only branch has one commit with `entries` (names this disk or Git's checks refuse among them).
+fn remote(sandbox: &Sandbox, name: &str, entries: &[Entry]) -> PathBuf {
+    let remote = sandbox.path(&[&format!("{name}.git")]);
+    run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", &text(&remote)]);
+    let mut stream = b"commit refs/heads/main\ncommitter T <t@example.com> 1700000000 +0000\ndata 0\n".to_vec();
+    for entry in entries {
+        let source = if entry.mode == "160000" { "1".repeat(40) } else { "inline".to_string() };
+        stream.extend(format!("M {} {source} ", entry.mode).into_bytes());
+        stream.extend(quoted(&entry.path));
+        stream.push(b'\n');
+        if entry.mode != "160000" {
+            stream.extend(format!("data {}\n", entry.content.len()).into_bytes());
+            stream.extend(&entry.content);
+            stream.push(b'\n');
+        }
+    }
+    let off = ["core.ignorecase", "core.protectNTFS", "core.protectHFS"].map(|key| format!("{key}=false"));
+    let mut command = common::command();
+    command.current_dir(&remote);
+    for setting in &off {
+        command.args(["-c", setting]);
+    }
+    let mut child = command.args(["fast-import", "--quiet"]).stdin(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&stream).unwrap();
+    assert!(child.wait().unwrap().success(), "fast-import");
+    remote
+}
+
+/// Everything in the working folder: the kind and the mode of each name, and its bytes or target.
+fn disk(root: &Path) -> Vec<String> {
+    fn walk(at: &Path, name: &str, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let entry = entry.unwrap();
+            #[cfg(unix)]
+            let own = std::os::unix::ffi::OsStrExt::as_bytes(entry.file_name().as_os_str()).escape_ascii().to_string();
+            #[cfg(not(unix))]
+            let own = entry.file_name().to_string_lossy().into_owned();
+            let spelled = format!("{name}{own}");
+            if spelled == ".git" {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+            #[cfg(unix)]
+            let mode = format!("{:o}", std::os::unix::fs::MetadataExt::mode(&meta));
+            #[cfg(not(unix))]
+            let mode = "-";
+            if meta.file_type().is_symlink() {
+                out.push(format!("{spelled} {mode} -> {:?}", std::fs::read_link(entry.path()).unwrap()));
+            } else if meta.is_dir() {
+                out.push(format!("{spelled}/ {mode}"));
+                walk(&entry.path(), &format!("{spelled}/"), out);
+            } else {
+                out.push(format!("{spelled} {mode} = {}", std::fs::read(entry.path()).unwrap().escape_ascii()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", &mut out);
+    out.sort();
+    out
+}
+
+/// The index's entries with their sizes and flags. Left out: the times, the inode, and (on Windows, where the writer
+/// records 0 for it) the size of a link.
+fn index(clone: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut is_link = false;
+    for line in run(clone, &["ls-files", "--stage", "--debug"]).lines() {
+        if !line.starts_with(' ') {
+            is_link = line.starts_with("120000");
+            lines.push(line.to_string());
+        } else if let Some(at) = line.find("size:")
+            && !(cfg!(windows) && is_link)
+        {
+            lines.push(line[at..].to_string());
+        }
+    }
+    lines
+}
+
+/// What `fsck` says of a clone (it finds fault with some of these trees), and whether it passes.
+fn fsck(clone: &Path) -> (bool, String) {
+    let output = common::command().current_dir(clone).args(["fsck", "--strict", "--no-dangling"]).output().unwrap();
+    (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// What a clone must never leave behind: locks and this engine's own files.
+fn leftovers(clone: &Path) -> Vec<String> {
+    let names = std::fs::read_dir(clone.join(".git")).unwrap().flatten();
+    let mut found: Vec<String> = names
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("lock") || name.contains("sgd"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The files the index says are changed, before anything refreshes it: what `diff-files` lists, and the files and links
+/// whose recorded change and modification times are not the ones the disk has.
+fn not_as_recorded(clone: &Path) -> (String, Vec<String>) {
+    let listed = run(clone, &["diff-files", "--raw"]);
+    #[cfg(not(unix))]
+    let stale = Vec::new();
+    #[cfg(unix)]
+    let stale = {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        let index = git2::Index::open(&clone.join(".git").join("index")).unwrap();
+        let files = index.iter().filter(|entry| entry.mode != 0o160000);
+        let wrong = files.filter(|entry| {
+            let Ok(meta) = std::fs::symlink_metadata(clone.join(std::ffi::OsStr::from_bytes(&entry.path))) else {
+                return true;
+            };
+            let parts = |time: &git2::IndexTime| (i64::from(time.seconds()), i64::from(time.nanoseconds()));
+            parts(&entry.ctime) != (meta.ctime(), meta.ctime_nsec())
+                || parts(&entry.mtime) != (meta.mtime(), meta.mtime_nsec())
+        });
+        wrong.map(|entry| entry.path.escape_ascii().to_string()).collect()
+    };
+    (listed, stale)
+}
+
+/// The files, the index and the status.
+type State = (Vec<String>, Vec<String>, String);
+
+fn state(clone: &Path) -> State {
+    (disk(clone), index(clone), run(clone, &["status", "--porcelain=v2"]))
+}
+
+fn engine() -> Git {
+    common::native(Vec::new())
+}
+
+fn clone(remote: &Path, to: &Path) -> anyhow::Result<Vec<String>> {
+    engine().clone_repository_noticing(&text(remote), to, None, &Cancel::new(), None).map(|(_, notes)| notes)
+}
+
+fn git_clone(sandbox: &Sandbox, remote: &Path, to: &Path) {
+    let arguments = ["clone", "--quiet", "--no-hardlinks", &text(remote), &text(to)];
+    run_with(&[("GIT_LFS_SKIP_SMUDGE", "1")], &sandbox.root, &arguments);
+}
+
+/// Clones `remote` with Git and, with one and with eight writers, with the engine: equal in everything. The notices of
+/// the last clone.
+fn twin(sandbox: &Sandbox, name: &str, remote: &Path) -> Vec<String> {
+    twin_by(sandbox, name, remote, &state)
+}
+
+fn twin_by(sandbox: &Sandbox, name: &str, remote: &Path, state: &dyn Fn(&Path) -> State) -> Vec<String> {
+    let oracle = sandbox.path(&[&format!("{name}-git")]);
+    git_clone(sandbox, remote, &oracle);
+    let their_record = not_as_recorded(&oracle);
+    let theirs = state(&oracle);
+    let mut notes = Vec::new();
+    for writers in [1, 8] {
+        let ours = sandbox.path(&[&format!("{name}-ours-{writers}")]);
+        set_workers(Some(writers));
+        let answer = clone(remote, &ours);
+        set_workers(None);
+        notes = answer.unwrap_or_else(|error| panic!("{name}, {writers} writers: {error:#}"));
+        // (before the status, which refreshes the index)
+        assert_eq!(not_as_recorded(&ours), their_record, "{name}, {writers} writers: changed files (right: Git's)");
+        let mine = state(&ours);
+        assert_eq!(mine.0, theirs.0, "{name}, {writers} writers: the files (right: Git's)");
+        assert_eq!(mine.1, theirs.1, "{name}, {writers} writers: the index (right: Git's)");
+        assert_eq!(mine.2, theirs.2, "{name}, {writers} writers: the status (right: Git's)");
+        assert_eq!(leftovers(&ours), Vec::<String>::new(), "{name}, {writers} writers");
+        assert_eq!(fsck(&ours), fsck(&oracle), "{name}, {writers} writers: fsck (right: Git's)");
+    }
+    notes
+}
+
+fn can_make_links(sandbox: &Sandbox) -> bool {
+    #[cfg(windows)]
+    {
+        let probe = sandbox.path(&["link-probe"]);
+        std::os::windows::fs::symlink_file("target", &probe).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sandbox;
+        true
+    }
+}
+
+/// The steps the writer announces while `body` runs: which files it created itself.
+fn created_by_the_writer(body: impl FnOnce()) -> Vec<String> {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let steps = seen.clone();
+    set_failpoint(Some(Box::new(move |step: &str| {
+        steps.borrow_mut().extend(step.strip_prefix("worktree:create:").map(str::to_string));
+        None
+    })));
+    body();
+    set_failpoint(None);
+    seen.take()
+}
+
+/// The control of every twin here: with the switch on, the files come from the engine's writer; without it, from the
+/// checkout of before.
+#[test]
+fn the_switch_decides_who_writes_the_files_and_is_off_by_default() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_route");
+    let remote = remote(&sandbox, "r", &[file("a.txt", "a\n"), file("b/c.txt", "c\n")]);
+    let route = |on: Option<bool>, name: &str| {
+        set_clone_own_writer_for_tests(on);
+        created_by_the_writer(|| {
+            clone(&remote, &sandbox.path(&[name])).unwrap();
+        })
+    };
+    assert_eq!(route(Some(true), "on"), ["a.txt", "b/c.txt"]);
+    assert_eq!(route(Some(false), "off"), Vec::<String>::new());
+    if std::env::var_os("SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT").is_none() {
+        assert_eq!(route(None, "default"), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn files_programs_links_and_submodules_are_gits() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_kinds");
+    let mut entries = others(300);
+    entries.extend([
+        file("empty", ""),
+        file("deep/er/and/deeper/file", "x"),
+        file("ünï/cödé.txt", "é\n"),
+        file(" leading and trailing", "spaces"),
+        file("crlf.txt", "one\r\ntwo\n"),
+        program("run.sh", "#!/bin/sh\n"),
+        program("deep/run", "x"),
+        submodule("module"),
+        submodule("deep/module"),
+    ]);
+    let remote_plain = remote(&sandbox, "plain", &entries);
+    assert_eq!(twin(&sandbox, "plain", &remote_plain), Vec::<String>::new());
+
+    let links = || {
+        vec![
+            link("a-link", "z-folder"),
+            link("another", "a-link/file"),
+            link("dangling", "nowhere/at/all"),
+            link("deep/up", "../z-folder/file"),
+            link("circle-1", "circle-2"),
+            link("circle-2", "circle-1"),
+            file("z-folder/file", "in the folder\n"),
+        ]
+    };
+    if can_make_links(&sandbox) {
+        entries.extend(links());
+        #[cfg(unix)]
+        entries.extend([
+            link("absolute", "/definitely/not/there"),
+            link("not-text", b"caf\xe9"),
+            link("backslash", "a\\b"),
+        ]);
+        twin(&sandbox, "links", &remote(&sandbox, "links", &entries));
+    }
+    // without links: plain files that hold the target
+    turn.global("[core]\n\tsymlinks = false\n");
+    twin(&sandbox, "no-links", &remote(&sandbox, "no-links", &links()));
+}
+
+/// The modes of files, programs and folders follow the umask, as Git's do.
+#[cfg(unix)]
+#[test]
+fn the_modes_follow_the_umask() {
+    unsafe extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_umask");
+    let mut entries = others(60);
+    entries.extend([program("run.sh", "x"), submodule("module"), link("link", "run.sh")]);
+    let remote = remote(&sandbox, "r", &entries);
+    for mask in [0o077, 0o002, 0o027] {
+        // SAFETY: `umask` only sets the mask of this process; the tests of this binary take turns.
+        let before = unsafe { umask(mask) };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            twin(&sandbox, &format!("mask-{mask:o}"), &remote);
+        }));
+        // SAFETY: as above.
+        unsafe { umask(before) };
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+}
+
+/// Names that differ only in capitals. On a disk that tells them apart every file is there; on one that does not, the
+/// clone ends as Git's clone does (which keeps a folder's files where a link of its name comes later: its switch keeps the link).
+#[test]
+fn names_that_differ_only_in_capitals_are_gits() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_capitals");
+    let mut cases: Vec<(&str, Vec<Entry>)> = vec![
+        ("files", vec![file("C.TXT", "five"), file("c.txt", "sixx-longer")]),
+        ("equal", vec![file("SAME.txt", "s"), file("same.txt", "s")]),
+        ("file-folder", vec![file("A", "one"), file("a/victim.txt", "two")]),
+        ("folder-file", vec![file("B/x", "three"), file("b", "four-longer")]),
+        ("letters", vec![file("É.txt", "upper"), file("é.txt", "in lower case")]),
+        ("submodule-folder", vec![submodule("S"), file("s/x", "1")]),
+        ("shared-folder", vec![file("E/x", "1"), file("e/y", "22")]),
+    ];
+    if can_make_links(&sandbox) {
+        cases.extend([
+            ("folder-link", vec![file("D/x", "seven"), link("d", "../outside")]),
+            ("link-folder", vec![link("D", "../outside"), file("d/x", "file")]),
+            ("link-file", vec![link("D", "target"), file("d", "file")]),
+            ("file-link", vec![file("G", "file"), link("g", "target")]),
+        ]);
+    }
+    let outside = sandbox.path(&["outside"]);
+    std::fs::create_dir_all(&outside).unwrap();
+    // The setting alone changes nothing on a disk that tells capitals apart
+    for (setting, global) in [("", ""), ("-ignorecase", "[core]\n\tignorecase = true\n")] {
+        turn.global(global);
+        for (name, entries) in &mut cases {
+            if setting.is_empty() {
+                entries.extend(others(100));
+            }
+            let name = format!("{name}{setting}");
+            let notes = twin(&sandbox, &name, &remote(&sandbox, &name, entries));
+            println!("{name}: {notes:?}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "a file was written through a link");
+}
+
+/// The rules for a file's conversion come from the tree being written: the files that Git takes for rules, and only
+/// those. What the engine does not convert is written as stored and named.
+#[test]
+fn the_attributes_of_the_tree_decide_the_bytes() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_attributes");
+    let body = "one\ntwo\n$Id$\n";
+    let mut entries = others(100);
+    entries.extend([
+        file(".gitattributes", "*.crlf text eol=crlf\n*.id ident\n\"quoted name.txt\" text eol=crlf\n"),
+        file("a.crlf", body),
+        file("b.id", body),
+        file("quoted name.txt", body),
+        file("sub/.gitattributes", "*.crlf eol=lf\n*.sub text eol=crlf\n"),
+        file("sub/a.crlf", body),
+        file("sub/a.sub", body),
+        file("other/a.sub", body),
+        file("x.global", body),
+    ]);
+    entries.extend([submodule("module/.gitattributes"), file("module/a.crlf", body)]);
+    // names of rules files in capitals are plain files to Git where the disk tells them apart
+    if !cfg!(any(windows, target_os = "macos")) {
+        entries.extend([file("caps/.GitAttributes", "* text eol=crlf\n"), file("caps/a.txt", body)]);
+    }
+    if can_make_links(&sandbox) {
+        entries.extend([
+            file("rules", "* text eol=crlf\n"),
+            link("linked/.gitattributes", "../rules"),
+            file("linked/a.txt", body),
+            // Git takes the text of such a link's target for rules
+            link("target/.gitattributes", "* text eol=crlf"),
+            file("target/a.txt", body),
+        ]);
+    }
+    let global = sandbox.path(&["global-attributes"]);
+    std::fs::write(&global, "*.global text eol=crlf\n").unwrap();
+    let source = remote(&sandbox, "rules", &entries);
+    for (name, settings) in [
+        ("plain", String::new()),
+        ("autocrlf", "[core]\n\tautocrlf = true\n".to_string()),
+        ("file", format!("[core]\n\tattributesFile = {}\n", text(&global))),
+    ] {
+        turn.global(&settings);
+        assert_eq!(twin(&sandbox, name, &source), Vec::<String>::new(), "{name}");
+    }
+    let converted = std::fs::read_to_string(sandbox.path(&["file-ours-8", "x.global"])).unwrap();
+    assert!(converted.contains("\r\n"), "the global attributes file had no effect: {converted:?}");
+
+    turn.global("");
+    let left = [
+        file(".gitattributes", "*.lfs filter=lfs -text\n*.enc working-tree-encoding=UTF-16\n*.txt text eol=crlf\n"),
+        file("big.lfs", "version https://git-lfs.github.com/spec/v1\n"),
+        file("note.enc", "hello\n"),
+        file("a.txt", "a\n"),
+    ];
+    let ours = sandbox.path(&["left"]);
+    let notes = clone(&remote(&sandbox, "left", &left), &ours).unwrap().join("\n");
+    assert!(notes.contains("Git LFS (big.lfs)") && notes.contains("working-tree-encoding (note.enc)"), "{notes}");
+    assert_eq!(std::fs::read(ours.join("note.enc")).unwrap(), b"hello\n");
+    assert_eq!(std::fs::read(ours.join("a.txt")).unwrap(), b"a\r\n");
+
+    // settings Git refuses (it clones nothing then): written as stored, and named
+    turn.global("[core]\n\tsafecrlf = bogus\n");
+    let ours = sandbox.path(&["refused"]);
+    let notes = clone(&source, &ours).unwrap().join("\n");
+    assert!(notes.contains("could not be read") && notes.contains("written as they are stored"), "{notes}");
+    assert_eq!(std::fs::read_to_string(ours.join("a.crlf")).unwrap(), body);
+}
+
+/// Asserts that a clone failed as Git's does when its checkout fails: the repository is there, with no index, no lock, and
+/// `files` in the working folder.
+fn failed_without_an_index(ours: &Path, files: &[&str]) {
+    assert!(ours.join(".git/HEAD").exists(), "the repository stays");
+    assert!(!ours.join(".git/index").exists(), "no index");
+    assert_eq!(leftovers(ours), Vec::<String>::new());
+    let there: Vec<String> = disk(ours).iter().map(|line| line.split(' ').next().unwrap().to_string()).collect();
+    assert_eq!(there, files);
+}
+
+#[test]
+fn a_forbidden_name_stops_the_clone_before_the_first_file() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_names");
+    let mut names = vec!["GIT~1", "z/.gi\u{200c}t/x", "z/git~1/x"];
+    if cfg!(windows) {
+        names.extend(["aux.txt", "trail.", "a:b"]);
+    }
+    // `.git` with an ignorable letter is only a name of `.git` where core.protectHFS is on
+    turn.global("[core]\n\tprotectHFS = true\n");
+    for (number, name) in names.iter().enumerate() {
+        let mut entries = others(200);
+        entries.push(file(name, "x"));
+        let source = remote(&sandbox, &format!("bad{number}"), &entries);
+        let oracle = sandbox.path(&[&format!("git{number}")]);
+        let status = common::command()
+            .current_dir(&sandbox.root)
+            .args(["clone", "--quiet", &text(&source), &text(&oracle)])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "Git clones {name:?}");
+        failed_without_an_index(&oracle, &[]);
+        let ours = sandbox.path(&[&format!("ours{number}")]);
+        let said = format!("{:#}", clone(&source, &ours).expect_err(name));
+        assert!(said.contains("invalid path") && said.contains("checkout failed"), "{said}");
+        failed_without_an_index(&ours, &[]);
+    }
+    // A stated difference (docs/ARCHITECTURE.md): with the protection turned off Git writes such a name, and the writer
+    // still does not
+    turn.global("[core]\n\tprotectNTFS = false\n");
+    let source = remote(&sandbox, "off", &[file("GIT~1", "x"), file("a", "a")]);
+    let ours = sandbox.path(&["ours-off"]);
+    let said = format!("{:#}", clone(&source, &ours).expect_err("GIT~1"));
+    assert!(said.contains("GIT~1") && said.contains("core.protectNTFS"), "{said}");
+    failed_without_an_index(&ours, &[]);
+}
+
+/// Names the writer cannot take: the clone goes the way of before, and ends as Git's.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_text_or_hold_a_backslash_are_cloned_as_before() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_bytes");
+    // (libgit2 gives a file 0644 under any umask, where Git gives it 0664 under 002: the modes are left out)
+    let without_modes = |clone: &Path| {
+        let (files, index, status) = state(clone);
+        let files = files.iter().map(|line| line.replace(" 100664 ", " 100644 ").replace(" 40775", " 40755"));
+        (files.collect(), index, status)
+    };
+    let names: [&[u8]; 5] = [b"caf\xe9.txt", b"f\xe9/x", b"\\x", b"a\\\\b", b"a\\..\\x"];
+    for (number, name) in names.into_iter().enumerate() {
+        let mut entries = others(30);
+        entries.push(Entry { mode: "100644", path: name.to_vec(), content: b"x\n".to_vec() });
+        let source = remote(&sandbox, &format!("r{number}"), &entries);
+        twin_by(&sandbox, &format!("bytes{number}"), &source, &without_modes);
+        let created = created_by_the_writer(|| {
+            clone(&source, &sandbox.path(&[&format!("route{number}")])).unwrap();
+        });
+        assert_eq!(created, Vec::<String>::new(), "{}", name.escape_ascii());
+    }
+    // a backslash alone is a name like any other
+    let source = remote(&sandbox, "plain", &[file("a\\b", "x")]);
+    twin(&sandbox, "plain", &source);
+    let created = created_by_the_writer(|| {
+        clone(&source, &sandbox.path(&["route"])).unwrap();
+    });
+    assert_eq!(created, ["a\\b"]);
+}
+
+#[test]
+fn a_file_that_cannot_be_written_is_an_error_without_an_index_that_names_it() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_failed");
+    let source = remote(&sandbox, "r", &[file("a.txt", "a"), file("b.txt", "b"), file("c/d.txt", "d")]);
+    let ours = sandbox.path(&["ours"]);
+    set_failpoint(Some(Box::new(|step: &str| (step == "worktree:create:b.txt").then_some(false))));
+    let said = format!("{:#}", clone(&source, &ours).expect_err("b.txt"));
+    set_failpoint(None);
+    assert!(said.contains("1 file could not be written") && said.contains("b.txt"), "{said}");
+    assert!(!said.contains("shows as changed"), "{said}");
+    failed_without_an_index(&ours, &["a.txt", "c/", "c/d.txt"]);
+}
+
+/// A program that puts something where a file, a link or a submodule goes: it stays, it is named, and the clone succeeds.
+/// Nothing is written through a link it made.
+#[test]
+fn what_another_program_put_there_stays_and_is_named() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_foreign");
+    let mut entries = vec![file("a.txt", "ours"), file("b.txt", "ours"), file("c.txt", "ours"), file("d.txt", "ours")];
+    let links = can_make_links(&sandbox);
+    if links {
+        entries.push(link("link", "a.txt"));
+    }
+    let source = remote(&sandbox, "r", &entries);
+    let ours = sandbox.path(&["ours"]);
+    let victim = sandbox.path(&["victim"]);
+    std::fs::write(&victim, "untouched").unwrap();
+    let (root, target) = (ours.clone(), victim.clone());
+    set_failpoint(Some(Box::new(move |step: &str| {
+        match step.strip_prefix("worktree:create:") {
+            Some("a.txt") => std::fs::write(root.join("a.txt"), "theirs").unwrap(),
+            Some("b.txt") => std::fs::create_dir(root.join("b.txt")).unwrap(),
+            #[cfg(unix)]
+            Some("c.txt") => std::os::unix::fs::symlink(&target, root.join("c.txt")).unwrap(),
+            #[cfg(windows)]
+            Some("c.txt") if links => std::os::windows::fs::symlink_file(&target, root.join("c.txt")).unwrap(),
+            Some("link") => std::fs::write(root.join("link"), "theirs").unwrap(),
+            _ => {}
+        }
+        let _ = &target;
+        None
+    })));
+    let notes = clone(&source, &ours).unwrap().join("\n");
+    set_failpoint(None);
+    let mut kept = vec!["a.txt", "b.txt"];
+    if links {
+        kept.extend(["c.txt", "link"]);
+    }
+    for name in &kept {
+        assert!(notes.contains(&format!("{name} was made by another program")), "{name}: {notes}");
+    }
+    assert_eq!(std::fs::read_to_string(ours.join("a.txt")).unwrap(), "theirs");
+    assert!(ours.join("b.txt").is_dir());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(std::fs::read_to_string(ours.join("d.txt")).unwrap(), "ours");
+    let status = run(&ours, &["status", "--porcelain"]);
+    for name in &kept {
+        assert!(status.contains(&format!(" {name}\n")) || status.ends_with(&format!(" {name}")), "{name}: {status}");
+    }
+    assert!(!status.contains("d.txt"), "{status}");
+    assert_eq!(leftovers(&ours), Vec::<String>::new());
+}
+
+/// A link where a submodule's folder goes is not taken for the folder.
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_place_of_a_submodule_stays_and_is_named() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_module");
+    let source = remote(&sandbox, "r", &[file("a.txt", "a"), submodule("module")]);
+    let (ours, outside) = (sandbox.path(&["ours"]), sandbox.path(&["outside"]));
+    std::fs::create_dir_all(&outside).unwrap();
+    let root = ours.clone();
+    set_failpoint(Some(Box::new(move |step: &str| {
+        if step == "worktree:create:a.txt" {
+            std::os::unix::fs::symlink(&outside, root.join("module")).unwrap();
+        }
+        None
+    })));
+    let notes = clone(&source, &ours).unwrap().join("\n");
+    set_failpoint(None);
+    assert!(notes.contains("module was made by another program"), "{notes}");
+    assert!(std::fs::symlink_metadata(ours.join("module")).unwrap().file_type().is_symlink());
+}
+
+/// Something in the folder before the first file, and a folder that is exchanged for another: nothing is written.
+#[test]
+fn a_folder_that_is_not_the_empty_one_is_left_alone() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_root");
+    let source = remote(&sandbox, "r", &[file("a.txt", "a"), file("b.txt", "b")]);
+    let (ours, moved) = (sandbox.path(&["ours"]), sandbox.path(&["moved"]));
+    let (root, away) = (ours.clone(), moved.clone());
+    set_failpoint(Some(Box::new(move |step: &str| {
+        if step == "worktree:writes" {
+            std::fs::rename(&root, &away).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("mine.txt"), "mine").unwrap();
+        }
+        None
+    })));
+    let result = clone(&source, &ours);
+    set_failpoint(None);
+    // (Windows does not rename a folder in which a file is open)
+    let said = format!("{:#}", result.expect_err("another folder"));
+    assert!(said.contains("replaced by another one"), "{said}");
+    assert_eq!(std::fs::read_dir(&ours).unwrap().count(), 1, "something was written in the other folder");
+    assert!(!moved.join("a.txt").exists() && !moved.join(".git/index").exists());
+}
+
+/// A writer that panics is an error of the clone: no index, no lock, and the process goes on.
+#[test]
+fn a_writer_that_panics_fails_the_clone_and_releases_the_index() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_panic");
+    let source = remote(&sandbox, "r", &others(400));
+    let ours = sandbox.path(&["ours"]);
+    set_workers(Some(4));
+    set_clone_worker_panic_for_tests(true);
+    let result = clone(&source, &ours);
+    set_clone_worker_panic_for_tests(false);
+    let said = format!("{:#}", result.expect_err("a panic"));
+    assert!(said.contains("stopped unexpectedly") && said.contains("checkout failed"), "{said}");
+    assert!(!ours.join(".git/index").exists());
+    assert_eq!(leftovers(&ours), Vec::<String>::new());
+    clone(&source, &sandbox.path(&["again"])).unwrap();
+}
+
+const KILLED: &str = "SGD_TEST_CLONE_KILLED";
+
+/// The part of the next test that dies: a clone in a process of its own, ended while the index is locked.
+#[test]
+fn killed_clone_child() {
+    let Some(paths) = std::env::var_os(KILLED) else { return };
+    let paths = paths.into_string().unwrap();
+    let (source, ours) = paths.split_once('|').unwrap();
+    let _turn = Turn::take();
+    set_failpoint(Some(Box::new(|step: &str| {
+        if step == "worktree:index" {
+            std::process::abort();
+        }
+        None
+    })));
+    let _ = clone(Path::new(source), Path::new(ours));
+}
+
+/// The lock of a clone that was killed is known as a dead one's: the next switch removes it and goes on.
+#[test]
+fn the_lock_of_a_killed_clone_is_removed_by_the_next_switch() {
+    let _turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_killed");
+    let source = remote(&sandbox, "r", &[file("a.txt", "a\n"), file("b.txt", "b\n")]);
+    run(&source, &["branch", "other"]);
+    let ours = sandbox.path(&["ours"]);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "killed_clone_child"])
+        .env(KILLED, format!("{}|{}", text(&source), text(&ours)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "the child lived");
+    assert_eq!(leftovers(&ours).iter().filter(|name| *name == "index.lock" || *name == "sgd-switch-owner").count(), 2);
+    assert!(ours.join("a.txt").exists() && !ours.join(".git/index").exists());
+    // the files are there without an index, as after a killed `git clone`: whatever the switch says to that, the lock
+    // of the dead clone is not in its way
+    run(&ours, &["branch", "other"]);
+    let git = engine();
+    let location = git.open(&ours).unwrap();
+    let answer = git.switch_noticing(&location, "other", None, &Cancel::new());
+    println!("the switch: {answer:?}");
+    assert!(!format!("{answer:?}").contains("index.lock"), "{answer:?}");
+    assert_eq!(leftovers(&ours), Vec::<String>::new());
+}

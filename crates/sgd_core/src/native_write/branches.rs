@@ -599,6 +599,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     let conflict = names_conflict(old, new);
     // what the caller is told when a step after the first ref change fails: what is really there
     let mut old_gone = false;
+    let mut _temporary = None;
     let report = |old_gone: bool, what: &str| {
         if old_gone {
             git_error(
@@ -628,7 +629,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
 
     // 1. the new name
     if conflict {
-        match rename_through_a_temporary_name(
+        let temporary = rename_through_a_temporary_name(
             &repo,
             &mut hooks,
             old,
@@ -639,10 +640,10 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
             &message,
             &mut staged,
             cancel,
-        ) {
-            Ok(()) => old_gone = true,
-            Err(error) => return Err(error),
-        }
+        )?;
+        old_gone = true;
+        // (dropped at the end: until HEAD names the new branch a process that dies must leave a trace)
+        _temporary = Some(temporary);
     } else {
         super::failpoint("rename:new-ref")
             .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}; nothing was changed"), 128))?;
@@ -716,11 +717,12 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
 }
 
 /// `x` to `x/y` (or back): the loose ref of one is a file where the other needs a folder. The branch is kept as a
-/// temporary name while the old name goes and the new one is made, then the temporary name goes. Once the old name is
-/// gone the new one is never deleted again, whatever fails.
+/// temporary name while the old name goes and the new one is made. Once the old name is gone the new one is never deleted
+/// again, whatever fails. The temporary name is the caller's to hold until the reflog, the settings and HEAD have moved:
+/// it is what [`interrupted_rename`] finds.
 #[allow(clippy::too_many_arguments)]
-fn rename_through_a_temporary_name(
-    repo: &Repository,
+fn rename_through_a_temporary_name<'r>(
+    repo: &'r Repository,
     hooks: &mut HookSet,
     old: &str,
     new: &str,
@@ -730,7 +732,7 @@ fn rename_through_a_temporary_name(
     message: &str,
     staged: &mut StagedLog,
     cancel: &Cancel,
-) -> Result<()> {
+) -> Result<TemporaryName<'r>> {
     const OP: &str = "rename a branch";
     let temporary = (0..)
         .map(|n| format!("refs/heads/sgd-renaming-{}-{n}", std::process::id()))
@@ -791,8 +793,23 @@ fn rename_through_a_temporary_name(
             ),
         ));
     }
-    drop_temporary(repo);
-    Ok(())
+    Ok(TemporaryName { repo, name: temporary, tip })
+}
+
+/// The temporary name of a rename that is under way. It goes when this does, whatever the outcome (the new name is there
+/// by then); a process that dies leaves it.
+struct TemporaryName<'r> {
+    repo: &'r Repository,
+    name: String,
+    tip: Oid,
+}
+
+impl Drop for TemporaryName<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() && refs::delete_ref(self.repo, &self.name, self.tip, "rename a branch").is_ok() {
+            remove_log(self.repo, &self.name);
+        }
+    }
 }
 
 /// Before the first commit the branch has no ref: only HEAD names it, and the settings move.
@@ -1315,15 +1332,105 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Result<Option<Interr
     unreadable.map_or(Ok(None), Err)
 }
 
+/// The commit `branch` is at; None when there is no such branch. One that names another reference is an error.
+fn commit_of(repo: &Repository, branch: &str) -> Result<Option<Oid>> {
+    match repo.find_reference(&branch_ref(branch)) {
+        Ok(reference) => reference.target().map(Some).ok_or_else(|| {
+            git_error(format!("fatal: '{branch}' names another reference, not a commit; nothing was changed"), 128)
+        }),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(super::fatal(&error)),
+    }
+}
+
+/// The text of a reflog line after the tab.
+fn log_message(line: &[u8]) -> &[u8] {
+    let tab = line.iter().position(|byte| *byte == b'\t').map_or(line.len(), |at| at + 1);
+    line[tab..].trim_ascii_end()
+}
+
+/// The reflog a dead rename kept in a file of its own (`StagedLog`): that of the old name and the line of the rename.
+struct KeptLog {
+    path: PathBuf,
+    text: Vec<u8>,
+}
+
+impl KeptLog {
+    fn find(common: &Path, temporary: &str, message: &str) -> Result<Option<KeptLog>> {
+        let prefix = format!("sgd-reflog-{}-", temporary.rsplit('-').nth(1).unwrap_or(""));
+        for entry in std::fs::read_dir(common.join("logs")).into_iter().flatten().flatten() {
+            if !entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix)) {
+                continue;
+            }
+            let path = entry.path();
+            let text = std::fs::read(&path).map_err(|error| {
+                git_error(
+                    format!("fatal: the reflog {} cannot be read: {error}; nothing was changed", path.display()),
+                    128,
+                )
+            })?;
+            // (another rename of a process with this number can have left one, too)
+            let last = text.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
+            if log_message(last) == message.as_bytes() {
+                return Ok(Some(KeptLog { path, text }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Without the line of the rename: the reflog as the old name had it.
+    fn of_old_name(mut self) -> KeptLog {
+        let end = self.text.trim_ascii_end().iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+        self.text.truncate(end);
+        self
+    }
+
+    /// Makes it the reflog `target` of a branch the caller has locked. A reflog that the dead rename began (its first line
+    /// is the rename's) keeps the lines that came after; one that somebody else began is not touched, the file stays, and
+    /// the answer says where it is.
+    fn install(self, target: &Path, branch: &str, message: &str) -> Result<Option<String>> {
+        let there = match std::fs::read(target) {
+            Ok(there) => there,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(git_error(format!("fatal: cannot read the reflog of '{branch}': {error}"), 128)),
+        };
+        let unwritten = |error: std::io::Error| {
+            git_error(format!("fatal: cannot write the reflog of '{branch}': {error}; the old one is kept"), 128)
+        };
+        let gone = |path: &Path| std::fs::remove_file(path).map_err(unwritten);
+        if !there.is_empty() && there.starts_with(&self.text) {
+            return gone(&self.path).map(|()| None);
+        }
+        let first = there.iter().position(|byte| *byte == b'\n').map_or(there.len(), |at| at + 1);
+        if !there.is_empty() && log_message(&there[..first]) != message.as_bytes() {
+            return Ok(Some(format!(
+                "'{branch}' has a history of its own, which was left as it is; the reflog from before the rename is in {}.",
+                self.path.display()
+            )));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(unwritten)?;
+        }
+        // beside the kept one, which stays until the whole text is in place
+        let whole = self.path.with_extension("whole");
+        std::fs::write(&whole, [&self.text, &there[first..]].concat()).map_err(unwritten)?;
+        super::index_txn::rename_with_retry(&whole, target, std::time::Duration::from_millis(300))
+            .map_err(|error| super::fatal(&error))?;
+        gone(&self.path).map(|()| None)
+    }
+}
+
 /// Finishes an interrupted rename: the new name (with the old name's reflog), the branch's settings, every HEAD that
 /// named the old branch, then the temporary name goes and the stale locks with it. When the old name is still there the
-/// rename had not begun: only the leftovers are removed. Nothing is removed that is not provably the dead rename's.
+/// rename had not begun: only the leftovers are removed. Nothing is removed that is not provably the dead rename's: when
+/// one of the two names is at another commit than the temporary one, that one may be all that holds it, and nothing is
+/// done. The answer is what the person should know (a reflog that was kept in its file).
 pub fn finish_interrupted_rename(
     git: &Git,
     location: &RepositoryLocation,
     found: &InterruptedRename,
     cancel: &Cancel,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     const OP: &str = "finish a branch rename";
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
@@ -1337,30 +1444,43 @@ pub fn finish_interrupted_rename(
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let (old, new) = (current.old.as_str(), current.new.as_str());
     let message = format!("Branch: renamed {} to {}", branch_ref(old), branch_ref(new));
+    let at_the_same = |branch: &str| -> Result<bool> {
+        match commit_of(&repo, branch)? {
+            Some(at) if at != tip => Err(git_error(
+                format!(
+                    "error: the rename of '{old}' to '{new}' was interrupted, and its commit {tip} is under the name {}. \
+                     '{branch}' is now at another commit, {at}, so the rename cannot be finished; nothing was changed. \
+                     Rename one of them, or delete the one you do not need.",
+                    current.temporary
+                ),
+                1,
+            )),
+            at => Ok(at.is_some()),
+        }
+    };
+    let (old_is_there, new_is_there) = (at_the_same(old)?, at_the_same(new)?);
+    let kept = KeptLog::find(&common, &current.temporary, &message)?;
     // the locks of the dead rename (proved older than its temporary name)
     for lock in &current.stale_locks {
         let _ = std::fs::remove_file(common.join(lock));
     }
-    // the reflog the dead rename kept, if it got as far as writing it
-    let kept: Option<PathBuf> = std::fs::read_dir(common.join("logs")).ok().and_then(|entries| {
-        let prefix = format!("sgd-reflog-{}-", current.temporary.rsplit('-').nth(1).unwrap_or(""));
-        entries
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
-    });
-    if current.old_is_gone {
-        if !current.new_exists {
-            make_ref(&repo, &mut hooks, &branch_ref(new), tip, &who, &message, cancel)?;
-        }
-        if let Some(kept) = &kept {
-            let target = log_file(&common, &branch_ref(new));
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            super::index_txn::rename_with_retry(kept, &target, std::time::Duration::from_millis(300))
-                .map_err(|e| super::fatal(&e))?;
-        }
+    if !old_is_there && !new_is_there {
+        make_ref(&repo, &mut hooks, &branch_ref(new), tip, &who, &message, cancel)?;
+    }
+    // The name that holds the commit from here on is locked until the temporary one is gone, and looked at once more.
+    let last = if old_is_there { old } else { new };
+    let mut lock = repo.transaction().map_err(|e| super::fatal(&e))?;
+    let last_ref = branch_ref(last);
+    lock.lock_ref(&last_ref).map_err(|e| crate::ref_store::ref_error(OP, &repo, &last_ref, e))?;
+    if !at_the_same(last)? {
+        return Err(git_error(format!("error: '{last}' is gone; the commit is still under {}", current.temporary), 1));
+    }
+    let mut notes = Vec::new();
+    if let Some(kept) = kept {
+        let kept = if old_is_there { kept.of_old_name() } else { kept };
+        notes.extend(kept.install(&log_file(&common, &last_ref), last, &message)?);
+    }
+    if !old_is_there {
         config_text::edit_config(&common, OP, |text| config_text::rename_branch_sections(text, old, new))?;
         let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
         for (admin, _) in admin_folders(&repo) {
@@ -1370,14 +1490,15 @@ pub fn finish_interrupted_rename(
             }
             let lock = HeadLock::take_in(&admin, OP, log_all)?;
             lock.verify_symref(&branch_ref(old))?;
-            if admin.components().eq(repo.path().components()) {
+            // (the dead rename can have written this line)
+            let logged = std::fs::read(admin.join("logs/HEAD")).unwrap_or_default();
+            let logged = logged.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
+            if admin.components().eq(repo.path().components()) && log_message(logged) != message.as_bytes() {
                 lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
             }
             repoint_head(lock, new, tip, &who, &message)?;
         }
-    } else if let Some(kept) = &kept {
-        let _ = std::fs::remove_file(kept);
     }
     drop_ref(&repo, &mut hooks, &current.temporary, tip, OP, cancel)?;
-    Ok(())
+    Ok(notes)
 }

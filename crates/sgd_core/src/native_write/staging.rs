@@ -777,7 +777,7 @@ const PARALLEL_FROM: usize = 64;
 /// What a worker made of one file: its object is stored, or the file is left to libgit2's `add_path` (a link, a
 /// file that vanished, an assume-unchanged file: `stage` does nothing with that one).
 enum Added {
-    Stored(git2::Oid, std::fs::Metadata),
+    Stored(git2::Oid, Box<std::fs::Metadata>),
     LeftToLibgit2,
 }
 
@@ -837,7 +837,7 @@ fn store_file(
             ));
         }
         let id = stream_blob(&odb, &full, meta.len())?;
-        return Ok(Added::Stored(id, meta));
+        return Ok(Added::Stored(id, Box::new(meta)));
     }
     let Ok(bytes) = std::fs::read(&full) else { return Ok(Added::LeftToLibgit2) };
     let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
@@ -845,7 +845,7 @@ fn store_file(
     if !odb.exists(id) {
         odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     }
-    Ok(Added::Stored(id, meta))
+    Ok(Added::Stored(id, Box::new(meta)))
 }
 
 /// The blob of a large file that is stored as it is: copied in pieces, never held.

@@ -17,6 +17,9 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// Git's warning of an abort that takes nothing back, because the branch is not where the cherry-pick left it.
+pub(crate) const HEAD_MOVED: &str = "You seem to have moved HEAD. Not rewinding, check your HEAD!";
+
 /// The `RepositoryStatus::operation` text of a cherry-pick (a stop on a commit or a paused sequence).
 pub const CHERRY_PICK_IN_PROGRESS: &str = "Cherry-pick in progress";
 
@@ -110,6 +113,17 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        self.abort_cherry_pick_noticing(location, progress, cancel).map(|_| ())
+    }
+
+    /// As `abort_cherry_pick`; also returns the notices of files the built-in engine could not handle and left as they are
+    /// (Git prints them as warnings and goes on), and Git's warning when HEAD had moved and nothing was taken back.
+    pub fn abort_cherry_pick_noticing(
+        &self,
+        location: &RepositoryLocation,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
             if self.is_native() {
                 require_worktree(location)?;
@@ -117,7 +131,9 @@ impl Git {
             }
             let directory = require_worktree(location)?;
             let result = self.run_local(&directory, &["cherry-pick".into(), "--abort".into()], progress)?;
-            result.ensure_success(&[])
+            result.ensure_success(&[])?;
+            let moved = result.error.contains(HEAD_MOVED);
+            Ok(moved.then(|| HEAD_MOVED.to_string()).into_iter().collect())
         })
     }
 
@@ -179,6 +195,7 @@ impl Git {
                 conflicted_paths: Vec::new(),
                 message,
                 created: Vec::new(),
+                notices: Vec::new(),
             });
         }
         // "<mode> <object> <stage>\t<path>" per stage: each conflicted path once.
@@ -190,6 +207,7 @@ impl Git {
                 conflicted_paths: paths,
                 message,
                 created: Vec::new(),
+                notices: Vec::new(),
             });
         }
         let staged = self.run(&directory, &["diff-index", "--cached", "--quiet", "HEAD", "--"])?;
@@ -200,6 +218,7 @@ impl Git {
             conflicted_paths: Vec::new(),
             message,
             created: Vec::new(),
+            notices: Vec::new(),
         })
     }
 

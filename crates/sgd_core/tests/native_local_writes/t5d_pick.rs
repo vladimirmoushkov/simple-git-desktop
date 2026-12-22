@@ -283,6 +283,7 @@ fn ok_result() -> CherryPickResult {
         conflicted_paths: Vec::new(),
         message: String::new(),
         created: Vec::new(),
+        notices: Vec::new(),
     }
 }
 
@@ -1241,4 +1242,72 @@ fn a_file_a_pick_cannot_remove_is_left_and_named_as_git_does() {
     same("a file kept", &pair, &o, &n, false);
     let said = n.unwrap().message;
     assert_eq!(said.matches("held/x.txt could not be removed").count(), 1, "{said}");
+}
+
+/// An abort (and a skip) that cannot remove what the pick made: Git warns, leaves the file and goes back all the same. The
+/// engine names it.
+#[cfg(unix)]
+#[test]
+fn a_file_going_back_cannot_remove_is_left_and_named_as_git_does() {
+    use std::os::unix::fs::PermissionsExt;
+    for what in ["abort", "skip"] {
+        let sb = Sandbox::new(&format!("t5dp_back_kept_{what}"));
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            write(d, "a.txt", "a\n");
+            write(d, "held/x.txt", "x\n");
+            commit_all(d, T0, "base");
+            git_ok(d, &["switch", "-q", "-c", "side"]);
+            write(d, "a.txt", "a side\n");
+            write(d, "held/new.txt", "new\n");
+            commit_all(d, T0 + 100, "makes a file");
+            git_ok(d, &["switch", "-q", "main"]);
+            write(d, "a.txt", "a main\n");
+            commit_all(d, T0 + 200, "main");
+        });
+        let (o, n) = pick_both(&pair, &["side"], &CherryPickOptions::default(), T0 + 300);
+        same("stopped", &pair, &o, &n, false);
+        let rights = |mode: u32| {
+            pair.both(|d| std::fs::set_permissions(d.join("held"), std::fs::Permissions::from_mode(mode)).unwrap());
+        };
+        rights(0o555);
+        if std::fs::write(pair.git.join("held/probe"), "").is_ok() {
+            evidence("abort notices", "not run: a folder's rights stop nothing here");
+            return;
+        }
+        let git = git_dated_try(&pair.git, T0 + 400, &["cherry-pick", &format!("--{what}")]);
+        let cancel = Cancel::new();
+        let engine = native_dated(T0 + 400);
+        let n = match what {
+            "abort" => engine.abort_cherry_pick_noticing(&pair.location(), None, &cancel),
+            _ => engine.skip_cherry_pick(&pair.location(), None, &cancel).map(|result| result.notices),
+        };
+        rights(0o755);
+        assert!(git.ok() && git.text().contains("unable to unlink 'held/new.txt'"), "{what}: {}", git.text());
+        let said = n.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        assert_eq!(said.len(), 1, "{what}: {said:?}");
+        assert!(said[0].contains("held/new.txt could not be removed"), "{what}: {said:?}");
+        assert!(pair.native.join("held/new.txt").exists(), "{what}");
+        assert_same(what, &pair);
+        assert_eq!(state_files(&pair.git), state_files(&pair.native), "{what}: the state files differ");
+    }
+}
+
+/// An abort after the branch moved takes nothing back; both engines hand on Git's warning.
+#[test]
+fn an_abort_after_the_branch_moved_says_so() {
+    let sb = Sandbox::new("t5dp_moved");
+    let pair = history(&sb, true);
+    let (o, n) = pick_both(&pair, &["side~1", "side~2", "side"], &options(true), T0 + 300);
+    same("stopped", &pair, &o, &n, false);
+    pair.both(|d| {
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 350, &["commit", "-q", "-m", "my own"]);
+    });
+    let cancel = Cancel::new();
+    let o = oracle(T0 + 400).abort_cherry_pick_noticing(&location(&pair.git), None, &cancel).unwrap();
+    let n = native_dated(T0 + 400).abort_cherry_pick_noticing(&pair.location(), None, &cancel).unwrap();
+    assert!(o.len() == 1 && o[0].contains("moved HEAD"), "{o:?}");
+    assert_eq!(o, n);
+    assert_same("moved", &pair);
 }

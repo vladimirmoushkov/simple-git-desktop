@@ -478,6 +478,7 @@ fn merge_branch_run(
     let head_tree = head_commit.tree_id();
 
     if repo.graph_descendant_of(theirs, head_id).map_err(|e| super::fatal(&e))? {
+        *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
         return fast_forward(
             git, location, &repo, &mut hooks, branch, head_id, theirs, &their_ref, &who, progress, cancel,
         );

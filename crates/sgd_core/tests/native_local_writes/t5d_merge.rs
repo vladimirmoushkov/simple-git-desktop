@@ -761,3 +761,35 @@ fn a_mode_change_beside_an_edit_is_not_reported_as_merged() {
         assert!(git_ok(&pair.native, &["ls-files", "-s", "b.txt"]).starts_with("100755"), "{name}");
     }
 }
+
+/// A fast-forward this engine declines by name has changed nothing: `ORIG_HEAD` holds what it held, or is not there.
+#[test]
+fn a_fast_forward_declined_by_name_leaves_orig_head_alone() {
+    for held in [None, Some("held before\n")] {
+        let sb = Sandbox::new("t5dm_ff_declined");
+        let pair = history(
+            &sb,
+            |d| {
+                git_ok(d, &["config", "filter.up.clean", "cat"]);
+                git_ok(d, &["config", "filter.up.smudge", "cat"]);
+                write(d, ".gitattributes", "*.up filter=up\n");
+                write(d, "new.up", "up\n");
+                commit_all(d, T0 + 100, "side");
+            },
+            |_| {},
+        );
+        let file = git_dir(&pair.native).join("ORIG_HEAD");
+        match held {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        let git = native_dated(T0 + 300);
+        let head = head_id(&pair.native);
+        let error = git.merge_branch(&pair.location(), "main", &head, "side", None, &Cancel::new()).unwrap_err();
+        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), held, "ORIG_HEAD after: {error:#}");
+        assert_eq!(head_id(&pair.native), head);
+    }
+}

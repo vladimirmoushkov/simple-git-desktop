@@ -1,0 +1,71 @@
+# The benchmark cells a release must have, each with a ratio (ours / Git) of at most 1.00. packaging/release.ps1 reads
+# this file and the record artifacts/nogit/suites/records/bench-<commit>.txt (release.ps1 -RecordBenchmarks <log folder>).
+#
+# One cell per line. A line matches a recorded cell that is the same text, or that starts with it and a space: a name
+# alone ("speed switch") therefore asks for at least one cell of that name, and says nothing about its sizes.
+#
+# NOT FINAL: the cells planned so far. When the list is complete, the coordinator changes the next line to "final: yes";
+# preflight fails until then.
+final: no
+
+# commit, history
+speed commit files=1000 staged=10
+speed commit files=10000 staged=10
+speed commit files=10000 staged=1000
+speed cherry-pick files=1000 commits=1
+speed cherry-pick files=10000 commits=1
+speed cherry-pick files=10000 commits=10
+speed undo files=1000 changed=10
+speed undo files=10000 changed=10
+speed squash files=1000 commits=3
+speed squash files=10000 commits=3
+
+# branches
+speed branch-create files=1000 branches=200
+speed branch-delete files=1000 branches=200
+speed branch-rename files=1000 branches=200
+
+# lines, stash
+speed stage-lines files=1000 lines=200
+speed stage-lines files=10000 lines=200
+speed stage-lines files=10000 lines=5000
+speed unstage-lines files=1000 lines=200
+speed unstage-lines files=10000 lines=200
+speed unstage-lines files=10000 lines=5000
+speed stash-apply files=1000 changed=10
+speed stash-apply files=10000 changed=10
+speed stash-apply files=10000 changed=1000
+speed stash-pop files=1000 changed=10
+speed stash-pop files=10000 changed=10
+speed stash-pop files=10000 changed=1000
+speed stash-drop files=1000 changed=10
+speed stash-drop files=10000 changed=10
+speed stash-push
+speed stash-push-u-ignored
+
+# worktrees, switching, conflicts
+speed worktree-add files=1000
+speed worktree-add files=10000
+speed worktree-move files=1000
+speed worktree-move files=10000
+speed worktree-remove
+speed switch
+speed conflict-side
+
+# transports, submodules
+speed fetch files=5000 changed=10
+speed fetch-nothing files=5000 changed=10
+speed push files=5000 changed=10
+speed https-fetch files=1000 changed=10
+speed https-fetch-nothing files=1000 changed=10
+speed https-push files=1000 changed=10
+speed submodule-init library_files=100
+speed submodule-init library_files=1000
+speed submodule-add library_files=100
+speed submodule-add library_files=1000
+clone
+pull
+
+# reads
+reopen
+largefile

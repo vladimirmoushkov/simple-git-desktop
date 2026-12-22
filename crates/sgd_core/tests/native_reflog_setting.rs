@@ -247,3 +247,41 @@ fn an_unreadable_branch_of_head_stops_no_other_reference() {
         assert_eq!(run(&main, &["rev-parse", name]).trim(), ids[1]);
     }
 }
+
+/// A transaction reads HEAD once: its branch among others, new or not, and a detached HEAD, which has none.
+#[test]
+fn one_transaction_moves_heads_branch_among_others() {
+    let sandbox = Sandbox::new("reflog_setting_transaction");
+    let start = sandbox.path(&["start"]);
+    let ids = template(&start, "files");
+    for (case, head) in [("branch", LOGGED), ("unborn", "refs/heads/other-new"), ("detached", "")] {
+        let sides = ["git", "ours"].map(|side| {
+            let folder = sandbox.path(&[&format!("{case}-{side}")]);
+            copy_folder(&start, &folder);
+            let main = folder.join("main");
+            if head.is_empty() {
+                run(&main, &["update-ref", "--no-deref", "-m", "first", "HEAD", &ids[0]]);
+            } else {
+                run(&main, &["symbolic-ref", "HEAD", head]);
+            }
+            folder
+        });
+        let names = || [LOGGED, UNLOGGED].into_iter().chain(OTHERS);
+        let lines: String = names().map(|name| format!("update {name} {}\n", ids[1])).collect();
+        run_input(&sides[0].join("main"), &lines, &["update-ref", "-m", "moved", "--stdin"]);
+        let repo = Repository::open(sides[1].join("main")).unwrap();
+        let who = Signature::now("Ada Example", "ada@example.com").unwrap();
+        let mut transaction = repo.transaction().unwrap();
+        for name in names() {
+            transaction.lock_ref(name).unwrap();
+            let id = git2::Oid::from_str(&ids[1]).unwrap();
+            transaction.set_target(name, id, Some(&who), "moved").unwrap();
+        }
+        transaction.commit().unwrap();
+        let (theirs, ours) = (logs(&sides[0], "files"), logs(&sides[1], "files"));
+        assert_eq!(ours, theirs, "{case}");
+        let moved = |line: &String| line.ends_with(" moved");
+        let of_head = theirs.get("main/HEAD").is_some_and(|lines| lines.iter().any(moved));
+        assert_eq!(of_head, !head.is_empty(), "{case}");
+    }
+}

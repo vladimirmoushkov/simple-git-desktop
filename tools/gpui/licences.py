@@ -163,7 +163,7 @@ REVIEWED = [
     "status or a diff never writes the index unless its caller asks; and a patch to src/libgit2/repository.c, so that "
     "a repository folder as long as libgit2 1.9 allowed still opens on Windows; and patches to src/libgit2/refdb_reftable.c and to "
     "deps/reftable/reftable-system.h and stack.c (BSD-3-Clause: the notices are kept and the changes marked), so that a "
-    "reftable store that cannot be read is never taken for an empty one, and time zones and name patterns are read as Git does. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
+    "reftable store that cannot be read is never taken for an empty one, time zones and name patterns are read as Git does, and a written reflog keeps the store's order. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
     "the crate's LICENSE files and libgit2/COPYING are unchanged, and the README next to it has the diff.",
     "self_cell: 'Apache-2.0 OR GPL-2.0-only': used under Apache-2.0 (GPL-2.0-only cannot be combined with GPL-3.0).",
     "ring: Apache-2.0 AND ISC; its LICENSE files (ISC, Apache-2.0 from BoringSSL, MIT for fiat) are in the bundle; "
@@ -613,7 +613,7 @@ def bundle_text(entries) -> str:
     out.append("  attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest")
     out.append("  repository folder on Windows as in 1.9; deps/reftable/reftable-system.h, deps/reftable/stack.c and")
     out.append("  refdb_reftable.c: a store of references that cannot be read is an error, not an empty one,")
-    out.append("  and time zones and name patterns are read as Git does); the changed source is")
+    out.append("  time zones and name patterns are read as Git does, and a written reflog keeps the store's order); the changed source is")
     out.append("  that folder, and its README has the diffs.")
     out.append("* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to five source")
     out.append("  files (remote.rs, remote_callbacks.rs, repo.rs: text from a server that is not UTF-8 no longer ends the")

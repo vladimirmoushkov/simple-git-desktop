@@ -1547,6 +1547,48 @@ Test: `cargo test -p sgd_core --test native_conflict_attrs`.
  		path, suffix_len);
 ```
 
+### 10. refdb_reftable.c (the update indices of a written reflog never go backwards)
+
+`git_reflog_write` numbered the entries from the highest index of that log, not from the store's next one, and gave the new
+table the lower limit `UINT64_MAX`. When other references had been written since, the store's indices went backwards: the
+next Git commits ended with a failed assertion, `git pack-refs` failed, and a later entry took the place of an older one in
+HEAD's log. The new entries now start at the store's next index. Reported to libgit2 as issue 7623
+(https://github.com/libgit2/libgit2/issues/7623), with this change as the suggested fix; drop this patch when a release has it.
+
+Test: `cargo test -p sgd_core --test native_reftable_library a_written_reflog`.
+
+```diff
+--- a/libgit2/src/libgit2/refdb_reftable.c
++++ b/libgit2/src/libgit2/refdb_reftable.c
+@@ -1662,20 +1662,12 @@
+ 		goto out;
+ 	}
+ 
+-	if (updates_nr) {
+-		update_index = 0;
+-		min_update_index = UINT64_MAX;
+-
+-		for (i = 0; i < updates_nr; i++) {
+-			if (updates[i].update_index > update_index)
+-				update_index = updates[i].update_index;
+-		}
+-
+-		update_index++;
+-	} else {
+-		update_index = reftable_stack_next_update_index(data->stack->stack);
+-		min_update_index = reftable_stack_next_update_index(data->stack->stack);
+-	}
++	/*
++	 * Simple Git Desktop: the new entries are numbered from the stack's next
++	 * index, never from this log's highest one, which made the indices of the
++	 * store go backwards. See third_party/libgit2-sys/README.md, patch 10.
++	 */
++	min_update_index = update_index = reftable_stack_next_update_index(data->stack->stack);
+ 
+ 	reflog_entries = git_reflog_entrycount(data->reflog);
+ 	updates = git__reallocarray(updates, updates_nr + reflog_entries, sizeof(*updates));
+```
+
 ### 11. deps/reftable and refdb_reftable.c (a store that cannot be read is never an empty one)
 
 (Number 9 is kept for the batch function.)

@@ -1,5 +1,5 @@
 //! libgit2's reftable backend, called directly: the engine still refuses reftable repositories, but whatever reads them
-//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 11 and 12).
+//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 10 to 12).
 //! Git makes every repository here, and Git is asked afterwards what is in it.
 
 mod common;
@@ -276,4 +276,48 @@ fn a_store_that_cannot_be_read_again_is_closed() {
     for table in list.lines() {
         std::fs::File::create(store.join(table)).unwrap_or_else(|e| panic!("{table} is still open: {e}"));
     }
+}
+
+// ------------------------------------------------------------------------------- patch 10: the indices of a written log
+
+/// The update indices in the name of a table: the lowest and the highest.
+fn limits(table: &str) -> (u64, u64) {
+    let mut parts = table.trim_start_matches("0x").split("-0x").map(|p| p.split('-').next().unwrap());
+    let mut next = || u64::from_str_radix(parts.next().unwrap(), 16).unwrap();
+    (next(), next())
+}
+
+/// A log whose last entry is older than other writes. The commits after it are Git's own.
+#[test]
+fn a_written_reflog_keeps_the_order_of_the_store() {
+    let sandbox = Sandbox::new("reftable_log_order");
+    let repo = reftable_repository(&sandbox, "repo");
+    run(&repo, &["branch", "topic"]);
+    for i in 0..8 {
+        run(&repo, &["branch", &format!("b{i}")]);
+    }
+    sandbox.write(&repo, "file.txt", "after the branches\n");
+    sandbox.commit(&repo, "after the branches");
+    let list = repo.join(".git").join("reftable").join("tables.list");
+    let highest = std::fs::read_to_string(&list).unwrap().lines().map(|t| limits(t).1).max().unwrap();
+    {
+        let handle = Repository::open(&repo).unwrap();
+        let id = handle.refname_to_id("refs/heads/topic").unwrap();
+        let who = git2::Signature::now("Ada Example", "ada@example.com").unwrap();
+        let mut log = handle.reflog("refs/heads/topic").unwrap();
+        log.append(id, &who, Some("appended")).unwrap();
+        log.write().unwrap();
+    }
+    let last = std::fs::read_to_string(&list).unwrap().lines().last().unwrap().to_string();
+    let (low, high) = limits(&last);
+    assert!(low <= high && high > highest, "{last} after index {highest:#x}");
+    for i in 0..7 {
+        sandbox.write(&repo, "file.txt", &format!("later {i}\n"));
+        sandbox.commit(&repo, &format!("later {i}"));
+    }
+    let commits = run(&repo, &["log", "--format=%H"]);
+    assert_eq!(run(&repo, &["reflog", "HEAD", "--format=%H"]), commits, "an entry of HEAD's log is lost");
+    let topic = run(&repo, &["reflog", "topic", "--format=%gs"]);
+    assert_eq!(topic.lines().collect::<Vec<_>>(), ["appended", "branch: Created from main"]);
+    run(&repo, &["pack-refs"]);
 }

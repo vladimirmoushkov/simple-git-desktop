@@ -421,4 +421,112 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// T3 end to end: the platform watcher, the checkout watch's journal and `Git::status_since`. A file created or
+    /// deleted just before the status is in it, and so is a tracked file's new content: in the main checkout, and in a
+    /// linked worktree (its Git directory outside the working tree). `SGD_DRAIN_ROUNDS` sets the main checkout's
+    /// rounds (10,000); the linked worktree gets a fifth, another process a tenth.
+    #[test]
+    fn a_change_made_just_before_a_status_is_in_it() {
+        use sgd_workspace::platform::FileWatcher;
+        use sgd_workspace::workflow::CheckoutWatch;
+
+        use crate::views::test_support::Sandbox;
+        use crate::views::test_support::common::run;
+
+        let sandbox = Sandbox::new("drain-status");
+        let main = sandbox.repository("main", &[("a.txt", "one\n"), ("deep/b.txt", "two\n")]);
+        let linked = sandbox.path(&["linked"]);
+        run(&main, &["worktree", "add", "-b", "side", &linked.to_string_lossy()]);
+        let rounds: usize = std::env::var("SGD_DRAIN_ROUNDS").ok().and_then(|text| text.parse().ok()).unwrap_or(10_000);
+        let git = sgd_core::Git::native(Vec::new());
+        let watcher: Arc<dyn FileWatcher> = Arc::new(super::PlatformFileWatcher);
+        let mut evidence = Vec::new();
+        for (checkout, rounds, others) in [(&main, rounds, rounds / 10), (&linked, rounds / 5, rounds / 50)] {
+            let location = git.open(checkout).expect("the checkout opens");
+            let watch = CheckoutWatch::new(Some(watcher.clone()));
+            watch.watch(&location);
+            let started = std::time::Instant::now();
+            while !watch.is_watching(&location) {
+                assert!(started.elapsed() < Duration::from_secs(10), "the watch did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut position = watch.sequence();
+            let status = |position: &mut u64| {
+                let journal = watch.journal_since(&location, *position);
+                *position = journal.now;
+                let status = git.status_since(&location, &journal).expect("the status reads");
+                (status, git.last_route("status"))
+            };
+            status(&mut position);
+            let mut incremental = 0;
+            for round in 0..rounds + others {
+                let by_other = round >= rounds;
+                let (path, expected) = match round % 3 {
+                    // a new or a removed untracked file, by turns
+                    0 | 1 => {
+                        let path = format!("{}/n{}.txt", if round % 3 == 0 { "deep" } else { "new" }, round % 40);
+                        let present = checkout.join(&path).exists();
+                        (path, if present { None } else { Some('?') })
+                    }
+                    // the tracked file's content, changed and back (different sizes)
+                    _ => {
+                        let changed = std::fs::read_to_string(checkout.join("a.txt")).unwrap() == "one\n";
+                        ("a.txt".to_string(), changed.then_some('M'))
+                    }
+                };
+                // backslashes: cmd's `del` reads a `/` as a switch
+                let file = checkout.join(path.replace('/', "\\"));
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let content = if path == "a.txt" && expected.is_none() { "one\n" } else { "changed content\n" };
+                if by_other {
+                    // cmd takes its command line as it is: `raw_arg`, or the quotes around the path are escaped for it
+                    let command = match expected {
+                        None if path != "a.txt" => format!("\"del \"{}\"\"", file.display()),
+                        _ if path == "a.txt" && expected.is_none() => format!("\"echo one> \"{}\"\"", file.display()),
+                        _ => format!("\"echo changed content> \"{}\"\"", file.display()),
+                    };
+                    let done = std::process::Command::new("cmd")
+                        .args(["/D", "/C"])
+                        .raw_arg(command)
+                        .status()
+                        .expect("cmd runs");
+                    assert!(done.success(), "round {round}: cmd did not change {path}");
+                } else if expected.is_none() && path != "a.txt" {
+                    std::fs::remove_file(&file).unwrap();
+                } else {
+                    std::fs::write(&file, content).unwrap();
+                }
+                let (read, route) = status(&mut position);
+                incremental += usize::from(route == Some("incremental"));
+                let row = read.changes.iter().find(|change| change.path == path);
+                let code = row.map(|change| if change.is_untracked { '?' } else { change.worktree_code });
+                // cmd's echo writes "one\r\n": a different size, so a.txt then shows as modified as well
+                let expected = if by_other && path == "a.txt" { Some('M') } else { expected };
+                assert_eq!(
+                    code,
+                    expected,
+                    "{} round {round} ({}): {path} right after the change; rows {:?}",
+                    checkout.display(),
+                    if by_other { "another process" } else { "this process" },
+                    read.changes.iter().map(|change| &change.path).collect::<Vec<_>>()
+                );
+                if by_other && path == "a.txt" {
+                    // back to the committed content, by this process, so the next round starts from it
+                    std::fs::write(&file, "one\n").unwrap();
+                    status(&mut position);
+                }
+            }
+            assert!(
+                incremental * 10 >= (rounds + others) * 9,
+                "{}: only {incremental} of {} statuses read just the journal's paths",
+                checkout.display(),
+                rounds + others
+            );
+            evidence
+                .push(format!("{} rounds ({others} by another process), {incremental} incremental", rounds + others));
+            watch.stop();
+        }
+        eprintln!("EVIDENCE|drain status|main checkout {}; linked worktree {}", evidence[0], evidence[1]);
+    }
 }

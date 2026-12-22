@@ -56,6 +56,7 @@ mod network_refs;
 mod network_ssh;
 mod network_stage;
 pub mod operations;
+mod other_repository;
 mod parse;
 mod paths;
 mod patchformat;

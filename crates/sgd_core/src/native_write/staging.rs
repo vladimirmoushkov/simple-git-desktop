@@ -48,6 +48,7 @@ use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
 use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
 use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
 use crate::native_patch::{Stop, try_export_patch};
+use crate::other_repository::{self, NotOpened, UnreadFormat};
 use crate::process::{Decline, busy_error, git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
@@ -345,7 +346,7 @@ fn no_match(path: &str) -> anyhow::Error {
 
 fn is_embedded_repository(workdir: &Path, path: &str) -> bool {
     let inner = workdir.join(path);
-    inner.join(".git").exists() && Repository::open(&inner).is_ok()
+    inner.join(".git").exists() && other_repository::is_repository(&inner)
 }
 
 /// With `core.ignorecase`: whether the index tracks `path` under a spelling that differs only in ASCII case.
@@ -708,9 +709,36 @@ fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<St
     }
 }
 
+/// The repositories a pointer is staged for, opened before anything is written: one with other object names than this
+/// repository is refused as Git refuses it, one the engine cannot read by name.
+fn open_embedded<'a>(workdir: &Path, paths: &'a [String]) -> Result<Vec<(&'a str, Repository)>> {
+    let mut opened = Vec::with_capacity(paths.len());
+    for path in paths {
+        match other_repository::open(&workdir.join(path)) {
+            Ok(repository) => opened.push((path.as_str(), repository)),
+            Err(NotOpened::Format(UnreadFormat::Sha256)) => {
+                return Err(git_error(
+                    format!(
+                        "error: cannot add a submodule of a different hash algorithm\nerror: unable to index file \
+                         '{path}/'\nfatal: adding files failed"
+                    ),
+                    128,
+                ));
+            }
+            Err(NotOpened::Format(format)) => {
+                return Err(unsupported_error(
+                    STAGE,
+                    format!("the repository in {path} {}; nothing was changed", format.reason()),
+                ));
+            }
+            Err(NotOpened::Git(error)) => return Err(super::fatal(&error)),
+        }
+    }
+    Ok(opened)
+}
+
 /// Git's `add_to_index` of a folder that is a repository: a pointer at its HEAD commit.
-fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str) -> Result<()> {
-    let inner = Repository::open(workdir.join(path)).map_err(|e| super::fatal(&e))?;
+fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str, inner: &Repository) -> Result<()> {
     let head = inner.head().and_then(|head| head.peel_to_commit()).map_err(|_| {
         // Git 2.56 adds the `unable to index file` line between the two
         git_error(
@@ -1044,6 +1072,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     refuse_inside_submodule(&txn.index, &paths)?;
     let plan = plan_stage(git, location, &txn, &workdir, &paths, cancel)?;
     phase("planned");
+    let embedded = open_embedded(&workdir, &plan.embedded)?;
     let (converter, plans) = {
         let names = ConversionNames::new(git, &txn.repo, STAGE)?;
         let converter = names.converter(STAGE)?;
@@ -1115,8 +1144,8 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
         add_files(&mut txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
     }
     phase("files added");
-    for path in &plan.embedded {
-        stage_pointer(&mut txn, &workdir, path)?;
+    for (path, inner) in &embedded {
+        stage_pointer(&mut txn, &workdir, path, inner)?;
     }
     cancel.check()?;
     let txn_advice = advice_setting(&txn.repo);

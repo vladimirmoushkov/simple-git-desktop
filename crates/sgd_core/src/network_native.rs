@@ -950,7 +950,7 @@ impl<'a> Engine<'a> {
             } else {
                 full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path))
             };
-            check_local_push_target(&absolute)?;
+            check_local_push_target(self.git, &absolute)?;
         }
         let mut hooks = HookSet::locate(self.git, &self.repo, "push")?;
         hooks.ensure_runnable("push", &["pre-push"])?;

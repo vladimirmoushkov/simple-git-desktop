@@ -10,7 +10,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Cancel, RemoteRewrite, network_refused};
+use sgd_core::{Cancel, Git, RemoteRewrite, network_refused};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -315,4 +315,83 @@ fn a_fetch_on_a_branch_whose_name_is_not_text_follows_its_settings() {
     }
     assert_eq!(found[0], ("second/only-right".to_string(), 1), "what Git does");
     assert_eq!(found[0], found[1]);
+}
+
+/// A local push target: the hooks Git's `receive-pack` runs there are in the folder all worktrees share, or where
+/// `core.hooksPath` says; `receive.*` may be in `config.worktree`.
+#[test]
+fn a_local_target_that_runs_hooks_is_refused_however_it_is_named() {
+    let git = common::native(Vec::new());
+    let origin: &[u8] = b"[remote \"origin\"]\nurl = {right}\n";
+    let linked: &[u8] = b"[remote \"origin\"]\nurl = {right}/worktrees/linked\n";
+    // the target's name, its configuration, the folder of the refusing hook, its name; whether Git pushes; the refusal
+    type Target =
+        (&'static str, &'static [u8], &'static [u8], Option<&'static [u8]>, &'static str, Option<&'static str>);
+    let cases: [Target; 6] = [
+        // (refused with or without a hook: libgit2 calls no linked worktree bare)
+        ("linked worktree", linked, b"", Some(b"hooks"), "pre-receive", Some("local push")),
+        (
+            "a folder that is not text",
+            origin,
+            b"[core]\nhooksPath = m\xefne\n",
+            Some(b"m\xefne"),
+            "pre-receive",
+            Some("hooks/pre-receive"),
+        ),
+        ("a relative folder", origin, b"[core]\nhooksPath = mine\n", Some(b"mine"), "update", Some("hooks/update")),
+        ("a folder with other hooks", origin, b"[core]\nhooksPath = mine\n", Some(b"mine"), "pre-commit", None),
+        (
+            "a folder instead of the usual one",
+            origin,
+            b"[core]\nhooksPath = none\n",
+            Some(b"hooks"),
+            "pre-receive",
+            None,
+        ),
+        ("no value", origin, b"[core]\nhooksPath\n", None, "", Some("core.hooksPath")),
+    ];
+    let mut failures = Vec::new();
+    for (name, remote, settings, folder, hook, refusal) in cases {
+        for engine in [false, true] {
+            let side = Side::new(remote);
+            let target = side.folder("right");
+            run(&target, &["worktree", "add", "--quiet", "--detach", side.sandbox.path(&["linked"]).to_str().unwrap()]);
+            if let Some(folder) = folder {
+                let folder = target.join(OsStr::from_bytes(folder));
+                std::fs::create_dir_all(&folder).unwrap();
+                common::write_hook(folder.join(hook), "#!/bin/sh\nexit 1\n").unwrap();
+            }
+            side.configure(&target.join("config"), settings);
+            // (read from the file: Git itself may not start with this configuration)
+            let main = || std::fs::read_to_string(target.join("refs/heads/main")).unwrap();
+            let before = main();
+            if engine {
+                let result = git.push(&git.open(&side.work).unwrap(), "main", Some("origin"), None);
+                let refused = result.as_ref().err().and_then(network_refused).map(|refused| refused.setting.clone());
+                if refused.as_deref() != refusal || (main() != before) != refusal.is_none() {
+                    failures.push(format!("{name}: {result:?} (changed: {})", main() != before));
+                }
+            } else {
+                let mut push = common::command();
+                push.args(["push", "--quiet", "origin", "main"]).current_dir(&side.work);
+                let pushed = push.output().unwrap().status.success();
+                assert_eq!((pushed, main() != before), (refusal.is_none(), refusal.is_none()), "{name}: what Git does");
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_receive_setting_in_the_configuration_of_a_worktree_is_seen() {
+    let git: Git = common::native(Vec::new());
+    let side = Side::new(b"[remote \"origin\"]\nurl = {right}\n");
+    let target = side.folder("right");
+    run(&target, &["config", "extensions.worktreeConfig", "true"]);
+    run(&target, &["config", "--worktree", "receive.denyNonFastForwards", "true"]);
+    assert!(target.join("config.worktree").is_file());
+    let before = side.references();
+    let error = git.push(&git.open(&side.work).unwrap(), "main", Some("origin"), None).unwrap_err();
+    assert_eq!(network_refused(&error).unwrap_or_else(|| panic!("{error:#}")).setting, "receive.denynonfastforwards");
+    assert_eq!(side.references(), before);
 }

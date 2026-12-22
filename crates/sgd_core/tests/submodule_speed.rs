@@ -67,6 +67,15 @@ fn allow_file_transport() {
     });
 }
 
+/// The settings of a configuration file, one `key=value` line each, sorted: the engine writes the keys of a
+/// submodule's repository in another order than Git.
+fn sorted_config(repository: &Path, file: &Path) -> String {
+    let listed = git_ok(repository, &["config", "--file", &file.display().to_string(), "--list"]);
+    let mut lines: Vec<&str> = listed.lines().collect();
+    lines.sort_unstable();
+    lines.join("\n") + "\n"
+}
+
 impl Submodule {
     fn new(kind: Kind, files: usize) -> Submodule {
         allow_file_transport();
@@ -111,7 +120,7 @@ impl Submodule {
         format!(
             "{}-- module\n{}{}{}-- .git\n{}-- index\n{}-- status\n{}",
             snapshot(repository),
-            read(&module, "config").replace("\r\n", "\n"),
+            sorted_config(repository, &module.join("config")),
             read(&module, "HEAD"),
             git_ok(&checkout, &["for-each-ref", "--format=%(refname) %(objectname)"]),
             read(&checkout, ".git"),

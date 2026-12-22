@@ -22,7 +22,7 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, actions, div, px,
+    Window, actions, div, point, px,
 };
 use sgd_workspace::dialogs::{AnyDialog, DialogDefault, DialogService, DialogServiceEvent};
 
@@ -129,6 +129,10 @@ impl DialogHost {
                 self.covered_focus.insert(previous.entity_id(), focused);
             }
             _ => {}
+        }
+        // Another dialog starts at its top, not where the last one was scrolled to.
+        if next.as_ref().map(|d| d.entity_id()) != self.shown.as_ref().map(|d| d.entity_id()) {
+            self.scroll.set_offset(point(px(0.), px(0.)));
         }
         cx.set_global(ModalOpen(next.is_some()));
         self.shown = next.clone();
@@ -391,6 +395,9 @@ impl Render for DialogHost {
                     .px(px(20.))
                     .py(px(12.))
                     .bg(palette.panel_bg)
+                    // (the card does not clip its children to its round corners: the card's radius less its border)
+                    .rounded_bl(px(7.))
+                    .rounded_br(px(7.))
                     .border_t_1()
                     .border_color(palette.line)
                     .child(status)

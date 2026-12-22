@@ -85,6 +85,8 @@ impl DropItem {
 pub const SEARCH_FROM: usize = 9;
 /// The open list of a searchable drop-down is at least this wide, so the field and the names have room.
 const SEARCH_MIN_WIDTH: f32 = 240.;
+/// The widest a list that fits its rows grows.
+const FIT_MAX_WIDTH: f32 = 420.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropdownEvent {
@@ -93,6 +95,7 @@ pub enum DropdownEvent {
 }
 
 pub struct Dropdown {
+    fit_rows: bool,
     id: ElementId,
     label: SharedString,
     items: Vec<DropItem>,
@@ -126,6 +129,7 @@ impl Dropdown {
     /// `label` is the accessible name (the field's label).
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
+            fit_rows: false,
             id: id.into(),
             label: label.into(),
             items: Vec::new(),
@@ -142,6 +146,13 @@ impl Dropdown {
             query: String::new(),
             shown: Vec::new(),
         }
+    }
+
+    /// The list is as wide as its longest row needs, at least as wide as the box (and at most [`FIT_MAX_WIDTH`]):
+    /// for a box that is only as wide as what it shows.
+    pub fn list_fits_rows(mut self) -> Self {
+        self.fit_rows = true;
+        self
     }
 
     /// Gives a list of more than 8 items a filter field, named and labelled by `placeholder`.
@@ -437,6 +448,7 @@ impl Render for Dropdown {
                     .child(text)
             });
             let width = if searching { bounds.size.width.max(px(SEARCH_MIN_WIDTH)) } else { bounds.size.width };
+            let fit_rows = self.fit_rows;
             deferred(
                 anchored()
                     .anchor(Anchor::TopLeft)
@@ -446,7 +458,10 @@ impl Render for Dropdown {
                         div()
                             .id("drop-popup")
                             .occlude()
-                            .w(width)
+                            .when(!fit_rows, |d| d.w(width))
+                            .when(fit_rows, |d| d.min_w(width).max_w(width.max(px(FIT_MAX_WIDTH))))
+                            .relative()
+                            .child(crate::kit::probe("dropdown:popup"))
                             .flex()
                             .flex_col()
                             .rounded(px(8.))

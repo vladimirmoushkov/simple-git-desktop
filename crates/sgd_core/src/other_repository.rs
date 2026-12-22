@@ -115,6 +115,26 @@ fn source_of_the_other_format(source: Format) -> anyhow::Error {
 /// error and after a cancellation. libgit2 has no code of its own for it, so its class, its code and its whole text are
 /// compared (`git_remote__ensure_oid_type`; the text is checked against the vendored copy below).
 pub(crate) fn transfer_between_formats(error: &git2::Error, cancel: &Cancel) -> Option<anyhow::Error> {
+    other_format_in(error, cancel).map(source_of_the_other_format)
+}
+
+/// As [`transfer_between_formats`], for a push.
+pub(crate) fn push_between_formats(error: &git2::Error, cancel: &Cancel) -> Option<anyhow::Error> {
+    let (there, here) = match other_format_in(error, cancel)? {
+        Format::Sha256 => ("SHA-256", "SHA-1"),
+        Format::Sha1 => ("SHA-1", "SHA-256"),
+    };
+    Some(git_error(
+        format!(
+            "fatal: The remote repository uses {there} object names, and a repository with {here} names can't push to \
+             it. Nothing was changed."
+        ),
+        128,
+    ))
+}
+
+/// The format of the other side, when `error` is libgit2's about the two formats.
+fn other_format_in(error: &git2::Error, cancel: &Cancel) -> Option<Format> {
     if error.class() != git2::ErrorClass::Net || error.code() != git2::ErrorCode::GenericError || cancel.is_cancelled()
     {
         return None;
@@ -125,7 +145,7 @@ pub(crate) fn transfer_between_formats(error: &git2::Error, cancel: &Cancel) -> 
         _ => return None,
     };
     log::warn!("a transfer was refused, {:?} {:?}: {}", error.class(), error.code(), error.message());
-    Some(source_of_the_other_format(source))
+    Some(source)
 }
 
 /// Why a clone of the folder `source` is not started, or None: also when its format cannot be read, so that the clone
@@ -209,6 +229,8 @@ mod tests {
             let mut remote = to.remote_anonymous(root.join("source").to_str().unwrap()).unwrap();
             let error = remote.download(&["HEAD"], None).unwrap_err();
             let refusal = transfer_between_formats(&error, &Cancel::new()).unwrap_or_else(|| panic!("{error:?}"));
+            assert!(refusal.to_string().contains(said), "{refusal}");
+            let refusal = push_between_formats(&error, &Cancel::new()).unwrap();
             assert!(refusal.to_string().contains(said), "{refusal}");
 
             let cancelled = Cancel::new();

@@ -95,10 +95,14 @@ fn is_header(line: &str) -> bool {
 }
 
 fn matches_branch(line: &str, name: &str) -> Option<String> {
+    matches_section(line, "branch", name)
+}
+
+fn matches_section(line: &str, wanted: &str, name: &str) -> Option<String> {
     let (section, subsection, rest) = parse_header(line)?;
     // `[branch "x"]`, and the old spelling `[branch.x]`: Git compares the header with `branch.x` as written
-    let quoted_form = section == "branch" && subsection.as_deref() == Some(name);
-    let dotted_form = subsection.is_none() && section == format!("branch.{name}");
+    let quoted_form = section == wanted && subsection.as_deref() == Some(name);
+    let dotted_form = subsection.is_none() && section == format!("{wanted}.{name}");
     (quoted_form || dotted_form).then_some(rest)
 }
 
@@ -130,12 +134,18 @@ pub fn rename_branch_sections(text: &str, old: &str, new: &str) -> Option<String
 
 /// `text` without the `[branch "<name>"]` sections; None when there is none.
 pub fn remove_branch_sections(text: &str, name: &str) -> Option<String> {
+    remove_sections(text, "branch", name)
+}
+
+/// `text` without the `[<section> "<name>"]` sections, as `git config --remove-section` leaves it (`git submodule deinit`
+/// and `git rm` do that with `submodule`); None when there is none.
+pub fn remove_sections(text: &str, section: &str, name: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut skipping = false;
     let mut changed = false;
     for line in text.split_inclusive('\n') {
         if is_header(line) {
-            skipping = matches_branch(line, name).is_some();
+            skipping = matches_section(line, section, name).is_some();
             changed |= skipping;
         }
         if !skipping {

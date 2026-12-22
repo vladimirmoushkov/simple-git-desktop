@@ -84,6 +84,7 @@ mod submodule_clone;
 mod submodule_config;
 mod submodule_details;
 mod submodule_native;
+mod submodule_remove;
 mod submodule_update;
 mod submodules;
 mod sync_commits;
@@ -407,7 +408,21 @@ impl Git {
         // (unit tests: the private test HOME is in place before the first context reads the process environment)
         #[cfg(test)]
         index_tests::common::prepare();
-        self.inner.config.get_or_init(|| config_context::ConfigContext::from_variables(&|key| self.variable(key)))
+        self.inner.config.get_or_init(|| {
+            // (a variable that is not text would count as unset, and the person's configuration would not be read)
+            let not_text = std::cell::RefCell::new(None);
+            let context = config_context::ConfigContext::from_variables(&|key| {
+                let value = self.variable(key);
+                if value.is_none() && self.variable_os(key).is_some() {
+                    not_text.borrow_mut().get_or_insert_with(|| key.to_string());
+                }
+                value
+            });
+            match not_text.into_inner() {
+                Some(name) => context.refusing(format!("the value of {name} is not UTF-8 text")),
+                None => context,
+            }
+        })
     }
 
     pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {

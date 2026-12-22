@@ -33,7 +33,7 @@ impl HeaderActions {
             let folder = match picked.await {
                 Ok(folder) => folder,
                 Err(error) => {
-                    log::warn!("the folder picker failed: {error:#}");
+                    this.update(cx, |this, cx| this.report_picker(&error, "Add existing…", cx)).ok();
                     None
                 }
             };
@@ -42,6 +42,13 @@ impl HeaderActions {
             }
         })
         .detach();
+    }
+
+    /// A folder dialog that could not be shown: said in the error line, the reason in the log.
+    fn report_picker(&mut self, error: &anyhow::Error, operation: &str, cx: &mut Context<Self>) {
+        log::warn!("the folder picker failed: {error:#}");
+        let shown = OperationError::from_text(&error.to_string(), Some(operation));
+        self.operations.update(cx, |tracker, cx| tracker.report_error(shown, cx));
     }
 
     /// "Initialize…": a folder; one that already has `.git` is just opened (R32). Speed-ups as Add existing.
@@ -53,7 +60,7 @@ impl HeaderActions {
                 Ok(Some(folder)) => folder,
                 Ok(None) => return,
                 Err(error) => {
-                    log::warn!("the folder picker failed: {error:#}");
+                    this.update(cx, |this, cx| this.report_picker(&error, "Initialize…", cx)).ok();
                     return;
                 }
             };

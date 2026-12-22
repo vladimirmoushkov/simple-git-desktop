@@ -126,6 +126,25 @@ fn a_clone_from_a_server_with_sha256_leaves_nothing() {
     let place = sandbox.path(&["place"]);
     std::fs::create_dir_all(&place).unwrap();
     clone_is_refused(&git, &place, &format!("{address}/team.git"));
+
+    // as a submodule of a SHA-1 repository: refused by name, and its clone is taken back
+    let checkout = repository(&sandbox, "checkout", "sha1");
+    let location = git.open(&checkout).unwrap();
+    let before = formats::snapshot(&checkout);
+    let error = git
+        .add_submodule(&location, &format!("{address}/team.git"), "library", None, None, &Cancel::new())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("SHA-256") && !error.contains(PASSWORD), "{error}");
+    let after = formats::snapshot(&checkout);
+    // (a folder's own time changes: the submodule's clone was in `.git` for a moment)
+    let kept = |taken: &std::collections::BTreeMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)>,
+                file: &PathBuf| {
+        taken.get(file).map(|(time, bytes)| (bytes.is_some().then_some(*time), bytes.clone()))
+    };
+    let changed: Vec<_> = after.keys().chain(before.keys()).filter(|f| kept(&after, f) != kept(&before, f)).collect();
+    assert!(changed.is_empty(), "{changed:?}");
+
     // any other failure keeps its words
     let error = git
         .clone_repository(&format!("{address}/missing.git"), &place.join("new"), &Cancel::new(), None)
@@ -175,10 +194,13 @@ fn a_sha1_repository_takes_nothing_from_a_sha256_remote_and_gives_it_nothing() {
             ("push", git.push(&location, "main", None, None)),
         ] {
             let error = answer.expect_err(name).to_string();
-            println!("{name}: {error}");
             assert!(!error.contains(PASSWORD), "{name}: {error}");
             if matches!(name, "fetch" | "pull") {
                 assert!(error.contains(REFUSAL), "{name}: {error}");
+            } else if name == "push" && address.starts_with("http") {
+                assert!(error.contains(REFUSAL.trim_end_matches('.')) && error.contains("can't push"), "{error}");
+            } else {
+                assert!(error.to_lowercase().replace('-', "").contains("sha256"), "{name}: {error}");
             }
             let after = formats::snapshot(&sandbox.root);
             assert!(before == after, "{name} changed something");

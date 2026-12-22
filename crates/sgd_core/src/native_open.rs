@@ -11,6 +11,7 @@
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::native::same_path;
+use crate::paths::trim_separators;
 use crate::process::{full_path, git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ErrorCode, Repository, RepositoryOpenFlags};
@@ -145,7 +146,28 @@ pub(crate) fn linked_worktree_is_bare_for_git(
 }
 
 fn trimmed(path: &Path) -> PathBuf {
-    PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']))
+    trim_separators(&full_path(path))
+}
+
+/// The engine names the folders of a repository as text (in the files it writes for Git and for hooks, and in its own
+/// tables), so a folder whose real path is not text is refused: read as text it would be another folder. Git works there.
+fn refuse_a_folder_that_is_not_text(repository: &Repository) -> Result<()> {
+    let folders = [
+        ("its working folder", repository.workdir()),
+        ("its Git folder", Some(repository.path())),
+        ("the Git folder it shares with its other worktrees", Some(repository.commondir())),
+    ];
+    for (what, folder) in folders {
+        let Some(folder) = folder else { continue };
+        let real = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        if folder.to_str().is_none() || real.to_str().is_none() {
+            return Err(unsupported_error(
+                "open this repository",
+                format!("the path of {what}, {}, is not UTF-8 text; nothing was changed", real.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The location of the repository `path` is in or at, or the error Git gives (`GitError`, exit code 128 for "not a
@@ -171,6 +193,7 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
             ));
         }
     };
+    refuse_a_folder_that_is_not_text(&repository)?;
     let git_directory = trimmed(repository.path());
     let common_directory = trimmed(repository.commondir());
     let config = repository.config().map_err(|error| {

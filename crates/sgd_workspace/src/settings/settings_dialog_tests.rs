@@ -138,6 +138,20 @@ async fn a_git_path_saved_by_an_earlier_version_is_kept_as_it_was_and_used_for_n
 }
 
 #[gpui::test]
+async fn browse_says_in_the_dialog_when_there_is_no_file_dialog(cx: &mut TestAppContext) {
+    let host = TestHost::new(cx);
+    no_tools(&host);
+    let (dialog, _shown) = open_settings(&host, cx);
+    host.picker.unavailable.set(true);
+    dialog.update(cx, |dialog, cx| dialog.browse_editor(cx));
+    cx.run_until_parked();
+    assert_eq!(error_of(&dialog, cx).as_deref(), Some("File dialogs are not available."));
+    // A path can still be typed, and typing it clears the line.
+    dialog.update(cx, |dialog, cx| dialog.set_editor_path("/typed/editor", cx));
+    assert_eq!(error_of(&dialog, cx), None);
+}
+
+#[gpui::test]
 async fn missing_executables_are_rejected_with_r32_message(cx: &mut TestAppContext) {
     let host = TestHost::new(cx);
     no_tools(&host);

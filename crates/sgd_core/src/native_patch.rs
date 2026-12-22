@@ -530,9 +530,9 @@ fn submodule_display_problem(location: &RepositoryLocation, prepared: &Prepared<
         ignored |= entries.next().is_some();
     }
     if let Some(worktree) = &location.worktree_path
-        && let Ok(text) = std::fs::read_to_string(worktree.join(".gitmodules"))
+        && let Ok(text) = std::fs::read(worktree.join(".gitmodules"))
     {
-        ignored |= text.to_ascii_lowercase().contains("ignore");
+        ignored |= text.to_ascii_lowercase().windows(b"ignore".len()).any(|word| word == b"ignore");
     }
     if ignored {
         return unsupported(

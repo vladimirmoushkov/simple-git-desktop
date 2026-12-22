@@ -88,8 +88,9 @@ impl HistoryTab {
     ) -> Self {
         let search = cx.new(|cx| TextInput::new("Search commits by ID or message", cx).label("Search commits"));
         let file_filter = cx.new(|cx| TextInput::new("Filter changed files", cx).label("Filter changed files"));
-        let branch_picker =
-            cx.new(|cx| Dropdown::new("branch-picker-box", "History of", cx).searchable("Find a branch"));
+        let branch_picker = cx.new(|cx| {
+            Dropdown::new("branch-picker-box", "History of", cx).searchable("Find a branch").list_fits_rows()
+        });
         let parent_picker = cx.new(|cx| Dropdown::new("parent-picker-box", "Compare with parent", cx));
         let commit_menu = cx.new(|cx| CommandMenu::new("Commit actions", cx));
         let file_menu = cx.new(|cx| CommandMenu::new("File actions", cx));

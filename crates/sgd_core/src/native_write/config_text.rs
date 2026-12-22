@@ -331,9 +331,9 @@ impl ConfigEdit {
         }
         // a file Git would not read is not edited: Git's own commands stop there too
         if events(edit.text(), "a.b").is_none() {
-            return Err(crate::process::git_error(
-                format!("fatal: bad config file {}; nothing was changed", edit.path.display()),
-                128,
+            return Err(crate::process::unsupported_error(
+                operation.to_string(),
+                format!("bad config file {}, which Git would not read; nothing was changed", edit.path.display()),
             ));
         }
         Ok(edit)

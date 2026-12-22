@@ -25,7 +25,7 @@ Git loses work without a word in four places: files that `git add -A` staged alo
 ## What the engine does
 
 1. Under the repository's write lock: `MERGE_HEAD` is there, `MERGE_AUTOSTASH` (if any) names a stash that can be read, `HEAD.lock` and `index.lock` are taken.
-2. What would be lost is counted again, and the whole move is proved. Up to here nothing has changed.
+2. The files in conflict are taken over as they are, what would be lost is counted again, and the whole move is proved. A file saved before the count is counted, and one saved after it is not what was taken over, so the proof refuses. Up to here nothing has changed.
 3. The files, with a record of what was written, then the index.
 4. `ORIG_HEAD` and HEAD's reflog.
 5. The state files, `MERGE_HEAD` last. A stop before that is finished by another abort.
@@ -49,3 +49,7 @@ Refused by name, with nothing changed: a sparse checkout, a `reference-transacti
 Content is compared as `git add` would read it, so converted line ends are no difference. A deleted file and a submodule do not count: the file is in HEAD, and the folder is not touched. A file that was edited after it was staged is not in the count either, because it stops the abort.
 
 `AUTO_MERGE` can have been replaced from outside. It is not used when it cannot be read, when it was written more than 10 seconds before or after `MERGE_HEAD`, or when it has no entry for a file in conflict. Then every file in conflict and every staged file that is not HEAD's counts. What stays open: an `AUTO_MERGE` that another program writes within those 10 seconds, with an entry for every file in conflict, is believed. A file that equals it is then not counted.
+
+## The Git edition
+
+It refuses both calls by name: `git merge --abort` does not look at what was confirmed.

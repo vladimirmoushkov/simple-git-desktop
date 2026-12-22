@@ -30,6 +30,8 @@ pub struct SettingsView {
     updates: FocusHandle,
     scroll: gpui::ScrollHandle,
     last_focus: Option<FocusHandle>,
+    /// The Remove buttons of the trust rows, each a tab stop.
+    trust_stops: Vec<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -70,6 +72,7 @@ impl SettingsView {
             updates,
             scroll: scroll.clone(),
             last_focus: None,
+            trust_stops: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -229,6 +232,9 @@ impl Render for SettingsView {
             ));
 
         let trust_rows = self.dialog.read(cx).trust_rows(cx);
+        while self.trust_stops.len() < trust_rows.len() {
+            self.trust_stops.push(cx.focus_handle().tab_stop(true));
+        }
         let trust_hint = self.dialog.read(cx).trust_hint();
         let trust_box = div().flex().flex_col().gap(px(8.)).child(group_heading("Sign-in and trust", &palette)).child(
             if trust_rows.is_empty() {
@@ -279,7 +285,7 @@ impl Render for SettingsView {
                                 row.remove_tooltip(),
                                 true,
                                 true,
-                                None,
+                                Some(&self.trust_stops[index]),
                                 move |_, cx| dialog.update(cx, |dialog, cx| dialog.remove_trust(&remove, cx)),
                                 window,
                                 cx,

@@ -456,3 +456,53 @@ fn repository_settings_offer_refresh_from_file_changes_and_turn_off_for_git_s_ow
     assert_eq!(view.git.cli_attempts(), Vec::<String>::new());
     view.press("escape");
 }
+
+/// Remove of a trust row is a tab stop: Space removes the row.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_the_remove_button_of_a_trust_row(cx: &mut TestAppContext) {
+    use crate::controls::a11y::testing::A11yTree;
+
+    let trust = r#","WindowsSignInHosts":["https://tfs.internal.example.com"]"#;
+    let mut f = fixture_with(cx, 0, trust);
+    assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
+    f.cx.run_until_parked();
+    let dialog = current::<SettingsDialog>(&mut f).expect("the settings dialog is shown");
+    let remove = dialog.read_with(f.cx, |dialog, cx| dialog.trust_rows(cx))[0].remove_tooltip();
+    let reached = (0..40).any(|_| {
+        f.cx.simulate_keystrokes("tab");
+        f.cx.run_until_parked();
+        A11yTree::of(f.cx).focused().is_some_and(|node| node.name() == remove.as_str())
+    });
+    assert!(reached, "Tab did not reach {remove:?}");
+    f.cx.simulate_keystrokes("space");
+    f.cx.run_until_parked();
+    assert!(dialog.read_with(f.cx, |dialog, cx| dialog.trust_rows(cx)).is_empty(), "Space removes the row");
+}
+
+/// The Copy button of a message and the two segments of the commit editor are tab stops.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_copy_in_a_message_and_both_segments_of_the_commit_editor(cx: &mut TestAppContext) {
+    use crate::views::test_support::{Sandbox, ViewHarness};
+
+    let sandbox = Sandbox::new("view_dialog_tab");
+    let checkout = sandbox.repository("orchard", &[("a.txt", "one\n")]);
+    let mut view = ViewHarness::open(cx, &checkout);
+    let shell = view.shell.clone();
+    assert!(view.cx.update(|_, cx| crate::dialogs::samples::show("error", &shell, cx)));
+    view.cx.run_until_parked();
+    assert!(view.tab_to("Copy the message and its details"));
+    view.press("enter");
+    assert!(view.cx.read_from_clipboard().and_then(|item| item.text()).is_some_and(|text| !text.is_empty()));
+    view.press("escape");
+    view.cx.run_until_parked();
+
+    assert!(view.cx.update(|_, cx| crate::dialogs::samples::show("commit-editor", &shell, cx)));
+    view.cx.run_until_parked();
+    assert!(view.tab_to("Preview"), "Tab did not reach the Preview segment");
+    view.press("space");
+    view.cx.run_until_parked();
+    assert!(view.tab_to("Write"), "Tab did not reach the Write segment");
+    view.press("enter");
+    view.cx.run_until_parked();
+    assert_eq!(view.focused_name().as_deref(), Some("Commit message"), "Write gives the text the keyboard");
+}

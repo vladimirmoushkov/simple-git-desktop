@@ -35,11 +35,15 @@ fn muted(id: &'static str, text: impl Into<SharedString>, palette: &Palette) -> 
     div().text_size(px(12.)).text_color(palette.text_muted).child(a11y::text(id, text)).into_any_element()
 }
 
+/// The focus of a dialog's Copy buttons, in the order in which they stand: at most the four saved keys and the new one.
+pub type CopyStops = [FocusHandle; 5];
+
 /// A fingerprint in the code font with a Copy button.
 fn fingerprint_row(
     id: &'static str,
     label: Option<SharedString>,
     fingerprint: &str,
+    focus: &FocusHandle,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
@@ -64,7 +68,7 @@ fn fingerprint_row(
                     "Copy the fingerprint",
                     true,
                     true,
-                    None,
+                    Some(focus),
                     move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())),
                     window,
                     cx,
@@ -74,36 +78,46 @@ fn fingerprint_row(
 }
 
 /// "Unknown SSH server".
-pub fn unknown_host(dialog: &UnknownHostDialog, window: &Window, cx: &App) -> AnyElement {
+pub fn unknown_host(dialog: &UnknownHostDialog, copy_stops: &CopyStops, window: &Window, cx: &App) -> AnyElement {
     let palette = *Palette::get(cx);
     div()
         .flex()
         .flex_col()
         .gap(px(10.))
         .child(paragraph("headline", dialog.headline(), &palette))
-        .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), window, cx))
+        .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), &copy_stops[0], window, cx))
         .children(dialog.alias_note().map(|note| muted("alias", note, &palette)))
         .child(paragraph("advice", dialog.advice(), &palette))
         .into_any_element()
 }
 
 /// "Server moved": the address in use, where the server sent the app, what was and was not sent, and what to change.
-pub fn redirect_refused(dialog: &RedirectRefusedDialog, window: &Window, cx: &App) -> AnyElement {
+pub fn redirect_refused(
+    dialog: &RedirectRefusedDialog,
+    copy_stops: &CopyStops,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let palette = *Palette::get(cx);
     div()
         .flex()
         .flex_col()
         .gap(px(10.))
         .child(paragraph("headline", dialog.headline(), &palette))
-        .child(fingerprint_row("from", Some(dialog.from_label().into()), dialog.from(), window, cx))
-        .child(fingerprint_row("to", Some(dialog.to_label().into()), dialog.to(), window, cx))
+        .child(fingerprint_row("from", Some(dialog.from_label().into()), dialog.from(), &copy_stops[0], window, cx))
+        .child(fingerprint_row("to", Some(dialog.to_label().into()), dialog.to(), &copy_stops[1], window, cx))
         .child(paragraph("consequence", dialog.consequence(), &palette))
         .child(muted("what", dialog.what_to_change(), &palette))
         .into_any_element()
 }
 
 /// "Server key changed" and "Server key revoked".
-pub fn host_key_changed(dialog: &HostKeyChangedDialog, window: &Window, cx: &App) -> AnyElement {
+pub fn host_key_changed(
+    dialog: &HostKeyChangedDialog,
+    copy_stops: &CopyStops,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let palette = *Palette::get(cx);
     let saved = dialog.saved().to_vec();
     div()
@@ -118,9 +132,9 @@ pub fn host_key_changed(dialog: &HostKeyChangedDialog, window: &Window, cx: &App
                 format!("Saved in known_hosts ({})", index + 1)
             };
             let id: &'static str = ["saved-1", "saved-2", "saved-3", "saved-4"][index.min(3)];
-            fingerprint_row(id, Some(label.into()), fingerprint, window, cx)
+            fingerprint_row(id, Some(label.into()), fingerprint, &copy_stops[index.min(3)], window, cx)
         }))
-        .child(fingerprint_row("now", Some(dialog.now_label().into()), dialog.now(), window, cx))
+        .child(fingerprint_row("now", Some(dialog.now_label().into()), dialog.now(), &copy_stops[4], window, cx))
         .child(paragraph("consequence", dialog.consequence(), &palette))
         .child(muted("how", dialog.how_to_continue(), &palette))
         .into_any_element()
@@ -133,14 +147,14 @@ pub fn windows_account(dialog: &WindowsAccountDialog, cx: &App) -> AnyElement {
 }
 
 /// "Untrusted certificate".
-pub fn certificate(dialog: &CertificateDialog, window: &Window, cx: &App) -> AnyElement {
+pub fn certificate(dialog: &CertificateDialog, copy_stops: &CopyStops, window: &Window, cx: &App) -> AnyElement {
     let palette = *Palette::get(cx);
     div()
         .flex()
         .flex_col()
         .gap(px(10.))
         .child(paragraph("headline", dialog.headline(), &palette))
-        .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), window, cx))
+        .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), &copy_stops[0], window, cx))
         .children(dialog.replaces_note().map(|note| {
             div().text_size(px(13.)).text_color(palette.danger).child(a11y::text("replaces", note)).into_any_element()
         }))

@@ -29,9 +29,9 @@ mod tests;
 use std::sync::Arc;
 
 use gpui::{
-    AppContext as _, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle, Window, div,
-    px,
+    App, AppContext as _, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle,
+    Window, div, px,
 };
 use sgd_workspace::shell::ShellViewModel;
 use sgd_workspace::workflow::{
@@ -97,6 +97,8 @@ pub struct ChangesTab {
     hovered: Option<(ChangeSection, usize)>,
     /// In place of the lists while open (agent C).
     stash_pane: Entity<StashPane>,
+    /// The conflict tools' buttons, each a tab stop.
+    conflict_stops: [FocusHandle; 4],
     submodules_pane: Entity<SubmodulesPane>,
     /// The stash row's and the Submodules row's focus (C#: they are buttons, so tab stops).
     stash_row_focus: FocusHandle,
@@ -140,6 +142,7 @@ impl ChangesTab {
         let submodules_pane = cx.new(|cx| SubmodulesPane::new(submodule_list, submodule_actions, focus.clone(), cx));
         ChangesTab {
             stash_pane,
+            conflict_stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             submodules_pane,
             stash_row_focus: cx.focus_handle().tab_stop(true),
             submodules_row_focus: cx.focus_handle().tab_stop(true),
@@ -213,6 +216,18 @@ impl ChangesTab {
             return self.submodules_pane.update(cx, |pane, cx| pane.on_key(event, cx));
         }
         false
+    }
+
+    /// Where Tab reaches the lists of the shown pane (`Workspace::on_next_tab_stop`): after a button of its header.
+    /// The Changes lists themselves keep the sidebar's place, before the tabs.
+    pub fn list_anchor(&self, cx: &App) -> Option<FocusHandle> {
+        if self.stash_pane.read(cx).is_shown(cx) {
+            Some(self.stash_pane.read(cx).list_anchor(cx))
+        } else if self.submodules_pane.read(cx).is_shown(cx) {
+            Some(self.submodules_pane.read(cx).list_anchor())
+        } else {
+            None
+        }
     }
 
     /// Up and down: the next or previous row across both lists (in the stash pane or the Submodules list while one is
@@ -433,7 +448,13 @@ impl Render for ChangesTab {
                 )
                 // C#: the `ChangesPane` grid's rows: conflict tools, cherry-pick note, Submodules row, stash row,
                 // composer.
-                .children(conflicts::conflict_tools(&self.changes, &self.cherry_pick, &palette, cx))
+                .children(conflicts::conflict_tools(
+                    &self.changes,
+                    &self.cherry_pick,
+                    &self.conflict_stops,
+                    &palette,
+                    cx,
+                ))
                 .children(conflicts::cherry_pick_note(&self.cherry_pick, &palette, cx))
                 .children(submodules_row(&submodule_list, &self.submodules_row_focus, &palette, window, cx))
                 .children(stash_row(&stashes, &self.stash_row_focus, &palette, window, cx))

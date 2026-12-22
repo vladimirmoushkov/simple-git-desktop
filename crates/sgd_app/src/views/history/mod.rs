@@ -37,10 +37,11 @@ use sgd_workspace::commands::history_commands;
 use sgd_workspace::workflow::{CommitItem, FileItem, HistoryWorkflow};
 
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
-use crate::controls::{CommandMenu, Dropdown, DropdownEvent};
+use crate::controls::{CommandMenu, Dropdown, DropdownEvent, focus_stop};
 use crate::kit::{self, hline, ic, tip};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent};
+use crate::views::command;
 use crate::views::probe::probe_scope;
 use crate::views::rows::{grow, keyboard_in};
 use crate::views::{SelectionShown, redraw_on};
@@ -69,6 +70,10 @@ pub struct HistoryTab {
     /// The window's focus handle of the lists (the sidebar column's): a right press hands it focus before its menu
     /// opens, so the menu returns there (docs/RUST.md, "Focus and keys").
     focus: FocusHandle,
+    /// The changed files' own focus: a tab stop inside the sidebar, in which Up and Down move from file to file.
+    files_focus: FocusHandle,
+    /// The pager's two buttons and "Copy commit ID", each a tab stop.
+    stops: [FocusHandle; 3],
     /// The row a Shift-click extends from (the last plain or Ctrl-click).
     anchor: Option<usize>,
     /// The user changed the selection in the list: it is on screen already, so it is not scrolled to.
@@ -86,7 +91,8 @@ impl HistoryTab {
         focus: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search commits by ID or message", cx).label("Search commits"));
+        let search =
+            cx.new(|cx| TextInput::new("Search commits by ID or message", cx).label("Search commits").tab_stop(true));
         let file_filter = cx.new(|cx| TextInput::new("Filter changed files", cx).label("Filter changed files"));
         let branch_picker = cx.new(|cx| {
             Dropdown::new("branch-picker-box", "History of", cx).searchable("Find a branch").list_fits_rows()
@@ -190,6 +196,8 @@ impl HistoryTab {
             files_scroll: UniformListScrollHandle::new(),
             selection_shown,
             focus,
+            files_focus: cx.focus_handle(),
+            stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             anchor: None,
             suppress_scroll: false,
             last_shown,
@@ -201,6 +209,12 @@ impl HistoryTab {
     /// The layout the window gives the cached area.
     pub fn area_style() -> gpui::StyleRefinement {
         gpui::StyleRefinement::default().flex_1().min_h(px(0.)).w_full()
+    }
+
+    /// The commits list has no place of its own in the Tab order (it is the sidebar's focus): Tab reaches it after
+    /// this, the search box.
+    pub fn list_anchor(&self, cx: &gpui::App) -> FocusHandle {
+        self.search.read(cx).focus_handle(cx)
     }
 
     /// Primary+F: the search box takes the keyboard.
@@ -289,6 +303,21 @@ impl HistoryTab {
     }
 }
 
+/// A button that runs `command_id` as a tab stop (not while the command cannot run).
+fn command_stop(
+    button: gpui::Stateful<gpui::Div>,
+    focus: &FocusHandle,
+    command_id: &'static str,
+    window: &Window,
+    cx: &gpui::App,
+) -> gpui::Stateful<gpui::Div> {
+    let enabled = command::command(command_id, cx).enabled;
+    let press = move |window: &mut Window, cx: &mut gpui::App| {
+        command::execute(command_id, window, cx);
+    };
+    focus_stop(button, focus, enabled, press, window, cx)
+}
+
 impl Render for HistoryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
@@ -322,8 +351,9 @@ impl Render for HistoryTab {
         let files_list = uniform_list(
             "commit-files",
             files_count,
-            cx.processor(|this: &mut HistoryTab, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(|this: &mut HistoryTab, range: std::ops::Range<usize>, window, cx| {
                 let palette = *Palette::get(cx);
+                let framed = keyboard_in(&this.files_focus, window);
                 let history = this.history.read(cx);
                 let files = history.visible_files().clone();
                 let shown = history.selected_file().cloned();
@@ -332,7 +362,8 @@ impl Render for HistoryTab {
                     .filter_map(|index| {
                         let row = files.get(index)?;
                         let selected = shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, row));
-                        Some(files::commit_file_row(index, files.len(), row, selected, tooltips, &palette, cx))
+                        let marks = (selected, framed);
+                        Some(files::commit_file_row(index, files.len(), row, marks, tooltips, &palette, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -379,18 +410,30 @@ impl Render for HistoryTab {
                             .tooltip(tip(summary_tooltip))
                             .child(summary),
                     )
-                    .child(commit_list::pager_button(
-                        "newer",
-                        ic::CHEVRON_LEFT,
+                    .child(command_stop(
+                        commit_list::pager_button(
+                            "newer",
+                            ic::CHEVRON_LEFT,
+                            history_commands::NEWER_COMMITS,
+                            &palette,
+                            cx,
+                        ),
+                        &self.stops[0],
                         history_commands::NEWER_COMMITS,
-                        &palette,
+                        window,
                         cx,
                     ))
-                    .child(commit_list::pager_button(
-                        "older",
-                        ic::CHEVRON_RIGHT,
+                    .child(command_stop(
+                        commit_list::pager_button(
+                            "older",
+                            ic::CHEVRON_RIGHT,
+                            history_commands::OLDER_COMMITS,
+                            &palette,
+                            cx,
+                        ),
+                        &self.stops[1],
                         history_commands::OLDER_COMMITS,
-                        &palette,
+                        window,
                         cx,
                     )),
             )
@@ -399,6 +442,7 @@ impl Render for HistoryTab {
             .child(
                 grow(div().relative().min_h(px(78.)).overflow_hidden(), 2.)
                     .id("files-panel")
+                    .track_focus(&self.files_focus.clone().tab_stop(files_count > 0))
                     .a11y(A11y::list("Changed files", files_count))
                     .child(files_list)
                     .children(files_bar)

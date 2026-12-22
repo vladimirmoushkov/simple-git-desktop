@@ -1554,7 +1554,7 @@ the write: the file monitor's data (`FSMN`), the untracked cache (`UNTR`) and th
 `IEOT`). Git would trust them afterwards. The patch leaves them out again; Git makes them anew at its next index write.
 A mandatory extension that libgit2 does not know is still an error.
 
-Tests: `cargo test -p sgd_core --test native_write index_features` (each extension) and `t6_with_gits_own_monitor`.
+Tests: `cargo test -p sgd_core --test native_write_safety index_features` (each extension) and `t6_with_gits_own_monitor`.
 
 ```diff
 --- a/libgit2/src/libgit2/index.c

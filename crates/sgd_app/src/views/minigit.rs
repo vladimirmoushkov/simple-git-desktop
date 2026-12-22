@@ -410,7 +410,12 @@ fn branch(directory: &Path, args: &[&str]) -> Result<String> {
     let (flags, rest) = split(args);
     if flags == ["--show-current"] && rest.is_empty() {
         let head = repo.find_reference("HEAD")?;
-        let name = head.symbolic_target().ok().flatten().and_then(|target| target.strip_prefix("refs/heads/")).unwrap_or_default();
+        let name = head
+            .symbolic_target()
+            .ok()
+            .flatten()
+            .and_then(|target| target.strip_prefix("refs/heads/"))
+            .unwrap_or_default();
         return Ok(format!("{name}\n"));
     }
     // `branch --list [<name>]`: the local branches with that exact name (all without one), the current one starred.
@@ -421,7 +426,10 @@ fn branch(directory: &Path, args: &[&str]) -> Result<String> {
             let (branch, _) = entry?;
             let name = branch.name()?.to_string();
             if rest.first().is_none_or(|wanted| *wanted == name.as_str()) {
-                text.push_str(&format!("{} {name}\n", if current.as_deref() == Some(name.as_str()) { '*' } else { ' ' }));
+                text.push_str(&format!(
+                    "{} {name}\n",
+                    if current.as_deref() == Some(name.as_str()) { '*' } else { ' ' }
+                ));
             }
         }
         return Ok(text);

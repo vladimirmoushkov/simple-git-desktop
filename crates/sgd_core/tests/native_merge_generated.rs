@@ -981,11 +981,7 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
     // libgit2 reads no configuration of the person running the test
     {
         let home = environment().home.clone();
-        for level in [
-            git2::ConfigLevel::Global,
-            git2::ConfigLevel::XDG,
-            git2::ConfigLevel::System,
-        ] {
+        for level in [git2::ConfigLevel::Global, git2::ConfigLevel::XDG, git2::ConfigLevel::System] {
             // SAFETY: called before any repository is opened by this test process
             unsafe {
                 let _ = git2::opts::set_search_path(level, &home);

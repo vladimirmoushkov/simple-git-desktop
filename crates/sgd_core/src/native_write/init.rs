@@ -72,7 +72,12 @@ fn init_with(
             .map_err(|e| git_error(format!("fatal: cannot mkdir {}: {e}", path.display()), 128))?;
         if !existing {
             let mut options = RepositoryInitOptions::new();
-            options.initial_head(initial_branch).map_err(|e| super::fatal(&e))?.no_reinit(false).mkdir(false).mkpath(false);
+            options
+                .initial_head(initial_branch)
+                .map_err(|e| super::fatal(&e))?
+                .no_reinit(false)
+                .mkdir(false)
+                .mkpath(false);
             Repository::init_opts(&path, &options).map(drop).map_err(|e| super::fatal(&e))?;
         }
         after_create(&path)?;

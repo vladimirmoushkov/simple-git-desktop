@@ -182,6 +182,9 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     if let Some(decline) = crate::native::unreadable_include(&config) {
         return Err(unsupported_error("open this repository", decline.reason().to_string()));
     }
+    if let Some(reason) = format_not_read_yet(&repository, &config) {
+        return Err(unsupported_error("open this repository", reason.to_string()));
+    }
     // A bare repository (`core.bare=true`) has no working folder whatever `core.worktree` says (Git warns that the two
     // "do not make sense" and opens it bare).
     let mut named_folder = false;
@@ -223,6 +226,23 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     let worktree =
         if named_folder { trimmed(&crate::native_write::resolved_folder(workdir)) } else { trimmed(workdir) };
     Ok(RepositoryLocation { common_directory, git_directory, worktree_path: Some(worktree), is_bare: false })
+}
+
+/// libgit2 2.0 opens SHA-256 and reftable repositories, which 1.9 refused; the engine's own code still assumes SHA-1
+/// object names and references kept as files (the formats phases change that), so such a repository stays unsupported,
+/// as it was. Git reads `extensions.refStorage` from the repository's own `config` only.
+fn format_not_read_yet(repository: &Repository, config: &git2::Config) -> Option<&'static str> {
+    if repository.object_format() != git2::ObjectFormat::Sha1 {
+        return Some("the repository uses SHA-256 object names, which the built-in engine does not read yet");
+    }
+    let storage = config
+        .open_level(git2::ConfigLevel::Local)
+        .ok()
+        .and_then(|local| local.get_string("extensions.refstorage").ok());
+    if storage.is_some_and(|storage| !storage.eq_ignore_ascii_case("files")) {
+        return Some("the repository keeps its references in a reftable, which the built-in engine does not read yet");
+    }
+    None
 }
 
 /// Git's message and exit code for what libgit2 reports (`fatal: ...`, 128), or `Unsupported`.

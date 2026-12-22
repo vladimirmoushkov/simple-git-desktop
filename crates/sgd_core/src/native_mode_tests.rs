@@ -150,7 +150,9 @@ fn the_ownership_message_names_the_top_folder_and_is_no_command() {
 
 #[test]
 fn the_engine_is_described_for_settings_and_diagnostics() {
-    assert!(engine_description().starts_with("built-in (libgit2 1."), "{}", engine_description());
+    let description = engine_description();
+    let version = description.strip_prefix("built-in (libgit2 ").and_then(|rest| rest.strip_suffix(')'));
+    assert!(version.is_some_and(|version| version.split('.').count() == 3), "{description}");
 }
 
 #[test]

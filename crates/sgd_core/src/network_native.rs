@@ -434,11 +434,8 @@ impl<'a> Engine<'a> {
                     .into_iter()
                     .next()
                     .ok_or_else(|| is_missing_remote(&name))?;
-                let specs: Vec<String> = remote
-                    .fetch_refspecs()
-                    .iter()
-                    .flat_map(|all| all.iter().flatten().map(String::from))
-                    .collect();
+                let specs: Vec<String> =
+                    remote.fetch_refspecs().iter().flat_map(|all| all.iter().flatten().map(String::from)).collect();
                 (url, specs)
             }
             // `branch.<name>.remote` may be `.` (this repository) or an address: an anonymous remote that fetches the
@@ -875,11 +872,8 @@ impl<'a> Engine<'a> {
             ));
         }
         let url = addresses.pop().ok_or_else(|| is_missing_remote(remote_name))?;
-        let fetch_specs: Vec<Spec> = remote
-            .fetch_refspecs()
-            .iter()
-            .flat_map(|all| all.iter().flatten().filter_map(Spec::parse))
-            .collect();
+        let fetch_specs: Vec<Spec> =
+            remote.fetch_refspecs().iter().flat_map(|all| all.iter().flatten().filter_map(Spec::parse)).collect();
         drop(remote);
         let spec = Spec::parse(refspec).ok_or_else(|| invalid_argument("The refspec is not valid."))?;
         let url = self.relative_to_worktree(url);

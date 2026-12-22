@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Git, Progress, RepositoryLocation, SubmoduleEntry};
+use sgd_core::{Cancel, Git, Progress, RepositoryLocation, SubmoduleEntry, WriteKind};
 
 use super::submodule_dialogs::AddSubmoduleDialog;
 use super::submodules_workflow::short;
@@ -417,7 +417,10 @@ impl SubmoduleActions {
     /// Initializes `entries`: clone and check out the recorded commits (Cancel while data moves).
     pub fn initialize(&mut self, entries: Vec<SubmoduleEntry>, cx: &mut Context<Self>) -> Task<bool> {
         let Some(session) = self.handles.workspace.read(cx).session().cloned() else { return Task::ready(false) };
-        if entries.is_empty() || self.operations.read(cx).is_writing() {
+        if entries.is_empty()
+            || session.write_blocked(WriteKind::InitializeSubmodules).is_some()
+            || self.operations.read(cx).is_writing()
+        {
             return Task::ready(false);
         }
         let paths: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
@@ -625,7 +628,7 @@ impl SubmoduleActions {
 
     pub fn sync_url(&mut self, entry: &SubmoduleEntry, cx: &mut Context<Self>) -> Task<bool> {
         let Some(session) = self.handles.workspace.read(cx).session().cloned() else { return Task::ready(false) };
-        if !entry.is_initialized() || self.operations.read(cx).is_writing() {
+        if self.handles.sync_blocked(Some(entry), cx).is_some() || self.operations.read(cx).is_writing() {
             return Task::ready(false);
         }
         let (name, path) = (entry.name().to_string(), entry.path.clone());
@@ -868,6 +871,11 @@ impl Handles {
         }
     }
 
+    /// As `checkout_blocked`, for a command that writes: a repository the built-in engine only reads offers none.
+    fn write_blocked(&self, write: WriteKind, cx: &App) -> Option<String> {
+        self.checkout_blocked(cx).or_else(|| self.workspace.read(cx).write_blocked(write))
+    }
+
     /// A merge, rebase, cherry-pick or revert is in progress in the superproject: finish it before moving submodules.
     fn operation_blocked(&self, cx: &App) -> Option<String> {
         self.workspace
@@ -890,7 +898,7 @@ impl Handles {
     }
 
     fn initialize_blocked(&self, entry: Option<&SubmoduleEntry>, cx: &App) -> Option<String> {
-        self.checkout_blocked(cx).or_else(|| match self.resolve(entry, cx) {
+        self.write_blocked(WriteKind::InitializeSubmodules, cx).or_else(|| match self.resolve(entry, cx) {
             None => Some("Select a submodule".into()),
             Some(entry) if entry.is_initialized() => Some(format!("{} is initialized", entry.name())),
             Some(entry) if entry.directory.as_os_str().is_empty() => {
@@ -901,7 +909,8 @@ impl Handles {
     }
 
     fn move_blocked(&self, entry: Option<&SubmoduleEntry>, latest: bool, cx: &App) -> Option<String> {
-        self.checkout_blocked(cx).or_else(|| self.operation_blocked(cx)).or_else(|| match self.resolve(entry, cx) {
+        let write = if latest { WriteKind::CheckOutLatestSubmodule } else { WriteKind::CheckOutRecordedSubmodules };
+        self.write_blocked(write, cx).or_else(|| self.operation_blocked(cx)).or_else(|| match self.resolve(entry, cx) {
             None => Some("Select a submodule".into()),
             Some(entry) if !entry.is_initialized() => Some(format!("Initialize {} first", entry.name())),
             Some(entry) if entry.head.is_none() => {
@@ -915,7 +924,7 @@ impl Handles {
     }
 
     fn stage_blocked(&self, entry: Option<&SubmoduleEntry>, cx: &App) -> Option<String> {
-        self.checkout_blocked(cx).or_else(|| match self.resolve(entry, cx) {
+        self.write_blocked(WriteKind::Stage, cx).or_else(|| match self.resolve(entry, cx) {
             None => Some("Select a submodule".into()),
             Some(entry) if self.pointer_row(&entry, cx).is_none() => {
                 Some(format!("{} has no new commit to stage", entry.name()))
@@ -925,20 +934,22 @@ impl Handles {
     }
 
     fn update_all_blocked(&self, cx: &App) -> Option<String> {
-        self.checkout_blocked(cx).or_else(|| self.operation_blocked(cx)).or_else(|| {
-            (!self.list.read(cx).entries().iter().any(SubmoduleEntry::is_initialized))
-                .then(|| "No submodule is initialized".to_string())
-        })
+        self.write_blocked(WriteKind::CheckOutRecordedSubmodules, cx).or_else(|| self.operation_blocked(cx)).or_else(
+            || {
+                (!self.list.read(cx).entries().iter().any(SubmoduleEntry::is_initialized))
+                    .then(|| "No submodule is initialized".to_string())
+            },
+        )
     }
 
     fn initialize_all_blocked(&self, cx: &App) -> Option<String> {
-        self.checkout_blocked(cx).or_else(|| {
+        self.write_blocked(WriteKind::InitializeSubmodules, cx).or_else(|| {
             (!self.list.read(cx).can_initialize_all()).then(|| "Every submodule is initialized".to_string())
         })
     }
 
     fn sync_blocked(&self, entry: Option<&SubmoduleEntry>, cx: &App) -> Option<String> {
-        self.checkout_blocked(cx).or_else(|| match self.resolve(entry, cx) {
+        self.write_blocked(WriteKind::SyncSubmoduleUrl, cx).or_else(|| match self.resolve(entry, cx) {
             None => Some("Select a submodule".into()),
             Some(entry) if !entry.is_initialized() => Some(format!("Initialize {} first", entry.name())),
             Some(_) => None,
@@ -954,7 +965,7 @@ impl Handles {
     }
 
     fn add_blocked(&self, cx: &App) -> Option<String> {
-        self.checkout_blocked(cx).or_else(|| self.operation_blocked(cx)).or_else(|| {
+        self.write_blocked(WriteKind::AddSubmodule, cx).or_else(|| self.operation_blocked(cx)).or_else(|| {
             self.workspace
                 .read(cx)
                 .session()
@@ -964,7 +975,9 @@ impl Handles {
     }
 
     fn remove_blocked(&self, entry: Option<&SubmoduleEntry>, cx: &App) -> Option<String> {
-        self.checkout_blocked(cx).or_else(|| self.operation_blocked(cx)).or_else(|| match self.resolve(entry, cx) {
+        self.write_blocked(WriteKind::RemoveSubmodule, cx).or_else(|| self.operation_blocked(cx)).or_else(|| match self
+            .resolve(entry, cx)
+        {
             None => Some("Select a submodule".into()),
             Some(entry) if entry.directory.as_os_str().is_empty() => {
                 Some(format!("{} is no longer in the index", entry.name()))

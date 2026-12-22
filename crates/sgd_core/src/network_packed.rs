@@ -4,16 +4,16 @@
 //! kind overwrite each other's file.
 //!
 //! The file is written the way Git writes it: `packed-refs.lock` taken exclusively, the entries read under it, the
-//! changed ones replaced or added in byte order of their names, and the lock renamed over the file. An annotated tag in
+//! changed ones replaced or added in byte order of their names, and `packed-refs.new` renamed over the file. An annotated tag in
 //! `refs/tags/` gets its `^` line. What a line says that this module does not understand stays as it is.
 
 use crate::object_id::Format;
 use crate::process::git_error;
+use crate::ref_store::refs::{lock_packed, rewrite_packed};
 use anyhow::Result;
 use git2::{ObjectType, Oid, Repository};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 /// Whether `name` cannot be a file below the repository on this system: a character Windows refuses in a name, a part that
 /// ends with a dot or a blank, or a reserved device name (`aux`, `con`, `nul`, `com1`..., with or without an extension).
@@ -104,86 +104,47 @@ pub(crate) fn read_packed(common: &Path, ids: Format, name: &str) -> Option<Oid>
     ids.parse(id).ok()
 }
 
-/// Sets `set` and removes `remove` in `packed-refs`, under `packed-refs.lock`.
-pub(crate) fn update(repo: &Repository, set: &[(String, Oid)], remove: &[String]) -> Result<()> {
-    if set.is_empty() && remove.is_empty() {
+/// Sets `set` in `packed-refs`, under `packed-refs.lock`. (What a fetch deletes goes through `refs::Deletion`.)
+pub(crate) fn update(repo: &Repository, set: &[(String, Oid)]) -> Result<()> {
+    if set.is_empty() {
         return Ok(());
     }
     let common = repo.commondir();
+    let held = lock_packed(common, "fetch")?;
     let path = common.join("packed-refs");
-    let lock = common.join("packed-refs.lock");
-    let started = Instant::now();
-    let mut file = loop {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-            Ok(file) => break file,
-            // Git waits up to a second for another writer (`core.packedRefsTimeout`)
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AlreadyExists && started.elapsed() < Duration::from_secs(1) =>
-            {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(error) => {
-                return Err(git_error(
-                    format!("error: cannot update the references: unable to create '{}': {error}", lock.display()),
-                    1,
-                ));
-            }
-        }
+    let old = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(git_error(format!("error: cannot read {}: {error}", path.display()), 1)),
     };
-    let result = (|| -> Result<()> {
-        let old = match std::fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(git_error(format!("error: cannot read {}: {error}", path.display()), 1)),
-        };
-        let mut packed = old.as_deref().map(parse).unwrap_or_else(|| Packed {
-            traits: vec!["peeled".into(), "fully-peeled".into()],
-            entries: BTreeMap::new(),
-        });
-        for name in remove {
-            packed.entries.remove(name.as_bytes());
-        }
-        for (name, oid) in set {
-            // `fully-peeled`: a reference that points at a tag object has its line, whatever its name (Git's `pack-refs` does
-            // the same for `refs/remotes/origin/t/v1` as for `refs/tags/v1`)
-            let peeled = repo
-                .find_object(*oid, None)
-                .ok()
-                .filter(|object| object.kind() == Some(ObjectType::Tag))
-                .and_then(|object| object.peel(ObjectType::Any).ok())
-                .map(|target| format!("^{}", target.id()).into_bytes());
-            packed
-                .entries
-                .insert(name.as_bytes().to_vec(), Entry { line: format!("{oid} {name}").into_bytes(), peeled });
-        }
-        if !packed.traits.iter().any(|name| name == "sorted") {
-            packed.traits.push("sorted".into());
-        }
-        let mut text: Vec<u8> = format!("# pack-refs with: {}\n", packed.traits.join(" ")).into_bytes();
-        for entry in packed.entries.values() {
-            text.extend_from_slice(&entry.line);
+    let mut packed = old
+        .as_deref()
+        .map(parse)
+        .unwrap_or_else(|| Packed { traits: vec!["peeled".into(), "fully-peeled".into()], entries: BTreeMap::new() });
+    for (name, oid) in set {
+        // `fully-peeled`: a reference that points at a tag object has its line, whatever its name (Git's `pack-refs` does
+        // the same for `refs/remotes/origin/t/v1` as for `refs/tags/v1`)
+        let peeled = repo
+            .find_object(*oid, None)
+            .ok()
+            .filter(|object| object.kind() == Some(ObjectType::Tag))
+            .and_then(|object| object.peel(ObjectType::Any).ok())
+            .map(|target| format!("^{}", target.id()).into_bytes());
+        packed.entries.insert(name.as_bytes().to_vec(), Entry { line: format!("{oid} {name}").into_bytes(), peeled });
+    }
+    if !packed.traits.iter().any(|name| name == "sorted") {
+        packed.traits.push("sorted".into());
+    }
+    let mut text: Vec<u8> = format!("# pack-refs with: {}\n", packed.traits.join(" ")).into_bytes();
+    for entry in packed.entries.values() {
+        text.extend_from_slice(&entry.line);
+        text.push(b'\n');
+        if let Some(peeled) = &entry.peeled {
+            text.extend_from_slice(peeled);
             text.push(b'\n');
-            if let Some(peeled) = &entry.peeled {
-                text.extend_from_slice(peeled);
-                text.push(b'\n');
-            }
-        }
-        std::io::Write::write_all(&mut file, &text)
-            .map_err(|error| git_error(format!("error: cannot write {}: {error}", lock.display()), 1))?;
-        file.sync_all().ok();
-        Ok(())
-    })();
-    drop(file);
-    match result {
-        Ok(()) => std::fs::rename(&lock, &path).map_err(|error| {
-            let _ = std::fs::remove_file(&lock);
-            git_error(format!("error: cannot update the references: {error}"), 1)
-        }),
-        Err(error) => {
-            let _ = std::fs::remove_file(&lock);
-            Err(error)
         }
     }
+    rewrite_packed(common, &text, &held)
 }
 
 #[cfg(test)]
@@ -253,7 +214,6 @@ mod tests {
                 ("refs/remotes/origin/t/v1".to_string(), tag),
                 ("refs/remotes/origin/b".to_string(), plain),
             ],
-            &[],
         )
         .unwrap();
         let text = std::fs::read_to_string(root.join(".git").join("packed-refs")).unwrap();

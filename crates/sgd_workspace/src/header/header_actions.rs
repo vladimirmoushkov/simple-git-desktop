@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Task, WeakEntity};
-use sgd_core::{Cancel, Git, Progress, RepositoryLocation};
+use sgd_core::{Cancel, Git, Progress, RepositoryLocation, WriteKind};
 
 use super::close_guard::CloseGuard;
 use super::header_cache::HeaderCache;
@@ -193,6 +193,27 @@ impl HeaderGates {
         }
     }
 
+    /// Why the open repository offers no `command` (the built-in engine only reads it), or `None`.
+    fn not_offered(&self, command: &str, cx: &App) -> Option<String> {
+        let write = match command {
+            ids::SWITCH_BRANCH => WriteKind::Switch,
+            ids::NEW_BRANCH => WriteKind::CreateBranch,
+            ids::MERGE_BRANCH => WriteKind::Merge,
+            ids::DELETE_BRANCH => WriteKind::DeleteBranch,
+            ids::NEW_WORKTREE => WriteKind::AddWorktree,
+            ids::LOCK_WORKTREE => WriteKind::LockWorktree,
+            ids::UNLOCK_WORKTREE => WriteKind::UnlockWorktree,
+            ids::MOVE_WORKTREE => WriteKind::MoveWorktree,
+            ids::DELETE_WORKTREE => WriteKind::RemoveWorktree,
+            ids::FETCH => WriteKind::Fetch,
+            ids::PULL => WriteKind::Pull,
+            ids::PUSH => WriteKind::Push,
+            ids::REWRITE_REMOTE => WriteKind::RewriteRemote,
+            _ => return None,
+        };
+        self.session(cx)?.write_blocked(write)
+    }
+
     /// Whether `command` may run now, on `row` (`None`: from a shortcut or menu without a row).
     pub fn can_run(&self, command: &str, row: Option<&RowTarget>, cx: &App) -> bool {
         let branch = match row {
@@ -203,6 +224,14 @@ impl HeaderGates {
             Some(RowTarget::Worktree(item)) => Some(item),
             _ => None,
         };
+        // A branch that another worktree has checked out is opened there, which writes nothing.
+        let opens = command == ids::SWITCH_BRANCH
+            && branch
+                .zip(self.session(cx))
+                .is_some_and(|(item, session)| item.is_checked_out_elsewhere(Some(&session.checkout_path())));
+        if !opens && self.not_offered(command, cx).is_some() {
+            return false;
+        }
         let sync = self.sync.borrow();
         match command {
             ids::SWITCH_BRANCH => {
@@ -235,6 +264,9 @@ impl HeaderGates {
 
     /// Why `command` is disabled now (its tooltip), or `None`.
     pub fn blocked_reason(&self, command: &str, cx: &App) -> Option<String> {
+        if let Some(reason) = self.not_offered(command, cx) {
+            return Some(reason);
+        }
         let sync = self.sync.borrow();
         match command {
             ids::SWITCH_BRANCH | ids::NEW_BRANCH | ids::DELETE_BRANCH => self.branches_blocked(cx),

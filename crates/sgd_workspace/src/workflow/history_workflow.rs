@@ -22,9 +22,10 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
-use sgd_core::{Cancel, Commit, DiffKind, DiffRequest};
+use sgd_core::{Cancel, Commit, DiffKind, DiffRequest, WriteKind};
 
 use super::change_selection::group;
+use super::history_rules::offered;
 use super::{CommitItem, ComparisonWorkflow, Eligibility, FileItem, HistoryRules, SquashPlan, WorkspaceSession};
 use crate::caching::LruCache;
 use crate::comparison::ComparisonService;
@@ -568,11 +569,15 @@ impl HistoryWorkflow {
             return;
         }
         let selected: Vec<Commit> = self.selected_commits.iter().map(|item| item.commit.clone()).collect();
-        let undo = HistoryRules::can_undo(&selected, &session.status, bare, busy);
+        let undo_blocked = session.write_blocked(WriteKind::UndoCommit);
+        let undo = offered(HistoryRules::can_undo(&selected, &session.status, bare, busy), undo_blocked.clone());
         let chain = if selected.len() >= 2 { self.loaded_chain(&session) } else { Vec::new() };
         let (squash, plan) = HistoryRules::can_squash(&selected, &chain, &session.status, bare, busy);
+        let squash = offered(squash, session.write_blocked(WriteKind::Squash));
+        let plan = plan.filter(|_| squash.allowed);
         self.set_eligibility(undo, squash, plan, cx);
-        let tip_eligible = HistoryRules::can_edit_history(&session.status, bare, busy).allowed;
+        let tip_eligible =
+            undo_blocked.is_none() && HistoryRules::can_edit_history(&session.status, bare, busy).allowed;
         let head = session.status.head.as_deref();
         let mut changed = false;
         for item in self.commits.iter() {

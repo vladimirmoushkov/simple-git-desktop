@@ -15,6 +15,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::config_value;
 use crate::model::RepositoryLocation;
 use crate::native_write::config::{ConfigScope, set_config};
 use crate::other_repository::{self, NotOpened};
@@ -412,6 +413,15 @@ impl Git {
                 return refused(link, "update setting");
             }
             if !sync && matches!(Self::strategy_of(config, entry), Ok(Some(Strategy::None))) {
+                // it is not updated, but `init` still registers it: with the address of `.gitmodules` when it has none
+                if init && config.get_entry(&key("url")).is_err() {
+                    if let Some(what) = entry.not_text {
+                        return refused(link, what);
+                    }
+                    if entry.url.as_deref().is_some_and(is_relative_url) {
+                        Self::default_address(repo, config, operation)?;
+                    }
+                }
                 continue;
             }
             if odd_path {
@@ -465,7 +475,8 @@ impl Git {
     pub(crate) fn is_active(config: &Config, name: &str) -> bool {
         match config.get_bool(&format!("submodule.{name}.active")) {
             Ok(value) => value,
-            Err(_) => config.get_string(&format!("submodule.{name}.url")).is_ok(),
+            // (an address that is not text is an address)
+            Err(_) => config.get_entry(&format!("submodule.{name}.url")).is_ok(),
         }
     }
 
@@ -807,7 +818,13 @@ impl Git {
         if !Self::is_active(&config, &entry.name) {
             write("active", "true")?;
         }
-        if config.get_string(&key("url")).is_err() {
+        // one that is there stays as it is, whatever it says: only what is not set is taken from `.gitmodules`
+        let is_set = |name: &str| {
+            config_value::setting(&config, &key(name))
+                .map(|found| found.is_some())
+                .map_err(|unusable| unsupported("update submodules", unusable.to_string()))
+        };
+        if !is_set("url")? {
             let Some(declared) = &entry.url else { return Err(missing(modules)) };
             let url = if is_relative_url(declared) {
                 Self::resolve_relative(location, repo, &config, declared, None, &mut Vec::new())?
@@ -816,7 +833,7 @@ impl Git {
             };
             write("url", &url)?;
         }
-        if config.get_string(&key("update")).is_err()
+        if !is_set("update")?
             && let Some(update) = &entry.update
         {
             write("update", update)?;

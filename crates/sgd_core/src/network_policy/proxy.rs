@@ -10,8 +10,8 @@
 //! some of them as a list of proxies and then uses none),
 //! and the program of `core.gitProxy` / `GIT_PROXY_COMMAND`.
 
-use super::{Variable, missing_value, unreadable_configuration, variable};
 use crate::Git;
+use crate::config_value::{self, Choose, Read, Setting};
 use crate::network_error::refused;
 use anyhow::Result;
 use git2::Config;
@@ -28,10 +28,10 @@ pub(crate) enum ProxyChoice {
     Url(String),
 }
 
-/// A proxy setting as it was found: its name, and its value when that is text.
+/// A proxy setting as it was found: its name, and its value (looked at only when this is the one that counts).
 struct Found {
     setting: String,
-    value: Option<String>,
+    value: Read<String>,
 }
 
 /// The proxy for a connection to `url` that belongs to the remote `remote`: `remote.<name>.proxy`, else the closest
@@ -53,22 +53,14 @@ pub(crate) fn proxy_for(git: &Git, config: &Config, url: &str, remote: &str) -> 
     let Some(Found { setting, value }) = found else {
         if scheme == "http"
             && let Some(later) = proxy_of_the_environment(git, true)?
-            && later.value.as_deref() != Some("")
+            && later.value.as_deref() != Ok("")
             && !excepted()?
         {
             return Ok(ProxyChoice::DirectWithoutRedirect(later.setting));
         }
         return Ok(ProxyChoice::Direct);
     };
-    let Some(value) = value else {
-        return Err(refused(
-            setting.clone(),
-            format!(
-                "The proxy set by {setting} can't be read: the value is not UTF-8 text. Nothing was sent. Correct the \
-                 setting, or remove it."
-            ),
-        ));
-    };
+    let value = value.refused()?;
     if value.is_empty() {
         return Ok(ProxyChoice::Direct);
     }
@@ -90,59 +82,46 @@ pub(crate) fn proxy_for(git: &Git, config: &Config, url: &str, remote: &str) -> 
     Ok(ProxyChoice::Url(address))
 }
 
+impl Found {
+    /// The last of `settings`. One without a value is an error wherever it is, as in Git.
+    fn last_of(settings: Vec<Setting>) -> Read<Option<Found>> {
+        for setting in &settings {
+            setting.bytes()?;
+        }
+        Ok(settings.last().map(|last| Found { setting: last.name.clone(), value: last.text().map(String::from) }))
+    }
+}
+
 /// `remote.<name>.proxy`, the last one. (Without a value it is refused earlier, by `check_values_present`, and here.)
 fn remote_proxy(config: &Config, remote: &str) -> Result<Option<Found>> {
-    let wanted = format!("remote.{remote}.proxy");
-    let mut found = None;
-    let mut entries = config.entries(Some("^remote\\.")).map_err(unreadable_configuration)?;
-    while let Some(entry) = entries.next() {
-        let entry = entry.map_err(unreadable_configuration)?;
-        if entry.name_bytes() != wanted.as_bytes() {
-            continue;
-        }
-        if !entry.has_value() {
-            return Err(missing_value(&wanted));
-        }
-        let value = std::str::from_utf8(entry.value_bytes()).ok().map(String::from);
-        found = Some(Found { setting: wanted.clone(), value });
-    }
-    Ok(found)
+    config_value::all(config, &format!("remote.{remote}.proxy")).and_then(Found::last_of).refused()
 }
 
 /// The `http.proxy` or `http.<url>.proxy` for `url`: the closest one, and of two that are equally close the last.
 fn http_proxy(config: &Config, url: &str) -> Result<Option<Found>> {
+    let settings = config_value::settings(config, "http", "proxy").refused()?;
+    Found::last_of(fitting(settings, url)).refused()
+}
+
+/// Those of `settings` (`http.<key>` and `http.<url>.<key>`, in order) that Git uses for `url`: each one that fits at
+/// least as closely as those before it (`urlmatch_config_entry`).
+pub(super) fn fitting(settings: Vec<Setting>, url: &str) -> Vec<Setting> {
     let target = Address::parse(url.as_bytes(), false);
-    let mut best: Option<(Closeness, Found)> = None;
-    let mut entries = config.entries(Some("^http\\.")).map_err(unreadable_configuration)?;
-    while let Some(entry) = entries.next() {
-        let entry = entry.map_err(unreadable_configuration)?;
-        let name = entry.name_bytes();
-        let closeness = if name == b"http.proxy" {
-            Closeness::default()
-        } else {
-            let Some(pattern) = name.strip_prefix(b"http.").and_then(|rest| rest.strip_suffix(b".proxy")) else {
-                continue;
-            };
-            let matched = target
-                .as_ref()
-                .and_then(|target| Address::parse(pattern, true).and_then(|pattern| pattern.closeness(target)));
-            let Some(closeness) = matched else { continue };
-            closeness
-        };
-        if best.as_ref().is_some_and(|(known, _)| *known > closeness) {
-            continue;
-        }
-        let setting = match String::from_utf8_lossy(name).strip_prefix("http.").and_then(|r| r.strip_suffix(".proxy")) {
-            Some(pattern) => format!("http.{}.proxy", crate::network_conn::anonymize_url(pattern)),
-            None => "http.proxy".to_string(),
-        };
-        if !entry.has_value() {
-            return Err(missing_value(&setting));
-        }
-        let value = std::str::from_utf8(entry.value_bytes()).ok().map(String::from);
-        best = Some((closeness, Found { setting, value }));
-    }
-    Ok(best.map(|(_, found)| found))
+    let mut best = Closeness::default();
+    let closeness = |setting: &Setting| match &setting.middle {
+        None => Some(Closeness::default()),
+        Some(pattern) => Address::parse(pattern, true)?.closeness(target.as_ref()?),
+    };
+    settings
+        .into_iter()
+        .filter(|setting| match closeness(setting) {
+            Some(closeness) if closeness >= best => {
+                best = closeness;
+                true
+            }
+            _ => false,
+        })
+        .collect()
 }
 
 /// The variables Git reads: for https `https_proxy` before `HTTPS_PROXY`; for http only `http_proxy` (a web server sets
@@ -154,10 +133,8 @@ fn proxy_of_the_environment(git: &Git, encrypted: bool) -> Result<Option<Found>>
         &["http_proxy", "all_proxy", "ALL_PROXY"]
     };
     for name in names {
-        match variable(git, name) {
-            Variable::Unset => {}
-            Variable::Text(value) => return Ok(Some(Found { setting: name.to_string(), value: Some(value) })),
-            Variable::Unreadable => return Ok(Some(Found { setting: name.to_string(), value: None })),
+        if let Some(value) = config_value::variable(git, name).transpose() {
+            return Ok(Some(Found { setting: name.to_string(), value }));
         }
     }
     Ok(None)
@@ -303,18 +280,8 @@ fn decode(text: &str) -> Vec<u8> {
 /// Whether `no_proxy` (before `NO_PROXY`) names `host`.
 fn excepted(git: &Git, host: &str) -> Result<bool> {
     for name in ["no_proxy", "NO_PROXY"] {
-        match variable(git, name) {
-            Variable::Unset => {}
-            Variable::Text(list) => return Ok(named_in(&list, host)),
-            Variable::Unreadable => {
-                return Err(refused(
-                    name,
-                    format!(
-                        "The variable {name} can't be read: it is not UTF-8 text, so it is not known whether this \
-                         address uses the proxy. Nothing was sent. Correct the variable, or unset it."
-                    ),
-                ));
-            }
+        if let Some(list) = config_value::variable(git, name).refused()? {
+            return Ok(named_in(&list, host));
         }
     }
     Ok(false)
@@ -528,21 +495,14 @@ fn check_git_proxy_program(git: &Git, config: &Config, url: &str) -> Result<()> 
             ),
         ))
     };
-    match variable(git, "GIT_PROXY_COMMAND") {
-        Variable::Unset => {}
-        Variable::Text(program) if program.is_empty() => return Ok(()),
-        Variable::Text(_) | Variable::Unreadable => return refuse("GIT_PROXY_COMMAND"),
+    if let Some(program) = git.variable_os("GIT_PROXY_COMMAND") {
+        return if program.is_empty() { Ok(()) } else { refuse("GIT_PROXY_COMMAND") };
     }
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     // Git compares with the host as the address has it, with its port
     let host = rest.split('/').next().unwrap_or("").as_bytes();
-    let mut entries = config.entries(Some("^core\\.gitproxy$")).map_err(unreadable_configuration)?;
-    while let Some(entry) = entries.next() {
-        let entry = entry.map_err(unreadable_configuration)?;
-        if !entry.has_value() {
-            return Err(missing_value("core.gitProxy"));
-        }
-        let value = entry.value_bytes();
+    for found in config_value::all(config, "core.gitProxy").refused()? {
+        let value = found.bytes().refused()?;
         let (program, domain) = match value.windows(5).position(|part| part == b" for ") {
             Some(at) => (&value[..at], Some(&value[at + 5..])),
             None => (value, None),

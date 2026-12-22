@@ -11,6 +11,8 @@
 pub(crate) mod proxy;
 
 use crate::Git;
+use crate::config_value::{self, Choose, Setting, Unusable, Why};
+use crate::native_write::hooks::configured_folder;
 use crate::network_error::refused;
 use crate::other_repository::NotOpened;
 use crate::process::git_error;
@@ -27,103 +29,14 @@ pub(crate) struct RemoteSettings {
     pub extra_headers: Vec<String>,
 }
 
-pub(super) enum Variable {
-    Unset,
-    Text(String),
-    Unreadable,
-}
-
-/// `Git::variable` says "not set" for a value that is not UTF-8.
-pub(super) fn variable(git: &Git, name: &str) -> Variable {
-    match git.variable(name) {
-        Some(value) => Variable::Text(value),
-        None if std::env::var_os(name).is_some() => Variable::Unreadable,
-        None => Variable::Unset,
-    }
-}
-
 fn unreadable_configuration(error: git2::Error) -> anyhow::Error {
     git_error(format!("fatal: the configuration can't be read: {}", error.message()), 128)
 }
 
-fn missing_value(name: &str) -> anyhow::Error {
-    refused(
-        name.to_string(),
-        format!("fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."),
-    )
-}
-
-/// A setting or a variable that is set, to something that is not text. Left out, it would be as if nobody had set it.
-fn not_text(name: &str) -> anyhow::Error {
-    refused(
-        name.to_string(),
-        format!("The value of {name} can't be read: it is not UTF-8 text. Nothing was sent. Correct it, or remove it."),
-    )
-}
-
-/// The value of a text setting, or None when it is not set.
-fn text_setting(config: &Config, name: &str) -> Result<Option<String>> {
-    let entry = match config.get_entry(name) {
-        Ok(entry) => entry,
-        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
-        Err(error) => return Err(unreadable_configuration(error)),
-    };
-    if !entry.has_value() {
-        return Err(missing_value(name));
-    }
-    std::str::from_utf8(entry.value_bytes()).map(|value| Some(value.to_string())).map_err(|_| not_text(name))
-}
-
-/// A boolean setting; false when it is not set. Another word is an error, as in Git.
-fn bool_setting(config: &Config, name: &str) -> Result<bool> {
-    match config.get_bool(name) {
-        Ok(value) => Ok(value),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
-        Err(_) => Err(match text_setting(config, name)? {
-            Some(value) if value.is_empty() => return Ok(false),
-            Some(value) => refused(name, format!("fatal: bad boolean config value '{value}' for '{name}'")),
-            None => return Ok(false),
-        }),
-    }
-}
-
-fn is_false(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0")
-}
-
-fn is_true(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1" | "")
-}
-
-/// The values of `http.<key>` that apply to `url`: the plain `http.<key>` and `http.<prefix>.<key>` for a prefix of the
-/// address, in file order. (Git applies the most specific one last; callers read the last.) One that applies and is not text
-/// is an error.
-fn http_values(config: &Config, url: &str, key: &str) -> Result<Vec<String>> {
-    let mut values = Vec::new();
-    let mut entries = config.entries(Some("^http\\.")).map_err(unreadable_configuration)?;
-    while let Some(entry) = entries.next() {
-        let entry = entry.map_err(unreadable_configuration)?;
-        // (the address in the name is not text: not the address of this connection)
-        let Ok(name) = entry.name() else { continue };
-        // `[http] sslVerify` alone has no value: Git reads it as true
-        let value = if entry.has_value() { std::str::from_utf8(entry.value_bytes()).ok() } else { Some("") };
-        let mut add = || {
-            values.push(value.ok_or_else(|| not_text(&format!("http.{key}")))?.to_string());
-            anyhow::Ok(())
-        };
-        let name = name.to_ascii_lowercase();
-        let rest = &name["http.".len()..];
-        if rest == key.to_ascii_lowercase() {
-            add()?;
-        } else if let Some(prefix) = rest.strip_suffix(&format!(".{}", key.to_ascii_lowercase())) {
-            let url = url.to_ascii_lowercase();
-            let prefix = prefix.trim_end_matches('/');
-            if url == prefix || url.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('/')) {
-                add()?;
-            }
-        }
-    }
-    Ok(values)
+/// The values of `http.<key>` that Git takes for `url`, in order: of the plain `http.<key>` and the `http.<url>.<key>` that
+/// fit it, each one that fits at least as closely as those before it. The last one counts.
+fn http_settings(config: &Config, url: &str, key: &str) -> Result<Vec<Setting>> {
+    Ok(proxy::fitting(config_value::settings(config, "http", key).refused()?, url))
 }
 
 /// Whether `name` (lower case, as libgit2 reports it) is a setting the engine reads as text: Git refuses such a setting
@@ -152,14 +65,9 @@ pub(crate) fn check_values_present(config: &Config) -> Result<()> {
         if entry.has_value() {
             continue;
         }
-        let name = String::from_utf8_lossy(entry.name_bytes());
-        if needs_a_value(&name.to_ascii_lowercase()) {
-            return Err(refused(
-                name.to_string(),
-                format!(
-                    "fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."
-                ),
-            ));
+        let name = String::from_utf8_lossy(entry.name_bytes()).to_ascii_lowercase();
+        if needs_a_value(&name) {
+            return Err(Unusable { setting: config_value::shown(entry.name_bytes()), why: Why::NoValue }.refused());
         }
     }
     Ok(())
@@ -199,9 +107,10 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
     }
     let name = protocol_name(url);
     let specific = format!("protocol.{name}.allow");
-    let mut configured = text_setting(config, &specific)?.map(|value| (specific.clone(), value));
+    let mut configured = config_value::text(config, &specific).refused()?.map(|value| (specific.clone(), value));
     if configured.is_none() {
-        configured = text_setting(config, "protocol.allow")?.map(|value| ("protocol.allow".to_string(), value));
+        configured =
+            config_value::text(config, "protocol.allow").refused()?.map(|value| ("protocol.allow".to_string(), value));
     }
     let (setting, value) = match configured {
         Some((setting, value)) => (setting, value.to_ascii_lowercase()),
@@ -245,30 +154,24 @@ pub(crate) fn check_protocol_allowed_as(git: &Git, config: &Config, url: &str, f
 /// `GIT_PROTOCOL_FROM_USER`, a boolean that is true when it is not set. Another word is an error, as in Git.
 fn by_the_user(git: &Git) -> Result<bool> {
     const NAME: &str = "GIT_PROTOCOL_FROM_USER";
-    match variable(git, NAME) {
-        Variable::Unset => Ok(true),
-        Variable::Text(value) if value.is_empty() || is_false(&value) => Ok(false),
-        Variable::Text(value) if is_true(&value) => Ok(true),
-        Variable::Text(value) => match value.trim().parse::<i32>() {
-            Ok(number) => Ok(number != 0),
-            Err(_) => Err(refused(NAME, format!("fatal: bad boolean environment value '{value}' for '{NAME}'"))),
-        },
-        Variable::Unreadable => Err(not_text(NAME)),
-    }
+    let Some(value) = config_value::variable(git, NAME).refused()? else { return Ok(true) };
+    config_value::boolean(&value)
+        .ok_or_else(|| refused(NAME, format!("fatal: bad boolean environment value '{value}' for '{NAME}'")))
 }
 
 /// Settings of a transfer that the engine does not do and Git would: refused by name rather than ignored.
 pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: bool) -> Result<()> {
-    let set = |key: &str| match config.get_entry(key) {
-        Ok(_) => Ok(true),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
-        Err(error) => Err(unreadable_configuration(error)),
-    };
     // (both are read, so a word Git does not know is an error in either)
-    let of_a_fetch = if set("fetch.fsckObjects")? { "fetch.fsckObjects" } else { "transfer.fsckObjects" };
-    let checks = fetching && bool_setting(config, "transfer.fsckObjects")? | bool_setting(config, "fetch.fsckObjects")?;
-    if checks && bool_setting(config, of_a_fetch)? {
-        let setting = of_a_fetch;
+    let (all, of_a_fetch) = if fetching {
+        (
+            config_value::flag(config, "transfer.fsckObjects").refused()?,
+            config_value::flag(config, "fetch.fsckObjects").refused()?,
+        )
+    } else {
+        (None, None)
+    };
+    if of_a_fetch.or(all) == Some(true) {
+        let setting = if of_a_fetch.is_some() { "fetch.fsckObjects" } else { "transfer.fsckObjects" };
         return Err(refused(
             setting,
             format!(
@@ -278,15 +181,15 @@ pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: boo
         ));
     }
     if push {
-        if bool_setting(config, "push.followTags")? {
+        if config_value::flag(config, "push.followTags").refused()? == Some(true) {
             return Err(refused(
                 "push.followTags",
                 "This repository sets push.followTags, which sends the annotated tags that point into what is pushed. \
                  Simple Git Desktop does not do that yet. Turn it off, or push the tags by name.",
             ));
         }
-        if let Some(value) = text_setting(config, "push.recurseSubmodules")?
-            && !(value.is_empty() || is_false(&value))
+        if let Some(value) = config_value::text(config, "push.recurseSubmodules").refused()?
+            && config_value::boolean(&value) != Some(false)
         {
             if !matches!(value.as_str(), "check" | "on-demand" | "only") {
                 return Err(refused(
@@ -308,11 +211,7 @@ pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: boo
 
 /// Whether the variable has a value, text or not.
 fn env_set(git: &Git, name: &str) -> bool {
-    match variable(git, name) {
-        Variable::Unset => false,
-        Variable::Text(value) => !value.is_empty(),
-        Variable::Unreadable => true,
-    }
+    git.variable_os(name).is_some_and(|value| !value.is_empty())
 }
 
 fn is_remote_helper(url: &str) -> bool {
@@ -359,15 +258,11 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
     }
     let mut settings = RemoteSettings::default();
     if is_http(url) {
-        let verify = http_values(config, url, "sslVerify")?;
-        if let Some(word) = verify.iter().find(|word| !is_true(word) && !is_false(word) && word.parse::<i32>().is_err())
-        {
-            return Err(refused(
-                "http.sslVerify",
-                format!("fatal: bad boolean config value '{word}' for 'http.sslverify'"),
-            ));
+        let mut verify = true;
+        for found in http_settings(config, url, "sslVerify")? {
+            verify = found.flag().refused()?;
         }
-        if verify.last().is_some_and(|value| is_false(value) || value.parse() == Ok(0)) {
+        if !verify {
             return Err(refused(
                 "http.sslVerify",
                 "This repository sets http.sslVerify to false, which turns certificate checks off. Simple Git Desktop \
@@ -382,7 +277,8 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
             ));
         }
         for key in ["sslCert", "sslKey"] {
-            if !http_values(config, url, key)?.is_empty() {
+            if let Some(found) = http_settings(config, url, key)?.pop() {
+                found.text().refused()?;
                 return Err(refused(
                     format!("http.{key}"),
                     format!(
@@ -392,7 +288,8 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
                 ));
             }
         }
-        if http_values(config, url, "sslCertPasswordProtected")?.last().is_some_and(|value| is_true(value)) {
+        let protected = http_settings(config, url, "sslCertPasswordProtected")?.pop().map(|found| found.flag());
+        if protected.transpose().refused()? == Some(true) {
             return Err(refused(
                 "http.sslCertPasswordProtected",
                 "This repository uses a password-protected client certificate (http.sslCertPasswordProtected). \
@@ -409,10 +306,11 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         }
         let mut authority = None;
         for (key, name) in [("sslCAInfo", "GIT_SSL_CAINFO"), ("sslCAPath", "GIT_SSL_CAPATH")] {
-            let set = match http_values(config, url, key)?.pop() {
-                Some(value) => (!value.is_empty()).then(|| format!("http.{key}")),
-                None => env_set(git, name).then(|| name.to_string()),
+            let set = match http_settings(config, url, key)?.pop() {
+                Some(found) => (!found.text().refused()?.is_empty()).then(|| format!("http.{key}")),
+                None => None,
             };
+            let set = set.or_else(|| env_set(git, name).then(|| name.to_string()));
             authority = authority.or(set);
         }
         // Git's http.sslCAInfo / sslCAPath REPLACE the trusted authorities for that remote. libgit2 can only add to one
@@ -428,11 +326,19 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
                 ),
             ));
         }
+        // (an empty one empties the list before it)
+        let mut headers: Vec<Setting> = Vec::new();
+        for found in http_settings(config, url, "extraHeader")? {
+            match found.bytes().refused()? {
+                b"" => headers.clear(),
+                _ => headers.push(found),
+            }
+        }
         settings.extra_headers =
-            http_values(config, url, "extraHeader")?.into_iter().filter(|h| !h.is_empty()).collect();
+            headers.iter().map(|found| found.text().map(String::from)).collect::<config_value::Read<_>>().refused()?;
     }
     if is_ssh(url) {
-        if let Some(command) = text_setting(config, "core.sshCommand")?
+        if let Some(command) = config_value::text(config, "core.sshCommand").refused()?
             && !command.trim().is_empty()
         {
             return Err(refused(
@@ -462,9 +368,10 @@ pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
         // file:///C:/dir -> C:/dir, file:///srv/x -> /srv/x, file://localhost/x
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
         let decoded = percent_decode(rest);
-        let trimmed =
-            decoded.strip_prefix('/').filter(|tail| tail.as_bytes().get(1) == Some(&b':')).unwrap_or(&decoded);
-        return Some(PathBuf::from(trimmed));
+        let path = decoded.strip_prefix(b"/").filter(|tail| tail.get(1) == Some(&b':')).unwrap_or(&decoded);
+        // (on Windows no file has a name that is not text: the path then shown does not exist)
+        let shown = || PathBuf::from(String::from_utf8_lossy(path).into_owned());
+        return Some(crate::paths::from_bytes(path).unwrap_or_else(shown));
     }
     if url.contains("://") || is_remote_helper(url) {
         return None;
@@ -480,7 +387,7 @@ pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url))
 }
 
-fn percent_decode(text: &str) -> String {
+fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -495,7 +402,7 @@ fn percent_decode(text: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 const SERVER_HOOKS: [&str; 8] = [
@@ -511,7 +418,7 @@ const SERVER_HOOKS: [&str; 8] = [
 
 /// A push into a local repository is made by libgit2 itself: no `receive-pack` runs, so no hook runs and no `receive.*`
 /// setting is read. Plain bare repositories are fine; anything that would have changed the outcome is refused.
-pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
+pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<()> {
     let name = path.display();
     let target = crate::other_repository::open(path).map_err(|error| match error {
         NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
@@ -541,15 +448,18 @@ pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
             ),
         ));
     }
-    if text_setting(&config, "core.hooksPath")?.is_some_and(|value| !value.trim().is_empty()) {
-        return Err(refused(
-            "core.hooksPath",
-            format!(
-                "{name} sets core.hooksPath, so it may run hooks on a push. Simple Git Desktop does not run hooks."
-            ),
-        ));
-    }
-    let hooks = target.path().join("hooks");
+    // The hooks are in the folder that all worktrees share. (`path` is that of one worktree when the address names it.)
+    let hooks = configured_folder(git, &target)
+        .map_err(|reason| {
+            refused(
+                "core.hooksPath",
+                format!(
+                    "{name} sets core.hooksPath in a way that can't be followed ({reason}), so it is not known whether a \
+                     push runs a hook. Nothing was sent."
+                ),
+            )
+        })?
+        .unwrap_or_else(|| target.commondir().join("hooks"));
     let files: Vec<String> = match std::fs::read_dir(&hooks).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) {
         Ok(entries) => entries.iter().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -586,6 +496,11 @@ mod tests {
         assert_eq!(local_path("C:/srv/repo.git"), Some(PathBuf::from("C:/srv/repo.git")));
         assert_eq!(local_path("file:///C:/srv/repo.git"), Some(PathBuf::from("C:/srv/repo.git")));
         assert_eq!(local_path("file:///srv/repo%20x.git"), Some(PathBuf::from("/srv/repo x.git")));
+        #[cfg(unix)]
+        assert_eq!(
+            local_path("file:///srv/caf%E9.git"),
+            Some(PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/srv/caf\xe9.git")))
+        );
         assert_eq!(local_path("/srv/repo.git"), Some(PathBuf::from("/srv/repo.git")));
         assert_eq!(local_path("../repo.git"), Some(PathBuf::from("../repo.git")));
         assert_eq!(local_path("https://example.com/a.git"), None);
@@ -596,6 +511,11 @@ mod tests {
         assert!(is_ssh("ssh://example.com/x"));
         assert!(!is_ssh("C:\\x"));
         assert!(!is_ssh("https://example.com/x"));
+    }
+
+    fn values(config: &Config, url: &str, key: &str) -> Vec<String> {
+        let text = |found: Setting| found.value.map_or("(none)".into(), |value| String::from_utf8(value).unwrap());
+        http_settings(config, url, key).unwrap().into_iter().map(text).collect()
     }
 
     fn config_of(text: &str, name: &str) -> Config {
@@ -705,33 +625,24 @@ mod tests {
         )
         .unwrap();
         let config = Config::open(&file).unwrap();
-        assert_eq!(
-            http_values(&config, "https://internal.example.com/repo.git", "sslVerify").unwrap(),
-            vec!["true", "false"]
-        );
-        assert_eq!(http_values(&config, "https://other.example.com/repo.git", "sslVerify").unwrap(), vec!["true"]);
-        assert_eq!(
-            http_values(&config, "https://internal.example.com.evil.test/x", "extraHeader").unwrap(),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            http_values(&config, "https://internal.example.com/repo.git", "extraHeader").unwrap(),
-            vec!["X-One: 1"]
-        );
+        assert_eq!(values(&config, "https://internal.example.com/repo.git", "sslVerify"), vec!["true", "false"]);
+        assert_eq!(values(&config, "https://other.example.com/repo.git", "sslVerify"), vec!["true"]);
+        assert_eq!(values(&config, "https://internal.example.com.evil.test/x", "extraHeader"), Vec::<String>::new());
+        assert_eq!(values(&config, "https://internal.example.com/repo.git", "extraHeader"), vec!["X-One: 1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_setting_without_a_value_does_not_panic_and_reads_as_empty() {
+    fn a_setting_without_a_value_does_not_panic_and_is_true_for_a_boolean() {
         let dir = std::env::temp_dir().join(format!("simplegit-policy-novalue-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("config");
         std::fs::write(&file, "[http]\n\tsslVerify\n\textraHeader = X-One: 1\n[receive]\n\tdenyDeletes\n").unwrap();
         let config = Config::open(&file).unwrap();
-        // empty means true for a boolean (`is_true("")`), so this is not read as `sslVerify = false`
-        assert_eq!(http_values(&config, "https://example.com/r.git", "sslVerify").unwrap(), vec![""]);
-        assert!(is_true(""));
-        assert_eq!(http_values(&config, "https://example.com/r.git", "extraHeader").unwrap(), vec!["X-One: 1"]);
+        // (true for a boolean, so this is not read as `sslVerify = false`)
+        assert_eq!(values(&config, "https://example.com/r.git", "sslVerify"), vec!["(none)"]);
+        assert!(check_remote(&Git::native(Vec::new()), &config, "https://example.com/r.git").is_ok());
+        assert_eq!(values(&config, "https://example.com/r.git", "extraHeader"), vec!["X-One: 1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

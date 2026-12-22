@@ -8,11 +8,12 @@
 //! `is_present`) are atomics instead of notifying properties: the History workflow notifies when it changes them.
 //! The colour classes (`IsAdded` …) stay with the views, which map `FileStatusKind` to the palette.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use gpui::SharedString;
-use sgd_core::{Change, Commit, CommitFile};
+use sgd_core::{Change, Commit, CommitFile, Git, RepositoryLocation, WriteKind};
 
 use super::ConflictKind;
 use crate::formatting::RelativeTimeFormatter;
@@ -49,6 +50,8 @@ pub struct FileItem {
     pub inside_count: Option<i32>,
     /// The submodule's tag: "moved", "2 changed inside", "moved · changed inside", "submodule"; None for a file.
     pub submodule_tag: Option<String>,
+    /// Why the row can't be staged (a staged row: unstaged) in this repository: the built-in engine only reads it.
+    pub write_blocked: Option<&'static str>,
 }
 
 impl FileItem {
@@ -105,6 +108,21 @@ impl FileItem {
             conflict,
             inside_count,
             submodule_tag,
+            write_blocked: None,
+        }
+    }
+
+    /// Marks the rows of a repository that can't be staged or unstaged (new lists, not shown yet).
+    pub(crate) fn block_writes(
+        git: &Git,
+        location: &RepositoryLocation,
+        unstaged: &mut [Arc<FileItem>],
+        staged: &mut [Arc<FileItem>],
+    ) {
+        for (rows, write) in [(unstaged, WriteKind::Stage), (staged, WriteKind::Unstage)] {
+            if let Some(reason) = git.write_blocked(location, write) {
+                rows.iter_mut().for_each(|row| Arc::make_mut(row).write_blocked = Some(reason));
+            }
         }
     }
 
@@ -178,13 +196,16 @@ impl FileItem {
 
     /// The row's stage button does something: false for a submodule whose only change is inside its own checkout (Git
     /// has nothing to record in the superproject; those changes are committed in the submodule). Staged rows can
-    /// always be unstaged. C#: `CanStage`.
+    /// always be unstaged, unless the repository is only read (`write_blocked`). C#: `CanStage`.
     pub fn can_stage(&self) -> bool {
-        self.staged || self.change.as_ref().is_none_or(Change::can_stage)
+        self.write_blocked.is_none() && (self.staged || self.change.as_ref().is_none_or(Change::can_stage))
     }
 
     /// The disabled stage button's tooltip, and what Space or Enter on the row says. C#: `StageBlockedReason`.
     pub fn stage_blocked_reason(&self) -> String {
+        if let Some(reason) = self.write_blocked {
+            return reason.to_string();
+        }
         format!("Nothing to stage: {}'s changes are inside the submodule. Open it to commit them there.", self.name)
     }
 
@@ -240,6 +261,7 @@ impl FileItem {
             && self.change == other.change
             && self.commit_file == other.commit_file
             && self.inside_count == other.inside_count
+            && self.write_blocked == other.write_blocked
     }
 }
 

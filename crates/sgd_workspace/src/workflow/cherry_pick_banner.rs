@@ -13,7 +13,7 @@
 use std::rc::Rc;
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
-use sgd_core::{CHERRY_PICK_IN_PROGRESS, CherryPickState};
+use sgd_core::{CHERRY_PICK_IN_PROGRESS, CherryPickState, WriteKind};
 
 use super::{CherryPickRules, WorkspaceController, WorkspaceEvent, WorkspaceSession, group};
 use crate::settings::PathKeys;
@@ -163,14 +163,31 @@ impl CherryPickBanner {
         self.state.as_ref().is_some_and(|state| state.pick_head.is_none())
     }
 
+    /// Why this repository offers no such write (the built-in engine only reads it), or `None`.
+    fn write_blocked(&self, write: WriteKind) -> Option<String> {
+        self.session.as_ref()?.write_blocked(write)
+    }
+
+    /// Why Skip or Abort is disabled, or `None`.
+    pub fn end_blocked(&self, write: WriteKind) -> Option<String> {
+        if self.is_visible() { self.write_blocked(write) } else { Some("No cherry-pick is in progress".to_string()) }
+    }
+
     pub fn can_continue(&self) -> bool {
-        self.is_visible() && self.conflicts().is_empty() && !self.is_empty() && !(self.is_paused() && self.has_staged())
+        self.is_visible()
+            && self.write_blocked(WriteKind::ContinueCherryPick).is_none()
+            && self.conflicts().is_empty()
+            && !self.is_empty()
+            && !(self.is_paused() && self.has_staged())
     }
 
     /// Why Continue is disabled (its tooltip): "Resolve and stage SensorClient.cs first".
     pub fn continue_reason(&self) -> String {
         if !self.is_visible() {
             return "No cherry-pick is in progress".to_string();
+        }
+        if let Some(reason) = self.write_blocked(WriteKind::ContinueCherryPick) {
+            return reason;
         }
         let conflicts = self.conflicts();
         if let [only] = conflicts.as_slice() {

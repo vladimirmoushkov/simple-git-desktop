@@ -102,6 +102,7 @@ pub(super) fn worked_tree(
     for path in &computed.auto_merged {
         report.push((path.clone(), format!("Auto-merging {}", String::from_utf8_lossy(path))));
     }
+    let mut marker_size_asked = false;
     let mut at = 0;
     while at < computed.entries.len() {
         let first = &computed.entries[at];
@@ -137,6 +138,12 @@ pub(super) fn worked_tree(
                 // the name goes to the report and the state files as text
                 if std::str::from_utf8(&first.path).is_err() {
                     return Err(refuse(format!("the conflict at {name} cannot be written")));
+                }
+                if !marker_size_asked {
+                    marker_size_asked = true;
+                    if let Some(file) = super::merge_compute::marker_size_attribute(repo, computed) {
+                        return Err(refuse(format!("{name} conflicts, and {file} sets conflict-marker-size")));
+                    }
                 }
                 // the stage's path, mode and blob: what the conflict's rendering reads
                 let entry = |m: &MergedEntry| Some(stage_entry(m));
@@ -753,13 +760,7 @@ fn finish_merge(
         )?;
         hooks.run("commit-msg", std::slice::from_ref(&shown), None, &environment, Strength::Aborts, cancel)?;
         let raw = std::fs::read(git_dir.join("MERGE_MSG")).map_err(|e| io_failure("could not read MERGE_MSG", &e))?;
-        let Ok(raw) = String::from_utf8(raw) else {
-            return Err(unsupported_error(
-                "merge".to_string(),
-                "a hook wrote a commit message that is not UTF-8, which cannot be committed here".to_string(),
-            ));
-        };
-        cleaned(repo, &complete_line(&raw), Cleanup::Whitespace)
+        cleaned(repo, &complete_line(&super::commit::text_as_recorded(&raw)), Cleanup::Whitespace)
     })();
     let text = match hooked {
         Ok(text) => text,

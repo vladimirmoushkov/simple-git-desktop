@@ -103,6 +103,15 @@ static int fd_read_lines(int fd, char ***namesp)
 	buf[size] = 0;
 
 	err = parse_names(buf, size, namesp);
+	/*
+	 * Simple Git Desktop: a list that is not empty but names nothing is
+	 * damaged, not the list of an empty stack. See
+	 * third_party/libgit2-sys/README.md, patch 11.
+	 */
+	if (!err && size && !(*namesp)[0]) {
+		REFTABLE_FREE_AND_NULL(*namesp);
+		err = REFTABLE_FORMAT_ERROR;
+	}
 done:
 	reftable_free(buf);
 	return err;
@@ -185,7 +194,12 @@ void reftable_stack_destroy(struct reftable_stack *st)
 			int try_unlinking = 1;
 
 			reftable_buf_reset(&filename);
-			if (names && !has_name(names, name)) {
+			/*
+			 * Simple Git Desktop: a list that is gone or names
+			 * nothing does not make our tables stale. See
+			 * third_party/libgit2-sys/README.md, patch 11.
+			 */
+			if (names && names[0] && !has_name(names, name)) {
 				if (stack_filename(&filename, st, name) < 0)
 					try_unlinking = 0;
 			}
@@ -395,6 +409,19 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
 				goto out;
 			}
 
+			/*
+			 * Simple Git Desktop: a list that was there when the
+			 * tables were loaded is never removed by a writer, it
+			 * is replaced. Going on with an empty stack would
+			 * delete the tables (as no longer listed) and let the
+			 * next write start a new list. See
+			 * third_party/libgit2-sys/README.md, patch 11.
+			 */
+			if (st->tables_len) {
+				err = REFTABLE_FORMAT_ERROR;
+				goto out;
+			}
+
 			REFTABLE_CALLOC_ARRAY(names, 1);
 			if (!names) {
 				err = REFTABLE_OUT_OF_MEMORY_ERROR;
@@ -596,9 +623,18 @@ static int stack_uptodate(struct reftable_stack *st, int skip_if_locked)
 		 * that it didn't change. This is because we always use
 		 * rename(3P) to update the file and never write to it
 		 * directly.
+		 *
+		 * Simple Git Desktop: a handle is kept for a while here, and a
+		 * list that was damaged or restored in place must not be
+		 * replaced by the one it remembers. So the size and the times
+		 * count too; when they differ, the names are compared. See
+		 * third_party/libgit2-sys/README.md, patch 13.
 		 */
 		if (st->list_st.st_dev == list_st.st_dev &&
-		    st->list_st.st_ino == list_st.st_ino)
+		    st->list_st.st_ino == list_st.st_ino &&
+		    st->list_st.st_size == list_st.st_size &&
+		    st->list_st.st_mtime == list_st.st_mtime &&
+		    st->list_st.st_ctime == list_st.st_ctime)
 			return 0;
 	}
 
@@ -646,6 +682,12 @@ struct reftable_addition {
 	 * clearing the lock of another 'reftable_addition'.
 	 */
 	unsigned int locked : 1;
+
+	/*
+	 * Simple Git Desktop: the new list of tables is in place. See
+	 * third_party/libgit2-sys/README.md, patch 9.
+	 */
+	unsigned int committed : 1;
 
 	char **new_tables;
 	size_t new_tables_len, new_tables_cap;
@@ -772,6 +814,11 @@ void reftable_addition_destroy(struct reftable_addition *add)
 	reftable_free(add);
 }
 
+int reftable_addition_is_committed(const struct reftable_addition *add)
+{
+	return add->committed;
+}
+
 int reftable_addition_commit(struct reftable_addition *add)
 {
 	struct reftable_buf table_list = REFTABLE_BUF_INIT;
@@ -812,6 +859,7 @@ int reftable_addition_commit(struct reftable_addition *add)
 		goto done;
 	}
 	add->locked = 0;
+	add->committed = 1;
 
 	/* success, no more state to clean up. */
 	for (i = 0; i < add->new_tables_len; i++)

@@ -215,7 +215,7 @@ pub(crate) fn submodule_stamp(git_directory: &Path) -> String {
         git_directory.join("packed-refs"),
         git_directory.join("info").join("exclude"),
     ];
-    match std::fs::read(git_directory.join("HEAD")) {
+    match crate::ref_store::head_bytes(git_directory) {
         Ok(bytes) => {
             let head = String::from_utf8_lossy(&bytes).trim().to_string();
             if let Some(name) = head.strip_prefix("ref: ") {

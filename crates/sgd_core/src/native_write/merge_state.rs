@@ -12,6 +12,7 @@
 
 use super::guards;
 use crate::process::{git_error, unsupported_error};
+use crate::ref_store::{Pseudo, set_pseudo};
 use anyhow::Result;
 use git2::{MergeFileOptions, Oid, Repository};
 use std::path::Path;
@@ -362,7 +363,7 @@ pub fn render_conflict(
 
 // ------------------------------------------------------------------------------------------------- state files
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let lock = path.with_extension("lock");
     let io = |e: std::io::Error| git_error(format!("fatal: cannot write {}: {e}", path.display()), 128);
     {
@@ -393,13 +394,13 @@ pub struct MergeStop {
 /// `ORIG_HEAD`, `MERGE_HEAD`, `MERGE_MODE` (empty: neither `--no-ff` nor `--ff-only`), `MERGE_MSG` and `AUTO_MERGE`.
 pub fn write_merge_stop(repo: &Repository, stop: &MergeStop) -> Result<()> {
     let git = repo.path();
-    write_file(&git.join("ORIG_HEAD"), format!("{}\n", stop.head).as_bytes())?;
+    set_pseudo(git, Pseudo::OrigHead, stop.head)?;
     let heads: String = stop.merge_heads.iter().map(|id| format!("{id}\n")).collect();
     write_file(&git.join("MERGE_HEAD"), heads.as_bytes())?;
     write_file(&git.join("MERGE_MODE"), b"")?;
     write_file(&git.join("MERGE_MSG"), stop.message.as_bytes())?;
     if let Some(tree) = stop.auto_merge {
-        write_file(&git.join("AUTO_MERGE"), format!("{tree}\n").as_bytes())?;
+        set_pseudo(git, Pseudo::AutoMerge, tree)?;
     }
     Ok(())
 }
@@ -407,10 +408,10 @@ pub fn write_merge_stop(repo: &Repository, stop: &MergeStop) -> Result<()> {
 /// What a cherry-pick that stops on conflicts leaves: `CHERRY_PICK_HEAD`, `MERGE_MSG` and `AUTO_MERGE`.
 pub fn write_pick_stop(repo: &Repository, picked: Oid, message: &str, auto_merge: Option<Oid>) -> Result<()> {
     let git = repo.path();
-    write_file(&git.join("CHERRY_PICK_HEAD"), format!("{picked}\n").as_bytes())?;
+    set_pseudo(git, Pseudo::CherryPickHead, picked)?;
     write_file(&git.join("MERGE_MSG"), message.as_bytes())?;
     if let Some(tree) = auto_merge {
-        write_file(&git.join("AUTO_MERGE"), format!("{tree}\n").as_bytes())?;
+        set_pseudo(git, Pseudo::AutoMerge, tree)?;
     }
     Ok(())
 }

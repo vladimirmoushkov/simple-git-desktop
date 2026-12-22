@@ -22,11 +22,11 @@
 //!
 //! The owner file is removed when the switch ends, after its locks.
 
+use crate::ref_store::files::HEAD_LOCK;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 const OWNER: &str = "sgd-switch-owner";
-const HEAD_LOCK: &str = "HEAD.lock";
 const INDEX_LOCK: &str = "index.lock";
 
 // ------------------------------------------------------------------------------------------ what the system tells

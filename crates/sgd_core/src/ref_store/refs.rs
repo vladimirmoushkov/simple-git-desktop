@@ -1,6 +1,6 @@
 //! Ref reads and updates shared by the write operations. Every update names the value it expects to replace and is
 //! checked by libgit2 under the ref's own lock (`reference_matching`, the create-only `reference`, a transaction for a
-//! delete); `force` is never used for an update. A mismatch is a [`LockHeld`](super::LockHeld)-free, plain error
+//! delete); `force` is never used for an update. A mismatch is a [`LockHeld`](crate::native_write::LockHeld)-free, plain error
 //! "the branch moved", so a competing writer that won is never overwritten.
 
 use crate::object_id::Format;
@@ -128,9 +128,9 @@ fn packed_entry(ids: Format, text: &str, full: &str) -> Option<(Oid, std::ops::R
 /// `packed-refs` before it locks it, so a `git gc` running at the same moment could have its work undone. Here, in
 /// Git's order: the ref's own lock, the value checked under it, `packed-refs.lock` taken and `packed-refs` read under it,
 /// the packed entry removed, then the loose file, then the empty folders. A lock somebody else holds is
-/// [`LockHeld`](super::LockHeld) and nothing has changed (the reflog included: the caller removes it afterwards).
+/// [`LockHeld`](crate::native_write::LockHeld) and nothing has changed (the reflog included: the caller removes it afterwards).
 pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str) -> Result<()> {
-    let ids = super::format_of(repo)?;
+    let ids = crate::native_write::format_of(repo)?;
     let common = repo.commondir().to_path_buf();
     let loose = common.join(full);
     let ref_lock =

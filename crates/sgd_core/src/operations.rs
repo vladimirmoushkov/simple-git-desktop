@@ -8,6 +8,7 @@
 //! What a tracked run needs from here is `lock_residue`.
 
 use crate::model::RepositoryLocation;
+use crate::ref_store::files::{HEAD_LOCK, PACKED_LOCK, loose_locks};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -30,21 +31,10 @@ pub fn lock_residue(location: &RepositoryLocation, since: SystemTime) -> Vec<Pat
         roots.push(&location.git_directory);
     }
     for root in roots {
-        for name in ["index.lock", "packed-refs.lock", "config.lock", "shallow.lock", "HEAD.lock", "FETCH_HEAD.lock"] {
+        for name in ["index.lock", PACKED_LOCK, "config.lock", "shallow.lock", HEAD_LOCK, "FETCH_HEAD.lock"] {
             check(root.join(name));
         }
-        let mut pending = vec![root.join("refs")];
-        while let Some(directory) = pending.pop() {
-            let Ok(entries) = std::fs::read_dir(&directory) else { continue };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else if path.extension().is_some_and(|extension| extension == "lock") {
-                    check(path);
-                }
-            }
-        }
+        loose_locks(root).into_iter().for_each(&mut check);
     }
     found
 }

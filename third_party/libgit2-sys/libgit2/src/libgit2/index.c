@@ -2873,7 +2873,7 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
 		 * libgit2 1.9 and in Git. 2.0 keeps a copy and writes it back, but the
 		 * file monitor's data (FSMN), the untracked cache (UNTR) and the entry
 		 * offsets (EOIE, IEOT) describe the index as it was before the write.
-		 * See third_party/libgit2-sys/README.md.
+		 * See third_party/libgit2-sys/README.md, patch 15.
 		 */
 	} else {
 		/* we cannot handle non-ignorable extensions */

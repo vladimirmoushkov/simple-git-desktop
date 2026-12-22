@@ -8,6 +8,7 @@
 #define INCLUDE_sys_git_refdb_backend_h__
 
 #include "git2/common.h"
+#include "git2/buffer.h"
 #include "git2/types.h"
 #include "git2/oid.h"
 
@@ -411,6 +412,118 @@ GIT_EXTERN(int) git_refdb_backend_reftable(
 GIT_EXTERN(int) git_refdb_set_backend(
 	git_refdb *refdb,
 	git_refdb_backend *backend);
+
+/*
+ * Simple Git Desktop: reads and writes of a reftable store that the reference
+ * API above has no words for. See third_party/libgit2-sys/README.md, patch 9.
+ */
+
+/** What a reference has to be for `git_reftable_apply` to go on. Ids are of the repository's format. */
+typedef enum {
+	GIT_REFTABLE_EXPECT_ANY = 0,
+	GIT_REFTABLE_EXPECT_ABSENT = 1,
+	GIT_REFTABLE_EXPECT_ID = 2,
+	GIT_REFTABLE_EXPECT_SYMBOLIC = 3
+} git_reftable_expect_t;
+
+/** What `git_reftable_apply` does with a reference. */
+typedef enum {
+	GIT_REFTABLE_KEEP = 0,
+	GIT_REFTABLE_SET_ID = 1,
+	GIT_REFTABLE_SET_SYMBOLIC = 2,
+	GIT_REFTABLE_DELETE = 3
+} git_reftable_change_t;
+
+/** A line of a reference's log. `key` is its place in the store. */
+typedef struct {
+	uint64_t key;
+	git_oid old_id;
+	git_oid new_id;
+	const char *name;
+	const char *email;
+	const char *message;
+	int64_t time;
+	int offset; /**< minutes */
+} git_reftable_log_line;
+
+typedef struct {
+	const char *refname;
+	int expect; /**< a git_reftable_expect_t */
+	int change; /**< a git_reftable_change_t */
+	git_oid expect_id;
+	git_oid id;
+	const char *expect_target;
+	const char *target;
+
+	/** Take over the whole log of this reference, which loses it. */
+	const char *log_from;
+	/** Delete the log that is there. */
+	int drop_log;
+
+	/**
+	 * Lines to write, the oldest first. A line with the key 0 is
+	 * appended; one with another key replaces the line with that key.
+	 */
+	const git_reftable_log_line *lines;
+	size_t lines_len;
+	/** Keys of the lines to delete. */
+	const uint64_t *drop_keys;
+	size_t drop_keys_len;
+} git_reftable_edit;
+
+/** Zero means the default everywhere. */
+typedef struct {
+	long lock_timeout_ms;
+	unsigned int permissions;
+	uint32_t block_size;
+	uint16_t restart_interval;
+	uint8_t compaction_factor;
+	uint8_t skip_index_objects;
+} git_reftable_options;
+
+/** The store of the shared references was written, the worktree's was not. */
+#define GIT_REFTABLE_PARTLY 1
+
+/**
+ * Apply all edits, as one table for each store they concern: the shared
+ * references' and, in a linked worktree, the worktree's own. All stores are
+ * locked before anything is compared, and nothing is written when an
+ * expectation does not hold or a name is in the way.
+ *
+ * @param failed the index of the edit that was refused, `SIZE_MAX` if none was
+ * @return 0, `GIT_REFTABLE_PARTLY`, or an error; after an error nothing changed
+ */
+GIT_EXTERN(int) git_reftable_apply(
+	size_t *failed,
+	git_repository *repo,
+	const git_reftable_edit *edits,
+	size_t edits_len,
+	const git_reftable_options *options);
+
+/**
+ * Read one reference from the store of the Git folder `folder`, which need not
+ * belong to an open repository (another worktree, a submodule).
+ *
+ * @param target set for a symbolic reference; dispose it with `git_buf_dispose`
+ * @return 0, `GIT_ENOTFOUND`, or an error
+ */
+GIT_EXTERN(int) git_reftable_read(
+	git_oid *id,
+	git_buf *target,
+	const char *folder,
+	git_oid_t oid_type,
+	const char *refname);
+
+typedef int GIT_CALLBACK(git_reftable_log_cb)(
+	const git_reftable_log_line *line, void *payload);
+
+/** Read the log of a reference, the newest line first; see `git_reftable_read`. */
+GIT_EXTERN(int) git_reftable_read_log(
+	const char *folder,
+	git_oid_t oid_type,
+	const char *refname,
+	git_reftable_log_cb callback,
+	void *payload);
 
 /** @} */
 GIT_END_DECL

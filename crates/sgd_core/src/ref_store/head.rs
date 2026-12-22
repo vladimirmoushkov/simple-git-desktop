@@ -75,7 +75,7 @@ impl HeadLock {
 
     /// The raw content of HEAD (trimmed), read under the lock.
     pub fn content(&self) -> String {
-        std::fs::read_to_string(&self.head).unwrap_or_default().trim().to_string()
+        super::head_text(&self.admin).unwrap_or_default().trim().to_string()
     }
 
     /// Fails with "HEAD moved" unless HEAD is still `expected`.

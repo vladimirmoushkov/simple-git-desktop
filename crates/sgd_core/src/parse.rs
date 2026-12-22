@@ -3,6 +3,7 @@
 
 use crate::model::*;
 use crate::process::{full_path, git_error};
+use crate::ref_store::{Pseudo, has_pseudo};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -196,10 +197,10 @@ pub(crate) fn operation(git_directory: &Path) -> Option<String> {
     if git_directory.join("MERGE_HEAD").is_file() {
         return Some("Merge in progress".into());
     }
-    if git_directory.join("CHERRY_PICK_HEAD").is_file() {
+    if has_pseudo(git_directory, Pseudo::CherryPickHead) {
         return Some("Cherry-pick in progress".into());
     }
-    if git_directory.join("REVERT_HEAD").is_file() {
+    if has_pseudo(git_directory, Pseudo::RevertHead) {
         return Some("Revert in progress".into());
     }
     // A sequence that stopped without CHERRY_PICK_HEAD is still in progress (C#: `SequencerCommand`).

@@ -1,8 +1,8 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-four files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-five files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
-`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `refdb_reftable.c`,
+`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb_reftable.c`,
 `include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
@@ -4245,6 +4245,40 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`a_list_that_is_e
  		}
  
  		err = reftable_stack_reload_once(st, (const char **) names, reuse_open);
+```
+
+### 20. deps/reftable/system.c (a list that cannot be replaced leaves no lock)
+
+A write puts the new list of tables in `tables.list.lock` and renames it to `tables.list`. When that rename failed, the lock was
+let go of but its file stayed: the write was refused, as it should be, and so was every later one, by libgit2 and by Git, until
+somebody deleted the file. On Windows it is enough that another program has `tables.list` open without sharing its deletion. Git
+deletes the lock in this case; now libgit2 does too. It is always our own: it was created with `O_EXCL` by the same handle. The
+merging of tables uses the same function. The new table was already deleted when the list could not be replaced, and so was the
+temporary file when a table could not be renamed.
+
+Test: `cargo test -p sgd_core --test native_reftable_batch` (`a_list_that_cannot_be_replaced_leaves_nothing_behind`; on Windows
+`a_batch_that_stops_between_the_stores_says_what_is_written`).
+
+```diff
+--- a/libgit2/deps/reftable/system.c
++++ b/libgit2/deps/reftable/system.c
+@@ -214,8 +214,15 @@ int flock_commit(struct reftable_flock *l)
+ 	if (!flock)
+ 		return REFTABLE_API_ERROR;
+ 
+-	if ((ret = p_rename(flock->lock_path, flock->target_path)) < 0)
++	/*
++	 * Simple Git Desktop: as Git does, a lock that could not take the
++	 * file's place is deleted. It stayed, and every later write was refused.
++	 * See third_party/libgit2-sys/README.md, patch 20.
++	 */
++	if ((ret = p_rename(flock->lock_path, flock->target_path)) < 0) {
++		p_unlink(flock->lock_path);
+ 		goto out;
++	}
+ 
+ out:
+ 	libgit2_flock_release(l);
 ```
 
 ## Licence

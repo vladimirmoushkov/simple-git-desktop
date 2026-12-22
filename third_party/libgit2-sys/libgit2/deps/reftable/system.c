@@ -214,8 +214,15 @@ int flock_commit(struct reftable_flock *l)
 	if (!flock)
 		return REFTABLE_API_ERROR;
 
-	if ((ret = p_rename(flock->lock_path, flock->target_path)) < 0)
+	/*
+	 * Simple Git Desktop: as Git does, a lock that could not take the
+	 * file's place is deleted. It stayed, and every later write was refused.
+	 * See third_party/libgit2-sys/README.md, patch 20.
+	 */
+	if ((ret = p_rename(flock->lock_path, flock->target_path)) < 0) {
+		p_unlink(flock->lock_path);
 		goto out;
+	}
 
 out:
 	libgit2_flock_release(l);

@@ -569,8 +569,8 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     step("worktree-remove:files-gone", true)?;
     // the folders that are empty now, the deepest first
     let mut visited = plan.visited;
-    visited.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
-    for dir in visited.iter().filter(|dir| !dir.is_empty()) {
+    visited.sort_by_key(|dir| std::cmp::Reverse(dir.as_os_str().len()));
+    for dir in visited.iter().filter(|dir| !dir.as_os_str().is_empty()) {
         // the folder of the worktree is still the one the removal began with: nothing is deleted through a link that
         // took its place
         if !is_same_folder(&resolved, &identity) {
@@ -625,11 +625,11 @@ fn list(paths: &[String]) -> String {
 /// What the folder holds besides the tracked files.
 struct Leftovers {
     /// Ignored files and folders (top-most, never a folder that holds a tracked file): deleted with the worktree.
-    ignored: Vec<String>,
-    /// Not tracked and not ignored (or not decidable): the person's, never deleted.
+    ignored: Vec<PathBuf>,
+    /// Not tracked and not ignored (or not decidable), as shown: the person's, never deleted.
     untracked: Vec<String>,
     /// The folders looked into.
-    visited: Vec<String>,
+    visited: Vec<PathBuf>,
 }
 
 /// Either answer is "ignored": for a link, whether a rule for files or one for folders names it.
@@ -643,6 +643,7 @@ fn either(first: IgnoreAnswer, second: IgnoreAnswer) -> IgnoreAnswer {
     }
 }
 
+/// The names are bytes, as Git has them: a name that is not text is a file like any other.
 fn plan_leftovers(
     git: &Git,
     opened: &RepositoryLocation,
@@ -651,38 +652,42 @@ fn plan_leftovers(
     fold: bool,
 ) -> Result<Leftovers> {
     // with `core.ignorecase` a name on the disk that differs from the index's only in capitals is that file
-    let folded = |path: &str| if fold { path.to_ascii_lowercase() } else { path.to_string() };
-    let mut files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let folded = |path: &[u8]| if fold { path.to_ascii_lowercase() } else { path.to_vec() };
+    let mut files: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     // the folders that hold a tracked file: an ignored one among them is not deleted whole (the writer takes its
     // committed files out, after they are proven) but looked into
-    let mut holding: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut holding: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     for entry in index.iter() {
-        let path = String::from_utf8_lossy(&entry.path).into_owned();
-        let mut end = 0;
-        while let Some(slash) = path[end..].find('/') {
-            end += slash;
-            holding.insert(folded(&path[..end]));
-            end += 1;
+        for (at, _) in entry.path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            holding.insert(folded(&entry.path[..at]));
         }
-        files.insert(folded(&path));
+        files.insert(folded(&entry.path));
     }
-    let unreadable = |dir: &str, error: &std::io::Error| {
-        nothing_changed(format!("the folder '{dir}' could not be read ({})", clean_os(error)))
+    let shown = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
+    let unreadable = |dir: &[u8], error: &std::io::Error| {
+        nothing_changed(format!("the folder '{}' could not be read ({})", shown(dir), clean_os(error)))
+    };
+    let path_of = |path: &[u8]| {
+        crate::paths::from_bytes(path).ok_or_else(|| nothing_changed(format!("'{}' is not a path here", shown(path))))
     };
     let mut plan = Leftovers { ignored: Vec::new(), untracked: Vec::new(), visited: Vec::new() };
-    let mut level: Vec<String> = vec![String::new()];
+    let mut level: Vec<Vec<u8>> = vec![Vec::new()];
     while !level.is_empty() {
-        let mut children: Vec<(String, Kind)> = Vec::new();
+        let mut children: Vec<(Vec<u8>, Kind)> = Vec::new();
         for dir in &level {
-            let at = if dir.is_empty() { folder.to_path_buf() } else { folder.join(dir) };
-            plan.visited.push(dir.clone());
+            let relative = path_of(dir)?;
+            let at = if dir.is_empty() { folder.to_path_buf() } else { folder.join(&relative) };
+            plan.visited.push(relative);
             for entry in std::fs::read_dir(&at).map_err(|e| unreadable(dir, &e))? {
                 let entry = entry.map_err(|e| unreadable(dir, &e))?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if dir.is_empty() && name == ".git" {
+                if dir.is_empty() && entry.file_name() == ".git" {
                     continue;
                 }
-                let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
+                let Some(name) = crate::paths::name_bytes(&entry.file_name()) else {
+                    plan.untracked.push(entry.file_name().to_string_lossy().into_owned());
+                    continue;
+                };
+                let relative = if dir.is_empty() { name } else { [dir.as_slice(), &name].join(&b'/') };
                 let kind = see(&at.join(entry.file_name()));
                 if files.contains(&folded(&relative)) && kind != Kind::Dir {
                     continue; // tracked: the writer's
@@ -693,20 +698,19 @@ fn plan_leftovers(
         if children.is_empty() {
             break;
         }
-        let asked: Vec<String> = children
+        let as_folder = |path: &[u8]| [path, b"/"].concat();
+        let asked: Vec<Vec<u8>> = children
             .iter()
-            .map(|(path, kind)| if *kind == Kind::Dir { format!("{path}/") } else { path.clone() })
+            .map(|(path, kind)| if *kind == Kind::Dir { as_folder(path) } else { path.clone() })
             .collect();
-        let refs: Vec<&str> = asked.iter().map(String::as_str).collect();
-        let mut answers = git.paths_ignored(opened, &refs);
+        let mut answers = git.paths_ignored_bytes(opened, &asked);
         // a link is asked once more as a folder: it is only ever removed as a link, so a rule for folders that names it
         // is enough (a junction that holds `node_modules` must not block the removal for ever)
         let links: Vec<usize> =
             children.iter().enumerate().filter(|(_, (_, kind))| *kind == Kind::Link).map(|(at, _)| at).collect();
         if !links.is_empty() {
-            let as_folders: Vec<String> = links.iter().map(|at| format!("{}/", children[*at].0)).collect();
-            let refs: Vec<&str> = as_folders.iter().map(String::as_str).collect();
-            for (at, second) in links.iter().zip(git.paths_ignored(opened, &refs)) {
+            let as_folders: Vec<Vec<u8>> = links.iter().map(|at| as_folder(&children[*at].0)).collect();
+            for (at, second) in links.iter().zip(git.paths_ignored_bytes(opened, &as_folders)) {
                 answers[*at] = either(answers[*at].clone(), second);
             }
         }
@@ -714,15 +718,18 @@ fn plan_leftovers(
         for ((path, kind), answer) in children.into_iter().zip(answers) {
             match answer {
                 IgnoreAnswer::Ignored if kind == Kind::Dir && holding.contains(&folded(&path)) => level.push(path),
-                IgnoreAnswer::Ignored => plan.ignored.push(path),
+                IgnoreAnswer::Ignored => plan.ignored.push(path_of(&path)?),
                 IgnoreAnswer::CannotTell(reason) if kind == Kind::Link => {
                     return Err(unsupported_error(
                         REMOVE,
-                        format!("whether the link '{path}' is ignored cannot be told ({reason}); nothing was changed"),
+                        format!(
+                            "whether the link '{}' is ignored cannot be told ({reason}); nothing was changed",
+                            shown(&path)
+                        ),
                     ));
                 }
                 _ if kind == Kind::Dir => level.push(path),
-                _ => plan.untracked.push(path),
+                _ => plan.untracked.push(shown(&path)),
             }
         }
     }
@@ -814,8 +821,7 @@ fn remove_everything(folder: &Path) -> Result<()> {
     let entries = std::fs::read_dir(&resolved)
         .map_err(|e| nothing_changed(format!("failed to delete '{}': {}", folder.display(), clean_os(&e))))?;
     step("worktree-remove:contents", false)?;
-    let mut names: Vec<String> = Vec::new();
-    let mut not_text: Vec<String> = Vec::new();
+    let mut names: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let name = entry
             .map_err(|e| {
@@ -829,12 +835,8 @@ fn remove_everything(folder: &Path) -> Result<()> {
                 )
             })?
             .file_name();
-        if name == ".git" {
-            continue;
-        }
-        match name.to_str() {
-            Some(text) => names.push(text.to_string()),
-            None => not_text.push(name.to_string_lossy().into_owned()),
+        if name != ".git" {
+            names.push(PathBuf::from(name));
         }
     }
     // it is the folder whose contents were listed (a link put under its name since would be listed and emptied)
@@ -848,7 +850,6 @@ fn remove_everything(folder: &Path) -> Result<()> {
     if !failed.is_empty() && !removal.removed.is_empty() {
         failed.push(format!("{} of the other paths were already removed before this stopped", removal.removed.len()));
     }
-    failed.extend(not_text.iter().map(|name| format!("'{name}' has a name that is not text and was left as it is")));
     if !failed.is_empty() {
         return Err(partial_error(
             REMOVAL,

@@ -192,7 +192,7 @@ mod paths {
         let outcome = run(&native());
         assert_eq!(state(dir), before, "{label}: something changed ({outcome:?})");
         let error = format!("{:#}", outcome.expect_err(label));
-        assert!(error.contains("is not UTF-8 text") && error.contains(what), "{label}: {error}");
+        assert!(error.contains("not UTF-8 text") && error.contains(what), "{label}: {error}");
     }
 
     fn some(paths: &[&str]) -> Vec<String> {
@@ -257,26 +257,38 @@ mod paths {
     fn a_name_or_an_address_that_is_not_utf8_is_refused_before_anything_is_written() {
         let (sb, far, ids) = library("sub_bytes_values");
         let far = address(&far);
-        let cases: [(&str, &str, Vec<u8>, &[u8]); 6] = [
+        let cases: [(&str, &str, Vec<u8>, &[u8]); 8] = [
             ("name", "name", section(b"n\xe9", b"good", far.as_bytes()), b""),
             ("address", "address", section(b"good", b"good", &[far.as_bytes(), b"\xe9"].concat()), b""),
             (
                 "configured address",
-                "address",
+                "submodule.good.url",
                 section(b"good", b"good", far.as_bytes()),
                 b"[submodule \"good\"]\n\turl = /g\xe9\n",
             ),
             (
                 "configured update",
-                "update setting",
+                "submodule.good.update",
                 section(b"good", b"good", far.as_bytes()),
                 b"[submodule \"good\"]\n\tupdate = !true caf\xe9\n",
             ),
             (
                 "configured active",
-                "active setting",
+                "submodule.good.active",
                 section(b"good", b"good", far.as_bytes()),
                 b"[submodule \"good\"]\n\tactive = \xe9\n",
+            ),
+            (
+                "configured branch",
+                "submodule.good.branch",
+                section(b"good", b"good", far.as_bytes()),
+                b"[submodule \"good\"]\n\tbranch = \xe9\n",
+            ),
+            (
+                "the remote of the branch, for a relative address",
+                "branch.main.remote",
+                section(b"good", b"good", b"../far"),
+                b"[branch \"main\"]\n\tremote = o\xe9\n",
             ),
             (
                 "remote's address",

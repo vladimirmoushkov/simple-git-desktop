@@ -51,13 +51,16 @@ const NOTICES_PER_PATH: usize = 8;
 /// Removes `paths` (relative to `workdir`, `/` between parts) as described in the module's text. Nothing here fails as
 /// a whole: the answer says path by path what happened.
 pub fn remove_untracked(workdir: &Path, paths: &[String]) -> Removal {
-    remove_untracked_in(workdir, paths, None)
+    let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    remove_untracked_in(workdir, &paths, None)
 }
 
 /// [`remove_untracked`] for a working folder the caller has already looked at: `identity` is what
 /// [`lock_owner::file_identity`](super::lock_owner::file_identity) answered for it. A folder that answers otherwise (a
-/// plain folder that was renamed into its name, which a canonical path does not show) is not deleted in.
-pub fn remove_untracked_in(workdir: &Path, paths: &[String], identity: Option<&str>) -> Removal {
+/// plain folder that was renamed into its name, which a canonical path does not show) is not deleted in. A name that is
+/// not text is removed like any other; [`Removal`] has it as it is shown.
+pub fn remove_untracked_in(workdir: &Path, paths: &[PathBuf], identity: Option<&str>) -> Removal {
+    let shown = |path: &PathBuf| path.to_string_lossy().into_owned();
     // A working folder that is itself a link (a junction put under its name after the caller looked at it) is not
     // somewhere to delete in: canonicalizing it below would make its target the root, and every listed name there
     // would go. The caller's own path is looked at before it is resolved.
@@ -66,6 +69,7 @@ pub fn remove_untracked_in(workdir: &Path, paths: &[String], identity: Option<&s
             removed: Vec::new(),
             notices: paths
                 .iter()
+                .map(shown)
                 .map(|path| format!("{path} was left as it is (the working folder is a link, which is not followed)"))
                 .collect(),
         };
@@ -83,22 +87,24 @@ pub fn remove_untracked_in(workdir: &Path, paths: &[String], identity: Option<&s
             removed: Vec::new(),
             notices: paths
                 .iter()
+                .map(shown)
                 .map(|path| format!("{path} was left as it is (the working folder was replaced by another one)"))
                 .collect(),
         };
     }
     let mut out = Removal::default();
     let mut listings = Listings::new();
-    for path in paths {
+    for given in paths {
+        let path = shown(given);
         let Ok(root) = &root else {
             out.notices.push(format!("{path} was left as it is (the working folder cannot be looked at)"));
             continue;
         };
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            remove_one(&workdir, root, &anchor, path, &mut listings)
+            remove_one(&workdir, root, &anchor, given, &path, &mut listings)
         }));
         match attempt {
-            Ok(Ok(())) => out.removed.push(path.clone()),
+            Ok(Ok(())) => out.removed.push(path),
             Ok(Err(notes)) => out.notices.extend(notes),
             Err(_) => out.notices.push(format!("{path} was not removed completely (the removal failed unexpectedly)")),
         }
@@ -170,10 +176,12 @@ impl Folder {
     }
 }
 
+/// Removes `path`; `rel` is the same as text, for the rules about names (which look for ASCII) and for the notices.
 fn remove_one(
     workdir: &Path,
     root: &Path,
     anchor: &Rc<Anchor>,
+    path: &Path,
     rel: &str,
     listings: &mut Listings,
 ) -> Result<(), Vec<String>> {
@@ -181,7 +189,7 @@ fn remove_one(
     if !super::path_rules::only_plain_components(rel) {
         return Err(alone(format!("{rel} was left as it is (it is not a name inside the working folder)")));
     }
-    let parts: Vec<&str> = rel.split('/').collect();
+    let parts: Vec<&OsStr> = path.iter().collect();
     if parts[0].eq_ignore_ascii_case(".git") {
         return Err(alone(format!("{rel} was left as it is (it is Git's own)")));
     }
@@ -200,7 +208,7 @@ fn remove_one(
         return Err(alone(note));
     }
     let mut notes = Notes::new();
-    let gone = delete_entry(root, &parent, OsStr::new(name), rel, &mut notes);
+    let gone = delete_entry(root, &parent, name, rel, &mut notes);
     // the last look: gone is what a look finds, not what a delete said
     let missing = matches!(std::fs::symlink_metadata(wide(&parent.path.join(name))),
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory));
@@ -220,7 +228,7 @@ fn verified_folder(
     workdir: &Path,
     root: &Path,
     anchor: &Rc<Anchor>,
-    folders: &[&str],
+    folders: &[&OsStr],
     rel: &str,
     listings: &mut Listings,
 ) -> Result<Option<Folder>, Vec<String>> {
@@ -847,7 +855,7 @@ fn wide(path: &Path) -> PathBuf {
 
 /// `part` of `folder` is there under exactly this spelling, or not there at all. A name that the disk answers to but
 /// lists under another spelling (capitals, an 8.3 short name) is another file's, and is refused.
-fn spelled_exactly(listings: &mut Listings, folder: &Path, part: &str, rel: &str) -> Result<(), String> {
+fn spelled_exactly(listings: &mut Listings, folder: &Path, part: &OsStr, rel: &str) -> Result<(), String> {
     let found = std::fs::symlink_metadata(wide(&folder.join(part)));
     match found {
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
@@ -870,9 +878,10 @@ fn spelled_exactly(listings: &mut Listings, folder: &Path, part: &str, rel: &str
         };
         listings.insert(folder.to_path_buf(), names);
     }
-    if listings[folder].contains(OsStr::new(part)) {
+    if listings[folder].contains(part) {
         Ok(())
     } else {
+        let part = part.to_string_lossy();
         Err(format!("{rel} was left as it is ({part} is spelled differently on the disk, so it may be another file)"))
     }
 }

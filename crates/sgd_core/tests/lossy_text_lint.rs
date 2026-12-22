@@ -1,4 +1,4 @@
-//! Two shapes in which text that is not UTF-8 changes a decision without a word. This test reads the sources and counts
+//! Three shapes in which text that is not UTF-8 changes a decision without a word. This test reads the sources and counts
 //! the places of every function; a new one fails until somebody has judged it and entered it below with a reason.
 //!
 //! 1. A lossy conversion. Decoded text may be shown. It is never written to a file, used as a path, a reference or a
@@ -7,6 +7,9 @@
 //!    A conversion inside the words of an error or of the log (`MESSAGES`) needs no entry.
 //! 2. A setting or a variable read with git2's or std's own functions, which say "error" for a value that is not text:
 //!    `.ok()` and `if let Ok` make "not set" of it. Settings are read through `config_value.rs`.
+//! 3. A file read as text (`READERS`) whose error does not go to the caller: `.ok()`, `unwrap_or_default()`, `let Ok(..)
+//!    else`, `if let Ok`, a `match`. One byte that is not UTF-8, in a comment or a name nobody asked for, makes "not
+//!    there" of the whole file. Read the bytes, or tell the two apart.
 //!
 //! A place that is not repaired yet has a reason that begins with "open", its severity and the lane that has it. The
 //! test prints how many there are. A repaired one is taken off the list, or the test fails.
@@ -22,6 +25,9 @@ use std::path::{Path, PathBuf};
 type Place = (&'static str, &'static str, usize, &'static str);
 
 const CONVERSIONS: &[&str] = &["from_utf8_lossy", "from_utf16_lossy", "to_string_lossy", "display"];
+
+/// What reads a file as text. (`std::fs::read_to_string` and `Read::read_to_string`, and the engine's own over them.)
+const READERS: &[&str] = &["read_to_string", "head_text"];
 
 /// The calls that make a message: their arguments are shown to a person.
 const MESSAGES: &[&str] = &[
@@ -66,9 +72,9 @@ const LOSSY: &[Place] = &[
     ("index.rs", "expand_sparse_dirs", 1, "`invalid_text` goes with it and is asked before a decision"),
     ("index.rs", "parse", 3, "`invalid_text` goes with it and is asked before a decision"),
     ("inventory.rs", "compare_paths", 1, "the order of a list"),
+    ("inventory.rs", "linked_worktree", 1, SHOWN),
     ("inventory.rs", "read_worktrees", 1, OPENED),
     ("inventory.rs", "real_path", 1, OPENED),
-    ("layout.rs", "trim_separator", 1, "open MEDIUM, core: a Git folder that is not UTF-8 becomes another path"),
     ("line_staging.rs", "apply_lines", 1, SHOWN),
     ("line_staging.rs", "parse", 1, ASCII),
     ("line_staging.rs", "shown_text", 1, SHOWN),
@@ -85,14 +91,17 @@ const LOSSY: &[Place] = &[
     ("native.rs", "read_status_from", 1, OPENED),
     ("native.rs", "same_path", 1, OPENED),
     ("native.rs", "text", 1, SHOWN),
-    ("native.rs", "try_open", 2, "open MEDIUM, core: a Git folder that is not UTF-8 becomes another path"),
-    ("native.rs", "unreadable_include", 1, "open LOW, core: matched against includeIf hasconfig"),
     ("native_attributes.rs", "parse_line", 1, ASCII),
     ("native_attributes.rs", "parse_states", 2, "open LOW, core: the name of a diff driver in the configuration"),
     ("native_conflict_side.rs", "take", 1, SHOWN),
+    (
+        "native_ignore.rs",
+        "answer_bytes",
+        1,
+        "looked for among names shown the same way; one that is there makes it \"cannot tell\"",
+    ),
     ("native_ignore.rs", "list", 1, SHOWN),
     ("native_open.rs", "ownership_message", 1, SHOWN),
-    ("native_open.rs", "trimmed", 1, "open MEDIUM, core: a Git folder that is not UTF-8 becomes another path"),
     ("native_patch.rs", "io_stop", 3, SHOWN),
     ("native_patch.rs", "read_working", 1, SHOWN),
     (
@@ -118,15 +127,9 @@ const LOSSY: &[Place] = &[
         2,
         "compared with the file this engine wrote, beside HEAD and the entries",
     ),
-    (
-        "native_worktree_remove.rs",
-        "plan_leftovers",
-        2,
-        "open MEDIUM, leftovers: the ignored files are removed by this name",
-    ),
+    ("native_worktree_remove.rs", "plan_leftovers", 2, SHOWN),
     ("native_worktree_remove.rs", "removal_pending", 1, TEXT),
     ("native_worktree_remove.rs", "remove", 1, TEXT),
-    ("native_worktree_remove.rs", "remove_everything", 1, SHOWN),
     (
         "native_worktree_remove.rs",
         "validate",
@@ -213,8 +216,14 @@ const LOSSY: &[Place] = &[
     ("native_write/path_removal.rs", "delete_folder_checked", 1, SHOWN),
     ("native_write/path_removal.rs", "empty_pinned", 2, SHOWN),
     ("native_write/path_removal.rs", "file_system_name", 1, WINDOWS),
+    (
+        "native_write/path_removal.rs",
+        "remove_untracked_in",
+        1,
+        "shown, and looked at for ASCII; the path itself is what is removed",
+    ),
     ("native_write/path_removal.rs", "shown", 1, SHOWN),
-    ("native_write/path_removal.rs", "spelled_exactly", 1, SHOWN),
+    ("native_write/path_removal.rs", "spelled_exactly", 2, SHOWN),
     ("native_write/path_removal.rs", "wide", 1, WINDOWS),
     ("native_write/pick.rs", "abort_cherry_pick", 1, SHOWN),
     ("native_write/pick.rs", "reset_merge", 2, "open LOW, merge: a conflict is looked up by this name"),
@@ -305,10 +314,10 @@ const LOSSY: &[Place] = &[
     ("stamp.rs", "collect_files", 1, "part of a fingerprint, beside size and time"),
     ("stamp.rs", "includes", 2, "open LOW, core: the path of an included file: its change is not noticed"),
     ("stamp.rs", "read_stamp", 3, "part of a fingerprint, beside size and time"),
+    ("stash.rs", "try_read_stash_list", 1, "ids and ASCII names are looked for"),
     ("state.rs", "in_write_lock_with_progress", 1, OPENED),
     ("state.rs", "write_in_progress", 1, OPENED),
     ("state.rs", "writes_waiting_behind", 1, OPENED),
-    ("stash.rs", "try_read_stash_list", 1, "ids and ASCII names are looked for"),
     ("submodule_clone.rs", "place_submodule", 1, SHOWN),
     ("submodule_clone.rs", "refuse_staged_changes", 1, SHOWN),
     ("submodule_clone.rs", "relative_path", 1, OPENED),
@@ -341,6 +350,25 @@ const LOSSY: &[Place] = &[
         "`raw_path` keeps the bytes, and `refuse_what_is_not_text` refuses it by name",
     ),
     ("submodule_native.rs", "resolve_relative", 1, OPENED),
+    (
+        "submodule_remove.rs",
+        "left_aside",
+        2,
+        "the name is compared with the ASCII start this engine gives; the path is shown",
+    ),
+    (
+        "submodule_remove.rs",
+        "native_remove_submodule",
+        2,
+        "a path that is not text is only looked for to refuse it by name; shown",
+    ),
+    (
+        "submodule_remove.rs",
+        "refuse_foreign_repositories",
+        2,
+        "compared with the spellings of `.git`; the folder is shown",
+    ),
+    ("submodule_remove.rs", "undo_after", 2, SHOWN),
     ("submodule_update.rs", "add_submodule", 1, SHOWN),
     ("submodules.rs", "read_trimmed", 1, ASCII),
     ("submodules.rs", "sets_submodule_ignore", 1, ASCII),
@@ -352,25 +380,19 @@ const LOSSY: &[Place] = &[
 const SETTINGS: &[Place] = &[
     ("config_context.rs", "git_for_windows_roots", 1, WINDOWS),
     ("inventory.rs", "read_worktrees", 2, KEYWORD),
-    (
-        "lib.rs",
-        "config_context",
-        1,
-        "open MEDIUM, core: a home or configuration path that is not text: the user's configuration is not read",
-    ),
-    ("lib.rs", "variable", 1, "open MEDIUM, core: a value that is not text is answered as unset, for every caller"),
+    ("lib.rs", "config_context", 1, "a variable that is not text is named, and nothing is read then"),
+    ("lib.rs", "variable", 1, "its callers are judged one by one; `variable_os` tells the two apart"),
     ("lib.rs", "variable_os", 1, "the bytes of the process's variable come after it"),
     ("locations.rs", "cache_key", 1, COMMAND),
     ("locations.rs", "cache_path", 1, COMMAND),
     ("locations.rs", "predicted", 2, COMMAND),
     ("locations.rs", "variable", 1, COMMAND),
-    ("native.rs", "can_leave_submodule_content", 1, "open LOW, core: a variable that is not text is taken for unset"),
     ("native.rs", "collect_changes", 2, KEYWORD),
     (
         "native.rs",
         "command_attribute_files",
         1,
-        "open LOW, core: a variable that is not text is taken for unset, so it does not stop the read",
+        "the command route; for the built-in engine `config_context` refuses a variable that is not text",
     ),
     ("native.rs", "config_bool", 1, KEYWORD),
     ("native.rs", "config_has", 1, PRESENCE),
@@ -428,12 +450,7 @@ const SETTINGS: &[Place] = &[
     ("native_write/commit.rs", "cleanup_mode", 1, KEYWORD),
     ("native_write/commit.rs", "commit", 1, KEYWORD),
     ("native_write/config.rs", "get_config", 1, ERROR),
-    (
-        "native_write/config.rs",
-        "target",
-        1,
-        "open LOW, core: a GIT_CONFIG_GLOBAL that is not text: another file is written",
-    ),
+    ("native_write/config.rs", "target", 1, "`config_context` has refused a variable that is not text"),
     ("native_write/guards.rs", "comment_char", 2, "open LOW, writer: a comment string that is not text: # is used"),
     ("native_write/guards.rs", "flag", 1, KEYWORD),
     ("native_write/guards.rs", "main_is_bare", 1, KEYWORD),
@@ -511,9 +528,11 @@ const SETTINGS: &[Place] = &[
         "a host name is ASCII; without one a Match rule that asks for it does not apply",
     ),
     ("object_id.rs", "of_git_directory", 1, ERROR),
+    ("other_repository.rs", "format_of_source", 1, "only \"not found\" is not set; any other error gives no answer"),
     ("other_repository.rs", "special_format", 1, ERROR),
     ("process.rs", "variable_in", 1, COMMAND),
     ("ref_store/head.rs", "take", 1, KEYWORD),
+    ("ref_store/refs.rs", "packed_timeout", 1, KEYWORD),
     ("speed_up.rs", "read_native_refresh", 1, KEYWORD),
     ("stamp.rs", "read_stamp", 6, "a fingerprint, no setting"),
     (
@@ -522,7 +541,6 @@ const SETTINGS: &[Place] = &[
         3,
         "open LOW, submodule: an address that is not text counts as none, and an undo takes it away",
     ),
-    ("submodule_native.rs", "default_remote_of", 1, "open MEDIUM, submodule: origin is used instead of the remote"),
     (
         "submodule_native.rs",
         "is_active",
@@ -530,18 +548,100 @@ const SETTINGS: &[Place] = &[
         "`refuse_what_is_not_text` looks at the bytes of both before; an add writes them as Git does",
     ),
     ("submodule_native.rs", "native_update_remote", 1, "`refuse_what_is_not_text` refuses it by name first"),
-    ("submodule_native.rs", "refuse_what_is_not_text", 1, "asks whether it is set; an error only means one more check"),
     ("submodule_native.rs", "strategy_of", 1, "`refuse_what_is_not_text` refuses it by name first"),
     ("submodule_native.rs", "update_one", 1, "`refuse_what_is_not_text` refuses it by name first"),
     (
         "submodules.rs",
         "can_leave_submodule_content",
-        4,
-        "open LOW, core: a variable that is not text is taken for unset",
+        3,
+        "the command route; for the built-in engine `config_context` refuses a variable that is not text",
     ),
     ("transport.rs", "validate", 1, "open LOW, network: an agent whose socket path is not text counts as none"),
-    ("other_repository.rs", "format_of_source", 1, "only \"not found\" is not set; any other error gives no answer"),
-    ("ref_store/refs.rs", "packed_timeout", 1, KEYWORD),
+];
+
+const OURS: &str = "a file this engine writes, as text; one that cannot be read is as one that is not ours";
+const IDS: &str = "holds ids, numbers or ASCII words; anything else is no valid file, as for Git";
+
+const FILES: &[Place] = &[
+    ("commit_graph.rs", "open", 1, IDS),
+    ("config_context.rs", "include_directory", 1, OURS),
+    (
+        "inventory.rs",
+        "head",
+        1,
+        "the lists are refused by name for the main worktree, and a linked one is listed as unreadable",
+    ),
+    ("inventory.rs", "read_head_ref", 1, "only adds the branch of a bare repository to the ones in use"),
+    ("layout.rs", "locate", 2, "None: not found here; nothing in the app asks it"),
+    ("locations.rs", "read_cache", 1, COMMAND),
+    ("locations.rs", "write_cache", 1, COMMAND),
+    ("native_patch.rs", "try_blob_side", 1, "the read is refused by name"),
+    ("native_worktree_remove.rs", "marker_is_current", 1, OURS),
+    ("native_worktree_remove.rs", "marker_matches_gone", 1, OURS),
+    (
+        "native_worktree_remove.rs",
+        "marker_matches_missing_folder",
+        1,
+        "no marker of ours then: the removal is not taken for a pending one",
+    ),
+    ("native_worktrees.rs", "registered", 1, "compared with a name that is text, which one that is not never is"),
+    (
+        "native_write/branches.rs",
+        "finish_interrupted_rename",
+        1,
+        "compared with a name that is text, which one that is not never is",
+    ),
+    (
+        "native_write/branches.rs",
+        "interrupted_rename",
+        1,
+        "compared with a name that is text, which one that is not never is",
+    ),
+    ("native_write/branches.rs", "leave_branch_state", 1, IDS),
+    ("native_write/guards.rs", "text", 1, SHOWN),
+    ("native_write/guards.rs", "used_branches", 1, "compared with a name that is text, which one that is not never is"),
+    ("native_write/lock_owner.rs", "local_stable_volume", 1, "no: a lock is then not taken over"),
+    ("native_write/lock_owner.rs", "lock_is_owners", 1, OURS),
+    (
+        "native_write/lock_owner.rs",
+        "process_start",
+        1,
+        "open LOW, writer: a process whose name is not text has no start time",
+    ),
+    ("native_write/lock_owner.rs", "read_owner", 1, OURS),
+    ("native_write/pick.rs", "sequencer_is_at_head", 1, IDS),
+    ("native_write/worktree_writer.rs", "load_record", 1, OURS),
+    ("native_write/worktree_writer.rs", "record_temps", 1, OURS),
+    (
+        "network_native.rs",
+        "merge_heads",
+        1,
+        "open LOW, network: one name that is not text, and a pull finds nothing to merge",
+    ),
+    ("network_ssh.rs", "key_needs_passphrase", 1, IDS),
+    (
+        "network_ssh.rs",
+        "key_type_of_file",
+        2,
+        "open LOW, network: a comment that is not text in the public key hides its type",
+    ),
+    ("network_stage.rs", "marker_state", 1, "a marker that cannot be read counts as held"),
+    (
+        "object_id.rs",
+        "of_git_directory",
+        1,
+        "open LOW, core: a `commondir` that is not text is taken for a repository without one",
+    ),
+    ("ref_store.rs", "head_text", 1, ERROR),
+    ("ref_store/head.rs", "content", 1, "equal to no HEAD that was expected: the write stops"),
+    ("ref_store/refs.rs", "delete_ref", 1, ERROR),
+    ("repository.rs", "worktree_entry_directory", 1, COMMAND),
+    (
+        "speed_up.rs",
+        "network_mount_of",
+        1,
+        "open LOW, core: a mount point that is not text, and no drive is a network drive",
+    ),
 ];
 
 /// The one file that reads settings with git2's functions.
@@ -551,6 +651,7 @@ const SETTINGS_READER: &str = "config_value.rs";
 enum Shape {
     Lossy,
     Setting,
+    File,
 }
 
 #[test]
@@ -561,6 +662,11 @@ fn every_lossy_conversion_has_been_judged() {
 #[test]
 fn every_setting_is_read_through_the_reader_or_judged() {
     judge(Shape::Setting, SETTINGS, "settings and variables read outside config_value.rs");
+}
+
+#[test]
+fn every_file_read_as_text_tells_unreadable_from_missing_or_is_judged() {
+    judge(Shape::File, FILES, "files read as text whose error is dropped");
 }
 
 fn judge(shape: Shape, list: &[Place], what: &str) {
@@ -642,6 +748,7 @@ struct Open {
 fn is_place(shape: Shape, before: &str, word: &str, rest: &str) -> bool {
     let after = &rest[word.len()..];
     match shape {
+        Shape::File => READERS.contains(&word) && after.starts_with('(') && !goes_to_the_caller(after),
         Shape::Lossy => CONVERSIONS.contains(&word) && (word != "display" || after.starts_with('(')),
         Shape::Setting => {
             if word == "var" {
@@ -662,6 +769,29 @@ fn is_place(shape: Shape, before: &str, word: &str, rest: &str) -> bool {
                 }
         }
     }
+}
+
+/// Whether the error of the call whose brackets `rest` begins with is passed on: `?` or `.map_err(` behind them.
+fn goes_to_the_caller(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let (mut at, mut depth) = (0, 0);
+    while at < bytes.len() {
+        if let Some(length) = comment(&rest[at..]).or_else(|| literal(&rest[at..])) {
+            at += length;
+            continue;
+        }
+        match bytes[at] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+        if depth == 0 {
+            let behind = rest[at..].trim_start();
+            return behind.starts_with('?') || behind.starts_with(".map_err(");
+        }
+    }
+    false
 }
 
 /// The places of one file, as line and function; lossy conversions inside messages are left out. A small reader of
@@ -853,6 +983,24 @@ fn the_lint_finds_each_kind_of_place() {
         "// config.get_string(key).ok()",
     ] {
         assert_eq!(places(good, Shape::Setting), Vec::new(), "{good}");
+    }
+    for bad in [
+        "fn a() { let text = std::fs::read_to_string(&path).ok()?; }",
+        "fn a() { let Ok(text) = fs::read_to_string(path.join(\"a)\")) else { return }; }",
+        "fn a() { let text = std::fs::read_to_string(path)\n    .unwrap_or_default(); }",
+        "fn a() { if file.read_to_string(&mut text).is_err() { } }",
+        "fn a() { match std::fs::read_to_string(path) { Ok(_) => {} Err(_) => {} } }",
+        "fn a() { let head = crate::ref_store::head_text(git_dir).ok(); }",
+    ] {
+        assert_eq!(places(bad, Shape::File).len(), 1, "{bad}");
+    }
+    for good in [
+        "fn a() { let text = std::fs::read_to_string(path.join(name(1)))?; }",
+        "fn a() { let text = std::fs::read_to_string(path)\n    .map_err(|e| git_error(e, 1))?; }",
+        "fn a() { let bytes = std::fs::read(path).ok()?; }",
+        "fn head_text(path: &Path) { }",
+    ] {
+        assert_eq!(places(good, Shape::File), Vec::new(), "{good}");
     }
     let unrated: &[Place] = &[("a.rs", "a", 1, "open: soon")];
     let list: &[Place] = &[("a.rs", "a", 1, "shown")];

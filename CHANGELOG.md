@@ -8,6 +8,7 @@
 - Settings lists the servers you approved for your Windows account and the certificates you trusted, with Remove.
 - History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
 - With the built-in engine, Repository settings has "Refresh from file changes" in place of Speed up Git: on by default, turned off per repository, and disabled on network drives. When Git's own file monitor or untracked-files cache is still on in a repository (as an earlier version's Speed up Git left it), a line says so, and its Turn off removes them from the repository's configuration as `git config --unset` does.
+- Submodules can be removed with the built-in engine. Nothing is deleted before the removal is staged: if a step fails, the folder and every setting are as they were. The question now counts each changed file, those of submodules inside it too, says that ignored files are deleted as well, and the removal stops when there are more changes by then. A submodule that has its repository in its own folder, or another repository inside, is refused by name.
 
 
 ### Changed
@@ -21,6 +22,11 @@
 
 ### Fixed
 
+- One linked worktree whose folder has a name that is not UTF-8 text, or whose registration cannot be read, hid the lists of branches, worktrees and remotes. It is listed now, as locked with the reason.
+- Deleting a worktree that holds files whose names are not UTF-8 text works as with Git. It stopped halfway, and could not be finished.
+- A repository in a folder whose name is not UTF-8 text is refused by name when it is opened. Opened through a link, it seemed to work, and then reads and hooks went to a folder that is not there.
+- A `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL` that is not UTF-8 text is refused by name. Your Git configuration was silently not read.
+- A cherry-pick that stopped at a commit whose subject is not UTF-8 text is shown as in progress.
 - The worktree list notices that the folder of a linked worktree is gone when its path is not UTF-8.
 - Taking a side of a conflicted file works while another conflicted file has a name that is not UTF-8.
 - Concluding a cherry-pick whose state file cannot be read stops by the file's name. The commit was made with you as its author.

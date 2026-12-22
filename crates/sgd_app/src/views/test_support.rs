@@ -21,13 +21,14 @@
 //! ```
 
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, Window, point};
 use sgd_workspace::commands::CommandRegistry;
 use sgd_workspace::platform::fake_probe::FakeProbe;
-use sgd_workspace::platform::{OsFamily, OsInfo, ThemePreference, ToolDiscovery};
+use sgd_workspace::platform::{FilePicker, OsFamily, OsInfo, ThemePreference, ToolDiscovery};
 use sgd_workspace::settings::{ReleaseVersion, SettingsLocation, SettingsStore};
 use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
 use sgd_workspace::threading::ManualClock;
@@ -80,7 +81,7 @@ impl ViewHarness {
     pub fn open_with_git(cx: &mut TestAppContext, checkout: &Path, git: sgd_core::Git) -> ViewHarness {
         // (the private configuration first: the engine takes libgit2's search paths once, from the first environment it sees)
         let _ = super::minigit::root();
-        let mut harness = Self::build(cx, Some(checkout), git);
+        let mut harness = Self::build(cx, Some(checkout), git, None);
         let opened = harness.wait_until(|workspace, cx| {
             let controller = workspace.shell().read(cx).workspace().read(cx);
             controller.has_session() && !controller.is_opening()
@@ -93,12 +94,25 @@ impl ViewHarness {
     /// The window with nothing to open: the welcome view, over the app's own built-in Git engine.
     pub fn open_welcome(cx: &mut TestAppContext) -> ViewHarness {
         let _ = super::minigit::root();
-        let mut harness = Self::build(cx, None, sgd_core::Git::native(Vec::new()));
+        let mut harness = Self::build(cx, None, sgd_core::Git::native(Vec::new()), None);
         harness.settle();
         harness
     }
 
-    fn build(cx: &mut TestAppContext, checkout: Option<&Path>, git: sgd_core::Git) -> ViewHarness {
+    /// As [`ViewHarness::open_welcome`], with `files` for the system's file dialogs.
+    pub fn open_welcome_with_files(cx: &mut TestAppContext, files: Rc<dyn FilePicker>) -> ViewHarness {
+        let _ = super::minigit::root();
+        let mut harness = Self::build(cx, None, sgd_core::Git::native(Vec::new()), Some(files));
+        harness.settle();
+        harness
+    }
+
+    fn build(
+        cx: &mut TestAppContext,
+        checkout: Option<&Path>,
+        git: sgd_core::Git,
+        files: Option<Rc<dyn FilePicker>>,
+    ) -> ViewHarness {
         let settings_folder = Sandbox::new("view-settings");
         let settings_path = settings_folder.path(&["settings.json"]);
         std::fs::write(&settings_path, r#"{"CheckForUpdates":false}"#).expect("write the test settings");
@@ -115,7 +129,10 @@ impl ViewHarness {
         let clock = ManualClock::new();
         let shell_git = git.clone();
         let shell = cx.update(|cx| {
-            let services = crate::platform::create_platform_services(ThemePreference::System, cx);
+            let mut services = crate::platform::create_platform_services(ThemePreference::System, cx);
+            if let Some(files) = files {
+                services.files = files;
+            }
             cx.set_global(crate::dialogs::DialogPlatform { files: services.files.clone() });
             let clock = clock.clone();
             cx.new(|cx| {

@@ -1242,12 +1242,15 @@ fn admin_folders(repo: &Repository) -> Vec<(PathBuf, String)> {
 
 /// The interrupted rename of the repository at `location`, if there is one. Call it while no write runs in this
 /// repository (a rename that is running has a live owner and is skipped, but the caller's own process is not asked).
-pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRename> {
-    let repo = Repository::open(&location.git_directory).ok()?;
+/// An error when one is there whose reflog, which says what was renamed, cannot be read.
+pub fn interrupted_rename(location: &RepositoryLocation) -> Result<Option<InterruptedRename>> {
+    let Ok(repo) = Repository::open(&location.git_directory) else { return Ok(None) };
+    let mut unreadable = None;
     let common = repo.commondir().to_path_buf();
     let names: Vec<String> = repo
         .references_glob("refs/heads/sgd-renaming-*")
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|reference| reference.name().ok().map(str::to_string))
         .collect();
@@ -1264,11 +1267,20 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRe
         }
         let Some(tip) = repo.find_reference(&temporary).ok().and_then(|r| r.target()) else { continue };
         let log = log_file(&common, &temporary);
-        let Ok(text) = std::fs::read_to_string(&log) else { continue };
-        let Some(message) = text.lines().last().and_then(|line| line.split_once('\t')).map(|(_, m)| m.to_string())
-        else {
-            continue;
+        let text = match std::fs::read(&log) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let error =
+                    format!("fatal: an interrupted rename left {temporary}, and its reflog cannot be read: {e}");
+                unreadable.get_or_insert(git_error(error, 128));
+                continue;
+            }
         };
+        // The committer's name before the tab is bytes; the message names two branches, so it must be text.
+        let last = text.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
+        let Some(tab) = last.iter().position(|byte| *byte == b'\t') else { continue };
+        let Ok(message) = std::str::from_utf8(&last[tab + 1..]) else { continue };
         let Some((old, new)) =
             message.strip_prefix("Branch: renamed refs/heads/").and_then(|rest| rest.split_once(" to refs/heads/"))
         else {
@@ -1290,7 +1302,7 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRe
         if common.join("config.lock").exists() && older(&common.join("config.lock")) {
             stale_locks.push("config.lock".to_string());
         }
-        return Some(InterruptedRename {
+        return Ok(Some(InterruptedRename {
             old: old.to_string(),
             new: new.to_string(),
             tip: tip.to_string(),
@@ -1298,9 +1310,9 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRe
             old_is_gone: !exists(&repo, old),
             new_exists: exists(&repo, new),
             stale_locks,
-        });
+        }));
     }
-    None
+    unreadable.map_or(Ok(None), Err)
 }
 
 /// Finishes an interrupted rename: the new name (with the old name's reflog), the branch's settings, every HEAD that
@@ -1315,7 +1327,7 @@ pub fn finish_interrupted_rename(
     const OP: &str = "finish a branch rename";
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
-    let current = interrupted_rename(location)
+    let current = interrupted_rename(location)?
         .filter(|c| c.temporary == found.temporary)
         .ok_or_else(|| git_error("fatal: the rename is no longer interrupted; nothing was changed", 128))?;
     let common = repo.commondir().to_path_buf();

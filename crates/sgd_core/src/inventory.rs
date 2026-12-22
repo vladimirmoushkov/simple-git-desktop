@@ -259,10 +259,10 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                 prune_reason: None,
                 removal_pending: false,
             },
-            head_ref: read_head_ref(&common.join("HEAD")),
+            head_ref: read_head_ref(&common),
         });
     } else {
-        let main = head(repo, &common.join("HEAD"))?;
+        let main = head(repo, &common)?;
         items.push(NativeWorktree {
             worktree: Worktree {
                 path: full_path(&main_path),
@@ -300,7 +300,7 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                 continue;
             }
             let path = recorded.strip_suffix("/.git").unwrap_or(recorded);
-            let state = head(repo, &entry.join("HEAD"))?;
+            let state = head(repo, &entry)?;
             let lock_file = entry.join("locked");
             let locked = lock_file.is_file();
             let mut lock_reason = None;
@@ -352,8 +352,8 @@ struct HeadState {
 }
 
 /// C#: `Head`.
-fn head(repo: &Repository, head_file: &Path) -> Option<HeadState> {
-    let text = std::fs::read_to_string(head_file).ok()?;
+fn head(repo: &Repository, git_dir: &Path) -> Option<HeadState> {
+    let text = crate::ref_store::head_text(git_dir).ok()?;
     let text = text.trim_end_matches(['\n', '\r']);
     if let Some(target) = text.strip_prefix("ref: ") {
         if !target.starts_with("refs/heads/") {
@@ -374,8 +374,8 @@ fn head(repo: &Repository, head_file: &Path) -> Option<HeadState> {
         .then(|| HeadState { id: text.to_string(), reference: None })
 }
 
-fn read_head_ref(head_file: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(head_file).ok()?;
+fn read_head_ref(git_dir: &Path) -> Option<String> {
+    let text = crate::ref_store::head_text(git_dir).ok()?;
     text.trim_end_matches(['\n', '\r']).strip_prefix("ref: ").map(str::to_string)
 }
 

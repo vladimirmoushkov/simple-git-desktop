@@ -1291,7 +1291,7 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Option<InterruptedRe
         };
         let mut stale_locks = Vec::new();
         for (admin, prefix) in admin_folders(&repo) {
-            let head = std::fs::read_to_string(admin.join("HEAD")).unwrap_or_default();
+            let head = crate::ref_store::head_text(&admin).unwrap_or_default();
             let lock = admin.join("HEAD.lock");
             if head.trim() == format!("ref: refs/heads/{old}") && lock.exists() && older(&lock) {
                 stale_locks.push(format!("{prefix}HEAD.lock"));
@@ -1362,7 +1362,7 @@ pub fn finish_interrupted_rename(
         config_text::edit_config(&common, OP, |text| config_text::rename_branch_sections(text, old, new))?;
         let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
         for (admin, _) in admin_folders(&repo) {
-            let head = std::fs::read_to_string(admin.join("HEAD")).unwrap_or_default();
+            let head = crate::ref_store::head_text(&admin).unwrap_or_default();
             if head.trim() != format!("ref: refs/heads/{old}") {
                 continue;
             }

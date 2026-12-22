@@ -480,7 +480,7 @@ pub(crate) fn read_submodule_head(git_directory: &Path) -> (Option<String>, Opti
 
 /// `None` on an I/O error (C#: the `catch` of `ReadSubmoduleHead`).
 fn read_head(git_directory: &Path) -> Option<(Option<String>, Option<String>)> {
-    let head = String::from_utf8_lossy(&std::fs::read(git_directory.join("HEAD")).ok()?).trim().to_string();
+    let head = String::from_utf8_lossy(&crate::ref_store::head_bytes(git_directory).ok()?).trim().to_string();
     if is_object_id(&head) {
         return Some((Some(head.to_lowercase()), None));
     }

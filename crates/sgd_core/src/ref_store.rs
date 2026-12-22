@@ -13,6 +13,18 @@ pub(crate) use logs::{StagedLog, remove_log};
 use crate::native_write::{failpoint, fatal, identity, index_txn, lock_error, lock_file};
 use git2::{Repository, Signature};
 use identity::Ident;
+use std::path::Path;
+
+/// What HEAD holds in the Git folder `git_dir`: a worktree's own folder, the common one for the main worktree, or a
+/// submodule's. As Git writes its file: `ref: <name>`, or an id, and a line break.
+pub(crate) fn head_text(git_dir: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(git_dir.join("HEAD"))
+}
+
+/// [`head_text`] as bytes, for the readers that go on when it is not UTF-8.
+pub(crate) fn head_bytes(git_dir: &Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(git_dir.join("HEAD"))
+}
 
 /// One ref update with the reflog identity given directly (libgit2 would take `user.name` and `user.email`, or
 /// "unknown", which is not what Git does when `committer.*` or the environment name someone else). The ref is locked

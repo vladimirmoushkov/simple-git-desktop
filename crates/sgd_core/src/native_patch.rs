@@ -1326,7 +1326,7 @@ pub(crate) fn try_blob_side(
     } else {
         // HEAD belongs to this worktree; the handle is on the common directory, so name what HEAD points at.
         let target = if revision == "HEAD" {
-            let head = std::fs::read_to_string(location.git_directory.join("HEAD")).ok()?;
+            let head = crate::ref_store::head_text(&location.git_directory).ok()?;
             head.trim().strip_prefix("ref: ").unwrap_or(head.trim()).to_string()
         } else {
             revision.to_string()

@@ -317,7 +317,7 @@ fn entries_hash(index: &git2::Index) -> Option<Oid> {
 /// The marker of a registration whose folder is gone (a removal that stopped after the folder was deleted): the
 /// registration's own name, HEAD and index must still be what the marker says. The folder's name is not compared.
 fn marker_matches_missing_folder(ctx: &crate::native_worktrees::Context, admin: &Path) -> bool {
-    let head = match std::fs::read_to_string(admin.join("HEAD")) {
+    let head = match crate::ref_store::head_text(admin) {
         Ok(head) => match head.trim().strip_prefix("ref: ") {
             Some(reference) => match ctx.repo.find_reference(reference).ok().and_then(|r| r.target()) {
                 Some(id) => id.to_string(),

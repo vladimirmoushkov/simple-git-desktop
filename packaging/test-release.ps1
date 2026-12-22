@@ -439,6 +439,10 @@ try {
     Set-SuiteRecord $hit $hit.Head; Set-BenchRecord $hit $hit.Head
     Write-Text (Join-Path $hit.Release 'notes.md') "Fixed one thing.`n"
     $null = Expect $hit 'after removing it, -Restart goes through' 0 'sweep-commits: done' (With @{ Restart = $true; Through = 'sweep-commits' })
+    # what an earlier -Restart of the same second set aside keeps its name (made here for the next two minutes)
+    $now = Get-Date
+    foreach ($second in 0..120) { Write-Text (Join-Path $hit.Release "state.json.$($now.AddSeconds($second).ToString('yyyyMMdd-HHmmss'))") "earlier`n" }
+    $null = Expect $hit 'a -Restart whose set-aside name is taken takes another' 0 'sweep-commits: done' (With @{ Restart = $true; Through = 'sweep-commits' })
 
     # push: the remote moved
     $moved = Join-Path $fx.Folder 'other'

@@ -821,7 +821,8 @@ $stages = @(
            if ((Get-RemoteCommit "refs/tags/$tag") -ne $script:state.commit) { Fail "the tag $tag is not at the released commit" }
            $release = Get-Release
            if ($release) {
-               # a pre-release with exactly these files is adopted; a full one only after this run's own smoke stage
+               # A pre-release with exactly these files is adopted. A full release is refused: this run makes one only in its
+               # latest stage, which comes after this one, so one that is there now is somebody else's.
                if (-not $release.IsPrerelease -and -not (Test-Done 'smoke')) { Fail "a full release of $tag exists that this run did not make" 'A person looks at it on GitHub. The script never edits or deletes a release.' }
            } else {
                $arguments = @{ Tag = $tag; NotesFile = $notesPath; OutputDirectory = $assets; RunId = (Get-Evidence 'packages' 'run'); GhPath = $GhPath; Reuse = $true; Create = $true }
@@ -952,7 +953,9 @@ try {
         $outward = @('push', 'tag', 'prerelease', 'latest', 'install' | Where-Object { Test-Done $_ })
         if ($outward) { Fail "-Restart is refused: $($outward -join ', ') already happened" 'A new version is needed.' }
         if (-not $Run) { Fail '-Restart needs -Run' }
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        $stamp = $first = Get-Date -Format 'yyyyMMdd-HHmmss'
+        # a second -Restart within the same second: the earlier one keeps its name
+        for ($i = 2; (Test-Path -LiteralPath "$statePath.$stamp") -or (Test-Path -LiteralPath "$assets.$stamp"); $i++) { $stamp = "$first-$i" }
         foreach ($path in $statePath, $assets) { if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination "$path.$stamp" } }
         Read-State
     }

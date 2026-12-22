@@ -96,6 +96,18 @@ fn t4_lost_events_and_a_flood_end_in_a_full_scan_with_gits_answer() {
     );
 }
 
+/// A journal path libgit2 cannot take (a NUL in it) is never left out of the answer: the status is read in full.
+#[test]
+fn a_journal_path_libgit2_cannot_take_ends_in_a_full_scan() {
+    let sb = Sandbox::new("unusable_path");
+    let dir = recipe(&sb, "unusable");
+    let mut twins = Twins::open(&dir);
+    write(&dir, "d.txt", "delta, changed\n");
+    write(&dir, "dir/b.txt", "bravo, changed\n");
+    assert_eq!(twins.read(Some(vec!["d.txt".into(), "dir/b.txt\0".into()]), "a path with a NUL"), "native");
+    assert_eq!(twins.read(Some(vec!["d.txt".into()]), "the next one"), "incremental");
+}
+
 /// T5: Git 2.56.1 switches branches between two statuses. Ours equals Git's after it, with the journal holding the
 /// paths the switch wrote (as the watch reports them) and with a journal that holds none of them: the index and HEAD
 /// changed, so the paths alone are not trusted. Every other pair of switches throws an edit away

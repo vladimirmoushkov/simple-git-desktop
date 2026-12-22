@@ -1320,7 +1320,7 @@ fn collect_changes(
         })
     };
     let statuses = match statuses {
-        Some(statuses) => Some(statuses.or_decline("libgit2 could not read the status")?),
+        Some(statuses) => Some(statuses.map_err(|error| unread_status(repo, &error))?),
         None => None,
     };
     let Some(mut walked) = walked? else { return Ok(None) };
@@ -2984,6 +2984,40 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
         entries.insert(key);
     }
     Ok(entries.len())
+}
+
+/// Why libgit2 gave no status. Its words are not shown: they can quote a value of the file it could not parse, and an
+/// address there may hold a password.
+fn unread_status(repo: &Repository, error: &git2::Error) -> Decline {
+    let modules = repo.workdir().map(|top| top.join(".gitmodules")).filter(|file| file.is_file());
+    match modules.and_then(|file| Some((git2::Config::open(&file).err()?, file))) {
+        Some((mistake, file)) => {
+            let line = line_of_mistake(mistake.message(), &std::fs::read(file).unwrap_or_default());
+            let place = line.map(|line| format!(", line {line}")).unwrap_or_default();
+            Decline::new(format!("the file .gitmodules has a mistake in it{place}"))
+        }
+        None => Decline::new(format!("libgit2 could not read the status ({:?}, {:?})", error.class(), error.code())),
+    }
+}
+
+/// The line libgit2 stopped at. It says `(in <file>:<line>`, but not for a `\` that starts no escape.
+fn line_of_mistake(said: &str, text: &[u8]) -> Option<usize> {
+    if said.starts_with("failed to parse config file: ") {
+        let (_, end) = said.rsplit_once(':')?;
+        return end.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
+    }
+    let has_no_escape = |line: &[u8]| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let mut bytes = line.iter();
+        while let Some(byte) = bytes.next() {
+            if *byte == b'\\' && bytes.next().is_some_and(|next| !b"ntb\"\\".contains(next)) {
+                return true;
+            }
+        }
+        false
+    };
+    let comment = |line: &[u8]| matches!(line.trim_ascii_start().first(), Some(b'#' | b';'));
+    text.split(|byte| *byte == b'\n').position(|line| !comment(line) && has_no_escape(line)).map(|index| index + 1)
 }
 
 #[cfg(test)]

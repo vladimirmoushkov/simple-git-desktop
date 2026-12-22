@@ -371,3 +371,15 @@ fn f6_reaches_a_submodules_detail_on_its_primary_action(cx: &mut TestAppContext)
     view.press("f6");
     assert!(view.cx.update(|window, cx| workspace.read(cx).focus_in(FocusPlace::Title, window, cx)));
 }
+
+#[sgd_selfcheck_macros::view_test]
+fn the_detail_body_shows_a_ring_when_tab_reaches_it(cx: &mut TestAppContext) {
+    let (_fixture, mut view, list) = open(cx, "sm_body_ring");
+    open_list(&mut view, &list);
+    assert_eq!(view.bounds("submodule-body-ring"), None);
+    let seen = (0..8).any(|_| {
+        view.press("tab");
+        view.bounds("submodule-body-ring").is_some()
+    });
+    assert!(seen, "Tab reached the body without a ring");
+}

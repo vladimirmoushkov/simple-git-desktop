@@ -1,6 +1,8 @@
-//! Git's index file, read-only (port of `GitIndexFile.cs` and `IndexCache.cs`): versions 2, 3 and 4, SHA-1.
+//! Git's index file, read-only (port of `GitIndexFile.cs` and `IndexCache.cs`): versions 2, 3 and 4, with
+//! the ids of either object format.
 //! It never writes and never takes the index lock.
 
+use crate::object_id::{Format, IdHead, IdTail};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,10 @@ use std::time::SystemTime;
 pub(crate) struct IndexEntry {
     pub path: String,
     pub mode: u32,
-    pub id: [u8; 20],
+    /// The entry's id, whole for SHA-1; `IndexFile::oid` gives it for either format.
+    id: IdHead,
+    /// Where the rest of a SHA-256 id is in `IndexFile::id_tails`.
+    tail: u32,
     pub stage: u8,
     pub assume_valid: bool,
     pub skip_worktree: bool,
@@ -23,6 +28,10 @@ pub(crate) struct IndexEntry {
     /// modification times, the size (modulo 2^32), and the numbers Git also compares on Unix.
     pub stat: StatData,
 }
+
+/// An index can have a million entries: a field more must not go unnoticed.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<IndexEntry>() == 88);
 
 /// The stat fields of an index entry, as Git keeps them (seconds only: Git's default compares no nanoseconds).
 #[derive(Clone, Copy, Default)]
@@ -46,8 +55,11 @@ impl IndexEntry {
 pub(crate) struct IndexFile {
     #[allow(dead_code)]
     pub version: u32,
+    ids: Format,
     /// Sorted by path bytes, then stage.
     pub entries: Vec<IndexEntry>,
+    /// The part of each id that has no room in its entry; empty for SHA-1.
+    id_tails: Vec<IdTail>,
     /// Four-letter signatures of the extensions after the entries (TREE, link, sdir, UNTR ...).
     pub extensions: Vec<String>,
     /// The seconds of the index file's own modification time when it was read (0 when unknown): an entry whose file
@@ -58,8 +70,8 @@ pub(crate) struct IndexFile {
 /// A sparse index keeps a folder outside the sparse checkout as one entry (mode 040000, a path ending in `/`, the id
 /// of the folder's tree). Git expands such an entry into its files (marked skip-worktree) before it answers about a
 /// path inside it; this does the same, in memory, for the folders that contain one of `paths`, and leaves the other
-/// folders collapsed. Returns `index` itself when nothing needs expanding. None: a tree could not be read, or the
-/// repository's ids are not 20 bytes long (the entries hold SHA-1 ids).
+/// folders collapsed. Returns `index` itself when nothing needs expanding. None: a tree could not be read, or its
+/// ids are not of the index's format.
 pub(crate) fn expand_sparse_dirs(
     repo: &git2::Repository,
     index: &Arc<IndexFile>,
@@ -75,33 +87,31 @@ pub(crate) fn expand_sparse_dirs(
         return Some(index.clone());
     }
     let mut entries = Vec::with_capacity(index.entries.len());
+    let mut id_tails = index.id_tails.clone();
     for entry in &index.entries {
         if !inside(entry) {
             entries.push(entry.clone());
             continue;
         }
-        let tree = repo.find_tree(git2::Oid::from_bytes(&entry.id).ok()?).ok()?;
+        let tree = repo.find_tree(index.oid(entry).ok()?).ok()?;
         let mut failed = false;
         tree.walk(git2::TreeWalkMode::PreOrder, |root, item| {
             if item.kind() == Some(git2::ObjectType::Tree) {
                 return git2::TreeWalkResult::Ok;
             }
-            let bytes = item.id();
-            let bytes = bytes.as_bytes();
-            if bytes.len() != 20 {
+            let Some((id, tail)) = index.ids.split(item.id().as_bytes()) else {
                 failed = true;
                 return git2::TreeWalkResult::Abort;
-            }
+            };
             let mut name = entry.path.as_bytes().to_vec();
             name.extend_from_slice(root.as_bytes());
             name.extend_from_slice(item.name_bytes());
-            let mut raw = [0u8; 20];
-            raw.copy_from_slice(bytes);
             entries.push(IndexEntry {
                 invalid_text: std::str::from_utf8(&name).is_err(),
                 path: String::from_utf8_lossy(&name).into_owned(),
                 mode: item.filemode() as u32,
-                id: raw,
+                id,
+                tail: keep_tail(&mut id_tails, tail),
                 stage: 0,
                 assume_valid: false,
                 skip_worktree: true,
@@ -117,13 +127,32 @@ pub(crate) fn expand_sparse_dirs(
     }
     Some(Arc::new(IndexFile {
         version: index.version,
+        ids: index.ids,
         entries,
+        id_tails,
         extensions: index.extensions.clone(),
         timestamp: index.timestamp,
     }))
 }
 
+/// Puts the rest of an id into the file's table and says where it is (0, which nobody reads, for SHA-1).
+fn keep_tail(tails: &mut Vec<IdTail>, tail: Option<IdTail>) -> u32 {
+    let Some(tail) = tail else { return 0 };
+    tails.push(tail);
+    (tails.len() - 1) as u32
+}
+
 impl IndexFile {
+    /// The index of a repository where nothing was staged yet: there is no file.
+    pub fn empty(ids: Format) -> IndexFile {
+        IndexFile { version: 2, ids, entries: Vec::new(), id_tails: Vec::new(), extensions: Vec::new(), timestamp: 0 }
+    }
+
+    /// The object id of an entry of this file.
+    pub fn oid(&self, entry: &IndexEntry) -> Result<git2::Oid, git2::Error> {
+        self.ids.join(&entry.id, self.id_tails.get(entry.tail as usize))
+    }
+
     /// Binary search for the stage-0 entry of `path` (entries are sorted by path bytes, then stage).
     pub fn find(&self, path: &str) -> Option<&IndexEntry> {
         let target = path.as_bytes();
@@ -185,8 +214,8 @@ fn read_offset_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
     }
 }
 
-/// Reads every entry. None for unknown formats or a torn read (C#: `GitIndexFile.Read`).
-pub(crate) fn read_index(path: &Path) -> Option<IndexFile> {
+/// Reads every entry of an index whose repository has ids of the format (the file does not say it). None for unknown formats or a torn read (C#: `GitIndexFile.Read`).
+pub(crate) fn read_index(path: &Path, ids: Format) -> Option<IndexFile> {
     let before = std::fs::metadata(path).ok()?;
     let data = std::fs::read(path).ok()?;
     let after = std::fs::metadata(path).ok()?;
@@ -196,7 +225,10 @@ pub(crate) fn read_index(path: &Path) -> Option<IndexFile> {
     {
         return None;
     }
-    let mut index = parse(&data)?;
+    let mut index = match ids {
+        Format::Sha1 => parse::<{ Format::Sha1.raw_len() }>(&data, ids),
+        Format::Sha256 => parse::<{ Format::Sha256.raw_len() }>(&data, ids),
+    }?;
     index.timestamp = before
         .modified()
         .ok()
@@ -205,8 +237,8 @@ pub(crate) fn read_index(path: &Path) -> Option<IndexFile> {
     Some(index)
 }
 
-fn parse(data: &[u8]) -> Option<IndexFile> {
-    const ID: usize = 20;
+/// `ID` is the format's raw length, decided once for the whole file and not for each entry.
+fn parse<const ID: usize>(data: &[u8], ids: Format) -> Option<IndexFile> {
     if data.len() < 12 + ID || &data[..4] != b"DIRC" {
         return None;
     }
@@ -217,6 +249,7 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
     }
     let end = data.len() - ID;
     let mut entries = Vec::with_capacity(count.min(1 << 22));
+    let mut id_tails = Vec::with_capacity(if ID > size_of::<IdHead>() { count.min(1 << 22) } else { 0 });
     let mut offset = 12usize;
     let mut previous: Vec<u8> = Vec::new();
     for _ in 0..count {
@@ -235,8 +268,8 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
             gid: word(offset + 32),
             size: word(offset + 36),
         };
-        let mut id = [0u8; ID];
-        id.copy_from_slice(&data[offset + 40..offset + 40 + ID]);
+        let (id, rest) = data[offset + 40..offset + 40 + ID].split_first_chunk()?;
+        let tail = if ID > size_of::<IdHead>() { keep_tail(&mut id_tails, rest.try_into().ok()) } else { 0 };
         offset += 40 + ID;
         let flags = u16::from_be_bytes(data[offset..offset + 2].try_into().ok()?);
         offset += 2;
@@ -277,7 +310,8 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
         entries.push(IndexEntry {
             path: name,
             mode,
-            id,
+            id: *id,
+            tail,
             stage: ((flags >> 12) & 3) as u8,
             assume_valid: flags & 0x8000 != 0,
             skip_worktree: extended & 0x4000 != 0,
@@ -296,7 +330,7 @@ fn parse(data: &[u8]) -> Option<IndexFile> {
         }
         offset += 8 + size;
     }
-    (offset == end).then_some(IndexFile { version, entries, extensions, timestamp: 0 })
+    (offset == end).then_some(IndexFile { version, ids, entries, id_tails, extensions, timestamp: 0 })
 }
 
 type Stamp = (u64, SystemTime);
@@ -308,14 +342,15 @@ pub(crate) struct IndexCache {
 }
 
 impl IndexCache {
-    pub fn read(&self, path: &Path) -> Option<Arc<IndexFile>> {
+    pub fn read(&self, path: &Path, ids: Format) -> Option<Arc<IndexFile>> {
         let stamp = index_stamp(path)?;
         if let Some((cached, index)) = self.entries.lock().unwrap().get(path)
             && *cached == stamp
+            && index.ids == ids
         {
             return Some(index.clone());
         }
-        let index = Arc::new(read_index(path)?);
+        let index = Arc::new(read_index(path, ids)?);
         // The stamp must not have moved while parsing (read_index checks the file too).
         if index_stamp(path)? != stamp {
             return None;

@@ -183,7 +183,11 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
         return Err(unsupported_error("open this repository", decline.reason().to_string()));
     }
     match crate::other_repository::unread_format(&repository) {
-        Ok(None) => {}
+        Ok(None) => {
+            if let Ok(format) = crate::object_id::Format::of(&repository) {
+                git.remember_format(&git_directory, format);
+            }
+        }
         Ok(Some(format)) => {
             return Err(unsupported_error("open this repository", format!("the repository {}", format.reason())));
         }

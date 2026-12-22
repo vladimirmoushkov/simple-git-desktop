@@ -225,7 +225,7 @@ pub(super) fn index_blob_has_cr(index: &IndexFile, repo: &Repository, path: &str
     if entry.mode & 0o170000 != 0o100000 {
         return Some(false);
     }
-    let blob = super::blob_within(repo, Oid::from_bytes(&entry.id).ok()?, limit)?;
+    let blob = super::blob_within(repo, index.oid(entry).ok()?, limit)?;
     let content = blob.content();
     if !content.contains(&b'\r') {
         return Some(false);

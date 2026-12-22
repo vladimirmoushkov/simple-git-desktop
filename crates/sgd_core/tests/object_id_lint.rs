@@ -8,11 +8,9 @@ use std::path::{Path, PathBuf};
 
 /// Files whose places are not moved behind `Format` yet. A file without any is taken off the list, or the test fails.
 const NOT_MOVED_YET: &[&str] = &[
-    "index.rs",
     "inventory.rs",
     "native.rs",
     "native_conflict_side.rs",
-    "native_convert.rs",
     "native_patch.rs",
     "native_picks.rs",
     "native_stash.rs",

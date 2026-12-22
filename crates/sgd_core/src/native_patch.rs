@@ -389,14 +389,13 @@ fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64, gitl
         if !gitlinks {
             return unsupported(format!("{path} is a submodule"));
         }
-        let id =
-            Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+        let id = index.oid(entry).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
         return Ok(Some(gitlink_side(id)));
     }
     if !is_file_mode(entry.mode) {
         return unsupported(format!("{path} has a mode other than a file or a link"));
     }
-    let id = Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+    let id = index.oid(entry).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
     let (bytes, size) = blob_for(repo, id, limit, path)?;
     Ok(Some(Side { mode: entry.mode, id, bytes, size }))
 }
@@ -647,8 +646,7 @@ impl attributes::IndexBlobs for IndexAccess<'_> {
         if entry.mode & 0o170000 != 0o100000 {
             return Ok(attributes::IndexBlob::Other);
         }
-        let id =
-            Oid::from_bytes(&entry.id).map_err(|_| Decline::new(format!("the index holds a bad id for {path}")))?;
+        let id = self.index.oid(entry).map_err(|_| Decline::new(format!("the index holds a bad id for {path}")))?;
         let blob = blob_within(self.repo, id, SMALL_WORKING_FILE_LIMIT)
             .ok_or_else(|| Decline::new(format!("the index's {path} could not be read or is large")))?;
         Ok(attributes::IndexBlob::Regular(blob.content().to_vec()))
@@ -778,13 +776,12 @@ fn prepare<'a>(
     let file = request_file(request).or_stop("the file's name is not a path inside the checkout")?;
     let index_path = location.git_directory.join("index");
     let index_before = index_stamp(&index_path);
+    let ids = git.format_at(&location.git_directory).or_stop("the format of the object ids could not be read")?;
     // A repository that never staged anything has no index file: that is an empty index, not an unknown one.
     let index = match std::fs::metadata(&index_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::sync::Arc::new(IndexFile { version: 2, entries: Vec::new(), extensions: Vec::new(), timestamp: 0 })
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::sync::Arc::new(IndexFile::empty(ids)),
         Err(error) => return Err(io_stop(&index_path, &error)),
-        Ok(_) => match git.engine().indexes.read(&index_path) {
+        Ok(_) => match git.engine().indexes.read(&index_path, ids) {
             Some(index) => index,
             // A changed stamp: another program was writing it. Otherwise it is in a form that is not read.
             None if index_stamp(&index_path) != index_before => {
@@ -823,7 +820,6 @@ fn prepare<'a>(
     if let Some(problem) = plain_config_problem(&config) {
         return unsupported(problem);
     }
-    let ids = Format::of(repo).map_err(|error| Stop::Unsupported(error.message().to_string()))?;
     let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory, ids);
     let mut abbreviation = abbreviation?;
     if let Some(length) = abbrev_setting(&config)? {
@@ -1288,7 +1284,10 @@ pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, req
         if !can_read_commit_objects(lease.repository(), location) {
             return Some("the repository is shallow or uses grafts or replacement refs".to_string());
         }
-        let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
+        let index = git
+            .engine()
+            .indexes
+            .read(&location.git_directory.join("index"), git.format_at(&location.git_directory)?)?;
         if index.has_extension("link") {
             return Some("the repository uses a split index".to_string());
         }
@@ -1317,13 +1316,16 @@ pub(crate) fn try_blob_side(
         return None;
     }
     let oid = if revision.is_empty() {
-        let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
+        let index = git
+            .engine()
+            .indexes
+            .read(&location.git_directory.join("index"), git.format_at(&location.git_directory)?)?;
         if index.has_extension("link") {
             return None;
         }
         let index = crate::index::expand_sparse_dirs(repo, &index, &[path])?;
         match index.find(path) {
-            Some(entry) => Oid::from_bytes(&entry.id).ok()?,
+            Some(entry) => index.oid(entry).ok()?,
             None => return Some(None),
         }
     } else {

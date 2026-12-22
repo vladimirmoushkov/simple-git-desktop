@@ -28,10 +28,6 @@ pub(crate) type Gitlink = (String, String);
 /// The last indexes' gitlinks, by index path, length and write time (no parsed index is kept). C#: `_gitlinks`.
 pub(crate) type GitlinkCache = Mutex<HashMap<PathBuf, (u64, SystemTime, Arc<Vec<Gitlink>>)>>;
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// C#: `File.ReadAllText(..).Trim()` of a small text file; `None` on any I/O error.
 pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
@@ -90,18 +86,17 @@ impl Git {
         {
             return Some(links.clone());
         }
-        let index = read_index(index_path)?;
+        let index = read_index(index_path, self.format_at(index_path.parent()?)?)?;
         if index.has_extension("link") {
             return None;
         }
-        let links: Arc<Vec<Gitlink>> = Arc::new(
-            index
-                .entries
-                .iter()
-                .filter(|entry| entry.mode == GITLINK_MODE && entry.stage == 0 && !entry.skip_worktree)
-                .map(|entry| (entry.path.clone(), hex(&entry.id)))
-                .collect(),
-        );
+        let links: Option<Vec<Gitlink>> = index
+            .entries
+            .iter()
+            .filter(|entry| entry.mode == GITLINK_MODE && entry.stage == 0 && !entry.skip_worktree)
+            .map(|entry| Some((entry.path.clone(), index.oid(entry).ok()?.to_string())))
+            .collect();
+        let links = Arc::new(links?);
         // Cached only when the file did not move while it was read.
         if index_stamp(index_path) == Some(stamp) {
             let mut cache = self.inner.state.gitlinks.lock().unwrap();

@@ -89,6 +89,38 @@ impl Format {
         Oid::from_bytes(bytes)
     }
 
+    /// The two parts an index entry's id is kept in ([`IdHead`]). None: not [`Format::raw_len`] bytes.
+    pub fn split(self, raw: &[u8]) -> Option<(IdHead, Option<IdTail>)> {
+        let (head, tail) = raw.split_first_chunk().filter(|_| raw.len() == self.raw_len())?;
+        Some((*head, tail.try_into().ok()))
+    }
+
+    /// The id whose parts [`Format::split`] gave.
+    pub fn join(self, head: &IdHead, tail: Option<&IdTail>) -> Result<Oid, git2::Error> {
+        match (self, tail) {
+            (Format::Sha1, _) => self.from_raw(head),
+            (Format::Sha256, Some(tail)) => self.from_raw(&[head.as_slice(), tail.as_slice()].concat()),
+            (Format::Sha256, None) => Err(git2::Error::from_str("an object id lacks its last bytes")),
+        }
+    }
+
+    /// The format of the repository with this Git folder, without opening it: `extensions.objectFormat` in the `config`
+    /// of its common folder, the only file Git takes an extension from.
+    pub fn of_git_directory(git_directory: &Path) -> Result<Format, git2::Error> {
+        let common = match std::fs::read_to_string(git_directory.join("commondir")) {
+            Ok(text) => git_directory.join(text.trim_end_matches(['\n', '\r'])),
+            Err(_) => git_directory.to_path_buf(),
+        };
+        let value = git2::Config::open(&common.join("config")).and_then(|c| c.get_string("extensions.objectformat"));
+        match value.as_deref() {
+            Ok("sha1") => Ok(Format::Sha1),
+            Ok("sha256") => Ok(Format::Sha256),
+            Ok(other) => Err(git2::Error::from_str(&format!("the object format '{other}' is not known"))),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(Format::Sha1),
+            Err(error) => Err(git2::Error::from_str(error.message())),
+        }
+    }
+
     /// "No object" in reflogs, hook input and diffs.
     pub const fn zero(self) -> Oid {
         match self {
@@ -158,6 +190,11 @@ pub(crate) fn zero_beside(id: Oid) -> Oid {
     Format::of_id(id).zero()
 }
 
+/// The part of an id that an index entry holds itself: all of a SHA-1 id. An index can have a million entries, so the
+/// rest of a SHA-256 id is in a table of the file ([`crate::index::IndexFile`]) that costs nothing for SHA-1.
+pub(crate) type IdHead = [u8; Format::Sha1.raw_len()];
+pub(crate) type IdTail = [u8; Format::Sha256.raw_len() - Format::Sha1.raw_len()];
+
 /// The longest raw id, for a buffer that is cut to the format's own length.
 pub(crate) const MAX_RAW_LEN: usize = Format::Sha256.raw_len();
 
@@ -211,6 +248,10 @@ mod tests {
             assert_eq!(Format::of_id(id), format);
             assert_eq!(zero_beside(id), format.zero());
             assert!(format.from_raw(&raw[1..]).is_err());
+            let (head, tail) = format.split(&raw).unwrap();
+            assert_eq!(tail.is_some(), format == Format::Sha256, "a SHA-1 id is whole in its entry");
+            assert_eq!(format.join(&head, tail.as_ref()).unwrap(), id);
+            assert!(format.split(&raw[1..]).is_none() && format.split(&[&raw[..], &[7]].concat()).is_none());
         }
         assert!(Format::Sha1.from_raw(&[7; 32]).is_err() && Format::Sha256.from_raw(&[7; 20]).is_err());
     }
@@ -248,6 +289,11 @@ mod tests {
             options.bare(true).object_format(format.to_git2());
             let repo = Repository::init_opts(top.join(format!("{format:?}")), &options).unwrap();
             assert_eq!(Format::of(&repo).unwrap(), format);
+            assert_eq!(Format::of_git_directory(repo.path()).unwrap(), format);
+            let linked = repo.path().join("worktrees").join("one");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::fs::write(linked.join("commondir"), "../..\n").unwrap();
+            assert_eq!(Format::of_git_directory(&linked).unwrap(), format, "a linked worktree has its repository's");
         }
         std::fs::remove_dir_all(&top).unwrap();
     }

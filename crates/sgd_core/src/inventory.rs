@@ -99,7 +99,6 @@ impl Git {
             || crate::native::unreadable_include(&config).is_some()
             || has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
-            || has_link_in_path(&location.common_directory)
         {
             return None;
         }
@@ -171,7 +170,6 @@ impl Git {
         if !same_path(repo.path(), &location.common_directory)
             || !core_worktree_allows_the_checkout(&config, location)
             || crate::native::unreadable_include(&config).is_some()
-            || has_link_in_path(&location.common_directory)
         {
             return None;
         }
@@ -232,7 +230,7 @@ struct NativeWorktree {
 /// ones with a readable gitdir file, sorted by path with core.ignorecase's rule; prunable when the recorded location
 /// no longer exists (unless locked). None for anything unusual. C#: `ReadWorktrees`.
 fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Config) -> Option<Vec<NativeWorktree>> {
-    let common = PathBuf::from(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/']));
+    let common = real_path(Path::new(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/'])));
     let bare = config.get_bool("core.bare").ok() == Some(true);
     if bare != repo.is_bare() {
         return None;
@@ -385,15 +383,8 @@ fn has_entries(directory: &Path) -> bool {
     std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// Git reports real paths (symbolic links resolved); paths through links are left to Git.
-fn has_link_in_path(path: &Path) -> bool {
-    let full = full_path(path);
-    let mut current: Option<&Path> = Some(&full);
-    while let Some(directory) = current {
-        if directory.exists() && std::fs::symlink_metadata(directory).is_ok_and(|m| m.file_type().is_symlink()) {
-            return true;
-        }
-        current = directory.parent();
-    }
-    false
+/// The path as Git prints it for the main worktree (`git worktree list`): every link on the way resolved (a symbolic link, a
+/// junction). A path that cannot be resolved stays as it is.
+fn real_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).map(full_path).unwrap_or_else(|_| full_path(path))
 }

@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- A repository opened through a link (a junction or symbolic link in its path) shows its branches, worktrees and branch tips like any other, with the real paths Git prints, instead of stopping with "cannot be read yet".
 - History and the commit composer no longer stop with "cannot be read yet" when `log.showSignature` is on in the repository's Git settings.
 - A new submodule whose first checkout is refused because another program put a file in its folder no longer loses that file: the take-back removes only files the app wrote.
 - A merge that cannot make its commit (no name or email set, or a commit date the app cannot read) now changes nothing, as Git does: before, it left the merged files staged with no merge in progress. A cherry-pick with such a date is declined before it writes anything.

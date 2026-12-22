@@ -214,6 +214,14 @@ pub(crate) fn check_out_detached(
                 ),
             )
         };
+        // Git's checkout refreshes the index first, while the files and the attributes are still those of the old commit:
+        // see `native_write::refresh`.
+        let replaced = changes.iter().map(|change| change.path.as_str());
+        if let Err(error) = native_write::refresh::refresh_index(&mut txn, git, OP, replaced) {
+            let cause = error.message();
+            let text = format!("fatal: the index could not be compared with the files ({cause}); nothing was changed");
+            return Err(stop(&mut hooks, git_error(text, 128)));
+        }
         let applied = match worktree_writer::apply(token, &mut txn.index) {
             Ok(applied) => applied,
             Err(stopped) => {
@@ -225,6 +233,8 @@ pub(crate) fn check_out_detached(
                 return Err(stop(&mut hooks, error));
             }
         };
+        // the refresh left the paths of the move out; the write has just filled the entries of the files it made
+        txn.mark_fresh(applied.written.iter().cloned());
         if let Err(error) = txn.commit_if_changed() {
             return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
         }

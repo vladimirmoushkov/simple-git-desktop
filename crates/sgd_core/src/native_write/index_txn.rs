@@ -57,6 +57,14 @@ impl Settings {
     }
 }
 
+/// `core.trustctime`, and whether `core.checkstat` is not `minimal` (the change time, the owner and the inode count).
+pub(super) fn stat_settings(repo: &Repository) -> (bool, bool) {
+    let config = repo.config().ok();
+    let trust_ctime = config.as_ref().and_then(|c| c.get_bool("core.trustctime").ok()).unwrap_or(true);
+    let check_stat = config.as_ref().and_then(|c| c.get_string("core.checkstat").ok());
+    (trust_ctime, !check_stat.is_some_and(|value| value.eq_ignore_ascii_case("minimal")))
+}
+
 fn io_error(error: &std::io::Error) -> Error {
     Error::new(ErrorCode::GenericError, ErrorClass::Os, error.to_string())
 }
@@ -136,6 +144,11 @@ pub struct IndexTxn {
     /// Paths this transaction entered from the file it has just read and stat-ed (`stage`, `stage_stored`): Git marks
     /// such an entry up to date (`fill_stat_cache_info`), and its write never looks at it again.
     fresh: std::collections::HashSet<Vec<u8>>,
+    /// After a refresh (`refresh::refresh_index`): the paths it did not find clean. The write looks at no others.
+    unsure: Option<std::collections::HashSet<Vec<u8>>>,
+    /// Entries the refresh found clean by their content, whose file is so new that a later change can fall into the second
+    /// the entry names: what the file looked like then.
+    young: Vec<(Vec<u8>, git2::Oid, super::worktree_writer::Stat)>,
 }
 
 thread_local! {
@@ -274,6 +287,8 @@ impl IndexTxn {
             index_seconds,
             smudged: false,
             fresh: Default::default(),
+            unsure: None,
+            young: Vec::new(),
         })
     }
 
@@ -611,12 +626,20 @@ impl IndexTxn {
             {
                 continue;
             }
-            // Git marks an entry it has just filled from the file up to date, and its write skips it
+            // Git marks an entry it has just filled from the file, or that a refresh found clean, up to date, and its write
+            // skips it
+            if self.unsure.as_ref().is_some_and(|unsure| !unsure.contains(&entry.path)) {
+                continue;
+            }
             if self.fresh.contains(&entry.path) {
                 continue;
             }
             candidates.push(entry);
         }
+        // (a change time that the settings leave out must not pass for a change every status sees)
+        let (trust_ctime, check_stat) = stat_settings(&self.repo);
+        let counts =
+            Counts { change_time: trust_ctime && check_stat, executable: self.settings.filemode && !cfg!(windows) };
         warm_up(&workdir, &candidates);
         let mut smudge: Vec<IndexEntry> = Vec::new();
         for entry in candidates {
@@ -624,7 +647,7 @@ impl IndexTxn {
             // `ce_match_stat_basic` first: a file whose size or time is no longer the entry's is a change Git (and
             // every later status) sees at once, so its content is not read; the entry keeps its stat data. The file
             // is opened once for both, as Git opens it once.
-            let same = match read_racy_file(&workdir.join(&name), &entry) {
+            let same = match read_racy_file(&workdir.join(&name), &entry, counts) {
                 RacyRead::StatDiffers | RacyRead::Gone => continue,
                 RacyRead::Bytes(bytes) => blob_id(&self.repo, &self.index, &name, bytes, &entry) == Some(entry.id),
                 RacyRead::Unreadable => false,
@@ -650,6 +673,49 @@ impl IndexTxn {
         })
     }
 
+    /// The modification time (whole seconds) of the index file that was read.
+    pub(super) fn index_seconds(&self) -> Option<i64> {
+        self.index_seconds
+    }
+
+    /// Replaces entries that exist with the same ones holding other stat data (no object is looked up).
+    pub(super) fn replace_entries(&mut self, entries: Vec<IndexEntry>) -> Result<(), Error> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.without_repository(|index| entries.iter().try_for_each(|entry| index.add(entry)))
+    }
+
+    /// What a refresh leaves for the write of the index to look at (see the fields).
+    pub(super) fn refreshed(
+        &mut self,
+        unsure: std::collections::HashSet<Vec<u8>>,
+        young: Vec<(Vec<u8>, git2::Oid, super::worktree_writer::Stat)>,
+    ) {
+        self.unsure = Some(unsure);
+        self.young = young;
+    }
+
+    /// Size 0 for an entry the refresh found clean and whose file was changed since, when the entry would hide it.
+    fn smudge_young(&mut self) -> Result<(), Error> {
+        let Some(workdir) = self.repo.workdir().map(Path::to_path_buf) else { return Ok(()) };
+        let mut changed = Vec::new();
+        for (path, id, before) in std::mem::take(&mut self.young) {
+            let path = String::from_utf8_lossy(&path).into_owned();
+            let Some(mut now) = self.index.get_path(Path::new(&path), 0) else { continue };
+            // (the move may have given the path another entry)
+            let same_entry = now.id == id && now.file_size == before.size && now.mtime.seconds() == before.mtime.0;
+            if same_entry
+                && let Ok(meta) = std::fs::symlink_metadata(workdir.join(&path))
+                && super::worktree_writer::stat_of(&meta) != before
+            {
+                now.file_size = 0;
+                changed.push(now);
+            }
+        }
+        self.replace_entries(changed)
+    }
+
     /// Runs `edit` on the transaction's index while no repository owns it, then gives the repository its index back.
     /// (`Repository::set_index` takes the old index's owner away; an index with no owner does not look objects up and
     /// does not compare racily clean entries with their files when it is written.)
@@ -672,6 +738,7 @@ impl IndexTxn {
 
     /// [`IndexTxn::smudge_racy`] with the bytes of a file taken as they are, unless it was done already.
     fn smudge_racy_raw(&mut self) -> Result<(), Error> {
+        self.smudge_young()?;
         if self.smudged {
             return Ok(());
         }
@@ -772,13 +839,23 @@ enum RacyRead {
 /// A file bigger than this is not read to compare it: its entry is smudged.
 const COMPARE_LIMIT: u64 = 256 * 1024 * 1024;
 
-/// Whether `meta` is no longer what `entry` describes, as far as `ce_match_stat_basic` looks (with `trust_ctime`, the
-/// default): the kind, the size, and the whole seconds of the modification and of the creation (change) time. The
-/// inode and the device are left out, which only means that fewer entries are left alone.
-fn stat_differs(meta: &std::fs::Metadata, entry: &IndexEntry) -> bool {
+/// Which of a file's stat data count (`core.trustctime` with `core.checkstat`, `core.filemode`).
+#[derive(Clone, Copy)]
+struct Counts {
+    change_time: bool,
+    executable: bool,
+}
+
+/// Whether `meta` is no longer what `entry` describes, as far as `ce_match_stat_basic` looks: the kind, the size, the
+/// executable bit, and the whole seconds of the modification and of the creation (change) time, each where it counts. The
+/// inode and the owner are left out, which only means that fewer entries are left alone.
+fn stat_differs(meta: &std::fs::Metadata, entry: &IndexEntry, counts: Counts) -> bool {
     let link_entry = entry.mode & 0o170000 == 0o120000;
     let kind_differs = if link_entry { !(meta.file_type().is_symlink() || meta.is_file()) } else { !meta.is_file() };
     if kind_differs || entry.file_size != meta.len() as u32 {
+        return true;
+    }
+    if counts.executable && !link_entry && (entry.mode & 0o100 != 0) != file_is_executable(meta) {
         return true;
     }
     let seconds = |time: Option<std::time::SystemTime>| {
@@ -789,7 +866,7 @@ fn stat_differs(meta: &std::fs::Metadata, entry: &IndexEntry) -> bool {
     {
         return true;
     }
-    matches!(change_seconds(meta), Some(changed) if i64::from(entry.ctime.seconds()) != changed)
+    counts.change_time && matches!(change_seconds(meta), Some(changed) if i64::from(entry.ctime.seconds()) != changed)
 }
 
 /// The "ctime" Git records: the creation time on Windows, the inode change time elsewhere.
@@ -807,17 +884,17 @@ fn change_seconds(meta: &std::fs::Metadata) -> Option<i64> {
 /// Opens the file at `path` once, as itself (a link is not followed), and answers from that handle: the stat fields
 /// first, then, when they match, the content. A file that cannot be opened (held by another program, which only
 /// `lstat` can look at) is compared by its stat data alone, as Git does.
-fn read_racy_file(path: &Path, entry: &IndexEntry) -> RacyRead {
+fn read_racy_file(path: &Path, entry: &IndexEntry, counts: Counts) -> RacyRead {
     let link_entry = entry.mode & 0o170000 == 0o120000;
     let Some((file, meta)) = open_itself(path) else {
         // a folder cannot be opened as a file, a held file cannot be opened at all: the stat data tell
         return match std::fs::symlink_metadata(path) {
-            Ok(meta) if stat_differs(&meta, entry) => RacyRead::StatDiffers,
+            Ok(meta) if stat_differs(&meta, entry, counts) => RacyRead::StatDiffers,
             Ok(_) => RacyRead::Unreadable,
             Err(_) => RacyRead::Gone,
         };
     };
-    if stat_differs(&meta, entry) {
+    if stat_differs(&meta, entry, counts) {
         return RacyRead::StatDiffers;
     }
     if link_entry && meta.file_type().is_symlink() {
@@ -894,7 +971,7 @@ fn sharing_violation(_: &std::io::Error) -> bool {
     false
 }
 
-fn file_is_executable(stat: &std::fs::Metadata) -> bool {
+pub(super) fn file_is_executable(stat: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

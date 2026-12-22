@@ -42,6 +42,7 @@ pub mod merge_state;
 pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
+pub mod refresh;
 pub mod rewrite;
 pub mod staging;
 pub mod worktree_guard;
@@ -56,7 +57,7 @@ pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
 pub use init::{init, init_with_step};
-pub use integrate::merge_branch;
+pub use integrate::{merge_branch, merge_branch_with_notices};
 pub use path_removal::{Removal, remove_untracked, remove_untracked_in};
 pub use rewrite::{squash_commits, undo_commit};
 

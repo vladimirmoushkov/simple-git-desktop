@@ -134,7 +134,12 @@ pub(super) fn worked_tree(
                 if is_link(o) || is_link(t) || o.mode != t.mode {
                     return Err(refuse(format!("{name} is a link or changed its mode, and it conflicts")));
                 }
-                let entry = |m: &MergedEntry| computed.index.get_path(std::path::Path::new(&name), i32::from(m.stage));
+                // the name goes to the report and the state files as text
+                if std::str::from_utf8(&first.path).is_err() {
+                    return Err(refuse(format!("the conflict at {name} cannot be written")));
+                }
+                // the stage's path, mode and blob: what the conflict's rendering reads
+                let entry = |m: &MergedEntry| Some(stage_entry(m));
                 let (b, o_entry, t_entry) = (base.and_then(entry), entry(o), entry(t));
                 let rendered =
                     merge_state::render_conflict(repo, b.as_ref(), o_entry.as_ref(), t_entry.as_ref(), labels, style)?
@@ -177,6 +182,28 @@ pub(super) fn worked_tree(
 /// What a move did.
 pub(super) struct Landed {
     pub rewritten: bool,
+    /// The files that could not be handled and were left as they are, each in a sentence for the person.
+    pub notices: Vec<String>,
+}
+
+/// `error`, of an operation that stopped after its files were written, with the notices of the files left as they are
+/// at its end (Git prints its warnings on the same standard error).
+fn with_notices(error: anyhow::Error, notices: &[String]) -> anyhow::Error {
+    if notices.is_empty() {
+        return error;
+    }
+    let text = said_with(&error.to_string(), notices);
+    match error.downcast_ref::<crate::GitError>() {
+        Some(git) => git_error(text, git.exit_code),
+        // its kind stays readable below the text
+        None => error.context(text),
+    }
+}
+
+/// `text` with each notice on a line of its own after it.
+pub(super) fn said_with(text: &str, notices: &[String]) -> String {
+    let lines = std::iter::once(text).filter(|text| !text.is_empty()).chain(notices.iter().map(String::as_str));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Brings the working folder and the index from HEAD's tree to `worked`, the tree of what the merge leaves in the
@@ -278,12 +305,24 @@ pub(super) fn land_changes(
             });
         }
     };
-    match worktree_writer::apply_with_progress(
+    // The racily clean entries are compared with their files where Git compares them. A merge and a fast-forward refresh
+    // the index before they move files and take an entry found clean there, by the attributes the files were written
+    // with, as up to date from then on. A cherry-pick (and its abort) compares them when it writes the index, by the
+    // attributes that are there then: a file whose line ends no rule explains any more shows as changed, in Git too.
+    let compared_first = operation == "merge";
+    if compared_first && let Err(error) = super::staging::smudge_racy_entries(&mut txn, git, operation) {
+        let cause = error.message();
+        return Err(git_error(
+            format!("fatal: the index could not be compared with the files ({cause}); nothing was changed"),
+            128,
+        ));
+    }
+    let applied = match worktree_writer::apply_with_progress(
         token,
         &mut txn.index,
         progress.map(|_| &files_done as &dyn Fn(usize, usize)),
     ) {
-        Ok(_) => {}
+        Ok(applied) => applied,
         Err(stopped) => {
             return Err(if stopped.changed {
                 super::partial_error(
@@ -299,12 +338,15 @@ pub(super) fn land_changes(
             });
         }
     };
+    // the files the write made are up to date, as Git marks them (a converted one keeps its size)
+    txn.mark_fresh(applied.written.iter().cloned());
     set_stages(&mut txn.index, stages)?;
     // `AUTO_MERGE` is there before the index is saved, as Git has it
     if let Some(tree) = auto_merge {
         write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes())?;
     }
-    let rewritten = match txn.commit_if_changed() {
+    let compared = if compared_first { Ok(()) } else { super::staging::smudge_racy_entries(&mut txn, git, operation) };
+    let rewritten = match compared.and_then(|()| txn.commit_if_changed()) {
         Ok(rewritten) => rewritten,
         Err(error) => {
             return Err(super::partial_error(
@@ -314,7 +356,7 @@ pub(super) fn land_changes(
         }
     };
     worktree_writer::forget_record(&git_dir);
-    Ok(Landed { rewritten })
+    Ok(Landed { rewritten, notices: applied.notices })
 }
 
 /// The conflicted paths hold stages 1 to 3 and no stage 0.
@@ -357,6 +399,20 @@ pub fn merge_branch(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<()> {
+    merge_branch_with_notices(git, location, branch, expected_head, source, progress, cancel).map(|_| ())
+}
+
+/// [`merge_branch`], with the notices of the files that could not be handled and were left as they are (Git prints a
+/// warning for each and goes on). A merge that stops says them at the end of its error.
+pub fn merge_branch_with_notices(
+    git: &Git,
+    location: &RepositoryLocation,
+    branch: &str,
+    expected_head: &str,
+    source: &str,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<Vec<String>> {
     // what `ORIG_HEAD` held before the merge wrote it: a merge this engine declines by name has changed nothing, so the
     // file goes back to it (Git's own refusals leave it written, as they do here)
     let mut saved: Option<Option<Vec<u8>>> = None;
@@ -388,7 +444,7 @@ fn merge_branch_run(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
     saved: &mut Option<Option<Vec<u8>>>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     const OP: &str = "merge";
     crate::parse::ensure_object_id(expected_head)?;
     cancel.check()?;
@@ -410,7 +466,7 @@ fn merge_branch_run(
     if theirs == head_id || repo.graph_descendant_of(head_id, theirs).map_err(|e| super::fatal(&e))? {
         // "Already up to date.": Git still leaves ORIG_HEAD at HEAD
         write_state_file(repo.path(), "ORIG_HEAD", format!("{head_id}\n").as_bytes())?;
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable(OP, &HOOKS)?;
@@ -422,6 +478,7 @@ fn merge_branch_run(
     let head_tree = head_commit.tree_id();
 
     if repo.graph_descendant_of(theirs, head_id).map_err(|e| super::fatal(&e))? {
+        *saved = Some(std::fs::read(repo.path().join("ORIG_HEAD")).ok());
         return fast_forward(
             git, location, &repo, &mut hooks, branch, head_id, theirs, &their_ref, &who, progress, cancel,
         );
@@ -533,7 +590,7 @@ fn merge_branch_run(
         )?;
         let mut lines = worked.report.clone();
         lines.push("Automatic merge failed; fix conflicts and then commit the result.".to_string());
-        return Err(git_error(lines.join("\n"), 1));
+        return Err(with_notices(git_error(lines.join("\n"), 1), &landed.notices));
     }
     finish_merge(
         git,
@@ -550,6 +607,8 @@ fn merge_branch_run(
         (&author, &committer),
         cancel,
     )
+    .map_err(|error| with_notices(error, &landed.notices))?;
+    Ok(landed.notices)
 }
 
 /// The paths where the index differs from `head_tree`.
@@ -579,7 +638,7 @@ fn fast_forward(
     who: &Ident,
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     const OP: &str = "merge";
     let head_tree = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?.tree_id();
     let target_tree = repo.find_commit(theirs).map_err(|e| super::fatal(&e))?.tree_id();
@@ -591,10 +650,11 @@ fn fast_forward(
     if landed.rewritten {
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, cancel);
     }
-    move_branch(repo, branch, head_id, theirs, who, &format!("merge {their_ref}: Fast-forward"))?;
+    move_branch(repo, branch, head_id, theirs, who, &format!("merge {their_ref}: Fast-forward"))
+        .map_err(|error| with_notices(error, &landed.notices))?;
     let _ = hooks.run("post-merge", &["0".into()], None, &[], Strength::Reports, &Cancel::new());
     clear_merge_files(&git_dir);
-    Ok(())
+    Ok(landed.notices)
 }
 
 fn clear_merge_files(git_dir: &std::path::Path) {

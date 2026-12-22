@@ -143,18 +143,31 @@ impl HeaderActions {
                 let (git, location) = parts(&session);
                 let subject = format!("Merging {source} into {current}");
                 let clock = this.clock(cx);
-                this.run_write(
+                // As a switch: the files the built-in engine left as they are, said beside the result.
+                let notes: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+                let (sink, merged) = (notes.clone(), format!("Merged {source} into {current}"));
+                let task = this.run_write(
                     format!("{subject}…"),
-                    Some(format!("Merged {source} into {current}")),
+                    Some(merged.clone()),
                     OperationOptions::UNCANCELLABLE_WRITE,
                     move |handle| {
                         Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
-                            git.merge_branch(&location, &current, &head, &source, Some(progress), cancel)
+                            *sink.lock().expect("the notes are not poisoned") =
+                                git.merge_branch_noticing(&location, &current, &head, &source, Some(progress), cancel)?;
+                            Ok(())
                         })
                     },
                     None,
                     cx,
-                )
+                );
+                cx.spawn(async move |this, cx| {
+                    if task.await {
+                        let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
+                        if !notes.is_empty() {
+                            this.update(cx, |this, cx| this.show_notice(&noted(&merged, &notes), cx)).ok();
+                        }
+                    }
+                })
                 .detach();
             })
             .ok();
@@ -210,13 +223,18 @@ impl HeaderActions {
 /// How many of the engine's notes the notice tells (a switch that could not write a thousand files is one problem).
 const NOTES_SHOWN: usize = 5;
 
-/// "Switched to X." and then each note as a sentence of its own, the first few, with the count of the rest.
+/// "Switched to X." and then the notes.
 fn switch_notice(switched: &str, notes: &[String]) -> String {
+    noted(&format!("Switched to {switched}"), notes)
+}
+
+/// What was done as a sentence and then each note as a sentence of its own, the first few, with the count of the rest.
+fn noted(done: &str, notes: &[String]) -> String {
     let sentence = |note: &str| {
         let note = note.trim();
         if note.ends_with(['.', '!', '?']) { note.to_string() } else { format!("{note}.") }
     };
-    let mut text = format!("Switched to {switched}.");
+    let mut text = format!("{done}.");
     for note in notes.iter().take(NOTES_SHOWN) {
         text.push(' ');
         text.push_str(&sentence(note));

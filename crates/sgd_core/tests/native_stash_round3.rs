@@ -642,3 +642,32 @@ fn n2_an_eol_or_crlf_attribute_is_not_an_automatic_conversion() {
         }
     }
 }
+
+/// A stash apply that has to merge a file for which a merge driver of the user's own is set: Git runs the driver; this
+/// engine declines by name, changes nothing and keeps the stash.
+#[test]
+fn a_stash_a_custom_driver_would_merge_is_declined_and_changes_nothing() {
+    let lines: String = (1..=8).map(|n| format!("line {n}\n")).collect();
+    let s = sides("rvs_apply_driver", &|d| {
+        write(d, "a.txt", &lines);
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 60, &["commit", "-q", "-m", "lines"]);
+        stashed(d, &|d| write(d, "a.txt", &lines.replace("line 2", "line two")), false);
+        write(d, "a.txt", &lines.replace("line 7", "line seven"));
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 400, &["commit", "-q", "-m", "seven"]);
+        git_ok(d, &["config", "merge.mine.driver", "echo DRIVER > %A"]);
+        git_ok(d, &["config", "merge.default", "mine"]);
+    });
+    let (ce, ne) = (first(&s.command), first(&s.native));
+    let git = oracle(T0 + 900).apply_stash(&location(&s.command), &ce, true, &Cancel::new());
+    assert!(git.is_ok(), "{git:?}");
+    assert_eq!(read(&s.command, "a.txt"), "DRIVER\n", "Git runs the driver");
+    let before = dump::dump(&s.native, &s.native_root);
+    let ours = native_dated(T0 + 900).apply_stash(&location(&s.native), &ne, true, &Cancel::new());
+    let error = ours.expect_err("declined");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    assert!(error.to_string().contains("'a.txt'") && error.to_string().contains("'mine'"), "{error}");
+    let after = dump::dump(&s.native, &s.native_root);
+    assert_eq!(before, after, "something changed");
+}

@@ -13,8 +13,17 @@
 
 - With the built-in engine on Windows, a refresh reads again only the files the watcher saw change since the last read, and gives the same answer as a full read. The first read after opening, a read while the watches are starting, a changed index (a commit or a stage from a terminal) and checkouts on network drives are read in full.
 
+### Changed
+
+- Merge, cherry-pick and stash apply with the built-in engine, where `core.ignorecase` is on (the default on Windows and macOS): two names that differ only in capitals stop the merge only when one of them is a path either side changed, or a folder of one. A clash that both sides left as it was is merged, as Git merges it (it was refused).
+- Merge, cherry-pick and stash apply with the built-in engine, when no file was moved, keep old file modes (100664) and empty folders in the folders the merge does not touch, as Git does (they were rewritten).
+
 ### Fixed
 
+- Merge, cherry-pick and stash apply with the built-in engine are refused by name, with nothing changed, when a file has to be merged by a merge driver of your own (`merge.<name>.driver`, named by `merge.default` or an uncommitted `.gitattributes`). They merged the file as text without saying so. A `merge.default` without a value no longer ends the app.
+- Merge, cherry-pick and stash apply with the built-in engine: when one side moved many files at once and the other side changed one of them, the merge is refused by name. A conflict was laid out at the file's old name, where Git uses the new one.
+- A merge with the built-in engine that has to leave a file as it is (a file it may not delete, for example) names it in the notice, as a switch and a pull do.
+- Merge and stash apply with the built-in engine: files with converted line ends (CRLF) no longer show as modified after a merge or a stash that takes their line-end rule away.
 - A diff in a repository with a sparse index (`git sparse-checkout init --sparse-index`) is shown instead of stopping with "cannot be read yet".
 - A text file of more than 4 MiB now shows its diff instead of a "cannot be read yet" message, and a file above `core.bigFileThreshold` shows "Binary files differ", as Git prints it.
 - The diff of a file whose name Git writes in quotes (a quote mark, a tab, a line feed, a backslash or another control character in it) is shown, with the quoted names Git prints, instead of stopping with "cannot be read yet".
@@ -88,9 +97,11 @@
 - The diff of a file that an antivirus scan or an editor holds for a moment is read again for up to one second (the longest hold measured with Windows Defender on was 113 ms) before it says the file is in use; it used to give up after 120 ms.
 - A long repository, worktree or branch list in the title bar opens on the current one, whole and only as far down as needed. It could open scrolled with the current branch cut off at the top and the first branches hidden.
 - The repository, worktree and branch lists of the title bar keep a row's buttons while the pointer goes to them. The row under the pointer is highlighted, as in a menu, and keeps its buttons until the pointer enters another row, the arrows move on or the list closes; a click on a button never chooses the row. The row's tooltip no longer stays over its buttons.
+- With the built-in engine, a switch, a pull, a stash or a submodule update that takes away the line-end rule the files were written by no longer shows unchanged files as modified, also files whose time changed or that were copied back.
+- On Linux and macOS a conflicted file is no longer listed a second time as an untracked file, and an unchanged Git LFS pointer file that is not downloaded is no longer shown as modified after its time changed.
+- With the built-in engine and `core.checkstat=minimal` or `core.trustctime=false`, staging or committing one file could hide an edit of another that kept its size and time from later statuses.
 - Concluding a merge whose `MERGE_HEAD` has a line that is not a commit's id is refused with Git's words (`Corrupt MERGE_HEAD file`), and one that has a shortened id by name, before anything changes. Before, such a line was left out, and the merge could be committed without that parent.
 - Staging a folder that holds another repository with SHA-256 object names is refused with Git's words (`cannot add a submodule of a different hash algorithm`), and one that keeps its references as reftable is refused by name. Before, staging such a folder reported success, and a file inside it was staged as if the folder were an ordinary one. Submodule commands and a push into a local folder also name the format, and say so before anything is written.
-- With the built-in engine, a switch or a pull to a commit without the line-end rule the files were written by no longer shows those unchanged files as modified.
 
 ### Changed
 

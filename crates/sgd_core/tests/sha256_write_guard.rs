@@ -303,6 +303,9 @@ fn writes() -> Vec<Row> {
         row("merge_branch", |git, on| {
             git.merge_branch(&on.side, "side", &on.id("side"), "feature/größe", None, &Cancel::new())
         }),
+        row("merge_branch_noticing", |git, on| {
+            done(git.merge_branch_noticing(&on.side, "side", &on.id("side"), "feature/größe", None, &Cancel::new()))
+        }),
         row("undo_commit", |git, on| done(git.undo_commit(&on.side, "side", &on.id("side")))),
         row("undo_commit_with_placement", |git, on| {
             done(git.undo_commit_with_placement(&on.side, "side", &on.id("side")))

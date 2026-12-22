@@ -540,3 +540,48 @@ fn large_text_files_and_the_big_file_threshold_are_git_s() {
     assert!(lines.len() > 5, "no rows");
     same(&world, "a text file of several MiB, working folder", &request(&world, "big.txt", DiffKind::Worktree));
 }
+
+/// A sparse index (`sparse-checkout init --cone --sparse-index`) holds the folders outside the cone as one entry each
+/// (the index's `sdir` extension). Files inside the cone, a staged change, a commit's file in a collapsed folder and
+/// its staged side are read as Git reads them, without a Git program; a working-folder patch of a file in a collapsed
+/// folder (a skip-worktree entry, which `git diff` leaves out) is refused by name.
+#[test]
+fn a_sparse_index_is_read_like_git() {
+    let world = world("native_sparse_index", |sandbox, path| {
+        sandbox.write(path, "root.txt", &text(10));
+        sandbox.write(path, "in/cone.txt", &text(30));
+        sandbox.write(path, "in/staged.txt", &text(30));
+        sandbox.write(path, "out/far.txt", &text(30));
+        sandbox.write(path, "out/deep/deeper.txt", &text(12));
+        sandbox.write(path, "other/o.txt", &text(5));
+        sandbox.commit(path, "base");
+        sandbox.write(path, "out/far.txt", &text(30).replace("line 9\n", "line nine\n"));
+        sandbox.commit(path, "second");
+        run(path, &["sparse-checkout", "init", "--cone", "--sparse-index"]);
+        run(path, &["sparse-checkout", "set", "in"]);
+        let sparse = run(path, &["ls-files", "--sparse"]);
+        assert!(sparse.lines().any(|line| line == "out/"), "the index is not sparse: {sparse}");
+        sandbox.write(path, "in/cone.txt", &text(30).replace("line 15\n", "line fifteen\n"));
+        sandbox.write(path, "in/staged.txt", &text(30).replace("line 3\n", "line three\n"));
+        run(path, &["add", "in/staged.txt"]);
+        sandbox.write(path, "in/new.txt", "new\n");
+    });
+    let sparse = std::fs::read(world.path.join(".git/index")).unwrap();
+    assert!(sparse.windows(4).any(|w| w == b"sdir"), "no sdir extension in the index");
+    let tip = run(&world.path, &["rev-parse", "HEAD"]).trim().to_string();
+    let parent = run(&world.path, &["rev-parse", "HEAD~1"]).trim().to_string();
+    same(&world, "a file in the cone, working folder", &request(&world, "in/cone.txt", DiffKind::Worktree));
+    same(&world, "a staged file in the cone, working folder", &request(&world, "in/staged.txt", DiffKind::Worktree));
+    same(&world, "a staged file in the cone, staged side", &request(&world, "in/staged.txt", DiffKind::Index));
+    same(&world, "an untracked file in the cone", &request(&world, "in/new.txt", DiffKind::Untracked));
+    same(&world, "a commit's file in a collapsed folder", &commit_request(&world, "out/far.txt", &tip, Some(&parent)));
+    same(&world, "a collapsed folder's file, staged side", &request(&world, "out/far.txt", DiffKind::Index));
+    same(&world, "a deeper file, staged side", &request(&world, "out/deep/deeper.txt", DiffKind::Index));
+    // A file in a collapsed folder has no working-folder patch to read (skip-worktree): named, never an empty diff.
+    let error = world
+        .native
+        .patch(&world.location, &request(&world, "out/far.txt", DiffKind::Worktree))
+        .expect_err("a skip-worktree file");
+    assert!(unsupported(&error).is_some(), "{error:#}");
+    assert!(world.native.cli_attempts().is_empty());
+}

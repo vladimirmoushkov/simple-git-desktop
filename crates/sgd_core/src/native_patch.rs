@@ -790,8 +790,8 @@ fn prepare<'a>(
             None => return unsupported("the index is in a form Simple Git Desktop does not read"),
         },
     };
-    if index.has_extension("link") || index.has_extension("sdir") {
-        return unsupported("the repository uses a split or sparse index");
+    if index.has_extension("link") {
+        return unsupported("the repository uses a split index");
     }
     // A commit comparison reads objects only: it opens where commit reads do (a linked worktree's handle lacks the
     // repository configuration). The others read the checkout.
@@ -800,6 +800,11 @@ fn prepare<'a>(
         .open(git, &if objects_only { object_directory(location) } else { worktree.clone() }, location)
         .or_stop("the repository could not be opened for reading")?;
     let repo = lease.repository();
+    // A sparse index holds the folders outside the sparse checkout as single entries: the ones that contain the
+    // file in question are expanded (as Git does before it answers about a path in them).
+    let paths: Vec<&str> = std::iter::once(request.path.as_str()).chain(request.old_path.as_deref()).collect();
+    let index = crate::index::expand_sparse_dirs(repo, &index, &paths)
+        .or_stop("a folder of the sparse index could not be expanded")?;
     let config = repo
         .config()
         .map_err(|error| Stop::Failed(format!("the repository's configuration could not be read ({error})")))?;
@@ -1279,8 +1284,8 @@ pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, req
             return Some("the repository is shallow or uses grafts or replacement refs".to_string());
         }
         let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
-        if index.has_extension("link") || index.has_extension("sdir") {
-            return Some("the repository uses a split or sparse index".to_string());
+        if index.has_extension("link") {
+            return Some("the repository uses a split index".to_string());
         }
         None
     })();
@@ -1308,9 +1313,10 @@ pub(crate) fn try_blob_side(
     }
     let oid = if revision.is_empty() {
         let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
-        if index.has_extension("link") || index.has_extension("sdir") {
+        if index.has_extension("link") {
             return None;
         }
+        let index = crate::index::expand_sparse_dirs(repo, &index, &[path])?;
         match index.find(path) {
             Some(entry) => Oid::from_bytes(&entry.id).ok()?,
             None => return Some(None),

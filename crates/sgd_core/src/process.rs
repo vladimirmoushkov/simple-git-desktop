@@ -5,142 +5,23 @@ use crate::parse::{SHORTENED_LINE_MARKER, limit_field};
 use crate::process_tree::{self, Latch, Stopping};
 use crate::progress::{Progress, ProgressTracker, TrackedOperation};
 use anyhow::Result;
-use std::ffi::{OsStr, OsString};
+#[cfg(feature = "command-git")]
+use std::ffi::OsStr;
+#[cfg(feature = "command-git")]
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "command-git")]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "command-git")]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// An error from Git (C#: `GitException`).
-#[derive(Debug, Clone)]
-pub struct GitError {
-    pub message: String,
-    pub exit_code: i32,
-}
-
-impl std::fmt::Display for GitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for GitError {}
-
-pub(crate) fn git_error(message: impl Into<String>, exit_code: i32) -> anyhow::Error {
-    anyhow::Error::new(GitError { message: message.into(), exit_code })
-}
-
-/// A read or write the built-in Git engine cannot do yet. It is the error of every operation that would need a Git
-/// program when none is used (`Git::native`), and of an in-process read that declines in that mode: the app shows it
-/// as it shows any error, never as "Git was not found" and never as an answer (a clean checkout) that was not read.
-/// [`unsupported`] finds it in an `anyhow::Error`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unsupported {
-    /// What was asked, as a phrase that follows "can't" ("read the status", "read the history", "do \"fetch\"").
-    pub operation: String,
-    /// What is missing, or why the in-process read declined ("the index has more than 12000 entries").
-    pub requirement: String,
-}
-
-impl std::fmt::Display for Unsupported {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Simple Git Desktop can't {} yet: {}.", self.operation, self.requirement)
-    }
-}
-
-impl std::error::Error for Unsupported {}
-
-/// The `Unsupported` inside `error`, if that is what it is (and not a Git error, a cancellation or an I/O error).
-pub fn unsupported(error: &anyhow::Error) -> Option<&Unsupported> {
-    error.chain().find_map(|cause| cause.downcast_ref::<Unsupported>())
-}
-
-pub(crate) fn unsupported_error(operation: impl Into<String>, requirement: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(Unsupported { operation: operation.into(), requirement: requirement.into() })
-}
-
-/// A read that could not finish because the repository changed under it or another Git program was writing to it
-/// ("try again"), as opposed to a read the built-in engine cannot do ([`Unsupported`]). The next refresh recovers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Busy {
-    /// What was asked, in words a person reads ("status").
-    pub operation: String,
-    /// What was seen ("the index changed while it was read").
-    pub reason: String,
-}
-
-impl std::fmt::Display for Busy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Another program is using the repository or one of its files, so {} could not be read ({}). Press F5 to read it again.",
-            self.operation, self.reason
-        )
-    }
-}
-
-impl std::error::Error for Busy {}
-
-/// The `Busy` inside `error`, if that is what it is.
-pub fn busy(error: &anyhow::Error) -> Option<&Busy> {
-    error.chain().find_map(|cause| cause.downcast_ref::<Busy>())
-}
-
-pub(crate) fn busy_error(operation: impl Into<String>, reason: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(Busy { operation: operation.into(), reason: reason.into() })
-}
-
-/// Why an in-process read declined (the reason `Unsupported` carries in native mode; the command route ignores it).
-/// A transient decline (a race with another writer) is `Busy` in native mode, never `Unsupported`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Decline {
-    reason: String,
-    transient: bool,
-}
-
-impl Decline {
-    pub(crate) fn new(reason: impl Into<String>) -> Self {
-        Decline { reason: reason.into(), transient: false }
-    }
-
-    /// The repository changed during the read, or another Git program held it: a retry can succeed.
-    pub(crate) fn transient(reason: impl Into<String>) -> Self {
-        Decline { reason: reason.into(), transient: true }
-    }
-
-    pub(crate) fn reason(&self) -> &str {
-        &self.reason
-    }
-
-    pub(crate) fn is_transient(&self) -> bool {
-        self.transient
-    }
-}
-
-impl std::fmt::Display for Decline {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-/// `None` and `Err` become a [`Decline`] with a reason.
-pub(crate) trait OrDecline<T> {
-    fn or_decline(self, reason: &str) -> Result<T, Decline>;
-}
-
-impl<T> OrDecline<T> for Option<T> {
-    fn or_decline(self, reason: &str) -> Result<T, Decline> {
-        self.ok_or_else(|| Decline::new(reason))
-    }
-}
-
-impl<T, E> OrDecline<T> for Result<T, E> {
-    fn or_decline(self, reason: &str) -> Result<T, Decline> {
-        self.map_err(|_| Decline::new(reason))
-    }
-}
+pub use crate::errors::{Busy, GitError, Unsupported, busy, unsupported};
+pub(crate) use crate::errors::{Decline, OrDecline, busy_error, git_error, safe_error, unsupported_error};
+pub(crate) use crate::paths::full_path;
 
 /// How many attempts to run a Git program the native instances remember each (the process-wide count is exact).
 const ATTEMPT_LIST_LIMIT: usize = 64;
@@ -197,40 +78,6 @@ impl GitResult {
     }
 }
 
-/// Removes the user info from URLs in an error message (C#: `GitProcess.SafeError`, `(?i)(https?://)[^\s/@]+@`).
-pub(crate) fn safe_error(message: &str) -> String {
-    let lower = message.to_ascii_lowercase();
-    let mut result = String::with_capacity(message.len());
-    let mut position = 0;
-    while position < message.len() {
-        let rest = &lower[position..];
-        let scheme = if rest.starts_with("https://") {
-            Some(8)
-        } else if rest.starts_with("http://") {
-            Some(7)
-        } else {
-            None
-        };
-        if let Some(length) = scheme {
-            let after = position + length;
-            let tail = &message[after..];
-            let user_end = tail.find(|c: char| c.is_whitespace() || c == '/' || c == '@').unwrap_or(tail.len());
-            result.push_str(&message[position..after]);
-            if user_end > 0 && tail[user_end..].starts_with('@') {
-                position = after + user_end + 1;
-            } else {
-                position = after;
-            }
-            continue;
-        }
-        let ch = message[position..].chars().next().unwrap();
-        result.push(ch);
-        position += ch.len_utf8();
-    }
-    result
-}
-
-/// Optional observer for every Git child process (C#: `GitProcessObserver`). Off by default; a frontend's tracing sets
 /// it to record the arguments, the wall time from start to exit and the exit code.
 pub mod observer {
     use std::sync::RwLock;
@@ -251,6 +98,7 @@ pub mod observer {
         *STARTED.write().unwrap() = observer;
     }
 
+    #[cfg(feature = "command-git")]
     pub(crate) fn started(args: &[String]) {
         if let Some(observer) = STARTED.read().unwrap().as_ref() {
             observer(args);
@@ -297,6 +145,7 @@ pub(crate) struct StreamOptions {
 }
 
 /// The real Git binary behind Git for Windows' `cmd\git.exe` wrapper and its Unix tools directory.
+#[cfg(feature = "command-git")]
 #[derive(Debug, Clone)]
 pub(crate) struct LocalClient {
     pub executable: PathBuf,
@@ -310,6 +159,7 @@ pub(crate) struct GitProcess {
     executable: Option<PathBuf>,
     /// Variables every command of this instance gets (C#: the `environment` constructor parameter).
     environment: Vec<(String, String)>,
+    #[cfg(feature = "command-git")]
     local: OnceLock<Option<LocalClient>>,
     started: AtomicUsize,
     /// The commands a native instance was asked to run (bounded; the total is `CLI_ATTEMPTS`).
@@ -323,6 +173,7 @@ const ERROR_LIMIT: usize = 16 * 1024;
 const PIPE_WAIT: Duration = Duration::from_secs(30);
 
 impl GitProcess {
+    #[cfg(feature = "command-git")]
     pub fn new(executable: PathBuf, environment: Vec<(String, String)>) -> Self {
         GitProcess::build(Some(executable), environment)
     }
@@ -336,6 +187,7 @@ impl GitProcess {
         GitProcess {
             executable,
             environment,
+            #[cfg(feature = "command-git")]
             local: OnceLock::new(),
             started: AtomicUsize::new(0),
             attempts: Mutex::new(Vec::new()),
@@ -352,6 +204,7 @@ impl GitProcess {
     }
 
     /// C#: `FindLocalReadClient`. None without a Git program, and without touching the file system.
+    #[cfg(feature = "command-git")]
     pub fn local_client(&self) -> Option<&LocalClient> {
         let executable = self.executable.as_ref()?;
         self.local.get_or_init(|| find_local_client(executable)).as_ref()
@@ -365,12 +218,6 @@ impl GitProcess {
     /// Git processes this instance started (tests; C#: `Started`).
     pub fn started(&self) -> usize {
         self.started.load(Ordering::Relaxed)
-    }
-
-    /// A variable as Git will see it: this instance's environment first (an empty value counts), then the process
-    /// environment (C#: `Variable`).
-    pub fn variable(&self, key: &str) -> Option<String> {
-        variable_in(&self.environment, key)
     }
 
     /// Runs Git in `directory` and collects the output. C#: `RunAsync`.
@@ -719,25 +566,41 @@ impl GitProcess {
 
     /// C#: `Start`.
     fn start(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<std::process::Child> {
-        // The one place every Git program of this library starts (run, stream, tracked runs): without a Git
-        // program it records the attempt and refuses, before anything on disk is looked at.
-        let Some(executable) = &self.executable else {
-            let operation = operation_name(args);
-            if std::env::var_os("SGD_CORE_TRACE").is_some() {
-                eprintln!("  [refused] {operation}: {args:?}");
+        // The one place every Git program of this library starts (run, stream, tracked runs). Without the `command-git`
+        // feature (every shipped build) no program is ever started: the attempt is recorded and refused, before anything on
+        // disk is looked at. With it, an instance that has a Git program starts it.
+        #[cfg(feature = "command-git")]
+        if let Some(executable) = &self.executable {
+            return self.spawn(executable, directory, args, options);
+        }
+        #[cfg(not(feature = "command-git"))]
+        let _ = (directory, options);
+        let operation = operation_name(args);
+        if std::env::var_os("SGD_CORE_TRACE").is_some() {
+            eprintln!("  [refused] {operation}: {args:?}");
+        }
+        CLI_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut attempts = self.attempts.lock().unwrap();
+            if attempts.len() < ATTEMPT_LIST_LIMIT {
+                attempts.push(operation.clone());
             }
-            CLI_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-            {
-                let mut attempts = self.attempts.lock().unwrap();
-                if attempts.len() < ATTEMPT_LIST_LIMIT {
-                    attempts.push(operation.clone());
-                }
-            }
-            return Err(unsupported_error(
-                format!("do \"{operation}\""),
-                "that part of Git is not built into Simple Git Desktop",
-            ));
-        };
+        }
+        Err(unsupported_error(
+            format!("do \"{operation}\""),
+            "that part of Git is not built into Simple Git Desktop",
+        ))
+    }
+
+    /// Starts the selected Git program (tests and tooling only: the `command-git` feature).
+    #[cfg(feature = "command-git")]
+    fn spawn(
+        &self,
+        executable: &PathBuf,
+        directory: &Path,
+        args: &[String],
+        options: &RunOptions,
+    ) -> Result<std::process::Child> {
         // Local commands (reads and writes, including hooks) start the real binary with the wrapper's environment
         // (Git for Windows' cmd\git.exe only prepares it), saving one process each. Network operations, credential
         // helpers and the version check keep the selected executable.
@@ -819,6 +682,7 @@ impl GitProcess {
     }
 }
 
+#[cfg(feature = "command-git")]
 /// Starts the command, trying again a few times when Linux answers "Text file busy" (`ETXTBSY`): a program file that
 /// was just written (a credential helper or a test's stand-in for Git) can still be open for writing in a child that
 /// another thread of this process forked in the moment before it closed the file. The child closes it at its own exec,
@@ -841,6 +705,7 @@ fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<Child> {
 /// part-way (which the caller must not show as the whole answer).
 type TrackedOutput = Arc<Mutex<Option<(Vec<u8>, bool)>>>;
 
+#[cfg(feature = "command-git")]
 /// A variable of `overrides` (the last one wins; names compare ignoring case on Windows), else of the process.
 fn variable_in(overrides: &[(String, String)], key: &str) -> Option<String> {
     let same = |name: &str| if cfg!(windows) { name.eq_ignore_ascii_case(key) } else { name == key };
@@ -959,6 +824,7 @@ impl Splitter {
     }
 }
 
+#[cfg(feature = "command-git")]
 /// C#: `UsesLocalClient`: everything but the network commands, credential helpers and the version check.
 fn uses_local_client(args: &[String], interactive: bool) -> bool {
     if interactive {
@@ -986,6 +852,7 @@ fn uses_local_client(args: &[String], interactive: bool) -> bool {
     false
 }
 
+#[cfg(feature = "command-git")]
 /// What Git for Windows' git-wrapper sets before starting the real binary: MSYSTEM, MSYS=disable_pcon and PATH
 /// starting with `<mingw>\bin`, `usr\bin` and `%HOME%\bin` (C#: `ApplyWrapperEnvironment`).
 fn apply_wrapper_environment(command: &mut Command, client: &LocalClient, overrides: &[(String, String)]) {
@@ -1024,6 +891,7 @@ fn apply_wrapper_environment(command: &mut Command, client: &LocalClient, overri
     }
 }
 
+#[cfg(feature = "command-git")]
 fn find_local_client(path: &Path) -> Option<LocalClient> {
     if !cfg!(windows) {
         return None;
@@ -1061,19 +929,7 @@ pub(crate) fn windows_root(executable: &Path) -> Option<PathBuf> {
     root.filter(|r| r.join("git-bash.exe").exists() && r.join("etc").is_dir())
 }
 
-/// C#: `Path.GetFullPath` (lexical: separators and `..` normalised, no symbolic links resolved).
-pub(crate) fn full_path(path: impl AsRef<Path>) -> PathBuf {
-    let path = path.as_ref();
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = absolute.to_string_lossy();
-    if cfg!(windows) {
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        PathBuf::from(text.replace('/', "\\"))
-    } else {
-        absolute
-    }
-}
-
+#[cfg(feature = "command-git")]
 /// Executable candidates in the order of `GitProcess.ExistingExecutables`.
 pub(crate) fn existing_executables() -> Vec<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();

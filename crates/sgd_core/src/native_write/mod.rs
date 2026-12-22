@@ -199,9 +199,29 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     Ok(repo)
 }
 
-/// A git2 error as Git would word a failed command (exit 128).
+/// A git2 error as Git would word a failed command (exit 128), or the refusal of a tree with two entries of one name in
+/// the person's words ([`duplicate_entries`]).
 pub(crate) fn fatal(error: &git2::Error) -> anyhow::Error {
+    if let Some(refusal) = duplicate_entries(error) {
+        return git_error(refusal, 128);
+    }
     git_error(format!("fatal: {}", error.message()), 128)
+}
+
+/// libgit2 (1.9.8 and later) refuses to read a tree that lists one name twice ("failed to parse tree: duplicate entries -
+/// <name>"), such as a link and a folder both called `a`: checked out, the folder's files can be written through the
+/// link, outside the working folder. Git reads such a tree and checks it out (its fsck only warns, `duplicateEntries`),
+/// so this is a known difference from Git (docs/ARCHITECTURE.md). The refusal in the person's words, or `None` for any
+/// other error.
+pub(crate) fn duplicate_entries(error: &git2::Error) -> Option<String> {
+    let rest = error.message().strip_prefix("failed to parse tree: duplicate entries")?;
+    let name = rest.strip_prefix(" - ").map(str::trim).filter(|name| !name.is_empty());
+    let what = name.map_or_else(|| "the same name".to_string(), |name| format!("the name \"{name}\""));
+    Some(format!(
+        "This commit has a folder that lists {what} twice, for example as a link and as a folder. Git never makes such \
+         a commit, and checking it out could write files outside the working folder, so the built-in engine does not \
+         check it out."
+    ))
 }
 
 /// Whether a libgit2 error means "somebody else holds a lock".

@@ -367,3 +367,36 @@ fn an_edit_the_watcher_reports_is_all_that_is_read_again(cx: &mut TestAppContext
     assert_ne!(fixture.route(cx), Some("incremental"), "another index is read in full");
     assert!(fixture.harness.unstaged_paths(cx).is_empty());
 }
+
+/// T4 (design note `speedup-native`, section 7): events the watcher lost (an injected None) and a flood of 200,000
+/// events (past the journal's bound) both end in a full read with the right answer; the next edit is read alone again.
+#[gpui::test]
+fn lost_events_and_a_flood_of_events_end_in_a_full_read(cx: &mut TestAppContext) {
+    let fixture = Fixture::draining(cx, "flood");
+    let worktree = fixture.worktree(cx);
+    fixture.sandbox.write(&fixture.repo, "b.txt", "two edited\n");
+    fixture.watcher.raise(Some(&worktree.join("b.txt")));
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("incremental"));
+
+    fixture.sandbox.write(&fixture.repo, "lost.txt", "written while events were lost\n");
+    fixture.watcher.raise(None);
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("native"), "lost events: a full read");
+    assert!(fixture.harness.unstaged_paths(cx).iter().any(|path| path == "lost.txt"));
+
+    fixture.sandbox.write(&fixture.repo, "flood/kept.txt", "kept\n");
+    for n in 0..200_000 {
+        fixture.watcher.raise(Some(&worktree.join(format!("flood/gone{}.tmp", n % 1000))));
+    }
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("native"), "a flood: a full read");
+    let mut paths = fixture.harness.unstaged_paths(cx);
+    paths.sort();
+    assert_eq!(paths, ["a.txt", "b.txt", "flood/kept.txt", "lost.txt"]);
+
+    fixture.sandbox.write(&fixture.repo, "a.txt", "one edited again\n");
+    fixture.watcher.raise(Some(&worktree.join("a.txt")));
+    assert!(fixture.activate(cx));
+    assert_eq!(fixture.route(cx), Some("incremental"), "after the full read the journal answers again");
+}

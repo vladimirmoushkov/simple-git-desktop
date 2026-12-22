@@ -186,7 +186,7 @@ fn a_branch_name_that_clashes_with_a_branch_folder_is_refused_in_gits_words() {
 fn a_post_checkout_hook_with_another_code_fails_the_call_with_one_and_gits_first_line() {
     let sb = Sandbox::new("wiring_create_hook_code");
     let pair = Pair::new(&sb);
-    pair.both(|d| write(d, ".git/hooks/post-checkout", "#!/bin/sh\necho 'hook says hi'\nexit 3\n"));
+    pair.both(|d| crate::common::write_hook(d.join(".git/hooks/post-checkout"), "#!/bin/sh\necho 'hook says hi'\nexit 3\n").unwrap());
     let oracle = git_dated_try(&pair.git, T0 + 500, &["switch", "--create", "topic"]);
     assert_eq!(oracle.code, 1, "{}", oracle.text());
     let git = native_dated(T0 + 500);
@@ -203,7 +203,7 @@ fn a_post_checkout_hook_with_another_code_fails_the_call_with_one_and_gits_first
 fn a_failing_post_checkout_hook_still_leaves_the_new_branch_and_fails_the_call_like_git() {
     let sb = Sandbox::new("wiring_create_hook");
     let pair = Pair::new(&sb);
-    pair.both(|d| write(d, ".git/hooks/post-checkout", "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 1\n"));
+    pair.both(|d| crate::common::write_hook(d.join(".git/hooks/post-checkout"), "#!/bin/sh\necho 'post-checkout says no' >&2\nexit 1\n").unwrap());
     let oracle = git_dated_try(&pair.git, T0 + 500, &["switch", "-q", "--create", "topic"]);
     assert_eq!(oracle.code, 1, "{}", oracle.text());
     let git = native_dated(T0 + 500);

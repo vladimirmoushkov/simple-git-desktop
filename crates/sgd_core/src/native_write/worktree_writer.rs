@@ -390,17 +390,10 @@ fn remove_old(path: &Path) -> std::io::Result<()> {
         let result = match injected("remove-name") {
             Some(error) => Err(error),
             None => std::fs::remove_file(path),
-        }
-        .or_else(|error| {
-            #[cfg(windows)]
-            {
-                // a link to a folder is removed with remove_dir
-                if std::fs::remove_dir(path).is_ok() {
-                    return Ok(());
-                }
-            }
-            Err(error)
-        });
+        };
+        // a link to a folder is removed with remove_dir
+        #[cfg(windows)]
+        let result = result.or_else(|error| std::fs::remove_dir(path).map_err(|_| error));
         match result {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -572,6 +565,7 @@ pub(super) fn disk_full(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(112 | 39 | 28 | 122)) || error.kind() == std::io::ErrorKind::StorageFull
 }
 
+#[cfg(not(unix))]
 fn time_parts(time: std::io::Result<SystemTime>) -> (i32, u32) {
     time.ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
@@ -1706,6 +1700,8 @@ pub fn drive_relative_to_checkout(target: &str, root: &Path) -> Option<String> {
 }
 
 fn make_link(target_text: &[u8], temporary: &Path, symlinks: bool, root: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(not(windows))]
+    let _ = root;
     if symlinks {
         let text = std::str::from_utf8(target_text)
             .map_err(|_| std::io::Error::other("the link's target is not text".to_string()))?;

@@ -255,7 +255,7 @@ impl SettingsDialog {
 
     /// The Git engine row: the app reads and writes repositories itself; no Git program is looked for or run.
     pub fn git_engine_text(&self) -> String {
-        // "built-in (libgit2 1.9.7)" in the diagnostics line; a row's value starts with a capital.
+        // "built-in (libgit2 1.9.8)" in the diagnostics line; a row's value starts with a capital.
         let text = sgd_core::engine_description();
         let mut letters = text.chars();
         letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or(text)

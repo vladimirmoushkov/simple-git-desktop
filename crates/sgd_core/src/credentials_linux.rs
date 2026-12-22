@@ -50,7 +50,7 @@ fn open() -> Result<Option<Keyring>, String> {
 }
 
 pub(super) fn available() -> bool {
-    matches!(blocking(Keyring::new()), Ok(_))
+    blocking(Keyring::new()).is_ok()
 }
 
 fn attributes_of(service: &str, account: Option<&str>) -> HashMap<String, String> {

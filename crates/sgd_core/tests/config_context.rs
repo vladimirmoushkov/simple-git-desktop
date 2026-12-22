@@ -332,7 +332,7 @@ fn include_if_hasconfig_is_declined_not_ignored() {
     ));
     // Git follows the include.
     assert_eq!(git_value(&path, "user.name", false).unwrap().0, "By Remote");
-    // libgit2 1.9.7 does not: every read that would show the difference says so.
+    // libgit2 1.9.8 does not: every read that would show the difference says so.
     let git = native();
     let error = git.open(&path).unwrap_err();
     let found = sgd_core::unsupported(&error).unwrap_or_else(|| panic!("{error:#}"));

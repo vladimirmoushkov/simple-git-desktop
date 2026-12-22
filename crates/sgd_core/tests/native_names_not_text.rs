@@ -8,6 +8,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+use sgd_core::Worktree;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -86,4 +87,90 @@ fn a_repository_is_opened_from_a_folder_that_is_not_text() {
     // and a folder that is not there is told by its own name
     let error = native().open(&latin(&sb.path("none-"))).unwrap_err().to_string();
     assert!(error.contains("does not exist"), "{error}");
+}
+
+// ------------------------------------------------------------------------------------------------------------- lists
+
+fn named<'a>(all: &'a [Worktree], branch: &str) -> &'a Worktree {
+    all.iter().find(|tree| tree.branch.as_deref() == Some(branch)).unwrap_or_else(|| panic!("{branch}: {all:#?}"))
+}
+
+/// A linked worktree that cannot be read is one row of the list, not the end of the lists; and nothing that would
+/// delete it is offered or done.
+#[test]
+fn a_linked_worktree_that_cannot_be_read_does_not_hide_the_lists() {
+    let sb = Sandbox::new("not_text_list");
+    let d = sb.path("repo");
+    new_repository(&d);
+    let plain = sb.path("plain");
+    git_ok(&d, &["worktree", "add", "-q", "-b", "plain", plain.to_str().unwrap()]);
+    let odd = latin(&sb.path("odd-"));
+    git_at(&d, &["worktree", "add", "-q", "-b", "odd"], &odd);
+    let gone = latin(&sb.path("gone-"));
+    git_at(&d, &["worktree", "add", "-q", "-b", "gone"], &gone);
+    std::fs::remove_dir_all(&gone).unwrap();
+    git_ok(&d, &["worktree", "add", "-q", "-b", "lines", sb.path("lines").to_str().unwrap()]);
+    git_ok(&d, &["worktree", "lock", "--reason", "one\ntwo", sb.path("lines").to_str().unwrap()]);
+    git_ok(&d, &["worktree", "add", "-q", "-b", "bytes", sb.path("bytes").to_str().unwrap()]);
+    std::fs::write(d.join(".git/worktrees/bytes/locked"), b"caf\xe9\n").unwrap();
+
+    let at = location(&d);
+    let all = native().worktrees(&at).expect("the worktrees are listed");
+    let git_lists = git_ok(&d, &["worktree", "list", "--porcelain", "-z"]).matches("worktree ").count();
+    assert_eq!(all.len(), git_lists);
+    assert_eq!(native().branches(&at).expect("the branches are listed").len(), 6);
+
+    let tree = named(&all, "plain");
+    assert!(!tree.is_locked && !tree.is_prunable, "{tree:?}");
+    for (branch, path) in [("odd", &odd), ("gone", &gone)] {
+        let tree = named(&all, branch);
+        assert_eq!(&tree.path, path, "its own path, not another one");
+        assert!(tree.is_locked && !tree.is_prunable && !tree.removal_pending, "{tree:?}");
+        assert!(tree.lock_reason.as_deref().unwrap().contains("not UTF-8 text"), "{tree:?}");
+    }
+    assert_eq!(named(&all, "lines").lock_reason.as_deref(), Some("one\ntwo"));
+    assert_eq!(named(&all, "bytes").lock_reason.as_deref(), Some("caf\u{fffd}"));
+
+    // whatever is asked of it is refused, and it stays as it is
+    let tree = named(&all, "odd");
+    let before = (snapshot(&d), snapshot(&odd));
+    for force in 0..3 {
+        let error = native().remove_worktree_with(&at, tree, force).expect_err("a removal").to_string();
+        assert!(error.contains("not UTF-8 text"), "{error}");
+    }
+    native().move_worktree(&at, tree, &sb.path("moved")).expect_err("a move");
+    native().unlock_worktree(&at, tree).expect_err("an unlock");
+    native().open(&tree.path).expect_err("an open");
+    assert_eq!((snapshot(&d), snapshot(&odd)), before);
+}
+
+/// The files of a registration that no one can read: the other worktrees are listed.
+#[test]
+fn a_registration_that_cannot_be_read_does_not_hide_the_lists() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("unreadable_list");
+    let d = sb.path("repo");
+    new_repository(&d);
+    for name in ["plain", "gitdir", "head"] {
+        git_ok(&d, &["worktree", "add", "-q", "-b", name, sb.path(name).to_str().unwrap()]);
+    }
+    let gitdir = d.join(".git/worktrees/gitdir/gitdir");
+    std::fs::set_permissions(&gitdir, std::fs::Permissions::from_mode(0o0)).unwrap();
+    std::fs::write(d.join(".git/worktrees/head/HEAD"), b"ref: refs/heads/caf\xe9\n").unwrap();
+    if std::fs::read(&gitdir).is_ok() {
+        eprintln!("not run: this user reads every file");
+        return;
+    }
+    let at = location(&d);
+    let all = native().worktrees(&at).expect("the worktrees are listed");
+    assert_eq!(all.len(), 4, "{all:#?}");
+    assert_eq!(native().branches(&at).unwrap().len(), 4);
+    assert!(!named(&all, "plain").is_locked);
+    let unread = named(&all, "gitdir");
+    assert!(unread.is_locked && !unread.is_prunable, "{unread:?}");
+    let headless = all.iter().find(|tree| tree.path == sb.path("head")).unwrap();
+    assert!(headless.is_locked && headless.head.is_none() && !headless.is_detached, "{headless:?}");
+    let before = snapshot(&d);
+    native().remove_worktree_with(&at, unread, 2).expect_err("a removal");
+    assert_eq!(snapshot(&d), before);
 }

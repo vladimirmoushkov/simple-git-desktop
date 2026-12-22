@@ -67,6 +67,7 @@ const LOSSY: &[Place] = &[
     ("index.rs", "expand_sparse_dirs", 1, "`invalid_text` goes with it and is asked before a decision"),
     ("index.rs", "parse", 3, "`invalid_text` goes with it and is asked before a decision"),
     ("inventory.rs", "compare_paths", 1, "the order of a list"),
+    ("inventory.rs", "linked_worktree", 1, SHOWN),
     ("inventory.rs", "read_worktrees", 1, OPENED),
     ("inventory.rs", "real_path", 1, OPENED),
     ("layout.rs", "trim_separator", 1, "open MEDIUM, core: a Git folder that is not UTF-8 becomes another path"),

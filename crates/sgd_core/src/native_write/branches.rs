@@ -1124,11 +1124,10 @@ pub fn switch_branch_with_progress(
             });
         }
     };
-    // The racily clean entries are compared with their files now, while the files and the attributes are still those of the
-    // branch being left: Git refreshes the index before a switch and takes an entry found clean there as up to date from
-    // then on, also when the new branch's attributes no longer explain the file's line ends. (The write stats the
-    // entries of the files it makes itself.)
-    if let Err(error) = super::staging::smudge_racy_entries(&mut txn, git, OP) {
+    // Git refreshes the index before a switch, while the files and the attributes are still those of the branch being left:
+    // what is found clean there stays clean, also when the new branch's attributes no longer explain the file's line ends.
+    let replaced = changes.iter().map(|change| change.path.as_str());
+    if let Err(error) = super::refresh::refresh_index(&mut txn, git, OP, replaced) {
         take_back();
         let cause =
             format!("fatal: the index could not be compared with the files ({}); nothing was changed", error.message());
@@ -1150,8 +1149,7 @@ pub fn switch_branch_with_progress(
             return Err(stop(&mut hooks, error));
         }
     };
-    // Not compared again: the comparison above ends the transaction's own (by raw bytes) also for what the write made. Where
-    // the settings could not be read it did not run, and this mark keeps the write's files out of the raw one.
+    // The refresh left the paths of the move out; the write has just filled the entries of the files it made.
     txn.mark_fresh(applied.written.iter().cloned());
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,

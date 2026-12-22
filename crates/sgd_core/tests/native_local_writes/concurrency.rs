@@ -57,7 +57,7 @@ fn a_branch_that_moved_underneath_is_never_overwritten() {
     staged(&pair);
     let other = branch_id(&pair.native, "other").unwrap();
     // after the commit's own preflight a competing writer moves the branch (a hook is the user's code: it runs Git)
-    let script = format!("git update-ref refs/heads/main {other}");
+    let script = format!("{} update-ref refs/heads/main {other}", crate::common::git_in_sh());
     let folder = git_dir(&pair.native).join("hooks");
     std::fs::create_dir_all(&folder).unwrap();
     crate::common::write_hook(folder.join("commit-msg"), format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -145,7 +145,7 @@ fn a_waiting_writer_gets_the_lock_when_it_is_released() {
 }
 
 #[test]
-fn case_folding_is_ascii_only_and_its_timing_scales() {
+fn case_folding_is_ascii_only() {
     let sb = Sandbox::new("conc_fold");
     let pair = Pair::empty(&sb);
     let dir = &pair.native;
@@ -159,6 +159,11 @@ fn case_folding_is_ascii_only_and_its_timing_scales() {
     txn.commit().unwrap();
     let listing = git_ok(dir, &["-c", "core.quotepath=false", "ls-files"]);
     assert_eq!(listing.lines().count(), 2, "{listing}");
+    // The rest writes a file under one spelling and finds it under another: a disk that ignores capitals.
+    if !super::g2fix3_writer::disk_ignores_case(dir) {
+        evidence("case folding", "the folded spellings are not run: this disk tells capitals apart");
+        return;
+    }
     // ASCII case still folds: a file that differs only in ASCII case keeps the spelling already in the index
     write(dir, "Docs/Readme.txt", "r\n");
     let mut txn = IndexTxn::begin(dir, "test").unwrap();

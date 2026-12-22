@@ -206,6 +206,9 @@ pub(crate) fn take(
                 return Err("the file was written but the index has no entry for it".to_string());
             }
         }
+        // Neither of Git's two commands refreshes the other entries, but their writes of the index compare the racily clean
+        // ones as `git add` reads a file (one with converted line ends keeps its size)
+        native_write::staging::smudge_racy_entries(&mut txn, git, OP).map_err(|e| e.message().to_string())?;
         txn.commit_if_changed().map(|_| ()).map_err(|e| e.message().to_string())
     });
     if let Err(cause) = saved {

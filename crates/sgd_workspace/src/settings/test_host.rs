@@ -218,7 +218,7 @@ impl TestHost {
 
     /// Runs the `git` command line in `directory` with the private configuration `open_checkout` wrote.
     pub fn git_cli(&self, directory: &Path, arguments: &[&str]) -> String {
-        let executable = Git::find().expect("Git").executable().expect("a command Git").to_path_buf();
+        let executable = test_git().expect("Git");
         let output = Command::new(executable)
             .args(arguments)
             .current_dir(directory)
@@ -234,7 +234,7 @@ impl TestHost {
     /// A disposable repository with a private Git configuration, opened as the shell's checkout. `None` when Git is
     /// not installed (the caller skips the test).
     pub fn open_checkout(&self, name: &str) -> Option<(Git, RepositoryLocation, PathBuf)> {
-        let found = Git::find().ok()?;
+        let executable = test_git()?;
         let config = self.root.join("gitconfig");
         std::fs::write(
             &config,
@@ -246,7 +246,6 @@ impl TestHost {
             ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
             ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
         ];
-        let executable = found.executable().expect("a command Git").to_path_buf();
         let directory = self.root.join(name);
         std::fs::create_dir_all(&directory).ok()?;
         let mut init = Command::new(&executable);
@@ -264,5 +263,14 @@ impl TestHost {
             checkout_path: directory.to_string_lossy().into_owned(),
         });
         Some((git, location, directory))
+    }
+}
+
+/// The Git these tests compare with: by its full path where the run names one (`git` on `PATH` may be a stand-in that
+/// fails, as in CI's tripwire job), else the installed one; `None` without a Git.
+fn test_git() -> Option<PathBuf> {
+    match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|path| !path.is_empty()) {
+        Some(chosen) => Some(PathBuf::from(chosen)),
+        None => Git::find().ok()?.executable().map(Path::to_path_buf),
     }
 }

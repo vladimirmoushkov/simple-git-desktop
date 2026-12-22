@@ -1539,7 +1539,7 @@ impl Git {
                     let tracking = format!("refs/remotes/origin/{branch}");
                     let mut logs = vec!["HEAD".to_string(), name.clone()];
                     if repo.find_reference(&tracking).is_ok()
-                        || crate::network_packed::read_packed(repo.commondir(), &tracking).is_some()
+                        || crate::network_packed::read_packed(repo.commondir(), Format::of_id(oid), &tracking).is_some()
                     {
                         repo.reference_symbolic("refs/remotes/origin/HEAD", &tracking, true, &reason)
                             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;

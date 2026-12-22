@@ -4,6 +4,7 @@
 
 use crate::cancel::Cancel;
 use crate::native_write::hooks::{HookSet, Strength};
+use crate::object_id::{Format, zero_beside};
 use anyhow::Result;
 use git2::{Oid, Repository, Signature};
 use std::collections::HashSet;
@@ -473,7 +474,7 @@ pub(crate) fn apply(
             continue;
         }
         let old = if by_file.contains(&update) {
-            packed::read_packed(&common, &update.local)
+            packed::read_packed(&common, Format::of_id(update.oid), &update.local)
         } else {
             repo.refname_to_id(&update.local).ok()
         };
@@ -569,8 +570,6 @@ pub(crate) struct Stopped {
     pub entries_written: usize,
 }
 
-const ZERO: &str = "0000000000000000000000000000000000000000";
-
 /// One `reference-transaction` call for a line, `state` being prepared, committed or aborted.
 /// The one place the fetch announces a state to the `reference-transaction` hook (the pull's and the submodules' calls
 /// go through it as well), so that a shared announcer can replace it.
@@ -607,7 +606,12 @@ pub(crate) enum Batching {
 }
 
 fn update_line(old: Option<Oid>, update: &Update) -> String {
-    format!("{} {} {}\n", old.map(|id| id.to_string()).unwrap_or_else(|| ZERO.to_string()), update.oid, update.local)
+    format!(
+        "{} {} {}\n",
+        old.map(|id| id.to_string()).unwrap_or_else(|| zero_beside(update.oid).to_string()),
+        update.oid,
+        update.local
+    )
 }
 
 /// The writes in the order Git makes them: one for each FETCH_HEAD entry that has a local reference (`fetched_order`: the
@@ -724,9 +728,11 @@ pub(crate) fn apply_with_hooks(
     let mut sorted_deletes: Vec<String> = deletes.to_vec();
     sorted_deletes.sort();
     let deletes = &sorted_deletes[..];
-    let del: String = deletes.iter().map(|name| format!("{ZERO} {ZERO} {name}\n")).collect();
+    let ids = crate::native_write::format_of(repo).map_err(|error| stop(error, 0))?;
+    let zero = ids.zero_hex();
+    let del: String = deletes.iter().map(|name| format!("{zero} {zero} {name}\n")).collect();
     let upd: String = order.iter().map(|&index| update_line(writes[index].2, writes[index].0)).collect();
-    let any_packed = deletes.iter().any(|name| packed::read_packed(&common, name).is_some());
+    let any_packed = deletes.iter().any(|name| packed::read_packed(&common, ids, name).is_some());
     let has_deletes = !deletes.is_empty();
     // `FETCH_HEAD`: an atomic fetch that stops has written none of it, a plain one has all (but when the prune stops it)
     let kept = if batching == Batching::Atomic { 0 } else { all_entries };
@@ -866,7 +872,9 @@ impl FollowHead {
             Some(text) if text.starts_with("warn-if-not-") => {
                 (FollowHead::Warn(Some(text["warn-if-not-".len()..].to_string())), None)
             }
-            Some(text) => (FollowHead::Create, Some(format!("warning: unrecognized followRemoteHEAD value '{text}' ignored"))),
+            Some(text) => {
+                (FollowHead::Create, Some(format!("warning: unrecognized followRemoteHEAD value '{text}' ignored")))
+            }
         }
     }
 }
@@ -928,6 +936,7 @@ pub(crate) fn follow_remote_head(
     if matches!(mode, FollowHead::Never) || repo.find_reference(target).is_err() {
         return Ok(None);
     }
+    let zero = crate::native_write::format_of(repo)?.zero_hex();
     let name = format!("refs/remotes/{remote}/HEAD");
     let current =
         repo.find_reference(&name).ok().map(|reference| reference.symbolic_target().ok().flatten().map(str::to_string));
@@ -941,17 +950,18 @@ pub(crate) fn follow_remote_head(
             return Ok(None);
         }
         if let Some(hooks) = hooks.as_deref_mut() {
-            let line = format!("{ZERO} ref:{target} {name}\n");
+            let line = format!("{zero} ref:{target} {name}\n");
             gate(hooks, "preparing", &line, &[line.as_str()], cancel)?;
         }
-        let advice = repo.config().ok().and_then(|config| config.get_bool("advice.fetchRemoteHEADWarn").ok()).unwrap_or(true);
+        let advice =
+            repo.config().ok().and_then(|config| config.get_bool("advice.fetchRemoteHEADWarn").ok()).unwrap_or(true);
         return Ok(Some(head_differs_warning(repo, remote, remote_branch, now, advice)));
     }
     let needs = match mode {
         FollowHead::Always => current.as_ref().is_none_or(|now| now.as_deref() != Some(target)),
         _ => current.is_none(),
     };
-    let line = format!("{ZERO} ref:{target} {name}\n");
+    let line = format!("{zero} ref:{target} {name}\n");
     if let Some(hooks) = hooks.as_deref_mut() {
         gate(hooks, "preparing", &line, &[line.as_str()], cancel)?;
         if !needs {

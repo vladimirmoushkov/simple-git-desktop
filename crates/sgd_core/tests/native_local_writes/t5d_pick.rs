@@ -373,7 +373,8 @@ fn install_hooks(pair: &Pair, names: &[&str]) {
         std::fs::create_dir_all(&folder).unwrap();
         for hook in names {
             let body = format!(
-                "#!/bin/sh\necho \"== {hook} $* [$(ls .git | grep -E '^(CHERRY_PICK_HEAD|MERGE_MSG|ORIG_HEAD|AUTO_MERGE|COMMIT_EDITMSG)$' | tr '\\n' ' ')] $(git -C . log -1 --format=%s 2>/dev/null)\" >> .git/hooklog\n"
+                "#!/bin/sh\necho \"== {hook} $* [$(ls .git | grep -E '^(CHERRY_PICK_HEAD|MERGE_MSG|ORIG_HEAD|AUTO_MERGE|COMMIT_EDITMSG)$' | tr '\\n' ' ')] $({git} -C . log -1 --format=%s 2>/dev/null)\" >> .git/hooklog\n",
+                git = crate::common::git_in_sh()
             );
             crate::common::write_hook(folder.join(hook), body).unwrap();
         }

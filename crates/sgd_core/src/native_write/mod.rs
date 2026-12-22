@@ -42,6 +42,7 @@ pub mod merge_state;
 pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
+pub mod refresh;
 pub mod rewrite;
 pub mod staging;
 pub mod worktree_guard;

@@ -13,6 +13,7 @@ use crate::process::{GitResult, RunOptions, StreamOptions, git_error, safe_error
 use crate::progress::{Progress, TrackedOperation};
 use crate::ref_store::{Pseudo, pseudo_bytes};
 use crate::repository::require_worktree;
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -48,7 +49,7 @@ impl Git {
         if options.mainline == Some(0) {
             return Err(invalid_argument("A merge commit's parent is numbered from 1."));
         }
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, WriteKind::CherryPick, cancel, progress, None, || {
             let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it first."), -1));
@@ -93,7 +94,7 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<CherryPickResult> {
-        self.sequencer_step(location, "--continue", progress, cancel)
+        self.sequencer_step(location, WriteKind::ContinueCherryPick, "--continue", progress, cancel)
     }
 
     /// `git cherry-pick --skip` (Git 2.23+): drops the commit Git stopped on and picks the rest.
@@ -103,7 +104,7 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<CherryPickResult> {
-        self.sequencer_step(location, "--skip", progress, cancel)
+        self.sequencer_step(location, WriteKind::SkipCherryPick, "--skip", progress, cancel)
     }
 
     /// `git cherry-pick --abort`: returns the branch, the index and the working tree to where they were.
@@ -124,7 +125,7 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, WriteKind::AbortCherryPick, cancel, progress, None, || {
             if self.is_native() {
                 require_worktree(location)?;
                 return crate::native_write::pick::abort_cherry_pick(self, location, progress, cancel);
@@ -140,11 +141,12 @@ impl Git {
     fn sequencer_step(
         &self,
         location: &RepositoryLocation,
+        write: WriteKind,
         step: &str,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<CherryPickResult> {
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
             let directory = require_worktree(location)?;
             let Some(before) = read_sequencer_files(&location.git_directory) else {
                 return Err(git_error("No cherry-pick is in progress.", -1));

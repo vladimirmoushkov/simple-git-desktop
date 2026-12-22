@@ -6,6 +6,7 @@ use crate::cancel::Cancel;
 use crate::model::{ConflictSide, RepositoryLocation};
 use crate::process::{RunOptions, git_error};
 use crate::repository::require_worktree;
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::collections::HashSet;
 
@@ -24,7 +25,7 @@ impl Git {
         if path.is_empty() {
             anyhow::bail!("A path is required.");
         }
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, WriteKind::TakeConflictSide, cancel, None, || {
             let directory = require_worktree(location)?;
             if self.is_native() {
                 return crate::native_conflict_side::take(self, location, path, side, cancel);

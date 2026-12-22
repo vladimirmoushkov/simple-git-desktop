@@ -1,4 +1,4 @@
-//! Which kinds of repository the engine works in ([`unread_format`]): `Git::open` asks it for the repository of the call.
+//! Which kinds of repository the engine works in: `Git::open` asks [`unread_format`] for the repository of the call.
 //! A repository that is not the one the call is for (a submodule, a repository inside the working folder, the target of a
 //! push into a folder) is met later, under the write lock of another one, so [`open`] asks the same before the first write.
 //!
@@ -6,6 +6,9 @@
 //! the engine's own code still takes every id for SHA-1 and every reference for a file: it would then write an id of the
 //! wrong kind into an index, or `HEAD` and a log as files into a reftable repository. [`open`] gives the same refusal
 //! with either libgit2.
+//!
+//! The two answers are apart, because `Git::open` may take a format for reading while a write still meets such a
+//! repository under another one's lock, where `write_guard` does not see it.
 
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
@@ -55,7 +58,7 @@ pub(crate) fn open(folder: &Path) -> Result<Repository, NotOpened> {
         Some(format) => NotOpened::Format(format),
         None => NotOpened::Git(error),
     })?;
-    match unread_format(&repository).map_err(NotOpened::Git)? {
+    match special_format(&repository).map_err(NotOpened::Git)? {
         Some(format) => Err(NotOpened::Format(format)),
         None => Ok(repository),
     }
@@ -69,9 +72,13 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
     }
 }
 
-/// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all). Git takes the two
-/// extensions from the repository's own `config` only.
+/// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all).
 pub(crate) fn unread_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
+    special_format(repository)
+}
+
+/// What is not SHA-1 with references in files. Git takes the two extensions from the repository's own `config` only.
+fn special_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
     if Format::of(repository)? != Format::Sha1 {
         return Ok(Some(UnreadFormat::Sha256));
     }

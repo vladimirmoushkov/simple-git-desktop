@@ -614,7 +614,7 @@ fn names_commit(folder: &Path, id: Oid) -> bool {
 
 /// The fields of an index entry the clean check needs.
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     id: Oid,
     mode: u32,
     flags: u16,
@@ -642,6 +642,12 @@ impl Entry {
     /// `CE_VALID` (assume-unchanged) and skip-worktree: Git does not look at the file.
     fn not_looked_at(&self) -> bool {
         self.flags & 0x8000 != 0 || self.flags_extended & 0x4000 != 0
+    }
+}
+
+impl From<&IndexEntry> for Entry {
+    fn from(entry: &IndexEntry) -> Entry {
+        Entry::of(entry)
     }
 }
 
@@ -708,7 +714,7 @@ fn stat_check(
 }
 
 /// Reads what a worker needs: the file's bytes as Git would put them in the repository, hashed.
-fn content_id(
+pub(super) fn content_id(
     repo: &Repository,
     converter: &Converter,
     workdir: &Path,

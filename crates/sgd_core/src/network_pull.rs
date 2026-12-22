@@ -321,10 +321,10 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             ),
         )
     };
-    // The racily clean entries are compared with their files before the move, by the attributes the files were written with:
-    // Git's fast-forward refreshes the index first (`checkout_fast_forward`) and takes an entry found clean there as up to
-    // date from then on, also when the new commit's attributes no longer explain the file's line ends.
-    if let Err(error) = native_write::staging::smudge_racy_entries(&mut txn, git, OP) {
+    // Git's fast-forward refreshes the index first (`checkout_fast_forward`), while the files and the attributes are still
+    // those of the old commit: see `native_write::refresh`.
+    let replaced = changes.iter().map(|change| change.path.as_str());
+    if let Err(error) = native_write::refresh::refresh_index(&mut txn, git, OP, replaced) {
         let cause = error.message();
         return Err(stop(
             &mut hooks,
@@ -345,7 +345,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             return Err(stop(&mut hooks, error));
         }
     };
-    // Not compared again, as in a switch: see `native_write::branches`.
+    // the refresh left the paths of the move out; the write has just filled the entries of the files it made
     txn.mark_fresh(applied.written.iter().cloned());
     match txn.commit_if_changed() {
         Ok(_) => {}

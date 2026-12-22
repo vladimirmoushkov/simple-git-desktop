@@ -10,6 +10,7 @@ use crate::process::{full_path, git_error};
 use crate::progress::{Progress, TrackedOperation};
 use crate::repository::{ensure_branch_name, require_worktree};
 use crate::submodules::submodule_path;
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::fs;
 use std::io::ErrorKind;
@@ -34,7 +35,7 @@ impl Git {
         }
         let mut args = strings(&["submodule", "update", "--init", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
-        self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+        self.in_write_lock_with_progress(checkout, WriteKind::InitializeSubmodules, cancel, progress, None, || {
             if self.is_native() {
                 return self.native_update_submodules(checkout, paths, true, progress, cancel);
             }
@@ -54,12 +55,19 @@ impl Git {
     ) -> Result<()> {
         let mut args = strings(&["submodule", "update", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
-        self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
-            if self.is_native() {
-                return self.native_update_submodules(checkout, paths, false, progress, cancel);
-            }
-            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
-        })
+        self.in_write_lock_with_progress(
+            checkout,
+            WriteKind::CheckOutRecordedSubmodules,
+            cancel,
+            progress,
+            None,
+            || {
+                if self.is_native() {
+                    return self.native_update_submodules(checkout, paths, false, progress, cancel);
+                }
+                self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
+            },
+        )
     }
 
     /// `git submodule update --remote -- <path>`: fetches the submodule and checks out the tip of the branch
@@ -73,7 +81,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         let args = strings(&["submodule", "update", "--remote", "--progress", "--", path]);
-        self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+        self.in_write_lock_with_progress(checkout, WriteKind::CheckOutLatestSubmodule, cancel, progress, None, || {
             if self.is_native() {
                 return self.native_update_remote(checkout, path, progress, cancel);
             }
@@ -85,9 +93,18 @@ impl Git {
     /// C#: `SyncSubmoduleUrlAsync`.
     pub fn sync_submodule_url(&self, checkout: &RepositoryLocation, path: &str) -> Result<()> {
         if self.is_native() {
-            return self.in_write_lock(checkout, &Cancel::new(), None, || self.native_sync_submodule(checkout, path));
+            return self.in_write_lock(checkout, WriteKind::SyncSubmoduleUrl, &Cancel::new(), None, || {
+                self.native_sync_submodule(checkout, path)
+            });
         }
-        self.mutate(checkout, &strings(&["submodule", "sync", "--recursive", "--", path]), true, false, None)
+        self.mutate(
+            checkout,
+            WriteKind::SyncSubmoduleUrl,
+            &strings(&["submodule", "sync", "--recursive", "--", path]),
+            true,
+            false,
+            None,
+        )
     }
 
     /// `git submodule add [-b <branch>] -- <url> <path>`: clones the repository into `path` (relative to the checkout,
@@ -109,7 +126,7 @@ impl Git {
             ));
         }
         let relative = submodule_path(path)?;
-        self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+        self.in_write_lock_with_progress(checkout, WriteKind::AddSubmodule, cancel, progress, None, || {
             if self.is_native() {
                 if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
                     ensure_branch_name(branch)?;
@@ -159,7 +176,7 @@ impl Git {
     /// submodule's own repository under `.git/modules`, so its commits stay. C#: `RemoveSubmoduleAsync`.
     pub fn remove_submodule(&self, checkout: &RepositoryLocation, path: &str) -> Result<()> {
         let relative = submodule_path(path)?;
-        self.in_write_lock(checkout, &Cancel::new(), None, || {
+        self.in_write_lock(checkout, WriteKind::RemoveSubmodule, &Cancel::new(), None, || {
             let worktree = require_worktree(checkout)?;
             self.run_mutation(&worktree, &strings(&["submodule", "deinit", "--force", "--", &relative]), true, None)?;
             self.run_mutation(&worktree, &strings(&["rm", "--quiet", "--", &relative]), true, None)

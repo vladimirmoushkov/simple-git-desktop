@@ -6,9 +6,11 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
 use crate::native::{ReadRoute, file_stamp};
+use crate::object_id::Format;
 use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{GitResult, git_error};
 use crate::repository::require_worktree;
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::path::Path;
 
@@ -90,15 +92,15 @@ impl Git {
         let entries: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
         let lease = self.engine().open(self, location.command_directory(), location)?;
         let repo = lease.repository();
+        let ids = Format::of(repo).ok()?;
         let mut output = String::new();
         for line in entries.iter().rev() {
             // "<old> <new> <committer> <time> <zone>\t<message>"
-            let id = (line.len() >= 82 && line.as_bytes()[40] == b' ' && line.as_bytes()[81] == b' ')
-                .then(|| &line[41..81])?;
-            if !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) || id.bytes().all(|b| b == b'0') {
+            let (_, id, _) = ids.reflog_ids(line).filter(|(_, _, rest)| rest.starts_with(' '))?;
+            if !ids.is_written_id(id) || id == ids.zero_hex() {
                 return None;
             }
-            let commit = repo.find_commit(git2::Oid::from_str(id).ok()?).ok()?;
+            let commit = repo.find_commit(ids.parse(id).ok()?).ok()?;
             let subject = line.find('\t').map_or("", |tab| &line[tab + 1..]);
             if !output.is_empty() {
                 output.push('\0');
@@ -122,7 +124,7 @@ impl Git {
         include_untracked: bool,
         cancel: &Cancel,
     ) -> Result<StashPushResult> {
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, WriteKind::Stash, cancel, None, || {
             let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before stashing."), 1));
@@ -163,7 +165,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<StashApplyResult> {
         ensure_object_id(&stash.id)?;
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, WriteKind::ApplyStash, cancel, None, || {
             let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
@@ -206,7 +208,7 @@ impl Git {
     /// Drops `stash` (`git stash drop stash@{n}`) after checking that it is still that commit (C#: `DropStashAsync`).
     pub fn drop_stash(&self, location: &RepositoryLocation, stash: &StashEntry, cancel: &Cancel) -> Result<()> {
         ensure_object_id(&stash.id)?;
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, WriteKind::DropStash, cancel, None, || {
             let directory = require_worktree(location)?;
             if !self.drop_if_current(&directory, stash)? {
                 return Err(git_error(STASH_LIST_CHANGED, 1));

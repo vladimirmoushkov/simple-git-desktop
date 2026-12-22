@@ -1206,7 +1206,9 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) {
-            let output = std::process::Command::new("git")
+            // by its full path where the run names one: `git` on `PATH` may be a stand-in that fails (CI's tripwire)
+            let git = std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|path| !path.is_empty());
+            let output = std::process::Command::new(git.unwrap_or_else(|| "git".into()))
                 .current_dir(self.repo())
                 .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
                 .env("GIT_CONFIG_NOSYSTEM", "1")

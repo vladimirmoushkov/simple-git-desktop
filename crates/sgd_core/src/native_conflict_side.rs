@@ -103,8 +103,12 @@ pub(crate) fn take(
         .filter_map(|c| c.our.or(c.their).or(c.ancestor).map(|e| e.path))
         .collect();
     for other in paths {
-        let name = String::from_utf8_lossy(&other).into_owned();
-        scratch.conflict_remove(Path::new(&name)).map_err(|e| native_write::fatal(&e))?;
+        // (its bytes: a name need not be UTF-8 text)
+        let name = crate::paths::from_bytes(&other).ok_or_else(|| {
+            let shown = String::from_utf8_lossy(&other).into_owned();
+            unsupported_error(OP, format!("{shown} is not a name a file can have here; nothing was changed"))
+        })?;
+        scratch.conflict_remove(&name).map_err(|e| native_write::fatal(&e))?;
         // the other paths keep a plain entry of their own, so that they stay tracked for the proof
         if let Some(theirs) = conflict_any(&txn.index, &name) {
             let _ = scratch.add(&theirs);
@@ -315,8 +319,8 @@ impl<'a> Cleaner<'a> {
 }
 
 /// Any entry of a conflicted path (ours, else theirs, else the base), as a plain stage-0 entry.
-fn conflict_any(index: &Index, path: &str) -> Option<IndexEntry> {
-    let conflict = index.conflict_get(Path::new(path)).ok()?;
+fn conflict_any(index: &Index, path: &Path) -> Option<IndexEntry> {
+    let conflict = index.conflict_get(path).ok()?;
     let mut entry = conflict.our.or(conflict.their).or(conflict.ancestor)?;
     entry.flags &= !0x3000;
     Some(entry)

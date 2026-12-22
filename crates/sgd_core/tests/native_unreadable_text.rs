@@ -745,3 +745,38 @@ fn a_picked_commit_in_another_character_set_is_picked_as_git_picks_it_or_refused
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------------------- the index
+
+/// Taking a side of one file beside another conflicted file whose name is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_side_is_taken_beside_a_conflicted_name_that_is_not_utf_8() {
+    use std::os::unix::ffi::OsStrExt;
+    let other = std::ffi::OsStr::from_bytes(b"f\xe9.txt");
+    for (side, option) in [(sgd_core::ConflictSide::Theirs, "--theirs"), (sgd_core::ConflictSide::Ours, "--ours")] {
+        let sb = Sandbox::new("unreadable_side");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            let both = |text: &str| {
+                std::fs::write(d.join(other), text).unwrap();
+                write(d, "a.txt", text);
+                git_ok(d, &["add", "-A"]);
+            };
+            both("1\n");
+            git_dated_ok(d, T0, &["commit", "-q", "-m", "one"]);
+            git_ok(d, &["switch", "-q", "-c", "side"]);
+            both("side\n");
+            git_dated_ok(d, T0 + 1, &["commit", "-q", "-m", "side"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            both("main\n");
+            git_dated_ok(d, T0 + 2, &["commit", "-q", "-m", "main"]);
+            assert_eq!(git_dated_try(d, T0 + 3, &["merge", "refs/heads/side"]).code, 1, "fixture");
+        });
+        git_ok(&pair.git, &["checkout", "-q", option, "--", "a.txt"]);
+        git_ok(&pair.git, &["add", "a.txt"]);
+        native().take_conflict_side(&pair.location(), "a.txt", side, &Cancel::new()).unwrap();
+        assert_eq!(snapshot(&pair.native), snapshot(&pair.git), "{option}");
+        assert_eq!(std::fs::read(pair.native.join(other)).unwrap(), std::fs::read(pair.git.join(other)).unwrap());
+    }
+}

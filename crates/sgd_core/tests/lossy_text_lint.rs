@@ -91,7 +91,7 @@ const LOSSY: &[Place] = &[
     ("native.rs", "unreadable_include", 1, "open LOW, core: matched against includeIf hasconfig"),
     ("native_attributes.rs", "parse_line", 1, ASCII),
     ("native_attributes.rs", "parse_states", 2, "open LOW, core: the name of a diff driver in the configuration"),
-    ("native_conflict_side.rs", "take", 1, "open MEDIUM, merge: a conflict is looked up by this name"),
+    ("native_conflict_side.rs", "take", 1, SHOWN),
     ("native_ignore.rs", "list", 1, SHOWN),
     ("native_open.rs", "ownership_message", 1, SHOWN),
     ("native_open.rs", "trimmed", 1, "open MEDIUM, core: a Git folder that is not UTF-8 becomes another path"),

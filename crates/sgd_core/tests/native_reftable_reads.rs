@@ -330,3 +330,93 @@ fn an_operation_that_cannot_be_read_is_never_none() {
     assert!(error.contains("sequencer/todo cannot be read"), "{error}");
     assert!(git.read_cherry_pick_state(&at).is_err());
 }
+
+// ------------------------------------------------------------------------------------------------- the refresh stamp
+
+/// Every change of a reference moves the fingerprints, however fast the changes follow each other: the list of the
+/// tables keeps its size, and here its time is set back to what it was.
+#[test]
+fn a_reference_that_moves_moves_the_stamp() {
+    use sgd_core::RepositoryChanges as Changes;
+    let fixture = formats::make(Kind::ReftableSha1, "stamp");
+    let git = common::native([]);
+    let (main, side) = (location(&fixture.repo), location(&fixture.side));
+    let own = |at: &RepositoryLocation| at.git_directory.join("reftable").join("tables.list");
+    let steps: [(&str, &Path, &[&str]); 8] = [
+        ("a branch", &fixture.repo, &["branch", "fresh"]),
+        ("a branch moves", &fixture.repo, &["branch", "--force", "fresh", "side"]),
+        ("a branch goes", &fixture.repo, &["branch", "-D", "fresh"]),
+        ("a tag", &fixture.repo, &["tag", "fresh-tag"]),
+        ("HEAD", &fixture.repo, &["symbolic-ref", "HEAD", "refs/heads/unborn"]),
+        ("the stash", &fixture.repo, &["stash", "drop", "--quiet"]),
+        ("a linked worktree's HEAD", &fixture.side, &["checkout", "--quiet", "--detach"]),
+        ("a linked worktree's own reference", &fixture.side, &["update-ref", "refs/worktree/mine", "HEAD"]),
+    ];
+    for (what, checkout, args) in steps {
+        let before = [&main, &side].map(|at| git.read_repository_stamp(at));
+        assert_eq!(before, [&main, &side].map(|at| git.read_repository_stamp(at)), "{what}: nothing changed");
+        let stash = git.read_stash_stamp(&main);
+        let lists = [own(&main), own(&side)];
+        let times = [&main, &side].map(|at| std::fs::metadata(own(at)).unwrap().modified().unwrap());
+        run(checkout, args);
+        for (list, time) in lists.iter().zip(times) {
+            std::fs::File::options().write(true).open(list).unwrap().set_modified(time).unwrap();
+        }
+        let from_main = git.read_repository_stamp(&main).compare_to(Some(&before[0]));
+        let from_side = git.read_repository_stamp(&side).compare_to(Some(&before[1]));
+        if checkout == fixture.repo {
+            for (seen, moved) in [("main", from_main), ("side", from_side)] {
+                assert!(moved.has(Changes::REFERENCES), "{what}, from {seen}: {moved:?}");
+                assert!(moved.has(Changes::WORKTREES), "{what}, from {seen}: {moved:?}");
+            }
+            assert!(from_main.has(Changes::HEAD), "{what}: {from_main:?}");
+            assert_ne!(git.read_stash_stamp(&main), stash, "{what}");
+        } else {
+            // a linked worktree has its HEAD in a store of its own
+            assert!(from_main.has(Changes::WORKTREES), "{what}: {from_main:?}");
+            assert!(from_side.has(Changes::HEAD) && from_side.has(Changes::REFERENCES), "{what}: {from_side:?}");
+        }
+    }
+}
+
+/// A kept handle has the settings of the branch it was opened on: another branch, another handle.
+#[test]
+fn an_onbranch_include_follows_a_switch() {
+    for kind in KINDS {
+        let fixture = formats::make(kind, "onbranch");
+        let git = common::native([]);
+        for checkout in [&fixture.repo, &fixture.side] {
+            let at = location(checkout);
+            run(checkout, &["config", "includeIf.onbranch:elsewhere.path", "elsewhere.cfg"]);
+            std::fs::write(at.common_directory.join("elsewhere.cfg"), "[user]\n\tname = Elsewhere\n").unwrap();
+            let before = run(checkout, &["symbolic-ref", "HEAD"]);
+            for branch in [before.trim(), "refs/heads/elsewhere", before.trim()] {
+                run(checkout, &["symbolic-ref", "HEAD", branch]);
+                let theirs = run(checkout, &["config", "user.name"]);
+                let ours = git.configured_author(Some(&at)).unwrap().identity.name;
+                assert_eq!(ours, theirs.trim(), "{kind:?}, {branch}, {}", checkout.display());
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------- locks left behind
+
+#[test]
+fn a_lock_left_in_a_store_is_reported() {
+    let fixture = formats::make(Kind::ReftableSha1, "locks");
+    let at = location(&fixture.side);
+    let since = std::time::SystemTime::now();
+    assert!(sgd_core::operations::lock_residue(&at, since).is_empty());
+    let mut locks = Vec::new();
+    for store in [at.common_directory.join("reftable"), at.git_directory.join("reftable")] {
+        for name in ["tables.list.lock", "0x000000000001-0x000000000002-0a0b0c0d.ref.lock"] {
+            std::fs::write(store.join(name), "").unwrap();
+            locks.push(store.join(name));
+        }
+    }
+    let mut found = sgd_core::operations::lock_residue(&at, since);
+    found.sort();
+    locks.sort();
+    assert_eq!(found, locks);
+}

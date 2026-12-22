@@ -437,9 +437,9 @@ fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
         location.common_directory.join("commondir"),
         location.git_directory.join("commondir"),
         location.common_directory.join("objects").join("pack"),
-        // `includeIf "onbranch:"` is decided by HEAD when the configuration is loaded.
-        crate::ref_store::files::head_stamp_file(&location.git_directory),
     ];
+    // `includeIf "onbranch:"` is decided by HEAD when the configuration is loaded.
+    files.extend(crate::ref_store::files::head_stamp_files(&location.git_directory));
     files.extend(git.shared_config_files());
     // The files the configuration files include (and theirs, a few levels down): libgit2 reads them once per handle.
     let mut index = 0;
@@ -457,6 +457,9 @@ fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
 }
 
 pub(crate) fn file_stamp(path: &Path) -> String {
+    if let Some(content) = crate::ref_store::files::content_stamp(path) {
+        return content;
+    }
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => format!("{}:{:?}", m.len(), m.modified().ok()),
         Ok(m) => format!("d:{:?}", m.modified().ok()),

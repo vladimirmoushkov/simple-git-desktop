@@ -19,7 +19,11 @@ fn ticks(time: std::io::Result<std::time::SystemTime>) -> i64 {
 }
 
 /// C#: `FileStamps.Of`: "length:ticks" for a file, "d:ticks" for a folder, "-" when missing, "?" when unreadable.
+/// (For a list of reference tables its content: `ref_store::files::content_stamp`.)
 pub(crate) fn file_stamp_of(path: &Path) -> String {
+    if let Some(content) = ref_files::content_stamp(path) {
+        return content;
+    }
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => format!("{}:{}", m.len(), ticks(m.modified())),
         Ok(m) => format!("d:{}", ticks(m.modified())),
@@ -94,7 +98,7 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
     configuration.add(&file_stamp_of(&common.join("remotes"))).add(&file_stamp_of(&common.join("branches")));
 
     let mut worktrees = Fnv::new();
-    worktrees.add(&file_stamp_of(&ref_files::head_stamp_file(common)));
+    add_head(&mut worktrees, common);
     let metadata = common.join("worktrees");
     worktrees.add(&file_stamp_of(&metadata));
     if let Ok(entries) = std::fs::read_dir(&metadata) {
@@ -102,7 +106,7 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
         folders.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for entry in folders {
             worktrees.add(&entry.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-            worktrees.add(&file_stamp_of(&ref_files::head_stamp_file(&entry)));
+            add_head(&mut worktrees, &entry);
             for name in ["gitdir", "locked", "commondir"] {
                 worktrees.add(&file_stamp_of(&entry.join(name)));
             }
@@ -122,7 +126,7 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
     let mut fetch = Fnv::new();
     fetch.add(&file_stamp_of(&git.join("FETCH_HEAD"))).add(&file_stamp_of(&common.join("FETCH_HEAD")));
     let mut head = Fnv::new();
-    head.add(&file_stamp_of(&ref_files::head_stamp_file(git)));
+    add_head(&mut head, git);
     let mut index = Fnv::new();
     index.add(&file_stamp_of(&git.join("index")));
     RepositoryStamp {
@@ -132,6 +136,12 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
         configuration: configuration.value(),
         worktrees: worktrees.value(),
         fetch_head: fetch.value(),
+    }
+}
+
+fn add_head(hash: &mut Fnv, git_directory: &Path) {
+    for file in ref_files::head_stamp_files(git_directory) {
+        hash.add(&file_stamp_of(&file));
     }
 }
 

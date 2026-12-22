@@ -17,7 +17,7 @@
 //!   escaped, the section's name with `"` and `\` escaped.
 //!
 //! A configuration file this code cannot read the way Git does (a value continued over lines, a legacy `[a.b]`
-//! header, text that is not UTF-8, a byte order mark, a bad line) is an `Unsupported` error that names it, raised
+//! header, a byte order mark, a bad line) is an `Unsupported` error that names it, raised
 //! before anything is written. The file is replaced through `config.lock`; a lock somebody else holds is reported and
 //! never removed. The address is never part of an error text: it can hold a password.
 

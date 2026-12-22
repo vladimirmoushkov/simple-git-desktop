@@ -462,8 +462,10 @@ impl Journal {
                 |text| crate::native_write::config_text::restore_branch_sections(text, &before, &after, &name, &ours),
             );
             // a value of ours that somebody else changed was kept: say so
-            if let Some(now) = crate::native_write::config_text::read_text(common_config) {
-                notes.extend(crate::native_write::config_text::changed_by_others(&now, &name, &ours));
+            match crate::native_write::config_text::read_text(common_config) {
+                Ok(Some(now)) => notes.extend(crate::native_write::config_text::changed_by_others(&now, &name, &ours)),
+                Ok(None) => {}
+                Err(error) => notes.push(format!("the settings of branch.{name} may be left: {error:#}")),
             }
         }
         if let Some((full, id)) = self.branch.take() {
@@ -886,6 +888,8 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     let BuildRequest { path, existing, branch, full_branch, target, who, cancel, .. } = *request;
     // the branch, then its settings
     if let Some(start) = request.new_start {
+        // the settings as they are, for the undo: a file that cannot be read stops the call before the branch is made
+        let settings = crate::native_write::config_text::read_text(&ctx.common.join("config"))?;
         identity::update_ref(
             &ctx.repo,
             full_branch,
@@ -902,12 +906,13 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         if let Some((remote, merge)) = request.tracking {
             let mut config =
                 git2::Config::open(&ctx.common.join("config")).map_err(|e| crate::native_write::fatal(&e))?;
-            journal.config_before = crate::native_write::config_text::read_text(&ctx.common.join("config"));
+            journal.config_before = settings;
             journal.config_section_of = Some(branch.to_string());
             journal.config_set = vec![("remote".into(), remote.to_string()), ("merge".into(), merge.to_string())];
             config.set_str(&format!("branch.{branch}.remote"), remote).map_err(|e| crate::native_write::fatal(&e))?;
             config.set_str(&format!("branch.{branch}.merge"), merge).map_err(|e| crate::native_write::fatal(&e))?;
-            journal.config_after = crate::native_write::config_text::read_text(&ctx.common.join("config"));
+            journal.config_after =
+                crate::native_write::config_text::read_text(&ctx.common.join("config")).ok().flatten();
         }
     }
     cancel.check()?;

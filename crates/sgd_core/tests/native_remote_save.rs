@@ -142,6 +142,26 @@ fn compare(pair: &Pair, label: &str, config: &str, steps: &[(bool, &str, &str)],
 
 fn no_extra(_: &Path) {}
 
+/// Git reads a configuration that is not UTF-8, and writes the remote into it with every other byte as it was.
+#[test]
+fn a_configuration_that_is_not_utf_8_gets_the_bytes_git_writes() {
+    let pair = Pair::new("remote_save_bytes");
+    pair.reset("");
+    let bytes = [CORE.as_bytes(), b"[user]\n\tname = J\xf6rg\n[remote \"o\"]\n\turl = caf\xe9 ; \xff\n"].concat();
+    for dir in [&pair.git, &pair.native] {
+        std::fs::write(git_dir(dir).join("config"), &bytes).unwrap();
+    }
+    for (add, name, url) in [(true, "new", "https://example.com/\u{fc}.git"), (false, "o", "https://example.com/a.git")]
+    {
+        assert_eq!(native_outcome(&pair.native, add, name, url), git_outcome(&pair.git, add, name, url));
+        assert_eq!(
+            config_bytes(&pair.native).escape_ascii().to_string(),
+            config_bytes(&pair.git).escape_ascii().to_string(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn add_and_set_url_write_the_bytes_git_writes() {
     let configs: Vec<(&str, String)> = vec![

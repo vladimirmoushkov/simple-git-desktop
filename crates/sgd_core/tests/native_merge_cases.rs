@@ -771,7 +771,9 @@ fn show_the_layouts_of_kind_changes() {
 /// How fast the engine's merge is against `git merge-tree --write-tree`, in a repository of 10,000 files where each
 /// side changes 10, 1,000 and 5,000 of them (disjoint files). The two are run in turns, five times each; the medians are
 /// printed. The engine's time includes opening the repository and writing the merged tree (what `merge-tree` does).
-/// Run by hand: `cargo test -p sgd_core --test native_merge_cases merge_speed -- --ignored --nocapture`.
+/// Run by hand: `cargo test -p sgd_core --test native_merge_cases merge_speed -- --ignored --nocapture`. Settings:
+/// `SGD_SPEED_CHANGED` (the sizes, `1000,5000`), `SGD_SPEED_REPS` (the turns, an odd number; 5),
+/// `SGD_SPEED_IGNORECASE=true` and `SGD_SPEED_PACK=1`.
 #[test]
 #[ignore = "a measurement, not a check"]
 fn merge_speed_against_git_merge_tree() {
@@ -801,7 +803,9 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
     let dir = sandbox.path("r");
     std::fs::create_dir_all(&dir).unwrap();
     git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
-    git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    // SGD_SPEED_IGNORECASE=true: the cell of Windows' and macOS' default (S6: the case check read every folder then)
+    let ignorecase = std::env::var("SGD_SPEED_IGNORECASE").unwrap_or_else(|_| "false".to_string());
+    git_ok(&dir, &["config", "core.ignorecase", &ignorecase]);
     git_ok(&dir, &["config", "gc.auto", "0"]);
     let body = |i: usize| -> String { (0..12).map(|n| format!("file {i} line {n}: the quick brown fox\n")).collect() };
     for i in 0..10_000 {
@@ -834,7 +838,9 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
             git_ok(&dir, &["gc", "-q", "--prune=now"]);
         }
         let (mut git_ms, mut engine_ms, mut merge_ms, mut write_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for rep in 0..5 {
+        // SGD_SPEED_REPS: more turns for a steadier median (the night runs use 9)
+        let reps: usize = std::env::var("SGD_SPEED_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        for rep in 0..reps {
             let run_git = |git_ms: &mut Vec<f64>| {
                 let start = Instant::now();
                 assert!(matches!(run_oracle(&dir, &tips[0], &tips[1]), Oracle::Clean(_)));
@@ -864,7 +870,7 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
         }
         let (git_median, engine_median) = (median(git_ms), median(engine_ms));
         println!(
-            "SPEED|files 10000|changed per side {changed}|git merge-tree {git_median:.0} ms|engine {engine_median:.0} ms|engine merge only {:.0} ms|writing the tree {:.0} ms",
+            "SPEED|files 10000|changed per side {changed}|ignorecase {ignorecase}|git merge-tree {git_median:.0} ms|engine {engine_median:.0} ms|engine merge only {:.0} ms|writing the tree {:.0} ms",
             median(merge_ms),
             median(write_ms)
         );
@@ -915,4 +921,162 @@ fn a_merge_with_the_base_given_is_merged_like_merge_tree_with_merge_base() {
     // and a refusal is the same rule: a mode change met by a move
     let base_only = compute_with_base(&repo, id(&ours), id(&ours), id(&ours)).unwrap().unwrap();
     assert!(base_only.is_clean());
+}
+
+/// A history made with libgit2 (names that differ only in capitals cannot both be files of a checkout on Windows or
+/// macOS): `base` committed, then `ours` and `theirs` each on top of it. Each entry is a path and a blob text, or a
+/// submodule commit (`@<hex>`); None deletes. Returns the folder and the two tips.
+fn history_of_trees(
+    name: &str,
+    ignorecase: bool,
+    base: &[(&str, &str)],
+    ours: &[(&str, Option<&str>)],
+    theirs: &[(&str, Option<&str>)],
+) -> (Sandbox, std::path::PathBuf, String, String) {
+    let sandbox = Sandbox::new(name);
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", if ignorecase { "true" } else { "false" }]);
+    let repo = git2::Repository::open(&dir).unwrap();
+    // each text is written once (many files may share one)
+    let blobs: std::cell::RefCell<std::collections::HashMap<String, git2::Oid>> = Default::default();
+    let entry = |text: &str| -> (u32, git2::Oid) {
+        match text.strip_prefix('@') {
+            Some(hex) => (0o160000, git2::Oid::from_str(hex).unwrap()),
+            None => {
+                let id =
+                    *blobs.borrow_mut().entry(text.to_string()).or_insert_with(|| repo.blob(text.as_bytes()).unwrap());
+                (0o100644, id)
+            }
+        }
+    };
+    let commit =
+        |files: &std::collections::BTreeMap<String, (u32, git2::Oid)>, parent: Option<git2::Oid>, when: i64| {
+            let mut index = git2::Index::new().unwrap();
+            for (path, (mode, id)) in files {
+                index
+                    .add(&git2::IndexEntry {
+                        ctime: git2::IndexTime::new(0, 0),
+                        mtime: git2::IndexTime::new(0, 0),
+                        dev: 0,
+                        ino: 0,
+                        mode: *mode,
+                        uid: 0,
+                        gid: 0,
+                        file_size: 0,
+                        id: *id,
+                        flags: path.len().min(0xfff) as u16,
+                        flags_extended: 0,
+                        path: path.as_bytes().to_vec(),
+                    })
+                    .unwrap();
+            }
+            let tree = repo.find_tree(index.write_tree_to(&repo).unwrap()).unwrap();
+            let who = git2::Signature::new("Robin Example", "robin@example.com", &git2::Time::new(when, 0)).unwrap();
+            let parents: Vec<git2::Commit<'_>> = parent.map(|id| repo.find_commit(id).unwrap()).into_iter().collect();
+            let parents: Vec<&git2::Commit<'_>> = parents.iter().collect();
+            repo.commit(None, &who, &who, "change", &tree, &parents).unwrap()
+        };
+    let base_files: std::collections::BTreeMap<String, (u32, git2::Oid)> =
+        base.iter().map(|(path, text)| (path.to_string(), entry(text))).collect();
+    let base_id = commit(&base_files, None, T0);
+    let side = |changes: &[(&str, Option<&str>)], when: i64| {
+        let mut files = base_files.clone();
+        for (path, text) in changes {
+            match text {
+                Some(text) => {
+                    files.insert(path.to_string(), entry(text));
+                }
+                None => {
+                    files.remove(*path);
+                }
+            }
+        }
+        commit(&files, Some(base_id), when).to_string()
+    };
+    let (o, t) = (side(ours, T0 + 200), side(theirs, T0 + 100));
+    drop(repo);
+    (sandbox, dir, o, t)
+}
+
+/// S6, decision 2: with core.ignorecase on, a case clash refuses the merge only when a changed path is part of it; a
+/// clash the checkout already has, between paths neither side touched, is merged as Git merges it. With it off nothing
+/// is refused for capitals. Both orders of the sides.
+#[test]
+fn a_case_clash_refuses_only_when_a_changed_path_is_part_of_it() {
+    // (path, text, or none for a deletion)
+    type Edits<'a> = Vec<(&'a str, Option<&'a str>)>;
+    let base: &[(&str, &str)] =
+        &[("foo/y.txt", "y\n"), ("k.txt", "keep\n"), ("A.txt", "upper\n"), ("a.txt", "lower\n")];
+    // (name, ours, theirs, refused with ignorecase on)
+    let cases: [(&str, Edits, Edits, bool); 5] = [
+        ("new folder spelling", vec![("Foo/x.txt", Some("x\n"))], vec![("k.txt", Some("kept\n"))], true),
+        ("new file spelling", vec![("K.TXT", Some("other\n"))], vec![("n.txt", Some("n\n"))], true),
+        ("old clash, change elsewhere", vec![("k.txt", Some("kept\n"))], vec![("n.txt", Some("n\n"))], false),
+        ("old clash, one of it changed", vec![("A.txt", Some("upper changed\n"))], vec![("n.txt", Some("n\n"))], true),
+        ("both sides new spellings", vec![("Foo/x.txt", Some("x\n"))], vec![("FOO/z.txt", Some("z\n"))], true),
+    ];
+    let mut answered = 0;
+    for ignorecase in [true, false] {
+        for (name, ours, theirs, refused) in &cases {
+            for flip in [false, true] {
+                let (o, t) = if flip { (theirs, ours) } else { (ours, theirs) };
+                let (_sandbox, dir, o_id, t_id) =
+                    history_of_trees(&format!("case_{}", name.replace(' ', "_")), ignorecase, base, o, t);
+                match answer(&dir, &o_id, &t_id) {
+                    Err(reason) => {
+                        assert!(
+                            ignorecase && *refused,
+                            "{name} (ignorecase {ignorecase}, flipped {flip}) refused: {reason}"
+                        );
+                        assert_eq!(reason, "case", "{name}");
+                    }
+                    Ok(_) => {
+                        assert!(!(ignorecase && *refused), "{name} (flipped {flip}) was answered, not refused");
+                        answered += 1;
+                    }
+                }
+            }
+        }
+    }
+    // ignorecase on: one case of five is answered, both orders; off: all five, both orders
+    assert_eq!(answered, 2 + 2 * 5, "the cases answered like Git");
+}
+
+/// The submodule rule from the sides (S6 phase 1): a submodule changed on one side merges as Git merges it, also with
+/// many files elsewhere; changed on both sides to different commits (or removed on one) it is refused; to the same
+/// commit it is merged.
+#[test]
+fn a_submodule_changed_on_one_or_both_sides_is_judged_from_the_changed_paths() {
+    // (path, text or `@<commit>` for a submodule, or none for a deletion)
+    type Edits<'a> = Vec<(&'a str, Option<&'a str>)>;
+    let one = "@1111111111111111111111111111111111111111";
+    let two = "@2222222222222222222222222222222222222222";
+    let three = "@3333333333333333333333333333333333333333";
+    // 10,000 files in 100 folders, one text: the submodule check must not need them
+    let many: Vec<(String, String)> =
+        (0..10_000).map(|i| (format!("d{:03}/f{i}.txt", i / 100), "file\n".to_string())).collect();
+    let mut base: Vec<(&str, &str)> = many.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    base.push(("lib/sub", one));
+    base.push(("k.txt", "keep\n"));
+    let cases: [(&str, Edits, Edits, Option<&str>); 4] = [
+        ("one side", vec![("lib/sub", Some(two))], vec![("d003/f300.txt", Some("edited\n"))], None),
+        ("both, different", vec![("lib/sub", Some(two))], vec![("lib/sub", Some(three))], Some("submodule")),
+        ("both, the same", vec![("lib/sub", Some(two))], vec![("lib/sub", Some(two)), ("k.txt", Some("kept\n"))], None),
+        ("removed and changed", vec![("lib/sub", None)], vec![("lib/sub", Some(three))], Some("submodule")),
+    ];
+    for (name, ours, theirs, refused) in &cases {
+        for flip in [false, true] {
+            let (o, t) = if flip { (theirs, ours) } else { (ours, theirs) };
+            let (_sandbox, dir, o_id, t_id) =
+                history_of_trees(&format!("sub_{}", name.replace([' ', ','], "_")), false, &base, o, t);
+            match (answer(&dir, &o_id, &t_id), refused) {
+                (Err(reason), Some(expected)) => assert_eq!(&reason, expected, "{name} (flipped {flip})"),
+                (Ok(_), None) => {}
+                (Err(reason), None) if reason != "submodule" => {}
+                (other, _) => panic!("{name} (flipped {flip}): {other:?}, expected the refusal {refused:?}"),
+            }
+        }
+    }
 }

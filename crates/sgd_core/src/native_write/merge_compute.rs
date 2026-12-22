@@ -23,7 +23,9 @@
 //! - `many changes`: more added and removed paths than rename detection is trusted with.
 //! - `submodule`: a submodule changed on both sides (Git may merge it by looking inside the submodule).
 //! - `criss-cross`: more than one merge base, and merging the bases conflicts.
-//! - `case`: core.ignorecase is on and two paths differ only in capitals.
+//! - `case`: core.ignorecase is on and two paths differ only in capitals, one of them a path a side changed or a folder
+//!   of one (with one merge base; with several, any two such paths). A clash between paths neither side touched is
+//!   merged, as Git merges it.
 
 use anyhow::Result;
 use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeOptions, Oid, Repository, Tree};
@@ -320,12 +322,13 @@ fn refuse_merge_attributes(
     trees: &[&Tree<'_>],
     sides: Option<(&Side, &Side)>,
 ) -> std::result::Result<(), Refusal> {
-    let Some(what) = scan_attributes(repo, trees, mentions_merge) else { return Ok(()) };
+    // what the attributes could change is asked first: the scan reads every folder of the trees
     if let Some((mine, theirs)) = sides
         && !needs_content_merge(mine, theirs)
     {
         return Ok(());
     }
+    let Some(what) = scan_attributes(repo, trees, mentions_merge) else { return Ok(()) };
     refuse("attributes", format!("{what} sets a merge attribute"))
 }
 
@@ -361,6 +364,142 @@ struct Side {
     /// The renames both Git and libgit2 are sure of: identical blobs, or a score of at least `FIRM` percent by Git's
     /// measure that libgit2 also finds at that threshold.
     firm: BTreeSet<(Vec<u8>, Vec<u8>)>,
+    /// Every folder the changed walk opened (its path, `/` between names; "" for the top), with its entries in the base
+    /// and in the tip: the folders whose tree differs, and nothing else.
+    opened: BTreeMap<Vec<u8>, Opened>,
+    /// The raw modes (before, after) of each path in `typechanged`: libgit2's rename search takes a kind change as a
+    /// rename source when it was a file, and as a target when it became one.
+    retyped: Vec<(u32, u32)>,
+}
+
+/// A folder's entries (name → raw mode and id) in the base and in the tip; empty where the folder is not there.
+#[derive(Debug, Default)]
+struct Opened {
+    base: BTreeMap<Vec<u8>, (u32, Oid)>,
+    tip: BTreeMap<Vec<u8>, (u32, Oid)>,
+}
+
+/// A folder's mode as Git writes it.
+const TREE_MODE: u32 = 0o040000;
+
+/// Whether a raw mode is a folder's, as libgit2's tree iterator tells (`S_ISDIR`: the kind bits only).
+fn is_folder(mode: u32) -> bool {
+    mode & 0o170000 == TREE_MODE
+}
+
+/// A submodule's entry.
+const GITLINK_MODE: u32 = 0o160000;
+
+impl Side {
+    fn empty() -> Side {
+        Side {
+            added: BTreeMap::new(),
+            deleted: BTreeMap::new(),
+            modified: BTreeMap::new(),
+            typechanged: BTreeSet::new(),
+            blobs: BTreeMap::new(),
+            renames: Vec::new(),
+            ambiguous: false,
+            firm: BTreeSet::new(),
+            opened: BTreeMap::new(),
+            retyped: Vec::new(),
+        }
+    }
+
+    /// Every path the side added, deleted, modified or changed the kind of.
+    fn changed(&self) -> BTreeSet<&Vec<u8>> {
+        self.added
+            .keys()
+            .chain(self.deleted.keys())
+            .chain(self.modified.keys())
+            .chain(self.typechanged.iter())
+            .collect()
+    }
+}
+
+/// What changed between `base` and `tip` below `folder`, exactly as libgit2's tree diff with `include_typechange`
+/// lists it (its tree iterators expand every folder and match paths byte for byte), but opening only the folders whose
+/// tree differs: a folder with the same id on both sides holds no change, and is not read. Per path:
+/// - the same raw mode and id (and not the zero id, which libgit2 counts as modified): no change;
+/// - a folder on either side: its entries are compared below it (a folder that became a file is its files deleted and
+///   the file added, and the reverse);
+/// - a file, link or submodule on one side only: added or deleted;
+/// - on both sides: a change of kind (`mode & 0o170000`) is a typechange, anything else a modification.
+fn changed_walk(
+    repo: &Repository,
+    base: Option<&Tree<'_>>,
+    tip: Option<&Tree<'_>>,
+    folder: &[u8],
+    out: &mut Side,
+) -> Result<()> {
+    let entries = |tree: Option<&Tree<'_>>| -> BTreeMap<Vec<u8>, (u32, Oid)> {
+        tree.map(|tree| tree.iter().map(|e| (e.name_bytes().to_vec(), (e.filemode_raw() as u32, e.id()))).collect())
+            .unwrap_or_default()
+    };
+    let opened = Opened { base: entries(base), tip: entries(tip) };
+    let names: BTreeSet<&Vec<u8>> = opened.base.keys().chain(opened.tip.keys()).collect();
+    let mut below: Vec<(Vec<u8>, Option<Oid>, Option<Oid>)> = Vec::new();
+    for name in names {
+        let (old, new) = (opened.base.get(name).copied(), opened.tip.get(name).copied());
+        if old == new && old.is_some_and(|(_, id)| !id.is_zero()) {
+            continue;
+        }
+        let mut path = folder.to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+        let folder_id = |entry: Option<(u32, Oid)>| entry.filter(|(mode, _)| is_folder(*mode)).map(|(_, id)| id);
+        let (old_folder, new_folder) = (folder_id(old), folder_id(new));
+        if old_folder.is_some() || new_folder.is_some() {
+            below.push((path.clone(), old_folder, new_folder));
+        }
+        let file = |entry: Option<(u32, Oid)>| entry.filter(|(mode, _)| !is_folder(*mode));
+        match (file(old), file(new)) {
+            (None, None) => {}
+            (Some(old), None) => {
+                out.deleted.insert(path, old);
+            }
+            (None, Some(new)) => {
+                out.added.insert(path, new);
+            }
+            (Some(old), Some(new)) if old.0 & 0o170000 != new.0 & 0o170000 => {
+                out.typechanged.insert(path);
+                out.retyped.push((old.0, new.0));
+            }
+            (Some(old), Some(new)) => {
+                out.blobs.insert(path.clone(), (old.1, new.1));
+                out.modified.insert(path, (old.0, new.0));
+            }
+        }
+    }
+    out.opened.insert(folder.to_vec(), opened);
+    for (path, old, new) in below {
+        let old = old.map(|id| repo.find_tree(id)).transpose()?;
+        let new = new.map(|id| repo.find_tree(id)).transpose()?;
+        changed_walk(repo, old.as_ref(), new.as_ref(), &path, out)?;
+    }
+    Ok(())
+}
+
+/// The entry at `path` (`/` between names) of `tree`: its raw mode and id. Only the folders on the way are read.
+fn entry_at(repo: &Repository, tree: &Tree<'_>, path: &[u8]) -> Option<(u32, Oid)> {
+    let mut parts = path.split(|b| *b == b'/').peekable();
+    let mut current = tree.clone();
+    while let Some(part) = parts.next() {
+        let found = {
+            let entry = current.get_name_bytes(part)?;
+            (entry.filemode_raw() as u32, entry.id())
+        };
+        if parts.peek().is_none() {
+            return Some(found);
+        }
+        if !is_folder(found.0) {
+            return None;
+        }
+        current = repo.find_tree(found.1).ok()?;
+    }
+    None
 }
 
 /// How similar a pair must be, by Git's measure and by libgit2's, for both to call it a rename whatever their small
@@ -424,42 +563,23 @@ fn git_score(src: &[u8], dst: &[u8]) -> u32 {
 fn side(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Result<Side> {
     let mut options = DiffOptions::new();
     options.include_typechange(true);
-    let diff = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
-    let mut out = Side {
-        added: BTreeMap::new(),
-        deleted: BTreeMap::new(),
-        modified: BTreeMap::new(),
-        typechanged: BTreeSet::new(),
-        blobs: BTreeMap::new(),
-        renames: Vec::new(),
-        ambiguous: false,
-        firm: BTreeSet::new(),
-    };
-    for delta in diff.deltas() {
-        let old = delta.old_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
-        let new = delta.new_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
-        let (old_mode, new_mode) = (u32::from(delta.old_file().mode()), u32::from(delta.new_file().mode()));
-        match delta.status() {
-            Delta::Added => {
-                out.added.insert(new, (new_mode, delta.new_file().id()));
-            }
-            Delta::Deleted => {
-                out.deleted.insert(old, (old_mode, delta.old_file().id()));
-            }
-            Delta::Typechange => {
-                out.typechanged.insert(new);
-            }
-            _ => {
-                out.blobs.insert(new.clone(), (delta.old_file().id(), delta.new_file().id()));
-                out.modified.insert(new, (old_mode, new_mode));
-            }
-        }
-    }
+    let mut out = Side::empty();
+    changed_walk(repo, Some(base), Some(tip), b"", &mut out)?;
     // the pairs that may be renames
     if !detect {
         return Ok(out);
     }
     if out.added.len() * out.deleted.len() > 3000 {
+        return Ok(out);
+    }
+    // Without a pair to look at there is no rename to find. The pairs below are a deleted path and an added one;
+    // libgit2's search (renames only: no copies, no broken rewrites; `is_rename_source` and `is_rename_target` in
+    // `diff_tform.c`) pairs a source that was a file (deleted, or changed kind) with a target that is a file (added,
+    // or changed kind).
+    let file = |mode: u32| mode & 0o170000 == 0o100000;
+    let sources = out.deleted.values().any(|(mode, _)| file(*mode)) || out.retyped.iter().any(|(old, _)| file(*old));
+    let targets = out.added.values().any(|(mode, _)| file(*mode)) || out.retyped.iter().any(|(_, new)| file(*new));
+    if (out.added.is_empty() || out.deleted.is_empty()) && !(sources && targets) {
         return Ok(out);
     }
     let mut seen_src: BTreeMap<&Vec<u8>, usize> = BTreeMap::new();
@@ -860,6 +980,75 @@ fn refuse_submodule_changes(base: &Tree<'_>, ours: &Tree<'_>, theirs: &Tree<'_>)
     Ok(())
 }
 
+/// `refuse_submodule_changes` from the two sides of one merge base: a submodule both sides changed is a path both
+/// changed, so only those are looked up. Same rule, same first path (both go in path order). A changed path's folder
+/// was opened by each side that changed it, so its three entries are read from there; the trees are a fallback that
+/// is not expected to be needed.
+fn refuse_submodule_changes_in(
+    repo: &Repository,
+    [base, ours, theirs]: [&Tree<'_>; 3],
+    mine: &Side,
+    theirs_side: &Side,
+) -> std::result::Result<(), Refusal> {
+    let (a, b) = (mine.changed(), theirs_side.changed());
+    for path in a.intersection(&b) {
+        let gitlink = |entry: Option<&(u32, Oid)>| entry.filter(|(mode, _)| *mode == GITLINK_MODE).map(|(_, id)| *id);
+        let (folder, name) = match path.iter().rposition(|b| *b == b'/') {
+            Some(at) => (&path[..at], &path[at + 1..]),
+            None => (&path[..0], &path[..]),
+        };
+        let (vb, vo, vt) = match (mine.opened.get(folder), theirs_side.opened.get(folder)) {
+            (Some(m), Some(t)) => (gitlink(m.base.get(name)), gitlink(m.tip.get(name)), gitlink(t.tip.get(name))),
+            _ => {
+                let link = |tree: &Tree<'_>| gitlink(entry_at(repo, tree, path).as_ref());
+                (link(base), link(ours), link(theirs))
+            }
+        };
+        if vo != vb && vt != vb && vo != vt {
+            return refuse("submodule", format!("the submodule '{}' changed on both sides", path_text(path)));
+        }
+    }
+    Ok(())
+}
+
+/// With `core.ignorecase` on, a clash of names that differ only in capitals is refused when a changed path is part of
+/// it (S6, decision 2): a clash the checkout already has, between paths neither side touched, is merged as Git merges
+/// it. A clash of two full paths shows in the first folder where they part (the same spelling up to it), as two names
+/// there; a changed path's folders were all opened by its side, so looking at the opened folders is enough. In each,
+/// the names of the base, our side and their side (a folder one side did not open is the base's there) are grouped
+/// by their lower case; a group of more than one spelling is a clash, and it is refused when an entry of the group
+/// differs between the base and either side.
+fn refuse_changed_case_collisions(repo: &Repository, mine: &Side, theirs: &Side) -> std::result::Result<(), Refusal> {
+    let ignorecase = repo.config().ok().and_then(|c| c.get_bool("core.ignorecase").ok()).unwrap_or(false);
+    if !ignorecase {
+        return Ok(());
+    }
+    let empty = BTreeMap::new();
+    let folders: BTreeSet<&Vec<u8>> = mine.opened.keys().chain(theirs.opened.keys()).collect();
+    for folder in folders {
+        let (m, t) = (mine.opened.get(folder), theirs.opened.get(folder));
+        let base = m.or(t).map(|opened| &opened.base).unwrap_or(&empty);
+        let ours = m.map(|opened| &opened.tip).unwrap_or(base);
+        let their = t.map(|opened| &opened.tip).unwrap_or(base);
+        let mut groups: BTreeMap<String, BTreeSet<&Vec<u8>>> = BTreeMap::new();
+        for name in base.keys().chain(ours.keys()).chain(their.keys()) {
+            groups.entry(String::from_utf8_lossy(name).to_lowercase()).or_default().insert(name);
+        }
+        for names in groups.values().filter(|names| names.len() > 1) {
+            let changed = |name: &Vec<u8>| base.get(name) != ours.get(name) || base.get(name) != their.get(name);
+            if let Some(name) = names.iter().copied().find(|name| changed(name)) {
+                let mut path = folder.clone();
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name);
+                return refuse("case", format!("'{}' differs from another path only in capitals", path_text(&path)));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn refuse_case_collisions(repo: &Repository, trees: &[&Tree<'_>]) -> std::result::Result<(), Refusal> {
     let ignorecase = repo.config().ok().and_then(|c| c.get_bool("core.ignorecase").ok()).unwrap_or(false);
     if !ignorecase {
@@ -1035,25 +1224,42 @@ fn compute_inner(
     {
         return Ok(Err(refusal));
     }
-    if let Err(refusal) = refuse_case_collisions(repo, &refs)
+    if bases.len() > 1
+        && let Err(refusal) = refuse_case_collisions(repo, &refs)
         && !skip.contains(&refusal.reason)
     {
         return Ok(Err(refusal));
     }
     if bases.len() == 1 {
-        if let Err(refusal) = refuse_submodule_changes(&base_tree, &our_tree, &their_tree)
-            && !skip.contains(&refusal.reason)
-        {
-            return Ok(Err(refusal));
+        // The two sides first: the checks of case and submodules read only what changed from them. A side that cannot
+        // be read is refused as before, after the checks that came first then (they read every folder).
+        let sides = side(repo, &base_tree, &our_tree, settings.renames)
+            .and_then(|mine| Ok((mine, side(repo, &base_tree, &their_tree, settings.renames)?)));
+        let (mine, theirs_side) = match sides {
+            Ok(sides) => sides,
+            Err(error) => {
+                for check in
+                    [refuse_case_collisions(repo, &refs), refuse_submodule_changes(&base_tree, &our_tree, &their_tree)]
+                {
+                    if let Err(refusal) = check
+                        && !skip.contains(&refusal.reason)
+                    {
+                        return Ok(Err(refusal));
+                    }
+                }
+                return Ok(refuse("many changes", error.to_string()));
+            }
+        };
+        for check in [
+            refuse_changed_case_collisions(repo, &mine, &theirs_side),
+            refuse_submodule_changes_in(repo, [&base_tree, &our_tree, &their_tree], &mine, &theirs_side),
+        ] {
+            if let Err(refusal) = check
+                && !skip.contains(&refusal.reason)
+            {
+                return Ok(Err(refusal));
+            }
         }
-        let mine = match side(repo, &base_tree, &our_tree, settings.renames) {
-            Ok(side) => side,
-            Err(error) => return Ok(refuse("many changes", error.to_string())),
-        };
-        let theirs_side = match side(repo, &base_tree, &their_tree, settings.renames) {
-            Ok(side) => side,
-            Err(error) => return Ok(refuse("many changes", error.to_string())),
-        };
         for (path, (_, mine_new)) in &mine.blobs {
             if let Some((_, their_new)) = theirs_side.blobs.get(path)
                 && mine_new != their_new
@@ -1157,4 +1363,320 @@ fn compute_inner(
     let known_trees = vec![our_tree.id(), their_tree.id(), base_tree.id()];
     let relocated = !lifted.is_empty();
     Ok(Ok(Computed { index, bases, entries, conflicts, known_trees, auto_merged, relocated }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Twin A of S6 phase 1: `side()`, built from the changed walk, against the side libgit2's tree diff gives (the code
+    /// before the walk, kept here as the oracle), on random tree pairs. Also: every folder the walk opened differs
+    /// between the two trees. `SGD_WALK_CASES` sets the number of pairs (400).
+    #[test]
+    fn the_changed_walk_lists_what_libgit2s_tree_diff_lists() {
+        let root = std::env::temp_dir().join(format!("simplegit-changedwalk-{}", crate::revisions::unique_name()));
+        let repo = Repository::init(&root).unwrap();
+        let cases: u64 = std::env::var("SGD_WALK_CASES").ok().and_then(|text| text.parse().ok()).unwrap_or(400);
+        let mut rng = Rng(0x5EED_CAFE);
+        let (mut renames, mut typechanges, mut opened) = (0, 0, 0);
+        for case in 0..cases {
+            let base = random_files(&mut rng, &repo);
+            let mut tip = base.clone();
+            for _ in 0..1 + rng.below(6) {
+                mutate(&mut rng, &repo, &mut tip);
+            }
+            let (base_tree, tip_tree) = (write_tree(&repo, &base), write_tree(&repo, &tip));
+            let (base_tree, tip_tree) = (repo.find_tree(base_tree).unwrap(), repo.find_tree(tip_tree).unwrap());
+            for detect in [false, true] {
+                let ours = side(&repo, &base_tree, &tip_tree, detect).unwrap();
+                let oracle = side_libgit2(&repo, &base_tree, &tip_tree, detect).unwrap();
+                let shown = |side: &Side| {
+                    format!(
+                        "added {:?}\ndeleted {:?}\nmodified {:?}\ntypechanged {:?}\nblobs {:?}\nrenames {:?}\nambiguous {}\nfirm {:?}",
+                        side.added,
+                        side.deleted,
+                        side.modified,
+                        side.typechanged,
+                        side.blobs,
+                        side.renames,
+                        side.ambiguous,
+                        side.firm
+                    )
+                };
+                assert_eq!(shown(&ours), shown(&oracle), "case {case} (detect {detect}): base {base:?}\ntip {tip:?}");
+                renames += usize::from(detect && !ours.renames.is_empty());
+                typechanges += usize::from(!ours.typechanged.is_empty());
+                for folder in ours.opened.keys().filter(|folder| !folder.is_empty()) {
+                    let id = |tree: &Tree<'_>| entry_at(&repo, tree, folder).filter(|(mode, _)| is_folder(*mode));
+                    assert_ne!(
+                        id(&base_tree),
+                        id(&tip_tree),
+                        "case {case}: the walk opened the unchanged folder {folder:?}"
+                    );
+                    opened += 1;
+                }
+            }
+        }
+        assert!(
+            renames > 0 && typechanges > 0,
+            "the random pairs had renames ({renames}) and kind changes ({typechanges})"
+        );
+        eprintln!(
+            "EVIDENCE|changed walk|{cases} random tree pairs, each with and without rename detection: the same sides as \
+             libgit2's tree diff; {renames} with renames, {typechanges} with kind changes, {opened} folders opened, each \
+             one that differs"
+        );
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A path's entry: raw mode and id.
+    type Files = BTreeMap<String, (i32, Oid)>;
+
+    const NAMES: [&str; 10] = ["a", "b", "A", "B", "c.txt", "C.txt", "d", "sub", "x.y", "x"];
+    const TEXTS: [&str; 5] = [
+        "one\n",
+        "two\n",
+        "alpha one\nbeta two\ngamma three\ndelta four\nepsilon five\nzeta six\n",
+        "alpha one\nbeta two\ngamma three\ndelta four\nepsilon five\nzeta SIX\n",
+        "",
+    ];
+
+    fn random_path(rng: &mut Rng) -> String {
+        let depth = 1 + rng.below(3) as usize;
+        (0..depth).map(|_| NAMES[rng.below(NAMES.len() as u64) as usize]).collect::<Vec<_>>().join("/")
+    }
+
+    fn random_entry(rng: &mut Rng, repo: &Repository) -> (i32, Oid) {
+        let text = TEXTS[rng.below(TEXTS.len() as u64) as usize];
+        match rng.below(8) {
+            0 => (0o120000, repo.blob(b"target/of/a/link").unwrap()),
+            1 => (0o160000, Oid::from_bytes(&[(rng.below(3) + 1) as u8; 20]).unwrap()),
+            2 => (0o100755, repo.blob(text.as_bytes()).unwrap()),
+            _ => (0o100644, repo.blob(text.as_bytes()).unwrap()),
+        }
+    }
+
+    /// Puts `entry` at `path`, removing what would stand in its way: a file where one of its folders goes, or the
+    /// files of a folder where it goes.
+    fn put(files: &mut Files, path: &str, entry: (i32, Oid)) {
+        files.retain(|existing, _| {
+            let folder_of_new =
+                path.starts_with(existing.as_str()) && path.as_bytes().get(existing.len()) == Some(&b'/');
+            let below_new = existing.starts_with(path) && existing.as_bytes().get(path.len()) == Some(&b'/');
+            !folder_of_new && !below_new
+        });
+        files.insert(path.to_string(), entry);
+    }
+
+    fn random_files(rng: &mut Rng, repo: &Repository) -> Files {
+        let mut files = Files::new();
+        for _ in 0..3 + rng.below(12) {
+            let (path, entry) = (random_path(rng), random_entry(rng, repo));
+            put(&mut files, &path, entry);
+        }
+        files
+    }
+
+    fn pick(rng: &mut Rng, files: &Files) -> Option<String> {
+        (!files.is_empty()).then(|| files.keys().nth(rng.below(files.len() as u64) as usize).unwrap().clone())
+    }
+
+    /// One random change: content, mode, kind, delete, add, move (also to other capitals), a folder made a file and a
+    /// file made a folder.
+    fn mutate(rng: &mut Rng, repo: &Repository, files: &mut Files) {
+        let Some(path) = pick(rng, files) else {
+            let (path, entry) = (random_path(rng), random_entry(rng, repo));
+            put(files, &path, entry);
+            return;
+        };
+        let (mode, id) = files[&path];
+        match rng.below(9) {
+            0 => {
+                let text = TEXTS[rng.below(TEXTS.len() as u64) as usize];
+                files.insert(path, (mode, repo.blob(format!("{text}changed {}\n", rng.below(3)).as_bytes()).unwrap()));
+            }
+            1 if mode == 0o100644 || mode == 0o100755 => {
+                files.insert(path, (if mode == 0o100644 { 0o100755 } else { 0o100644 }, id));
+            }
+            2 => {
+                let entry = random_entry(rng, repo);
+                files.insert(path, entry);
+            }
+            3 => {
+                files.remove(&path);
+            }
+            4 => {
+                let (to, entry) = (random_path(rng), random_entry(rng, repo));
+                put(files, &to, entry);
+            }
+            5 => {
+                files.remove(&path);
+                let to = random_path(rng);
+                put(files, &to, (mode, id));
+            }
+            6 => {
+                files.remove(&path);
+                let to = if path.chars().any(|c| c.is_ascii_lowercase()) {
+                    path.to_ascii_uppercase()
+                } else {
+                    path.to_ascii_lowercase()
+                };
+                put(files, &to, (mode, id));
+            }
+            7 => match path.rfind('/') {
+                // the folder becomes a file
+                Some(at) => {
+                    let folder = path[..at].to_string();
+                    let entry = random_entry(rng, repo);
+                    put(files, &folder, entry);
+                }
+                None => {
+                    files.remove(&path);
+                }
+            },
+            _ => {
+                // the file becomes a folder
+                let entry = random_entry(rng, repo);
+                put(files, &format!("{path}/{}", NAMES[rng.below(NAMES.len() as u64) as usize]), entry);
+            }
+        }
+    }
+
+    fn write_tree(repo: &Repository, files: &Files) -> Oid {
+        let mut children: BTreeMap<&str, Files> = BTreeMap::new();
+        let mut builder = repo.treebuilder(None).unwrap();
+        for (path, (mode, id)) in files {
+            match path.split_once('/') {
+                Some((folder, rest)) => {
+                    children.entry(folder).or_default().insert(rest.to_string(), (*mode, *id));
+                }
+                None => {
+                    builder.insert(path, *id, *mode).unwrap();
+                }
+            }
+        }
+        for (folder, files) in children {
+            builder.insert(folder, write_tree(repo, &files), 0o040000).unwrap();
+        }
+        builder.write().unwrap()
+    }
+
+    /// The side as libgit2's tree diff gave it before S6 (the oracle).
+    fn side_libgit2(repo: &Repository, base: &Tree<'_>, tip: &Tree<'_>, detect: bool) -> Result<Side> {
+        let mut options = DiffOptions::new();
+        options.include_typechange(true);
+        let diff = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
+        let mut out = Side::empty();
+        for delta in diff.deltas() {
+            let old = delta.old_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+            let new = delta.new_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+            let (old_mode, new_mode) = (u32::from(delta.old_file().mode()), u32::from(delta.new_file().mode()));
+            match delta.status() {
+                Delta::Added => {
+                    out.added.insert(new, (new_mode, delta.new_file().id()));
+                }
+                Delta::Deleted => {
+                    out.deleted.insert(old, (old_mode, delta.old_file().id()));
+                }
+                Delta::Typechange => {
+                    out.typechanged.insert(new);
+                }
+                _ => {
+                    out.blobs.insert(new.clone(), (delta.old_file().id(), delta.new_file().id()));
+                    out.modified.insert(new, (old_mode, new_mode));
+                }
+            }
+        }
+        // the pairs that may be renames
+        if !detect {
+            return Ok(out);
+        }
+        if out.added.len() * out.deleted.len() > 3000 {
+            return Ok(out);
+        }
+        let mut seen_src: BTreeMap<&Vec<u8>, usize> = BTreeMap::new();
+        let mut seen_dst: BTreeMap<&Vec<u8>, usize> = BTreeMap::new();
+        for (src, (src_mode, src_id)) in &out.deleted {
+            for (dst, (dst_mode, dst_id)) in &out.added {
+                if kind_of(*src_mode) != kind_of(*dst_mode) {
+                    continue;
+                }
+                let exact = src_id == dst_id;
+                let similar = !exact && kind_of(*src_mode) == 0 && {
+                    let (a, b) = (repo.find_blob(*src_id), repo.find_blob(*dst_id));
+                    matches!((a, b), (Ok(a), Ok(b)) if git_score(a.content(), b.content()) >= 35)
+                };
+                if exact || similar {
+                    out.renames.push((src.clone(), dst.clone()));
+                    *seen_src.entry(src).or_default() += 1;
+                    *seen_dst.entry(dst).or_default() += 1;
+                }
+            }
+        }
+        out.ambiguous = seen_src.values().chain(seen_dst.values()).any(|n| *n > 1);
+        // what libgit2 pairs at a low threshold is a candidate too
+        let mut diff = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
+        let mut find = DiffFindOptions::new();
+        find.renames(true).rename_threshold(30).copies(false);
+        diff.find_similar(Some(&mut find))?;
+        for delta in diff.deltas() {
+            if delta.status() == Delta::Renamed {
+                let old = delta.old_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+                let new = delta.new_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+                if !out.renames.contains(&(old.clone(), new.clone())) {
+                    out.renames.push((old, new));
+                }
+            }
+        }
+        // which of them both measures are sure of
+        let mut by_score: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (src, dst) in &out.renames {
+            let (Some((src_mode, src_id)), Some((dst_mode, dst_id))) = (out.deleted.get(src), out.added.get(dst))
+            else {
+                continue;
+            };
+            if kind_of(*src_mode) != 0 || kind_of(*dst_mode) != 0 {
+                continue;
+            }
+            if src_id == dst_id {
+                out.firm.insert((src.clone(), dst.clone()));
+            } else if let (Ok(a), Ok(b)) = (repo.find_blob(*src_id), repo.find_blob(*dst_id))
+                && git_score(a.content(), b.content()) >= u32::from(FIRM)
+            {
+                by_score.push((src.clone(), dst.clone()));
+            }
+        }
+        if !by_score.is_empty() {
+            let mut strict = repo.diff_tree_to_tree(Some(base), Some(tip), Some(&mut options))?;
+            let mut find = DiffFindOptions::new();
+            find.renames(true).rename_threshold(FIRM).copies(false);
+            strict.find_similar(Some(&mut find))?;
+            for delta in strict.deltas() {
+                if delta.status() == Delta::Renamed {
+                    let old = delta.old_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+                    let new = delta.new_file().path_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+                    if by_score.contains(&(old.clone(), new.clone())) {
+                        out.firm.insert((old, new));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }

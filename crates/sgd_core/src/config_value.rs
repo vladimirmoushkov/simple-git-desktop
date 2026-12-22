@@ -244,6 +244,13 @@ pub(crate) fn variable(git: &Git, name: &str) -> Read<Option<String>> {
     }
 }
 
+/// The first of the variables `names` that is set and not empty. One that is not text is an error, not a reason to take the
+/// next: that one could name somebody else.
+pub(crate) fn first_variable(git: &Git, names: &[&str]) -> Read<Option<String>> {
+    let set = |name: &&&str| git.variable_os(name).is_some_and(|value| !value.is_empty());
+    names.iter().find(set).map_or(Ok(None), |name| variable(git, name))
+}
+
 /// Git's `git_parse_maybe_bool`: the words in any capitals, nothing at all for false, or a number (with `k`, `m`, `g`).
 pub(crate) fn boolean(text: &str) -> Option<bool> {
     match text.to_ascii_lowercase().as_str() {

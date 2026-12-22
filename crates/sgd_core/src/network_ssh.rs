@@ -201,8 +201,15 @@ impl Tokens<'_> {
             }
             match chars.next() {
                 Some('%') => text.push('%'),
-                Some('d') => {
-                    text.push_str(&self.context.home.map(|h| h.to_string_lossy().into_owned()).unwrap_or_default())
+                // (what is not text would name another file or account)
+                Some(token @ 'd') => {
+                    if let Some(home) = self.context.home {
+                        text.push_str(home.to_str().ok_or(token)?);
+                    }
+                }
+                Some(token @ ('r' | 'C')) if self.user.contains(char::REPLACEMENT_CHARACTER) => return Err(token),
+                Some(token @ 'u') if self.context.local_user.contains(char::REPLACEMENT_CHARACTER) => {
+                    return Err(token);
                 }
                 Some('h') => text.push_str(&self.host_name),
                 Some('n') => text.push_str(self.context.host),
@@ -697,12 +704,14 @@ pub(crate) fn key_needs_passphrase(path: &Path) -> bool {
 pub(crate) fn key_type_of_file(path: &Path) -> Option<String> {
     let mut public = path.as_os_str().to_os_string();
     public.push(".pub");
-    if let Ok(text) = std::fs::read_to_string(PathBuf::from(public))
-        && let Some(kind) = text.split_whitespace().next()
+    // (the comment behind the key can be of any bytes)
+    if let Ok(bytes) = std::fs::read(PathBuf::from(public))
+        && let Some(kind) = bytes.split(u8::is_ascii_whitespace).find(|word| !word.is_empty())
+        && let Ok(kind) = std::str::from_utf8(kind)
     {
         return Some(kind.to_string());
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
     if !text.contains("BEGIN OPENSSH PRIVATE KEY") {
         return None;
     }
@@ -1215,6 +1224,9 @@ mod tests {
         let plain = folder.join("id_plain");
         std::fs::write(&plain, "private").unwrap();
         std::fs::write(folder.join("id_plain.pub"), "ssh-ed25519 AAAA comment\n").unwrap();
+        // a comment of other bytes hides nothing
+        std::fs::write(folder.join("id_odd.pub"), b"sk-ssh-ed25519@openssh.com AAAA j\xf6rg\n").unwrap();
+        assert!(is_security_key(&folder.join("id_odd")));
         assert!(!is_security_key(&plain));
         // without a .pub file the type is read from the private file's own public part
         let mut blob = Vec::new();

@@ -24,6 +24,7 @@
 - One linked worktree whose folder has a name that is not UTF-8 text, or whose registration cannot be read, hid the lists of branches, worktrees and remotes. It is listed now, as locked with the reason.
 - Deleting a worktree that holds files whose names are not UTF-8 text works as with Git. It stopped halfway, and could not be finished.
 - A repository in a folder whose name is not UTF-8 text is refused by name when it is opened. Opened through a link, it seemed to work, and then reads and hooks went to a folder that is not there.
+- A `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL` that is not UTF-8 text is refused by name. Your Git configuration was silently not read.
 - A conflict in a file whose name is not UTF-8 leaves the index as Git leaves it.
 - A commit or stash with an author or committer name that is not UTF-8 text (`author.name`, `GIT_AUTHOR_NAME` and the like) is refused by the setting's name. Another name was recorded instead.
 - Deleting, renaming, switching to or fetching into a branch that a rebase (`--update-refs` included) or a bisect is working on, in any worktree, is refused exactly where Git refuses it.

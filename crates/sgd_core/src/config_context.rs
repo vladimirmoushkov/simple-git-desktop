@@ -299,6 +299,12 @@ impl ConfigContext {
         }
     }
 
+    /// The same context, with which nothing is read, for `reason`.
+    pub(crate) fn refusing(mut self, reason: String) -> ConfigContext {
+        self.blocked = Some(Decline::new(reason));
+        self
+    }
+
     /// What `GitLocationResolver::fixed` answers in native mode: the files configuration and attributes come from.
     pub(crate) fn locations(&self) -> crate::locations::GitLocations {
         crate::locations::GitLocations {

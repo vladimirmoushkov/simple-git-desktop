@@ -236,3 +236,65 @@ fn a_worktree_that_holds_names_that_are_not_text_is_removed_as_by_git() {
         assert!(!left(&pair.native).0, "{name}: the folder is gone");
     }
 }
+
+// ------------------------------------------------------------------------------------------------------ what is read
+
+/// An `includeIf "hasconfig:"` whose pattern takes a byte for a byte: Git reads the included file, and the engine, which
+/// does not follow it, says so instead of working without it.
+#[test]
+fn an_include_by_a_remote_that_is_not_text_is_not_passed_over() {
+    let sb = Sandbox::new("not_text_include");
+    let d = sb.path("repo");
+    new_repository(&d);
+    std::fs::write(d.join(".git/more"), "[user]\n\temail = included@example.com\n").unwrap();
+    let mut config = std::fs::read(d.join(".git/config")).unwrap();
+    config.extend_from_slice(b"[remote \"origin\"]\n\turl = /srv/caf\xe9\n");
+    config.extend_from_slice(b"[includeIf \"hasconfig:remote.*.url:/srv/caf?\"]\n\tpath = more\n");
+    std::fs::write(d.join(".git/config"), config).unwrap();
+    assert_eq!(git_ok(&d, &["config", "user.email"]).trim(), "included@example.com");
+    let error = native().open(&d).expect_err("the include counts");
+    assert!(error.to_string().contains("hasconfig"), "{error:#}");
+}
+
+const CHILD: &str = "SGD_TEST_NOT_TEXT_REPOSITORY";
+
+/// Run by the test below in a process of its own, whose environment is what the test is about.
+#[test]
+fn open_in_a_child_process() {
+    let Some(repository) = std::env::var_os(CHILD) else { return };
+    match sgd_core::Git::native([]).open(Path::new(&repository)) {
+        Ok(_) => println!("CHILD opened"),
+        Err(error) => println!("CHILD {error:#}"),
+    }
+}
+
+/// A variable that leads to the person's configuration and is not text: Git follows it, and the engine does not work as if
+/// it were not set (another name in commits, other line ends).
+#[test]
+fn a_configuration_variable_that_is_not_text_is_refused_by_name() {
+    let sb = Sandbox::new("not_text_home");
+    let d = sb.path("repo");
+    new_repository(&d);
+    let home = latin(&sb.path("home-"));
+    std::fs::create_dir_all(home.join("git")).unwrap();
+    std::fs::write(home.join(".gitconfig"), "[user]\n\tname = person\n").unwrap();
+    for (name, value) in [
+        ("HOME", home.clone()),
+        ("XDG_CONFIG_HOME", home.clone()),
+        ("GIT_CONFIG_GLOBAL", home.join(".gitconfig")),
+        ("GIT_CEILING_DIRECTORIES", home.clone()),
+    ] {
+        let run = |odd: bool| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "open_in_a_child_process", "--nocapture"]).env(CHILD, &d);
+            child.env_remove("GIT_CONFIG_GLOBAL").env_remove("XDG_CONFIG_HOME").env("HOME", sb.path("plain"));
+            if odd {
+                child.env(name, &value);
+            }
+            String::from_utf8_lossy(&child.output().unwrap().stdout).into_owned()
+        };
+        assert!(run(false).contains("CHILD opened"), "{name}: {}", run(false));
+        let said = run(true);
+        assert!(said.contains(&format!("the value of {name} is not UTF-8 text")), "{name}: {said}");
+    }
+}

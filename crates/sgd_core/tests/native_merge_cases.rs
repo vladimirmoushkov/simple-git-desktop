@@ -1736,3 +1736,196 @@ fn folders_are_kept_whole_from_the_same_number_of_paths_as_git() {
         }
     }
 }
+
+/// What a merge driver of the user's own does to a merge, by Git and here. Git runs the program (or fails, when the
+/// driver has none); libgit2 would merge the file as text without a word, so the engine refuses by name, and only where
+/// Git would ask the driver for a file.
+#[test]
+fn a_file_a_custom_driver_merges_is_refused_and_no_other() {
+    const PROGRAM: (&str, &str) = ("merge.mine.driver", "echo DRIVER > %A");
+    let edited = |from: &str, to: &str| LINES.replace(from, to);
+    let (top, bottom) = (edited("alpha one", "alpha ONE"), edited("theta eight", "theta EIGHT"));
+    let base = [("f.txt", LINES), ("k.txt", "k\n")];
+    type Change<'a> = (&'a str, Option<&'a str>);
+    let both: (&[Change<'_>], &[Change<'_>]) = (&[("f.txt", Some(&top))], &[("f.txt", Some(&bottom))]);
+    let apart: (&[Change<'_>], &[Change<'_>]) = (&[("f.txt", Some(&top))], &[("k.txt", Some("k 2\n"))]);
+    let alike: (&[Change<'_>], &[Change<'_>]) =
+        (&[("f.txt", Some(&top))], &[("f.txt", Some(&top)), ("n.txt", Some("n\n"))]);
+    let added: (&[Change<'_>], &[Change<'_>]) = (&[("n.txt", Some(&top))], &[("n.txt", Some(&bottom))]);
+    let moved: (&[Change<'_>], &[Change<'_>]) =
+        (&[("f.txt", None), ("m.txt", Some(&top))], &[("f.txt", Some(&bottom))]);
+    let moved_whole: (&[Change<'_>], &[Change<'_>]) =
+        (&[("f.txt", None), ("m.txt", Some(LINES))], &[("f.txt", Some(&bottom))]);
+    let set_default = ("merge.default", "mine");
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&str, (&[Change<'_>], &[Change<'_>]), &[(&str, &str)], &str, bool)] = &[
+        ("the default", both, &[PROGRAM, set_default], "", true),
+        ("an attribute", both, &[PROGRAM], "*.txt merge=mine\n", true),
+        ("a driver without a program", both, &[("merge.mine.name", "Mine"), set_default], "", true),
+        ("a built-in name of the user's own", both, &[("merge.union.driver", PROGRAM.1)], "*.txt merge=union\n", true),
+        ("a file added on both sides", added, &[PROGRAM, set_default], "", true),
+        ("a file moved and edited, edited", moved, &[PROGRAM, set_default], "", true),
+        ("the attribute of the new name", moved, &[PROGRAM], "m.txt merge=mine\n", true),
+        ("no driver of that name", both, &[set_default], "", false),
+        ("a driver nothing names", both, &[PROGRAM], "", false),
+        ("another file's attribute", both, &[PROGRAM], "*.dat merge=mine\n", false),
+        ("the attribute set", both, &[PROGRAM, set_default], "*.txt merge\n", false),
+        ("the attribute unset", both, &[PROGRAM, set_default], "*.txt -merge\n", false),
+        ("different files", apart, &[PROGRAM, set_default], "", false),
+        ("the same edit", alike, &[PROGRAM, set_default], "", false),
+        ("a file moved as it was, edited", moved_whole, &[PROGRAM, set_default], "", false),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (name, (ours, theirs), settings, attributes, refused)) in cases.iter().enumerate() {
+        let (_sandbox, dir, o, t) = history(&format!("own_driver_{n}"), &base, ours, theirs);
+        for (key, value) in *settings {
+            set_config(&dir, key, value);
+        }
+        if !attributes.is_empty() {
+            write(&dir, ".gitattributes", attributes);
+        }
+        // Git asks the driver in exactly the cases the table says
+        let asked = match run_oracle(&dir, &o, &t) {
+            Oracle::Clean(tree) => tree_entries(&dir, &tree, &BTreeSet::new())
+                .iter()
+                .any(|entry| git_ok(&dir, &["cat-file", "blob", &entry.2]).contains("DRIVER")),
+            Oracle::Conflict { .. } => false,
+            Oracle::Failed(_, said) => {
+                assert!(said.contains("lacks command line"), "{name}: {said}");
+                true
+            }
+        };
+        assert_eq!(asked, *refused, "{name}: whether Git asks the driver");
+        let repo = git2::Repository::open(&dir).unwrap();
+        let id = |text: &str| git2::Oid::from_str(text).unwrap();
+        for route in [Route::Changed, Route::Whole] {
+            match compute_by(&repo, None, id(&o), id(&t), route).unwrap() {
+                Err(refusal) if *refused && refusal.reason == "merge driver" => {}
+                Err(refusal) => wrong.push(format!("{name}, {route:?}: refused: {refusal}")),
+                Ok(_) if *refused => wrong.push(format!("{name}, {route:?}: answered")),
+                Ok(computed) => {
+                    if let Err(difference) = judge(&run_oracle(&dir, &o, &t), &dir, &repo, computed) {
+                        wrong.push(format!("{name}, {route:?}: {difference}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `merge.default` without a value: Git stops with an error as soon as a file is to be merged by content.
+#[test]
+fn a_default_driver_without_a_value_is_refused_where_git_fails() {
+    let (top, bottom) = (LINES.replace("alpha one", "alpha ONE"), LINES.replace("theta eight", "theta EIGHT"));
+    for (name, theirs, refused) in
+        [("default_bare_same", ("f.txt", Some(bottom.as_str())), true), ("default_bare_apart", ("k.txt", None), false)]
+    {
+        let (_sandbox, dir, o, t) =
+            history(name, &[("f.txt", LINES), ("k.txt", "k\n")], &[("f.txt", Some(&top))], &[theirs]);
+        let config = dir.join(".git/config");
+        let text = std::fs::read_to_string(&config).unwrap() + "[merge]\n\tdefault\n";
+        std::fs::write(&config, text).unwrap();
+        assert_eq!(matches!(run_oracle(&dir, &o, &t), Oracle::Failed(..)), refused, "{name}: Git");
+        let repo = git2::Repository::open(&dir).unwrap();
+        let id = |text: &str| git2::Oid::from_str(text).unwrap();
+        let reason = compute(&repo, id(&o), id(&t)).unwrap().err().map(|refusal| refusal.reason);
+        assert_eq!(reason, refused.then_some("merge driver"), "{name}");
+    }
+}
+
+/// With two merge bases Git merges the bases first, and asks the driver there too.
+#[test]
+fn a_custom_driver_is_met_in_the_merge_of_two_bases() {
+    let line = |text: &str, from: &str| text.replace(from, &from.to_uppercase());
+    // (name, the file each of the two bases edits, the file each side edits afterwards, whether Git asks the driver)
+    for (name, bases, tips, refused) in [
+        ("bases", ["f.txt", "f.txt"], ["k.txt", "l.txt"], true),
+        ("tips", ["k.txt", "l.txt"], ["f.txt", "f.txt"], true),
+        ("apart", ["k.txt", "l.txt"], ["f.txt", "g.txt"], false),
+        ("one base and one side", ["f.txt", "l.txt"], ["f.txt", "g.txt"], false),
+        ("the other base and one side", ["k.txt", "f.txt"], ["f.txt", "g.txt"], false),
+    ] {
+        let sandbox = Sandbox::new(&format!("driver_cross_{}", name.replace(' ', "_")));
+        let dir = sandbox.path("r");
+        std::fs::create_dir_all(&dir).unwrap();
+        git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+        for file in ["f.txt", "g.txt", "k.txt", "l.txt"] {
+            write(&dir, file, LINES);
+        }
+        let mut when = T0;
+        let mut save = |message: &str| {
+            when += 60;
+            git_ok(&dir, &["add", "-A"]);
+            git_dated_ok(&dir, when, &["commit", "-q", "-m", message]);
+        };
+        let edit = |file: &str, from: &str| write(&dir, file, &line(&read(&dir, file), from));
+        save("base");
+        git_ok(&dir, &["branch", "other"]);
+        edit(bases[0], "alpha one");
+        save("first");
+        git_ok(&dir, &["switch", "-q", "other"]);
+        edit(bases[1], "theta eight");
+        save("second");
+        git_dated_ok(&dir, T0 + 1000, &["merge", "-q", "--no-edit", "main"]);
+        git_ok(&dir, &["switch", "-q", "main"]);
+        git_dated_ok(&dir, T0 + 1010, &["merge", "-q", "--no-edit", "other^1"]);
+        edit(tips[0], "gamma three");
+        save("ours");
+        git_ok(&dir, &["switch", "-q", "other"]);
+        edit(tips[1], "zeta six");
+        save("theirs");
+        assert_eq!(git_ok(&dir, &["merge-base", "--all", "main", "other"]).lines().count(), 2, "{name}");
+        assert!(answer(&dir, "main", "other").is_ok(), "{name}: without a driver");
+        // the driver leaves a mark in the repository, whatever becomes of its result
+        set_config(&dir, "merge.mine.driver", "echo DRIVER > \"$GIT_DIR/asked\"; exit 0");
+        set_config(&dir, "merge.default", "mine");
+        let mark = dir.join(".git/asked");
+        let out = git_try_env(
+            &dir,
+            &[base_variables(), vec![("GIT_DIR".into(), dir.join(".git").to_string_lossy().into_owned())]].concat(),
+            &["merge-tree", "--write-tree", "main", "other"],
+        );
+        assert_eq!(mark.exists(), refused, "{name}: whether Git asks the driver: {}", out.text());
+        let got = answer(&dir, "main", "other");
+        if refused {
+            assert_eq!(got, Err("merge driver".to_string()), "{name}");
+        } else {
+            assert!(got.is_ok(), "{name}: {got:?}");
+        }
+    }
+}
+
+/// So many files deleted and added on one side that the engine does not look for the pairs that moved: a move the other
+/// side met must not be answered without Git's layout of it.
+#[test]
+fn a_move_among_too_many_to_pair_is_answered_like_git_or_refused() {
+    let names = |folder: &str| (0..60).map(|n| format!("{folder}/f{n}.txt")).collect::<Vec<_>>();
+    let (old, new) = (names("old"), names("new"));
+    let text = |n: usize| LINES.replace("beta", &format!("beta of file {n}"));
+    let texts: Vec<String> = (0..60).map(text).collect();
+    let mut base: Vec<(&str, &str)> = old.iter().zip(&texts).map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    base.push(("k.txt", "k\n"));
+    let (ours_edit, theirs_edit) =
+        (texts[7].replace("zeta six", "zeta ours"), texts[7].replace("zeta six", "zeta theirs"));
+    let far_edit = texts[7].replace("alpha one", "alpha theirs");
+    let mut ours: Vec<(&str, Option<&str>)> = old.iter().map(|p| (p.as_str(), None)).collect();
+    ours.extend(new.iter().zip(&texts).map(|(p, t)| (p.as_str(), Some(t.as_str()))));
+    ours.push(("new/f7.txt", Some(&ours_edit)));
+    let mut wrong = Vec::new();
+    for (name, theirs, may_refuse) in [
+        ("conflicting", ("old/f7.txt", Some(theirs_edit.as_str())), true),
+        ("clean", ("old/f7.txt", Some(far_edit.as_str())), true),
+        ("deleted", ("old/f7.txt", None), true),
+        ("untouched", ("k.txt", Some("k 2\n")), false),
+    ] {
+        let (_sandbox, dir, o, t) = history(&format!("many_{name}"), &base, &ours, &[theirs]);
+        match std::panic::catch_unwind(|| answer(&dir, &o, &t)) {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) if may_refuse => println!("{name}: refused, {reason}"),
+            Ok(Err(reason)) => wrong.push(format!("{name}: refused, {reason}")),
+            Err(_) => wrong.push(format!("{name}: differs from Git")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

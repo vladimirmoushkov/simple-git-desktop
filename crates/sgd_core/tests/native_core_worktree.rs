@@ -440,6 +440,26 @@ fn a_setting_that_cannot_be_read_is_declined_with_its_own_words() {
     assert!(git.cli_attempts().is_empty());
 }
 
+/// The working folder can be spelled otherwise than the superproject's index has the submodule (`core.worktree` keeps
+/// its own capitals on macOS): the superproject is still found, and the submodule by the index's name.
+#[cfg(unix)]
+#[test]
+fn a_submodule_spelled_another_way_still_finds_its_superproject() {
+    let sandbox = Sandbox::new("cwt_super");
+    let (root, module) = superproject(&sandbox);
+    let mut spellings = vec![root.join("alias")];
+    std::os::unix::fs::symlink("libs/lib", &spellings[0]).unwrap();
+    if cfg!(target_os = "macos") {
+        spellings.push(root.join("LIBS").join("LIB"));
+    }
+    let git = native();
+    let expected = git.find_superproject(&module).expect("a submodule");
+    for spelled in spellings {
+        let found = git.find_superproject(&spelled).unwrap_or_else(|| panic!("{}", spelled.display()));
+        assert_eq!((found.path.as_str(), &found.worktree), ("libs/lib", &expected.worktree), "{}", spelled.display());
+    }
+}
+
 /// Git reports the folder `core.worktree` names by its `real_path`: `.` and `..` worked out, links followed.
 #[test]
 fn a_core_worktree_written_in_another_way_gives_the_working_folder_git_reports() {

@@ -450,7 +450,16 @@ impl Git {
                 .components()
                 .map(|component| component.as_os_str().to_string_lossy().into_owned())
                 .collect();
-            let relative = relative.join("/");
+            let mut relative = relative.join("/");
+            let git_directory = submodule_git_directory(folder)?;
+            let links = self.gitlinks(&git_directory.join("index"))?;
+            if !links.iter().any(|(path, _)| *path == relative) {
+                // The folder may be spelled another way than the index has it (the setting `core.worktree` in other
+                // capitals, on a disk that ignores them): the entry that is this very folder names the submodule.
+                let same = std::fs::canonicalize(&full).ok()?;
+                let is_full = |path: &str| std::fs::canonicalize(folder.join(path)).is_ok_and(|found| found == same);
+                relative = links.iter().find(|(path, _)| is_full(path))?.0.clone();
+            }
             let gitmodules = folder.join(".gitmodules");
             let metadata = std::fs::metadata(&gitmodules).ok().filter(|metadata| metadata.is_file());
             let declared = match &metadata {
@@ -460,11 +469,6 @@ impl Git {
                 _ => false,
             };
             if !declared {
-                return None;
-            }
-            let git_directory = submodule_git_directory(folder)?;
-            let links = self.gitlinks(&git_directory.join("index"))?;
-            if !links.iter().any(|(path, _)| *path == relative) {
                 return None;
             }
             return Some(SuperprojectLink { worktree: folder.to_path_buf(), path: relative });

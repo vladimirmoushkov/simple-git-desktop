@@ -1,0 +1,175 @@
+//! Removing settings and sections: the engine leaves a configuration file byte for byte as the command Git does
+//! (`git config --unset`, `git branch -D`, `git branch -m`). libgit2's own removal leaves an empty section header
+//! where Git removes the section.
+
+mod common;
+
+use common::{Sandbox, git_executable, run};
+use sgd_core::native_write::{ConfigScope, delete_branch, rename_branch, set_config};
+use sgd_core::{Cancel, Git};
+use std::path::Path;
+
+fn native() -> Git {
+    common::native(Vec::new())
+}
+
+/// Shapes appended to a new repository's configuration, each with the key to unset.
+const UNSETS: &[(&str, &str)] = &[
+    ("[one]\n\tkey = 1\n", "one.key"),
+    ("[one]\n\tkey = 1\n[two]\n\tkey = 2\n", "one.key"),
+    ("[two]\n\tkey = 2\n[one]\n\tkey = 1\n", "one.key"),
+    ("[one]\n\tkey = 1\n\tother = 2\n", "one.key"),
+    ("[one]\n\tother = 2\n\tkey = 1\n", "one.key"),
+    ("[one]\n\tkey = 1\n\n[two]\n\tkey = 2\n", "one.key"),
+    ("# about one\n[one]\n\tkey = 1\n", "one.key"),
+    ("[one]\n\t# about the key\n\tkey = 1\n", "one.key"),
+    ("[one]\n\tkey = 1 # said\n", "one.key"),
+    ("[one]\n\tkey = 1\n# after\n", "one.key"),
+    ("[one] key = 1\n", "one.key"),
+    ("[one]\n\tkey = a \\\n\t\tb\n", "one.key"),
+    ("[one]\r\n\tkey = 1\r\n[two]\r\n\tkey = 2\r\n", "one.key"),
+    ("[one]\n\tkey = 1", "one.key"),
+    ("[one]\n\tkey = 1\n[one]\n\tother = 2\n", "one.key"),
+    ("[one]\n\tother = 2\n[one]\n\tkey = 1\n", "one.key"),
+    ("[one]\n[one]\n\tkey = 1\n", "one.key"),
+    ("[One]\n\tKey = 1\n", "one.key"),
+    ("[one]\n\tkey = 1\n", "One.KEY"),
+    ("[submodule \"a/b\"]\n\turl = x\n", "submodule.a/b.url"),
+    ("[submodule \"a/b\"]\n\turl = x\n\tactive = true\n", "submodule.a/b.active"),
+    ("[submodule \"Lib\"]\n\turl = x\n[submodule \"lib\"]\n\turl = y\n", "submodule.Lib.url"),
+    ("[submodule \"a.b \\\"c\\\"\"]\n\turl = x\n", "submodule.a.b \"c\".url"),
+    ("[submodule.lib]\n\turl = x\n", "submodule.lib.url"),
+    ("[one]\n\tkey\n", "one.key"),
+    ("[one]\n\tkey = 1\n", "one.absent"),
+    ("[one]\n\tkey = 1\n\tkey = 2\n", "one.key"),
+    ("[one]\n\tkey = 1\n[one]\n\tkey = 2\n", "one.key"),
+];
+
+/// What `git config --unset` did: whether it removed the setting, or that it failed; and the file it left.
+fn gits_unset(file: &Path, directory: &Path, key: &str) -> (Option<bool>, String) {
+    let status = std::process::Command::new(git_executable())
+        .arg("-C")
+        .arg(directory)
+        .args(["config", "--file"])
+        .arg(file)
+        .args(["--unset", key])
+        .output()
+        .unwrap()
+        .status;
+    let removed = match status.code() {
+        Some(0) => Some(true),
+        // 5 is both "not there" and "has multiple values"
+        Some(5) => None,
+        other => panic!("git config --unset {key}: {other:?}"),
+    };
+    (removed, std::fs::read_to_string(file).unwrap())
+}
+
+#[test]
+fn unsetting_a_setting_leaves_the_file_git_leaves() {
+    let built_in = native();
+    let sandbox = Sandbox::new("config_unset");
+    let repository = sandbox.init("repository");
+    let location = built_in.open(&repository).unwrap();
+    let file = repository.join(".git/config");
+    let base = std::fs::read_to_string(&file).unwrap();
+    let mut failures = Vec::new();
+    for (shape, key) in UNSETS {
+        let text = format!("{base}{shape}");
+        std::fs::write(&file, &text).unwrap();
+        let (removed, want) = gits_unset(&file, &repository, key);
+        std::fs::write(&file, &text).unwrap();
+        let result = set_config(&built_in, Some(&location), ConfigScope::Local, key, None);
+        let got = std::fs::read_to_string(&file).unwrap();
+        // Git's exit 5: not there (nothing to do, `false`), or several values (an error)
+        let same = match (removed, &result) {
+            (Some(true), Ok(true)) => true,
+            (None, Ok(false)) => want == text,
+            (None, Err(error)) => format!("{error:#}").contains("multiple values"),
+            _ => false,
+        };
+        if !same || got != want {
+            failures.push(format!(
+                "{shape:?} {key}: Git {removed:?} {:?}\n  built in {result:?} {:?}",
+                &want[base.len().min(want.len())..],
+                &got[base.len().min(got.len())..]
+            ));
+        }
+        assert!(!repository.join(".git/config.lock").exists());
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unsetting_through_a_link_changes_the_file_the_link_names() {
+    let built_in = native();
+    let sandbox = Sandbox::new("config_unset_link");
+    let repository = sandbox.init("repository");
+    let location = built_in.open(&repository).unwrap();
+    let file = repository.join(".git/config");
+    let text = format!("{}[one]\n\tkey = 1\n", std::fs::read_to_string(&file).unwrap());
+    let real = sandbox.path(&["kept-elsewhere"]);
+    std::fs::write(&real, &text).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&real, &file).unwrap();
+    assert!(set_config(&built_in, Some(&location), ConfigScope::Local, "one.key", None).unwrap());
+    assert!(file.symlink_metadata().unwrap().is_symlink(), "the link was replaced by a file");
+    assert!(!std::fs::read_to_string(&real).unwrap().contains("one"));
+}
+
+/// Sections of a branch `topic` as people and tools leave them.
+const BRANCHES: &[&str] = &[
+    "[branch \"topic\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n",
+    "[branch \"topic\"]\n\tremote = origin\n[two]\n\tkey = 2\n",
+    "# before\n[branch \"topic\"]\n\t# inside\n\tremote = origin\n\n# after\n[two]\n\tkey = 2\n",
+    "[branch \"topic\"] remote = origin\n[two]\n\tkey = 2\n",
+    "[branch \"topic\"]\n\tremote = origin\n[two]\n\tkey = 2\n[branch \"topic\"]\n\tdescription = x\n",
+    "[BRANCH \"topic\"]\n\tremote = origin\n",
+    "[branch.topic]\n\tremote = origin\n",
+    "[branch \"Topic\"]\n\tremote = other\n[branch \"topic\"]\n\tremote = origin\n",
+    "  [branch \"topic\"]\n\tremote = origin\n  [two]\n\tkey = 2\n",
+    "[branch \"topic\"]\r\n\tremote = origin\r\n[two]\r\n\tkey = 2\r\n",
+    "[branch \"topic\"]\n\tdescription = a \\\n[two]\n\tremote = origin\n",
+    "[branch \"topic\"]\n\tremote = origin\n[two] key = 2\n",
+    "[branch \"topic\"]\n\tremote = origin",
+    "[two]\n\tkey = 2\n",
+];
+
+#[test]
+fn deleting_and_renaming_a_branch_leave_the_settings_git_leaves() {
+    let built_in = native();
+    let sandbox = Sandbox::new("branch_sections");
+    let mut failures = Vec::new();
+    for (index, shape) in BRANCHES.iter().enumerate() {
+        for rename in [false, true] {
+            let mut left = Vec::new();
+            for side in ["theirs", "ours"] {
+                let repository = sandbox.init(&format!("{side}-{index}-{rename}"));
+                sandbox.write(&repository, "a.txt", "a\n");
+                sandbox.commit(&repository, "one");
+                run(&repository, &["branch", "topic"]);
+                let file = repository.join(".git/config");
+                let text = format!("{}{shape}", std::fs::read_to_string(&file).unwrap());
+                std::fs::write(&file, &text).unwrap();
+                if side == "theirs" {
+                    let args: &[&str] =
+                        if rename { &["branch", "-m", "topic", "new"] } else { &["branch", "-D", "topic"] };
+                    run(&repository, args);
+                } else {
+                    let location = built_in.open(&repository).unwrap();
+                    if rename {
+                        rename_branch(&built_in, &location, "topic", "new", &Cancel::new()).unwrap();
+                    } else {
+                        delete_branch(&built_in, &location, "topic", true, &Cancel::new()).unwrap();
+                    }
+                }
+                left.push(std::fs::read_to_string(&file).unwrap());
+            }
+            if left[0] != left[1] {
+                failures.push(format!("{shape:?} rename {rename}:\n  Git {:?}\n  built in {:?}", left[0], left[1]));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

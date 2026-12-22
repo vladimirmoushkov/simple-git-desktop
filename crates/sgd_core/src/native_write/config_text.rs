@@ -64,10 +64,12 @@ pub fn rename_branch_sections(text: &str, old: &str, new: &str) -> Option<String
         match matches_branch(line, old) {
             Some(rest) => {
                 changed = true;
-                let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
-                out.push_str(&format!("[branch \"{}\"]{eol}", quoted(new)));
+                // as Git writes it (`store_write_section`): the header ends with LF whatever the file's lines end with,
+                // and what followed the old header goes to a line of its own as it was
+                out.push_str(&format!("[branch \"{}\"]\n", quoted(new)));
                 if !rest.trim().is_empty() {
-                    out.push_str(&format!("\t{}{eol}", rest.trim()));
+                    let eol = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                    out.push_str(&format!("\t{}{eol}", rest.trim_start()));
                 }
             }
             None => out.push_str(line),
@@ -238,15 +240,28 @@ impl Drop for ConfigEdit {
 impl ConfigEdit {
     /// Takes `config.lock` and reads the config. A file that is not UTF-8 is refused (nothing changed).
     pub fn begin(common_directory: &Path, operation: &str) -> Result<ConfigEdit> {
-        let path = common_directory.join("config");
-        let lock = common_directory.join("config.lock");
+        ConfigEdit::begin_file(&common_directory.join("config"), operation)
+    }
+
+    /// `begin` for the configuration file at `file`. Through a link it is the file named that is locked and replaced,
+    /// as Git's lock does it, and the link stays.
+    pub fn begin_file(file: &Path, operation: &str) -> Result<ConfigEdit> {
+        let path = match std::fs::symlink_metadata(file) {
+            Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(file)
+                .map_err(|e| crate::process::git_error(format!("fatal: cannot read config: {e}"), 128))?,
+            _ => file.to_path_buf(),
+        };
+        let mut lock = path.clone().into_os_string();
+        lock.push(".lock");
+        let lock = std::path::PathBuf::from(lock);
+        let name = lock.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match super::lock_file::create_exclusive(&lock) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(super::lock_error(operation, "config.lock"));
+                return Err(super::lock_error(operation, name));
             }
             Err(e) => {
-                return Err(crate::process::git_error(format!("fatal: unable to create config.lock: {e}"), 128));
+                return Err(crate::process::git_error(format!("fatal: unable to create {name}: {e}"), 128));
             }
         }
         let mut edit = ConfigEdit { path, lock, text: None, done: false };
@@ -256,9 +271,7 @@ impl ConfigEdit {
                 Err(_) => {
                     return Err(unsupported_error(
                         operation.to_string(),
-                        "the repository's config file is not UTF-8, so its branch settings cannot be moved safely; \
-                         nothing was changed"
-                            .to_string(),
+                        "the config file is not UTF-8, so it cannot be changed safely; nothing was changed".to_string(),
                     ));
                 }
             },
@@ -571,6 +584,11 @@ fn maybe_remove_section(events: &[Event], seen: &[usize], begin: &mut usize, end
     *at = taken;
     *begin = from;
     *end = if i < events.len() { events[i].begin } else { events[events.len() - 1].end };
+}
+
+/// How many variables named `key` (as for [`unset_all`]) `text` has; None where Git would not read the file.
+pub fn count_of(text: &str, key: &str) -> Option<usize> {
+    Some(events(text, key)?.iter().filter(|event| event.kind == Kind::Entry { matched: true }).count())
 }
 
 /// `text` as `git config --unset-all <key>` leaves it (`git_config_set_multivar_in_file_gently` with no value, Git

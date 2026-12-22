@@ -540,7 +540,8 @@ fn a_proxy_program_for_git_addresses_is_refused_by_name() {
 #[test]
 fn every_operation_refuses_an_unusable_proxy() {
     let bench = Bench::new("proxy_operations");
-    let cases: &[(&[u8], &[(&str, &str)], &str)] = &[
+    type Case<'a> = (&'a [u8], &'a [(&'a str, &'a str)], &'a str);
+    let cases: &[Case<'_>] = &[
         (b"[remote \"origin\"]\nproxy = foo://ann:secret-word@127.0.0.1:{P}\n", &[], "remote.origin.proxy"),
         (b"[http]\nproxy = foo://ann:secret-word@127.0.0.1:{P}\n", &[], "http.proxy"),
         (b"[remote \"origin\"]\nproxy = http://ann:secret-word@pr\xf6xy.invalid:1\n", &[], "remote.origin.proxy"),

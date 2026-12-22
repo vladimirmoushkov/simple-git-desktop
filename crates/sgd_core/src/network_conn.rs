@@ -870,24 +870,35 @@ impl<'a> Link<'a> {
         callbacks
     }
 
-    /// `remote.<name>.proxy` of the remote this link goes to (None when unset).
-    pub(crate) fn use_remote_proxy(&mut self, value: Option<String>) {
-        self.settings.remote_proxy = value;
+    /// Finds the proxy for this connection, which belongs to the remote `remote`. Fails, naming the setting, when one is
+    /// set and cannot be used.
+    pub(crate) fn choose_proxy(&mut self, config: &Config, remote: &str) -> Result<()> {
+        self.settings.proxy =
+            Some(crate::network_policy::proxy::proxy_for(self.git, config, &self.connect_url, remote)?);
+        Ok(())
     }
 
-    pub(crate) fn proxy(&self) -> ProxyOptions<'_> {
+    /// The proxy for libgit2: the one that was chosen, or none. libgit2 never looks for one by itself, and a connection for
+    /// which none was chosen is not made.
+    pub(crate) fn proxy(&self) -> Result<ProxyOptions<'_>> {
+        use crate::network_policy::proxy::ProxyChoice;
         let mut options = ProxyOptions::new();
-        let raw = self.settings.remote_proxy.as_deref();
-        match (crate::network_policy::proxy_choice(raw), raw) {
-            (crate::network_policy::ProxyChoice::Auto, _) => {
-                options.auto();
+        match &self.settings.proxy {
+            Some(ProxyChoice::Direct | ProxyChoice::DirectWithoutRedirect(_)) => {}
+            Some(ProxyChoice::Url(address)) => {
+                options.url(address);
             }
-            (crate::network_policy::ProxyChoice::Url(_), Some(raw)) => {
-                options.url(raw.trim());
-            }
-            _ => {}
+            None => anyhow::bail!("the proxy of the connection to {} was not looked up", self.display_url),
         }
-        options
+        Ok(options)
+    }
+
+    /// Whether the first answer may send the connection to another address (of the same server).
+    pub(crate) fn redirects(&self) -> git2::RemoteRedirect {
+        match self.settings.proxy {
+            Some(crate::network_policy::proxy::ProxyChoice::DirectWithoutRedirect(_)) => git2::RemoteRedirect::None,
+            _ => git2::RemoteRedirect::Initial,
+        }
     }
 
     pub(crate) fn headers(&self) -> Vec<&str> {
@@ -913,6 +924,19 @@ impl<'a> Link<'a> {
             return TimedOut { host: self.host.clone(), port: self.port }.into();
         }
         if let Some(redirect) = redirect_refused_in(&message) {
+            if let Some(crate::network_policy::proxy::ProxyChoice::DirectWithoutRedirect(setting)) =
+                &self.settings.proxy
+            {
+                return refused(
+                    setting.clone(),
+                    format!(
+                        "{} redirected the request to {}. The proxy set by {setting} is for https addresses, and a \
+                         redirect would pass it by, so nothing was sent there. If you trust {}, change the remote's \
+                         address to it.",
+                        redirect.from, redirect.to, redirect.to
+                    ),
+                );
+            }
             return redirect.into();
         }
         if let Some(part) = control_characters_in(&message) {

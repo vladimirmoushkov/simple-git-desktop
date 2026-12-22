@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- On Windows, a read-only file that a switch could not replace or remove keeps its read-only attribute (it was left writable).
 - Switching to a branch with two files whose names differ only in capitals, on a disk that holds one of them, always names the second one as differing only in capitals, also with several writers (it could be told it was made by another program).
 - Renaming a branch moves the HEAD of each folder that had it after the branch itself is renamed, so a `reference-transaction` hook that refuses that move stops the rename there as it does in Git (the branch renamed, HEAD still on the old name, exit 128); before, the files were written first and the refusal was ignored.
 - Submodule update with the built-in engine fails as Git does when the submodule's `post-checkout` hook fails (exit 1, the hook's output, the submodule left moved), and refuses by name when a hook of the submodule refuses the fetch (Git then fetches the commit by its id).

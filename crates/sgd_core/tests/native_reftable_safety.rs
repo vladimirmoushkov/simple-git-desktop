@@ -183,8 +183,11 @@ fn git_and_batches_write_one_store_at_the_same_time() {
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 if let Err(said) = try_git(&repo, &["pack-refs"]) {
-                    // somebody else was writing, or merged the same tables first
-                    assert!(said.contains("lock") || said.contains("concurrently modified"), "{said}");
+                    // somebody else was writing, or merged the same tables first; Git says nothing when only its tidying
+                    // up found the lock taken (exit 251). Two Gits alone end in these three ways, too.
+                    let expected =
+                        said.is_empty() || said.contains("is locked") || said.contains("concurrently modified");
+                    assert!(expected, "{said}");
                 }
             }
         });
@@ -327,8 +330,9 @@ fn a_table_that_never_came_into_the_list_is_not_there() {
             let (new, old) = (ids[1].to_string(), ids[0].to_string());
             run(&other, &["update-ref", "-m", "two", "refs/heads/a", &new, &old]);
         } else {
-            let applied =
-                Repository::open(&other).unwrap().reftable_apply(&[edit.clone()], &ReftableOptions::default());
+            let applied = Repository::open(&other)
+                .unwrap()
+                .reftable_apply(std::slice::from_ref(&edit), &ReftableOptions::default());
             assert_eq!(applied.unwrap(), ReftableApplied::Done);
         }
         for name in listed(&other).difference(&before) {
@@ -342,7 +346,7 @@ fn a_table_that_never_came_into_the_list_is_not_there() {
         assert_eq!(run(&repo, &["rev-parse", "refs/heads/a"]).trim(), ids[0].to_string());
         assert_eq!(whole_log(&repo, "refs/heads/a"), ["one"]);
         let handle = Repository::open(&repo).unwrap();
-        let refused = handle.reftable_apply(&[edit.clone()], &ReftableOptions::default()).unwrap_err();
+        let refused = handle.reftable_apply(std::slice::from_ref(&edit), &ReftableOptions::default()).unwrap_err();
         assert_eq!(refused.error.code(), ErrorCode::Locked, "{}", refused.error);
         assert_eq!(std::fs::read(store_of(&repo).join("tables.list")).unwrap(), list);
 

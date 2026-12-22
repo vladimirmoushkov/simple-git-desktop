@@ -1331,12 +1331,14 @@ impl Git {
         cancel.check()?;
         self.config_context().activate().map_err(|reason| unsupported_error("clone", reason.reason().to_string()))?;
         // a source of the other object format is refused before anything is made, where it is a folder
-        if let Some(refusal) = Config::open_default()
-            .ok()
-            .and_then(|global| local_path(&instead_of(&global, &clone_address(remote, parent))))
-            .and_then(|source| crate::other_repository::refused_source(&source))
-        {
-            return Err(refusal);
+        // (so is an address rule that cannot be read)
+        if let Ok(global) = Config::open_default() {
+            let source = instead_of(&global, &clone_address(remote, parent)).refused()?;
+            if let Some(refusal) =
+                local_path(&source).and_then(|source| crate::other_repository::refused_source(&source))
+            {
+                return Err(refusal);
+            }
         }
         let existed = path.try_exists()?;
         let root = if existed { path } else { parent };

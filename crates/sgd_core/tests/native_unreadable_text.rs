@@ -7,7 +7,7 @@ mod common;
 mod support;
 
 use sgd_core::native_write::{CommitRequest, commit};
-use sgd_core::{Cancel, Git};
+use sgd_core::{Cancel, CherryPickOptions, Git};
 use std::path::Path;
 use support::*;
 
@@ -56,6 +56,10 @@ fn a_hooks_path_is_followed_as_git_follows_it_or_refused() {
         ("optional, not there", b"hooksPath = :(optional)mine\n", b".git/hooks", false),
     ];
     for (name, line, folder, may_refuse) in cases {
+        // (macOS makes no folder whose name is not UTF-8)
+        if cfg!(not(target_os = "linux")) && !folder.is_ascii() {
+            continue;
+        }
         let sb = Sandbox::new("unreadable_hooks");
         let pair = Pair::empty(&sb);
         let fill = |d: &Path, text: &[u8]| -> Vec<u8> {
@@ -525,4 +529,328 @@ fn stashes_are_listed_beside_a_packed_name_that_is_not_utf_8() {
     assert_eq!(git_ok(&pair.git, &["stash", "list"]).lines().count(), 1);
     let listed = native().stashes(&pair.location()).unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
+}
+
+// ----------------------------------------------------------------------------------------------------------- messages
+
+/// A cherry-pick of `side` that stops on a conflict in a.txt, resolved and staged.
+fn resolved_pick(d: &Path, side: impl Fn(&Path)) {
+    base(d);
+    git_ok(d, &["switch", "-q", "-c", "side"]);
+    write(d, "a.txt", "1\nside\n3\n");
+    side(d);
+    git_ok(d, &["switch", "-q", "main"]);
+    write(d, "a.txt", "1\nmain\n3\n");
+    git_dated_ok(d, T0 + 2, &["commit", "-q", "-am", "main"]);
+    assert_eq!(git_dated_try(d, T0 + 3, &["cherry-pick", "side"]).code, 1, "fixture");
+    write(d, "a.txt", "1\nboth\n3\n");
+    git_ok(d, &["add", "a.txt"]);
+}
+
+fn plain_side(d: &Path) {
+    git_dated_ok(d, T0 + 1, &["commit", "-q", "-am", "side"]);
+}
+
+/// HEAD's commit object, byte for byte.
+fn commit_object(d: &Path) -> String {
+    let repo = git2::Repository::open(d).unwrap();
+    let id = repo.head().unwrap().peel_to_commit().unwrap().id();
+    repo.odb().unwrap().read(id).unwrap().data().escape_ascii().to_string()
+}
+
+/// Commits the resolved pick with the message Git kept.
+fn conclude(d: &Path) -> anyhow::Result<String> {
+    commit(&native_dated(T0 + 9), &location(d), &CommitRequest::default(), &Cancel::new()).map(|outcome| outcome.id)
+}
+
+/// The message Git kept for a cherry-pick, with letters that are not UTF-8: Git takes each for Latin-1.
+/// (Git with an editor that changes nothing, as `cherry-pick --continue` does: comment lines go.)
+#[test]
+fn a_kept_message_that_is_not_utf_8_is_committed_as_git_commits_it() {
+    let messages: [&[u8]; 8] = [
+        b"Merge Gr\xf6\xdfe\n",
+        b"Gr\xc3\xb6\xdfe and \xc3\xa9\n\n# a comment \xe9\nbody \xff  \n\n\n",
+        b"cut \xe2\x82\n",
+        b"end \xc3",
+        b"no character \xef\xbf\xbe and \xed\xa0\x80\n",
+        b"too long \xf4\x90\x80\x80 \xf8\x88\x80\x80\x80 \xc0\xaf\n",
+        b"blank \x85 \xa0\n",
+        b"fine \xe2\x82\xac\n",
+    ];
+    for message in messages {
+        let name = message.escape_ascii().to_string();
+        let sb = Sandbox::new("unreadable_message");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            resolved_pick(d, plain_side);
+            std::fs::write(git_dir(d).join("MERGE_MSG"), message).unwrap();
+        });
+        assert_eq!(git_dated_try(&pair.git, T0 + 9, &["-c", "core.editor=true", "commit", "-q"]).code, 0, "{name}");
+        conclude(&pair.native).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        assert_eq!(commit_object(&pair.native), commit_object(&pair.git), "{name}");
+    }
+}
+
+/// A hook that leaves such a message, in a commit, a cherry-pick and a merge.
+#[cfg(unix)]
+#[test]
+fn a_message_a_hook_leaves_that_is_not_utf_8_is_committed_as_git_commits_it() {
+    for what in ["commit", "pick", "merge"] {
+        let sb = Sandbox::new("unreadable_hook_message");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            base(d);
+            git_ok(d, &["switch", "-q", "-c", "side"]);
+            write(d, "side.txt", "side\n");
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + 1, &["commit", "-q", "-m", "side"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            write(d, "a.txt", "1\nmain\n3\n");
+            git_ok(d, &["add", "-A"]);
+            if what != "commit" {
+                git_dated_ok(d, T0 + 2, &["commit", "-q", "-m", "main"]);
+            }
+            let hook = git_dir(d).join("hooks/prepare-commit-msg");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            common::write_hook(hook, "#!/bin/sh\nprintf 'Gr\\366\\337e\\n' > \"$1\"\n").unwrap();
+        });
+        let engine = native_dated(T0 + 9);
+        let (at, cancel) = (pair.location(), Cancel::new());
+        let main = head_id(&pair.native);
+        let (arguments, ours): (&[&str], anyhow::Result<()>) = match what {
+            "commit" => (&["commit", "-q", "-m", "m"], commit_with(&engine, &pair.native).map(drop)),
+            "pick" => (
+                &["cherry-pick", "-x", "side"],
+                engine
+                    .cherry_pick(&at, &[head_of(&pair.native, "side")], &CherryPickOptions::default(), None, &cancel)
+                    .map(drop),
+            ),
+            _ => (
+                &["merge", "--no-edit", "refs/heads/side"],
+                engine.merge_branch(&at, "main", &main, "side", None, &cancel),
+            ),
+        };
+        let by_git = git_dated_try(&pair.git, T0 + 9, arguments);
+        assert!(by_git.ok(), "{what}: {}", by_git.text());
+        ours.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+        assert_eq!(commit_object(&pair.native), commit_object(&pair.git), "{what}");
+    }
+}
+
+fn head_of(d: &Path, branch: &str) -> String {
+    git_ok(d, &["rev-parse", branch]).trim().to_string()
+}
+
+/// Files a cherry-pick in progress is read from: what cannot be read stops the commit, it does not make it another one.
+#[test]
+fn a_pick_that_cannot_be_read_is_not_committed_as_ones_own() {
+    let cases: [(&str, &str, Option<&[u8]>); 7] = [
+        ("CHERRY_PICK_HEAD, a folder", "CHERRY_PICK_HEAD", None),
+        ("CHERRY_PICK_HEAD, bytes", "CHERRY_PICK_HEAD", Some(b"\xff\xfe\n")),
+        ("CHERRY_PICK_HEAD, a word", "CHERRY_PICK_HEAD", Some(b"side\n")),
+        ("CHERRY_PICK_HEAD, empty", "CHERRY_PICK_HEAD", Some(b"")),
+        ("MERGE_MSG, a folder", "MERGE_MSG", None),
+        ("MERGE_HEAD, a folder", "MERGE_HEAD", None),
+        ("MERGE_HEAD, bytes", "MERGE_HEAD", Some(b"\xff\n")),
+    ];
+    for (name, file, content) in cases {
+        for message in ["", "mine"] {
+            if file == "MERGE_MSG" && message == "mine" {
+                continue;
+            }
+            let sb = Sandbox::new("unreadable_pick");
+            let pair = Pair::empty(&sb);
+            let d = &pair.native;
+            resolved_pick(d, plain_side);
+            let path = git_dir(d).join(file);
+            let _ = std::fs::remove_file(&path);
+            match content {
+                Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+                None => std::fs::create_dir(&path).unwrap(),
+            }
+            let plain = || {
+                (std::fs::read(git_dir(d).join("logs/HEAD")).unwrap(), std::fs::read(git_dir(d).join("index")).unwrap())
+            };
+            let before = plain();
+            let request = CommitRequest { message: message.into(), default_identity: None };
+            let error = commit(&native_dated(T0 + 9), &location(d), &request, &Cancel::new())
+                .expect_err(&format!("{name}, message {message:?}"));
+            if file != "MERGE_MSG" {
+                assert!(error.to_string().contains(file), "{name}: {error:#}");
+            }
+            assert!(plain() == before, "{name}: something changed");
+        }
+    }
+}
+
+/// The author and the message of a picked commit in another character set, or in none: committed as Git commits them, or
+/// refused by name. `stops`: the pick stopped on a conflict and is concluded here.
+#[test]
+fn a_picked_commit_in_another_character_set_is_picked_as_git_picks_it_or_refused() {
+    /// (name, the header, the author, the message, whether the engine may refuse)
+    type Case<'a> = (&'a str, &'a str, &'a [u8], &'a [u8], bool);
+    let cases: [Case; 7] = [
+        ("latin-1", "encoding ISO-8859-1\n", b"J\xf6rg", b"Gr\xf6\xdfe\n\nbody \xe9\n", false),
+        ("latin-1 that reads as UTF-8", "encoding ISO-8859-1\n", b"J\xc3\xb6rg", b"Gr\xc3\xb6\n", false),
+        ("windows-1252", "encoding windows-1252\n", b"J\xf6rg", b"\x80 5\n", false),
+        ("no header, the author", "", b"J\xf6rg", b"plain\n", false),
+        ("no header, the message", "", b"Joerg", b"Gr\xf6\xdfe\n", true),
+        ("another set", "encoding KOI8-R\n", b"J\xf6rg", b"\xf0\n", true),
+        ("another set, plain text", "encoding KOI8-R\n", b"Joerg", b"plain\n", true),
+    ];
+    for (name, header, author, message, may_refuse) in cases {
+        for stops in [true, false] {
+            let what = format!("{name}, {}", if stops { "concluded here" } else { "picked here" });
+            let sb = Sandbox::new("picked_charset");
+            let pair = Pair::empty(&sb);
+            let side = |d: &Path| {
+                plain_side(d);
+                let repo = git2::Repository::open(d).unwrap();
+                let commit = repo.head().unwrap().peel_to_commit().unwrap();
+                let mut raw =
+                    format!("tree {}\nparent {}\nauthor ", commit.tree_id(), commit.parent_id(0).unwrap()).into_bytes();
+                raw.extend_from_slice(author);
+                raw.extend_from_slice(format!(" <a@example.com> {} +0100\n", T0 + 1).as_bytes());
+                raw.extend_from_slice(format!("committer C <c@example.com> {} +0000\n{header}\n", T0 + 1).as_bytes());
+                raw.extend_from_slice(message);
+                let id = repo.odb().unwrap().write(git2::ObjectType::Commit, &raw).unwrap();
+                git_ok(d, &["update-ref", "refs/heads/side", &id.to_string()]);
+            };
+            let engine = native_dated(T0 + 9);
+            let ours: anyhow::Result<()> = if stops {
+                pair.both(|d| resolved_pick(d, side));
+                assert!(git_dated_try(&pair.git, T0 + 9, &["-c", "core.editor=true", "commit", "-q"]).ok(), "{what}");
+                conclude(&pair.native).map(drop)
+            } else {
+                pair.both(|d| {
+                    base(d);
+                    git_ok(d, &["switch", "-q", "-c", "side"]);
+                    write(d, "a.txt", "1\nside\n3\n");
+                    side(d);
+                    git_ok(d, &["switch", "-q", "-f", "main"]);
+                });
+                assert!(git_dated_try(&pair.git, T0 + 9, &["cherry-pick", "-x", "side"]).ok(), "{what}");
+                let picked = head_of(&pair.native, "side");
+                engine
+                    .cherry_pick(&pair.location(), &[picked], &CherryPickOptions::default(), None, &Cancel::new())
+                    .map(drop)
+            };
+            match ours {
+                Ok(()) => assert_eq!(commit_object(&pair.native), commit_object(&pair.git), "{what}"),
+                Err(error) => {
+                    assert!(may_refuse && sgd_core::unsupported(&error).is_some(), "{what}: {error:#}");
+                    assert!(!error.to_string().contains("squash"), "{what}: {error:#}");
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------- the index
+
+/// Taking a side of one file beside another conflicted file whose name is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_side_is_taken_beside_a_conflicted_name_that_is_not_utf_8() {
+    use std::os::unix::ffi::OsStrExt;
+    let other = std::ffi::OsStr::from_bytes(b"f\xe9.txt");
+    for (side, option) in [(sgd_core::ConflictSide::Theirs, "--theirs"), (sgd_core::ConflictSide::Ours, "--ours")] {
+        let sb = Sandbox::new("unreadable_side");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            let both = |text: &str| {
+                std::fs::write(d.join(other), text).unwrap();
+                write(d, "a.txt", text);
+                git_ok(d, &["add", "-A"]);
+            };
+            both("1\n");
+            git_dated_ok(d, T0, &["commit", "-q", "-m", "one"]);
+            git_ok(d, &["switch", "-q", "-c", "side"]);
+            both("side\n");
+            git_dated_ok(d, T0 + 1, &["commit", "-q", "-m", "side"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            both("main\n");
+            git_dated_ok(d, T0 + 2, &["commit", "-q", "-m", "main"]);
+            assert_eq!(git_dated_try(d, T0 + 3, &["merge", "refs/heads/side"]).code, 1, "fixture");
+        });
+        git_ok(&pair.git, &["checkout", "-q", option, "--", "a.txt"]);
+        git_ok(&pair.git, &["add", "a.txt"]);
+        native().take_conflict_side(&pair.location(), "a.txt", side, &Cancel::new()).unwrap();
+        assert_eq!(snapshot(&pair.native), snapshot(&pair.git), "{option}");
+        assert_eq!(std::fs::read(pair.native.join(other)).unwrap(), std::fs::read(pair.git.join(other)).unwrap());
+    }
+}
+
+/// An entry as young as the index, whose file changed since without its stat data telling: a write of the index marks it
+/// (size 0), whatever its name is made of.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_young_entry_with_a_name_that_is_not_utf_8_is_marked_as_git_marks_it() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [&b"f.txt"[..], b"f\xe9.txt"] {
+        let shown = name.escape_ascii().to_string();
+        let sb = Sandbox::new("unreadable_young");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            base(d);
+            // the same size, and a time in the future that both contents have
+            let file = d.join(std::ffi::OsStr::from_bytes(name));
+            let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000);
+            let put = |text: &str| {
+                std::fs::write(&file, text).unwrap();
+                std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+            };
+            // (the change time cannot be set: it is left out of the comparison)
+            git_ok(d, &["config", "core.trustctime", "false"]);
+            put("aaaa\n");
+            git_ok(d, &["add", "-A"]);
+            put("bbbb\n");
+            write(d, "a.txt", "2\n");
+        });
+        git_ok(&pair.git, &["add", "a.txt"]);
+        let change = sgd_core::Change {
+            path: "a.txt".into(),
+            old_path: None,
+            index_code: '.',
+            worktree_code: 'M',
+            is_untracked: false,
+            is_unmerged: false,
+            is_submodule: false,
+            changed_inside: false,
+            commit_moved: false,
+            head_object: None,
+            index_object: None,
+        };
+        native().stage(&pair.location(), &[change]).unwrap();
+        let size = |d: &Path| {
+            let index = git2::Repository::open(d).unwrap().index().unwrap();
+            index.iter().find(|entry| entry.path == name).map(|entry| entry.file_size)
+        };
+        assert_eq!(size(&pair.git), Some(0), "{shown}: Git marks it");
+        assert_eq!(size(&pair.native), size(&pair.git), "{shown}");
+    }
+}
+
+/// The inventory is read again when the folder of a linked worktree goes away, whatever its path is made of.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worktree_with_a_path_that_is_not_utf_8_is_missed_when_it_goes() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [&b"linked"[..], b"link\xe9d"] {
+        let sb = Sandbox::new("unreadable_worktree");
+        let pair = Pair::empty(&sb);
+        let d = &pair.native;
+        base(d);
+        let folder = d.parent().unwrap().join(std::ffi::OsStr::from_bytes(name));
+        let added =
+            common::command().arg("-C").arg(d).args(["worktree", "add", "-q", "-b", "other"]).arg(&folder).status();
+        assert!(added.unwrap().success());
+        let git = native();
+        let before = git.read_repository_stamp(&pair.location());
+        let same = git.read_repository_stamp(&pair.location()).compare_to(Some(&before));
+        assert!(!same.intersects(sgd_core::RepositoryChanges::INVENTORY), "nothing changed");
+        std::fs::rename(&folder, d.parent().unwrap().join("gone")).unwrap();
+        let after = git.read_repository_stamp(&pair.location()).compare_to(Some(&before));
+        assert!(after.intersects(sgd_core::RepositoryChanges::INVENTORY), "{}", name.escape_ascii());
+    }
 }

@@ -174,3 +174,65 @@ fn a_registration_that_cannot_be_read_does_not_hide_the_lists() {
     native().remove_worktree_with(&at, unread, 2).expect_err("a removal");
     assert_eq!(snapshot(&d), before);
 }
+
+// ----------------------------------------------------------------------------------------------------------- removal
+
+/// `git worktree remove` of a worktree that holds files whose names are not text, ignored or not, with and without
+/// `--force`: what is left on the disk is what Git leaves.
+#[test]
+fn a_worktree_that_holds_names_that_are_not_text_is_removed_as_by_git() {
+    // (name, the files besides the committed ones, whether Git removes it without --force)
+    let cases: [(&str, &[&[u8]], bool); 6] = [
+        ("ignored by its end", &[b"n\xe9.log"], true),
+        ("ignored by a one-byte wildcard", &[b"one\xe9"], true),
+        ("an ignored folder", &[b"out/n\xe9/x\xe9", b"b\xe9/build/y"], true),
+        ("a rule in a folder that is not text", &[b"b\xe9/build/y", b"b\xe9/keep\xe9.log"], true),
+        ("two bytes where the rule has one", &[b"one\xe9\xe9"], false),
+        ("not ignored", &[b"n\xe9.txt", b"m.log"], false),
+    ];
+    for (name, files, removed) in cases {
+        let sb = Sandbox::new("not_text_remove");
+        let pair = Pair::empty(&sb);
+        let left = |d: &Path| {
+            let folder = sb.path(&format!("{}-wt", d.file_name().unwrap().to_str().unwrap()));
+            let files: Vec<bool> = files.iter().map(|file| folder.join(OsStr::from_bytes(file)).exists()).collect();
+            let own = format!("{}-wt", d.file_name().unwrap().to_str().unwrap());
+            let inside: Vec<String> = git_files(d).iter().map(|file| file.replace(&own, "wt")).collect();
+            (folder.exists(), folder.join("a.txt").exists(), files, inside)
+        };
+        let remove = |d: &Path, force: u8| {
+            let folder = sb.path(&format!("{}-wt", d.file_name().unwrap().to_str().unwrap()));
+            if d.file_name() == Some(OsStr::new("git")) {
+                let mut args = vec!["worktree", "remove"];
+                args.extend(std::iter::repeat_n("--force", force.into()));
+                args.push(folder.to_str().unwrap());
+                git_try(d, &args).ok()
+            } else {
+                let at = location(d);
+                let all = native().worktrees(&at).unwrap();
+                let result = native().remove_worktree_with(&at, named(&all, "w"), force);
+                evidence("not_text_remove", format!("{name}, force {force}: {result:?}"));
+                result.is_ok()
+            }
+        };
+        pair.both(|d| {
+            write(d, ".gitignore", "*.log\none?\nout/\nbuild/\n");
+            base(d);
+            let folder = sb.path(&format!("{}-wt", d.file_name().unwrap().to_str().unwrap()));
+            git_ok(d, &["worktree", "add", "-q", "-b", "w", folder.to_str().unwrap()]);
+            for file in files {
+                let file = folder.join(OsStr::from_bytes(file));
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "x\n").unwrap();
+            }
+        });
+        assert_eq!(remove(&pair.git, 0), removed, "{name}: Git");
+        assert_eq!(remove(&pair.native, 0), removed, "{name}: ours");
+        assert_eq!(left(&pair.native), left(&pair.git), "{name}");
+        if !removed {
+            assert!(remove(&pair.git, 1) && remove(&pair.native, 1), "{name}, with --force");
+            assert_eq!(left(&pair.native), left(&pair.git), "{name}, with --force");
+        }
+        assert!(!left(&pair.native).0, "{name}: the folder is gone");
+    }
+}

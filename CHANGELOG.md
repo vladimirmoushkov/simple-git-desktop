@@ -26,6 +26,8 @@
 - Deleting a worktree that holds files whose names are not UTF-8 text works as with Git. It stopped halfway, and could not be finished.
 - A repository in a folder whose name is not UTF-8 text is refused by name when it is opened. Opened through a link, it seemed to work, and then reads and hooks went to a folder that is not there.
 - A `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL` that is not UTF-8 text is refused by name. Your Git configuration was silently not read.
+- Abort and Skip of a cherry-pick with the built-in engine can be repeated after a crash or an error between writing the files and saving the index. Every further try was refused ("Entry ... not uptodate"), as with Git. A file changed since then still stops it.
+- Abort and Skip of a cherry-pick with the built-in engine work when the commit added a submodule that is checked out (its folder stays, with a notice), and when a staged submodule was moved again.
 - A cherry-pick that stopped at a commit whose subject is not UTF-8 text is shown as in progress.
 - The worktree list notices that the folder of a linked worktree is gone when its path is not UTF-8.
 - Taking a side of a conflicted file works while another conflicted file has a name that is not UTF-8.

@@ -617,11 +617,11 @@ try {
 running 1 test
 test a ... EVIDENCE|speed commit|files=1000 staged=10 pairs=9 git_ms=10.0 ours_ms=5.0 ratio=0.50 git_range=1.0-2.0
 EVIDENCE|speed commit|files=1000 staged=10 pairs=9 git_ms=10.0 ours_ms=7.0 ratio=0.70
-EVIDENCE|speed switch 10 changed files in 1000|git 12 ms; ours 9 ms; ratio 0.75; 9 switches each, in turns
-EVIDENCE|speed stash-push untracked files=1000 git_ms=20 ours_ms=24 ratio=1.20
-EVIDENCE|reopen small count git_ms=8.0 ours_ms=2.0 ratio=0.25
+EVIDENCE|speed switch 10 changed files in 1000|pairs=18 git 12 ms; ours 9 ms; ratio 0.75; in turns
+EVIDENCE|speed stash-push untracked files=1000 pairs=9 git_ms=20 ours_ms=24 ratio=1.20
+EVIDENCE|reopen small count pairs=9 git_ms=8.0 ours_ms=2.0 ratio=0.25
 MATRIX files=1000 attrs=none round 0: engine 1.00s, git 2.00s, ratio 0.50
-MATRIX-SUMMARY files=1000 attrs=none: median engine 1.00s, git 2.00s, ratio 0.50
+MATRIX-SUMMARY files=1000 attrs=none: median engine 1.00s, git 2.00s, pairs=9 ratio 0.50
 EVIDENCE|speed worktree-remove (debug build: worst ratio 2.00, limit 1.5 not applied)
 "@
     $recorded = Expect $fx '-RecordBenchmarks makes the record from the logs' 0 'Recorded 5 cells' @{ RecordBenchmarks = $logs }
@@ -631,6 +631,10 @@ EVIDENCE|speed worktree-remove (debug build: worst ratio 2.00, limit 1.5 not app
     Check 'cells above 1.00 are named' ($recorded.Text -match 'above 1\.00: speed stash-push untracked files=1000') $recorded.Text
     Write-Text (Join-Path $logs '02-b.valid.log') "EVIDENCE|speed commit|files=1000 staged=10 pairs=1 git_ms=10.0 ours_ms=5.0 ratio=0.50 (functional run, not a measurement)`n"
     $null = Expect $fx 'a functional run makes no record' 1 'not a measurement' @{ RecordBenchmarks = $logs }
+    Write-Text (Join-Path $logs '02-b.valid.log') "EVIDENCE|speed stash-push tracked files=1000 git_ms=20 ours_ms=10 ratio=0.50`n"
+    $null = Expect $fx 'a line without a pair count makes no record' 1 'without a pair count: speed stash-push tracked' @{ RecordBenchmarks = $logs }
+    Write-Text (Join-Path $logs '02-b.valid.log') "PULL-SUMMARY files=6000 attrs=none change=small: median engine 1.00s, git 2.00s, pairs=3 ratio 0.50 (functional run, not a measurement)`n"
+    $null = Expect $fx 'a short run of the clone and pull benches makes no record' 1 'not a measurement: PULL-SUMMARY' @{ RecordBenchmarks = $logs }
 } finally {
     if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force }
     foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }

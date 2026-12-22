@@ -396,10 +396,11 @@ fn status_since_is_not_slower_than_git_with_its_speed_ups() {
         worst = worst.max(ratio);
         let incremental = routes.iter().filter(|route| **route == "incremental").count();
         println!(
-            "EVIDENCE|speed status|{name}: git {git_median:.1} ms; ours {our_median:.1} ms ({incremental} of {reps} \
-             incremental); ratio {ratio:.2}; median pair ratio {:.2}; our full scan {full_median:.1} ms; {reps} pairs, \
-             in turns; {files} files",
-            median(&mut pair_ratios)
+            "EVIDENCE|speed status|{name}: pairs={reps} git {git_median:.1} ms; ours {our_median:.1} ms \
+             ({incremental} of {reps} incremental); ratio {ratio:.2}; median pair ratio {:.2}; \
+             our full scan {full_median:.1} ms; in turns; {files} files{}",
+            median(&mut pair_ratios),
+            if reps < 9 { " (functional run, not a measurement)" } else { "" }
         );
     }
     // the two copies answer alike at the end

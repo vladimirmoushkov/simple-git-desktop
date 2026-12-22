@@ -224,8 +224,8 @@ function Save-BenchmarkRecord([string] $Folder) {
         foreach ($line in Get-Content -LiteralPath $log.FullName) {
             # the engine benches print "EVIDENCE|<topic> ...", the clone and pull benches a summary line each
             if ($line -cmatch '(MATRIX|PULL)-SUMMARY (?<what>.+?): median engine .*\bratio (?<ratio>[0-9]+\.[0-9]+)') {
-                $text = $Matches[0]
                 $cell = "$(if ($Matches[1] -ceq 'MATRIX') { 'clone' } else { 'pull' }) $($Matches['what'])"
+                $text = $line
             } elseif ($line -cmatch 'EVIDENCE\|(?<text>(speed|reopen|largefile) .*ratio.*)$') {
                 $text = $Matches['text']
                 if (-not ($text -match '^(?<cell>.+?)[ |]+(?:pairs=\d+ )?git[_ ](?:ms=)?.*?\bratio[= ](?<ratio>[0-9]+\.[0-9]+)')) {
@@ -237,7 +237,8 @@ function Save-BenchmarkRecord([string] $Folder) {
             } else { continue }
             $ratio = [double]::Parse($Matches['ratio'], [cultureinfo]::InvariantCulture)
             if ($text -match 'functional run') { $problems += "$($log.Name): a functional run, not a measurement: $text"; continue }
-            if ($text -match '\bpairs=(\d+)' -and [int]$Matches[1] -lt 9) { $problems += "$($log.Name): fewer than 9 pairs: $cell" }
+            if ($text -notmatch '\bpairs=(\d+)') { $problems += "$($log.Name): a line without a pair count: $text"; continue }
+            if ([int]$Matches[1] -lt 9) { $problems += "$($log.Name): fewer than 9 pairs: $cell" }
             if (-not $cells.Contains($cell) -or $ratio -gt $cells[$cell]) { $cells[$cell] = $ratio }   # the worst counts
         }
     }

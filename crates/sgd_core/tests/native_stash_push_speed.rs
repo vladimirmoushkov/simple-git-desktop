@@ -85,9 +85,10 @@ fn pushing_a_stash_is_not_much_slower_than_git() {
         let ratio = o.as_secs_f64() / g.as_secs_f64();
         worst = worst.max(ratio);
         println!(
-            "EVIDENCE|speed stash-push {label} files={files} git_ms={} ours_ms={} ratio={ratio:.2}",
+            "EVIDENCE|speed stash-push {label} files={files} pairs={reps} git_ms={} ours_ms={} ratio={ratio:.2}{}",
             g.as_millis(),
-            o.as_millis()
+            o.as_millis(),
+            if reps < 9 { " (functional run, not a measurement)" } else { "" }
         );
     }
     assert!(worst <= limit, "ours is {worst:.2} times Git's, the limit is {limit}");
@@ -152,9 +153,10 @@ fn pushing_with_untracked_files_does_not_walk_a_large_ignored_folder() {
     let (g, o) = (git_times[reps / 2], our_times[reps / 2]);
     let ratio = o.as_secs_f64() / g.as_secs_f64();
     println!(
-        "EVIDENCE|speed stash-push-u-ignored ignored_files={ignored} ignored_bytes={size} git_ms={} ours_ms={} ratio={ratio:.2}",
+        "EVIDENCE|speed stash-push-u-ignored ignored_files={ignored} ignored_bytes={size} pairs={reps} git_ms={} ours_ms={} ratio={ratio:.2}{}",
         g.as_millis(),
-        o.as_millis()
+        o.as_millis(),
+        if reps < 9 { " (functional run, not a measurement)" } else { "" }
     );
     assert!(ratio <= limit, "ours is {ratio:.2} times Git's, the limit is {limit}");
 }

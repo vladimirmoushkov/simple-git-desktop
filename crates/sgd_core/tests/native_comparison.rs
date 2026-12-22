@@ -206,7 +206,7 @@ fn history_stash_and_conflict_comparisons_are_read_without_git() {
 }
 
 #[test]
-fn files_above_the_speed_limit_are_still_made_without_git() {
+fn files_above_the_byte_budget_are_still_made_without_git() {
     let world = world("native_unsupported", |sandbox, path| {
         sandbox.write(path, "big.txt", &text(60_000));
         sandbox.write(path, "huge.txt", &text(450_000));

@@ -2898,14 +2898,16 @@ Test: `cargo test -p sgd_core --test native_reftable_library`. When libgit2 take
  		entry = git__calloc(1, sizeof(*entry));
 ```
 
-### 13. refdb_reftable.c (tables without their list, and HEAD's handle)
-
-**State: compiled on Windows, its tests have not run yet.**
+### 13. refdb_reftable.c and deps/reftable/stack.c (tables without their list, a list changed in place, HEAD's handle)
 
 - **Tables without their list.** When `tables.list` is gone or has no bytes, but the folder has tables, the store was still taken
   for a new one (patch 11 refuses only a list with something in it, or a list that disappears while a handle has its tables).
   The next write then made a list without them. `refdb_reftable_stack_check` now refuses it. A folder with neither is a new
   store, as before: libgit2 makes repositories that way.
+- **A list changed in place.** Where files have inode numbers (Linux, macOS), a handle takes `tables.list` for unchanged as
+  long as it is the same file: writers always replace it. This engine keeps handles longer than a Git process lives. A list that
+  something else damaged or restored in place was not noticed, and the next write replaced it with the one the handle
+  remembered. Now size and times count too; when they differ, the names are compared, as on Windows.
 - **HEAD's handle.** In a main worktree the handle for HEAD is taken from the shared store's place, but was put back in the
   worktree's, where nothing looks for it. Each look at HEAD opened the store again, and the first handle stayed open until
   the repository was closed. Then it deleted the tables that the list did not name any more.
@@ -2913,6 +2915,28 @@ Test: `cargo test -p sgd_core --test native_reftable_library`. When libgit2 take
 Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_list`, `a_list_that_is_lost`, `a_second_look`).
 
 ```diff
+--- a/libgit2/deps/reftable/stack.c
++++ b/libgit2/deps/reftable/stack.c
+@@ -623,9 +623,18 @@
+ 		 * that it didn't change. This is because we always use
+ 		 * rename(3P) to update the file and never write to it
+ 		 * directly.
++		 *
++		 * Simple Git Desktop: a handle is kept for a while here, and a
++		 * list that was damaged or restored in place must not be
++		 * replaced by the one it remembers. So the size and the times
++		 * count too; when they differ, the names are compared. See
++		 * third_party/libgit2-sys/README.md, patch 13.
+ 		 */
+ 		if (st->list_st.st_dev == list_st.st_dev &&
+-		    st->list_st.st_ino == list_st.st_ino)
++		    st->list_st.st_ino == list_st.st_ino &&
++		    st->list_st.st_size == list_st.st_size &&
++		    st->list_st.st_mtime == list_st.st_mtime &&
++		    st->list_st.st_ctime == list_st.st_ctime)
+ 			return 0;
+ 	}
+ 
 --- a/libgit2/src/libgit2/refdb_reftable.c
 +++ b/libgit2/src/libgit2/refdb_reftable.c
 @@ -7,6 +7,7 @@
@@ -2988,7 +3012,7 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_lis
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
-Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in three files (patches 9 and 11); the crate's own files are MIT OR Apache-2.0
+Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in three files (patches 9, 11 and 13); the crate's own files are MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.

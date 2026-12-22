@@ -98,7 +98,8 @@ impl Start {
                 git(side, &["commit", "--quiet", "--allow-empty", "-m", &format!("later {i}")]);
             }
             run(side, &["pack-refs"]);
-            run(side, &["refs", "verify"]);
+            run(side, &["refs", "verify", "--strict"]);
+            run(side, &["fsck", "--strict", "--no-dangling"]);
         }
         assert_eq!(everything(&our_side, self.format), everything(&git_side, self.format), "after more commits");
         (git_side, our_side)
@@ -283,7 +284,8 @@ fn a_renamed_branch_takes_its_log_along() {
             },
             RefEdit {
                 log_from: Some(b"refs/heads/side".to_vec()),
-                lines: vec![start.line(id, id, message)],
+                // two lines, as Git writes them: the value goes and comes back (`git reflog` shows only the second)
+                lines: vec![start.line(id, start.zero(), message), start.line(start.zero(), id, message)],
                 ..set("refs/heads/side/way", RefExpect::Absent, id)
             },
         ];

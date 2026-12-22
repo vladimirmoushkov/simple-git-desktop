@@ -623,9 +623,18 @@ static int stack_uptodate(struct reftable_stack *st, int skip_if_locked)
 		 * that it didn't change. This is because we always use
 		 * rename(3P) to update the file and never write to it
 		 * directly.
+		 *
+		 * Simple Git Desktop: a handle is kept for a while here, and a
+		 * list that was damaged or restored in place must not be
+		 * replaced by the one it remembers. So the size and the times
+		 * count too; when they differ, the names are compared. See
+		 * third_party/libgit2-sys/README.md, patch 13.
 		 */
 		if (st->list_st.st_dev == list_st.st_dev &&
-		    st->list_st.st_ino == list_st.st_ino)
+		    st->list_st.st_ino == list_st.st_ino &&
+		    st->list_st.st_size == list_st.st_size &&
+		    st->list_st.st_mtime == list_st.st_mtime &&
+		    st->list_st.st_ctime == list_st.st_ctime)
 			return 0;
 	}
 

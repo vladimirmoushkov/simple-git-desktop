@@ -444,12 +444,12 @@ fn per_file_and_per_diff_settings_are_applied() {
     repo.run(&["add", "t.txt"]);
     repo.config("core.abbrev", "9");
     staged(&repo, "core.abbrev=9, staged", &repo.request(DiffKind::Index, "t.txt"), Expect::Match);
-    // A file larger than core.bigFileThreshold is binary to Git: not reproduced, and said so.
+    // A file larger than core.bigFileThreshold is binary to Git: the pair is printed as binary here too.
     repo.config("core.bigFileThreshold", "10");
     staged(
         &repo,
         "core.bigFileThreshold below the file",
         &repo.request(DiffKind::Index, "t.txt"),
-        Expect::NotHandled(true),
+        Expect::Match,
     );
 }

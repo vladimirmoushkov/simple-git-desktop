@@ -206,7 +206,7 @@ fn history_stash_and_conflict_comparisons_are_read_without_git() {
 }
 
 #[test]
-fn what_is_not_made_is_unsupported_and_never_empty() {
+fn files_above_the_speed_limit_are_still_made_without_git() {
     let world = world("native_unsupported", |sandbox, path| {
         sandbox.write(path, "big.txt", &text(60_000));
         sandbox.write(path, "huge.txt", &text(450_000));
@@ -216,34 +216,16 @@ fn what_is_not_made_is_unsupported_and_never_empty() {
         sandbox.write(path, "huge.txt", &text(450_000).replace("line 5\n", "line five\n"));
         sandbox.write(path, "ok.txt", "b\n");
     });
+    // The byte limit of the options is Git-process budget: without a Git program the file has nowhere else to go, so a text
+    // file above it is compared here (up to core.bigFileThreshold) and equals `git diff`, for the display and for an export.
     world.native.set_read_options(ReadOptions { native_patch_byte_limit: 512 * 1024, ..ReadOptions::default() });
-    let ok = request(&world, "ok.txt", DiffKind::Worktree);
-    same(&world, "control", &ok);
+    same(&world, "control", &request(&world, "ok.txt", DiffKind::Worktree));
     for name in ["big.txt", "huge.txt"] {
-        let request = request(&world, name, DiffKind::Worktree);
-        let error = world.native.patch(&world.location, &request).expect_err("over the size limit");
-        let found = unsupported(&error).expect("Unsupported, not an I/O or Git error");
-        assert!(found.requirement.contains("larger than"), "{found:?}");
-        assert!(world.native.cli_attempts().is_empty());
+        let lines = same(&world, name, &request(&world, name, DiffKind::Worktree));
+        assert!(lines.len() > 5, "{name}: no rows");
     }
-    // An export has a larger limit: the 660 KB file is exported, byte for byte what Git writes.
-    let big = request(&world, "big.txt", DiffKind::Worktree);
-    let mut exported = Vec::new();
-    world.native.export_patch(&world.location, &big, &mut exported, None).expect("export under the export limit");
-    let mut by_git = Vec::new();
-    world.command.export_diff(&big, &mut by_git, None).expect("export by git");
-    assert!(exported == by_git, "the export of a file over the display limit differs from `git diff`");
-    // The default limit is 4 MiB: the 660 KB file is answered for the display too, the 5 MB one is not.
     world.native.set_read_options(ReadOptions::default());
-    same(&world, "a 660 KB text file under the default limit", &big);
-    // Over the export limit: Unsupported, and nothing is written.
-    let huge = request(&world, "huge.txt", DiffKind::Worktree);
-    let mut written = Vec::new();
-    let error =
-        world.native.export_patch(&world.location, &huge, &mut written, None).expect_err("over the export limit");
-    assert!(unsupported(&error).is_some(), "{error:#}");
-    assert!(written.is_empty(), "an export that is declined writes nothing");
-    assert!(world.native.cli_attempts().is_empty());
+    same(&world, "a 660 KB text file under the default limit", &request(&world, "big.txt", DiffKind::Worktree));
 }
 
 #[test]
@@ -529,4 +511,32 @@ fn names_git_quotes_are_read_without_git() {
     let mut renamed = commit_request(&world, "new name \"q\".txt", &tip, Some(&parent));
     renamed.old_path = Some("old name \"q\".txt".into());
     same(&world, "a rename between names with quote marks", &renamed);
+}
+
+/// A text file above the fast-path limit (4 MiB) is compared here, not refused, and equals `git diff`; a side above
+/// `core.bigFileThreshold` is printed as binary, as Git prints it.
+#[test]
+fn large_text_files_and_the_big_file_threshold_are_git_s() {
+    let world = world("native_large_text", |sandbox, path| {
+        sandbox.write(path, "big.txt", &text(700_000));
+        sandbox.write(path, "mid.txt", &text(400));
+        sandbox.commit(path, "base");
+        sandbox.write(path, "big.txt", &text(700_000).replace("line 350000\n", "line changed\n"));
+        sandbox.write(path, "mid.txt", &text(400).replace("line 200\n", "line changed\n"));
+        run(path, &["add", "big.txt"]);
+        sandbox.commit(path, "change");
+        sandbox.write(path, "big.txt", &text(700_000).replace("line 12\n", "line twelve\n"));
+        run(path, &["config", "core.bigFileThreshold", "1k"]);
+    });
+    let (tip, parent) = (
+        run(&world.path, &["rev-parse", "HEAD"]).trim().to_string(),
+        run(&world.path, &["rev-parse", "HEAD~1"]).trim().to_string(),
+    );
+    // above 1 KiB every side is "big": Git prints the pairs as binary
+    same(&world, "a big file's commit (binary by threshold)", &commit_request(&world, "big.txt", &tip, Some(&parent)));
+    same(&world, "a big file in the working folder (binary by threshold)", &request(&world, "big.txt", DiffKind::Worktree));
+    run(&world.path, &["config", "--unset", "core.bigFileThreshold"]);
+    let lines = same(&world, "a text file of several MiB, commit", &commit_request(&world, "big.txt", &tip, Some(&parent)));
+    assert!(lines.len() > 5, "no rows");
+    same(&world, "a text file of several MiB, working folder", &request(&world, "big.txt", DiffKind::Worktree));
 }

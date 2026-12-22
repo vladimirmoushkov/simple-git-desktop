@@ -95,6 +95,9 @@ pub(crate) fn with_retries<T>(mut route: impl FnMut() -> Route<T>) -> Route<T> {
     route()
 }
 
+/// Git's default `core.bigFileThreshold`: a side above it is printed as binary.
+const DEFAULT_BIG_FILE_THRESHOLD: u64 = 512 * 1024 * 1024;
+
 /// Largest text blob or working file (each side) whose patch is computed in-process by default. Measured cold (a new
 /// engine, open and read and parse, a lock-file-like text with three edited lines; a complete rewrite in brackets;
 /// medians of 10 reads on a busy machine): 1 MiB 71 ms, 2 MiB 118 ms, 4 MiB 183 ms (202 ms); a new `git diff` process
@@ -432,11 +435,8 @@ fn render_pair(
     let empty: &[u8] = &[];
     let old_bytes = old.map_or(empty, |side| side.bytes.as_slice());
     let new_bytes = new.map_or(empty, |side| side.bytes.as_slice());
-    if let Some(threshold) = prepared.big_file_threshold
-        && (old.is_some_and(|side| side.size > threshold) || new.is_some_and(|side| side.size > threshold))
-    {
-        return unsupported("a side is larger than core.bigFileThreshold, which Git prints as binary");
-    }
+    let threshold = prepared.big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD);
+    let over_threshold = old.is_some_and(|side| side.size > threshold) || new.is_some_and(|side| side.size > threshold);
     // Git applies the `diff` attribute (the driver) to regular files only: a link and a submodule get the default.
     let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
     let attributes_apply = old.is_none_or(regular) && new.is_none_or(regular);
@@ -461,7 +461,15 @@ fn render_pair(
         ));
     }
     let large = old.is_some_and(Side::is_large) || new.is_some_and(Side::is_large);
-    let binary = if large {
+    let binary = if over_threshold {
+        // Git prints a pair with a side above core.bigFileThreshold as binary, unless the `diff` attribute says text
+        if setting.binary == Some(false) {
+            return unsupported(
+                "a side is larger than core.bigFileThreshold and the diff attribute makes Git show it as text",
+            );
+        }
+        true
+    } else if large {
         classify_large_sides(old_bytes, new_bytes, limit, setting.binary)?
     } else {
         classify_sides(old_bytes, new_bytes, limit, setting.binary)?
@@ -834,6 +842,9 @@ fn prepare<'a>(
         fallback,
     )?);
     let abbreviation_uncertain = doubling && abbrev_setting(&config)?.is_none();
+    // Without a Git program a larger text file has nowhere else to go: it is read and compared here, up to the size from which Git
+    // itself prints a file as binary (`core.bigFileThreshold`, 512 MiB by default). With one, the limit is the speed budget.
+    let limit = if git.is_native() { limit.max(big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD)) } else { limit };
     Ok(Prepared {
         lease,
         config,

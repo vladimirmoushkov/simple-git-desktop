@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- A text file of more than 4 MiB now shows its diff instead of a "cannot be read yet" message, and a file above `core.bigFileThreshold` shows "Binary files differ", as Git prints it.
 - The diff of a file whose name Git writes in quotes (a quote mark, a tab, a line feed, a backslash or another control character in it) is shown, with the quoted names Git prints, instead of stopping with "cannot be read yet".
 - A repository opened through a link (a junction or symbolic link in its path) shows its branches, worktrees and branch tips like any other, with the real paths Git prints, instead of stopping with "cannot be read yet".
 - History and the commit composer no longer stop with "cannot be read yet" when `log.showSignature` is on in the repository's Git settings.

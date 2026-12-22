@@ -5,7 +5,9 @@
 //! context (xemit.c: the line is cut to 80 bytes first, then trailing white space is removed; libgit2 trims first).
 //! Paths that Git writes in quotes are quoted here the same way (`quote_c_style`).
 
+use crate::object_id::{Format, MAX_RAW_LEN};
 use crate::process::{Decline, full_path};
+use git2::Oid;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -79,11 +81,8 @@ pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
     let from_path = pair.rename.map_or(path, |(from, _)| from);
     let tab = if path.contains(' ') { "\t" } else { "" };
     let from_tab = if from_path.contains(' ') { "\t" } else { "" };
-    let mut text = format!(
-        "diff --git {} {}\n",
-        quote_c_style(&format!("a/{from_path}")),
-        quote_c_style(&format!("b/{path}"))
-    );
+    let mut text =
+        format!("diff --git {} {}\n", quote_c_style(&format!("a/{from_path}")), quote_c_style(&format!("b/{path}")));
     match (pair.old_mode, pair.new_mode) {
         (None, Some(mode)) => text.push_str(&format!("new file mode {mode:06o}\n")),
         (Some(mode), None) => text.push_str(&format!("deleted file mode {mode:06o}\n")),
@@ -259,14 +258,14 @@ fn stamp(path: &Path) -> String {
 impl AbbreviationCache {
     /// `inspect`, reused while the pack directory and the alternates file are unchanged.
     #[allow(dead_code)] // for a caller that does not need the doubling flag
-    pub fn cached(&self, common_directory: &Path) -> AbbreviationInfo {
-        self.cached_with_doubling(common_directory).0
+    pub fn cached(&self, common_directory: &Path, ids: Format) -> AbbreviationInfo {
+        self.cached_with_doubling(common_directory, ids).0
     }
 
     /// `cached`, and whether the length depends on how Git counts a multi-pack index: Git adds the objects of a pack it
     /// has opened to the index's own count, so the count (and with it the length, by a digit) lies between ours and
     /// ours plus the packs the index covers. A caller that must print Git's text byte for byte cannot tell.
-    pub fn cached_with_doubling(&self, common_directory: &Path) -> (AbbreviationInfo, bool) {
+    pub fn cached_with_doubling(&self, common_directory: &Path, ids: Format) -> (AbbreviationInfo, bool) {
         let objects = common_directory.join("objects");
         let current = format!("{}|{}", stamp(&objects.join("pack")), stamp(&objects.join("info").join("alternates")));
         let key = common_directory.to_string_lossy().to_string();
@@ -276,7 +275,7 @@ impl AbbreviationCache {
         {
             return (value.clone(), *doubling);
         }
-        let (value, doubling) = inspect(common_directory);
+        let (value, doubling) = inspect(common_directory, ids);
         // A read that failed in passing is tried again next time.
         if value.as_ref().is_err_and(Decline::is_transient) {
             return (value, doubling);
@@ -286,10 +285,10 @@ impl AbbreviationCache {
     }
 }
 
-/// Supported for an object directory without alternates or an incremental multi-pack index: SHA-1, pack indexes of
+/// Supported for an object directory without alternates or an incremental multi-pack index: pack indexes of
 /// version 1 or 2, and at most one multi-pack index (whose object count is read).
-fn inspect(common_directory: &Path) -> (AbbreviationInfo, bool) {
-    match inspect_counts(common_directory) {
+fn inspect(common_directory: &Path, ids: Format) -> (AbbreviationInfo, bool) {
+    match inspect_counts(common_directory, ids) {
         Ok((count, packs, covered)) => {
             let doubling = covered > 0 && minimum_length(count + covered) != minimum_length(count);
             (Ok((minimum_length(count), packs)), doubling)
@@ -300,7 +299,7 @@ fn inspect(common_directory: &Path) -> (AbbreviationInfo, bool) {
 
 /// The count, the pack indexes, and the most objects Git could count a second time (those of the packs a multi-pack
 /// index covers).
-fn inspect_counts(common_directory: &Path) -> Result<(i64, Arc<Vec<PathBuf>>, i64), Decline> {
+fn inspect_counts(common_directory: &Path, ids: Format) -> Result<(i64, Arc<Vec<PathBuf>>, i64), Decline> {
     let objects = common_directory.join("objects");
     let pack = objects.join("pack");
     if objects.join("info").join("alternates").exists() {
@@ -318,7 +317,7 @@ fn inspect_counts(common_directory: &Path) -> Result<(i64, Arc<Vec<PathBuf>>, i6
     let mut covered: i64 = 0;
     let midx = pack.join("multi-pack-index");
     if midx.exists() {
-        let (objects_in_index, names) = read_multi_pack_index(&midx)
+        let (objects_in_index, names) = read_multi_pack_index(&midx, ids)
             .ok_or_else(|| Decline::new("the multi-pack index is in a form that is not read"))?;
         count += objects_in_index;
         midx_objects = objects_in_index;
@@ -357,12 +356,12 @@ fn inspect_counts(common_directory: &Path) -> Result<(i64, Arc<Vec<PathBuf>>, i6
 
 /// A multi-pack index: the number of objects it lists and the names of the pack indexes it covers (None: not the
 /// format this reads).
-fn read_multi_pack_index(path: &Path) -> Option<(i64, Vec<String>)> {
+fn read_multi_pack_index(path: &Path, ids: Format) -> Option<(i64, Vec<String>)> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0u8; 12];
     file.read_exact(&mut header).ok()?;
-    // "MIDX", version 1, SHA-1, the number of chunks, no base files, the number of packs.
-    if &header[..4] != b"MIDX" || header[4] != 1 || header[5] != 1 || header[7] != 0 {
+    // "MIDX", version 1, the hash of the ids, the number of chunks, no base files, the number of packs.
+    if &header[..4] != b"MIDX" || header[4] != 1 || header[5] != ids.file_hash_id() || header[7] != 0 {
         return None;
     }
     let chunks = header[6] as usize;
@@ -412,93 +411,88 @@ fn read_count(path: &Path) -> Option<i32> {
     Some(i32::from_be_bytes(last))
 }
 
-/// The entries next to where `id` sorts in a pack index (excluding the object itself).
-fn closest_in_pack(path: &Path, id: &[u8; 20]) -> Option<Vec<[u8; 20]>> {
+/// How many digits `id` shares with the entries next to where it sorts in a pack index (the object itself is not one).
+fn digits_shared_in_pack(path: &Path, id: &[u8]) -> Option<usize> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0u8; 8];
     file.read_exact(&mut header).ok()?;
     let version2 = header[..4] == [0xFF, b't', b'O', b'c'];
     let fanout_at: u64 = if version2 { 8 } else { 0 };
-    let entry_size: u64 = if version2 { 20 } else { 24 };
+    // version 1 keeps each object's offset in front of its id
     let id_offset: u64 = if version2 { 0 } else { 4 };
+    let entry_size = id_offset + id.len() as u64;
     file.seek(SeekFrom::Start(fanout_at + 255 * 4)).ok()?;
     let mut total = [0u8; 4];
     file.read_exact(&mut total).ok()?;
     let count = i32::from_be_bytes(total) as i64;
     let table_at = fanout_at + 256 * 4;
-    let mut read = |position: i64| -> Option<[u8; 20]> {
+    let mut buffer = [0u8; MAX_RAW_LEN];
+    let value = &mut buffer[..id.len()];
+    let mut read = |position: i64, value: &mut [u8]| -> Option<()> {
         file.seek(SeekFrom::Start(table_at + position as u64 * entry_size + id_offset)).ok()?;
-        let mut value = [0u8; 20];
-        file.read_exact(&mut value).ok()?;
-        Some(value)
+        file.read_exact(value).ok()
     };
     // Binary search over the whole table (neighbours may lie outside the first byte's range).
     let (mut first, mut last) = (0i64, count);
     while first < last {
         let middle = (first + last) >> 1;
-        if read(middle)?.as_slice() < id.as_slice() {
+        read(middle, value)?;
+        if &*value < id {
             first = middle + 1;
         } else {
             last = middle;
         }
     }
-    let mut neighbours = Vec::with_capacity(2);
-    let found = first < count && read(first)? == *id;
-    if first > 0 {
-        neighbours.push(read(first - 1)?);
-    }
-    let after = if found { first + 1 } else { first };
-    if after < count {
-        neighbours.push(read(after)?);
-    }
-    Some(neighbours)
-}
-
-fn common_hex_prefix(left: &[u8; 20], right: &[u8; 20]) -> usize {
-    let mut hex = 0;
-    for index in 0..20 {
-        if left[index] == right[index] {
-            hex += 2;
-            continue;
+    let mut shared = 0;
+    let mut after = first;
+    if first < count {
+        read(first, value)?;
+        if &*value == id {
+            after = first + 1;
         }
-        return if left[index] >> 4 == right[index] >> 4 { hex + 1 } else { hex };
     }
-    hex
+    if first > 0 {
+        read(first - 1, value)?;
+        shared = common_hex_prefix(id, value);
+    }
+    if after < count {
+        read(after, value)?;
+        shared = shared.max(common_hex_prefix(id, value));
+    }
+    Some(shared)
 }
 
-fn from_hex(id: &str) -> Option<[u8; 20]> {
-    if id.len() != 40 {
-        return None;
+/// How many hexadecimal digits two raw ids of one length share at their start.
+fn common_hex_prefix(left: &[u8], right: &[u8]) -> usize {
+    match left.iter().zip(right).position(|(a, b)| a != b) {
+        Some(at) => at * 2 + usize::from(left[at] >> 4 == right[at] >> 4),
+        None => left.len() * 2,
     }
-    let mut raw = [0u8; 20];
-    for (index, byte) in raw.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(id.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(raw)
 }
 
 /// The shortest prefix of `id`, at least `minimum` long, that no other object shares (C#: `GitAbbreviation.Abbreviate`).
-pub(crate) fn abbreviate(common_directory: &Path, packs: &[PathBuf], id: &str, minimum: usize) -> Option<String> {
-    let raw = from_hex(id)?;
+pub(crate) fn abbreviate(common_directory: &Path, packs: &[PathBuf], id: Oid, minimum: usize) -> Option<String> {
+    let ids = Format::of_id(id);
     let mut needed = minimum;
     for pack in packs {
-        for neighbour in closest_in_pack(pack, &raw)? {
-            needed = needed.max(common_hex_prefix(&raw, &neighbour) + 1);
-        }
+        needed = needed.max(digits_shared_in_pack(pack, id.as_bytes())? + 1);
     }
-    let loose = full_path(common_directory.join("objects").join(&id[..2]));
+    let mut id = id.to_string();
+    let (folder, rest) = id.split_at(2);
+    let loose = full_path(common_directory.join("objects").join(folder));
     if loose.is_dir() {
         for file in std::fs::read_dir(&loose).ok()?.filter_map(|e| e.ok()) {
             let name = file.file_name().to_string_lossy().to_string();
-            if name.len() != 38 || !name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            if name.len() != ids.loose_name_len()
+                || name == rest
+                || !name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
                 continue;
             }
-            let other = format!("{}{}", &id[..2], name);
-            if other == id {
-                continue;
-            }
-            needed = needed.max(common_hex_prefix(&raw, &from_hex(&other)?) + 1);
+            let shared = name.bytes().zip(rest.bytes()).take_while(|(a, b)| a == b).count();
+            needed = needed.max(folder.len() + shared + 1);
         }
     }
-    Some(id[..needed.min(40)].to_string())
+    id.truncate(needed);
+    Some(id)
 }

@@ -7,6 +7,7 @@
 //! wrong kind into an index, or `HEAD` and a log as files into a reftable repository. [`open`] gives the same refusal
 //! with either libgit2.
 
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use git2::Repository;
 use std::path::Path;
@@ -71,7 +72,7 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
 /// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all). Git takes the two
 /// extensions from the repository's own `config` only.
 pub(crate) fn unread_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
-    if repository.object_format() != git2::ObjectFormat::Sha1 {
+    if Format::of(repository)? != Format::Sha1 {
         return Ok(Some(UnreadFormat::Sha256));
     }
     let storage = repository

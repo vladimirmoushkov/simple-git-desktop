@@ -29,6 +29,7 @@ use crate::native_write::guards::{self, BranchVerb, branch_in_use_error, branch_
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
@@ -853,81 +854,6 @@ fn missing_parents(path: &Path) -> Vec<PathBuf> {
     missing
 }
 
-/// Puts the subfolders of the index's cache-tree extension (TREE) in the order Git writes them (`subtree_name_cmp`:
-/// the shorter name first, then by bytes; libgit2 keeps the order of the tree objects) and renews the checksum, so
-/// that the new worktree's index is the file `git worktree add` leaves. Anything it does not understand leaves the
-/// file as libgit2 wrote it: the cache-tree is an optimisation, never read for its answers.
-fn reorder_cache_tree(index: &Path) {
-    use sha1::{Digest, Sha1};
-    struct Node {
-        name: Vec<u8>,
-        counts: Vec<u8>,
-        id: Option<[u8; 20]>,
-        children: Vec<Node>,
-    }
-    fn parse(bytes: &[u8], at: &mut usize) -> Option<Node> {
-        let nul = bytes.get(*at..)?.iter().position(|b| *b == 0)? + *at;
-        let name = bytes[*at..nul].to_vec();
-        let newline = bytes.get(nul + 1..)?.iter().position(|b| *b == b'\n')? + nul + 1;
-        let counts = bytes[nul + 1..newline].to_vec();
-        let text = std::str::from_utf8(&counts).ok()?;
-        let (entries, subtrees) = text.split_once(' ')?;
-        let (entries, subtrees): (i64, usize) = (entries.parse().ok()?, subtrees.parse().ok()?);
-        *at = newline + 1;
-        let id = if entries >= 0 {
-            let id: [u8; 20] = bytes.get(*at..*at + 20)?.try_into().ok()?;
-            *at += 20;
-            Some(id)
-        } else {
-            None
-        };
-        let mut children = Vec::new();
-        for _ in 0..subtrees {
-            children.push(parse(bytes, at)?);
-        }
-        Some(Node { name, counts, id, children })
-    }
-    fn write(node: &mut Node, out: &mut Vec<u8>) {
-        out.extend_from_slice(&node.name);
-        out.push(0);
-        out.extend_from_slice(&node.counts);
-        out.push(b'\n');
-        if let Some(id) = node.id {
-            out.extend_from_slice(&id);
-        }
-        node.children.sort_by(|a, b| (a.name.len(), &a.name).cmp(&(b.name.len(), &b.name)));
-        for child in &mut node.children {
-            write(child, out);
-        }
-    }
-    let Ok(mut bytes) = std::fs::read(index) else { return };
-    if bytes.len() < 32 + 8 {
-        return;
-    }
-    let end = bytes.len() - 20;
-    // the TREE extension: the last one, ending where the checksum starts
-    let Some(start) = (12..end.saturating_sub(7)).rev().find(|&at| {
-        &bytes[at..at + 4] == b"TREE"
-            && u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize + at + 8 == end
-    }) else {
-        return;
-    };
-    let mut at = start + 8;
-    let Some(mut root) = parse(&bytes, &mut at) else { return };
-    if at != end {
-        return;
-    }
-    let mut out = Vec::with_capacity(end - start - 8);
-    write(&mut root, &mut out);
-    if out.len() != end - start - 8 {
-        return;
-    }
-    bytes[start + 8..end].copy_from_slice(&out);
-    let sum = Sha1::digest(&bytes[..end]);
-    bytes[end..].copy_from_slice(&sum);
-    let _ = std::fs::write(index, &bytes);
-}
-
 /// A named step of the build, where a test can make the file system refuse (`native_write::set_failpoint`).
 fn step(name: &str) -> Result<()> {
     crate::native_write::failpoint(name)
@@ -1029,7 +955,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     // libgit2 lists the cache-tree's subfolders in tree order, Git by name length first: the locked copy is reordered
     // and read back (libgit2 keeps the order it reads), and only then does it replace the index
     if let Some(copy) = txn.index.path().map(Path::to_path_buf) {
-        reorder_cache_tree(&copy);
+        crate::cache_tree::reorder(&copy, Format::of_id(target));
         txn.index.read(true).map_err(|e| crate::native_write::fatal(&e))?;
     }
     step("add:index")?;

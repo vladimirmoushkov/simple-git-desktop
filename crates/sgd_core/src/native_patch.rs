@@ -8,6 +8,7 @@ use crate::index::IndexFile;
 use crate::index::index_stamp;
 use crate::model::*;
 use crate::native::*;
+use crate::object_id::{Format, zero_beside};
 use crate::patchformat as format;
 use crate::process::{Decline, full_path};
 use git2::{DiffOptions, Oid, Repository};
@@ -206,10 +207,10 @@ fn pair_abbreviations(
     old: Option<Oid>,
     new: Option<Oid>,
 ) -> Route<(String, String)> {
-    let zeros = "0".repeat(40);
+    // at least one side is there; the zero id of the other is of the same kind
+    let absent = old.or(new).map(zero_beside).or_stop("a comparison without two sides has no object ids")?;
     let name = |id: Option<Oid>| {
-        let id = id.map(|id| id.to_string()).unwrap_or_else(|| zeros.clone());
-        format::abbreviate(&location.common_directory, &abbreviation.1, &id, abbreviation.0)
+        format::abbreviate(&location.common_directory, &abbreviation.1, id.unwrap_or(absent), abbreviation.0)
             .or_stop("a pack index of the repository could not be read to shorten the object ids")
     };
     Ok((name(old)?, name(new)?))
@@ -822,7 +823,8 @@ fn prepare<'a>(
     if let Some(problem) = plain_config_problem(&config) {
         return unsupported(problem);
     }
-    let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory);
+    let ids = Format::of(repo).map_err(|error| Stop::Unsupported(error.message().to_string()))?;
+    let (abbreviation, doubling) = git.engine().abbreviations.cached_with_doubling(&location.common_directory, ids);
     let mut abbreviation = abbreviation?;
     if let Some(length) = abbrev_setting(&config)? {
         abbreviation.0 = length;
@@ -851,7 +853,8 @@ fn prepare<'a>(
     let abbreviation_uncertain = doubling && abbrev_setting(&config)?.is_none();
     // Without a Git program a larger text file has nowhere else to go: it is read and compared here, up to the size from which Git
     // itself prints a file as binary (`core.bigFileThreshold`, 512 MiB by default). With one, the limit is the speed budget.
-    let limit = if git.is_native() { limit.max(big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD)) } else { limit };
+    let limit =
+        if git.is_native() { limit.max(big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD)) } else { limit };
     Ok(Prepared {
         lease,
         config,

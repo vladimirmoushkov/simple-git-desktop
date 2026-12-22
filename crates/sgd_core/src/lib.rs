@@ -10,6 +10,7 @@
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
 mod branch_details;
+mod cache_tree;
 mod cancel;
 mod cherry_pick;
 mod commit_graph;

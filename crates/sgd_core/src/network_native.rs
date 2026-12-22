@@ -22,6 +22,7 @@ use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_conn::Link;
 use crate::network_policy::{check_local_push_target, local_path};
 use crate::network_refs::{self, Plan, RemoteRef, Spec, TagMode, apply, followed_tags, plan, stale};
+use crate::object_id::Format;
 use crate::parse::{ensure_object_id, operation};
 use crate::process::{full_path, git_error, unsupported_error};
 use crate::progress::{Progress, parse_progress};
@@ -333,21 +334,24 @@ impl<'a> Engine<'a> {
     // ---- pull ---------------------------------------------------------------------------------------------------
 
     /// The merge heads the fetch recorded in FETCH_HEAD (the lines Git does not mark `not-for-merge`).
-    fn merge_heads(&self) -> Vec<Oid> {
+    /// A line that does not start with an id of this repository's length is passed over, as Git does.
+    fn merge_heads(&self) -> Result<Vec<Oid>> {
+        let ids = Format::of(&self.repo)?;
         let text = std::fs::read_to_string(self.repo.path().join("FETCH_HEAD")).unwrap_or_default();
-        text.lines()
+        Ok(text
+            .lines()
             .filter_map(|line| {
                 let mut fields = line.splitn(3, '\t');
                 let (id, flag) = (fields.next()?, fields.next()?);
-                (flag.is_empty()).then(|| Oid::from_str(id).ok()).flatten()
+                (flag.is_empty()).then(|| ids.parse(id).ok()).flatten()
             })
-            .collect()
+            .collect())
     }
 
     /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
     fn decide_pull(&self, tip_before: Option<Oid>) -> Result<Vec<String>> {
         let branch = current_branch(&self.repo);
-        let heads = self.merge_heads();
+        let heads = self.merge_heads()?;
         if heads.is_empty() {
             let Some(branch) = branch else {
                 return Err(git_error(
@@ -729,7 +733,14 @@ impl<'a> Engine<'a> {
         {
             let (mode, unrecognized) = network_refs::FollowHead::of(&self.config, &name);
             let mut said: Vec<String> = unrecognized.into_iter().collect();
-            said.extend(network_refs::follow_remote_head(&self.repo, hooks.as_mut(), &name, &local, &mode, self.cancel)?);
+            said.extend(network_refs::follow_remote_head(
+                &self.repo,
+                hooks.as_mut(),
+                &name,
+                &local,
+                &mode,
+                self.cancel,
+            )?);
             for text in said {
                 self.report(Progress { detail: Some(text.clone()), ..Progress::phase("Fetching", true) });
                 self.notices.borrow_mut().push(text);
@@ -1269,8 +1280,10 @@ impl Git {
                 1,
             )
         };
-        let local = Oid::from_str(&rewrite.local_commit).map_err(|_| changed_head())?;
-        let expected = Oid::from_str(&rewrite.expected_remote_commit)
+        let ids = Format::of(&engine.repo)?;
+        let local = ids.parse(&rewrite.local_commit).map_err(|_| changed_head())?;
+        let expected = ids
+            .parse(&rewrite.expected_remote_commit)
             .map_err(|_| invalid_argument("A full Git object ID is required."))?;
         let head = engine.repo.find_reference("HEAD").map_err(|_| changed_head())?;
         let on_branch =

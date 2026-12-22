@@ -120,7 +120,7 @@ impl HookSet {
             None => Some(repo.commondir().join("hooks")),
         };
         let roots: Vec<PathBuf> = crate::config_context::git_for_windows_roots_in(&|name| git.variable(name));
-        let mut environment: Vec<(String, String)> = git.process().environment().to_vec();
+        let mut environment: Vec<(String, String)> = git.instance_variables().to_vec();
         environment.retain(|(key, _)| !is_repository_variable(key));
         HookSet {
             directory,

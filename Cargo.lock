@@ -5263,6 +5263,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "serde_json",
+ "sgd_core",
  "sha1",
  "sha2",
  "smol",

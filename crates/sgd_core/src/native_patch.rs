@@ -95,6 +95,9 @@ pub(crate) fn with_retries<T>(mut route: impl FnMut() -> Route<T>) -> Route<T> {
     route()
 }
 
+/// Git's default `core.bigFileThreshold`: a side above it is printed as binary.
+const DEFAULT_BIG_FILE_THRESHOLD: u64 = 512 * 1024 * 1024;
+
 /// Largest text blob or working file (each side) whose patch is computed in-process by default. Measured cold (a new
 /// engine, open and read and parse, a lock-file-like text with three edited lines; a complete rewrite in brackets;
 /// medians of 10 reads on a busy machine): 1 MiB 71 ms, 2 MiB 118 ms, 4 MiB 183 ms (202 ms); a new `git diff` process
@@ -172,7 +175,9 @@ fn git_treats_as_binary(bytes: &[u8]) -> bool {
 fn request_file(request: &DiffRequest) -> Option<PathBuf> {
     let directory = full_path(&request.directory);
     let path = full_path(directory.join(&request.path));
-    let relative = path.strip_prefix(&directory).ok()?.to_string_lossy().replace('\\', "/");
+    let relative = path.strip_prefix(&directory).ok()?.to_string_lossy();
+    // a backslash separates folders on Windows only; elsewhere it is a letter of the name
+    let relative = if cfg!(windows) { relative.replace('\\', "/") } else { relative.into_owned() };
     (relative == request.path).then_some(path)
 }
 
@@ -432,11 +437,8 @@ fn render_pair(
     let empty: &[u8] = &[];
     let old_bytes = old.map_or(empty, |side| side.bytes.as_slice());
     let new_bytes = new.map_or(empty, |side| side.bytes.as_slice());
-    if let Some(threshold) = prepared.big_file_threshold
-        && (old.is_some_and(|side| side.size > threshold) || new.is_some_and(|side| side.size > threshold))
-    {
-        return unsupported("a side is larger than core.bigFileThreshold, which Git prints as binary");
-    }
+    let threshold = prepared.big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD);
+    let over_threshold = old.is_some_and(|side| side.size > threshold) || new.is_some_and(|side| side.size > threshold);
     // Git applies the `diff` attribute (the driver) to regular files only: a link and a submodule get the default.
     let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
     let attributes_apply = old.is_none_or(regular) && new.is_none_or(regular);
@@ -461,7 +463,15 @@ fn render_pair(
         ));
     }
     let large = old.is_some_and(Side::is_large) || new.is_some_and(Side::is_large);
-    let binary = if large {
+    let binary = if over_threshold {
+        // Git prints a pair with a side above core.bigFileThreshold as binary, unless the `diff` attribute says text
+        if setting.binary == Some(false) {
+            return unsupported(
+                "a side is larger than core.bigFileThreshold and the diff attribute makes Git show it as text",
+            );
+        }
+        true
+    } else if large {
         classify_large_sides(old_bytes, new_bytes, limit, setting.binary)?
     } else {
         classify_sides(old_bytes, new_bytes, limit, setting.binary)?
@@ -547,9 +557,6 @@ fn render_rename(
             "the old name is still there, or the new name was there before: a copy or an overwrite, not a rename",
         );
     }
-    if format::needs_quoting(old_path) {
-        return unsupported("the old name has a character that Git writes in quotes");
-    }
     if request_file_path(old_path).is_none() {
         return unsupported("the old name is not a path inside the checkout");
     }
@@ -589,7 +596,7 @@ fn render_rename(
 /// `path` is a plain relative path inside the checkout (no `..`, no alias), as a request's path must be.
 fn request_file_path(path: &str) -> Option<()> {
     let plain = !path.is_empty()
-        && !path.contains('\\')
+        && !(cfg!(windows) && path.contains('\\'))
         && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
     plain.then_some(())
 }
@@ -767,9 +774,6 @@ fn prepare<'a>(
     }
     let attribute_locations = git.standard_attribute_locations()?;
     let limit = purpose.limit;
-    if format::needs_quoting(&request.path) {
-        return unsupported("the file's name has a character that Git writes in quotes");
-    }
     let file = request_file(request).or_stop("the file's name is not a path inside the checkout")?;
     let index_path = location.git_directory.join("index");
     let index_before = index_stamp(&index_path);
@@ -788,8 +792,8 @@ fn prepare<'a>(
             None => return unsupported("the index is in a form Simple Git Desktop does not read"),
         },
     };
-    if index.has_extension("link") || index.has_extension("sdir") {
-        return unsupported("the repository uses a split or sparse index");
+    if index.has_extension("link") {
+        return unsupported("the repository uses a split index");
     }
     // A commit comparison reads objects only: it opens where commit reads do (a linked worktree's handle lacks the
     // repository configuration). The others read the checkout.
@@ -798,6 +802,11 @@ fn prepare<'a>(
         .open(git, &if objects_only { object_directory(location) } else { worktree.clone() }, location)
         .or_stop("the repository could not be opened for reading")?;
     let repo = lease.repository();
+    // A sparse index holds the folders outside the sparse checkout as single entries: the ones that contain the
+    // file in question are expanded (as Git does before it answers about a path in them).
+    let paths: Vec<&str> = std::iter::once(request.path.as_str()).chain(request.old_path.as_deref()).collect();
+    let index = crate::index::expand_sparse_dirs(repo, &index, &paths)
+        .or_stop("a folder of the sparse index could not be expanded")?;
     let config = repo
         .config()
         .map_err(|error| Stop::Failed(format!("the repository's configuration could not be read ({error})")))?;
@@ -840,6 +849,9 @@ fn prepare<'a>(
         fallback,
     )?);
     let abbreviation_uncertain = doubling && abbrev_setting(&config)?.is_none();
+    // Without a Git program a larger text file has nowhere else to go: it is read and compared here, up to the size from which Git
+    // itself prints a file as binary (`core.bigFileThreshold`, 512 MiB by default). With one, the limit is the speed budget.
+    let limit = if git.is_native() { limit.max(big_file_threshold.unwrap_or(DEFAULT_BIG_FILE_THRESHOLD)) } else { limit };
     Ok(Prepared {
         lease,
         config,
@@ -1274,8 +1286,8 @@ pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, req
             return Some("the repository is shallow or uses grafts or replacement refs".to_string());
         }
         let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
-        if index.has_extension("link") || index.has_extension("sdir") {
-            return Some("the repository uses a split or sparse index".to_string());
+        if index.has_extension("link") {
+            return Some("the repository uses a split index".to_string());
         }
         None
     })();
@@ -1303,9 +1315,10 @@ pub(crate) fn try_blob_side(
     }
     let oid = if revision.is_empty() {
         let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
-        if index.has_extension("link") || index.has_extension("sdir") {
+        if index.has_extension("link") {
             return None;
         }
+        let index = crate::index::expand_sparse_dirs(repo, &index, &[path])?;
         match index.find(path) {
             Some(entry) => Oid::from_bytes(&entry.id).ok()?,
             None => return Some(None),

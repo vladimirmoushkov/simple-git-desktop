@@ -117,15 +117,19 @@ fn file_lists_match_git_for_every_commit_and_parent() {
 }
 
 #[test]
-fn porcelain_only_settings_send_parent_comparisons_to_the_command_line() {
+fn diff_relative_changes_no_file_list_and_needs_no_command_line() {
     let sandbox = Sandbox::new("porcelain_only_settings_send_parent_comparisons");
     let (repo, commits) = build_history(&sandbox);
     run(&repo, &["config", "diff.relative", "true"]);
     let native = with_route(ReadRoute::Native);
     let location = native.open(&repo).unwrap();
     let with_parent = commits.iter().find(|commit| commit.parents.len() == 1).unwrap();
-    native.commit_files(&location, &with_parent.id, Some(&with_parent.parents[0])).unwrap();
-    assert_eq!(native.last_route("commit_files"), Some("command"));
+    let parent = Some(with_parent.parents[0].as_str());
+    let command = with_route(ReadRoute::Command);
+    let expected = describe(&command, &location, &with_parent.id, parent);
+    assert_eq!(command.last_route("commit_files"), Some("command"));
+    assert_eq!(expected, describe(&native, &location, &with_parent.id, parent));
+    assert_eq!(native.last_route("commit_files"), Some("native"));
 }
 
 fn request(

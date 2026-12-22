@@ -206,7 +206,7 @@ fn history_stash_and_conflict_comparisons_are_read_without_git() {
 }
 
 #[test]
-fn what_is_not_made_is_unsupported_and_never_empty() {
+fn files_above_the_byte_budget_are_still_made_without_git() {
     let world = world("native_unsupported", |sandbox, path| {
         sandbox.write(path, "big.txt", &text(60_000));
         sandbox.write(path, "huge.txt", &text(450_000));
@@ -216,34 +216,16 @@ fn what_is_not_made_is_unsupported_and_never_empty() {
         sandbox.write(path, "huge.txt", &text(450_000).replace("line 5\n", "line five\n"));
         sandbox.write(path, "ok.txt", "b\n");
     });
+    // The byte limit of the options is Git-process budget: without a Git program the file has nowhere else to go, so a text
+    // file above it is compared here (up to core.bigFileThreshold) and equals `git diff`, for the display and for an export.
     world.native.set_read_options(ReadOptions { native_patch_byte_limit: 512 * 1024, ..ReadOptions::default() });
-    let ok = request(&world, "ok.txt", DiffKind::Worktree);
-    same(&world, "control", &ok);
+    same(&world, "control", &request(&world, "ok.txt", DiffKind::Worktree));
     for name in ["big.txt", "huge.txt"] {
-        let request = request(&world, name, DiffKind::Worktree);
-        let error = world.native.patch(&world.location, &request).expect_err("over the size limit");
-        let found = unsupported(&error).expect("Unsupported, not an I/O or Git error");
-        assert!(found.requirement.contains("larger than"), "{found:?}");
-        assert!(world.native.cli_attempts().is_empty());
+        let lines = same(&world, name, &request(&world, name, DiffKind::Worktree));
+        assert!(lines.len() > 5, "{name}: no rows");
     }
-    // An export has a larger limit: the 660 KB file is exported, byte for byte what Git writes.
-    let big = request(&world, "big.txt", DiffKind::Worktree);
-    let mut exported = Vec::new();
-    world.native.export_patch(&world.location, &big, &mut exported, None).expect("export under the export limit");
-    let mut by_git = Vec::new();
-    world.command.export_diff(&big, &mut by_git, None).expect("export by git");
-    assert!(exported == by_git, "the export of a file over the display limit differs from `git diff`");
-    // The default limit is 4 MiB: the 660 KB file is answered for the display too, the 5 MB one is not.
     world.native.set_read_options(ReadOptions::default());
-    same(&world, "a 660 KB text file under the default limit", &big);
-    // Over the export limit: Unsupported, and nothing is written.
-    let huge = request(&world, "huge.txt", DiffKind::Worktree);
-    let mut written = Vec::new();
-    let error =
-        world.native.export_patch(&world.location, &huge, &mut written, None).expect_err("over the export limit");
-    assert!(unsupported(&error).is_some(), "{error:#}");
-    assert!(written.is_empty(), "an export that is declined writes nothing");
-    assert!(world.native.cli_attempts().is_empty());
+    same(&world, "a 660 KB text file under the default limit", &request(&world, "big.txt", DiffKind::Worktree));
 }
 
 #[test]
@@ -376,22 +358,18 @@ fn an_export_keeps_diff_suppress_blank_empty() {
     assert!(world.native.cli_attempts().is_empty());
 }
 
-/// A name Git writes in quotes is declined with a reason, never answered with a header Git would not print (the names
-/// cannot exist on Windows, so the case runs on macOS and Linux).
+/// A name Git writes in quotes is shown with the header Git prints (the names cannot exist on Windows, so the case runs
+/// on macOS and Linux).
 #[cfg(not(windows))]
 #[test]
-fn a_name_git_quotes_is_declined_with_a_reason() {
+fn a_name_git_quotes_is_shown_with_gits_header() {
     let world = world("native_quoted_name", |sandbox, path| {
         sandbox.write(path, "quote\"d.txt", "one\n");
         sandbox.commit(path, "base");
         sandbox.write(path, "quote\"d.txt", "one\ntwo\n");
     });
-    for kind in [DiffKind::Worktree] {
-        let error = world.native.patch(&world.location, &request(&world, "quote\"d.txt", kind)).expect_err("declined");
-        let found = unsupported(&error).expect("Unsupported");
-        assert!(found.requirement.contains("quotes"), "{found:?}");
-    }
-    assert!(world.native.cli_attempts().is_empty());
+    let lines = same(&world, "a quoted name", &request(&world, "quote\"d.txt", DiffKind::Worktree));
+    assert!(lines[0].text.contains(r#""a/quote\"d.txt""#), "{lines:?}");
 }
 
 /// A working file that another program holds open exclusively is "try again" (`Busy`), never "not supported", and the
@@ -472,5 +450,134 @@ fn an_export_cancelled_midway_stops_after_some_bytes() {
         world.native.export_patch(&world.location, &request, &mut writer, Some(&cancel)).expect_err("cancelled");
     assert!(sgd_core::is_cancelled(&error), "{error:#}");
     assert!(writer.written >= 64 * 1024 && writer.written < full.len(), "{} of {}", writer.written, full.len());
+    assert!(world.native.cli_attempts().is_empty());
+}
+
+/// Names Git writes in quotes (a quote mark, a backslash, a tab, a line feed, a bell, DEL) and names with non-ASCII letters (which
+/// the app's Git prints as they are, `core.quotepath=false`): the commit patch, a rename and a binary file are Git's lines and
+/// Git's export, read without a Git program. The tree is built with plumbing, as another OS's checkout could have made it.
+#[test]
+fn names_git_quotes_are_read_without_git() {
+    let names: [(&str, &str); 6] = [
+        ("a quote mark", "say \"hi\".txt"),
+        ("a tab", "tab\there.txt"),
+        ("a line feed and a space", "line\nfeed and space.txt"),
+        ("a backslash", "back\\slash.txt"),
+        ("a bell and DEL", "bell\u{7}del\u{7f}.txt"),
+        ("accented and wide letters in a folder", "caf\u{e9}/\u{65e5}\u{672c} name.txt"),
+    ];
+    let world = world("native_quoted_names", |_sandbox, path| {
+        let add = |index_path: &str, text: &str, mode: &str| {
+            let id = run_input(path, text, &["hash-object", "-w", "--stdin"]).trim().to_string();
+            run(
+                path,
+                &["-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", &format!("{mode},{id},{index_path}")],
+            );
+        };
+        let first = [("a quote mark", "say \"hi\".txt")];
+        let _ = first;
+        for (_, name) in names {
+            add(name, &text(8), "100644");
+        }
+        add("old name \"q\".txt", &text(12), "100644");
+        add("bin\tary.dat", "x\0y\n", "100644");
+        run(path, &["commit", "--quiet", "-m", "base"]);
+        for (_, name) in names {
+            add(name, &text(8).replace("line 3\n", "changed\n"), "100644");
+        }
+        run(path, &["rm", "--cached", "--quiet", "--", "old name \"q\".txt"]);
+        let left = run(path, &["ls-files"]);
+        assert!(!left.contains("old name"), "the old name is still in the index: {left}");
+        add("new name \"q\".txt", &text(12), "100644");
+        add("bin\tary.dat", "x\0z\n", "100644");
+        run(path, &["commit", "--quiet", "-m", "second"]);
+    });
+    let (tip, parent) = (
+        run(&world.path, &["rev-parse", "HEAD"]).trim().to_string(),
+        run(&world.path, &["rev-parse", "HEAD~1"]).trim().to_string(),
+    );
+    for (label, name) in names {
+        // a backslash separates folders on Windows, so a name with one is not a path there (and cannot be checked out)
+        if cfg!(windows) && name.contains('\\') {
+            continue;
+        }
+        same(&world, label, &commit_request(&world, name, &tip, Some(&parent)));
+    }
+    same(&world, "a binary file with a tab in its name", &commit_request(&world, "bin\tary.dat", &tip, Some(&parent)));
+    let mut renamed = commit_request(&world, "new name \"q\".txt", &tip, Some(&parent));
+    renamed.old_path = Some("old name \"q\".txt".into());
+    same(&world, "a rename between names with quote marks", &renamed);
+}
+
+/// A text file above the fast-path limit (4 MiB) is compared here, not refused, and equals `git diff`; a side above
+/// `core.bigFileThreshold` is printed as binary, as Git prints it.
+#[test]
+fn large_text_files_and_the_big_file_threshold_are_git_s() {
+    let world = world("native_large_text", |sandbox, path| {
+        sandbox.write(path, "big.txt", &text(700_000));
+        sandbox.write(path, "mid.txt", &text(400));
+        sandbox.commit(path, "base");
+        sandbox.write(path, "big.txt", &text(700_000).replace("line 350000\n", "line changed\n"));
+        sandbox.write(path, "mid.txt", &text(400).replace("line 200\n", "line changed\n"));
+        run(path, &["add", "big.txt"]);
+        sandbox.commit(path, "change");
+        sandbox.write(path, "big.txt", &text(700_000).replace("line 12\n", "line twelve\n"));
+        run(path, &["config", "core.bigFileThreshold", "1k"]);
+    });
+    let (tip, parent) = (
+        run(&world.path, &["rev-parse", "HEAD"]).trim().to_string(),
+        run(&world.path, &["rev-parse", "HEAD~1"]).trim().to_string(),
+    );
+    // above 1 KiB every side is "big": Git prints the pairs as binary
+    same(&world, "a big file's commit (binary by threshold)", &commit_request(&world, "big.txt", &tip, Some(&parent)));
+    same(&world, "a big file in the working folder (binary by threshold)", &request(&world, "big.txt", DiffKind::Worktree));
+    run(&world.path, &["config", "--unset", "core.bigFileThreshold"]);
+    let lines = same(&world, "a text file of several MiB, commit", &commit_request(&world, "big.txt", &tip, Some(&parent)));
+    assert!(lines.len() > 5, "no rows");
+    same(&world, "a text file of several MiB, working folder", &request(&world, "big.txt", DiffKind::Worktree));
+}
+
+/// A sparse index (`sparse-checkout init --cone --sparse-index`) holds the folders outside the cone as one entry each
+/// (the index's `sdir` extension). Files inside the cone, a staged change, a commit's file in a collapsed folder and
+/// its staged side are read as Git reads them, without a Git program; a working-folder patch of a file in a collapsed
+/// folder (a skip-worktree entry, which `git diff` leaves out) is refused by name.
+#[test]
+fn a_sparse_index_is_read_like_git() {
+    let world = world("native_sparse_index", |sandbox, path| {
+        sandbox.write(path, "root.txt", &text(10));
+        sandbox.write(path, "in/cone.txt", &text(30));
+        sandbox.write(path, "in/staged.txt", &text(30));
+        sandbox.write(path, "out/far.txt", &text(30));
+        sandbox.write(path, "out/deep/deeper.txt", &text(12));
+        sandbox.write(path, "other/o.txt", &text(5));
+        sandbox.commit(path, "base");
+        sandbox.write(path, "out/far.txt", &text(30).replace("line 9\n", "line nine\n"));
+        sandbox.commit(path, "second");
+        run(path, &["sparse-checkout", "init", "--cone", "--sparse-index"]);
+        run(path, &["sparse-checkout", "set", "in"]);
+        let sparse = run(path, &["ls-files", "--sparse"]);
+        assert!(sparse.lines().any(|line| line == "out/"), "the index is not sparse: {sparse}");
+        sandbox.write(path, "in/cone.txt", &text(30).replace("line 15\n", "line fifteen\n"));
+        sandbox.write(path, "in/staged.txt", &text(30).replace("line 3\n", "line three\n"));
+        run(path, &["add", "in/staged.txt"]);
+        sandbox.write(path, "in/new.txt", "new\n");
+    });
+    let sparse = std::fs::read(world.path.join(".git/index")).unwrap();
+    assert!(sparse.windows(4).any(|w| w == b"sdir"), "no sdir extension in the index");
+    let tip = run(&world.path, &["rev-parse", "HEAD"]).trim().to_string();
+    let parent = run(&world.path, &["rev-parse", "HEAD~1"]).trim().to_string();
+    same(&world, "a file in the cone, working folder", &request(&world, "in/cone.txt", DiffKind::Worktree));
+    same(&world, "a staged file in the cone, working folder", &request(&world, "in/staged.txt", DiffKind::Worktree));
+    same(&world, "a staged file in the cone, staged side", &request(&world, "in/staged.txt", DiffKind::Index));
+    same(&world, "an untracked file in the cone", &request(&world, "in/new.txt", DiffKind::Untracked));
+    same(&world, "a commit's file in a collapsed folder", &commit_request(&world, "out/far.txt", &tip, Some(&parent)));
+    same(&world, "a collapsed folder's file, staged side", &request(&world, "out/far.txt", DiffKind::Index));
+    same(&world, "a deeper file, staged side", &request(&world, "out/deep/deeper.txt", DiffKind::Index));
+    // A file in a collapsed folder has no working-folder patch to read (skip-worktree): named, never an empty diff.
+    let error = world
+        .native
+        .patch(&world.location, &request(&world, "out/far.txt", DiffKind::Worktree))
+        .expect_err("a skip-worktree file");
+    assert!(unsupported(&error).is_some(), "{error:#}");
     assert!(world.native.cli_attempts().is_empty());
 }

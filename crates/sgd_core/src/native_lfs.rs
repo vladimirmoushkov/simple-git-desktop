@@ -8,8 +8,10 @@
 //! a pointer, so it is modified); the size is compared first, then a streamed, cancellable SHA-256, cached by the file's
 //! path, size, modification time and change time (a write moves the change time, which no program can set back, where
 //! a same-size edit with the modification time restored kept the old digest); an empty file against a pointer is modified (the clean filter passes it through as
-//! an empty blob), and so is a file that holds pointer text, even its own pointer (measured against git-lfs 3.5.1: Git
-//! shows it modified); an empty file against the empty blob is unchanged. Staging and the diffs of an unstaged LFS file stay refused: they need the clean filter's output.
+//! an empty blob); a file that holds the indexed pointer's own text is unchanged, because the filter passes a pointer
+//! through (measured against git-lfs 3.0.2: a pointer committed as such). Where that text stands in place of the content
+//! Git says modified from the size in the index entry, before any filter: the caller asks that first (`native_stale`).
+//! Another pointer's text is modified; an empty file against the empty blob is unchanged. Staging and the diffs of an unstaged LFS file stay refused: they need the clean filter's output.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -158,6 +160,9 @@ impl LfsCache {
             // `git lfs clean` passes an empty file through as an empty blob, never as a pointer.
             return Some(Verdict::Modified);
         }
+        if size == blob.len() as u64 && std::fs::read(file).ok()? == blob {
+            return Some(Verdict::Unchanged);
+        }
         if size != pointer.size {
             return Some(Verdict::Modified);
         }
@@ -268,9 +273,9 @@ mod tests {
         let file = dir.join("f");
         std::fs::write(&file, b"").unwrap();
         assert_eq!(cache.compare("f", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
-        // The pointer text itself in the working folder (not smudged) is modified, as git-lfs 3.5.1 makes Git say.
+        // The clean filter passes the pointer's own text through (in place of the content the size told Git before).
         std::fs::write(&file, pointer.as_bytes()).unwrap();
-        assert_eq!(cache.compare("f", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
+        assert_eq!(cache.compare("f", &file, pointer.as_bytes(), &never), Some(Verdict::Unchanged));
         std::fs::write(&file, pointer_text(b"other").as_bytes()).unwrap();
         assert_eq!(cache.compare("f", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
         // An indexed blob that is not a canonical pointer: the clean filter would write one, so it is modified.

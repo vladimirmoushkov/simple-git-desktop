@@ -37,7 +37,7 @@ use crate::views::probe::UiBounds;
 use crate::workspace::Workspace;
 
 #[allow(clippy::all, unused_imports, dead_code)]
-#[path = "../../../sgd_workspace/tests/common/mod.rs"]
+#[path = "../../../sgd_workspace/tests/common/pump.rs"]
 pub(crate) mod shared;
 
 /// What the view tests and the self-checks take from the harness. Only the Git-free parts of sgd_workspace's harness

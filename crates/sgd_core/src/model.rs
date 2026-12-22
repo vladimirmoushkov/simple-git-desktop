@@ -717,6 +717,26 @@ impl SuperprojectLink {
 
 /// Git's speed-ups for large working trees, as one checkout's local configuration has them: the built-in file monitor
 /// (`core.fsmonitor=true`, a daemon per worktree; Windows and macOS, Git 2.37 or later, not on a network drive) and
+/// What Repository settings shows about refreshing under the built-in engine (design note `speedup-native`, 4):
+/// whether the app's own watcher can serve the checkout, and Git's own speed-ups an earlier version or the user's Git
+/// left on in the repository's configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NativeRefreshState {
+    /// The working folder is on a network drive or share: every refresh reads it in full.
+    pub network_drive: bool,
+    /// `core.fsmonitor` is true in the repository's own configuration (Git's file monitor; a hook is not counted).
+    pub git_file_monitor: bool,
+    /// `core.untrackedCache` is true there.
+    pub git_untracked_cache: bool,
+}
+
+impl NativeRefreshState {
+    /// Git's own file monitor or untracked-files cache is on: Repository settings offers to turn them off.
+    pub fn git_speed_ups_on(&self) -> bool {
+        self.git_file_monitor || self.git_untracked_cache
+    }
+}
+
 /// the untracked cache (`core.untrackedCache=true`). C#: `GitSpeedUpState`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitSpeedUpState {

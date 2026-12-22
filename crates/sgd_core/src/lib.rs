@@ -12,10 +12,12 @@
 mod branch_details;
 mod cancel;
 mod cherry_pick;
+mod commit_graph;
 mod comparison;
 mod config_context;
 mod conflicts;
 mod credentials;
+mod errors;
 mod history;
 mod history_search;
 mod index;
@@ -28,6 +30,7 @@ mod mutation;
 mod native;
 mod native_conflict_side;
 mod native_ignore;
+mod native_incremental;
 mod native_lfs;
 mod native_open;
 mod native_patch;
@@ -55,6 +58,7 @@ mod network_ssh;
 mod network_stage;
 pub mod operations;
 mod parse;
+mod paths;
 mod patchformat;
 mod process;
 mod process_tree;
@@ -103,13 +107,20 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
+
+/// How many whole-history reads were answered through a commit-graph file in this process (for tests).
+#[doc(hidden)]
+pub fn commit_graph_uses_for_tests() -> usize {
+    commit_graph::USES.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub use native_incremental::WatchJournal;
 pub use native_ignore::IgnoreAnswer;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
     SystemCredentialStore, normalize_origin, origin_of,
 };
 #[doc(hidden)]
-pub use network_clone_files::set_clone_worker_panic_for_tests;
+pub use network_clone_files::{set_clone_rewrite_panic_for_tests, set_clone_worker_panic_for_tests};
 pub use network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,
     TimedOut, UnknownHostKey, UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase,
@@ -133,7 +144,9 @@ pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;
 use process::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "command-git", test))]
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// What reads repositories in this app, for Settings and the diagnostics: "built-in (libgit2 1.9.8)".
@@ -155,6 +168,9 @@ pub struct Git {
 #[derive(Debug)]
 struct Inner {
     process: GitProcess,
+    /// The variables this instance was given (`HOME`, `GIT_CONFIG_GLOBAL`, ...), kept here so that nothing but the
+    /// command runner needs the process object to know them.
+    variables: Vec<(String, String)>,
     options: RwLock<ReadOptions>,
     version: OnceLock<Option<GitVersion>>,
     native: native::Native,
@@ -189,6 +205,7 @@ impl Git {
     /// Finds Git like `GitRepository.FindGit` (PATH, then the usual install folders). On Windows Git for Windows'
     /// `cmd\git.exe` wrapper is found first like in C#; local commands then start the real
     /// `mingw64\bin\git.exe` with the wrapper's environment (`GitProcess.Start`), so no wrapper process runs.
+    #[cfg(feature = "command-git")]
     pub fn find() -> Result<Git> {
         let executable = existing_executables()
             .into_iter()
@@ -198,6 +215,7 @@ impl Git {
     }
 
     /// Git at a known path (C#: `new GitRepository(executable)`).
+    #[cfg(feature = "command-git")]
     pub fn with_executable(executable: PathBuf) -> Git {
         Git::with_environment(executable, [])
     }
@@ -206,6 +224,7 @@ impl Git {
     /// the process's (C#: `new GitRepository(executable, environment)`). The in-process routes honour them like the
     /// command line does: a variable that changes what Git reads (`GIT_CONFIG_GLOBAL`, `HOME`, ...) is looked up here
     /// first, and the routes that cannot follow it are left to Git.
+    #[cfg(feature = "command-git")]
     pub fn with_environment(executable: PathBuf, variables: impl IntoIterator<Item = (String, String)>) -> Git {
         Git::build(GitProcess::new(executable, variables.into_iter().collect()))
     }
@@ -220,6 +239,7 @@ impl Git {
     fn build(process: GitProcess) -> Git {
         Git {
             inner: Arc::new(Inner {
+                variables: process.environment().to_vec(),
                 process,
                 options: RwLock::new(ReadOptions::default()),
                 version: OnceLock::new(),
@@ -308,7 +328,20 @@ impl Git {
 
     /// A variable as Git will see it: this instance's environment first, then the process's (C#: `Variable`).
     pub(crate) fn variable(&self, key: &str) -> Option<String> {
-        self.inner.process.variable(key)
+        // (the last variable of the instance wins; names compare ignoring case on Windows)
+        let same = |name: &str| if cfg!(windows) { name.eq_ignore_ascii_case(key) } else { name == key };
+        self.inner
+            .variables
+            .iter()
+            .rev()
+            .find(|(name, _)| same(name))
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(key).ok())
+    }
+
+    /// The variables this instance was given, in order (not the process's).
+    pub(crate) fn instance_variables(&self) -> &[(String, String)] {
+        &self.inner.variables
     }
 
     /// libgit2 handles this instance opened (tests; C#: `NativeHandlesOpened`).
@@ -336,21 +369,23 @@ impl Git {
     /// background confirmation on the first `current()` or `confirmed()` call.
     pub fn locations(&self) -> &locations::GitLocationResolver {
         self.inner.locations.get_or_init(|| {
-            let environment = self.inner.process.environment().to_vec();
-            let Some(executable) = self.inner.process.executable().map(Path::to_path_buf) else {
-                // The built-in engine: the answer comes from the configuration context, with no process and no
-                // cache file.
-                return locations::GitLocationResolver::fixed(self.config_context().locations());
-            };
-            let process = GitProcess::new(executable.clone(), environment.clone());
-            locations::GitLocationResolver::new(
-                executable,
-                environment.into_iter().collect(),
-                move |directory, args| {
-                    let result = process.run(directory, args, &RunOptions::default()).ok()?;
-                    (result.exit_code == 0).then_some(result.output)
-                },
-            )
+            // The built-in engine: the answer comes from the configuration context, with no process and no cache file.
+            #[cfg(feature = "command-git")]
+            {
+                let environment = self.inner.process.environment().to_vec();
+                if let Some(executable) = self.inner.process.executable().map(Path::to_path_buf) {
+                    let process = GitProcess::new(executable.clone(), environment.clone());
+                    return locations::GitLocationResolver::new(
+                        executable,
+                        environment.into_iter().collect(),
+                        move |directory, args| {
+                            let result = process.run(directory, args, &RunOptions::default()).ok()?;
+                            (result.exit_code == 0).then_some(result.output)
+                        },
+                    );
+                }
+            }
+            locations::GitLocationResolver::fixed(self.config_context().locations())
         })
     }
 
@@ -381,6 +416,7 @@ impl Git {
         self.inner.process.run_owned(directory, args, options)
     }
 
+    #[cfg(feature = "command-git")]
     pub(crate) fn local_client_path(&self) -> Option<PathBuf> {
         self.inner.process.local_client().map(|c| c.executable.clone())
     }

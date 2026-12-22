@@ -163,7 +163,7 @@ REVIEWED = [
     "status or a diff never writes the index unless its caller asks; and a patch to src/libgit2/repository.c, so that "
     "a repository folder as long as libgit2 1.9 allowed still opens on Windows; and a patch to src/libgit2/index.c, so that "
     "an index extension libgit2 does not know is not written back; and a patch to src/libgit2/transports/httpclient.c, so that a server's "
-    "authentication challenge in an answer that refuses nothing does not end the program. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
+    "authentication challenge in an answer that refuses nothing does not end the program and an http address uses its proxy. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
     "the crate's LICENSE files and libgit2/COPYING are unchanged, and the README next to it has the diff.",
     "self_cell: 'Apache-2.0 OR GPL-2.0-only': used under Apache-2.0 (GPL-2.0-only cannot be combined with GPL-3.0).",
     "ring: Apache-2.0 AND ISC; its LICENSE files (ISC, Apache-2.0 from BoringSSL, MIT for fiat) are in the bundle; "
@@ -612,7 +612,7 @@ def bundle_text(entries) -> str:
     out.append("  include/git2/credential.h: the SSH agent's key that a public key file names; attr.c: no path resolution for every")
     out.append("  attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest")
     out.append("  repository folder on Windows as in 1.9; index.c: an extension libgit2 does not know is not written back;")
-    out.append("  transports/httpclient.c: no crash on a challenge that refuses nothing);")
+    out.append("  transports/httpclient.c: no crash on a challenge that refuses nothing, http through a proxy);")
     out.append("  the changed source is")
     out.append("  that folder, and its README has the diffs.")
     out.append("* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to five source")

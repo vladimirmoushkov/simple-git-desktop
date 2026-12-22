@@ -214,7 +214,7 @@ GIT_INLINE(int) handle_proxy_auth(
 	return handle_auth(
 		&transport->proxy,
 		SERVER_TYPE_PROXY,
-		response->server_auth_schemetypes,
+		response->proxy_auth_schemetypes, /* Simple Git Desktop: upstream passed the server's */
 		response->proxy_auth_credtypes,
 		connect_opts->proxy_opts.credentials,
 		connect_opts->proxy_opts.payload);
@@ -274,8 +274,11 @@ static int handle_response(
 			return error;
 
 		return git_http_client_skip_body(transport->http_client);
-	} else if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
-	           response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
+	} else if (response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
+		/* Simple Git Desktop: told apart from the server's question */
+		git_error_set(GIT_ERROR_HTTP, "proxy authentication required again");
+		return GIT_EAUTH;
+	} else if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED) {
 		git_error_set(GIT_ERROR_HTTP, "unexpected authentication failure");
 		return GIT_EAUTH;
 	}

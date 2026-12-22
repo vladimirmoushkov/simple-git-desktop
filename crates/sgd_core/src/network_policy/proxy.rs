@@ -86,13 +86,6 @@ pub(crate) fn proxy_for(git: &Git, config: &Config, url: &str, remote: &str) -> 
         return Ok(ProxyChoice::Direct);
     }
     let address = usable(&parts).map_err(refuse)?;
-    // libgit2's own HTTP client (everywhere but Windows) uses a proxy for https only. For http it connects to the server
-    // itself, and writes the proxy's sign-in into that request. To be lifted with the patch of `httpclient.c`.
-    if cfg!(not(windows)) && scheme == "http" {
-        return Err(refuse(
-            "for http addresses Simple Git Desktop can't use a proxy on this system yet, only for https",
-        ));
-    }
     Ok(ProxyChoice::Url(address))
 }
 

@@ -717,6 +717,18 @@ static bool use_connect_proxy(git_http_client *client)
     return client->proxy.url.host && !strcmp(client->server.url.scheme, "https");
 }
 
+/*
+ * Simple Git Desktop: an http address behind a proxy. The request goes to the
+ * proxy itself, with the whole address in its first line; there is no CONNECT.
+ * Upstream wrote that request (and the proxy's credentials) to the server.
+ * The connection to the proxy is then `client->server.stream`: all that
+ * follows (bodies, answers) belongs to the one request.
+ */
+static bool use_forward_proxy(git_http_client *client)
+{
+	return client->proxy.url.host && strcmp(client->server.url.scheme, "https");
+}
+
 static int generate_request(
 	git_http_client *client,
 	git_http_request *request)
@@ -735,10 +747,13 @@ static int generate_request(
 	git_str_puts(buf, name_for_method(request->method));
 	git_str_putc(buf, ' ');
 
-	if (request->proxy && strcmp(request->url->scheme, "https"))
-		git_net_url_fmt(buf, request->url);
-	else
-		git_net_url_fmt_path(buf, request->url);
+	/* Simple Git Desktop: the address for a proxy has no user name or password */
+	if (request->proxy && strcmp(request->url->scheme, "https")) {
+		git_str_printf(buf, "%s://", request->url->scheme);
+		puts_host_and_port(buf, request->url, false);
+	}
+
+	git_net_url_fmt_path(buf, request->url);
 
 	git_str_puts(buf, " HTTP/1.1\r\n");
 
@@ -934,7 +949,7 @@ static int setup_hosts(
 	git_http_client *client,
 	git_http_request *request)
 {
-	int ret, diff = 0;
+	int ret, diff = 0, proxy_diff = 0;
 
 	GIT_ASSERT_ARG(client);
 	GIT_ASSERT_ARG(request);
@@ -946,18 +961,33 @@ static int setup_hosts(
 
 	diff |= ret;
 
-	if (request->proxy &&
-	    (ret = server_setup_from_url(&client->proxy, request->proxy)) < 0)
-		return ret;
+	if (request->proxy) {
+		if ((proxy_diff = server_setup_from_url(&client->proxy, request->proxy)) < 0)
+			return proxy_diff;
+	} else if (client->proxy.url.host) {
+		/* Simple Git Desktop: the proxy of an earlier request is not this one's */
+		git_net_url_dispose(&client->proxy.url);
+		proxy_diff = 1;
+	}
 
-	diff |= ret;
+	diff |= proxy_diff;
 
 	if (diff) {
 		free_auth_context(&client->server);
-		free_auth_context(&client->proxy);
 
 		client->connected = 0;
+
+		/* Simple Git Desktop: a tunnel leads to one server only */
+		client->proxy_connected = 0;
 	}
+
+	/*
+	 * Simple Git Desktop: another server behind the same proxy (a redirect
+	 * from http to https) keeps the sign-in at the proxy. Its address's
+	 * credentials are offered once only, so a second 407 would end it.
+	 */
+	if (proxy_diff)
+		free_auth_context(&client->proxy);
 
 	return 0;
 }
@@ -986,6 +1016,29 @@ GIT_INLINE(void) save_early_response(
 	memset(response, 0, sizeof(git_http_response));
 }
 
+/*
+ * Simple Git Desktop: connects to the proxy. A certificate that is refused is
+ * said to be the proxy's, so that nobody is asked to trust the server's.
+ */
+static int proxy_connect_stream(git_http_client *client)
+{
+	int error;
+
+	if ((error = server_create_stream(&client->proxy)) < 0)
+		return error;
+
+	error = server_connect_stream(&client->proxy,
+		client->opts.proxy_certificate_check_cb,
+		client->opts.proxy_certificate_check_payload);
+
+	if (error == GIT_ECERTIFICATE)
+		git_error_set(GIT_ERROR_HTTP,
+			"the certificate of the proxy %s is not valid",
+			client->proxy.url.host);
+
+	return error;
+}
+
 static int proxy_connect(
 	git_http_client *client,
 	git_http_request *request)
@@ -997,10 +1050,7 @@ static int proxy_connect(
 		git_trace(GIT_TRACE_DEBUG, "Connecting to proxy %s port %s",
 			  client->proxy.url.host, client->proxy.url.port);
 
-		if ((error = server_create_stream(&client->proxy)) < 0 ||
-		    (error = server_connect_stream(&client->proxy,
-			client->opts.proxy_certificate_check_cb,
-			client->opts.proxy_certificate_check_payload)) < 0)
+		if ((error = proxy_connect_stream(client)) < 0)
 			goto done;
 
 		client->proxy_connected = 1;
@@ -1048,6 +1098,19 @@ static int server_connect(git_http_client *client)
 	int error;
 
 	client->current_server = SERVER;
+
+	/*
+	 * Simple Git Desktop: made and checked as a connection to the proxy (its
+	 * address, its certificate, its callback), then used for the request.
+	 */
+	if (use_forward_proxy(client)) {
+		if ((error = proxy_connect_stream(client)) < 0)
+			goto done;
+
+		client->server.stream = client->proxy.stream;
+		client->proxy.stream = NULL;
+		goto done;
+	}
 
 	if (client->proxy.stream)
 		error = git_tls_stream_wrap(&client->server.stream, client->proxy.stream, url->host);
@@ -1112,6 +1175,12 @@ static int http_client_connect(
 
 		if ((error = proxy_connect(client, request)) < 0)
 			goto on_error;
+	} else {
+		/* Simple Git Desktop: no tunnel is left from an earlier request */
+		close_stream(&client->proxy);
+		reset_auth_connection(&client->proxy);
+
+		client->proxy_connected = 0;
 	}
 
 	git_trace(GIT_TRACE_DEBUG, "Connecting to remote %s port %s",
@@ -1459,6 +1528,10 @@ int git_http_client_read_response(
 		git_vector_dispose_deep(&client->proxy.auth_challenges);
 	} else if(client->current_server == SERVER) {
 		git_vector_dispose_deep(&client->server.auth_challenges);
+
+		/* Simple Git Desktop: one answer, from the proxy or through it */
+		if (use_forward_proxy(client))
+			git_vector_dispose_deep(&client->proxy.auth_challenges);
 	}
 
 	client->state = READING_RESPONSE;

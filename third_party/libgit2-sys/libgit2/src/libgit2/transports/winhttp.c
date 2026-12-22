@@ -546,6 +546,12 @@ static int winhttp_stream_connect(winhttp_stream *s)
 			sizeof(WINHTTP_PROXY_INFO))) {
 			git_error_set(GIT_ERROR_OS, "failed to set proxy");
 			git__free(proxy_wide);
+			/*
+			 * Simple Git Desktop: `error` holds the length of the converted
+			 * address here. Upstream returned that as a success, and the
+			 * request went to the server without the proxy.
+			 */
+			error = -1;
 			goto on_error;
 		}
 
@@ -554,6 +560,9 @@ static int winhttp_stream_connect(winhttp_stream *s)
 		if ((error = apply_credentials(s->request, &t->proxy.url, WINHTTP_AUTH_TARGET_PROXY, t->proxy.cred, t->proxy.auth_mechanisms)) < 0)
 			goto on_error;
 	}
+
+	/* Simple Git Desktop: the steps below go to on_error without setting it */
+	error = -1;
 
 	/* Disable WinHTTP redirects so we can handle them manually. Why, you ask?
 	 * http://social.msdn.microsoft.com/Forums/windowsdesktop/en-US/b2ff8879-ab9f-4218-8f09-16d25dff87ae
@@ -643,6 +652,8 @@ static int winhttp_stream_connect(winhttp_stream *s)
 				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
 				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
 				git__free(custom_header_wide);
+				/* Simple Git Desktop: it holds the header's length (see the proxy above) */
+				error = -1;
 				goto on_error;
 			}
 

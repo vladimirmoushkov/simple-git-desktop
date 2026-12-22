@@ -985,6 +985,16 @@ impl<'a> Link<'a> {
         {
             return git_error(format!("fatal: unable to access '{}': {message}", self.display_url), 128);
         }
+        if lower.contains("the certificate of the proxy") {
+            return git_error(
+                format!(
+                    "fatal: unable to access '{}': {message}. Nothing was sent. An exception can't be made for a proxy: add \
+                     its certificate authority to the ones your system trusts.",
+                    self.display_url
+                ),
+                128,
+            );
+        }
         // The transport itself (WinHTTP, see third_party) stopped a request that would have gone to a server showing
         // another certificate than the one this operation accepted: nothing was sent to it.
         if error.code() == git2::ErrorCode::Certificate
@@ -1015,6 +1025,16 @@ impl<'a> Link<'a> {
         }
         // The proxy's own question (407). Its sign-in stands in the proxy's address; the server's is not asked for, and is
         // never sent to the proxy.
+        if lower.contains("proxy requires authentication") {
+            return git_error(
+                format!(
+                    "fatal: unable to access '{}': the proxy asks for a kind of sign-in that Simple Git Desktop does not have \
+                     here (HTTP 407).",
+                    self.display_url
+                ),
+                128,
+            );
+        }
         if lower.contains("proxy authentication required") {
             return git_error(
                 format!(

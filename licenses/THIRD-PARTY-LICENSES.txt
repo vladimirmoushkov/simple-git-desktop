@@ -24,7 +24,7 @@ Part 1: components that are not crates, and source code
   include/git2/credential.h: the SSH agent's key that a public key file names; attr.c: no path resolution for every
   attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest
   repository folder on Windows as in 1.9; index.c: an extension libgit2 does not know is not written back;
-  transports/httpclient.c: no crash on a challenge that refuses nothing);
+  transports/httpclient.c: no crash on a challenge that refuses nothing, http through a proxy);
   the changed source is
   that folder, and its README has the diffs.
 * git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to five source

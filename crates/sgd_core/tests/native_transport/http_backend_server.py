@@ -96,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"{self.command} {parts.path} te={te} len={length} body=ABORTED", ".headers")
             self.close_connection = True
             return
-        log(f"{self.command} {parts.path} te={te} len={length} body={len(body)} git-protocol={self.headers.get('Git-Protocol', '-')} via={self.headers.get('Via', '-')} ua={self.headers.get('User-Agent', '-')}", ".headers")
+        log(f"{self.command} {parts.path} te={te} len={length} body={len(body)} git-protocol={self.headers.get('Git-Protocol', '-')} via={self.headers.get('Via', '-')} proxy-auth={'yes' if self.headers.get('Proxy-Authorization') else 'no'} ua={self.headers.get('User-Agent', '-')}", ".headers")
         authed = "auth" if self.headers.get("Authorization") else "anon"
         if not self._authorized():
             self.send_response(401)

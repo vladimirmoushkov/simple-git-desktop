@@ -1612,14 +1612,38 @@ Tests: `cargo test -p sgd_core --test native_write_safety index_features` (each 
  		git_error_set(GIT_ERROR_INDEX, "unsupported mandatory extension: '%.4s'", dest.signature);
 ```
 
-### 14. transports/httpclient.c (libgit2's own HTTP client, macOS and Linux)
+### 14. transports/httpclient.c, http.c and winhttp.c (challenges and proxies)
 
-A server that put `WWW-Authenticate` or `Proxy-Authenticate` in an answer that refused nothing (beside a 200, in a redirect)
-ended the app: the next request went to answer the challenge, had no sign-in, and read through the null pointer
-(`apply_credentials`). With a scheme libgit2 does not know the operation failed instead. Git ignores such a header, and so
-does the client now: without a sign-in, and none begun, there is nothing to do.
+`httpclient.c` and `http.c` are libgit2's own HTTP client, used on macOS and Linux; Windows has WinHTTP.
 
-Test: `cargo test -p sgd_core --test native_challenges` (24 of its 27 cases failed before, 21 of them with signal 11).
+- **A challenge in an answer that refused nothing** (`apply_credentials`). A server that put `WWW-Authenticate` or
+  `Proxy-Authenticate` beside a 200 or in a redirect ended the app: the next request went to answer the challenge, had no
+  sign-in, and read through the null pointer. With a scheme libgit2 does not know the operation failed instead. Git ignores
+  such a header, and so does the client now: without a sign-in, and none begun, there is nothing to do.
+- **An http address behind a proxy** (`use_forward_proxy`, `server_connect`). Upstream used a proxy for https (CONNECT) only.
+  For an http address it connected to the server itself, and wrote the request meant for the proxy there, with the proxy's
+  sign-in in `Proxy-Authorization`. The connection is made to the proxy now, and is the request's from then on.
+- **The request line for a proxy** has no user name or password (`generate_request`), as curl writes it.
+- **A 407** is answered from its own challenge (`read_response` clears the proxy's old ones), with the kinds of sign-in the
+  proxy offered (`handle_proxy_auth` passed the server's). One that comes when the request cannot be repeated says it is the
+  proxy's (`handle_response`).
+- **Another server or another scheme** (a redirect) never reuses a tunnel, and a request without a proxy never the proxy of
+  the one before (`setup_hosts`, `http_client_connect`). The sign-in at the proxy is kept while the proxy is the same: its
+  address's sign-in is offered once only, so a second 407 would end the operation.
+- **An https proxy's certificate** is checked for the proxy's host, by the system only (git2 has no callback for it). When it
+  is refused the message says it is the proxy's (`proxy_connect_stream`), so nobody is asked to trust the server's for it.
+- **WinHTTP: a proxy that could not be set** (`winhttp_stream_connect`). `error` held the length of the converted address, not
+  a failure, when `WinHttpSetOption(WINHTTP_OPTION_PROXY)` failed. The callers look for a negative value only, so the
+  request was sent to the server without the proxy, and with WinHTTP's own redirects and sign-in still on. The same for a request
+  header (an `http.extraHeader`) and the options after the proxy. All of them return -1 now.
+  **Not compiled and not run**: reasoned from the source and from the documentation of `WinHttpSetOption`,
+  `WinHttpAddRequestHeaders` and `MultiByteToWideChar`. The Windows CI has to check: it compiles without a warning; the proxy
+  tests of `native_transport.rs` and `native_proxy.rs` pass; a proxy WinHTTP refuses (host `a b`, given to libgit2 directly, as
+  the engine refuses it first) ends in "failed to set proxy" with no connection to the server; an `http.extraHeader` with a
+  line break ends in "failed to add a header" with no request sent.
+
+Tests: `cargo test -p sgd_core --test native_challenges --test native_proxy`, and with
+`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` `--test native_http_proxy --test native_transport`.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/httpclient.c
@@ -1639,6 +1663,243 @@ Test: `cargo test -p sgd_core --test native_challenges` (24 of its 27 cases fail
  	if (!auth) {
  		challenge = init_auth_context(server, challenges, credentials);
  		auth = server->auth_context;
+@@ -709,6 +717,18 @@ static bool use_connect_proxy(git_http_client *client)
+     return client->proxy.url.host && !strcmp(client->server.url.scheme, "https");
+ }
+ 
++/*
++ * Simple Git Desktop: an http address behind a proxy. The request goes to the
++ * proxy itself, with the whole address in its first line; there is no CONNECT.
++ * Upstream wrote that request (and the proxy's credentials) to the server.
++ * The connection to the proxy is then `client->server.stream`: all that
++ * follows (bodies, answers) belongs to the one request.
++ */
++static bool use_forward_proxy(git_http_client *client)
++{
++	return client->proxy.url.host && strcmp(client->server.url.scheme, "https");
++}
++
+ static int generate_request(
+ 	git_http_client *client,
+ 	git_http_request *request)
+@@ -727,10 +747,13 @@ static int generate_request(
+ 	git_str_puts(buf, name_for_method(request->method));
+ 	git_str_putc(buf, ' ');
+ 
+-	if (request->proxy && strcmp(request->url->scheme, "https"))
+-		git_net_url_fmt(buf, request->url);
+-	else
+-		git_net_url_fmt_path(buf, request->url);
++	/* Simple Git Desktop: the address for a proxy has no user name or password */
++	if (request->proxy && strcmp(request->url->scheme, "https")) {
++		git_str_printf(buf, "%s://", request->url->scheme);
++		puts_host_and_port(buf, request->url, false);
++	}
++
++	git_net_url_fmt_path(buf, request->url);
+ 
+ 	git_str_puts(buf, " HTTP/1.1\r\n");
+ 
+@@ -926,7 +949,7 @@ static int setup_hosts(
+ 	git_http_client *client,
+ 	git_http_request *request)
+ {
+-	int ret, diff = 0;
++	int ret, diff = 0, proxy_diff = 0;
+ 
+ 	GIT_ASSERT_ARG(client);
+ 	GIT_ASSERT_ARG(request);
+@@ -938,19 +961,34 @@ static int setup_hosts(
+ 
+ 	diff |= ret;
+ 
+-	if (request->proxy &&
+-	    (ret = server_setup_from_url(&client->proxy, request->proxy)) < 0)
+-		return ret;
++	if (request->proxy) {
++		if ((proxy_diff = server_setup_from_url(&client->proxy, request->proxy)) < 0)
++			return proxy_diff;
++	} else if (client->proxy.url.host) {
++		/* Simple Git Desktop: the proxy of an earlier request is not this one's */
++		git_net_url_dispose(&client->proxy.url);
++		proxy_diff = 1;
++	}
+ 
+-	diff |= ret;
++	diff |= proxy_diff;
+ 
+ 	if (diff) {
+ 		free_auth_context(&client->server);
+-		free_auth_context(&client->proxy);
+ 
+ 		client->connected = 0;
++
++		/* Simple Git Desktop: a tunnel leads to one server only */
++		client->proxy_connected = 0;
+ 	}
+ 
++	/*
++	 * Simple Git Desktop: another server behind the same proxy (a redirect
++	 * from http to https) keeps the sign-in at the proxy. Its address's
++	 * credentials are offered once only, so a second 407 would end it.
++	 */
++	if (proxy_diff)
++		free_auth_context(&client->proxy);
++
+ 	return 0;
+ }
+ 
+@@ -978,6 +1016,29 @@ GIT_INLINE(void) save_early_response(
+ 	memset(response, 0, sizeof(git_http_response));
+ }
+ 
++/*
++ * Simple Git Desktop: connects to the proxy. A certificate that is refused is
++ * said to be the proxy's, so that nobody is asked to trust the server's.
++ */
++static int proxy_connect_stream(git_http_client *client)
++{
++	int error;
++
++	if ((error = server_create_stream(&client->proxy)) < 0)
++		return error;
++
++	error = server_connect_stream(&client->proxy,
++		client->opts.proxy_certificate_check_cb,
++		client->opts.proxy_certificate_check_payload);
++
++	if (error == GIT_ECERTIFICATE)
++		git_error_set(GIT_ERROR_HTTP,
++			"the certificate of the proxy %s is not valid",
++			client->proxy.url.host);
++
++	return error;
++}
++
+ static int proxy_connect(
+ 	git_http_client *client,
+ 	git_http_request *request)
+@@ -989,10 +1050,7 @@ static int proxy_connect(
+ 		git_trace(GIT_TRACE_DEBUG, "Connecting to proxy %s port %s",
+ 			  client->proxy.url.host, client->proxy.url.port);
+ 
+-		if ((error = server_create_stream(&client->proxy)) < 0 ||
+-		    (error = server_connect_stream(&client->proxy,
+-			client->opts.proxy_certificate_check_cb,
+-			client->opts.proxy_certificate_check_payload)) < 0)
++		if ((error = proxy_connect_stream(client)) < 0)
+ 			goto done;
+ 
+ 		client->proxy_connected = 1;
+@@ -1041,6 +1099,19 @@ static int server_connect(git_http_client *client)
+ 
+ 	client->current_server = SERVER;
+ 
++	/*
++	 * Simple Git Desktop: made and checked as a connection to the proxy (its
++	 * address, its certificate, its callback), then used for the request.
++	 */
++	if (use_forward_proxy(client)) {
++		if ((error = proxy_connect_stream(client)) < 0)
++			goto done;
++
++		client->server.stream = client->proxy.stream;
++		client->proxy.stream = NULL;
++		goto done;
++	}
++
+ 	if (client->proxy.stream)
+ 		error = git_tls_stream_wrap(&client->server.stream, client->proxy.stream, url->host);
+ 	else
+@@ -1104,6 +1175,12 @@ static int http_client_connect(
+ 
+ 		if ((error = proxy_connect(client, request)) < 0)
+ 			goto on_error;
++	} else {
++		/* Simple Git Desktop: no tunnel is left from an earlier request */
++		close_stream(&client->proxy);
++		reset_auth_connection(&client->proxy);
++
++		client->proxy_connected = 0;
+ 	}
+ 
+ 	git_trace(GIT_TRACE_DEBUG, "Connecting to remote %s port %s",
+@@ -1451,6 +1528,10 @@ int git_http_client_read_response(
+ 		git_vector_dispose_deep(&client->proxy.auth_challenges);
+ 	} else if(client->current_server == SERVER) {
+ 		git_vector_dispose_deep(&client->server.auth_challenges);
++
++		/* Simple Git Desktop: one answer, from the proxy or through it */
++		if (use_forward_proxy(client))
++			git_vector_dispose_deep(&client->proxy.auth_challenges);
+ 	}
+ 
+ 	client->state = READING_RESPONSE;
+```
+
+```diff
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -214,7 +214,7 @@ GIT_INLINE(int) handle_proxy_auth(
+ 	return handle_auth(
+ 		&transport->proxy,
+ 		SERVER_TYPE_PROXY,
+-		response->server_auth_schemetypes,
++		response->proxy_auth_schemetypes, /* Simple Git Desktop: upstream passed the server's */
+ 		response->proxy_auth_credtypes,
+ 		connect_opts->proxy_opts.credentials,
+ 		connect_opts->proxy_opts.payload);
+@@ -274,8 +274,11 @@ static int handle_response(
+ 			return error;
+ 
+ 		return git_http_client_skip_body(transport->http_client);
+-	} else if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED ||
+-	           response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++	} else if (response->status == GIT_HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED) {
++		/* Simple Git Desktop: told apart from the server's question */
++		git_error_set(GIT_ERROR_HTTP, "proxy authentication required again");
++		return GIT_EAUTH;
++	} else if (response->status == GIT_HTTP_STATUS_UNAUTHORIZED) {
+ 		git_error_set(GIT_ERROR_HTTP, "unexpected authentication failure");
+ 		return GIT_EAUTH;
+ 	}
+```
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -546,6 +546,12 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 			sizeof(WINHTTP_PROXY_INFO))) {
+ 			git_error_set(GIT_ERROR_OS, "failed to set proxy");
+ 			git__free(proxy_wide);
++			/*
++			 * Simple Git Desktop: `error` holds the length of the converted
++			 * address here. Upstream returned that as a success, and the
++			 * request went to the server without the proxy.
++			 */
++			error = -1;
+ 			goto on_error;
+ 		}
+ 
+@@ -555,6 +561,9 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 			goto on_error;
+ 	}
+ 
++	/* Simple Git Desktop: the steps below go to on_error without setting it */
++	error = -1;
++
+ 	/* Disable WinHTTP redirects so we can handle them manually. Why, you ask?
+ 	 * http://social.msdn.microsoft.com/Forums/windowsdesktop/en-US/b2ff8879-ab9f-4218-8f09-16d25dff87ae
+ 	 */
+@@ -643,6 +652,8 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+ 				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
+ 				git__free(custom_header_wide);
++				/* Simple Git Desktop: it holds the header's length (see the proxy above) */
++				error = -1;
+ 				goto on_error;
+ 			}
+ 
 ```
 
 ## Licence

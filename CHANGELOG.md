@@ -9,7 +9,7 @@
 - History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
 - With the built-in engine, Repository settings has "Refresh from file changes" in place of Speed up Git: on by default, turned off per repository, and disabled on network drives. When Git's own file monitor or untracked-files cache is still on in a repository (as an earlier version's Speed up Git left it), a line says so, and its Turn off removes them from the repository's configuration as `git config --unset` does.
 - Submodules can be removed with the built-in engine. Nothing is deleted before the removal is staged: if a step fails, the folder and every setting are as they were. The question now counts each changed file, those of submodules inside it too, says that ignored files are deleted as well, and the removal stops when there are more changes by then. A submodule that has its repository in its own folder, or another repository inside, is refused by name.
-
+- The built-in engine opens repositories with SHA-256 object names (`git init --object-format=sha256`) and shows their history, changes, branches and stashes. Whatever would write to one is refused by name, and nothing is changed.
 
 ### Changed
 

@@ -81,13 +81,7 @@ impl Twins {
 }
 
 fn place(checkout: &Path) -> RepositoryLocation {
-    let ask = |what: &str| PathBuf::from(run(checkout, &["rev-parse", "--path-format=absolute", what]).trim());
-    RepositoryLocation {
-        common_directory: ask("--git-common-dir"),
-        git_directory: ask("--git-dir"),
-        worktree_path: Some(ask("--show-toplevel")),
-        is_bare: false,
-    }
+    common::native([]).open(checkout).unwrap()
 }
 
 fn id(checkout: &Path, revision: &str) -> String {
@@ -366,9 +360,7 @@ fn the_status_is_gits() {
         sandbox.write(&empty, "one.txt", "one\n");
         run(&empty, &["add", "one.txt"]);
         status_of(&mut twins, &place(&empty), "no commit");
-        twins.ask("the first file", |git| {
-            git.patch(&place(&empty), &request(&place(&empty), DiffKind::Index, "one.txt"))
-        });
+        patches(&mut twins, &place(&empty), &request(&place(&empty), DiffKind::Index, "one.txt"));
         twins.finish(40);
 
         // a sparse index is refused with either format
@@ -408,13 +400,23 @@ fn branches_worktrees_stashes_and_logs_are_gits() {
             }
         }
         // (the details are read in-process by either engine: Git's own words are the twin)
+        run(&fixture.repo, &["branch", "--quiet", "--set-upstream-to=origin/main", "feature/größe"]);
+        run(&fixture.repo, &["branch", "--quiet", "--set-upstream-to=main", "side"]);
         let details = twins.ours.read_branch_details(&at, &Cancel::new()).unwrap();
-        let main = details.tracking.get("main").unwrap_or_else(|| panic!("{kind:?}: no details of main"));
-        let counts = run(&fixture.repo, &["rev-list", "--left-right", "--count", "main...origin/main"]);
-        let ours = format!("{main:?}");
-        for count in counts.split_whitespace() {
-            assert!(ours.contains(count), "{kind:?}: {ours} has not {count}");
+        let mut different = std::collections::BTreeSet::new();
+        for (branch, upstream) in [("main", "origin/main"), ("feature/größe", "origin/main"), ("side", "main")] {
+            let ours = details.tracking.get(branch).unwrap_or_else(|| panic!("{kind:?}: no details of {branch}"));
+            let range = format!("refs/heads/{branch}...{branch}@{{upstream}}");
+            let counts = run(&fixture.repo, &["rev-list", "--left-right", "--count", &range]);
+            let counts: Vec<Option<i64>> = counts.split_whitespace().map(|count| count.parse().ok()).collect();
+            different.insert(counts.clone());
+            twins.equal(
+                format!("the details of {branch}"),
+                format!("{:?}", (ours.upstream.as_str(), vec![ours.ahead, ours.behind])),
+                format!("{:?}", (upstream, counts)),
+            );
         }
+        assert_eq!(different.len(), 3, "the branches are the same distance away");
         twins.finish(35);
     }
 }
@@ -458,8 +460,9 @@ fn with_submodule(fixture: &Fixture, inner: Kind) -> SubmoduleEntry {
 #[test]
 fn submodules_and_repositories_of_another_format_are_read_as_git_does() {
     for (outer, inner) in [
-        // (a SHA-256 submodule is opened by `Git::open`, which refuses it for now)
         (Kind::FilesSha1, Kind::FilesSha1),
+        (Kind::FilesSha256, Kind::FilesSha256),
+        (Kind::FilesSha1, Kind::FilesSha256),
         (Kind::FilesSha256, Kind::FilesSha1),
     ] {
         let fixture = formats::make(outer, "reads_submodules");
@@ -484,9 +487,7 @@ fn submodules_and_repositories_of_another_format_are_read_as_git_does() {
         });
         twins.ask("the distance from it", |git| git.count_submodule_distance(&entry.directory, &other, &head, &cancel));
         if inner == outer {
-            // (not built yet, for no repository)
-            let refused = twins.ours.patch(&at, &request(&at, DiffKind::Worktree, "library")).expect_err("a pointer");
-            assert!(unsupported(&refused).is_some_and(|r| r.requirement.contains("submodule")), "{refused:#}");
+            patches(&mut twins, &at, &request(&at, DiffKind::Worktree, "library"));
             let listed = twins.ours.list_submodules(&at).expect("the submodules");
             assert_eq!(listed.len(), 1);
             assert_eq!((&listed[0].recorded, &listed[0].head), (&entry.recorded, &entry.head));
@@ -511,5 +512,395 @@ fn an_id_of_another_length_is_refused() {
             assert!(git.read_messages(&at, &[wrong.to_string()], &Cancel::new()).is_err(), "{kind:?}: {wrong}");
         }
         assert!(git.count_commits(&at, &main).is_ok(), "{kind:?}");
+    }
+}
+
+/// Git's answer in one line for each record.
+fn git_lines(directory: &Path, args: &[&str]) -> Vec<String> {
+    run(directory, args).split(['\0', '\n']).filter(|line| !line.is_empty()).map(String::from).collect()
+}
+
+/// The unstaged change of a submodule in each state of its checkout, and what the app counts as lost with it.
+#[test]
+fn what_changed_in_a_submodule_is_gits() {
+    for kind in KINDS {
+        let fixture = formats::make(kind, "reads_pointer");
+        let sandbox = &fixture.sandbox;
+        let entry = with_submodule(&fixture, kind);
+        let at = place(&fixture.repo);
+        let library = &entry.directory;
+        let nested = library.join("nested");
+        let mut twins = Twins::new(format!("{kind:?}"));
+        run(library, &["reset", "--quiet", "--hard", &entry.recorded]);
+        std::fs::remove_file(library.join("loose.txt")).unwrap();
+        let states: [(&str, &dyn Fn()); 11] = [
+            ("clean", &|| ()),
+            ("an ignored file", &|| {
+                std::fs::write(library.join(".git").join("info").join("exclude"), "*.log\n").unwrap();
+                sandbox.write(library, "a.log", "ignored\n");
+            }),
+            ("an untracked file", &|| drop(sandbox.write(library, "loose/one.txt", "1\n"))),
+            ("a changed file", &|| drop(sandbox.write(library, "library.txt", "changed\n"))),
+            ("a staged file", &|| drop(run(library, &["add", "library.txt"]))),
+            ("another commit", &|| drop(run(library, &["commit", "--quiet", "-m", "another"]))),
+            ("another commit and a deleted file", &|| std::fs::remove_file(library.join("library.txt")).unwrap()),
+            ("a submodule in it", &|| {
+                run(library, &["checkout", "--quiet", "--", "library.txt"]);
+                formats::init(kind, &nested, &[]);
+                sandbox.write(&nested, "n.txt", "n\n");
+                let commit = sandbox.commit(&nested, "n");
+                run(library, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},nested")]);
+                sandbox.write(library, ".gitmodules", "[submodule \"nested\"]\n\tpath = nested\n\turl = ./nested\n");
+                run(library, &["add", ".gitmodules"]);
+                run(library, &["commit", "--quiet", "-m", "nested"]);
+            }),
+            ("an untracked file two levels down", &|| drop(sandbox.write(&nested, "loose.txt", "1\n"))),
+            ("a changed file two levels down", &|| drop(sandbox.write(&nested, "n.txt", "changed\n"))),
+            ("no folder", &|| std::fs::rename(library, sandbox.path(&["away"])).unwrap()),
+        ];
+        for (state, change) in states {
+            change();
+            let pointer = request(&at, DiffKind::Worktree, "library");
+            patches(&mut twins, &at, &pointer);
+            if !library.exists() {
+                continue;
+            }
+            let checkout = entry.checkout().unwrap();
+            twins.ask(format!("{state}: any change"), |git| git.has_changes_inside(&checkout, &Cancel::new()));
+            twins.ask(format!("{state}: changes"), |git| git.count_changes_inside(&checkout, 50, &Cancel::new()));
+            let listed = |folder: &Path| {
+                let mut lines =
+                    git_lines(folder, &["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"]);
+                lines.retain(|line| folder != library || !line.ends_with(" nested"));
+                lines.len()
+            };
+            let lost = listed(library) + if nested.exists() { listed(&nested) } else { 0 };
+            twins.equal(
+                format!("{state}: lost with the submodule"),
+                format!("{:?}", twins.ours.count_lost_with_submodule(&at, "library").map_err(|e| e.to_string())),
+                format!("{:?}", Ok::<usize, String>(lost)),
+            );
+        }
+        // an empty folder in its place is no change
+        std::fs::create_dir(library).unwrap();
+        patches(&mut twins, &at, &request(&at, DiffKind::Worktree, "library"));
+        // a file there is another kind of change, refused by name
+        std::fs::remove_dir(library).unwrap();
+        std::fs::write(library, "a file\n").unwrap();
+        let refused = twins.ours.patch(&at, &request(&at, DiffKind::Worktree, "library")).expect_err("a file");
+        assert!(unsupported(&refused).is_some_and(|r| r.requirement.contains("submodule")), "{refused:#}");
+        twins.finish(70);
+    }
+}
+
+/// The lists of submodules come from files: Git's index, configuration and `rev-parse` are the twins.
+#[test]
+fn the_lists_of_submodules_are_gits() {
+    for kind in KINDS {
+        let fixture = formats::make(kind, "reads_modules");
+        let entry = with_submodule(&fixture, kind);
+        let (repo, sandbox) = (&fixture.repo, &fixture.sandbox);
+        let at = place(repo);
+        // one that is not checked out, with a branch, and a name that is not its path
+        run(repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{},libs/größe", entry.recorded)]);
+        let more = "[submodule \"other\"]\n\tpath = libs/größe\n\turl = ../other.git\n\tbranch = main\n";
+        let text = std::fs::read_to_string(repo.join(".gitmodules")).unwrap();
+        sandbox.write(repo, ".gitmodules", &format!("{text}{more}"));
+        let mut twins = Twins::new(format!("{kind:?}"));
+        let links = || -> Vec<(String, String)> {
+            let mut links: Vec<_> = git_lines(repo, &["ls-files", "--stage", "-z"])
+                .iter()
+                .filter_map(|line| line.strip_prefix("160000 "))
+                .map(|line| {
+                    (line[line.find('\t').unwrap() + 1..].to_string(), line[..line.find(' ').unwrap()].to_string())
+                })
+                .collect();
+            links.sort();
+            links
+        };
+        for state in ["on a branch", "detached"] {
+            if state == "detached" {
+                run(&entry.directory, &["checkout", "--quiet", "--detach", "HEAD~1"]);
+            }
+            let theirs: Vec<_> = links()
+                .into_iter()
+                .map(|(path, recorded)| {
+                    let inside = repo.join(&path);
+                    let there = inside.join(".git").exists();
+                    let head = there.then(|| id(&inside, "HEAD"));
+                    let branch = there.then(|| run(&inside, &["branch", "--show-current"]).trim().to_string());
+                    (path, recorded, head, branch.filter(|branch| !branch.is_empty()))
+                })
+                .collect();
+            assert_eq!(theirs.len(), 2);
+            for (what, listed) in [
+                ("of the checkout", twins.ours.list_submodules(&at)),
+                ("of the folder", twins.ours.list_submodules_of(repo)),
+            ] {
+                let ours: Vec<_> =
+                    listed.unwrap().into_iter().map(|one| (one.path, one.recorded, one.head, one.branch)).collect();
+                twins.equal(format!("{state}: submodules {what}"), format!("{ours:#?}"), format!("{theirs:#?}"));
+            }
+            let ours: Vec<_> = twins.ours.list_submodule_checkouts(&at).unwrap().into_iter().collect();
+            let ours: Vec<_> = ours.into_iter().map(|one| (one.path, one.git_directory)).collect();
+            let theirs: Vec<_> = theirs
+                .iter()
+                .filter(|one| one.2.is_some())
+                .map(|one| (one.0.clone(), place(&repo.join(&one.0)).git_directory))
+                .collect();
+            twins.equal(format!("{state}: checked out"), format!("{ours:#?}"), format!("{theirs:#?}"));
+        }
+        let mut declared = Vec::new();
+        for one in twins.ours.read_submodule_declarations(&at, &Cancel::new()).unwrap() {
+            for (key, value) in [("path", Some(one.path)), ("url", one.url), ("branch", one.branch)] {
+                declared.extend(value.map(|value| format!("submodule.{}.{key}={value}", one.name)));
+            }
+        }
+        let theirs = git_lines(repo, &["config", "--file", ".gitmodules", "--list"]);
+        twins.equal("declarations", format!("{:#?}", sorted(declared)), format!("{:#?}", sorted(theirs)));
+        for folder in [&entry.directory, repo, &fixture.side] {
+            // (Git names a superproject for any repository its index has a gitlink of)
+            let theirs = run(folder, &["rev-parse", "--show-superproject-working-tree"]).trim().to_string();
+            let ours = twins.ours.find_superproject(folder).map(|link| (link.worktree, link.path));
+            let theirs = (!theirs.is_empty()).then(|| (PathBuf::from(theirs), "library".to_string()));
+            twins.equal(
+                format!("the superproject of {}", folder.display()),
+                format!("{ours:?}"),
+                format!("{theirs:?}"),
+            );
+        }
+        twins.finish(10);
+    }
+}
+
+/// A wrong "yes" would hide what changed in a submodule. Git lists the rules that decide.
+#[test]
+fn the_content_of_submodules_is_left_out_only_without_a_rule() {
+    for kind in KINDS {
+        for (place_of_rule, rule) in [
+            ("none", ""),
+            ("config", "[diff]\n\tignoreSubmodules = dirty\n"),
+            ("config", "[submodule \"library\"]\n\tignore = all\n"),
+            ("config.worktree", "[submodule \"library\"]\n\tignore = none\n"),
+            (".gitmodules", "\tignore = untracked\n"),
+            ("an include", "[Diff]\n\tIGNORESUBMODULES = all\n"),
+        ] {
+            let fixture = formats::make(kind, "reads_rules");
+            with_submodule(&fixture, kind);
+            let repo = &fixture.repo;
+            let at = place(repo);
+            let append = |file: PathBuf, more: &str| {
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                std::fs::write(&file, format!("{text}{more}")).unwrap();
+            };
+            match place_of_rule {
+                "none" => {}
+                "config" => append(at.common_directory.join("config"), rule),
+                "config.worktree" => {
+                    run(repo, &["config", "extensions.worktreeConfig", "true"]);
+                    append(at.git_directory.join("config.worktree"), rule);
+                }
+                ".gitmodules" => append(repo.join(".gitmodules"), rule),
+                _ => {
+                    append(at.common_directory.join("more.cfg"), rule);
+                    append(at.common_directory.join("config"), "[include]\n\tpath = more.cfg\n");
+                }
+            }
+            let has_rule = |line: &String| {
+                let line = line.to_lowercase();
+                line.starts_with("diff.ignoresubmodules=")
+                    || line.starts_with("submodule.") && line.contains(".ignore=")
+            };
+            let rules = git_lines(repo, &["config", "--includes", "--list"]).iter().any(has_rule)
+                || git_lines(repo, &["config", "--file", ".gitmodules", "--list"]).iter().any(has_rule);
+            assert_eq!(rules, !rule.is_empty(), "{place_of_rule}: Git does not see the rule");
+            let ours = common::native([]).can_leave_submodule_content(&at);
+            assert_eq!(ours, !rules, "{kind:?}, {place_of_rule}: {rule}");
+        }
+    }
+}
+
+#[test]
+fn ignored_paths_filters_remotes_and_the_identity_are_gits() {
+    for kind in KINDS {
+        let fixture = formats::make(kind, "reads_settings");
+        let (repo, sandbox) = (&fixture.repo, &fixture.sandbox);
+        let at = place(repo);
+        let mut twins = Twins::new(format!("{kind:?}"));
+        sandbox.write(repo, ".gitignore", "*.log\n!keep.log\nout/\n/src/*.tmp\n");
+        std::fs::write(at.common_directory.join("info").join("exclude"), "größe*\n").unwrap();
+        sandbox.write(repo, "src/tracked.log", "tracked\n");
+        run(repo, &["add", "--force", "src/tracked.log"]);
+        let paths = [
+            "a.log",
+            "src/a.log",
+            "keep.log",
+            "src/tracked.log",
+            "src/code.txt",
+            "out/",
+            "out/deep/keep.log",
+            "src/x.tmp",
+            "x.tmp",
+            "größe.bin",
+            "docs/größe.txt",
+            "new file ü.txt",
+        ];
+        let ignored = run_input(repo, &paths.join("\0"), &["check-ignore", "-z", "--stdin"]);
+        let ignored: Vec<&str> = ignored.split('\0').collect();
+        let theirs: Vec<_> = paths
+            .iter()
+            .map(|path| if ignored.contains(path) { IgnoreAnswer::Ignored } else { IgnoreAnswer::NotIgnored })
+            .collect();
+        assert!(theirs.contains(&IgnoreAnswer::Ignored) && theirs.contains(&IgnoreAnswer::NotIgnored));
+        for (path, (ours, theirs)) in paths.iter().zip(twins.ours.paths_ignored(&at, &paths).iter().zip(&theirs)) {
+            twins.equal(format!("ignored: {path}"), format!("{ours:?}"), format!("{theirs:?}"));
+        }
+
+        let rules = "*.big filter=big\n*.doc diff=doc\n*.plain diff=plain\nsrc/*.txt -diff\n";
+        sandbox.write(repo, ".gitattributes", rules);
+        run(repo, &["config", "filter.big.clean", "cat"]);
+        run(repo, &["config", "diff.doc.textconv", "cat"]);
+        for path in ["a.big", "a.doc", "a.plain", "src/code.txt", "notes.txt"] {
+            sandbox.write(repo, path, "text\n");
+            twins.ask(format!("lines of {path}"), |git| git.line_staging_blocker(&at, path));
+        }
+        assert!(twins.ours.line_staging_blocker(&at, "a.big").unwrap().is_some(), "the filter is not seen");
+
+        for step in 0..3 {
+            if step == 1 {
+                run(repo, &["remote", "set-url", "origin", "https://example.invalid/team/orchard.git"]);
+                run(repo, &["remote", "add", "größe", "ssh://git@example.invalid/other.git"]);
+            } else if step == 2 {
+                run(repo, &["config", "branch.side.remote", "größe"]);
+                run(repo, &["config", "branch.side.merge", "refs/heads/side"]);
+                run(repo, &["config", "user.name", "Größe"]);
+                run(repo, &["config", "user.email", "g@example.invalid"]);
+            }
+            twins.ask(format!("remotes {step}"), |git| git.list_remotes(&at));
+            twins.ask(format!("identity {step}"), |git| git.identity(&at));
+            for branch in [None, Some("main"), Some("side"), Some("no-such-branch")] {
+                twins.ask(format!("page of {branch:?} {step}"), |git| git.get_remote_page(&at, branch));
+            }
+        }
+        twins.finish(35);
+    }
+}
+
+/// A checkout whose status is refused still opens with what Git says about HEAD, the branch and its upstream.
+#[test]
+fn a_refused_status_and_the_other_ways_to_ask_are_gits() {
+    for kind in KINDS {
+        let fixture = formats::make(kind, "reads_refused");
+        let repo = &fixture.repo;
+        let at = place(repo);
+        let mut twins = Twins::new(format!("{kind:?}"));
+        let stamp = twins.ours.read_repository_stamp(&at);
+        let found = twins.ours.try_read_inventory(&at, &stamp).expect("the inventory");
+        let theirs = twins.theirs.read_inventory(&at, None).unwrap();
+        twins.equal(
+            "the inventory in-process",
+            format!("{:#?}", (found.branches, found.worktrees, found.remotes)),
+            format!("{:#?}", (theirs.branches, theirs.worktrees, theirs.remotes)),
+        );
+        // two reads that only a Git program answers: refused, with either format
+        assert!(twins.ours.status_recursive(&at).is_err());
+        let mut text = Vec::new();
+        assert!(twins.ours.export_diff(&request(&at, DiffKind::Index, "notes.txt"), &mut text, None).is_err());
+        assert!(text.is_empty());
+
+        run(repo, &["branch", "--quiet", "--set-upstream-to=origin/main", "side"]);
+        for checkout in [&fixture.side, &fixture.stopped] {
+            run(checkout, &["sparse-checkout", "set", "--cone", "--sparse-index", "src"]);
+            let at = place(checkout);
+            if twins.ours.status(&at).is_ok() {
+                continue; // (an index with conflicts stays whole)
+            }
+            let theirs = twins.theirs.status(&at).unwrap();
+            let theirs = (theirs.head, theirs.branch, theirs.upstream, theirs.ahead, theirs.behind, theirs.operation);
+            let journal = WatchJournal { since: 0, now: 1, paths: Some(vec!["side.txt".to_string()]) };
+            for ours in [twins.ours.status_or_refusal(&at), twins.ours.status_since_or_refusal(&at, &journal)] {
+                let ours = ours.unwrap();
+                assert!(ours.refused.is_some_and(|why| why.contains("sparse index")) && ours.changes.is_empty());
+                let ours = (ours.head, ours.branch, ours.upstream, ours.ahead, ours.behind, ours.operation);
+                twins.equal(checkout.display().to_string(), format!("{ours:?}"), format!("{theirs:?}"));
+            }
+        }
+
+        let origin = fixture.sandbox.path(&["origin.git"]);
+        formats::init(kind, &origin, &["--bare"]);
+        run(repo, &["remote", "set-url", "origin", origin.to_str().unwrap()]);
+        run(repo, &["push", "--quiet", "origin", "+main~1:refs/heads/main"]);
+        for (branch, commit) in [("main", "main"), ("side", "side")] {
+            let commit = id(repo, commit);
+            twins.ask(format!("a rewrite of {branch}"), |git| {
+                // (one is allowed, the other is too far from its upstream)
+                Ok(git.prepare_remote_rewrite(&at, branch, &commit, &Cancel::new()).map_err(|error| error.to_string()))
+            });
+        }
+        twins.finish(5);
+    }
+}
+
+/// Every Git command that changes something moves the stamp, and one that only reads does not.
+#[test]
+fn the_stamps_follow_gits_changes() {
+    const COMMANDS: &[(&[&str], bool, bool)] = &[
+        (&["status"], false, false),
+        (&["log", "--oneline", "-3"], false, false),
+        (&["add", "src/code.txt"], true, false),
+        (&["status"], false, false),
+        (&["commit", "--quiet", "-m", "one"], true, false),
+        (&["commit", "--quiet", "--amend", "-m", "two"], true, false),
+        (&["branch", "new"], true, false),
+        (&["branch", "-m", "new", "newer"], true, false),
+        (&["tag", "a-tag"], true, false),
+        (&["pack-refs", "--all"], true, true), // (the packed file may hold the stash)
+        (&["branch", "-D", "newer"], true, true),
+        (&["stash", "push", "--quiet", "-m", "third"], true, true),
+        (&["stash", "list"], false, false),
+        (&["stash", "drop", "--quiet", "stash@{1}"], true, true),
+        (&["stash", "pop", "--quiet"], true, true),
+        (&["reset", "--quiet", "--hard"], true, false),
+        (&["switch", "--quiet", "--detach"], true, false),
+        (&["switch", "--quiet", "main"], true, false),
+        (&["reset", "--quiet", "--soft", "HEAD~1"], true, false),
+        (&["remote", "add", "more", "../more.git"], true, false),
+        (&["config", "user.name", "Another"], true, false),
+        (&["worktree", "add", "--quiet", "--detach", "../fifth"], true, false),
+        (&["worktree", "remove", "../fifth"], true, false),
+        (&["diff", "--stat"], false, false),
+    ];
+    for kind in KINDS {
+        let fixture = formats::make(kind, "reads_stamps");
+        let at = place(&fixture.repo);
+        let git = common::native([]);
+        // (the first status writes what it learned into the index)
+        run(&fixture.repo, &["status"]);
+        let mut wrong = Vec::new();
+        for (args, moves, moves_stashes) in COMMANDS {
+            let before = (git.read_repository_stamp(&at), git.read_stash_stamp(&at));
+            std::thread::sleep(std::time::Duration::from_millis(12)); // the clock of the file system
+            run(&fixture.repo, args);
+            let after = (git.read_repository_stamp(&at), git.read_stash_stamp(&at));
+            if (before.0 != after.0) != *moves {
+                wrong.push(format!("{args:?}: the repository's stamp, {:?}", after.0.compare_to(Some(&before.0))));
+            }
+            if (before.1 != after.1) != *moves_stashes {
+                wrong.push(format!("{args:?}: the stamp of the stashes"));
+            }
+        }
+        assert!(wrong.is_empty(), "{kind:?}:\n{}", wrong.join("\n"));
+    }
+}
+
+/// SHA-256 names with references in a reftable stay refused, by the reftable's name.
+#[test]
+fn a_reftable_repository_is_refused_with_either_format() {
+    for kind in [Kind::ReftableSha1, Kind::ReftableSha256] {
+        let sandbox = common::Sandbox::new("reads_reftable");
+        let repo = sandbox.path(&["repo"]);
+        formats::init(kind, &repo, &[]);
+        let refused = common::native([]).open(&repo).expect_err("a reftable");
+        assert!(unsupported(&refused).is_some_and(|r| r.requirement.contains("reftable")), "{refused:#}");
     }
 }

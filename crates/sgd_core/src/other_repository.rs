@@ -27,7 +27,7 @@ impl UnreadFormat {
     /// The end of a sentence that starts with the repository's name.
     pub(crate) fn reason(self) -> &'static str {
         match self {
-            UnreadFormat::Sha256 => "uses SHA-256 object names, which the built-in engine does not read yet",
+            UnreadFormat::Sha256 => "uses SHA-256 object names, which the built-in engine does not write yet",
             UnreadFormat::References => {
                 "does not keep its references as files but in a reftable (extensions.refStorage), which the built-in \
                  engine does not read yet"
@@ -73,9 +73,11 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
     }
 }
 
-/// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all).
+/// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all). SHA-256 object names
+/// are read; which writes run with them is for `write_guard` to say.
 pub(crate) fn unread_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
-    special_format(repository)
+    Format::of(repository)?; // a kind that is not known is an error
+    references_not_in_files(repository)
 }
 
 /// What is not SHA-1 with references in files. Git takes the two extensions from the repository's own `config` only.
@@ -83,6 +85,10 @@ fn special_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2:
     if Format::of(repository)? != Format::Sha1 {
         return Ok(Some(UnreadFormat::Sha256));
     }
+    references_not_in_files(repository)
+}
+
+fn references_not_in_files(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
     let storage = repository
         .config()?
         .open_level(git2::ConfigLevel::Local)

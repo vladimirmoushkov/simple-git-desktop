@@ -2,8 +2,7 @@
 //!
 //! 1. Every public method of `Git` is in one of the lists below, so a new one has to be put into one.
 //! 2. Every write is called in a SHA-256 repository, with arguments that work in the same SHA-1 repository, and is
-//!    refused by name with nothing changed. `Git::open` refuses such a repository too, so the location is made by hand:
-//!    the guard is there without that refusal.
+//!    refused by name with nothing changed.
 //! 3. Every read is called in both and changes nothing, so a write among the reads is found.
 
 mod common;
@@ -86,13 +85,7 @@ fn slashed(path: &Path) -> String {
 }
 
 fn location(checkout: &Path) -> RepositoryLocation {
-    let ask = |what: &str| PathBuf::from(run(checkout, &["rev-parse", "--path-format=absolute", what]).trim());
-    RepositoryLocation {
-        common_directory: ask("--git-common-dir"),
-        git_directory: ask("--git-dir"),
-        worktree_path: Some(ask("--show-toplevel")),
-        is_bare: false,
-    }
+    common::native([]).open(checkout).unwrap()
 }
 
 impl Scene {
@@ -714,16 +707,6 @@ fn no_read_changes_a_repository() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // what was not read was not tried either: only what the engine has for no repository may fail
-    let opens = [
-        "open",
-        "get_remote",
-        "count_changes_inside",
-        "count_lost_with_submodule",
-        "has_changes_inside",
-        "compare_submodule_commits",
-        "count_submodule_distance",
-    ];
-    errors[0].retain(|name| !opens.contains(&name.as_str())); // `Git::open` refuses SHA-256 for now
     assert_eq!(errors[0], errors[1], "reads that fail with SHA-256 (left) and with SHA-1 (right)");
 }
 
@@ -773,4 +756,91 @@ fn a_blocked_write_is_one_the_guard_refuses() {
         assert_eq!(stage().is_err(), blocked.is_some());
         assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::Stage), blocked);
     }
+}
+
+const TEMPORARY_BRANCH: &str = "refs/heads/sgd-renaming-4294967294-1";
+
+/// What writes that died leave in the Git folders of `repo` and `side`: a private index, the owner files of a switch,
+/// a branch under the temporary name of a rename and, with `locks`, lock files. All of it is hours old.
+fn leftovers(scene: &Scene, locks: bool) -> Vec<PathBuf> {
+    let tip = scene.id("gone");
+    let message = "Branch: renamed refs/heads/before to refs/heads/after";
+    run(&scene.fixture.repo, &["update-ref", "--create-reflog", "-m", message, TEMPORARY_BRANCH, &tip]);
+    let mut names = vec!["index.sgd-4294967294-1", "sgd-switch-owner", "sgd-switch-owner.4294967294.stale"];
+    if locks {
+        names.extend(["index.lock", "HEAD.lock", "config.lock"]);
+    }
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
+    let mut made = Vec::new();
+    for folder in [&scene.repo.git_directory, &scene.side.git_directory] {
+        for name in &names {
+            let path = folder.join(name);
+            std::fs::write(&path, "left behind\n").unwrap();
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(old).unwrap();
+            made.push(path);
+        }
+    }
+    made
+}
+
+/// Nothing is put in order in a repository that is not written: opening, reading and the refused writes leave the files
+/// of a dead write where they are. A write in a SHA-1 repository does remove them, so they are the real thing.
+#[test]
+fn what_a_dead_write_left_stays_in_a_sha256_repository() {
+    let mut wrong = Vec::new();
+    for locks in [false, true] {
+        let scene = Scene::new(Kind::FilesSha256, "leftovers");
+        absolute_remote(&scene);
+        leftovers(&scene, locks);
+        let taken = formats::snapshot(&scene.fixture.sandbox.root);
+        let git = common::native([]);
+        for place in [&scene.fixture.repo, &scene.fixture.side, &scene.fixture.stopped] {
+            git.open(place).unwrap();
+        }
+        assert!(
+            sgd_core::native_write::interrupted_rename(&scene.repo).unwrap().is_some(),
+            "the rename is not recognised"
+        );
+        for Row { name, call, .. } in reads() {
+            let _ = call(&git, &scene);
+            let changed = differences(&scene, &taken);
+            if !changed.is_empty() {
+                wrong.push(format!("{name}, locks {locks}: changed {changed:?}"));
+            }
+        }
+        // these need nothing but the scene
+        let ready = [
+            "stage",
+            "unstage",
+            "commit",
+            "switch",
+            "create_branch",
+            "delete_branch",
+            "merge_branch",
+            "stash",
+            "fetch",
+        ];
+        let rows: Vec<Row> = writes().into_iter().filter(|row| ready.contains(&row.name)).collect();
+        assert_eq!(rows.len(), ready.len());
+        for Row { name, call, .. } in rows {
+            let error = call(&git, &scene).expect_err(name);
+            if !unsupported(&error).is_some_and(|refusal| refusal.requirement.contains("SHA-256")) {
+                wrong.push(format!("{name}, locks {locks}: refused for another reason: {error:#}"));
+            }
+            let changed = differences(&scene, &taken);
+            if !changed.is_empty() {
+                wrong.push(format!("{name}, locks {locks}: changed {changed:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let scene = Scene::new(Kind::FilesSha1, "leftovers");
+    let made = leftovers(&scene, false);
+    let git = common::native([]);
+    git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]).unwrap();
+    git.switch(&scene.side, "feature/größe", None, &Cancel::new()).unwrap();
+    let side = made.iter().filter(|path| path.starts_with(&scene.side.git_directory));
+    let kept: Vec<_> = side.chain(&made[..1]).filter(|path| path.exists()).collect();
+    assert!(kept.is_empty(), "a write with SHA-1 did not remove {kept:?}");
 }

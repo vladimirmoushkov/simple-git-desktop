@@ -146,6 +146,7 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Clippy
+        id: clippy
         run: cargo clippy --workspace --all-targets --locked --profile dev-opt -- -D warnings
 
       - name: Tests
@@ -154,16 +155,23 @@ jobs:
       # The built-in network engine against the fixture servers (HTTP with Basic, NTLM and Negotiate challenges, redirects,
       # HTTPS with a private certificate authority, SSH servers and a test SSH agent, proxies; Python, OpenSSL and
       # ssh-keygen start them on this machine only). One test at a time: the servers use ports and the files of one
-      # folder. The three test files (native_transport, native_g2, native_recheck) are `#![cfg(windows)]`: WinHTTP, the
-      # Windows job object that counts launches and the agent's named pipe. On Linux and macOS this step builds them
-      # empty and runs no test, so it installs nothing there. Needs `python` (paramiko, from the pinned list below),
+      # folder. The test files run on Windows and Linux; on macOS this step builds them empty, so it installs nothing
+      # there. Needs `python` (paramiko, from the pinned list below),
       # `openssl` (Git for Windows' copy, added at the end of PATH) and `ssh-keygen` (the runner's OpenSSH).
+      # (this and the next two steps also run after a failed test: one run then tells everything)
       - name: Python packages for the fixture servers
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.clippy.outcome == 'success' && runner.os != 'macOS' }}
         run: |
-          python -m pip install --only-binary :all: --require-hashes -r tools/ci/transport-tests-requirements.txt
+          python=python
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python3 -m venv "$RUNNER_TEMP/fixtures"
+            python="$RUNNER_TEMP/fixtures/bin/python"
+            echo "SGD_TEST_PYTHON=$python" >> "$GITHUB_ENV"
+          fi
+          "$python" -m pip install --only-binary :all: --require-hashes -r tools/ci/transport-tests-requirements.txt
 
       - name: Network tests with the fixture servers
+        if: ${{ !cancelled() && steps.clippy.outcome == 'success' }}
         env:
           SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS: "1"
         run: |
@@ -182,6 +190,7 @@ jobs:
       # repeat them (`--area all` took 34 minutes on a loaded machine, 5 areas of it Git-heavy); the packages'
       # smoke tests run `--selfcheck --area all` on the packaged executable of each system.
       - name: Self-check
+        if: ${{ !cancelled() && steps.clippy.outcome == 'success' }}
         run: cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area shell
 
       - name: .NET for the private desktop test driver

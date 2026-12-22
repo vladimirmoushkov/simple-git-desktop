@@ -177,7 +177,11 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
             "the reference-transaction hook is active, and Git would announce this update to it",
         ));
     }
-    let ids = git.format_for(location)?;
+    drop_line(common, git.format_for(location)?, index, id)
+}
+
+/// The files of [`drop_entry`], after its checks.
+fn drop_line(common: &Path, ids: Format, index: usize, id: &str) -> Result<bool> {
     let reference = common.join("refs").join("stash");
     let log = common.join("logs").join("refs").join("stash");
     let mut ref_lock = Held::take(&reference, "refs/stash")?;
@@ -263,11 +267,6 @@ mod tests {
     fn the_list_keeps_the_ids_of_its_repository() {
         for ids in [Format::Sha1, Format::Sha256] {
             let folder = Folder::new(&format!("stash-list-{ids:?}"));
-            let config = match ids {
-                Format::Sha1 => "[core]\n\trepositoryformatversion = 0\n",
-                Format::Sha256 => "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n",
-            };
-            std::fs::write(folder.path().join("config"), config).unwrap();
             let made: Vec<git2::Oid> = (1..=3u8).map(|byte| ids.id_of(&vec![byte; ids.raw_len()]).unwrap()).collect();
             let who = "A U Thor <a@example.com> 1700000000 +0000";
             for (at, id) in made.iter().enumerate() {
@@ -280,19 +279,12 @@ mod tests {
             let all = [line(zero, made[0], 0), line(&first, made[1], 1), line(&made[1].to_string(), made[2], 2)];
             assert_eq!(std::fs::read_to_string(&log).unwrap(), all.concat());
 
-            let location = RepositoryLocation {
-                common_directory: folder.path().to_path_buf(),
-                git_directory: folder.path().to_path_buf(),
-                worktree_path: None,
-                is_bare: true,
-            };
-            let git = Git::native([]);
-            assert!(!drop_entry(&git, &location, 1, &first).unwrap(), "another stash is there");
-            assert!(drop_entry(&git, &location, 1, &made[1].to_string()).unwrap());
+            assert!(!drop_line(folder.path(), ids, 1, &first).unwrap(), "another stash is there");
+            assert!(drop_line(folder.path(), ids, 1, &made[1].to_string()).unwrap());
             let kept = [line(zero, made[0], 0), line(&first, made[2], 2)];
             assert_eq!(std::fs::read_to_string(&log).unwrap(), kept.concat());
             assert_eq!(std::fs::read_to_string(&reference).unwrap(), format!("{}\n", made[2]));
-            assert!(drop_entry(&git, &location, 1, &first).unwrap());
+            assert!(drop_line(folder.path(), ids, 1, &first).unwrap());
             assert_eq!(std::fs::read_to_string(&log).unwrap(), line(zero, made[2], 2));
         }
     }

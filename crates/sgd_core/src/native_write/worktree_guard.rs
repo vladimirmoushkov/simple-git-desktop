@@ -720,8 +720,7 @@ fn content_id(
     let full = workdir.join(path);
     if entry.mode == SYMLINK {
         let bytes = match std::fs::read_link(&full) {
-            // a link made on Windows may be written with `\`: the repository always has `/`
-            Ok(target) if symlinks => target.to_string_lossy().replace('\\', "/").into_bytes(),
+            Ok(target) if symlinks => link_bytes(&target),
             _ => std::fs::read(&full).map_err(|e| super::path_removal::reason(&e))?,
         };
         return Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());
@@ -753,6 +752,19 @@ fn content_id(
     Oid::hash_object(git2::ObjectType::Blob, &converted).map_err(|e| e.message().to_string())
 }
 
+/// The bytes the repository has for a link to `target`. A link made on Windows may be written with `\`, where the
+/// repository always has `/`; elsewhere the bytes are the target's own, `\` and bytes that are not text among them.
+fn link_bytes(target: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        target.to_string_lossy().replace('\\', "/").into_bytes()
+    }
+}
+
 /// What `content_id` answers for a file whose reading is denied.
 const READ_DENIED: &str = "reading is denied";
 
@@ -774,7 +786,7 @@ fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode:
         && symlinks
         && let Ok(target) = std::fs::read_link(&full)
     {
-        return target.to_string_lossy().replace('\\', "/").as_bytes() == expected;
+        return link_bytes(&target) == expected;
     }
     // compared as it is read: a large file is never held whole
     use std::io::Read;

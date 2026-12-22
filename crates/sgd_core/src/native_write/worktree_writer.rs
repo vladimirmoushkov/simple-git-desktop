@@ -1703,12 +1703,17 @@ fn make_link(target_text: &[u8], temporary: &Path, symlinks: bool, root: &Path) 
     #[cfg(not(windows))]
     let _ = root;
     if symlinks {
-        let text = std::str::from_utf8(target_text)
-            .map_err(|_| std::io::Error::other("the link's target is not text".to_string()))?;
+        // the target's bytes as they are, up to a NUL: Git gives them to the system the same way
         #[cfg(unix)]
-        std::os::unix::fs::symlink(text, temporary)?;
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let end = target_text.iter().position(|byte| *byte == 0).unwrap_or(target_text.len());
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target_text[..end]), temporary)?;
+        }
         #[cfg(windows)]
         {
+            let text = std::str::from_utf8(target_text)
+                .map_err(|_| std::io::Error::other("the link's target is not text".to_string()))?;
             // Windows resolves a link's target only with backslashes in it; Git writes it that way too
             let absolute = drive_relative_to_checkout(text, root);
             let text = absolute.as_deref().unwrap_or(text);

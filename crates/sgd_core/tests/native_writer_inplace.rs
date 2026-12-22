@@ -133,3 +133,45 @@ fn an_exclusive_create_does_not_go_through_a_dangling_link() {
     assert!(target.is_file(), "the control shows that following the link is noticed");
     evidence("dangling link", "symbolic links tried, the control followed one");
 }
+
+/// A link's target is bytes, not text: one that is not UTF-8, and one with a `\` (a letter like any other here), are made
+/// as Git makes them, and a link that was made again with the same target is still the branch's.
+#[cfg(unix)]
+#[test]
+fn links_to_names_that_are_not_text_or_hold_a_backslash_are_gits() {
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new("inplace_links");
+    let targets: [&[u8]; 2] = [b"caf\xe9", b"a\\b"];
+    let make = |dir: &std::path::Path| {
+        for (number, target) in targets.iter().enumerate() {
+            let link = dir.join(format!("link{number}"));
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), link).unwrap();
+        }
+    };
+    let state = |dir: &std::path::Path| {
+        let links: Vec<_> = (0..targets.len()).map(|n| std::fs::read_link(dir.join(format!("link{n}"))).ok()).collect();
+        let status = git_ok(dir, &["status", "--porcelain"]);
+        (links, git_ok(dir, &["symbolic-ref", "HEAD"]), git_ok(dir, &["ls-files", "-s"]), status)
+    };
+    let (theirs, ours) = (repository(&sb, "git"), repository(&sb, "ours"));
+    for dir in [&theirs, &ours] {
+        git_ok(dir, &["switch", "-q", "-c", "links"]);
+        make(dir);
+        git_ok(dir, &["add", "."]);
+        git_dated_ok(dir, T0 + 120, &["commit", "-q", "-m", "links"]);
+        git_ok(dir, &["switch", "-q", "main"]);
+    }
+    for (branch, there) in [("links", true), ("main", false)] {
+        git_ok(&theirs, &["switch", "-q", branch]);
+        let notices = switch_branch_with_notices(&native(), &location(&ours), branch, &Cancel::new()).expect(branch);
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(state(&ours), state(&theirs), "{branch} (right: Git's)");
+        assert_eq!(state(&ours).0.iter().all(Option::is_some), there);
+        if there {
+            // the same links, made again: their stat data no longer vouches for them, so the target is compared
+            make(&theirs);
+            make(&ours);
+        }
+    }
+}

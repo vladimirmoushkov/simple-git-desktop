@@ -46,6 +46,7 @@ use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
 use crate::native_patch::attributes::{IndexBlob, IndexBlobs, ReadOrder};
 use crate::native_patch::convert::{Converter, Plan};
+use crate::object_id::Format;
 use crate::process::{Decline, git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, IndexEntry, Oid, Repository};
@@ -723,13 +724,14 @@ pub(super) fn content_id(
     plan: Plan,
     symlinks: bool,
 ) -> Result<Oid, String> {
+    let ids = Format::of_id(entry.id);
     let full = workdir.join(path);
     if entry.mode == SYMLINK {
         let bytes = match std::fs::read_link(&full) {
             Ok(target) if symlinks => link_bytes(&target),
             _ => std::fs::read(&full).map_err(|e| super::path_removal::reason(&e))?,
         };
-        return Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());
+        return ids.hash(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());
     }
     // A file whose reading is denied cannot be proved to hold what the index says: like Git, which then takes it as
     // changed, this is told apart from other failures (the caller words it as local changes).
@@ -740,7 +742,7 @@ pub(super) fn content_id(
     }
     // A file that nothing converts is hashed as it is read, in pieces: no memory for it, whatever its size.
     if plan.crlf == crate::native_patch::convert::Crlf::Binary && !plan.ident {
-        return Oid::hash_file(git2::ObjectType::Blob, &full).map_err(|e| e.message().to_string());
+        return ids.hash_file(git2::ObjectType::Blob, &full).map_err(|e| e.message().to_string());
     }
     // A converted file is read whole; the large ones one at a time, so that eight workers never hold eight of them.
     let _one_large_at_a_time = std::fs::symlink_metadata(&full)
@@ -755,7 +757,7 @@ pub(super) fn content_id(
         repo.find_blob(id).map(|blob| Some(blob.content().to_vec())).map_err(|e| e.message().to_string())
     };
     let converted = quiet.to_git(plan, path, bytes, &mut from_index).map_err(|stopped| format!("{stopped:?}"))?;
-    Oid::hash_object(git2::ObjectType::Blob, &converted).map_err(|e| e.message().to_string())
+    ids.hash(git2::ObjectType::Blob, &converted).map_err(|e| e.message().to_string())
 }
 
 /// The bytes the repository has for a link to `target`. A link made on Windows may be written with `\`, where the
@@ -877,7 +879,10 @@ pub(crate) fn prove_move_with(
     checkout_guards::refuse_submodule_removal(workdir, operation, request.wording.submodule_gone, changes)?;
 
     let git_dir = repo.path().to_path_buf();
-    let record = writer::load_record(&git_dir);
+    let ids = Format::of(repo).map_err(|error| {
+        unsupported_error(operation.to_string(), format!("{}; nothing was changed", error.message()))
+    })?;
+    let record = writer::load_record(&git_dir, ids);
     let stale: HashSet<String> = writer::record_temps(&git_dir).into_iter().collect();
     let mut disk = Disk {
         workdir,

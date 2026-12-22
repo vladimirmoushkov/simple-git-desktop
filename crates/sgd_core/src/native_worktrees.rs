@@ -344,8 +344,12 @@ pub(crate) fn refuse_submodules(admin: &Path, folder: &Path, ids: Format, operat
     };
     for entry in index.iter() {
         if entry.mode & 0o170000 == 0o160000 {
-            let relative = String::from_utf8_lossy(&entry.path).into_owned();
-            if folder.join(&relative).join(".git").exists() {
+            // (the name's own bytes: with replacement characters it is another folder, and the submodule is missed)
+            #[cfg(unix)]
+            let relative = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&entry.path);
+            #[cfg(not(unix))]
+            let relative = &*String::from_utf8_lossy(&entry.path);
+            if folder.join(relative).join(".git").exists() {
                 return Err(git_error(MESSAGE, 128));
             }
         }

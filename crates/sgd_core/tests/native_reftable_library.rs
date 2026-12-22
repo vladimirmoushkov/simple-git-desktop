@@ -1,5 +1,5 @@
 //! libgit2's reftable backend, called directly: the engine still refuses reftable repositories, but whatever reads them
-//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 10 to 13 and 17).
+//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 10 to 13 and 18).
 //! Git makes every repository here, and Git is asked afterwards what is in it.
 
 mod common;

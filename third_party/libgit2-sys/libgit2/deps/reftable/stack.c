@@ -161,7 +161,7 @@ reftable_stack_merged_table(struct reftable_stack *st)
  *
  * Simple Git Desktop: no table is deleted here, whatever the list says. The
  * process that replaced a table deletes it, and reftable_stack_clean() what
- * stayed. See third_party/libgit2-sys/README.md, patch 17.
+ * stayed. See third_party/libgit2-sys/README.md, patch 18.
  */
 void reftable_stack_destroy(struct reftable_stack *st)
 {
@@ -300,7 +300,7 @@ static int reftable_stack_reload_once(struct reftable_stack *st,
 	 * Windows, where the compacting process cannot delete a file that is
 	 * open elsewhere. But a list that lost a name to damage looks the same,
 	 * and then the table is still needed. See
-	 * third_party/libgit2-sys/README.md, patch 17.
+	 * third_party/libgit2-sys/README.md, patch 18.
 	 */
 	for (i = 0; i < cur_len; i++)
 		if (cur[i])
@@ -392,7 +392,7 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
 			/*
 			 * Simple Git Desktop: nor does a list lose all its
 			 * names: a store has HEAD at least. See
-			 * third_party/libgit2-sys/README.md, patch 17.
+			 * third_party/libgit2-sys/README.md, patch 18.
 			 */
 			if (st->tables_len && !names[0]) {
 				err = REFTABLE_FORMAT_ERROR;

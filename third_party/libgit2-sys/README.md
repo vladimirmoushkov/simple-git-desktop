@@ -2605,7 +2605,7 @@ longest name in a store adds 59.
 - A list that is not empty but names nothing is damaged (`fd_read_lines`).
 - A list that is gone although its tables were loaded is an error. The library went on with an empty store: it deleted the table
   files, as no longer listed, and the next write started a new list. Closing a handle did the same; now only tables that a
-  list with names in it leaves out are deleted (since patch 17: none).
+  list with names in it leaves out are deleted (since patch 18: none).
 - A listed table that is missing was reported as `GIT_ENOTFOUND`, which callers read as "no such reference"; it is
   `GIT_ERROR` now.
 
@@ -3076,7 +3076,7 @@ Tests: `cargo test -p sgd_core --test native_write_safety index_features` (each 
  		git_error_set(GIT_ERROR_INDEX, "unsupported mandatory extension: '%.4s'", dest.signature);
 ```
 
-### 17. deps/reftable/stack.c (a handle that reads deletes no table)
+### 18. deps/reftable/stack.c (a handle that reads deletes no table)
 
 A handle that looked at `tables.list` again deleted every table it had loaded that the list did not name any more, and so did
 closing a handle. Git 2.56.1 has the same two loops, on every system, without a lock. They are for Windows, where the process
@@ -3122,7 +3122,7 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`a_list_that_is_e
 + *
 + * Simple Git Desktop: no table is deleted here, whatever the list says. The
 + * process that replaced a table deletes it, and reftable_stack_clean() what
-+ * stayed. See third_party/libgit2-sys/README.md, patch 17.
++ * stayed. See third_party/libgit2-sys/README.md, patch 18.
 + */
  void reftable_stack_destroy(struct reftable_stack *st)
  {
@@ -3194,7 +3194,7 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`a_list_that_is_e
 +	 * Windows, where the compacting process cannot delete a file that is
 +	 * open elsewhere. But a list that lost a name to damage looks the same,
 +	 * and then the table is still needed. See
-+	 * third_party/libgit2-sys/README.md, patch 17.
++	 * third_party/libgit2-sys/README.md, patch 18.
  	 */
 -	for (i = 0; i < cur_len; i++) {
 -		if (cur[i]) {
@@ -3221,7 +3221,7 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`a_list_that_is_e
 +			/*
 +			 * Simple Git Desktop: nor does a list lose all its
 +			 * names: a store has HEAD at least. See
-+			 * third_party/libgit2-sys/README.md, patch 17.
++			 * third_party/libgit2-sys/README.md, patch 18.
 +			 */
 +			if (st->tables_len && !names[0]) {
 +				err = REFTABLE_FORMAT_ERROR;
@@ -3235,7 +3235,7 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`a_list_that_is_e
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
-Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in three files (patches 9, 11, 13 and 17); the crate's own files are MIT OR Apache-2.0
+Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in three files (patches 9, 11, 13 and 18); the crate's own files are MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.

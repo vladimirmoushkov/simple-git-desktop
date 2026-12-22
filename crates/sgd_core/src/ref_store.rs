@@ -48,24 +48,29 @@ pub(crate) fn head_text(git_dir: &Path) -> std::io::Result<String> {
 /// [`head_text`] as bytes, for the readers that go on when it is not UTF-8.
 pub(crate) fn head_bytes(git_dir: &Path) -> std::io::Result<Vec<u8>> {
     let file = std::fs::read(git_dir.join("HEAD"))?;
-    if file.trim_ascii_end() == HEAD_BESIDE_TABLES
-        || has_tables(git_dir) && tables_named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?
-    {
-        return head_in_table(git_dir);
+    if file.trim_ascii_end() == HEAD_BESIDE_TABLES || uses_tables(git_dir)? {
+        return record(git_dir, "HEAD")?.ok_or_else(|| std::io::Error::other("the reference table has no HEAD"));
     }
     Ok(file)
+}
+
+/// Whether the worktree with this Git folder has its own references in a table: the folder is there, and the
+/// configuration names it.
+fn uses_tables(git_dir: &Path) -> std::io::Result<bool> {
+    Ok(has_tables(git_dir) && tables_named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?)
 }
 
 /// What Git leaves in the file `HEAD` of each worktree when the real one is in a table. No branch can have this name.
 const HEAD_BESIDE_TABLES: &[u8] = b"ref: refs/heads/.invalid";
 
-fn head_in_table(git_dir: &Path) -> std::io::Result<Vec<u8>> {
+/// What a table has for `name`, in the words of a reference's file.
+fn record(git_dir: &Path, name: &str) -> std::io::Result<Option<Vec<u8>>> {
     let ids = Format::named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?;
-    match git2::reftable_read(git_dir, ids.to_git2(), b"HEAD").map_err(unread_table)? {
-        Some(git2::RefValue::Symbolic(name)) => Ok([b"ref: ", name.as_slice(), b"\n"].concat()),
-        Some(git2::RefValue::Id(id)) => Ok(format!("{id}\n").into_bytes()),
-        None => Err(std::io::Error::other("the reference table has no HEAD")),
-    }
+    let value = git2::reftable_read(git_dir, ids.to_git2(), name.as_bytes()).map_err(unread_table)?;
+    Ok(value.map(|value| match value {
+        git2::RefValue::Symbolic(name) => [b"ref: ", name.as_slice(), b"\n"].concat(),
+        git2::RefValue::Id(id) => format!("{id}\n").into_bytes(),
+    }))
 }
 
 /// (never `NotFound`, which the readers of files take for "there is none")
@@ -84,7 +89,7 @@ pub(crate) enum Pseudo {
 }
 
 impl Pseudo {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Pseudo::OrigHead => "ORIG_HEAD",
             Pseudo::CherryPickHead => "CHERRY_PICK_HEAD",
@@ -94,19 +99,34 @@ impl Pseudo {
     }
 }
 
-/// Whether the worktree with the Git folder `git_dir` has this pseudo reference.
+/// Whether the worktree with the Git folder `git_dir` has this pseudo reference; an error when its table cannot be read.
+pub(crate) fn pseudo_is_set(git_dir: &Path, which: Pseudo) -> std::io::Result<bool> {
+    match uses_tables(git_dir)? {
+        true => Ok(record(git_dir, which.name())?.is_some()),
+        false => Ok(git_dir.join(which.name()).is_file()),
+    }
+}
+
+/// [`pseudo_is_set`] for a caller without a way to say an error: what cannot be read counts as set, so that it stops
+/// rather than goes on over an operation it did not see.
 pub(crate) fn has_pseudo(git_dir: &Path, which: Pseudo) -> bool {
-    git_dir.join(which.name()).is_file()
+    pseudo_is_set(git_dir, which).unwrap_or(true)
 }
 
-/// What it holds, as Git writes its file: an id and a line break.
+/// What it holds, as Git writes its file: an id and a line break. `NotFound` only when it is not set.
 pub(crate) fn pseudo_bytes(git_dir: &Path, which: Pseudo) -> std::io::Result<Vec<u8>> {
-    std::fs::read(git_dir.join(which.name()))
+    match uses_tables(git_dir)? {
+        true => record(git_dir, which.name())?.ok_or_else(|| std::io::ErrorKind::NotFound.into()),
+        false => std::fs::read(git_dir.join(which.name())),
+    }
 }
 
-/// Whether anything of that name is there, a folder too.
+/// Whether anything of that name is there, a folder too (or a table that cannot be read, as [`has_pseudo`]).
 pub(crate) fn pseudo_exists(git_dir: &Path, which: Pseudo) -> bool {
-    git_dir.join(which.name()).exists()
+    match uses_tables(git_dir) {
+        Ok(false) => git_dir.join(which.name()).exists(),
+        _ => has_pseudo(git_dir, which),
+    }
 }
 
 /// Removes it, if it is there.

@@ -16,6 +16,7 @@ use crate::repository::require_worktree;
 use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// Git's warning of an abort that takes nothing back, because the branch is not where the cherry-pick left it.
@@ -51,7 +52,7 @@ impl Git {
         }
         self.in_write_lock_with_progress(location, WriteKind::CherryPick, cancel, progress, None, || {
             let directory = require_worktree(location)?;
-            if let Some(operation) = operation(&location.git_directory) {
+            if let Some(operation) = operation(&location.git_directory)? {
                 return Err(git_error(format!("{operation}. Finish it first."), -1));
             }
             if self.is_native() {
@@ -148,7 +149,7 @@ impl Git {
     ) -> Result<CherryPickResult> {
         self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
             let directory = require_worktree(location)?;
-            let Some(before) = read_sequencer_files(&location.git_directory) else {
+            let Some(before) = sequencer_files(&location.git_directory)? else {
                 return Err(git_error("No cherry-pick is in progress.", -1));
             };
             if self.is_native() {
@@ -264,7 +265,7 @@ impl Git {
         if location.worktree_path.is_none() {
             return Ok(None);
         }
-        let Some(files) = read_sequencer_files(&location.git_directory) else { return Ok(None) };
+        let Some(files) = sequencer_files(&location.git_directory)? else { return Ok(None) };
         let directory = location.command_directory();
         let current_id = files.pick_head.clone().or_else(|| files.todo.first().map(|step| step.id.clone()));
         let mut current: Option<Commit> = None;
@@ -511,20 +512,30 @@ pub(crate) struct SequencerFiles {
     pub message: Option<String>,
 }
 
-/// Reads `CHERRY_PICK_HEAD` and the sequencer folder of `git_directory` (per worktree). None when no cherry-pick is in
-/// progress: neither file exists, or the sequence is a revert (C#: `ReadSequencerFiles`).
+/// [`sequencer_files`] for `native_write/pick.rs`, which cannot say an error yet and takes it for "none".
 pub(crate) fn read_sequencer_files(git_directory: &Path) -> Option<SequencerFiles> {
-    let as_text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
-    let read_text = |path: std::path::PathBuf| -> Option<String> { std::fs::read(path).ok().map(as_text) };
+    sequencer_files(git_directory).ok().flatten()
+}
+
+/// Reads `CHERRY_PICK_HEAD` and the sequencer folder of `git_directory` (per worktree). None when no cherry-pick is in
+/// progress: neither exists, or the sequence is a revert (C#: `ReadSequencerFiles`). One that cannot be read is an error.
+pub(crate) fn sequencer_files(git_directory: &Path) -> Result<Option<SequencerFiles>> {
+    let as_text = |what: &str, bytes: std::io::Result<Vec<u8>>| match bytes {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n"))),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => {
+            Err(git_error(format!("fatal: the cherry-pick in progress: {what} cannot be read ({error})"), 128))
+        }
+    };
+    let read_text = |name: &str| as_text(name, std::fs::read(git_directory.join(name)));
     let first_line = |text: Option<String>| -> Option<String> {
         text.and_then(|text| {
             let line = text.split('\n').next().unwrap_or("").trim().to_string();
             (!line.is_empty()).then_some(line)
         })
     };
-    let pick_head = first_line(pseudo_bytes(git_directory, Pseudo::CherryPickHead).ok().map(as_text));
-    let sequencer = git_directory.join("sequencer");
-    let todo_text = read_text(sequencer.join("todo"));
+    let pick_head = first_line(as_text("CHERRY_PICK_HEAD", pseudo_bytes(git_directory, Pseudo::CherryPickHead))?);
+    let todo_text = read_text("sequencer/todo")?;
     let mut todo: Vec<SequencerStep> = Vec::new();
     let mut reverting = false;
     for line in todo_text.as_deref().unwrap_or("").split('\n') {
@@ -548,16 +559,16 @@ pub(crate) fn read_sequencer_files(git_directory: &Path) -> Option<SequencerFile
         todo.clear();
     }
     if pick_head.is_none() && todo.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut options = HashMap::new();
-    for line in read_text(sequencer.join("opts")).unwrap_or_default().split('\n') {
+    for line in read_text("sequencer/opts")?.unwrap_or_default().split('\n') {
         if let Some(separator) = line.find('=').filter(|&at| at > 0 && !line.trim_start().starts_with('[')) {
             options.insert(line[..separator].trim().to_lowercase(), line[separator + 1..].trim().to_string());
         }
     }
-    let head = if todo_text.is_none() { None } else { first_line(read_text(sequencer.join("head"))) };
-    Some(SequencerFiles { pick_head, todo, head, options, message: read_text(git_directory.join("MERGE_MSG")) })
+    let head = if todo_text.is_none() { None } else { first_line(read_text("sequencer/head")?) };
+    Ok(Some(SequencerFiles { pick_head, todo, head, options, message: read_text("MERGE_MSG")? }))
 }
 
 #[cfg(test)]

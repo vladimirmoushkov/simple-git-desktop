@@ -921,7 +921,7 @@ fn read_status_from(
     checkpoint(stop)?;
     git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
-    let operation_before = operation(git_directory);
+    let operation_before = operation(git_directory).map_err(|error| Decline::new(error.to_string()))?;
     let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
     let index_path = git_directory.join("index");
     let unborn_ok = git.is_native();
@@ -1110,7 +1110,7 @@ fn read_status_from(
     }
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
-        || operation(git_directory) != operation_before
+        || !operation(git_directory).is_ok_and(|now| now == operation_before)
     {
         return Err(Decline::transient("the checkout changed while it was read"));
     }
@@ -1236,7 +1236,8 @@ pub(crate) fn read_status_basics(
         ahead,
         behind,
         changes: Vec::new(),
-        operation: operation(&location.git_directory),
+        // (an operation that is not known keeps the actions off, as one in progress does)
+        operation: operation(&location.git_directory).unwrap_or_else(|error| Some(error.to_string())),
         submodule_content: true,
         unread: Vec::new(),
         refused: Some(refusal),

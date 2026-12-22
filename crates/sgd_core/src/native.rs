@@ -398,6 +398,12 @@ impl Lease<'_> {
     pub fn repository(&self) -> &Repository {
         &self.handle.as_ref().unwrap().repository
     }
+
+    /// Gives the handle up instead of pooling it: its object cache and its pack mappings are freed now. For the reads that walk a
+    /// whole history (the count, a range against the remotes), which leave hundreds of megabytes in them.
+    pub fn discard(mut self) {
+        self.handle = None;
+    }
 }
 
 impl Drop for Lease<'_> {
@@ -2114,6 +2120,10 @@ pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude)
     Some(set)
 }
 
+/// A range this large was walked through a large part of the history, which leaves megabytes of cache and mapped packs in the
+/// handle: it is not pooled again.
+const DISCARD_RANGE_AT: usize = 20_000;
+
 /// A range for the sync card: the first `limit` commits in log order, and the exact number of commits.
 pub(crate) fn try_read_range(
     git: &Git,
@@ -2130,7 +2140,11 @@ pub(crate) fn try_read_range(
     let ids = walk_order(repo, first, Some(&set), 0, limit + 1, None)?;
     let commits: Vec<Commit> =
         ids.into_iter().take(limit).map(|id| commit_record(repo, id, zulu)).collect::<Option<_>>()?;
-    Some((commits, set.len()))
+    let total = set.len();
+    if total >= DISCARD_RANGE_AT {
+        lease.discard();
+    }
+    Some((commits, total))
 }
 
 /// `git rev-list --max-count=<limit + 1> <upstream>..<head>`: the IDs, newest first.
@@ -2150,7 +2164,12 @@ pub(crate) fn try_range_ids(
     let first = Oid::from_str(head).ok()?;
     repo.find_commit(first).ok()?;
     let set = range_set(repo, first, &RangeExclude::Commit(upstream))?;
-    Some(walk_order(repo, first, Some(&set), 0, limit + 1, None)?.into_iter().map(|id| id.to_string()).collect())
+    let ids: Vec<String> =
+        walk_order(repo, first, Some(&set), 0, limit + 1, None)?.into_iter().map(|id| id.to_string()).collect();
+    if set.len() >= DISCARD_RANGE_AT {
+        lease.discard();
+    }
+    Some(ids)
 }
 
 /// `git log --max-count=1 <tip> [--not --remotes]`: Some(None) when no commit qualifies.
@@ -2166,10 +2185,14 @@ pub(crate) fn try_pending_tip(
     repo.find_commit(first).ok()?;
     let set = if local_only { Some(range_set(repo, first, &RangeExclude::Remotes)?) } else { None };
     let ids = walk_order(repo, first, set.as_ref(), 0, 1, None)?;
-    match ids.first() {
-        Some(id) => Some(Some(commit_record(repo, *id, zulu)?)),
-        None => Some(None),
+    let answer = match ids.first() {
+        Some(id) => Some(commit_record(repo, *id, zulu)?),
+        None => None,
+    };
+    if set.as_ref().is_some_and(|set| set.len() >= DISCARD_RANGE_AT) {
+        lease.discard();
     }
+    Some(answer)
 }
 
 /// `git rev-list --count <tip>`.
@@ -2189,6 +2212,7 @@ pub(crate) fn try_count_commits(git: &Git, location: &RepositoryLocation, tip: &
         id.ok()?;
         count += 1;
     }
+    lease.discard();
     Some(count)
 }
 

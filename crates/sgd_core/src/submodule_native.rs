@@ -105,7 +105,9 @@ fn recursing_from(error: anyhow::Error, path: &str) -> anyhow::Error {
 
 /// A gitlink of the index.
 struct Link {
+    /// As shown: exact only when `raw_path` is UTF-8 (see `refuse_what_is_not_text`).
     path: String,
+    raw_path: Vec<u8>,
     recorded: Oid,
 }
 
@@ -129,6 +131,20 @@ fn refuse_unread_left_behind(location: &RepositoryLocation, name: &str) -> Resul
         Err(error @ NotOpened::Format(_)) => Err(error.into_error("update submodules", &named(&gitdir))),
         _ => Ok(()),
     }
+}
+
+/// The commit that `tree` records for a submodule at exactly these bytes.
+fn gitlink_in(repo: &Repository, tree: &git2::Tree<'_>, path: &[u8]) -> Option<Oid> {
+    let mut at = tree.clone();
+    let mut parts = path.split(|byte| *byte == b'/').peekable();
+    while let Some(part) = parts.next() {
+        let (id, mode) = at.get_name_bytes(part).map(|entry| (entry.id(), entry.filemode() as u32))?;
+        if parts.peek().is_none() {
+            return (mode == GITLINK).then_some(id);
+        }
+        at = repo.find_tree(id).ok()?;
+    }
+    None
 }
 
 impl Git {
@@ -216,8 +232,17 @@ impl Git {
         let modules = Self::modules_of(location)?;
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
-        for link in Self::select(links, &all, std::slice::from_ref(&path))? {
-            let Some(entry) = modules.by_path(&link.path) else { continue };
+        let selected = Self::select(links, &all, std::slice::from_ref(&path))?;
+        Self::refuse_what_is_not_text(
+            "check out the latest commit",
+            &repo,
+            &selected,
+            &modules,
+            &config,
+            (false, false),
+        )?;
+        for link in selected {
+            let Some(entry) = modules.by_path(&link.raw_path) else { continue };
             if !Self::is_active(&config, &entry.name) {
                 continue;
             }
@@ -307,7 +332,7 @@ impl Git {
             let path = String::from_utf8_lossy(&entry.path).into_owned();
             let stage = (entry.flags >> 12) & 3;
             if entry.mode == GITLINK && stage == 0 {
-                links.push(Link { path: path.clone(), recorded: entry.id });
+                links.push(Link { path: path.clone(), raw_path: entry.path, recorded: entry.id });
             }
             all.push(path);
         }
@@ -343,6 +368,80 @@ impl Git {
                     .any(|w| link.path == *w || link.path.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('/')))
             })
             .collect())
+    }
+
+    /// The engine makes folders and settings from text. A submodule whose path, name or address is not UTF-8 would get
+    /// others than Git gives it, so it is refused by name when this call would touch it; one that is not in use is left
+    /// alone, as Git leaves it, and is in nobody's way. `init`: the call takes the ones in use that are not yet.
+    /// `sync`: the update setting does not matter.
+    fn refuse_what_is_not_text<'a>(
+        operation: &str,
+        repo: &Repository,
+        links: impl IntoIterator<Item = &'a Link>,
+        modules: &Modules,
+        config: &Config,
+        (init, sync): (bool, bool),
+    ) -> Result<()> {
+        let refused = |link: &Link, what: &str| {
+            let reason = format!("the {what} of the submodule '{}' is not UTF-8 text", link.path);
+            Err(unsupported(operation, reason))
+        };
+        let odd = |key: &str| config.get_bytes(key).is_ok_and(|value| std::str::from_utf8(value).is_err());
+        for link in links {
+            let odd_path = std::str::from_utf8(&link.raw_path).is_err();
+            let Some(entry) = modules.by_path(&link.raw_path) else {
+                if odd_path && init {
+                    return refused(link, "path");
+                }
+                continue;
+            };
+            // (whether one with such a name is in use cannot be asked, so it counts as used)
+            if entry.not_text == Some("name") {
+                return refused(link, "name");
+            }
+            let key = |suffix: &str| format!("submodule.{}.{suffix}", entry.name);
+            // (read as "not set", the setting would be replaced by the one of `.gitmodules`, and an update that runs a
+            // command would be a plain checkout)
+            if odd(&key("active")) {
+                return refused(link, "active setting");
+            }
+            if !init && !Self::is_active(config, &entry.name) && !odd(&key("url")) {
+                continue;
+            }
+            if !sync && odd(&key("update")) {
+                return refused(link, "update setting");
+            }
+            if !sync && matches!(Self::strategy_of(config, entry), Ok(Some(Strategy::None))) {
+                continue;
+            }
+            if odd_path {
+                return refused(link, "path");
+            }
+            if let Some(what) = entry.not_text {
+                return refused(link, what);
+            }
+            if odd(&key("url")) {
+                return refused(link, "address");
+            }
+            if odd(&key("branch")) {
+                return refused(link, "branch");
+            }
+            if entry.url.as_deref().is_some_and(is_relative_url) {
+                Self::default_address(repo, config, operation)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The address of the default remote and its key; one that is not UTF-8 is refused, since what is resolved against
+    /// it would be another address.
+    fn default_address(repo: &Repository, config: &Config, operation: &str) -> Result<(String, Option<String>)> {
+        let key = format!("remote.{}.url", Self::default_remote_of(repo, config));
+        match config.get_bytes(&key).map(std::str::from_utf8) {
+            Ok(Ok(value)) => Ok((key, Some(value.to_string()))),
+            Ok(Err(_)) => Err(unsupported(operation, format!("the address in {key} is not UTF-8 text"))),
+            Err(_) => Ok((key, None)),
+        }
     }
 
     fn modules_of(location: &RepositoryLocation) -> Result<Modules> {
@@ -391,11 +490,10 @@ impl Git {
         up: Option<&str>,
         notes: &mut Vec<String>,
     ) -> Result<String> {
-        let remote = Self::default_remote_of(repo, config);
-        let key = format!("remote.{remote}.url");
-        let base = match config.get_string(&key) {
-            Ok(value) => value,
-            Err(_) => {
+        let (key, address) = Self::default_address(repo, config, "update submodules")?;
+        let base = match address {
+            Some(value) => value,
+            None => {
                 notes.push(format!(
                     "warning: could not look up configuration '{key}'. Assuming this repository is its own \
                      authoritative upstream."
@@ -470,8 +568,26 @@ impl Git {
             },
             None => Self::modules_of(location)?,
         };
+        // (in the commit it is going to, the submodules are the ones that commit has)
+        let of_target: Option<Vec<Link>> = target_tree.as_ref().map(|tree| {
+            let paths = modules.entries.iter().filter_map(|entry| entry.path.as_ref());
+            paths
+                .filter_map(|path| {
+                    let recorded = gitlink_in(&repo, tree, path)?;
+                    Some(Link { path: String::from_utf8_lossy(path).into_owned(), raw_path: path.clone(), recorded })
+                })
+                .collect()
+        });
+        Self::refuse_what_is_not_text(
+            "update submodules",
+            &repo,
+            of_target.as_ref().unwrap_or(&selected),
+            &modules,
+            &config,
+            (call.init, false),
+        )?;
         for link in selected {
-            let Some(entry) = modules.by_path(&link.path) else { continue };
+            let Some(entry) = modules.by_path(&link.raw_path) else { continue };
             if !call.init && !Self::is_active(&config, &entry.name) {
                 continue;
             }
@@ -544,6 +660,12 @@ impl Git {
         if selected.is_empty() {
             return Ok(());
         }
+        {
+            // (again: a repository that was cloned or moved by this call shows its submodules only now)
+            let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+            let uses = (call.init, false);
+            Self::refuse_what_is_not_text("update submodules", &repo, &selected, &modules, &config, uses)?;
+        }
         // 1. register (`update --init`): every selected path, in order, before any clone
         if call.init {
             for link in &selected {
@@ -574,7 +696,7 @@ impl Git {
         link: &Link,
         call: &Call<'_>,
     ) -> Result<()> {
-        let Some(entry) = modules.by_path(&link.path) else { return Ok(()) };
+        let Some(entry) = modules.by_path(&link.raw_path) else { return Ok(()) };
         if !Self::is_active(config, &entry.name) {
             return Ok(());
         }
@@ -676,7 +798,7 @@ impl Git {
                 128,
             )
         };
-        let Some(entry) = modules.by_path(&link.path) else { return Err(missing(modules)) };
+        let Some(entry) = modules.by_path(&link.raw_path) else { return Err(missing(modules)) };
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
         let key = |suffix: &str| format!("submodule.{}.{suffix}", entry.name);
@@ -712,10 +834,12 @@ impl Git {
         let modules = Self::modules_of(location)?;
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
-        for link in Self::select(links, &all, paths)? {
+        let selected = Self::select(links, &all, paths)?;
+        Self::refuse_what_is_not_text("sync submodules", &repo, &selected, &modules, &config, (false, true))?;
+        for link in selected {
             let folder = worktree.join(&link.path);
             let synced = modules
-                .by_path(&link.path)
+                .by_path(&link.raw_path)
                 .is_some_and(|entry| entry.url.is_some() && Self::is_active(&config, &entry.name));
             if !synced || !Self::is_populated(&folder) {
                 continue;
@@ -738,7 +862,7 @@ impl Git {
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
         for link in Self::select(links, &all, paths)? {
-            let Some(entry) = modules.by_path(&link.path) else { continue };
+            let Some(entry) = modules.by_path(&link.raw_path) else { continue };
             let Some(declared) = &entry.url else { continue };
             if !Self::is_active(&config, &entry.name) {
                 continue;

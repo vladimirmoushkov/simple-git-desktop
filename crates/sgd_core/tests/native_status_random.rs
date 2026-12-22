@@ -87,6 +87,19 @@ fn folders(root: &Path) -> Vec<String> {
     out
 }
 
+/// A rule file (`name`) of the top folder, of a fixed folder below it, or of any folder there is.
+fn rule_file(rng: &mut Rng, places: &[String], name: &str) -> String {
+    match rng.below(4) {
+        0 => name.to_string(),
+        1 => format!("a/{name}"),
+        2 => format!("c/d/{name}"),
+        _ => match rng.pick(places) {
+            Some(folder) => format!("{folder}/{name}"),
+            None => name.to_string(),
+        },
+    }
+}
+
 /// The nested repositories of the checkout (folders with a `.git` of their own).
 fn places_with_repositories(root: &Path) -> Vec<String> {
     fn walk(root: &Path, folder: &Path, out: &mut Vec<String>) {
@@ -129,7 +142,8 @@ fn fixture(sandbox: &Sandbox) -> PathBuf {
 /// for it (the fewest it reports: a removed or renamed folder is its own name only, as for a rename).
 fn step(rng: &mut Rng, repo: &Path, n: usize, held: &mut Vec<std::fs::File>) -> (String, Vec<String>) {
     let existing = files(repo);
-    let tracked_like: Vec<String> = existing.iter().filter(|f| !f.ends_with(".gitignore")).cloned().collect();
+    let tracked_like: Vec<String> =
+        existing.iter().filter(|f| !f.ends_with(".gitignore") && !f.ends_with(".gitattributes")).cloned().collect();
     let places = folders(repo);
     let write = |relative: &str, content: &str| {
         let full = repo.join(relative);
@@ -137,7 +151,7 @@ fn step(rng: &mut Rng, repo: &Path, n: usize, held: &mut Vec<std::fs::File>) -> 
         std::fs::write(full, content).unwrap();
     };
     let nothing = |what: &str| (what.to_string(), Vec::new());
-    match rng.below(14) {
+    match rng.below(16) {
         0 => {
             let folder = rng.pick(&places).cloned().unwrap_or_default();
             let name = if folder.is_empty() { format!("new{n}.txt") } else { format!("{folder}/new{n}.txt") };
@@ -201,15 +215,37 @@ fn step(rng: &mut Rng, repo: &Path, n: usize, held: &mut Vec<std::fs::File>) -> 
             None => nothing("no folder to remove"),
         },
         8 => {
-            // rules of the top folder (a full scan) or of a folder below it
+            // rules of the top folder (a full scan) or of a folder below it, new or changed
             let count = 1 + rng.below(IGNORE_RULES.len());
             let mut rules: Vec<&str> = IGNORE_RULES.to_vec();
             let start = rng.below(rules.len());
             rules.rotate_left(start);
             rules.truncate(count);
-            let file = *rng.pick(&[".gitignore", "a/.gitignore", "c/d/.gitignore"]).unwrap();
-            write(file, &format!("{}\n", rules.join("\n")));
-            (format!("ignore rules {rules:?} in {file}"), vec![file.to_string()])
+            let file = rule_file(rng, &places, ".gitignore");
+            write(&file, &format!("{}\n", rules.join("\n")));
+            (format!("ignore rules {rules:?} in {file}"), vec![file])
+        }
+        14 => {
+            // attributes that change how the files below are compared: text or not, and the line endings
+            let lines =
+                ["*.txt text eol=crlf", "*.txt -text", "*.txt text", "*.log text eol=lf", "f1*.txt text eol=crlf"];
+            let count = 1 + rng.below(2);
+            let chosen: Vec<&str> = (0..count).map(|_| *rng.pick(&lines).unwrap()).collect();
+            let file = rule_file(rng, &places, ".gitattributes");
+            write(&file, &format!("{}\n", chosen.join("\n")));
+            (format!("attributes {chosen:?} in {file}"), vec![file])
+        }
+        15 => {
+            // a rule file removed (of ignore rules or attributes)
+            let rules: Vec<&String> =
+                existing.iter().filter(|f| f.ends_with(".gitignore") || f.ends_with(".gitattributes")).collect();
+            match rng.pick(&rules) {
+                Some(file) => {
+                    std::fs::remove_file(repo.join(file)).unwrap();
+                    (format!("remove {file}"), vec![file.to_string()])
+                }
+                None => nothing("no rule file to remove"),
+            }
         }
         9 => {
             let folder = format!("{}nested{n}", rng.pick(&places).map(|p| format!("{p}/")).unwrap_or_default());

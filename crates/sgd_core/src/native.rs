@@ -993,6 +993,11 @@ fn read_status_from(
     let inputs = keep.then(|| {
         let attributes = git.standard_attribute_locations().ok();
         let info = location.common_directory.join("info").join("attributes");
+        let worktree_config = location.git_directory.join("config.worktree");
+        let sparse = [
+            git_directory.join("info").join("sparse-checkout"),
+            location.common_directory.join("info").join("sparse-checkout"),
+        ];
         incremental::Inputs {
             index: if index_missing { None } else { incremental::index_identity(&index_path) },
             tip,
@@ -1000,12 +1005,13 @@ fn read_status_from(
             operation: operation_before.clone(),
             config: incremental::config_digest(&config),
             ignore: ignore.inputs(),
-            attributes: incremental::files_digest(
+            files: incremental::files_digest(
                 attributes
                     .iter()
                     .flat_map(|found| [found.system.as_deref(), found.xdg.as_deref()])
                     .flatten()
-                    .chain([info.as_path()]),
+                    .chain([info.as_path(), worktree_config.as_path()])
+                    .chain(sparse.iter().map(PathBuf::as_path)),
             ),
             leave_content,
         }

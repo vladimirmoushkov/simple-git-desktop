@@ -27,7 +27,9 @@ pub struct WatchJournal {
 
 /// The paths of a journal as the status reads them again: each one is a root whose whole subtree is read, none below
 /// another. A path inside a `.git` folder stands for the folder that holds it (a nested repository or a submodule); the
-/// checkout's own Git directory is left to the inputs. A `.gitignore` or `.gitattributes` stands for its folder.
+/// checkout's own Git directory is left to the inputs. A `.gitignore` or `.gitattributes` stands for its folder (its rules
+/// apply below it; the top folder's are the whole checkout), and the top `.gitmodules` for the whole checkout (it says
+/// how each submodule is shown).
 pub(crate) struct Scope {
     roots: Vec<String>,
     /// The roots, folded with `core.ignorecase`, for `covers`.
@@ -144,7 +146,9 @@ fn root_of(path: &str, fold: bool) -> Option<String> {
         }
         parts.push(part);
     }
-    if parts.last().is_some_and(|last| is(last, ".gitignore") || is(last, ".gitattributes")) {
+    if parts.last().is_some_and(|last| is(last, ".gitignore") || is(last, ".gitattributes"))
+        || (parts.len() == 1 && is(parts[0], ".gitmodules"))
+    {
         parts.pop();
     }
     Some(parts.join("/"))
@@ -162,7 +166,8 @@ pub(crate) struct Inputs {
     /// Every configuration entry (includes resolved), and the rule and attribute files outside the checkout.
     pub config: u64,
     pub ignore: u64,
-    pub attributes: u64,
+    /// The attribute files outside the checkout, `config.worktree` and the `info/sparse-checkout` files.
+    pub files: u64,
     pub leave_content: bool,
 }
 
@@ -195,7 +200,7 @@ pub(crate) fn config_digest(config: &git2::Config) -> u64 {
     digest.finish()
 }
 
-/// A digest of the attribute files outside the checkout (system, global, `info/attributes`).
+/// A digest of files outside the checkout the status depends on (see `Inputs::files`).
 pub(crate) fn files_digest<'a>(files: impl IntoIterator<Item = &'a Path>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut digest = std::collections::hash_map::DefaultHasher::new();
@@ -271,6 +276,10 @@ mod tests {
         assert!(scope.covers("a/b/c/d.txt") && scope.covers("n/") && scope.covers("d/e") && !scope.covers("a/bc"));
         assert!(!Scope::new([".git/HEAD"], false).is_everything());
         assert!(Scope::new([".gitignore"], false).is_everything());
+        assert!(Scope::new([".gitattributes"], false).is_everything());
+        assert!(Scope::new([".gitmodules"], false).is_everything());
+        assert!(Scope::new([".GITMODULES"], true).is_everything());
+        assert_eq!(Scope::new(["sub/.gitmodules", "x/.gitattributes"], false).roots(), ["x", "sub/.gitmodules"]);
     }
 
     #[test]
@@ -300,7 +309,7 @@ mod tests {
                 operation: None,
                 config: 0,
                 ignore: 0,
-                attributes: 0,
+                files: 0,
                 leave_content: true,
             },
             status: RepositoryStatus::default(),

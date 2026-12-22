@@ -16,6 +16,7 @@ mod cherry_pick;
 mod commit_graph;
 mod comparison;
 mod config_context;
+mod config_value;
 mod conflicts;
 mod credentials;
 mod errors;

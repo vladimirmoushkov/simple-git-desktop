@@ -1,0 +1,313 @@
+//! One reader for the settings and variables an operation depends on. **Not set** is only what libgit2 calls "not found":
+//! a value that is not UTF-8 text, a setting without a value and a configuration that cannot be read are each an
+//! [`Unusable`] that names the setting. (`config.get_string(..).ok()` says "not set" for all of them, and the operation
+//! then does something else than Git, which works with bytes.)
+//!
+//! `?` turns an [`Unusable`] into the network engine's refusal; a write uses [`Unusable::unsupported`]. Names are shown
+//! without the password an address in them may have.
+//!
+//! One setting: [`text`], [`bytes`], [`flag`]. All values of one: [`texts`]. `<section>.<anything>.<key>`, whatever bytes
+//! the part in the middle has: [`settings`]. The caller decides which of those matter; an odd one of another remote does
+//! not.
+
+use crate::Git;
+use git2::{Config, ConfigEntry, ErrorCode};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// `[remote "x"] url` with no `=`. (For a [`flag`] that means true.)
+    NoValue,
+    NotText,
+    NotBoolean(String),
+    /// libgit2's reason.
+    Unreadable(String),
+}
+
+/// A setting or variable that is there and says nothing this engine can use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unusable {
+    /// For a message: without a password.
+    pub setting: String,
+    pub why: Why,
+}
+
+pub(crate) type Read<T> = std::result::Result<T, Unusable>;
+
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = &self.setting;
+        match &self.why {
+            Why::NoValue => write!(f, "fatal: missing value for '{name}'"),
+            Why::NotText => write!(f, "The value of {name} can't be read: it is not UTF-8 text"),
+            Why::NotBoolean(value) => write!(f, "fatal: bad boolean config value '{value}' for '{name}'"),
+            Why::Unreadable(reason) => write!(f, "fatal: the configuration can't be read ({name}): {reason}"),
+        }
+    }
+}
+
+impl Unusable {
+    /// The refusal of a write, which has changed nothing yet.
+    #[allow(dead_code)] // for the submodule and local writes, which move to this reader next
+    pub(crate) fn unsupported(&self, operation: &str) -> anyhow::Error {
+        crate::process::unsupported_error(operation, format!("{self}; nothing was changed"))
+    }
+}
+
+/// The refusal of a network operation, which has sent nothing yet.
+impl From<Unusable> for anyhow::Error {
+    fn from(unusable: Unusable) -> anyhow::Error {
+        let message = format!("{unusable}. Nothing was sent. Correct it, or remove it.");
+        crate::network_error::refused(unusable.setting, message)
+    }
+}
+
+/// One entry of the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Setting {
+    /// For a message: without a password.
+    pub name: String,
+    /// The part between the section and the key as it is written: the remote, the branch, the address.
+    pub middle: Option<Vec<u8>>,
+    /// None: the setting has no value.
+    pub value: Option<Vec<u8>>,
+}
+
+impl Setting {
+    fn of(entry: &ConfigEntry<'_>) -> Setting {
+        let (_, middle, _) = parts(entry.name_bytes());
+        Setting {
+            name: shown(entry.name_bytes()),
+            middle: middle.map(<[u8]>::to_vec),
+            value: entry.has_value().then(|| entry.value_bytes().to_vec()),
+        }
+    }
+
+    pub(crate) fn unusable(&self, why: Why) -> Unusable {
+        Unusable { setting: self.name.clone(), why }
+    }
+
+    pub(crate) fn bytes(&self) -> Read<&[u8]> {
+        self.value.as_deref().ok_or_else(|| self.unusable(Why::NoValue))
+    }
+
+    pub(crate) fn text(&self) -> Read<&str> {
+        std::str::from_utf8(self.bytes()?).map_err(|_| self.unusable(Why::NotText))
+    }
+
+    pub(crate) fn flag(&self) -> Read<bool> {
+        if self.value.is_none() {
+            return Ok(true);
+        }
+        let text = self.text()?;
+        boolean(text).ok_or_else(|| self.unusable(Why::NotBoolean(text.to_string())))
+    }
+}
+
+/// The section, the part between the first and the last dot, and the key.
+fn parts(name: &[u8]) -> (&[u8], Option<&[u8]>, &[u8]) {
+    let dot = |byte: &u8| *byte == b'.';
+    match (name.iter().position(dot), name.iter().rposition(dot)) {
+        (Some(first), Some(last)) if first < last => (&name[..first], Some(&name[first + 1..last]), &name[last + 1..]),
+        (Some(only), _) => (&name[..only], None, &name[only + 1..]),
+        _ => (name, None, b""),
+    }
+}
+
+/// The name of a setting for a message. An address in it (`url.<base>.insteadOf`, `http.<url>.proxy`) loses its password.
+pub(crate) fn shown(name: &[u8]) -> String {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match parts(name) {
+        (section, Some(middle), key) => {
+            format!("{}.{}.{}", text(section), crate::network_conn::anonymize_url(&text(middle)), text(key))
+        }
+        _ => text(name),
+    }
+}
+
+fn unreadable(name: &str, error: git2::Error) -> Unusable {
+    Unusable { setting: shown(name.as_bytes()), why: Why::Unreadable(error.message().to_string()) }
+}
+
+/// The setting `name` that counts (the last one), or None when it is not set. The name is reported as the caller wrote it.
+pub(crate) fn setting(config: &Config, name: &str) -> Read<Option<Setting>> {
+    match config.get_entry(name) {
+        Ok(entry) => Ok(Some(Setting { name: shown(name.as_bytes()), ..Setting::of(&entry) })),
+        Err(error) if error.code() == ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(unreadable(name, error)),
+    }
+}
+
+pub(crate) fn text(config: &Config, name: &str) -> Read<Option<String>> {
+    setting(config, name)?.map(|found| found.text().map(String::from)).transpose()
+}
+
+/// For a value Git compares with a few words, or uses as bytes: one that is not text is then no error.
+#[allow(dead_code)] // used by the next change
+pub(crate) fn bytes(config: &Config, name: &str) -> Read<Option<Vec<u8>>> {
+    setting(config, name)?.map(|found| found.bytes().map(<[u8]>::to_vec)).transpose()
+}
+
+/// A boolean setting. Without a value it is true, as in Git; a word Git does not know is an error, as in Git.
+pub(crate) fn flag(config: &Config, name: &str) -> Read<Option<bool>> {
+    setting(config, name)?.map(|found| found.flag()).transpose()
+}
+
+/// Every value of `name`, in the order Git reads them (the system's file first, the repository's last).
+#[allow(dead_code)] // for the submodules, which move to this reader next
+pub(crate) fn texts(config: &Config, name: &str) -> Read<Vec<String>> {
+    all(config, name)?.iter().map(|found| found.text().map(String::from)).collect()
+}
+
+/// `texts` before they are looked at, for a caller to which only some of them matter.
+pub(crate) fn all(config: &Config, name: &str) -> Read<Vec<Setting>> {
+    let mut entries = match config.multivar(name, None) {
+        Ok(entries) => entries,
+        Err(error) if error.code() == ErrorCode::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unreadable(name, error)),
+    };
+    let mut found = Vec::new();
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|error| unreadable(name, error))?;
+        found.push(Setting { name: shown(name.as_bytes()), ..Setting::of(entry) });
+    }
+    Ok(found)
+}
+
+/// Every `<section>.<anything>.<key>`, and `<section>.<key>` itself, in the order Git reads them. Capitals in `section`
+/// and `key` do not count; the names are reported as the caller wrote them.
+pub(crate) fn settings(config: &Config, section: &str, key: &str) -> Read<Vec<Setting>> {
+    let wanted = format!("{section}.{key}");
+    let mut found = Vec::new();
+    let mut entries = config.entries(None).map_err(|error| unreadable(&wanted, error))?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|error| unreadable(&wanted, error))?;
+        let (its_section, _, its_key) = parts(entry.name_bytes());
+        if its_section.eq_ignore_ascii_case(section.as_bytes()) && its_key.eq_ignore_ascii_case(key.as_bytes()) {
+            let mut setting = Setting::of(entry);
+            setting.name = match &setting.middle {
+                Some(middle) => shown(&[section.as_bytes(), middle, key.as_bytes()].join(&b"."[..])),
+                None => wanted.clone(),
+            };
+            found.push(setting);
+        }
+    }
+    Ok(found)
+}
+
+/// A variable of the environment (`Git::variable` says "not set" for one that is not text). An empty one is set.
+pub(crate) fn variable(git: &Git, name: &str) -> Read<Option<String>> {
+    match git.variable_os(name).map(std::ffi::OsString::into_string) {
+        None => Ok(None),
+        Some(Ok(value)) => Ok(Some(value)),
+        Some(Err(_)) => Err(Unusable { setting: name.to_string(), why: Why::NotText }),
+    }
+}
+
+/// Git's `git_parse_maybe_bool`: the words in any capitals, nothing at all for false, or a number (with `k`, `m`, `g`).
+pub(crate) fn boolean(text: &str) -> Option<bool> {
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => return Some(true),
+        "" | "false" | "no" | "off" => return Some(false),
+        _ => {}
+    }
+    let text = text.trim_ascii_start();
+    let (negative, digits) = match text.as_bytes().first()? {
+        b'-' => (true, &text[1..]),
+        b'+' => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let (digits, unit) = match digits.char_indices().last()? {
+        (at, 'k' | 'K') => (&digits[..at], 1i64 << 10),
+        (at, 'm' | 'M') => (&digits[..at], 1 << 20),
+        (at, 'g' | 'G') => (&digits[..at], 1 << 30),
+        _ => (digits, 1),
+    };
+    let (digits, radix) = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        Some(hexadecimal) => (hexadecimal, 16),
+        None if digits.len() > 1 && digits.starts_with('0') => (&digits[1..], 8),
+        None => (digits, 10),
+    };
+    if !digits.starts_with(|c: char| c.is_digit(radix)) {
+        return None;
+    }
+    let number = i64::from_str_radix(digits, radix).ok()?.checked_mul(if negative { -unit } else { unit })?;
+    i32::try_from(number).ok().map(|number| number != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_config(name: &str, content: &[u8], check: impl FnOnce(&Config)) {
+        let folder = std::env::temp_dir().join(format!("simplegit-config-value-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("config"), content).unwrap();
+        check(&Config::open(&folder.join("config")).unwrap());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn only_a_setting_that_is_not_there_is_not_set() {
+        with_config("one", b"[a]\n\tgood = x\n\tempty =\n\tbare\n\tbytes = caf\xe9\n", |config| {
+            assert_eq!(text(config, "a.none"), Ok(None));
+            assert_eq!(text(config, "a.good"), Ok(Some("x".to_string())));
+            assert_eq!(text(config, "a.empty"), Ok(Some(String::new())));
+            let why = |name: &str| text(config, name).unwrap_err();
+            assert_eq!(why("a.bare"), Unusable { setting: "a.bare".into(), why: Why::NoValue });
+            assert_eq!(why("a.Bytes"), Unusable { setting: "a.Bytes".into(), why: Why::NotText });
+            assert!(matches!(why("not a name").why, Why::Unreadable(_)));
+            assert_eq!(bytes(config, "a.bytes"), Ok(Some(b"caf\xe9".to_vec())));
+        });
+    }
+
+    #[test]
+    fn a_flag_is_read_as_git_reads_it() {
+        let content = b"[a]\n\tbare\n\tempty =\n\toff = Off\n\tword = maybe\n\tbytes = \xe9\n";
+        with_config("flag", content, |config| {
+            assert_eq!(flag(config, "a.none"), Ok(None));
+            assert_eq!(flag(config, "a.bare"), Ok(Some(true)));
+            assert_eq!(flag(config, "a.empty"), Ok(Some(false)));
+            assert_eq!(flag(config, "a.off"), Ok(Some(false)));
+            assert_eq!(flag(config, "a.word").unwrap_err().why, Why::NotBoolean("maybe".to_string()));
+            assert_eq!(flag(config, "a.bytes").unwrap_err().why, Why::NotText);
+        });
+        for (word, value) in
+            [("1", true), ("0", false), ("-1", true), ("2k", true), ("0x10", true), ("010", true), (" 1", true)]
+        {
+            assert_eq!(boolean(word), Some(value), "{word}");
+        }
+        for word in ["maybe", " ", "1 ", "k", "-", "08", "0x", "4g", "--1", "\u{e9}"] {
+            assert_eq!(boolean(word), None, "{word}");
+        }
+    }
+
+    #[test]
+    fn every_value_counts_and_an_odd_name_is_still_there() {
+        let content =
+            b"[url \"https://me:secret@host/caf\xe9\"]\n\tinsteadOf = a:\n\tinsteadOf = \xe9\n[URL]\n\tinsteadof = b\n\
+            [remote \"Two.Parts\"]\n\turl = one\n\turl = \xe9\n\turl = three\n[remote \"two.parts\"]\n\turl = other\n";
+        with_config("many", content, |config| {
+            let found = settings(config, "url", "insteadOf").unwrap();
+            assert_eq!(found.len(), 3);
+            assert_eq!(found[0].middle.as_deref(), Some(&b"https://me:secret@host/caf\xe9"[..]));
+            assert_eq!(found[0].text(), Ok("a:"));
+            assert_eq!(found[1].bytes(), Ok(&b"\xe9"[..]));
+            assert_eq!(found[2].middle, None);
+            let error: anyhow::Error = found[1].text().unwrap_err().into();
+            assert_eq!(crate::network_refused(&error).unwrap().setting, "url.https://host/caf\u{fffd}.insteadOf");
+            assert!(!format!("{error:?}").contains("secret"), "{error:?}");
+
+            assert_eq!(all(config, "remote.Two.Parts.url").unwrap().len(), 3);
+            assert_eq!(texts(config, "remote.Two.Parts.url").unwrap_err().why, Why::NotText);
+            assert_eq!(texts(config, "remote.two.parts.url"), Ok(vec!["other".to_string()]));
+            assert_eq!(texts(config, "remote.none.url"), Ok(Vec::new()));
+        });
+    }
+
+    #[test]
+    fn a_write_is_refused_by_the_name_of_the_setting() {
+        let error = Unusable { setting: "a.b".to_string(), why: Why::NotText }.unsupported("commit");
+        assert!(crate::process::unsupported(&error).is_some());
+        assert!(error.to_string().contains("a.b"), "{error}");
+    }
+}

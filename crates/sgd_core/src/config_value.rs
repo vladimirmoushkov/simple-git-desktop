@@ -7,7 +7,7 @@
 //! `.unsupported(operation)?` in a write ("nothing was changed"). It is no `std::error::Error`, so that a `?` alone does not
 //! compile. Names are shown without the password an address in them may have.
 //!
-//! One setting: [`text`], [`bytes`], [`flag`]. All values of one: [`texts`]. `<section>.<anything>.<key>`, whatever bytes
+//! One setting: [`text`], [`bytes`], [`flag`]. All values of one: [`all`]. `<section>.<anything>.<key>`, whatever bytes
 //! the part in the middle has: [`settings`]. The caller decides which of those matter; an odd one of another remote does
 //! not.
 
@@ -180,12 +180,6 @@ pub(crate) fn flag(config: &Config, name: &str) -> Read<Option<bool>> {
 }
 
 /// Every value of `name`, in the order Git reads them (the system's file first, the repository's last).
-#[allow(dead_code)] // for the submodules, which move to this reader next
-pub(crate) fn texts(config: &Config, name: &str) -> Read<Vec<String>> {
-    all(config, name)?.iter().map(|found| found.text().map(String::from)).collect()
-}
-
-/// `texts` before they are looked at, for a caller to which only some of them matter.
 pub(crate) fn all(config: &Config, name: &str) -> Read<Vec<Setting>> {
     let mut entries = match config.multivar(name, None) {
         Ok(entries) => entries,
@@ -325,9 +319,8 @@ mod tests {
             assert!(!format!("{error:?}").contains("secret"), "{error:?}");
 
             assert_eq!(all(config, "remote.Two.Parts.url").unwrap().len(), 3);
-            assert_eq!(texts(config, "remote.Two.Parts.url").unwrap_err().why, Why::NotText);
-            assert_eq!(texts(config, "remote.two.parts.url"), Ok(vec!["other".to_string()]));
-            assert_eq!(texts(config, "remote.none.url"), Ok(Vec::new()));
+            assert_eq!(all(config, "remote.two.parts.url").unwrap()[0].text(), Ok("other"));
+            assert!(all(config, "remote.none.url").unwrap().is_empty());
         });
     }
 

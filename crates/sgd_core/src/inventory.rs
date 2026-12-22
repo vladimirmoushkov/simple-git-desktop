@@ -337,6 +337,10 @@ fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<Nat
     if state.is_none() {
         unknown.get_or_insert_with(|| "its HEAD cannot be read".into());
     }
+    // (a locked worktree is not offered as missing, so the reason says it)
+    if let Some(why) = unknown.as_mut().filter(|_| !there) {
+        why.push_str("; its folder is missing");
+    }
     let mut lock_reason = None;
     let lock_file = entry.join("locked");
     if lock_file.is_file() {

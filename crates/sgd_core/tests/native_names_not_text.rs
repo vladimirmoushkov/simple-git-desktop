@@ -126,7 +126,9 @@ fn a_linked_worktree_that_cannot_be_read_does_not_hide_the_lists() {
         let tree = named(&all, branch);
         assert_eq!(&tree.path, path, "its own path, not another one");
         assert!(tree.is_locked && !tree.is_prunable && !tree.removal_pending, "{tree:?}");
-        assert!(tree.lock_reason.as_deref().unwrap().contains("not UTF-8 text"), "{tree:?}");
+        let reason = tree.lock_reason.as_deref().unwrap();
+        assert!(reason.contains("not UTF-8 text"), "{reason}");
+        assert_eq!(reason.contains("its folder is missing"), branch == "gone", "{reason}");
     }
     assert_eq!(named(&all, "lines").lock_reason.as_deref(), Some("one\ntwo"));
     assert_eq!(named(&all, "bytes").lock_reason.as_deref(), Some("caf\u{fffd}"));

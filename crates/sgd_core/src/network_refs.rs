@@ -871,10 +871,10 @@ impl FollowHead {
     /// The setting and, when its value is not one Git knows (the keywords are exact, `WARN` is not `warn`), the warning
     /// Git prints before it goes on with the default.
     pub(crate) fn of(config: &git2::Config, remote: &str) -> (FollowHead, Option<String>) {
-        let value = config
-            .get_string(&format!("remote.{remote}.followRemoteHEAD"))
-            .ok()
-            .or_else(|| config.get_string("fetch.followRemoteHEAD").ok());
+        // (one that is not text is a word Git does not know)
+        let read = |name: &str| crate::config_value::bytes(config, name).ok().flatten();
+        let value = read(&format!("remote.{remote}.followRemoteHEAD")).or_else(|| read("fetch.followRemoteHEAD"));
+        let value = value.map(|value| String::from_utf8_lossy(&value).into_owned());
         match value.as_deref() {
             None => (FollowHead::Create, None),
             Some("never") => (FollowHead::Never, None),

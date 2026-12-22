@@ -616,3 +616,17 @@ fn the_branch_list_is_wide_enough_for_its_names(cx: &mut TestAppContext) {
     assert!(list.size.width > chip.size.width + gpui::px(40.), "the list {list:?} keeps to the chip {chip:?}");
     assert!(list.size.width <= gpui::px(420.5), "{list:?}");
 }
+
+#[sgd_selfcheck_macros::view_test]
+fn the_current_commit_has_a_frame_for_the_keyboard_only(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_frame");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    view.click("commit:0");
+    assert!(view.bounds("list:selected-row").is_some());
+    assert_eq!(view.bounds("list:focus-ring"), None, "no frame after a click");
+    view.press("down");
+    let row = view.bounds("list:selected-row").expect("a commit is shown");
+    assert_eq!(view.bounds("list:focus-ring"), Some(row));
+    assert!(view.bounds("commit:1").is_some_and(|outer| outer.contains(&row.center())), "{row:?}");
+}

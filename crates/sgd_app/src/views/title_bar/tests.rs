@@ -1506,3 +1506,31 @@ fn windows_caption_buttons_pass_both_halves_of_the_click_to_windows(cx: &mut Tes
         }
     }
 }
+
+#[sgd_selfcheck_macros::view_test]
+fn tab_shows_a_ring_on_the_chips_and_the_sync_button(cx: &mut TestAppContext) {
+    let header = Header::new("title_rings");
+    let mut view = header.open(cx, &header.main);
+    let controls = [
+        ("chip:repository:ring", "chip:repository"),
+        ("chip:worktree:ring", "chip:worktree"),
+        ("chip:branch:ring", "chip:branch"),
+        ("sync:primary:ring", "sync:primary"),
+        ("sync:menu-button:ring", "sync:menu-button"),
+    ];
+    for (ring, _) in controls {
+        assert_eq!(view.bounds(ring), None, "{ring} before the keyboard is used");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..30 {
+        view.press("tab");
+        for (ring, control) in controls {
+            if let Some(bounds) = view.bounds(ring) {
+                let control = view.bounds(control).expect("the control is drawn");
+                assert!(bounds.contains(&control.center()), "{ring}: {bounds:?} around {control:?}");
+                seen.insert(ring);
+            }
+        }
+    }
+    assert_eq!(seen.len(), controls.len(), "Tab showed only {seen:?}");
+}

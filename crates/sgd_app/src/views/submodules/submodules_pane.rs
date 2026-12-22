@@ -12,8 +12,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
-    Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    AnyElement, App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Render, Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
 use sgd_workspace::commands::submodule_commands;
 use sgd_workspace::workflow::{SubmoduleActions, SubmoduleItem, SubmoduleStateKind, SubmodulesWorkflow};
@@ -24,6 +25,7 @@ use crate::kit::{self, badge, hline, ic, icon_button_named, path_text, tip};
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
+use crate::views::rows::keyboard_in;
 use crate::views::sidebar_pane::{MenuHandle, back_button, command_button, list_row, probed};
 
 /// An entity embedded uncached in `ChangesTab` (its probes belong to that area, see `views::probe`).
@@ -33,11 +35,18 @@ pub struct SubmodulesPane {
     actions: Entity<SubmoduleActions>,
     scroll: UniformListScrollHandle,
     more: MenuHandle,
+    /// The window's focus handle of the lists (the sidebar column's).
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SubmodulesPane {
-    pub fn new(list: Entity<SubmodulesWorkflow>, actions: Entity<SubmoduleActions>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        list: Entity<SubmodulesWorkflow>,
+        actions: Entity<SubmoduleActions>,
+        focus: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut subscriptions = vec![redraw_on(&list, cx)];
         // The buttons read the commands' state ("Update all" while another write runs).
         if let Some(registry) = command::registry(cx) {
@@ -46,7 +55,14 @@ impl SubmodulesPane {
         subscriptions.push(redraw_on(&actions, cx));
         let (more, subscription) = MenuHandle::new("More submodule actions", cx);
         subscriptions.push(subscription);
-        SubmodulesPane { list, actions, scroll: UniformListScrollHandle::new(), more, _subscriptions: subscriptions }
+        SubmodulesPane {
+            list,
+            actions,
+            scroll: UniformListScrollHandle::new(),
+            more,
+            focus,
+            _subscriptions: subscriptions,
+        }
     }
 
     /// The pane replaces the Changes lists (C#: `SubmodulesWorkflow.IsOpen`).
@@ -207,8 +223,9 @@ impl Render for SubmodulesPane {
         let rows = uniform_list(
             "submodule-rows",
             count,
-            cx.processor(move |this: &mut SubmodulesPane, range: Range<usize>, _window, cx| {
+            cx.processor(move |this: &mut SubmodulesPane, range: Range<usize>, window, cx| {
                 let palette = *Palette::get(cx);
+                let framed = keyboard_in(&this.focus, window);
                 let list = this.list.read(cx);
                 let (items, selection) = (list.items().to_vec(), list.list_selection().cloned());
                 let actions = this.actions.clone();
@@ -216,7 +233,7 @@ impl Render for SubmodulesPane {
                     .filter_map(|ix| {
                         let item = items.get(ix)?;
                         let selected = selection.as_ref().is_some_and(|s| Arc::ptr_eq(s, item));
-                        Some(submodule_row(ix, items.len(), item, selected, &actions, &palette, cx))
+                        Some(submodule_row(ix, items.len(), item, (selected, framed), &actions, &palette, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -251,7 +268,7 @@ fn submodule_row(
     ix: usize,
     count: usize,
     item: &Arc<SubmoduleItem>,
-    selected: bool,
+    (selected, framed): (bool, bool),
     actions: &Entity<SubmoduleActions>,
     palette: &Palette,
     cx: &mut Context<SubmodulesPane>,
@@ -309,7 +326,7 @@ fn submodule_row(
                 .child(div().min_w(px(0.)).truncate().whitespace_nowrap().child(item.detail_text.clone()))
                 .when_some(initialize, |d, link| d.child(div().flex_none().child("  ·  ")).child(link)),
         );
-    list_row(("submodule-item", ix), format!("submodule:{ix}"), 46., 6., selected, &palette, content)
+    list_row(("submodule-item", ix), format!("submodule:{ix}"), 46., 6., (selected, framed), &palette, content)
         .a11y(A11y::option(item.accessible_name(), ix, count, selected))
         .when(selected, |d| d.aria_active_descendant())
         .tooltip(tip(item.tooltip.clone()))

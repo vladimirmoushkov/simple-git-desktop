@@ -2,11 +2,12 @@
 //! centered state message (C#: the `ViewState` overlay) and the flex helper of the History split. The rows themselves
 //! are `sgd_workspace::workflow::{FileItem, CommitItem}`; colours stay in the views.
 
-use gpui::{App, Div, Entity, Hsla, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, App, Div, Entity, FocusHandle, Hsla, SharedString, Window, div, prelude::*, px};
 use sgd_workspace::shell::ViewState;
 use sgd_workspace::workflow::{FileItem, FileStatusKind};
 
 use crate::assets::MONO_FONT;
+use crate::kit::probe;
 use crate::palette::Palette;
 
 /// The status letter's colour.
@@ -63,4 +64,36 @@ pub fn grow(mut element: Div, factor: f32) -> Div {
 /// The 2 px accent bar at the left of a selected row.
 pub fn selection_bar(palette: &Palette) -> Div {
     div().absolute().left(px(0.)).top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(palette.accent)
+}
+
+/// The keyboard is in `focus` and was last used to get there or to move: a focused row or control draws its frame.
+pub fn keyboard_in(focus: &FocusHandle, window: &Window) -> bool {
+    focus.is_focused(window) && window.last_input_was_keyboard()
+}
+
+/// What a list puts into its current row (the one the arrows move), a `relative` box that is also the selection's
+/// background: with `framed` ([`keyboard_in`] of the list's focus) the 1.5 px keyboard frame on the same bounds.
+pub fn current_row_marks(framed: bool, palette: &Palette) -> Vec<AnyElement> {
+    let mut marks = vec![probe("list:selected-row").into_any_element()];
+    if framed {
+        // (placed by its corner: left to the layout, it would start after the row's left padding)
+        let line = div().size_full().rounded(px(4.)).border(px(1.5)).border_color(palette.focus_ring);
+        let frame = div().absolute().top_0().left_0().size_full().child(probe("list:focus-ring")).child(line);
+        marks.push(frame.into_any_element());
+    }
+    marks
+}
+
+/// The ring of a focused control on the dark chrome (C#: `SgFocusRingChrome`): `outset` px outside its box.
+pub fn chrome_ring(id: impl Into<SharedString>, outset: f32, palette: &Palette) -> Div {
+    div()
+        .absolute()
+        .top(px(-outset))
+        .left(px(-outset))
+        .right(px(-outset))
+        .bottom(px(-outset))
+        .rounded(px(8.))
+        .border(px(1.5))
+        .border_color(palette.chrome_accent)
+        .child(probe(id))
 }

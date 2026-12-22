@@ -26,7 +26,7 @@ use crate::kit::{self, badge, hline, ic, icon, icon_button_named, middle_text, p
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
-use crate::views::rows::{state_message, state_overlay, status_letter};
+use crate::views::rows::{keyboard_in, state_message, state_overlay, status_letter};
 use crate::views::sidebar_pane::{MenuHandle, back_button, command_button, command_icon_button, list_row, probed};
 
 /// An entity embedded uncached in `ChangesTab` (its probes belong to that area, see `views::probe`).
@@ -210,15 +210,16 @@ impl StashPane {
         let list = uniform_list(
             "stash-rows",
             count,
-            cx.processor(move |this: &mut StashPane, range: Range<usize>, _window, cx| {
+            cx.processor(move |this: &mut StashPane, range: Range<usize>, window, cx| {
                 let palette = *Palette::get(cx);
+                let framed = keyboard_in(&this.focus, window);
                 let workflow = this.stashes.read(cx);
                 let (items, selection) = (workflow.items().to_vec(), workflow.list_selection().cloned());
                 range
                     .filter_map(|ix| {
                         let item = items.get(ix)?;
                         let selected = selection.as_ref().is_some_and(|s| Arc::ptr_eq(s, item));
-                        Some(stash_item_row(ix, items.len(), item, selected, &palette, cx))
+                        Some(stash_item_row(ix, items.len(), item, (selected, framed), &palette, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -349,15 +350,16 @@ impl StashPane {
         let list = uniform_list(
             "stash-file-rows",
             file_count,
-            cx.processor(move |this: &mut StashPane, range: Range<usize>, _window, cx| {
+            cx.processor(move |this: &mut StashPane, range: Range<usize>, window, cx| {
                 let palette = *Palette::get(cx);
+                let framed = keyboard_in(&this.focus, window);
                 let workflow = this.stashes.read(cx);
                 let (files, selection) = (workflow.files().to_vec(), workflow.selected_file().cloned());
                 range
                     .filter_map(|ix| {
                         let file = files.get(ix)?;
                         let selected = selection.as_ref().is_some_and(|s| Arc::ptr_eq(s, file));
-                        Some(stash_file_row(ix, files.len(), file, selected, &palette, cx))
+                        Some(stash_file_row(ix, files.len(), file, (selected, framed), &palette, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -426,7 +428,7 @@ fn stash_item_row(
     ix: usize,
     count: usize,
     item: &Arc<StashItem>,
-    selected: bool,
+    (selected, framed): (bool, bool),
     palette: &Palette,
     cx: &mut Context<StashPane>,
 ) -> Stateful<gpui::Div> {
@@ -460,7 +462,7 @@ fn stash_item_row(
                 .child(div().flex_none().child("  ·  "))
                 .child(div().flex_none().child(item.relative_date.clone())),
         );
-    list_row(("stash-item", ix), format!("stash:{ix}"), 46., 6., selected, &palette, content)
+    list_row(("stash-item", ix), format!("stash:{ix}"), 46., 6., (selected, framed), &palette, content)
         .a11y(A11y::option(item.accessible_name(), ix, count, selected).help(item.absolute_date.clone()))
         // The sidebar's handle keeps the focus: the highlighted stash is the list's active descendant.
         .when(selected, |d| d.aria_active_descendant())
@@ -474,7 +476,7 @@ fn stash_file_row(
     ix: usize,
     count: usize,
     file: &Arc<FileItem>,
-    selected: bool,
+    (selected, framed): (bool, bool),
     palette: &Palette,
     cx: &mut Context<StashPane>,
 ) -> Stateful<gpui::Div> {
@@ -494,7 +496,7 @@ fn stash_file_row(
         format!("stash-file:{ix}"),
         26.,
         4.,
-        selected,
+        (selected, framed),
         &palette,
         div().flex().flex_1().min_w(px(0.)).items_center().child(name).child(letter),
     )

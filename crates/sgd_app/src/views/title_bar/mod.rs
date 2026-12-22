@@ -477,6 +477,7 @@ impl Render for TitleBar {
                 focus: self.chip_focus[0].clone(),
             },
             &palette,
+            window,
             cx,
         );
         let worktree_chip = has_session.then(|| {
@@ -494,6 +495,7 @@ impl Render for TitleBar {
                     focus: self.chip_focus[1].clone(),
                 },
                 &palette,
+                window,
                 cx,
             )
         });
@@ -512,6 +514,7 @@ impl Render for TitleBar {
                     focus: self.chip_focus[2].clone(),
                 },
                 &palette,
+                window,
                 cx,
             )
         });

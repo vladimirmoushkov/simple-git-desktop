@@ -845,8 +845,8 @@ fn the_focus_frame_of_a_changes_row_has_the_bounds_of_its_selection(cx: &mut Tes
     for (width, height) in [(1270., 810.), (1040., 608.)] {
         view.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
         view.settle();
-        let row = view.bounds("changes:selected-row").expect("a row is selected");
-        let frame = view.bounds("changes:focus-ring").expect("the keyboard frame is drawn");
+        let row = view.bounds("list:selected-row").expect("a row is selected");
+        let frame = view.bounds("list:focus-ring").expect("the keyboard frame is drawn");
         assert_eq!(frame, row, "at {width} x {height}");
     }
 }

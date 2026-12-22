@@ -192,6 +192,8 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
     assert_eq!(selected(&mut view), Some(0));
     view.press("down");
     assert_eq!((selected(&mut view), page(&mut view)), (Some(1), StashPage::List));
+    let row = view.bounds("list:selected-row").expect("a stash is highlighted");
+    assert_eq!(view.bounds("list:focus-ring"), Some(row), "the keyboard frame of the stash list");
     // Esc goes back to Changes: the lists and the Changes comparison are back.
     view.press("escape");
     wait_page(&mut view, StashPage::None);
@@ -228,6 +230,8 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
     // Down shows the next file's comparison; a press on a file selects it.
     view.press("down");
     assert_eq!(selected_path(&mut view).as_deref(), Some("src/app/LoginRules.md"));
+    let row = view.bounds("list:selected-row").expect("a file is highlighted");
+    assert_eq!(view.bounds("list:focus-ring"), Some(row), "the keyboard frame of the stash's files");
     assert!(view.wait_until(|_, cx| {
         list.read(cx).comparison().read(cx).request().is_some_and(|r| r.path == "src/app/LoginRules.md")
     }));

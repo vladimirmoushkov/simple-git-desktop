@@ -42,7 +42,7 @@ use crate::kit::{self, hline, ic, tip};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::views::probe::probe_scope;
-use crate::views::rows::grow;
+use crate::views::rows::{grow, keyboard_in};
 use crate::views::{SelectionShown, redraw_on};
 
 /// C#: `MaxLength="240"` of the search box.
@@ -311,9 +311,10 @@ impl Render for HistoryTab {
         let commit_list = uniform_list(
             "commits",
             count,
-            cx.processor(|this: &mut HistoryTab, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(|this: &mut HistoryTab, range: std::ops::Range<usize>, window, cx| {
                 let palette = *Palette::get(cx);
-                range.filter_map(|index| this.render_commit_row(index, &palette, cx)).collect::<Vec<_>>()
+                let framed = keyboard_in(&this.focus, window);
+                range.filter_map(|index| this.render_commit_row(index, framed, &palette, cx)).collect::<Vec<_>>()
             }),
         )
         .track_scroll(&self.commits_scroll)

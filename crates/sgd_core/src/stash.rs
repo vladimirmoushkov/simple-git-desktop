@@ -70,8 +70,13 @@ impl Git {
         let common = &location.common_directory;
         let log = common.join("logs").join("refs").join("stash");
         let packed = common.join("packed-refs");
-        let packed_has =
-            |matches: fn(&str) -> bool| std::fs::read_to_string(&packed).is_ok_and(|text| text.lines().any(matches));
+        let packed_text = match std::fs::read(&packed) {
+            // (a branch name in it need not be UTF-8)
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return None,
+        };
+        let packed_has = |matches: fn(&str) -> bool| packed_text.lines().any(matches);
         let replace = common.join("refs").join("replace");
         if self.standard_attribute_files().is_none()
             || crate::ref_store::has_tables(common)

@@ -462,3 +462,67 @@ fn merge_attributes(places: &[&str]) {
     }
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+// --------------------------------------------------------------------------------------------------------- state files
+
+/// An `abort-safety` that says nothing usable stops the abort, with the sequence and the branch as they were.
+#[test]
+fn an_abort_that_cannot_read_where_the_pick_was_keeps_the_sequence() {
+    for (name, content) in
+        [("not UTF-8", &b"\xff\xfe\n"[..]), ("empty", b""), ("a word", b"main\n"), ("a folder", b"/")]
+    {
+        let sb = Sandbox::new("unreadable_safety");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            base(d);
+            git_ok(d, &["switch", "-q", "-c", "side"]);
+            for (at, text) in ["1\nside\n3\n", "1\nside again\n3\n"].iter().enumerate() {
+                write(d, "b.txt", text);
+                write(d, "a.txt", text);
+                git_ok(d, &["add", "-A"]);
+                git_dated_ok(d, T0 + 1 + at as i64, &["commit", "-q", "-m", "side"]);
+            }
+            git_ok(d, &["switch", "-q", "main"]);
+            write(d, "a.txt", "1\nmain\n3\n");
+            git_dated_ok(d, T0 + 9, &["commit", "-q", "-am", "main"]);
+            assert_eq!(git_dated_try(d, T0 + 10, &["cherry-pick", "side~1", "side"]).code, 1, "fixture");
+            let safety = git_dir(d).join("sequencer/abort-safety");
+            std::fs::remove_file(&safety).unwrap();
+            match name {
+                "a folder" => std::fs::create_dir(&safety).unwrap(),
+                _ => std::fs::write(&safety, content).unwrap(),
+            }
+        });
+        let before = snapshot(&pair.native);
+        let by_git = git_dated_try(&pair.git, T0 + 20, &["cherry-pick", "--abort"]);
+        let ours = native_dated(T0 + 20).abort_cherry_pick(&pair.location(), None, &Cancel::new());
+        assert_eq!(by_git.code, 128, "{name}: {}", by_git.text());
+        let error = ours.expect_err(name).to_string();
+        let start = by_git.stderr.trim().split("sequencer").next().unwrap().split('/').next().unwrap();
+        assert!(error.starts_with(start.trim_end_matches(".git")), "{name}: Git {}, the engine {error}", by_git.text());
+        assert_eq!(snapshot(&pair.native), before, "{name}: something changed");
+        for d in [&pair.git, &pair.native] {
+            assert!(git_dir(d).join("sequencer/todo").is_file(), "{name}: the sequence is gone");
+        }
+    }
+}
+
+/// The stash list with a name in packed-refs that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn stashes_are_listed_beside_a_packed_name_that_is_not_utf_8() {
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new("unreadable_packed");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        base(d);
+        let tag = d.join(".git/refs/tags").join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::write(tag, format!("{}\n", head_id(d))).unwrap();
+        write(d, "a.txt", "changed\n");
+        git_dated_ok(d, T0 + 1, &["stash", "push", "-q", "-m", "mine"]);
+        git_ok(d, &["pack-refs", "--all"]);
+    });
+    assert_eq!(git_ok(&pair.git, &["stash", "list"]).lines().count(), 1);
+    let listed = native().stashes(&pair.location()).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+}

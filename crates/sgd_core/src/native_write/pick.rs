@@ -751,9 +751,22 @@ pub fn abort_cherry_pick(
                 "sequencer/head does not name a commit, which is not handled here; nothing was changed".to_string(),
             ));
         };
-        let safe = std::fs::read_to_string(git_dir.join("sequencer").join("abort-safety"))
-            .ok()
-            .and_then(|text| Oid::from_str(text.trim()).ok());
+        // Git stops, with the sequence kept, when the file is there and says nothing it can use
+        let safety = git_dir.join("sequencer").join("abort-safety");
+        let shown = safety.display().to_string().replace('\\', "/");
+        let safe = match std::fs::read(&safety) {
+            Ok(bytes) => {
+                let id = std::str::from_utf8(&bytes).ok().and_then(|text| Oid::from_str(text.trim()).ok());
+                Some(id.ok_or_else(|| git_error(format!("fatal: could not parse {shown}"), 128))?)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(git_error(
+                    format!("fatal: could not read '{shown}': {}", super::path_removal::reason(&error)),
+                    128,
+                ));
+            }
+        };
         if safe != Some(run.head) {
             // Git warns ("You seem to have moved HEAD. Not rewinding, check your HEAD!"), leaves the files and HEAD
             // alone, removes the sequencer folder and succeeds: the pick is over, whatever the person committed stays

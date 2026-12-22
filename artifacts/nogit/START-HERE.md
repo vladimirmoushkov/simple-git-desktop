@@ -39,7 +39,8 @@ sudo apt-get install -y --no-install-recommends build-essential libfontconfig-de
 2. Do the quiet hours still apply on this machine? On Windows: heavy tests and timing only from 19:00 to 06:45, because the
    owner works on it. How many agents at once (it was up to 8)?
 3. May the `Rust` workflow be started by hand on a branch (`gh workflow run rust.yml --ref nogit/main`)? It is the only way
-   to test Windows and macOS from here. A push of a `nogit/*` branch starts no workflow.
+   to test Windows and macOS from here. Its file was invalid until `a9c9a843`, and none of its new jobs has ever run on GitHub. A branch
+   without that commit shows a failed `rust.yml` run after each push, with no job in it; merging `nogit/main` in ends that.
 4. For the release later: the privacy check stops on the maintainer's public name in the licence and package files. Only
    the owner may write the list of accepted text (`artifacts/handoff/privacy-accepted.txt`, see `handover/cells.md`). The
    private word list itself is not in the repository; the owner has to bring it to the machine that releases.
@@ -69,7 +70,7 @@ which some notes mention, is not published: section 3 here, `lane-rules.md` and 
 
 | Branch | Head | State |
 | --- | --- | --- |
-| `nogit/main` | `1c603c57` | The integration branch. `e89a341f` (a push goes where Git's would) is tested; the head is WIP, its last guard never compiled |
+| `nogit/main` | `a9c9a843` | The integration branch. `e89a341f` (a push goes where Git's would) is tested; `1c603c57` is WIP, its last guard never compiled; the head repairs `rust.yml` |
 | `nogit/speed` | `7c60b33c` | The refresh from file changes. Good up to `29caa892`; the head is WIP and never compiled |
 | `nogit/merge-walk` | `4ab61b76` | The merge that opens only changed folders. The head is WIP: code complete, suites owed |
 | `nogit/writer` | `500907fd` | Names that differ only in capitals end as Git leaves them (`a3485ff2`); the head is a WIP test, not compiled |

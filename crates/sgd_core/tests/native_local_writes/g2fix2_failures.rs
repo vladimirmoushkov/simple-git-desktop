@@ -281,20 +281,83 @@ fn a_delete_that_fails_or_dies_at_any_step_loses_no_other_branch_and_no_commit()
     }
 }
 
+/// A byte that is not UTF-8 does not stop a delete: Git reads such a file, and the one left is Git's.
 #[test]
-fn a_delete_with_a_config_that_cannot_be_read_keeps_the_branch() {
-    let (_sb, pair) = fixture("g2fix2_delete_config");
+fn a_delete_with_a_config_that_is_not_utf_8_leaves_gits_file() {
+    let sb = Sandbox::new("g2fix2_delete_config_bytes");
+    let pair = Pair::new(&sb);
+    for d in [&pair.git, &pair.native] {
+        git_ok(d, &["config", "branch.other.remote", "origin"]);
+        let path = git_dir(d).join("config");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"\n# \xe9\xe8\n[branch \"other\"]\n\tdescription = J\xf6rg\n[x]\n\ty = \xff\n");
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    git_ok(&pair.git, &["branch", "-q", "-D", "other"]);
+    delete_branch(&native(), &pair.location(), "other", true, &Cancel::new()).unwrap();
+    let config = |d: &Path| std::fs::read(git_dir(d).join("config")).unwrap().escape_ascii().to_string();
+    assert_eq!(config(&pair.native), config(&pair.git));
+    assert!(!ledger_refs(&pair.native).contains("refs/heads/other"));
+}
+
+/// The settings cannot be edited: the delete of `other` is refused, and the branch, its log and its settings stay.
+fn delete_is_refused(name: &str, words: &str, arrange: impl FnOnce(&Path)) {
+    let (_sb, pair) = fixture(name);
     let d = &pair.native;
     git_ok(d, &["switch", "-q", "main"]);
-    // a config that is not UTF-8
-    let path = git_dir(d).join("config");
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes.extend_from_slice(b"\n# \xe9\xe8\n");
-    std::fs::write(&path, &bytes).unwrap();
-    let before = ledger(d);
+    git_ok(d, &["config", "branch.other.description", "kept"]);
+    let admin = git_dir(d);
+    let bytes = |file: &str| std::fs::read(admin.join(file)).unwrap();
+    let (before, config, log) = (ledger(d), bytes("config"), bytes("logs/refs/heads/other"));
+    arrange(&admin);
     let result = delete_branch(&native(), &pair.location(), "other", true, &Cancel::new());
-    assert!(result.is_err(), "the delete is refused");
-    assert_eq!(ledger(d).refs, before.refs, "the branch is kept");
+    set_failpoint(None);
+    let error = format!("{:#}", result.expect_err("the delete is refused"));
+    assert!(error.contains(words), "{error}");
+    // a file that this test broke is put back, so that Git can be asked what is there
+    let broken = bytes("config") != config;
+    if broken {
+        assert_eq!(bytes("config"), [config.as_slice(), BROKEN].concat(), "{error}");
+        std::fs::write(admin.join("config"), &config).unwrap();
+    }
+    assert_eq!(ledger(d).refs, before.refs, "the branch is kept: {error}");
+    assert_eq!(bytes("logs/refs/heads/other"), log, "{error}");
+    assert_eq!(bytes("config"), config, "{error}");
+}
+
+const BROKEN: &[u8] = b"[broken\n";
+
+#[test]
+fn a_delete_while_config_lock_is_held_keeps_the_branch() {
+    delete_is_refused("g2fix2_delete_locked", "config.lock", |admin| {
+        std::fs::write(admin.join("config.lock"), "theirs").unwrap();
+    });
+}
+
+/// The file breaks after the repository was opened: Git refuses a broken configuration, and so does the delete.
+#[test]
+fn a_delete_with_a_config_that_breaks_before_the_edit_keeps_the_branch() {
+    delete_is_refused("g2fix2_delete_broken", "bad config", |admin| {
+        let file = admin.join("config");
+        set_failpoint(Some(Box::new(move |name| {
+            if name == "config:read" {
+                let bytes = std::fs::read(&file).unwrap();
+                std::fs::write(&file, [bytes.as_slice(), BROKEN].concat()).unwrap();
+            }
+            None
+        })));
+    });
+}
+
+#[test]
+fn a_delete_whose_config_cannot_be_read_keeps_the_branch() {
+    delete_is_refused("g2fix2_delete_unread", "cannot read config", |_| {
+        set_failpoint(Some(Box::new(|name| (name == "config:read").then_some(false))));
+    });
+}
+
+fn ledger_refs(dir: &Path) -> String {
+    git_ok(dir, &["for-each-ref", "--format=%(refname)"])
 }
 
 /// `feat` exists only as `origin/feat`, and adds `n.txt`.

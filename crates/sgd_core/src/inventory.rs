@@ -383,8 +383,58 @@ fn has_entries(directory: &Path) -> bool {
     std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// The path as Git prints it for the main worktree (`git worktree list`): every link on the way resolved (a symbolic link, a
-/// junction). A path that cannot be resolved stays as it is.
+/// The path as Git prints it for the main worktree (`git worktree list`). Git for Windows asks the system for the final path of
+/// the folder (`GetFinalPathNameByHandle`, which `std::fs::canonicalize` also calls): every link is resolved and the case of every
+/// name is the one on disk (a path written in other capitals comes out as the folder is named; probed against Git 2.56.1), and the
+/// verbatim prefix is taken off (`\\?\UNC\server\share` is `\\server\share`). A path that cannot be resolved stays as it is.
 fn real_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).map(full_path).unwrap_or_else(|_| full_path(path))
+    let lexical = full_path(path);
+    match std::fs::canonicalize(&lexical) {
+        Ok(final_path) => PathBuf::from(without_verbatim_prefix(&final_path.to_string_lossy())),
+        Err(_) => lexical,
+    }
+}
+
+/// `\\?\C:\x` and `\\??\C:\x` are `C:\x`; `\\?\UNC\server\share\x` is `\\server\share\x`. Anything else is unchanged.
+pub(crate) fn without_verbatim_prefix(text: &str) -> String {
+    for prefix in [r"\\?\", r"\??\"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            if let Some(share) = rest.strip_prefix(r"UNC\") {
+                return format!(r"\\{share}");
+            }
+            return rest.to_string();
+        }
+    }
+    text.to_string()
+}
+
+#[cfg(test)]
+mod real_path_tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefixes_are_taken_off_the_way_a_path_is_written_normally() {
+        assert_eq!(without_verbatim_prefix(r"\\?\C:\Users\Ada\repo"), r"C:\Users\Ada\repo");
+        assert_eq!(without_verbatim_prefix(r"\??\C:\Users\Ada\repo"), r"C:\Users\Ada\repo");
+        assert_eq!(without_verbatim_prefix(r"\\?\UNC\srv\share\Repo\x"), r"\\srv\share\Repo\x");
+        assert_eq!(without_verbatim_prefix(r"\??\UNC\srv\share"), r"\\srv\share");
+        // a path that is written normally, a mixed-case one and a relative target stay as they are (no case folding)
+        assert_eq!(without_verbatim_prefix(r"c:\USERS\ada\Repo"), r"c:\USERS\ada\Repo");
+        assert_eq!(without_verbatim_prefix(r"\\srv\Share\x"), r"\\srv\Share\x");
+        assert_eq!(without_verbatim_prefix(r"..\other\Folder"), r"..\other\Folder");
+        assert_eq!(without_verbatim_prefix("/home/ada/repo"), "/home/ada/repo");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_in_other_capitals_comes_out_in_the_case_on_disk() {
+        let folder = std::env::temp_dir().join(format!("simplegit-realpath-{}", std::process::id()));
+        let on_disk = folder.join("MixedCase");
+        std::fs::create_dir_all(&on_disk).unwrap();
+        let swapped = PathBuf::from(on_disk.to_string_lossy().to_uppercase());
+        let said = real_path(&swapped);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(said.file_name().unwrap(), "MixedCase", "{}", said.display());
+        assert!(!said.to_string_lossy().starts_with(r"\\?\"), "{}", said.display());
+    }
 }

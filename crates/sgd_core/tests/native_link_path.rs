@@ -67,3 +67,48 @@ fn a_repository_behind_a_link_is_read_with_real_paths_like_git() {
     unlink(&alias);
     assert_eq!(through_native, through_git);
 }
+
+fn fixture(sandbox: &Sandbox, name: &str) -> std::path::PathBuf {
+    let real = sandbox.init(name);
+    std::fs::write(real.join("f.txt"), "one\n").unwrap();
+    run(&real, &["add", "."]);
+    run(&real, &["commit", "-q", "-m", "first"]);
+    run(&real, &["branch", "side"]);
+    real
+}
+
+/// A path written in other capitals than the folder has on disk (Windows folds them): the paths come out as Git prints them,
+/// with no case "corrected" and no link resolved where there is none.
+#[cfg(windows)]
+#[test]
+fn a_path_in_other_capitals_is_read_like_git() {
+    let sandbox = Sandbox::new("link_path_case");
+    let real = fixture(&sandbox, "MixedCaseRepo");
+    let swapped = std::path::PathBuf::from(real.to_string_lossy().to_uppercase());
+    let lowered = std::path::PathBuf::from(real.to_string_lossy().to_lowercase());
+    for path in [swapped, lowered] {
+        assert_eq!(text(&native(), &path), text(&oracle(), &path), "{}", path.display());
+    }
+}
+
+/// The same repository through `\\localhost\C$\...`: no link, a UNC path. Skipped (said so) when the administrative share is not
+/// reachable without elevation.
+#[cfg(windows)]
+#[test]
+fn a_repository_on_a_unc_path_is_read_like_git() {
+    let sandbox = Sandbox::new("link_path_unc");
+    let real = fixture(&sandbox, "repo");
+    let text_path = real.to_string_lossy().to_string();
+    let Some((drive, rest)) = text_path.split_once(":\\") else { return };
+    let unc = std::path::PathBuf::from(format!(r"\\localhost\{}$\{rest}", drive.to_uppercase()));
+    if std::fs::metadata(&unc).is_err() {
+        println!("skipped: {} is not reachable without elevation", unc.display());
+        return;
+    }
+    // Git itself may refuse a repository on a share it does not own ("dubious ownership"): nothing to compare then
+    if let Err(error) = oracle().open(&unc) {
+        println!("skipped: Git refuses {} ({error:#})", unc.display());
+        return;
+    }
+    assert_eq!(text(&native(), &unc), text(&oracle(), &unc));
+}

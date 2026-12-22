@@ -25,7 +25,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_write::checkout_guards::{self, Change};
-use crate::native_write::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
+use crate::native_write::guards::{self, BranchVerb, UsesOf, branch_in_use_error, branch_uses};
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
@@ -612,7 +612,7 @@ pub(crate) fn add(
 ) -> Result<()> {
     cancel.check()?;
     let ctx = context(git, location, ADD)?;
-    let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo))?;
+    let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
     let mut hooks = hooks;
     let path_text = path.to_string_lossy().into_owned();
     let full_branch = format!("refs/heads/{branch}");
@@ -685,7 +685,7 @@ pub(crate) fn add(
     let all = registered(&ctx);
     refuse_registered(&ctx, &all, &path_text, "add")?;
     if new_start.is_none() {
-        let uses = branch_uses(&ctx.repo, branch, true);
+        let uses = branch_uses(&ctx.repo, branch, true, UsesOf::Head);
         if !uses.is_empty() {
             return Err(branch_in_use_error(&uses, branch, BranchVerb::Switch));
         }
@@ -700,7 +700,7 @@ pub(crate) fn add(
         Some(tracking_ref) => tracking_setting(&ctx.repo, tracking_ref)?,
         None => None,
     };
-    let who = identity::reflog_committer(git, &ctx.repo.config()?, None);
+    let who = identity::reflog_committer(git, &ctx.repo.config()?, None)?;
     cancel.check()?;
 
     // nothing has been touched so far
@@ -750,7 +750,8 @@ pub(crate) fn add(
     };
     // post-checkout, in the new folder, as Git runs it
     let _ = admin;
-    let mut hook_set = HookSet::locate(git, &Repository::open(&work).map_err(|e| crate::native_write::fatal(&e))?);
+    let mut hook_set =
+        HookSet::locate(git, &Repository::open(&work).map_err(|e| crate::native_write::fatal(&e))?, ADD)?;
     hook_set.omit_git_dir();
     let run = hook_set.run(
         "post-checkout",

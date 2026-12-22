@@ -93,7 +93,7 @@ fn log_index_reset(git: &Git, location: &RepositoryLocation, repo: &Repository, 
         let committer = identity::signature(
             git,
             Role::Committer,
-            &crate::native_stash_push::stash_ident(git, &config, Role::Committer),
+            &crate::native_stash_push::stash_ident(git, &config, Role::Committer)?,
         )?;
         crate::native_stash_push::record_reset_to_head(
             &location.git_directory,

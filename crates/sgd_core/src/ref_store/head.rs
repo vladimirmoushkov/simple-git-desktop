@@ -151,6 +151,16 @@ impl HeadLock {
         Ok(())
     }
 
+    /// Carries out `batch` while HEAD is locked: what the caller verified of HEAD holds until it is written.
+    pub fn update(&self, repo: &Repository, batch: &super::Batch<'_>) -> Result<()> {
+        super::update(repo, batch)
+    }
+
+    /// The lock file, for the owner file of a switch.
+    pub fn lock_file(&self) -> &Path {
+        &self.lock
+    }
+
     /// Appends a reflog line without changing HEAD (the worktree Git runs in also logs the removal of a renamed branch).
     pub fn append_log(&self, entry: &LogEntry<'_>) {
         self.log(entry);

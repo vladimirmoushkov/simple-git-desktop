@@ -7,6 +7,7 @@ use crate::Git;
 use crate::commit_graph::CommitGraph;
 use crate::model::*;
 use crate::native_renames::{Candidate, pair_renames};
+use crate::object_id::{Format, IdSet};
 use crate::parse::operation;
 use crate::process::{Decline, OrDecline, full_path};
 use git2::{Delta, Oid, Repository, StatusOptions};
@@ -436,7 +437,7 @@ fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
         location.git_directory.join("commondir"),
         location.common_directory.join("objects").join("pack"),
         // `includeIf "onbranch:"` is decided by HEAD when the configuration is loaded.
-        location.git_directory.join("HEAD"),
+        crate::ref_store::files::head_stamp_file(&location.git_directory),
     ];
     files.extend(git.shared_config_files());
     // The files the configuration files include (and theirs, a few levels down): libgit2 reads them once per handle.
@@ -1001,7 +1002,9 @@ fn read_status_from(
     let leave_content = !no_renames && can_leave_submodule_content(git, location, &config);
     let fold = config_bool(&config, "core.ignorecase").unwrap_or(false);
     let inputs = keep.then(|| {
-        let attributes = git.standard_attribute_locations().ok();
+        let (system, xdg) = git.standard_attribute_locations().map_or((None, None), |found| (found.system, found.xdg));
+        // the file the rules are read from: the one `core.attributesFile` names, else the standard one
+        let global = crate::native_patch::attributes::global_file(&config, xdg).ok().flatten();
         let info = location.common_directory.join("info").join("attributes");
         let worktree_config = location.git_directory.join("config.worktree");
         let sparse = [
@@ -1016,9 +1019,8 @@ fn read_status_from(
             config: incremental::config_digest(&config),
             ignore: ignore.inputs(),
             files: incremental::files_digest(
-                attributes
-                    .iter()
-                    .flat_map(|found| [found.system.as_deref(), found.xdg.as_deref()])
+                [system.as_deref(), global.as_deref()]
+                    .into_iter()
                     .flatten()
                     .chain([info.as_path(), worktree_config.as_path()])
                     .chain(sparse.iter().map(PathBuf::as_path)),
@@ -1666,7 +1668,7 @@ fn stale_verdicts(
         let file = directory.join(&item.path);
         let hashed = if plan.crlf == Crlf::Binary && !plan.ident {
             // Nothing is converted: the file's own bytes.
-            git2::Oid::hash_file(git2::ObjectType::Blob, &file).map_err(|error| error.to_string())
+            Format::of_id(id).hash_file(git2::ObjectType::Blob, &file).map_err(|error| error.to_string())
         } else {
             match std::fs::metadata(&file) {
                 Ok(metadata) if metadata.len() > CONVERTED_FILE_LIMIT => {
@@ -1686,7 +1688,8 @@ fn stale_verdicts(
                                     | crate::native_patch::convert::Stopped::Cannot(text) => text,
                                 })
                                 .and_then(|converted| {
-                                    git2::Oid::hash_object(git2::ObjectType::Blob, &converted)
+                                    Format::of_id(id)
+                                        .hash(git2::ObjectType::Blob, &converted)
                                         .map_err(|error| error.to_string())
                                 }),
                             Err(reason) => Err(reason.clone()),
@@ -1930,9 +1933,6 @@ fn status_settings_supported(config: &git2::Config) -> Result<(), Decline> {
     // and `core.checkStat` only change how Git trusts file times, never which files differ.
     if config_bool(config, "core.splitindex") == Some(true) {
         return Err(Decline::new("core.splitIndex is on (a split index)"));
-    }
-    if config_has(config, "extensions.objectformat") {
-        return Err(Decline::new("the repository's object format is not SHA-1"));
     }
     let Ok(mut entries) = config.entries(Some("^filter\\.")) else {
         return Err(Decline::new("the filter settings cannot be read"));
@@ -2222,7 +2222,7 @@ pub(crate) fn walk_order(
     // Newest committer date first; among equal dates the one queued first.
     let mut queue: BinaryHeap<(i64, Reverse<u64>, Oid)> = BinaryHeap::new();
     let mut sequence = 0u64;
-    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut seen = IdSet::new();
     seen.insert(first);
     queue.push((repo.find_commit(first).ok()?.committer().when().seconds(), Reverse(sequence), first));
     let mut matched = 0usize;
@@ -2300,7 +2300,7 @@ pub(crate) fn try_read_history(
 ) -> Option<Vec<Commit>> {
     let (lease, zulu) = commit_reader(git, location)?;
     let repo = lease.repository();
-    let first = Oid::from_str(tip).ok()?;
+    let first = id_in(repo, tip)?;
     repo.find_commit(first).ok()?;
     walk_order(repo, first, None, skip, wanted, keep)?.into_iter().map(|id| commit_record(repo, id, zulu)).collect()
 }
@@ -2317,13 +2317,18 @@ pub(crate) trait Within {
     fn size(&self) -> usize;
 }
 
-impl Within for HashSet<Oid> {
+impl Within for IdSet {
     fn has(&self, id: &Oid) -> bool {
         self.contains(id)
     }
     fn size(&self) -> usize {
         self.len()
     }
+}
+
+/// The id written as `text`, in the length the repository has. None for anything else, a shorter id too.
+fn id_in(repo: &Repository, text: &str) -> Option<Oid> {
+    Format::of(repo).ok()?.parse(text).ok()
 }
 
 /// The commits that every remote-tracking branch leads to (what `--remotes` names), as `git rev-list` takes them.
@@ -2343,18 +2348,18 @@ fn remote_tips(repo: &Repository) -> Option<Vec<Oid>> {
 }
 
 /// The commits of `include` that the excluded side does not contain, as `git rev-list` sees them.
-pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude) -> Option<HashSet<Oid>> {
+pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude) -> Option<IdSet> {
     let mut walk = repo.revwalk().ok()?;
     walk.push(include).ok()?;
     match exclude {
-        RangeExclude::Commit(id) => walk.hide(Oid::from_str(id).ok()?).ok()?,
+        RangeExclude::Commit(id) => walk.hide(id_in(repo, id)?).ok()?,
         RangeExclude::Remotes => {
             for tip in remote_tips(repo)? {
                 walk.hide(tip).ok()?;
             }
         }
     }
-    let mut set = HashSet::new();
+    let mut set = IdSet::new();
     for id in walk {
         set.insert(id.ok()?);
     }
@@ -2363,7 +2368,7 @@ pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude)
 
 /// The commit-graph of the repository when Git would use it for these reads and it can be read here: `core.commitGraph`
 /// is not false, the repository is not shallow (Git ignores the graph there), nothing grafts or replaces a commit
-/// (`can_read_objects` has checked), and the names are the length of this build's object ids.
+/// (`can_read_objects` has checked), and its names are as long as the repository's object ids.
 fn usable_graph(repo: &Repository, location: &RepositoryLocation) -> Option<CommitGraph> {
     if repo.is_shallow() {
         return None;
@@ -2375,20 +2380,20 @@ fn usable_graph(repo: &Repository, location: &RepositoryLocation) -> Option<Comm
         return None;
     }
     let graph = CommitGraph::open(&location.common_directory.join("objects"))?;
-    (graph.hash_len() == 20).then_some(graph)
+    (graph.hash_len() == Format::of(repo).ok()?.raw_len()).then_some(graph)
 }
 
 /// The commits reached from some starting commits, without the ones in `hidden`: a bit per graph commit, and the
 /// commits the graph does not have (newer than it) by name.
 struct Reached {
     bits: Vec<u64>,
-    extra: HashSet<Oid>,
+    extra: IdSet,
     count: usize,
 }
 
 impl Reached {
     fn new(graph: &CommitGraph) -> Reached {
-        Reached { bits: vec![0; (graph.len() as usize).div_ceil(64)], extra: HashSet::new(), count: 0 }
+        Reached { bits: vec![0; (graph.len() as usize).div_ceil(64)], extra: IdSet::new(), count: 0 }
     }
     fn has_position(&self, position: u32) -> bool {
         self.bits[position as usize / 64] >> (position % 64) & 1 == 1
@@ -2486,7 +2491,7 @@ pub(crate) fn range_within(
 ) -> Option<Box<dyn Within>> {
     if let Some(graph) = usable_graph(repo, location) {
         let hidden_tips: Option<Vec<Oid>> = match exclude {
-            RangeExclude::Commit(id) => Oid::from_str(id).ok().map(|id| vec![id]),
+            RangeExclude::Commit(id) => id_in(repo, id).map(|id| vec![id]),
             RangeExclude::Remotes => remote_tips(repo),
         };
         if let Some(tips) = hidden_tips
@@ -2516,7 +2521,7 @@ pub(crate) fn try_read_range(
 ) -> Option<(Vec<Commit>, usize)> {
     let (lease, zulu) = commit_reader(git, location)?;
     let repo = lease.repository();
-    let first = Oid::from_str(include).ok()?;
+    let first = id_in(repo, include)?;
     repo.find_commit(first).ok()?;
     let set = range_within(repo, location, first, &exclude)?;
     let ids = walk_order(repo, first, Some(&*set), 0, limit + 1, None)?;
@@ -2543,7 +2548,7 @@ pub(crate) fn try_range_ids(
     if !can_read_objects(repo, location, true) {
         return None;
     }
-    let first = Oid::from_str(head).ok()?;
+    let first = id_in(repo, head)?;
     repo.find_commit(first).ok()?;
     let set = range_within(repo, location, first, &RangeExclude::Commit(upstream))?;
     let ids: Vec<String> =
@@ -2563,7 +2568,7 @@ pub(crate) fn try_pending_tip(
 ) -> Option<Option<Commit>> {
     let (lease, zulu) = commit_reader(git, location)?;
     let repo = lease.repository();
-    let first = Oid::from_str(tip).ok()?;
+    let first = id_in(repo, tip)?;
     repo.find_commit(first).ok()?;
     let set = if local_only { Some(range_within(repo, location, first, &RangeExclude::Remotes)?) } else { None };
     let ids = walk_order(repo, first, set.as_deref(), 0, 1, None)?;
@@ -2585,7 +2590,7 @@ pub(crate) fn try_count_commits(git: &Git, location: &RepositoryLocation, tip: &
     if !can_read_objects(repo, location, true) {
         return None;
     }
-    let first = Oid::from_str(tip).ok()?;
+    let first = id_in(repo, tip)?;
     repo.find_commit(first).ok()?;
     // Through the commit-graph the count needs no commit object and a bit per commit.
     if let Some(graph) = usable_graph(repo, location)
@@ -2783,7 +2788,7 @@ pub(crate) fn try_list_commit_files(
         return declined;
     }
     let commit_of = |name: &str| {
-        let id = Oid::from_str(name).map_err(|_| format!("{name} is not a commit id"))?;
+        let id = id_in(repo, name).ok_or_else(|| format!("{name} is not a commit id"))?;
         repo.find_commit(id).map_err(|e| format!("the commit {name} could not be read: {}", e.message()))
     };
     let after = commit_of(commit)?;

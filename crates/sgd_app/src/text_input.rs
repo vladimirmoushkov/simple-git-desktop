@@ -934,13 +934,13 @@ mod secret_tests {
         let (input, cx) = field(cx, true);
         cx.simulate_input("abc");
         cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
-        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        cx.simulate_keystrokes("secondary-a secondary-c");
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
             Some("before"),
             "Copy does nothing"
         );
-        cx.simulate_keystrokes("ctrl-x");
+        cx.simulate_keystrokes("secondary-x");
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
             Some("before"),
@@ -962,7 +962,7 @@ mod secret_tests {
     fn a_pasted_secret_loses_its_line_breaks_and_a_composition_is_not_marked(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, true);
         cx.write_to_clipboard(ClipboardItem::new_string("tok en\r\n".into()));
-        cx.simulate_keystrokes("ctrl-v");
+        cx.simulate_keystrokes("secondary-v");
         input.update_in(cx, |input, window, cx| {
             assert_eq!(input.take_secret().expose(), "tok en");
             input.replace_and_mark_text_in_range(None, "xy", None, window, cx);
@@ -1026,7 +1026,7 @@ mod secret_tests {
     fn a_normal_field_is_unchanged(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("hello world");
-        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        cx.simulate_keystrokes("secondary-a secondary-c");
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("hello world"));
         input.read_with(cx, |input, _| {
             assert_eq!(input.text(), "hello world");

@@ -245,7 +245,7 @@ const PUSH_CASES: &[Case] = &[
             ("remote.origin.url", "alias:repo"),
         ],
         git: &["right"],
-        engine: Engine::Refuses("a second time"),
+        engine: Engine::Same,
     },
 ];
 
@@ -343,10 +343,9 @@ fn a_push_from_a_submodule_goes_where_gits_goes() {
     assert_eq!(found, [["right"], ["right"]]);
 }
 
-/// Git rewrites a fetch address once. libgit2 would rewrite it again, so the engine refuses rather than fetching from a
-/// repository Git does not ask; and the web page of a remote with several addresses is that of the first, as Git says.
+/// Git rewrites a fetch address once, and libgit2 is told not to rewrite the result again.
 #[test]
-fn a_fetch_never_goes_to_a_repository_git_does_not_ask() {
+fn a_fetch_goes_to_the_repository_git_asks() {
     let built_in = native();
     let side = Side::new();
     side.configure(
@@ -360,11 +359,9 @@ fn a_fetch_never_goes_to_a_repository_git_does_not_ask() {
     // `third` holds a commit that `wrong`, the repository Git fetches from, does not.
     run(&side.work, &["push", "--quiet", &side.expand("{third}"), "main:refs/heads/main"]);
     run(&side.work, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
-    let before = run(&side.work, &["for-each-ref"]);
-    let result = built_in.fetch(&built_in.open(&side.work).unwrap(), &Cancel::new(), None);
-    let after = run(&side.work, &["for-each-ref"]);
-    assert_eq!(after, before, "the engine fetched from a repository Git does not ask: {result:?}");
-    assert!(result.as_ref().is_err_and(|error| format!("{error:#}").contains("a second time")), "{result:?}");
+    let asked = run(&side.sandbox.path(&["wrong"]), &["rev-parse", "main"]);
+    built_in.fetch(&built_in.open(&side.work).unwrap(), &Cancel::new(), None).unwrap();
+    assert_eq!(run(&side.work, &["rev-parse", "origin/main"]), asked);
 }
 
 #[test]
@@ -387,7 +384,7 @@ fn the_web_page_of_a_rewritten_remote_is_gits() {
 }
 
 #[test]
-fn a_clone_never_goes_to_a_repository_git_does_not_ask() {
+fn a_clone_goes_to_the_repository_git_asks() {
     let built_in = native();
     let side = Side::new();
     let (folder, file) = global_rules();
@@ -406,9 +403,8 @@ fn a_clone_never_goes_to_a_repository_git_does_not_ask() {
     );
     assert_eq!(run(&theirs, &["rev-parse", "HEAD"]), asked, "Git asks `wrong`");
     let ours = side.sandbox.path(&["ours"]);
-    let result = built_in.clone_repository("clonealias:repo", &ours, &Cancel::new(), None).map(|_| ());
-    assert!(result.as_ref().is_err_and(|error| format!("{error:#}").contains("a second time")), "{result:?}");
-    assert!(!ours.exists(), "a refused clone leaves nothing");
+    built_in.clone_repository("clonealias:repo", &ours, &Cancel::new(), None).unwrap();
+    assert_eq!(run(&ours, &["rev-parse", "HEAD"]), asked);
 }
 
 #[test]
@@ -430,34 +426,4 @@ fn the_prepared_rewrite_names_the_address_git_names() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-/// KNOWN REFUSAL, to be lifted before release: a mirror rule whose result matches its own pattern. Git rewrites once and
-/// uses `https://mirror.invalid/https://host.invalid/team/work.git`; libgit2 would rewrite the result again, so the
-/// engine refuses the fetch and the push before it connects. Once the engine hands libgit2 an address that is not
-/// rewritten again (`GIT_REMOTE_CREATE_SKIP_INSTEADOF`), both must reach that address instead.
-#[test]
-fn a_mirror_rule_whose_result_matches_its_pattern_is_a_known_refusal() {
-    let built_in = native();
-    let side = Side::new();
-    side.configure(
-        &side.work,
-        &[
-            ("url.https://mirror.invalid/https://.insteadOf", "https://"),
-            ("remote.origin.url", "https://host.invalid/team/work.git"),
-        ],
-    );
-    assert_eq!(
-        run(&side.work, &["remote", "get-url", "--push", "origin"]).trim(),
-        "https://mirror.invalid/https://host.invalid/team/work.git",
-        "Git rewrites once"
-    );
-    let location = built_in.open(&side.work).unwrap();
-    let before = run(&side.work, &["for-each-ref"]);
-    let fetched = built_in.fetch(&location, &Cancel::new(), None);
-    let pushed = built_in.push(&location, "main", None, None);
-    for result in [fetched, pushed] {
-        assert!(result.as_ref().is_err_and(|error| format!("{error:#}").contains("a second time")), "{result:?}");
-    }
-    assert_eq!(run(&side.work, &["for-each-ref"]), before);
 }

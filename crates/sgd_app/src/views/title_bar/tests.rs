@@ -351,6 +351,20 @@ fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn a_right_press_on_a_flyout_row_leaves_the_keyboard_in_the_filter_field(cx: &mut TestAppContext) {
+    let header = Header::new("flyout_right_press");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "r", FlyoutKind::Repository);
+    let at = view.bounds("selector:repository:row:0").expect("a row").center();
+    view.cx.simulate_mouse_move(at, None, Modifiers::none());
+    view.cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+    view.cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+    view.cx.run_until_parked();
+    view.press("escape");
+    assert_eq!(flyout(&mut view), None, "Escape still closes the flyout");
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn a_registry_entry_whose_folders_are_gone_is_missing_and_cannot_be_chosen(cx: &mut TestAppContext) {
     let header = Header::new("missing_repository");
     let mut view = header.open(cx, &header.main);

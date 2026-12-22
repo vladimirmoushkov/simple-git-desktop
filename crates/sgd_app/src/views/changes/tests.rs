@@ -824,3 +824,13 @@ fn native_rapid_selection_ends_on_the_latest_document_and_f5_keeps_the_viewport(
     assert_eq!(selection(&mut view).2.as_deref(), Some("Large.cs"));
     assert_eq!(view.git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
+
+#[sgd_selfcheck_macros::view_test]
+fn the_commit_buttons_prefix_and_branch_sit_on_one_line(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_commit_label");
+    let dir = fixture(&sandbox, "label");
+    let mut view = ViewHarness::open(cx, &dir);
+    let prefix = view.bounds("commit:prefix").expect("the prefix is drawn");
+    let branch = view.bounds("commit:branch").expect("the branch is drawn");
+    assert_eq!((prefix.top(), prefix.size.height), (branch.top(), branch.size.height), "{prefix:?} {branch:?}");
+}

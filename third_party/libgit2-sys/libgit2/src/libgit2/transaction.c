@@ -298,7 +298,48 @@ int git_transaction_set_reflog(git_transaction *tx, const char *refname, const g
 	return 0;
 }
 
-static int update_target(git_refdb *db, transaction_node *node)
+/*
+ * Simple Git Desktop: the branch HEAD names, read once for the transaction as
+ * Git does. NULL when it has to be asked for each reference: a single one, or
+ * a transaction that changes HEAD or a link itself.
+ * See third_party/libgit2-sys/README.md, patch 19.
+ */
+static char *branch_of_head(git_transaction *tx)
+{
+	transaction_node *node;
+	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
+	git_reference *head = NULL, *branch = NULL;
+	const char *name = GIT_HEAD_REF;
+	char *out = NULL;
+	size_t sets = 0;
+
+	while (git_transaction_nodemap_iterate(&iter, NULL, &node, &tx->locks) == 0) {
+		if (node->ref_type == GIT_REFERENCE_SYMBOLIC || !strcmp(node->name, GIT_HEAD_REF))
+			return NULL;
+		if (node->ref_type == GIT_REFERENCE_DIRECT)
+			sets++;
+	}
+
+	if (sets < 2 || git_refdb_lookup(&head, tx->db, GIT_HEAD_REF) < 0)
+		goto out;
+
+	if (git_reference_type(head) == GIT_REFERENCE_SYMBOLIC) {
+		name = git_reference_symbolic_target(head);
+		/* a link to a link: leave it to the look at each reference */
+		if (git_refdb_lookup(&branch, tx->db, name) == 0 &&
+		    git_reference_type(branch) == GIT_REFERENCE_SYMBOLIC)
+			goto out;
+	}
+
+	out = git__strdup(name);
+
+out:
+	git_reference_free(branch);
+	git_reference_free(head);
+	return out;
+}
+
+static int update_target(git_refdb *db, transaction_node *node, const char *head_branch)
 {
 	git_reference *ref;
 	int error, update_reflog;
@@ -313,6 +354,8 @@ static int update_target(git_refdb *db, transaction_node *node)
 
 	GIT_ERROR_CHECK_ALLOC(ref);
 	update_reflog = node->reflog == NULL;
+	if (update_reflog && head_branch && strcmp(node->name, head_branch))
+		update_reflog = GIT_REFDB_REFLOG_NOT_HEAD;
 
 	if (node->remove) {
 		error =  git_refdb_unlock(db, node->payload, 2, false, ref, NULL, NULL);
@@ -334,6 +377,7 @@ int git_transaction_commit(git_transaction *tx)
 {
 	transaction_node *node;
 	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
+	char *head_branch;
 	int error = 0;
 
 	GIT_ASSERT_ARG(tx);
@@ -346,25 +390,30 @@ int git_transaction_commit(git_transaction *tx)
 		return error;
 	}
 
+	head_branch = branch_of_head(tx);
+
 	while (git_transaction_nodemap_iterate(&iter, NULL, &node, &tx->locks) == 0) {
 		if (node->reflog) {
 			if ((error = tx->db->backend->reflog_write(tx->db->backend, node->reflog)) < 0)
-				return error;
+				goto out;
 		}
 
 		if (node->ref_type == GIT_REFERENCE_INVALID) {
 			/* ref was locked but not modified */
-			if ((error = git_refdb_unlock(tx->db, node->payload, false, false, NULL, NULL, NULL)) < 0) {
-				return error;
-			}
+			if ((error = git_refdb_unlock(tx->db, node->payload, false, false, NULL, NULL, NULL)) < 0)
+				goto out;
 			node->committed = true;
 		} else {
-			if ((error = update_target(tx->db, node)) < 0)
-				return error;
+			if ((error = update_target(tx->db, node, head_branch)) < 0)
+				goto out;
 		}
 	}
 
-	return 0;
+	error = 0;
+
+out:
+	git__free(head_branch);
+	return error;
 }
 
 void git_transaction_free(git_transaction *tx)

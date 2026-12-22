@@ -1755,7 +1755,8 @@ static int refdb_fs_backend__write_tail(
 			goto on_error;
 
 		/* Simple Git Desktop: also when the branch has no log (README.md, patch 19) */
-		if ((error = maybe_append_head(backend, ref, who, message)) < 0)
+		if (update_reflog != GIT_REFDB_REFLOG_NOT_HEAD &&
+		    (error = maybe_append_head(backend, ref, who, message)) < 0)
 			goto on_error;
 	}
 

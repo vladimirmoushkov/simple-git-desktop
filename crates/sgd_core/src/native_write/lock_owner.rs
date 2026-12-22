@@ -300,13 +300,13 @@ fn local_stable_volume(path: &Path) -> bool {
         fn statfs(path: *const std::ffi::c_char, buffer: *mut u8) -> i32;
     }
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
-    // `struct statfs` of macOS: `f_flags` at 68, `f_fstypename` at 72 (16 bytes); the whole is 2168 bytes
+    // `struct statfs` of macOS: `f_flags` at 64, `f_fssubtype` at 68, `f_fstypename` at 72 (16 bytes); 2168 bytes in all
     let mut buffer = vec![0u8; 4096];
     // SAFETY: the buffer is larger than the structure and the path ends with a zero.
     if unsafe { statfs(c_path.as_ptr(), buffer.as_mut_ptr()) } != 0 {
         return false;
     }
-    let flags = u32::from_ne_bytes([buffer[68], buffer[69], buffer[70], buffer[71]]);
+    let flags = u32::from_ne_bytes([buffer[64], buffer[65], buffer[66], buffer[67]]);
     let name = &buffer[72..88];
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
     const MNT_LOCAL: u32 = 0x1000;

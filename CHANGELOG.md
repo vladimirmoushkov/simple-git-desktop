@@ -58,6 +58,7 @@
 - On macOS and Linux, the built-in engine uses the user name and password (or token) with a server that offers a Windows or Kerberos sign-in beside it; before, it could not use such a server. A server or proxy that offers nothing else is refused by name, as that sign-in works on Windows only.
 - With the built-in engine, an address, a redirect or a server's message that held `401` or `authentication` no longer asks for a sign-in: the real reason is shown.
 - Test connection says that a remote of the other object format (SHA-256 and SHA-1) can't be used, in the words of Git's fetch.
+- Clone, Fetch and Pull say in one sentence that the remote repository uses SHA-256 object names, with the built-in engine. A clone from such a folder is refused before anything is made.
 - On Windows, a file changed in the moment the app starts to follow a repository's files is no longer missed by the next refresh, and a repository whose folder can no longer be followed is read again each time you return to the window.
 - On Windows, a read-only file that a switch could not replace or remove keeps its read-only attribute (it was left writable).
 - Switching to a branch with names that differ only in capitals, on a disk that holds only one of them, leaves the files that Git leaves: the last name in the index's order stays, also between a file, a folder and a link, whatever the number of writers. Each file left out is named.

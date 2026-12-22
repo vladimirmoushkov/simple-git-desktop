@@ -56,6 +56,7 @@ mod network_refs;
 mod network_ssh;
 mod network_stage;
 pub mod operations;
+mod other_repository;
 mod parse;
 mod paths;
 mod patchformat;
@@ -149,7 +150,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// What reads repositories in this app, for Settings and the diagnostics: "built-in (libgit2 1.9.8)".
+/// What reads repositories in this app, for Settings and the diagnostics: "built-in (libgit2 2.0.0)".
 pub fn engine_description() -> String {
     let (major, minor, revision) = git2::Version::get().libgit2_version();
     format!("built-in (libgit2 {major}.{minor}.{revision})")

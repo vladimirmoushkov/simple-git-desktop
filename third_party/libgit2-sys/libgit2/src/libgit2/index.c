@@ -328,16 +328,6 @@ static int extension_cmp(const void *a, const void *b)
 		sizeof(info_a->signature));
 }
 
-static int extension_ondup(void **existing, void *new)
-{
-	const struct index_extension *info = *existing;
-
-	GIT_UNUSED(new);
-
-	git_error_set(GIT_ERROR_INDEX, "found duplicate extension '%.4s'", info->header.signature);
-	return GIT_EEXISTS;
-}
-
 static void index_entry_free(git_index_entry *entry)
 {
 	if (!entry)
@@ -2849,7 +2839,6 @@ static int read_header(struct index_header *dest, const void *buffer)
 
 static int read_extension(size_t *read_len, git_index *index, size_t checksum_size, const char *buffer, size_t buffer_size)
 {
-	struct index_extension *ext;
 	struct index_extension_header dest;
 	size_t total_size;
 
@@ -2878,18 +2867,14 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
 		} else if (memcmp(dest.signature, INDEX_EXT_CONFLICT_NAME_SIG, 4) == 0) {
 			if (read_conflict_names(index, buffer + 8, dest.extension_size) < 0)
 				return -1;
-		} else {
-			/* Unknown extension; keep a copy of this. */
-			ext = git__malloc(total_size);
-			GIT_ERROR_CHECK_ALLOC(ext);
-
-			memcpy(ext->header.signature, dest.signature, 4);
-			ext->header.extension_size = dest.extension_size;
-
-			memcpy(ext->data, buffer + sizeof(struct index_extension_header), ext->header.extension_size);
-
-			git_vector_insert_sorted(&index->extensions, ext, extension_ondup);
 		}
+		/*
+		 * Simple Git Desktop: any other optional extension is left out, as in
+		 * libgit2 1.9 and in Git. 2.0 keeps a copy and writes it back, but the
+		 * file monitor's data (FSMN), the untracked cache (UNTR) and the entry
+		 * offsets (EOIE, IEOT) describe the index as it was before the write.
+		 * See third_party/libgit2-sys/README.md, patch 15.
+		 */
 	} else {
 		/* we cannot handle non-ignorable extensions */
 		git_error_set(GIT_ERROR_INDEX, "unsupported mandatory extension: '%.4s'", dest.signature);

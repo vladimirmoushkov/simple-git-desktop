@@ -477,7 +477,7 @@ WinHTTP on Windows, SecureTransport on macOS, OpenSSL on Linux, and libssh2 with
   for Windows is too small). NASM is not needed: without it OpenSSL builds without assembly.
 - Linux links the distribution's OpenSSL 3: install `libssl-dev` to build, and the packages depend on `libssl3`.
 - `crates/sgd_core/build.rs` fails the build when the OpenSSL found is older than 3.0 or is LibreSSL.
-- `third_party/libgit2-sys` holds libgit2-sys with patches to six files of libgit2 (`third_party/libgit2-sys/README.md`).
+- `third_party/libgit2-sys` holds libgit2-sys with patches to libgit2 (`third_party/libgit2-sys/README.md`).
 
 `.github/workflows/rust.yml` runs the format check, then clippy and the tests of the whole workspace (`--workspace
 --locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:

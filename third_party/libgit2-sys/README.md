@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in seventeen files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`,
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in eighteen files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `refdb_reftable.c`,
 `include/git2/sys/refdb_backend.h`) and declarations in the crate's `lib.rs` (patches 5 and 9); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
@@ -3008,6 +3008,72 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_lis
  		stack_ptr = &backend->stack;
  		parent_directory = backend->repo->commondir;
  		break;
+```
+
+### 15. index.c (an index extension that libgit2 does not know is not written back)
+
+libgit2 2.0 keeps a copy of every optional index extension it does not know and writes it back with the changed
+entries; 1.9 left them out, and so does Git with one it does not know. Four of them describe the index as it was before
+the write: the file monitor's data (`FSMN`), the untracked cache (`UNTR`) and the offsets of the entries (`EOIE`,
+`IEOT`). Git would trust them afterwards. The patch leaves them out again; Git makes them anew at its next index write.
+A mandatory extension that libgit2 does not know is still an error.
+
+Tests: `cargo test -p sgd_core --test native_write_safety index_features` (each extension) and `t6_with_gits_own_monitor`.
+
+```diff
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -328,16 +328,6 @@ static int extension_cmp(const void *a, const void *b)
+ 		sizeof(info_a->signature));
+ }
+ 
+-static int extension_ondup(void **existing, void *new)
+-{
+-	const struct index_extension *info = *existing;
+-
+-	GIT_UNUSED(new);
+-
+-	git_error_set(GIT_ERROR_INDEX, "found duplicate extension '%.4s'", info->header.signature);
+-	return GIT_EEXISTS;
+-}
+-
+ static void index_entry_free(git_index_entry *entry)
+ {
+ 	if (!entry)
+@@ -2849,7 +2839,6 @@ static int read_header(struct index_header *dest, const void *buffer)
+ 
+ static int read_extension(size_t *read_len, git_index *index, size_t checksum_size, const char *buffer, size_t buffer_size)
+ {
+-	struct index_extension *ext;
+ 	struct index_extension_header dest;
+ 	size_t total_size;
+ 
+@@ -2878,18 +2867,14 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
+ 		} else if (memcmp(dest.signature, INDEX_EXT_CONFLICT_NAME_SIG, 4) == 0) {
+ 			if (read_conflict_names(index, buffer + 8, dest.extension_size) < 0)
+ 				return -1;
+-		} else {
+-			/* Unknown extension; keep a copy of this. */
+-			ext = git__malloc(total_size);
+-			GIT_ERROR_CHECK_ALLOC(ext);
+-
+-			memcpy(ext->header.signature, dest.signature, 4);
+-			ext->header.extension_size = dest.extension_size;
+-
+-			memcpy(ext->data, buffer + sizeof(struct index_extension_header), ext->header.extension_size);
+-
+-			git_vector_insert_sorted(&index->extensions, ext, extension_ondup);
+ 		}
++		/*
++		 * Simple Git Desktop: any other optional extension is left out, as in
++		 * libgit2 1.9 and in Git. 2.0 keeps a copy and writes it back, but the
++		 * file monitor's data (FSMN), the untracked cache (UNTR) and the entry
++		 * offsets (EOIE, IEOT) describe the index as it was before the write.
++		 * See third_party/libgit2-sys/README.md, patch 15.
++		 */
+ 	} else {
+ 		/* we cannot handle non-ignorable extensions */
+ 		git_error_set(GIT_ERROR_INDEX, "unsupported mandatory extension: '%.4s'", dest.signature);
 ```
 
 ## Licence

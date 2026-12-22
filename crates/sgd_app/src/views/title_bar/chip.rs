@@ -4,13 +4,15 @@
 
 use gpui::{
     Anchor, Context, FocusHandle, FontWeight, InteractiveElement as _, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, anchored, deferred, div, point, prelude::*, px,
+    StatefulInteractiveElement as _, Styled, Window, anchored, deferred, div, point, prelude::*, px,
 };
 
 use super::{FlyoutKind, TitleBar};
 use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::controls::button::ring_visible;
 use crate::kit::{icon, middle_text, probe, tip};
 use crate::palette::Palette;
+use crate::views::rows::chrome_ring;
 
 /// What a chip shows.
 pub(super) struct Chip {
@@ -29,7 +31,7 @@ pub(super) struct Chip {
 }
 
 impl TitleBar {
-    pub(super) fn chip(&mut self, chip: Chip, palette: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn chip(&mut self, chip: Chip, palette: &Palette, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let Chip { kind, id, name, leading, text, parent, tooltip, enabled, width, focus } = chip;
         let open = self.flyout.as_ref().is_some_and(|f| f.kind == kind);
         let (bg, line) = if open {
@@ -45,6 +47,7 @@ impl TitleBar {
         } else {
             (palette.chrome_muted, palette.chrome_muted)
         };
+        let ring = ring_visible(&focus, window, cx);
         let button = div()
             .id(id)
             .a11y(A11y::button(name).help(text.clone()).expanded(open).disabled(!enabled))
@@ -97,6 +100,8 @@ impl TitleBar {
                     .child(probe(format!("chip:{}:chevron", kind.name())))
                     .child(super::icons::chevron("selector-chevron", open, muted, cx)),
             )
+            // (3 px: 2 outside the chip's own 1 px border)
+            .when(ring, |d| d.child(chrome_ring(format!("chip:{}:ring", kind.name()), 3., palette)))
             .when(!open, |d| d.tooltip(tip(tooltip)))
             .when(enabled, |d| {
                 d.on_click(cx.listener(move |this, click, window, cx| {

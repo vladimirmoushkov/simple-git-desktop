@@ -20,7 +20,7 @@ use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::kit::{self, ic, icon, icon_button, tip};
 use crate::palette::Palette;
 use crate::views::command::{self, BindCommand as _};
-use crate::views::rows::selection_bar;
+use crate::views::rows::{current_row_marks, selection_bar};
 
 /// The commit list's context menu (C#: the `ContextFlyout` of `CommitList`). Cherry-pick leads while another branch's
 /// history is shown, undo and squash follow otherwise; the commands hide themselves where they do not apply.
@@ -60,6 +60,7 @@ impl HistoryTab {
     pub(super) fn render_commit_row(
         &self,
         view_index: usize,
+        framed: bool,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
@@ -119,6 +120,7 @@ impl HistoryTab {
                         .when(selected, |d| d.bg(palette.row_selected))
                         .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                         .when(selected, |d| d.child(selection_bar(&palette)))
+                        .when(primary, |d| d.children(current_row_marks(framed, &palette)))
                         .child(
                             div()
                                 .flex_1()

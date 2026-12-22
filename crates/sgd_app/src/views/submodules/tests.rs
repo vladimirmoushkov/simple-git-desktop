@@ -171,6 +171,8 @@ fn the_list_shows_rows_by_attention_and_the_detail_follows_the_selection(cx: &mu
     // Down shows the next row's detail without opening anything: web, with its three commits.
     view.press("down");
     assert_eq!(selected(&mut view, &list).as_deref(), Some("libs/web"));
+    let row = view.bounds("list:selected-row").expect("a submodule is highlighted");
+    assert_eq!(view.bounds("list:focus-ring"), Some(row), "the keyboard frame of the submodule list");
     wait_detail(&mut view, &list, "the web commits", |list| {
         list.detail().has_commits() && list.detail().pull_latest_text == "Pull latest from main"
     });

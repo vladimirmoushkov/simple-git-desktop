@@ -137,7 +137,7 @@ impl ChangesTab {
         ];
         let stash_pane = cx.new(|cx| StashPane::new(stashes.clone(), focus.clone(), cx));
         let submodule_actions = shell.read(cx).submodule_actions().clone();
-        let submodules_pane = cx.new(|cx| SubmodulesPane::new(submodule_list, submodule_actions, cx));
+        let submodules_pane = cx.new(|cx| SubmodulesPane::new(submodule_list, submodule_actions, focus.clone(), cx));
         ChangesTab {
             stash_pane,
             submodules_pane,

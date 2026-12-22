@@ -294,6 +294,13 @@ fn w7_a_large_unchanged_file_is_recognised_and_a_changed_one_is_not() {
     // second the file was written and the second the index was (an entry is "racily clean" when the index is not
     // newer): a matter of the wall clock that differs between the two copies under load. So the index's own time is
     // set for both copies, and each answer is certain.
+    // (Outside Windows the change time cannot be put back, and it names another second in one copy or the other by chance:
+    // it is left out in both.)
+    if !cfg!(windows) {
+        pair.both(|d| {
+            git_ok(d, &["config", "core.trustctime", "false"]);
+        });
+    }
     for dir in [&pair.git, &pair.native] {
         let file = dir.join("big.bin");
         let times = std::fs::metadata(&file).unwrap().modified().unwrap();
@@ -317,7 +324,7 @@ fn w7_a_large_unchanged_file_is_recognised_and_a_changed_one_is_not() {
     // the index is newer by seconds: both trust the stat, which says unchanged
     index_at(10);
     let (git, ours) = switch_both("W7 large edited, not racy", &pair, "t");
-    assert_eq!(git, ours, "git {git}, ours {ours}");
+    assert!(git && ours, "git {git}, ours {ours}: both trust the stat data");
 }
 
 /// M4 (Windows): a path longer than Windows allows is refused before anything is written, unless `core.longpaths`.

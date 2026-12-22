@@ -833,6 +833,14 @@ fn end_to_end(
         {
             keys.push(format!("{kind}: Git says more, about nothing it did"));
         }
+        // Git reads the `.gitattributes` it has just left in conflict and complains about its marker lines on the error
+        // output, which is then all the command route reports; the rest of the result is compared below
+        (Err(a), Err(b))
+            if a.to_string().lines().all(|line| line.contains(" is not a valid attribute name: "))
+                && b.to_string().contains("Merge conflict in .gitattributes") =>
+        {
+            keys.push(format!("{kind}: Git complains about its conflict markers in .gitattributes"));
+        }
         (Err(a), Err(b)) if a.to_string() == b.to_string() => {}
         (a, b) => {
             violations.push(say(format!("the answers differ:\n  git: {a:?}\n  native: {b:?}")));

@@ -999,10 +999,31 @@ impl<'a> Link<'a> {
             }
             .into();
         }
-        if error.code() == git2::ErrorCode::Certificate
-            && let Some((host, der)) = self.state.pending_certificate.borrow().clone()
-        {
+        // libgit2's OpenSSL and SecureTransport clients lose the code when the callback leaves the verdict to the system:
+        // only their words are left
+        let certificate_refused = error.code() == git2::ErrorCode::Certificate
+            || (error.class() == git2::ErrorClass::Ssl
+                && [
+                    "the ssl certificate is invalid",
+                    "hostname does not match certificate",
+                    "untrusted connection error",
+                ]
+                .iter()
+                .any(|words| lower.contains(words)));
+        if certificate_refused && let Some((host, der)) = self.state.pending_certificate.borrow().clone() {
             return Git::untrusted_certificate_error(&host, self.port, &der);
+        }
+        // The proxy's own question (407). Its sign-in stands in the proxy's address; the server's is not asked for, and is
+        // never sent to the proxy.
+        if lower.contains("proxy authentication required") {
+            return git_error(
+                format!(
+                    "fatal: unable to access '{}': the proxy asks for a sign-in, or did not accept the one in its address \
+                     (HTTP 407). Set the user name and password in the address of the proxy.",
+                    self.display_url
+                ),
+                128,
+            );
         }
         if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
             if !self.is_ssh() {
@@ -1329,6 +1350,28 @@ mod tests {
             link.map_error(git2::Error::new(git2::ErrorCode::Auth, git2::ErrorClass::Http, "authentication required"));
         assert!(crate::needs_sign_in(&refused).is_some());
         assert_eq!(git.save_session_sign_in(url, "ann", true).unwrap(), crate::SaveOutcome::NotAccepted);
+    }
+
+    /// The words of libgit2's OpenSSL client, which gives no code when the callback leaves the verdict to the system.
+    #[test]
+    fn a_certificate_refused_without_a_code_and_a_proxys_question_are_told_apart_from_other_failures() {
+        let url = "https://example.test/r.git";
+        let git = Git::native(Vec::new());
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        *link.state.pending_certificate.borrow_mut() = Some(("example.test".to_string(), vec![1, 2, 3]));
+        let ssl =
+            |words: &str| link.map_error(git2::Error::new(git2::ErrorCode::GenericError, git2::ErrorClass::Ssl, words));
+        assert!(crate::untrusted_certificate(&ssl("the SSL certificate is invalid")).is_some());
+        assert!(crate::untrusted_certificate(&ssl("hostname does not match certificate")).is_some());
+        assert!(crate::untrusted_certificate(&ssl("SSL error: unknown error")).is_none());
+        let proxy = link.map_error(git2::Error::new(
+            git2::ErrorCode::Auth,
+            git2::ErrorClass::Http,
+            "proxy authentication required but no callback set",
+        ));
+        assert!(crate::needs_sign_in(&proxy).is_none() && format!("{proxy:#}").contains("407"), "{proxy:#}");
     }
 
     fn typed_sign_in(link: &Link<'_>) -> NeedsSignIn {

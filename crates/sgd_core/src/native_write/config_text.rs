@@ -307,6 +307,309 @@ pub fn edit_config(
     Ok(true)
 }
 
+/// One event of Git's config parser (`config.c`: `do_event`, `store_aux_event`): what it is and its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A header; `keys` when it is the section of the key being unset.
+    Section {
+        keys: bool,
+    },
+    /// A variable with its value, its line's end and any continuation lines; `matched` when it is the key.
+    Entry {
+        matched: bool,
+    },
+    Whitespace,
+    Comment,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Event {
+    kind: Kind,
+    begin: usize,
+    end: usize,
+}
+
+/// Git's `get_next_char` over bytes: a CR before an LF is read as the LF; past the end, `\n` with `eof` set.
+struct Source<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    eof: bool,
+}
+
+impl Source<'_> {
+    fn next(&mut self) -> u8 {
+        let Some(&c) = self.bytes.get(self.at) else {
+            self.eof = true;
+            return b'\n';
+        };
+        self.at += 1;
+        if c == b'\r' && self.bytes.get(self.at) == Some(&b'\n') {
+            self.at += 1;
+            return b'\n';
+        }
+        c
+    }
+}
+
+/// Git's `isspace` (`sane_ctype`): space, tab, LF and CR.
+fn git_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn key_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'-'
+}
+
+/// The section name of a header whose `[` was read (`get_base_var`, `get_extended_base_var`): lower case, with `.`
+/// and the subsection after it for `[section "subsection"]`. None where Git reports a bad config line.
+fn section_name(source: &mut Source<'_>) -> Option<String> {
+    let mut name = String::new();
+    loop {
+        let c = source.next();
+        if source.eof {
+            return None;
+        }
+        if c == b']' {
+            return (!name.is_empty()).then_some(name);
+        }
+        if git_space(c) {
+            let mut c = c;
+            loop {
+                if c == b'\n' {
+                    return None;
+                }
+                c = source.next();
+                if !git_space(c) {
+                    break;
+                }
+            }
+            if c != b'"' {
+                return None;
+            }
+            let mut subsection = Vec::new();
+            loop {
+                let mut c = source.next();
+                if c == b'\n' {
+                    return None;
+                }
+                if c == b'"' {
+                    break;
+                }
+                if c == b'\\' {
+                    c = source.next();
+                    if c == b'\n' {
+                        return None;
+                    }
+                }
+                subsection.push(c);
+            }
+            if source.next() != b']' {
+                return None;
+            }
+            return Some(format!("{name}.{}", String::from_utf8_lossy(&subsection)));
+        }
+        if !key_char(c) && c != b'.' {
+            return None;
+        }
+        name.push(c.to_ascii_lowercase() as char);
+    }
+}
+
+/// Reads a variable whose first letter `first` was read (`get_value`, `parse_value`), up to and with the end of its
+/// line; its name in lower case. None where Git reports a bad config line.
+fn entry_name(source: &mut Source<'_>, first: u8) -> Option<String> {
+    let mut name = String::from(first.to_ascii_lowercase() as char);
+    let mut c;
+    loop {
+        c = source.next();
+        if source.eof || !key_char(c) {
+            break;
+        }
+        name.push(c.to_ascii_lowercase() as char);
+    }
+    while c == b' ' || c == b'\t' {
+        c = source.next();
+    }
+    if c == b'\n' {
+        return Some(name);
+    }
+    if c != b'=' {
+        return None;
+    }
+    let (mut quote, mut comment) = (false, false);
+    loop {
+        let c = source.next();
+        if c == b'\n' {
+            return (!quote).then_some(name);
+        }
+        if comment || (git_space(c) && !quote) {
+            continue;
+        }
+        if !quote && (c == b';' || c == b'#') {
+            comment = true;
+            continue;
+        }
+        if c == b'\\' {
+            match source.next() {
+                b'\n' | b't' | b'b' | b'n' | b'\\' | b'"' => continue,
+                _ => return None,
+            }
+        }
+        if c == b'"' {
+            quote = !quote;
+        }
+    }
+}
+
+/// The events of Git's config parser over `text`, for unsetting `key` (lower case, `section.name`). None where Git
+/// would not read the file.
+fn events(text: &str, key: &str) -> Option<Vec<Event>> {
+    let (section, _) = key.rsplit_once('.')?;
+    let mut source = Source { bytes: text.as_bytes(), at: 0, eof: false };
+    if source.bytes.starts_with(b"\xef\xbb\xbf") {
+        source.at = 3;
+    } else if source.bytes.starts_with(b"\xef") {
+        return None;
+    }
+    let mut events = Vec::new();
+    // the event being read, and the section the variables belong to
+    let mut open: Option<Event> = None;
+    let mut current = String::new();
+    let mut comment = false;
+    // `do_event`: the event before ends where this one begins; white space after white space is one event
+    fn begin(events: &mut Vec<Event>, open: &mut Option<Event>, kind: Kind, offset: usize) {
+        if kind == Kind::Whitespace && open.is_some_and(|event| event.kind == Kind::Whitespace) {
+            return;
+        }
+        if let Some(mut event) = open.take() {
+            event.end = offset;
+            events.push(event);
+        }
+        *open = Some(Event { kind, begin: offset, end: offset });
+    }
+    loop {
+        let c = source.next();
+        let offset = source.at.saturating_sub(1);
+        if c == b'\n' {
+            if source.eof {
+                if let Some(mut event) = open.take() {
+                    event.end = source.bytes.len();
+                    events.push(event);
+                }
+                return Some(events);
+            }
+            begin(&mut events, &mut open, Kind::Whitespace, offset);
+            comment = false;
+            continue;
+        }
+        if comment {
+            continue;
+        }
+        if git_space(c) {
+            begin(&mut events, &mut open, Kind::Whitespace, offset);
+        } else if c == b'#' || c == b';' {
+            begin(&mut events, &mut open, Kind::Comment, offset);
+            comment = true;
+        } else if c == b'[' {
+            begin(&mut events, &mut open, Kind::Section { keys: false }, offset);
+            current = section_name(&mut source)?;
+            let keys = current == section;
+            open = open.map(|event| Event { kind: Kind::Section { keys }, ..event });
+        } else if c.is_ascii_alphabetic() {
+            begin(&mut events, &mut open, Kind::Entry { matched: false }, offset);
+            let name = entry_name(&mut source, c)?;
+            let matched = format!("{current}.{name}") == key;
+            open = open.map(|event| Event { kind: Kind::Entry { matched }, ..event });
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Git's `maybe_remove_section`: when the entry `seen[*at]` and the ones after it in `seen` are all the variables of
+/// their section and no comment is in or around it, the whole section goes (`begin`..`end` grow to cover it, `at`
+/// moves past the entries it took).
+fn maybe_remove_section(events: &[Event], seen: &[usize], begin: &mut usize, end: &mut usize, at: &mut usize) {
+    let mut taken = *at;
+    let mut section_seen = false;
+    let mut i = seen[taken];
+    while i > 0 {
+        match events[i - 1].kind {
+            Kind::Comment => return,
+            Kind::Entry { .. } => {
+                if !section_seen {
+                    return;
+                }
+                break;
+            }
+            Kind::Section { keys } => {
+                if !keys {
+                    break;
+                }
+                section_seen = true;
+            }
+            Kind::Whitespace => {}
+        }
+        i -= 1;
+    }
+    let from = events[i].begin;
+    let mut i = seen[taken] + 1;
+    while i < events.len() {
+        match events[i].kind {
+            Kind::Comment => return,
+            Kind::Section { keys: true } | Kind::Whitespace => {}
+            Kind::Section { keys: false } => break,
+            Kind::Entry { .. } => {
+                taken += 1;
+                if !(taken < seen.len() && i == seen[taken]) {
+                    return;
+                }
+            }
+        }
+        i += 1;
+    }
+    *at = taken;
+    *begin = from;
+    *end = if i < events.len() { events[i].begin } else { events[events.len() - 1].end };
+}
+
+/// `text` as `git config --unset-all <key>` leaves it (`git_config_set_multivar_in_file_gently` with no value, Git
+/// 2.18 and later): every variable named `key` (lower case, `section.name`) is removed with the white space before
+/// it on its line, and a section left with nothing in it goes too unless a comment is in or around it; text left
+/// before a cut ends its line. None when no variable has that name; Err when Git would not read the file.
+pub fn unset_all(text: &str, key: &str) -> std::result::Result<Option<String>, String> {
+    let events = events(text, key).ok_or_else(|| "Git reports a bad line in the configuration file".to_string())?;
+    let seen: Vec<usize> = (0..events.len()).filter(|&i| events[i].kind == Kind::Entry { matched: true }).collect();
+    if seen.is_empty() {
+        return Ok(None);
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let (mut copy_begin, mut at) = (0usize, 0usize);
+    while at < seen.len() {
+        let event = events[seen[at]];
+        let (mut copy_end, mut replace_end) = (event.begin, event.end);
+        maybe_remove_section(&events, &seen, &mut copy_end, &mut replace_end, &mut at);
+        while copy_end > 0 && git_space(bytes[copy_end - 1]) && bytes[copy_end - 1] != b'\n' {
+            copy_end -= 1;
+        }
+        // what stays before the cut ends its line
+        let new_line = copy_end > 0 && bytes[copy_end - 1] != b'\n';
+        if copy_end > copy_begin {
+            out.extend_from_slice(&bytes[copy_begin..copy_end]);
+            if new_line {
+                out.push(b'\n');
+            }
+        }
+        copy_begin = replace_end;
+        at += 1;
+    }
+    if copy_begin < bytes.len() {
+        out.extend_from_slice(&bytes[copy_begin..]);
+    }
+    String::from_utf8(out).map(Some).map_err(|_| "the configuration file is not UTF-8".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

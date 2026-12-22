@@ -256,6 +256,25 @@ impl RepositoryPreferences {
     pub fn forget_in(settings: &mut AppSettings, common_directory: &str) {
         CommitIdentities::forget(settings, common_directory);
         RemoteAuthenticationStore::forget(settings, common_directory);
+        Self::set_refresh_from_file_changes(settings, common_directory, true);
+    }
+
+    /// Repository settings' "Refresh from file changes" (on unless turned off for this repository).
+    pub fn refreshes_from_file_changes(settings: &AppSettings, common_directory: &str) -> bool {
+        !settings
+            .refresh_from_file_changes_off
+            .iter()
+            .any(|off| PathKeys::same(Some(off.as_str()), Some(common_directory)))
+    }
+
+    /// Turns "Refresh from file changes" on or off for a repository.
+    pub fn set_refresh_from_file_changes(settings: &mut AppSettings, common_directory: &str, on: bool) {
+        settings
+            .refresh_from_file_changes_off
+            .retain(|off| !PathKeys::same(Some(off.as_str()), Some(common_directory)));
+        if !on {
+            settings.refresh_from_file_changes_off.push(PathKeys::normalize(common_directory));
+        }
     }
 
     /// Sets the alias of a registered repository (empty clears it). Returns false when it is not registered.

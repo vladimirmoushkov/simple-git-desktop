@@ -145,11 +145,82 @@ impl Git {
         Ok(status)
     }
 
+    /// `status`, read again only where `journal` (what a watch of the working folder saw since the last call for this
+    /// checkout) says something changed; the rest is the last answer's. Anything the journal cannot vouch for (another
+    /// index, HEAD or configuration, a lost event, a journal that does not start where the last answer was read) is a
+    /// full read, so the answer is always the full read's. `last_route("status")` is `"incremental"` when only the
+    /// journal's paths were read. A command-route instance without the in-process status reads `status`. A working
+    /// folder on a network drive or share is always read in full: its change notifications are not to be trusted
+    /// (design note `speedup-native`, 3.6).
+    pub fn status_since(
+        &self,
+        location: &RepositoryLocation,
+        journal: &crate::WatchJournal,
+    ) -> Result<RepositoryStatus> {
+        let Some(worktree) = &location.worktree_path else {
+            return self.status(location);
+        };
+        let untrusted;
+        let journal = if journal.paths.is_some() && crate::speed_up::is_network_path(worktree) {
+            untrusted = crate::WatchJournal { paths: None, ..journal.clone() };
+            &untrusted
+        } else {
+            journal
+        };
+        let route = |incremental: bool| if incremental { "incremental" } else { "native" };
+        if self.is_native() {
+            if self.read_options().status == ReadRoute::Command {
+                return self.status(location);
+            }
+            let key = location.git_directory.to_string_lossy().to_string();
+            let incremental = std::cell::Cell::new(false);
+            let scanned = self.engine().scans.run(&key, |stop| {
+                read_with_retries(
+                    || native::read_status_since(self, location, journal, stop),
+                    std::time::Duration::from_millis(40),
+                )
+                .map(|(status, only_paths)| {
+                    incremental.set(only_paths);
+                    status
+                })
+            });
+            return match scanned {
+                Ok(status) => {
+                    self.used_route("status", route(incremental.get()));
+                    Ok(status)
+                }
+                Err(decline) if decline.is_transient() => Err(busy_error("status", decline.reason().to_string())),
+                Err(decline) => Err(unsupported_error("read the status", decline.reason().to_string())),
+            };
+        }
+        if self.use_native_status(location, self.read_options())
+            && let Ok((status, incremental)) = native::read_status_since(self, location, journal, &|| false)
+            && status.unread.is_empty()
+        {
+            self.used_route("status", route(incremental));
+            return Ok(status);
+        }
+        self.status(location)
+    }
+
     /// `status`, but a status the built-in engine refuses (`Unsupported`) still opens the checkout: HEAD, the branch,
     /// the upstream and the operation are read without the working folder, and `refused` carries the reason for
     /// Changes to show. Any other failure is returned as it is.
     pub fn status_or_refusal(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
-        match self.status(location) {
+        self.or_refusal(location, self.status(location))
+    }
+
+    /// `status_or_refusal` read with `status_since`: only the journal's paths again when it can vouch for the rest.
+    pub fn status_since_or_refusal(
+        &self,
+        location: &RepositoryLocation,
+        journal: &crate::WatchJournal,
+    ) -> Result<RepositoryStatus> {
+        self.or_refusal(location, self.status_since(location, journal))
+    }
+
+    fn or_refusal(&self, location: &RepositoryLocation, read: Result<RepositoryStatus>) -> Result<RepositoryStatus> {
+        match read {
             Err(error) if self.is_native() && unsupported(&error).is_some() => {
                 native::read_status_basics(self, location, format!("{error:#}")).map_err(|_| error)
             }

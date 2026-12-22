@@ -1,5 +1,6 @@
-//! The body of the Repository settings dialog: alias, commit identity, "Speed up Git" and the remote (its choice, name,
-//! URL, authentication, HTTPS account and the connection check). Port of
+//! The body of the Repository settings dialog: alias, commit identity, "Speed up Git" (under the built-in engine
+//! "Refresh from file changes", with a line and Turn off for Git's own speed-ups left on) and the remote (its choice,
+//! name, URL, authentication, HTTPS account and the connection check). Port of
 //! `Views/Dialogs/RepositorySettingsDialogView.axaml(.cs)`; the account list loads when its list opens.
 
 use gpui::{
@@ -7,7 +8,7 @@ use gpui::{
     SharedString, Styled as _, Subscription, Window, div, px,
 };
 use sgd_workspace::dialogs::DialogActions as _;
-use sgd_workspace::settings::RepositorySettingsDialog;
+use sgd_workspace::settings::{REFRESH_HINT, REFRESH_LABEL, RepositorySettingsDialog};
 
 use super::authentication_view::{AuthenticationView, AuthenticationViewEvent};
 use crate::controls::{
@@ -29,6 +30,8 @@ pub struct RepositorySettingsView {
     account: Entity<ComboText>,
     edit_identities: FocusHandle,
     speed_up: FocusHandle,
+    refresh: FocusHandle,
+    turn_off: FocusHandle,
     cancel_work: FocusHandle,
     check: FocusHandle,
     accounts: FocusHandle,
@@ -108,6 +111,8 @@ impl RepositorySettingsView {
             account,
             edit_identities: cx.focus_handle().tab_stop(true),
             speed_up: cx.focus_handle().tab_stop(true),
+            refresh: cx.focus_handle().tab_stop(true),
+            turn_off: cx.focus_handle().tab_stop(true),
             cancel_work: cx.focus_handle().tab_stop(true),
             check: cx.focus_handle().tab_stop(true),
             accounts: cx.focus_handle().tab_stop(true),
@@ -167,6 +172,9 @@ impl Render for RepositorySettingsView {
             (dialog.account().to_string(), dialog.account_choices().to_vec(), dialog.is_loading_accounts());
         let (speed_label, speed_on, speed_enabled, speed_hint) =
             (dialog.speed_up_label(), dialog.speed_up(), dialog.can_change_speed_up(), dialog.speed_up_hint());
+        let (refresh_offered, refresh_on, refresh_enabled) =
+            (dialog.refresh_offered(), dialog.refresh_from_changes(), dialog.can_change_refresh());
+        let (git_line, can_turn_off) = (dialog.git_speed_ups_line(), dialog.can_turn_off_git_speed_ups());
 
         sync_input(&self.alias, &alias, true, cx);
         sync_input(&self.remote_name, &new_name, can_edit, cx);
@@ -214,6 +222,41 @@ impl Render for RepositorySettingsView {
                         .on_toggle(move |on, _, cx| speed_dialog.update(cx, |dialog, cx| dialog.set_speed_up(on, cx))),
                 )
                 .child(hint_line(speed_hint, false, true, &palette))
+        });
+        let refresh_dialog = self.dialog.clone();
+        let turn_off_dialog = self.dialog.clone();
+        let refresh_box = refresh_offered.then(|| {
+            div()
+                .child(
+                    CheckBox::new("refresh-from-changes", REFRESH_LABEL, refresh_on)
+                        .help(REFRESH_HINT)
+                        .enabled(refresh_enabled)
+                        .focus(&self.refresh)
+                        .on_toggle(move |on, _, cx| {
+                            refresh_dialog.update(cx, |dialog, cx| dialog.set_refresh_from_changes(on, cx))
+                        }),
+                )
+                .child(hint_line(REFRESH_HINT, false, true, &palette))
+                .children(git_line.map(|line| {
+                    div()
+                        .mt(px(8.))
+                        .ml(px(28.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).child(hint_line(line, false, false, &palette).mt(px(0.))))
+                        .child(
+                            Button::new("repo-turn-off-git-speed-ups", "Turn off")
+                                .compact()
+                                .enabled(can_turn_off)
+                                .focus(&self.turn_off)
+                                .tooltip("Remove Git's file monitor and untracked-files cache from this repository's Git settings")
+                                .on_press(move |_, cx| {
+                                    turn_off_dialog.update(cx, |dialog, cx| dialog.turn_off_git_speed_ups(cx))
+                                }),
+                        )
+                }))
         });
 
         let cancel_dialog = self.dialog.clone();
@@ -326,6 +369,7 @@ impl Render for RepositorySettingsView {
             )
             .child(identity_box)
             .children(speed_box)
+            .children(refresh_box)
             .child(
                 div()
                     .flex()

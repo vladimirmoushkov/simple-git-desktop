@@ -317,31 +317,32 @@ pub(crate) fn remote_url(git: &Git, location: &RepositoryLocation, name: &str) -
     }
 }
 
-/// `git remote get-url --push --all -- <remote>`: the push URLs (`remote.<n>.pushurl`, else the URLs), each after
-/// `url.<base>.pushInsteadOf` / `insteadOf` rewriting, which this read does not apply and so declines.
+/// `git remote get-url --push --all -- <remote>`: the push URLs, `url.<base>.insteadOf` and `pushInsteadOf` applied as
+/// Git applies them (`network_native::remote_addresses`, which the engine's push follows too). A rule or an address
+/// without a value, or one that is not text, stops Git or cannot be followed: it is a decline, never a guess.
 pub(crate) fn push_urls(git: &Git, directory: &Path, remote: &str) -> Result<Vec<String>, Decline> {
     let (_, repo) = config_handle(git, directory)?;
     let config = repo.config().or_decline("the configuration cannot be read")?;
-    if config.entries(Some("^url\\.")).is_ok_and(|mut entries| entries.next().is_some()) {
-        return Err(Decline::new("url.<base>.insteadOf settings rewrite addresses, which this read does not apply"));
+    let mut rules = config.entries(Some(r"^url\..*insteadof$")).or_decline("the configuration cannot be read")?;
+    while let Some(rule) = rules.next() {
+        let rule = rule.or_decline("the configuration cannot be read")?;
+        if !rule.has_value() {
+            return Err(Decline::new("a url.<base>.insteadOf setting has no value"));
+        }
+        std::str::from_utf8(rule.name_bytes()).or_decline("a url.<base>.insteadOf setting is not text")?;
+        std::str::from_utf8(rule.value_bytes()).or_decline("a url.<base>.insteadOf setting is not text")?;
     }
-    let values = |key: String| -> Result<Vec<String>, Decline> {
-        let mut found = Vec::new();
+    for key in [format!("remote.{remote}.url"), format!("remote.{remote}.pushurl")] {
         let mut entries = config.multivar(&key, None).or_decline("the configuration cannot be read")?;
         while let Some(entry) = entries.next() {
             let entry = entry.or_decline("the configuration cannot be read")?;
             if !entry.has_value() {
                 return Err(Decline::new("a remote's URL has no value"));
             }
-            found.push(std::str::from_utf8(entry.value_bytes()).or_decline("a remote's URL is not text")?.to_string());
+            std::str::from_utf8(entry.value_bytes()).or_decline("a remote's URL is not text")?;
         }
-        Ok(found)
-    };
-    let pushed = values(format!("remote.{remote}.pushurl"))?;
-    if !pushed.is_empty() {
-        return Ok(pushed);
     }
-    values(format!("remote.{remote}.url"))
+    Ok(crate::network_native::remote_addresses(&config, remote, true))
 }
 
 /// The values of `branch.<name>.merge` in the order Git reads them: the system and global files before the local one,
@@ -408,6 +409,8 @@ pub(crate) fn upstream(
 ) -> Result<Option<crate::revisions::Upstream>, Decline> {
     let (_, repo) = config_handle(git, directory)?;
     let config = repo.config().or_decline("the configuration cannot be read")?;
+    // libgit2 loads the remote below, and ends the process on an address rule without a value
+    crate::network_policy::check_values_present(&config).map_err(|error| Decline::new(error.to_string()))?;
     let text = |key: String| config.get_string(&key).ok();
     let (Some(remote), Some(merge)) = (text(format!("branch.{branch}.remote")), first_merge(&config, branch)) else {
         return Ok(None);

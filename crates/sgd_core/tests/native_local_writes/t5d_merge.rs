@@ -310,7 +310,7 @@ fn the_hooks_a_merge_runs_are_gits_and_in_its_order() {
                 let body = format!(
                     "#!/bin/sh\necho \"== {hook} $* [$(ls .git | grep -E '^(MERGE_HEAD|MERGE_MODE|MERGE_MSG|ORIG_HEAD|AUTO_MERGE)$' | tr '\\n' ' ')] $(head -1 .git/MERGE_MSG 2>/dev/null)\" >> .git/hooklog\n"
                 );
-                std::fs::write(folder.join(hook), body).unwrap();
+                crate::common::write_hook(folder.join(hook), body).unwrap();
             }
         });
         let (o, n) = merge_both(&pair, "side", T0 + 300);
@@ -348,7 +348,7 @@ fn install_hook(pair: &Pair, name: &str, body: &str) {
     pair.both(|d| {
         let folder = git_dir(d).join("hooks");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+        crate::common::write_hook(folder.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
     });
 }
 

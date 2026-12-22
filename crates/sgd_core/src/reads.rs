@@ -145,6 +145,55 @@ impl Git {
         Ok(status)
     }
 
+    /// `status`, read again only where `journal` (what a watch of the working folder saw since the last call for this
+    /// checkout) says something changed; the rest is the last answer's. Anything the journal cannot vouch for (another
+    /// index, HEAD or configuration, a lost event, a journal that does not start where the last answer was read) is a
+    /// full read, so the answer is always the full read's. `last_route("status")` is `"incremental"` when only the
+    /// journal's paths were read. A command-route instance without the in-process status reads `status`.
+    pub fn status_since(
+        &self,
+        location: &RepositoryLocation,
+        journal: &crate::WatchJournal,
+    ) -> Result<RepositoryStatus> {
+        if location.worktree_path.is_none() {
+            return self.status(location);
+        }
+        let route = |incremental: bool| if incremental { "incremental" } else { "native" };
+        if self.is_native() {
+            if self.read_options().status == ReadRoute::Command {
+                return self.status(location);
+            }
+            let key = location.git_directory.to_string_lossy().to_string();
+            let incremental = std::cell::Cell::new(false);
+            let scanned = self.engine().scans.run(&key, |stop| {
+                read_with_retries(
+                    || native::read_status_since(self, location, journal, stop),
+                    std::time::Duration::from_millis(40),
+                )
+                .map(|(status, only_paths)| {
+                    incremental.set(only_paths);
+                    status
+                })
+            });
+            return match scanned {
+                Ok(status) => {
+                    self.used_route("status", route(incremental.get()));
+                    Ok(status)
+                }
+                Err(decline) if decline.is_transient() => Err(busy_error("status", decline.reason().to_string())),
+                Err(decline) => Err(unsupported_error("read the status", decline.reason().to_string())),
+            };
+        }
+        if self.use_native_status(location, self.read_options())
+            && let Ok((status, incremental)) = native::read_status_since(self, location, journal, &|| false)
+            && status.unread.is_empty()
+        {
+            self.used_route("status", route(incremental));
+            return Ok(status);
+        }
+        self.status(location)
+    }
+
     /// `status`, but a status the built-in engine refuses (`Unsupported`) still opens the checkout: HEAD, the branch,
     /// the upstream and the operation are read without the working folder, and `refused` carries the reason for
     /// Changes to show. Any other failure is returned as it is.

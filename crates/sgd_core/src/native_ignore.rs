@@ -56,7 +56,14 @@ pub(crate) struct Ignore {
     info: Option<Rules>,
     global: Option<Rules>,
     folders: Mutex<HashMap<String, Arc<Folder>>>,
+    /// A digest of the files outside the checkout that were read (`info/exclude`, `core.excludesFile`): an incremental
+    /// status is valid only while it is the same.
+    inputs: u64,
 }
+
+/// One folder for the walk to list: whether only its tracked files are looked at, whether a junction lies on the way,
+/// and, for the first folders of a scoped walk, the names (folded with `core.ignorecase`) of the only entries listed.
+type WorkItem = (String, bool, bool, Option<Arc<HashSet<String>>>);
 
 impl Ignore {
     /// `xdg_ignore`: `<xdg>/git/ignore`, which Git reads only when `core.excludesFile` is not set.
@@ -67,18 +74,28 @@ impl Ignore {
         worktree: &Path,
     ) -> Result<Ignore, Decline> {
         let fold = config.get_bool("core.ignorecase").unwrap_or(false);
+        use std::hash::{Hash, Hasher};
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
         let global = match named_file(config, "core.excludesFile", xdg_ignore)? {
-            Some(file) => read_file(&file, false)?.map(|bytes| parse(&bytes)),
+            Some(file) => read_file(&file, false)?.inspect(|bytes| bytes.hash(&mut digest)).map(|bytes| parse(&bytes)),
             None => None,
         };
-        let info = read_file(&common_directory.join("info").join("exclude"), false)?.map(|bytes| parse(&bytes));
+        let info = read_file(&common_directory.join("info").join("exclude"), false)?
+            .inspect(|bytes| (1u8, bytes).hash(&mut digest))
+            .map(|bytes| parse(&bytes));
         Ok(Ignore {
             worktree: worktree.to_path_buf(),
             fold,
             info: info.map(Arc::new),
             global: global.map(Arc::new),
             folders: Mutex::new(HashMap::new()),
+            inputs: digest.finish(),
         })
+    }
+
+    /// A digest of the rule files outside the checkout this instance read.
+    pub(crate) fn inputs(&self) -> u64 {
+        self.inputs
     }
 
     /// Whether Git ignores `path` (relative to the checkout, with `/`, no trailing slash); `is_dir` says it is a
@@ -170,26 +187,98 @@ impl Ignore {
     /// The folders are read by `threads` workers: opening and listing a folder costs most, and it waits on the file
     /// system, so a checkout of 10,000 folders is walked in a fraction of the time (and beside libgit2's own walk).
     pub(crate) fn walk(&self, tracked: &Tracked<'_>, threads: usize) -> Result<Walked, Decline> {
+        self.walk_from(tracked, threads, vec![(String::new(), false, false, None)])
+    }
+
+    /// The part of [`walk`](Self::walk) at and below `roots` (paths relative to the checkout, none below another, not
+    /// the top folder): what the whole walk finds there, and nothing else. Each root is looked at as the whole walk
+    /// looks at it when it lists the root's folder, so the folders above it are asked the same questions first (an
+    /// excluded folder, a submodule, a nested repository, a folder that is gone). None when a link stands on the way to
+    /// a root: Git reads through it, and only the whole walk follows that.
+    pub(crate) fn walk_scoped(
+        &self,
+        tracked: &Tracked<'_>,
+        threads: usize,
+        roots: &[String],
+    ) -> Result<Option<Walked>, Decline> {
+        let mut by_folder: HashMap<String, HashSet<String>> = HashMap::new();
+        for root in roots {
+            let (folder, name) = root.rsplit_once('/').unwrap_or(("", root.as_str()));
+            by_folder.entry(folder.to_string()).or_default().insert(self.folded(name));
+        }
+        let mut start = Vec::new();
+        for (folder, names) in by_folder {
+            match self.reached(tracked, &folder)? {
+                Reach::Listed(only_tracked) => start.push((folder, only_tracked, false, Some(Arc::new(names)))),
+                Reach::Not => {}
+                Reach::ThroughLink => return Ok(None),
+            }
+        }
+        if start.is_empty() {
+            return Ok(Some(Walked::default()));
+        }
+        self.walk_from(tracked, threads, start).map(Some)
+    }
+
+    fn folded(&self, name: &str) -> String {
+        if self.fold { name.to_ascii_lowercase() } else { name.to_string() }
+    }
+
+    /// Whether the whole walk lists `folder`, and how: each folder on the way is asked what `list` asks of it.
+    fn reached(&self, tracked: &Tracked<'_>, folder: &str) -> Result<Reach, Decline> {
+        let mut only_tracked = false;
+        let mut at = 0;
+        while at < folder.len() {
+            let end = folder[at..].find('/').map_or(folder.len(), |slash| at + slash);
+            let path = &folder[..end];
+            at = end + 1;
+            let full = self.worktree.join(path);
+            let metadata = match std::fs::symlink_metadata(&full) {
+                Ok(metadata) => metadata,
+                Err(error)
+                    if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
+                {
+                    return Ok(Reach::Not);
+                }
+                Err(error) => {
+                    return Err(Decline::transient(format!("{} could not be read ({error})", full.display())));
+                }
+            };
+            if metadata.file_type().is_symlink() {
+                return Ok(Reach::ThroughLink);
+            }
+            if !metadata.is_dir() || tracked.is_gitlink(path) {
+                return Ok(Reach::Not);
+            }
+            if only_tracked || self.is_ignored(path, true)? {
+                if !tracked.holds_files_below(path) {
+                    return Ok(Reach::Not);
+                }
+                only_tracked = true;
+                continue;
+            }
+            if full.join(".git").exists() && !tracked.holds_files_below(path) {
+                return Ok(Reach::Not);
+            }
+        }
+        Ok(Reach::Listed(only_tracked))
+    }
+
+    fn walk_from(&self, tracked: &Tracked<'_>, threads: usize, start: Vec<WorkItem>) -> Result<Walked, Decline> {
         struct Work {
-            /// A folder, whether only its tracked files are looked at (an ignored folder that holds some), and whether
-            /// a junction lies on the way to it (Git reads through it as through a folder).
-            queue: Vec<(String, bool, bool)>,
+            /// The folders still to list (see `WorkItem`).
+            queue: Vec<WorkItem>,
             busy: usize,
             found: Walked,
             failed: Option<Decline>,
         }
-        let work = Mutex::new(Work {
-            queue: vec![(String::new(), false, false)],
-            busy: 0,
-            found: Walked::default(),
-            failed: None,
-        });
+        let work = Mutex::new(Work { queue: start, busy: 0, found: Walked::default(), failed: None });
         let wake = Condvar::new();
         std::thread::scope(|scope| {
             for _ in 0..threads.max(1) {
                 scope.spawn(|| {
                     loop {
-                        let (directory, only_tracked, through) = {
+                        let (directory, only_tracked, through, only) = {
                             let mut state = work.lock().expect("the walk state is not poisoned");
                             loop {
                                 if state.failed.is_some() || (state.queue.is_empty() && state.busy == 0) {
@@ -208,7 +297,15 @@ impl Ignore {
                         // A panic in one folder must not leave `busy` raised: the other workers would wait for it for
                         // ever (and `thread::scope` with them). It ends the walk as a refusal, like any other failure.
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.list(&directory, only_tracked, through, tracked, &mut local, &mut below)
+                            self.list(
+                                &directory,
+                                only_tracked,
+                                through,
+                                only.as_deref(),
+                                tracked,
+                                &mut local,
+                                &mut below,
+                            )
                         }))
                         .unwrap_or_else(|_| {
                             Err(Decline::new("a folder of the working tree could not be listed (an internal error)"))
@@ -242,15 +339,18 @@ impl Ignore {
 
     /// One folder of the walk: its untracked files and nested repositories go to `found`, the folders to enter next to
     /// `below`. The tracked files whose stat data no longer fits the index (`Tracked::with_stat`) go to `found.stale`;
-    /// `only_tracked` is a folder a rule ignores that holds tracked files, where nothing else is looked at.
+    /// `only_tracked` is a folder a rule ignores that holds tracked files, where nothing else is looked at. `only`: the
+    /// only names listed (folded with `core.ignorecase`), for the first folders of a scoped walk.
+    #[allow(clippy::too_many_arguments)]
     fn list(
         &self,
         directory: &str,
         only_tracked: bool,
         through: bool,
+        only: Option<&HashSet<String>>,
         tracked: &Tracked<'_>,
         found: &mut Walked,
-        below: &mut Vec<(String, bool, bool)>,
+        below: &mut Vec<WorkItem>,
     ) -> Result<(), Decline> {
         #[cfg(test)]
         if tests::PANIC_IN_FOLDER.lock().unwrap().as_deref() == Some(directory) {
@@ -264,7 +364,7 @@ impl Ignore {
                 .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
-                if only_tracked {
+                if only_tracked || only.is_some() {
                     continue;
                 }
                 let shown = format!("{directory}/{}", name.to_string_lossy());
@@ -272,6 +372,9 @@ impl Ignore {
                 continue;
             };
             if name == ".git" || (self.fold && name.eq_ignore_ascii_case(".git")) {
+                continue;
+            }
+            if only.is_some_and(|names| !names.contains(&self.folded(name))) {
                 continue;
             }
             let path = if directory.is_empty() { name.to_string() } else { format!("{directory}/{name}") };
@@ -299,7 +402,7 @@ impl Ignore {
                 if only_tracked || self.is_ignored(&path, true)? {
                     // Not listed, but a tracked file below it can still have changed.
                     if (tracked.stat_wanted() || replaces_tracked) && tracked.holds_files_below(&path) {
-                        below.push((path, true, through || replaces_tracked));
+                        below.push((path, true, through || replaces_tracked, None));
                     }
                     continue;
                 }
@@ -307,7 +410,7 @@ impl Ignore {
                     found.nested.push(format!("{path}/"));
                     continue;
                 }
-                below.push((path, false, through || replaces_tracked));
+                below.push((path, false, through || replaces_tracked, None));
             } else if tracked.has_file(&path) {
                 if through {
                     found.through_links.push(path.clone());
@@ -419,6 +522,14 @@ impl<'a> Tracked<'a> {
         let at = index.entries.partition_point(|entry| entry.path.as_bytes() < prefix.as_bytes());
         index.entries.get(at).is_some_and(|entry| entry.path.starts_with(&prefix))
     }
+}
+
+/// Whether the whole walk lists a folder: `Listed(only_tracked)`, `Not` (it is gone, excluded without tracked files, a
+/// submodule or a nested repository, or below one), or a link stands on the way.
+enum Reach {
+    Listed(bool),
+    Not,
+    ThroughLink,
 }
 
 /// What `Ignore::walk` found.

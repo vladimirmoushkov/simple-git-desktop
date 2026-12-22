@@ -28,6 +28,7 @@ mod mutation;
 mod native;
 mod native_conflict_side;
 mod native_ignore;
+mod native_incremental;
 mod native_lfs;
 mod native_open;
 mod native_patch;
@@ -103,6 +104,7 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
+pub use native_incremental::WatchJournal;
 pub use native_ignore::IgnoreAnswer;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,

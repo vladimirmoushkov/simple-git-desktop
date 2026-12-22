@@ -79,6 +79,8 @@ pub(crate) struct Native {
     pub scans: crate::scan_gate::ScanGate,
     /// Digests of LFS files in the working folder (`native_lfs`).
     pub lfs: crate::native_lfs::LfsCache,
+    /// The last status of the checkouts read incrementally (`native_incremental`).
+    pub statuses: crate::native_incremental::StatusCache,
 }
 
 impl std::fmt::Debug for Native {
@@ -102,6 +104,7 @@ impl Native {
             opened: AtomicUsize::new(0),
             scans: Default::default(),
             lfs: Default::default(),
+            statuses: Default::default(),
         }
     }
 }
@@ -788,6 +791,36 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
     read_status_with(git, location, false, &|| false)
 }
 
+/// The status, read again only where `journal` says the working folder changed since the status kept for this checkout
+/// (`native_incremental`), else in full; the answer is kept for the next journal. The second value says whether only
+/// the journal's paths were read.
+pub(crate) fn read_status_since(
+    git: &Git,
+    location: &RepositoryLocation,
+    journal: &crate::native_incremental::WatchJournal,
+    stop: &dyn Fn() -> bool,
+) -> Result<(RepositoryStatus, bool), Decline> {
+    let cache = &git.engine().statuses;
+    let kept = cache.get(&location.git_directory).filter(|kept| kept.position == journal.since);
+    let previous = match (&kept, &journal.paths) {
+        (Some(kept), Some(paths)) => Some((kept, paths.as_slice())),
+        _ => None,
+    };
+    match read_status_from(git, location, false, stop, previous, true) {
+        Ok(read) => {
+            if let Some(mut kept) = read.kept {
+                kept.position = journal.now;
+                cache.put(kept);
+            }
+            Ok((read.status, read.incremental))
+        }
+        Err(decline) => {
+            cache.forget(&location.git_directory);
+            Err(decline)
+        }
+    }
+}
+
 /// Whether the workspace status may leave the submodules' content out, as the command route does for the same
 /// checkout and configuration (`Git::can_leave_submodule_content`): no configuration sets a submodule ignore rule
 /// (`submodule.<name>.ignore`, `diff.ignoreSubmodules`, an `ignore` line of `.gitmodules` or of the worktree's own
@@ -835,6 +868,40 @@ fn read_status_with(
     no_renames: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<RepositoryStatus, Decline> {
+    read_status_from(git, location, no_renames, stop, None, false).map(|read| read.status)
+}
+
+/// What `read_status_from` read.
+struct StatusRead {
+    status: RepositoryStatus,
+    /// What the next incremental status starts from (when asked to keep it).
+    kept: Option<crate::native_incremental::Kept>,
+    /// Only the journal's paths were read; the other rows are the kept status's.
+    incremental: bool,
+}
+
+/// What a scan learns besides the rows, for the kept status.
+#[derive(Default)]
+struct ScanFacts {
+    /// The walk read through a link that stands where a tracked folder was.
+    through_links: bool,
+    /// Staged additions and deletions: a rename pairs them across the checkout, so they are always read again.
+    always: Vec<String>,
+    /// Every path whose index entry differs from HEAD (`Scope::exact`).
+    staged: Vec<String>,
+}
+
+/// `read_status_with`; with `previous` (the kept status and the paths changed since), reads only those paths when the
+/// inputs are the kept ones (`native_incremental`); with `keep`, returns what the next incremental status needs.
+fn read_status_from(
+    git: &Git,
+    location: &RepositoryLocation,
+    no_renames: bool,
+    stop: &dyn Fn() -> bool,
+    previous: Option<(&crate::native_incremental::Kept, &[String])>,
+    keep: bool,
+) -> Result<StatusRead, Decline> {
+    use crate::native_incremental as incremental;
     checkpoint(stop)?;
     git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
@@ -922,18 +989,101 @@ fn read_status_with(
     // The workspace status leaves the submodules' content out where the command route does (what changed inside is read
     // apart, `Git::count_changes_inside`); the count inside a submodule (`no_renames`) is the whole status.
     let leave_content = !no_renames && can_leave_submodule_content(git, location, &config);
-    let mut changes = collect_changes(
-        repo,
-        directory,
-        index.as_deref(),
-        &config,
-        tip,
-        no_renames,
-        leave_content,
-        &mut exceptions,
-        &rules,
-        &ignore,
-    )?;
+    let fold = config_bool(&config, "core.ignorecase").unwrap_or(false);
+    let inputs = keep.then(|| {
+        let attributes = git.standard_attribute_locations().ok();
+        let info = location.common_directory.join("info").join("attributes");
+        incremental::Inputs {
+            index: if index_missing { None } else { incremental::index_identity(&index_path) },
+            tip,
+            branch: branch.clone(),
+            operation: operation_before.clone(),
+            config: incremental::config_digest(&config),
+            ignore: ignore.inputs(),
+            attributes: incremental::files_digest(
+                attributes
+                    .iter()
+                    .flat_map(|found| [found.system.as_deref(), found.xdg.as_deref()])
+                    .flatten()
+                    .chain([info.as_path()]),
+            ),
+            leave_content,
+        }
+    });
+    // Only the journal's paths are read again when nothing else the rows depend on changed.
+    let area = match (previous, &inputs) {
+        (Some((kept, paths)), Some(inputs))
+            if !index_missing
+                && kept.inputs == *inputs
+                && !kept.through_links
+                && !incremental::too_many(paths.len(), kept.entries)
+                && !kept.scanned_unread.iter().any(|unread| unread.reason == NOT_TEXT) =>
+        {
+            let area = incremental::Scope::new(paths.iter().map(String::as_str), fold)
+                .with(&kept.always)
+                .with_exact(&kept.always, &kept.staged);
+            (!area.is_everything()).then_some((area, kept))
+        }
+        _ => None,
+    };
+    let unread_before = exceptions.unread.len();
+    let mut facts = ScanFacts::default();
+    let scoped = match &area {
+        Some((area, _)) => {
+            let before = exceptions.clone();
+            let changes = collect_changes(
+                repo,
+                directory,
+                index.as_deref(),
+                &config,
+                tip,
+                no_renames,
+                leave_content,
+                &mut exceptions,
+                &rules,
+                &ignore,
+                Some(area),
+                &mut facts,
+            )?;
+            if changes.is_none() {
+                exceptions = before;
+                facts = ScanFacts::default();
+            }
+            changes
+        }
+        None => None,
+    };
+    let incremental = scoped.is_some();
+    let mut changes = match scoped {
+        Some(changes) => changes,
+        None => collect_changes(
+            repo,
+            directory,
+            index.as_deref(),
+            &config,
+            tip,
+            no_renames,
+            leave_content,
+            &mut exceptions,
+            &rules,
+            &ignore,
+            None,
+            &mut facts,
+        )?
+        .or_decline("the scan of the working folder answered nothing")?,
+    };
+    let mut scanned_unread: Vec<UnreadPath> = exceptions.unread[unread_before..].to_vec();
+    if let (true, Some((area, kept))) = (incremental, &area) {
+        // the rows and unread paths outside the journal's paths are the kept status's
+        changes.extend(kept.status.changes.iter().filter(|change| !area.covers(&change.path)).cloned());
+        let outside: Vec<UnreadPath> =
+            kept.scanned_unread.iter().filter(|unread| !area.covers(&unread.path)).cloned().collect();
+        exceptions.unread.extend(outside.iter().cloned());
+        scanned_unread.extend(outside);
+        // the index and HEAD are the kept ones: so are the paths where they differ
+        facts.always = kept.always.clone();
+        facts.staged = kept.staged.clone();
+    }
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
         || operation(git_directory) != operation_before
@@ -946,7 +1096,7 @@ fn read_status_with(
             .cmp(&(b.is_untracked, b.is_unmerged))
             .then_with(|| a.path.as_bytes().cmp(b.path.as_bytes()))
     });
-    Ok(RepositoryStatus {
+    let status = RepositoryStatus {
         head: tip.map(|tip| tip.to_string()),
         branch,
         upstream: upstream_name,
@@ -960,7 +1110,27 @@ fn read_status_with(
         unread: unread_sorted(std::mem::take(&mut exceptions.unread)),
         refused: None,
         notes: notes_sorted(std::mem::take(&mut exceptions.notes)),
-    })
+    };
+    let kept = inputs.map(|inputs| {
+        let mut always = facts.always;
+        always.extend(
+            index.iter().flat_map(|index| index.entries.iter()).filter(|e| e.mode == 0o160000).map(|e| e.path.clone()),
+        );
+        always.sort();
+        always.dedup();
+        incremental::Kept {
+            git_directory: git_directory.clone(),
+            position: 0,
+            inputs,
+            status: status.clone(),
+            scanned_unread,
+            always,
+            staged: facts.staged,
+            entries: index.as_ref().map_or(0, |index| index.entries.len()),
+            through_links: facts.through_links,
+        }
+    });
+    Ok(StatusRead { status, kept, incremental })
 }
 
 /// Where HEAD stands: its commit, its branch, the branch it tracks and how far the two are apart.
@@ -1068,7 +1238,9 @@ fn collect_changes(
     exceptions: &mut IndexExceptions,
     rules: &ConversionRules<'_>,
     ignore: &crate::native_ignore::Ignore,
-) -> Result<Vec<Change>, Decline> {
+    area: Option<&crate::native_incremental::Scope>,
+    facts: &mut ScanFacts,
+) -> Result<Option<Vec<Change>>, Decline> {
     // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies, which are shown as
     // renames only, and the status says so.
     let renames = !no_renames
@@ -1092,6 +1264,14 @@ fn collect_changes(
         // Git pairs the deleted and the created files itself (`native_renames`), in its own order of preference.
         .renames_head_to_index(false)
         .renames_index_to_workdir(false);
+    if let Some(area) = area {
+        // only the journal's paths: each a path or a folder (libgit2's path list takes a folder for what is below it)
+        for path in area.pathspecs() {
+            options.pathspec(path);
+        }
+        options.disable_pathspec_match(true);
+    }
+    let nothing = area.is_some_and(|area| area.is_empty());
     checkpoint(rules.stop)?;
     // Beside libgit2's walk (which compares the tracked files), the untracked files are listed by Git's rules.
     let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
@@ -1102,15 +1282,32 @@ fn collect_changes(
         minimal: config.get_string("core.checkstat").is_ok_and(|value| value.eq_ignore_ascii_case("minimal")),
         index_time: index.map_or(0, |index| index.timestamp),
     };
-    let (statuses, walked) = std::thread::scope(|scope| {
-        let walking =
-            scope.spawn(|| ignore.walk(&crate::native_ignore::Tracked::new(index, fold).with_stat(stat), threads));
-        let statuses = repo.statuses(Some(&mut options));
-        let walked = walking.join().unwrap_or_else(|_| Err(Decline::new("the walk of the working folder failed")));
-        (statuses, walked)
-    });
-    let statuses = statuses.or_decline("libgit2 could not read the status")?;
-    let mut walked = walked?;
+    let (statuses, walked) = if nothing {
+        (None, Ok(Some(crate::native_ignore::Walked::default())))
+    } else {
+        std::thread::scope(|scope| {
+            let walking = scope.spawn(|| {
+                let tracked = crate::native_ignore::Tracked::new(index, fold).with_stat(stat);
+                match area {
+                    Some(area) => ignore.walk_scoped(&tracked, threads, area.roots()),
+                    None => ignore.walk(&tracked, threads).map(Some),
+                }
+            });
+            let statuses = repo.statuses(Some(&mut options));
+            let walked = walking.join().unwrap_or_else(|_| Err(Decline::new("the walk of the working folder failed")));
+            (Some(statuses), walked)
+        })
+    };
+    let statuses = match statuses {
+        Some(statuses) => Some(statuses.or_decline("libgit2 could not read the status")?),
+        None => None,
+    };
+    let Some(mut walked) = walked? else { return Ok(None) };
+    facts.through_links = !walked.through_links.is_empty();
+    if area.is_some() && facts.through_links {
+        // a link the whole walk reads through: only a full scan answers
+        return Ok(None);
+    }
     checkpoint(rules.stop)?;
     let verdicts = match index {
         Some(index) => {
@@ -1135,13 +1332,19 @@ fn collect_changes(
     let mut targets: Vec<(usize, Candidate)> = Vec::new();
     // Submodule rows, described once the renames are known (a moved submodule is no longer in `.gitmodules`).
     let mut submodules: Vec<(usize, git2::Status)> = Vec::new();
-    let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
+    let mut changes: Vec<Change> = Vec::with_capacity(statuses.as_ref().map_or(0, |statuses| statuses.len()));
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
     // tracked files that are there, below a junction in the place of a tracked folder (Git reads through it, libgit2 does not)
     let through: HashSet<String> = std::mem::take(&mut walked.through_links).into_iter().collect();
-    for (position, entry) in statuses.iter().enumerate() {
+    for (position, entry) in statuses.iter().flat_map(|statuses| statuses.iter()).enumerate() {
         if position % 256 == 255 {
             checkpoint(rules.stop)?;
+        }
+        if let (Ok(path), Some(delta)) = (entry.path(), entry.head_to_index()) {
+            facts.staged.push(path.to_string());
+            if matches!(delta.status(), Delta::Added | Delta::Deleted) {
+                facts.always.push(path.to_string());
+            }
         }
         let Ok(path) = entry.path() else {
             // A name that is not text: its file is named as unread, the others keep their rows.
@@ -1385,7 +1588,7 @@ fn collect_changes(
         row += 1;
         !gone[row - 1]
     });
-    Ok(changes)
+    Ok(Some(changes))
 }
 
 /// Git's answer for each tracked file whose stat data no longer fits its index entry (`native_stale`): a file of another
@@ -1739,7 +1942,7 @@ pub(crate) const NOT_TEXT: &str = "its name is not valid text";
 
 /// What single index entries ask of the status: files it leaves out (with the reason), and files whose working copy Git
 /// does not look at. Any other entry of the index is read as it is.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct IndexExceptions {
     /// Left out of the changes and named in `RepositoryStatus::unread`.
     unread: Vec<UnreadPath>,

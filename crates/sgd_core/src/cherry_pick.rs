@@ -11,6 +11,7 @@ use crate::model::*;
 use crate::parse::{ensure_object_id, is_object_id, lines, operation};
 use crate::process::{GitResult, RunOptions, StreamOptions, git_error, safe_error};
 use crate::progress::{Progress, TrackedOperation};
+use crate::ref_store::{Pseudo, pseudo_bytes};
 use crate::repository::require_worktree;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -492,16 +493,15 @@ pub(crate) struct SequencerFiles {
 /// Reads `CHERRY_PICK_HEAD` and the sequencer folder of `git_directory` (per worktree). None when no cherry-pick is in
 /// progress: neither file exists, or the sequence is a revert (C#: `ReadSequencerFiles`).
 pub(crate) fn read_sequencer_files(git_directory: &Path) -> Option<SequencerFiles> {
-    let read_text = |path: std::path::PathBuf| -> Option<String> {
-        std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n"))
-    };
-    let first_line = |path: std::path::PathBuf| -> Option<String> {
-        read_text(path).and_then(|text| {
+    let as_text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
+    let read_text = |path: std::path::PathBuf| -> Option<String> { std::fs::read(path).ok().map(as_text) };
+    let first_line = |text: Option<String>| -> Option<String> {
+        text.and_then(|text| {
             let line = text.split('\n').next().unwrap_or("").trim().to_string();
             (!line.is_empty()).then_some(line)
         })
     };
-    let pick_head = first_line(git_directory.join("CHERRY_PICK_HEAD"));
+    let pick_head = first_line(pseudo_bytes(git_directory, Pseudo::CherryPickHead).ok().map(as_text));
     let sequencer = git_directory.join("sequencer");
     let todo_text = read_text(sequencer.join("todo"));
     let mut todo: Vec<SequencerStep> = Vec::new();

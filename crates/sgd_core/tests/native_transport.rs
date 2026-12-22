@@ -14,9 +14,10 @@
 //! Git); without it every test prints a skip and returns. Run it on its own:
 //! `cargo test -p sgd_core --test native_transport`.
 //!
-//! Windows only for now: the launch counter is a Windows job object (a `/proc` based counter for Linux and macOS is a
-//! follow-up; the engine's code paths are the same there).
-#![cfg(windows)]
+//! Windows and Linux: the launch counter of the harness is a job object on Windows and reads `/proc` on Linux (macOS has
+//! none yet). The SSH tests need paramiko, and the ones with an SSH agent are for Windows (the test agent speaks over a
+//! named pipe).
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -330,6 +331,7 @@ fn test_connection_reads_the_references_with_the_engine_and_sends_nothing_else()
     assert_eq!(rev(&bare, "main").len(), 40);
 }
 
+#[cfg(windows)] // http behind a proxy is refused elsewhere, until libgit2's client is patched
 #[test]
 fn http_through_a_proxy_uses_the_proxy() {
     gated!();
@@ -351,6 +353,7 @@ fn http_through_a_proxy_uses_the_proxy() {
 }
 
 /// Fetches through the proxy `proxy` (the clone's `http.proxy`, as typed) of a clone whose remote is `git.example.test`.
+#[cfg(windows)]
 fn fetch_through(proxy_url: &str, scratch: &Scratch) -> anyhow::Result<()> {
     let servers = &init().servers;
     let (_, _) = seeded(&servers.http, scratch, "a");
@@ -366,6 +369,7 @@ fn fetch_through(proxy_url: &str, scratch: &Scratch) -> anyhow::Result<()> {
 
 /// A proxy that wants Negotiate or NTLM must not be answered with the Windows account the program runs as: WinHTTP's
 /// automatic sign-in is off, so the proxy sees a request without any `Proxy-Authorization` and the fetch fails.
+#[cfg(windows)] // http behind a proxy is refused elsewhere, until libgit2's client is patched
 #[test]
 fn a_proxy_that_asks_for_negotiate_never_gets_the_windows_account() {
     gated!();
@@ -382,6 +386,7 @@ fn a_proxy_that_asks_for_negotiate_never_gets_the_windows_account() {
 }
 
 /// The credentials typed in the proxy's address are sent as Basic, and the fetch goes through.
+#[cfg(windows)] // http behind a proxy is refused elsewhere, until libgit2's client is patched
 #[test]
 fn a_proxy_that_asks_for_basic_gets_the_sign_in_of_its_address() {
     gated!();
@@ -536,6 +541,137 @@ fn https_refuses_an_untrusted_certificate_and_accepts_one_the_person_trusted() {
     fresh.set_credential_store(FakeStore::with(&service, USER, PASSWORD));
     let error = no_launch(|| fresh.fetch(&location, &Cancel::new(), None)).unwrap_err();
     assert!(untrusted_certificate(&error).is_some(), "{error:#}");
+}
+
+// ---- https through a proxy -----------------------------------------------------------------------------------------
+
+/// The HTTPS server under a name only the proxy knows, an engine that trusts its certificate there and has the server's
+/// sign-in, and a repository with that remote.
+fn behind_a_proxy(scratch: &Scratch, more: &[(&str, &str)]) -> (Git, String, PathBuf) {
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.https_auth, scratch, "a");
+    let mut variables = harness::engine_variables();
+    variables.extend(more.iter().map(|(name, value)| (name.to_string(), value.to_string())));
+    let git = Git::native(variables);
+    let port = servers.https_auth.port;
+    let certificate = harness::der_of(&init().root.join("tls").join("cert.pem"));
+    for host in ["git.example.test", "127.0.0.1"] {
+        git.trust_certificate(host, port, &certificate);
+        git.set_session_credential(&format!("https://{host}:{port}/a.git"), USER, PASSWORD);
+    }
+    let address = url(&servers.https_auth, "https", "git.example.test", "a");
+    let work = scratch.work("behind");
+    run_git(&work, &["remote", "add", "origin", &address]);
+    (git, address, work)
+}
+
+#[test]
+fn https_through_a_proxy_connects_through_it() {
+    gated!();
+    let scratch = Scratch::new("https_proxy");
+    let proxy = harness::proxy("https", &[]);
+    let at = format!("http://127.0.0.1:{}", proxy.port);
+    let (git, address, work) = behind_a_proxy(&scratch, &[("https_proxy", &at)]);
+    let location = git.open(&work).unwrap();
+    let cancel = Cancel::new();
+    let count = || proxy.log_lines().iter().filter(|line| line.starts_with("CONNECT git.example.test:")).count();
+    no_launch(|| git.fetch(&location, &cancel, None)).unwrap_or_else(|e| panic!("{e:#}\n{:?}", proxy.log_lines()));
+    assert!(count() > 0, "{:?}", proxy.log_lines());
+    let before = count();
+    no_launch(|| git.check_remote(&location, "origin", &cancel, None)).unwrap();
+    assert!(count() > before);
+    let before = count();
+    let target = scratch.path("cloned");
+    no_launch(|| git.clone_repository(&address, &target, &cancel, None)).unwrap();
+    assert!(count() > before && target.join("a.txt").is_file());
+    let before = count();
+    run_git(&work, &["checkout", "--quiet", "-b", "pushed"]);
+    no_launch(|| git.push(&location, "pushed", Some("origin"), None)).unwrap();
+    assert!(count() > before);
+}
+
+/// The sign-in of the proxy's address goes to the proxy, on its question; a wrong one ends there.
+#[test]
+fn a_proxy_for_https_that_asks_for_basic_gets_the_sign_in_of_its_address() {
+    gated!();
+    for (password, works) in [("proxy-secret-for-tests", true), ("not-the-password", false)] {
+        let scratch = Scratch::new("https_proxy_basic");
+        let proxy = harness::proxy("https-basic", &["--auth", "basic:carol:proxy-secret-for-tests"]);
+        let at = format!("http://carol:{password}@127.0.0.1:{}", proxy.port);
+        let (git, _, work) = behind_a_proxy(&scratch, &[("https_proxy", &at)]);
+        let requests = || init().servers.https_auth.log_lines().len();
+        let before = requests();
+        let location = git.open(&work).unwrap();
+        let outcome = no_launch(|| git.fetch(&location, &Cancel::new(), None));
+        assert_eq!(outcome.is_ok(), works, "{outcome:?}\n{:?}", proxy.log_lines());
+        assert_eq!(requests() > before, works, "what reached the server");
+        if let Err(error) = outcome {
+            assert!(needs_sign_in(&error).is_none(), "the server's sign-in is not the proxy's: {error:#}");
+            let said = format!("{error:#}");
+            assert!(said.contains("407") || said.to_lowercase().contains("proxy"), "{said}");
+            assert!(!said.contains(password), "{said}");
+        }
+    }
+}
+
+#[test]
+fn https_with_no_proxy_goes_to_the_server() {
+    gated!();
+    let scratch = Scratch::new("https_no_proxy");
+    let proxy = harness::proxy("https-none", &[]);
+    let at = format!("http://127.0.0.1:{}", proxy.port);
+    let (git, address, work) = behind_a_proxy(&scratch, &[("https_proxy", &at), ("no_proxy", "127.0.0.1")]);
+    run_git(&work, &["remote", "set-url", "origin", &address.replace("git.example.test", "127.0.0.1")]);
+    let location = git.open(&work).unwrap();
+    no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+    assert!(proxy.log_lines().is_empty(), "{:?}", proxy.log_lines());
+}
+
+/// A redirect between http and https cannot pass a proxy by: https to http is not followed (so the refusal for http
+/// cannot be reached from behind), and http to https is refused by the proxy's setting when only https has a proxy.
+#[test]
+fn a_redirect_between_http_and_https_does_not_pass_the_proxy_by() {
+    gated!();
+    let (cert, key, der) = harness::certificate("proxy-redirect");
+    let plain = harness::fixture("proxy-redirect-target", &["--mode", "redirect", "--to", "/nowhere"]);
+    let proxy = harness::proxy("redirect", &[]);
+    let at = format!("http://127.0.0.1:{}", proxy.port);
+    let requests = |server: &harness::Server| server.log_lines().len();
+
+    // https, behind the proxy, to http
+    let target = format!("http://127.0.0.1:{}/a.git/info/refs?service=git-upload-pack", plain.port);
+    let secure = harness::fixture(
+        "proxy-redirect-https",
+        &["--mode", "redirect", "--to", &target, "--cert", cert.to_str().unwrap(), "--key", key.to_str().unwrap()],
+    );
+    let scratch = Scratch::new("proxy_redirect");
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &format!("https://127.0.0.1:{}/a.git", secure.port)]);
+    let mut variables = harness::engine_variables();
+    variables.push(("all_proxy".to_string(), at.clone()));
+    let git = Git::native(variables);
+    git.trust_certificate("127.0.0.1", secure.port, &std::fs::read(&der).unwrap());
+    let location = git.open(&work).unwrap();
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    assert!(sgd_core::redirect_refused(&error).is_some(), "{error:#}");
+    assert!(proxy.log_lines().iter().any(|line| line.starts_with("CONNECT ")), "{:?}", proxy.log_lines());
+    assert_eq!(requests(&plain), 0, "{:?}", plain.log_lines());
+    assert!(!proxy.log_lines().iter().any(|line| line.starts_with("GET ")), "{:?}", proxy.log_lines());
+
+    // http, with a proxy for https only, to https
+    let target = format!("https://127.0.0.1:{}/a.git/info/refs?service=git-upload-pack", secure.port);
+    let first = harness::fixture("proxy-redirect-http", &["--mode", "redirect", "--to", &target]);
+    run_git(&work, &["remote", "set-url", "origin", &format!("http://127.0.0.1:{}/a.git", first.port)]);
+    let mut variables = harness::engine_variables();
+    variables.push(("https_proxy".to_string(), at));
+    let git = Git::native(variables);
+    git.trust_certificate("127.0.0.1", secure.port, &std::fs::read(&der).unwrap());
+    let (at_https, at_proxy) = (requests(&secure), requests(&proxy));
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    let refusal = network_refused(&error).unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(refusal.setting, "https_proxy", "{refusal}");
+    assert_eq!((requests(&secure), requests(&proxy)), (at_https, at_proxy));
+    assert_eq!(requests(&first), 1, "{:?}", first.log_lines());
 }
 
 // ---- SSH ----------------------------------------------------------------------------------------------------------
@@ -805,6 +941,7 @@ fn ssh_config_settings_that_run_programs_are_refused_before_connecting() {
 // the tests compare exactly that list.
 
 /// The fingerprints the server was offered since `since` log lines, in order, and whether the last one was accepted.
+#[cfg(windows)]
 fn offered_since(server: &harness::Server, since: usize) -> Vec<String> {
     server
         .log_lines()
@@ -824,6 +961,7 @@ fn offered_since(server: &harness::Server, since: usize) -> Vec<String> {
 }
 
 /// One clone over SSH with `config` as the ssh_config of the run; returns the engine's result and what was offered.
+#[cfg(windows)]
 fn clone_with_config(
     scratch: &Scratch,
     server: &harness::Server,
@@ -843,6 +981,7 @@ fn clone_with_config(
     (result.map(|_| ()), offered)
 }
 
+#[cfg(windows)]
 fn identity(key: &Path, only: bool) -> String {
     format!(
         "Host 127.0.0.1\n  IdentityFile {}\n{}",
@@ -852,6 +991,7 @@ fn identity(key: &Path, only: bool) -> String {
 }
 
 /// A copy of the public file of `key` with no private file beside it (the private half is in the agent only).
+#[cfg(windows)]
 fn pub_only(key: &Path) -> PathBuf {
     let name = key.file_name().unwrap().to_string_lossy().into_owned();
     let directory = init().root.join("keys").join("public-only");
@@ -863,6 +1003,7 @@ fn pub_only(key: &Path) -> PathBuf {
     copy
 }
 
+#[cfg(windows)]
 #[test]
 fn the_agent_key_a_public_key_file_names_is_the_only_one_offered() {
     gated!();
@@ -882,6 +1023,7 @@ fn the_agent_key_a_public_key_file_names_is_the_only_one_offered() {
     assert_eq!(signed, vec![format!("sign {}", harness::fingerprint(wanted))], "{signed:?}");
 }
 
+#[cfg(windows)]
 #[test]
 fn identity_files_that_name_agent_keys_are_offered_in_the_order_of_their_lines() {
     gated!();
@@ -908,6 +1050,7 @@ fn identity_files_that_name_agent_keys_are_offered_in_the_order_of_their_lines()
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn without_identities_only_the_matching_key_comes_first_and_then_the_rest_of_the_agent() {
     gated!();
@@ -930,6 +1073,7 @@ fn without_identities_only_the_matching_key_comes_first_and_then_the_rest_of_the
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn a_key_the_agent_does_not_hold_offers_nothing_and_names_the_file() {
     gated!();
@@ -951,6 +1095,7 @@ fn a_key_the_agent_does_not_hold_offers_nothing_and_names_the_file() {
     assert!(!scratch.path("none").exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn a_matching_key_the_server_refuses_is_the_only_one_tried() {
     gated!();
@@ -968,6 +1113,7 @@ fn a_matching_key_the_server_refuses_is_the_only_one_tried() {
     assert!(!scratch.path("refused").exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn the_agent_key_of_a_key_file_is_tried_before_the_passphrase_is_asked() {
     gated!();
@@ -993,6 +1139,7 @@ fn the_agent_key_of_a_key_file_is_tried_before_the_passphrase_is_asked() {
     assert!(agent.log_lines().iter().any(|line| line.starts_with("sign ")));
 }
 
+#[cfg(windows)]
 #[test]
 fn an_agent_that_cannot_list_its_keys_does_not_stop_the_key_file() {
     gated!();
@@ -1017,6 +1164,7 @@ fn an_agent_that_cannot_list_its_keys_does_not_stop_the_key_file() {
     assert!(agent.log_lines().iter().any(|line| line == "list"), "the agent was never asked");
 }
 
+#[cfg(windows)]
 #[test]
 fn a_key_file_whose_key_is_not_in_the_agent_goes_on_without_a_message() {
     gated!();

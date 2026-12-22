@@ -3,7 +3,7 @@
 //! sign-in saved it before. Each case runs the operation as the sign-in flow does (the typed sign-in is a session
 //! credential), then asks for the save the way the flow does when the operation failed (`operation_succeeded` false).
 //! Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, a fake store that is only memory.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -141,6 +141,9 @@ fn a_sign_in_the_server_answered_with_data_is_saved() {
 /// A push whose first POST was answered 401, and whose POST with the typed sign-in was answered 500 at once: the error is
 /// the server's 500, not "failed to write final chunk: The parameter is incorrect" (the write failed because the server had
 /// answered). Nothing is saved.
+/// Windows only: libgit2's own client cannot repeat a POST that was answered 401 when the GET before it was not, so
+/// elsewhere the sign-in is asked for and this server cannot be pushed to.
+#[cfg(windows)]
 #[test]
 fn a_push_the_server_answers_with_a_500_after_the_sign_in_shows_the_500() {
     gated!();

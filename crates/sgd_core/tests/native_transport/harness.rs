@@ -5,8 +5,12 @@
 //! How the launch count works (Windows): `init` puts the test process into a job object after the servers have
 //! started, so every process this test binary starts later (and its descendants) is counted by the job
 //! (`TotalProcesses`), while the servers and what they start are outside the job. Tests are serialised with
-//! `serial()`, so a counted closure never overlaps the harness's own Git calls. On other systems the counter is not
-//! implemented here (`launches()` returns None) and the tests that need it fail instead of passing silently.
+//! `serial()`, so a counted closure never overlaps the harness's own Git calls. On Linux the counter looks at the
+//! children of this process: the living ones, and the page faults the system adds up for those that ended
+//! (`count_launches`). Elsewhere it is not implemented, and the tests that need it fail instead of passing silently.
+//!
+//! The SSH servers need paramiko. Without it they do not start, and a test that uses one fails with those words: it did
+//! not run, and does not count as passed (leave it out with `--skip ssh`).
 //!
 //! The binary is opt-in: without `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` every test prints a skip and returns, and
 //! `init()` is never called (no server, no Python, no OpenSSL command line, no job object). The binary sets
@@ -53,9 +57,9 @@ pub struct Servers {
     /// Redirects `/moved/<path>` to `/<path>` with a relative `Location`, and `/away/<path>` to its own absolute
     /// `http://127.0.0.1:<port>/<path>`.
     pub http_redirect: Server,
-    pub ssh_ed25519: Server,
+    pub ssh_ed25519: SshServer,
     /// Serves the same repositories as `ssh_ed25519`, with another host key.
-    pub ssh_other: Server,
+    pub ssh_other: SshServer,
     /// A logging HTTP proxy; `git.example.test` is forwarded to 127.0.0.1 (no DNS lookup).
     pub proxy: Server,
     pub keys: Keys,
@@ -79,6 +83,17 @@ impl Servers {
     pub fn host_public_key(&self, other: bool) -> String {
         let name = if other { "host-other.pub" } else { "host-ed25519.pub" };
         fs::read_to_string(init().root.join(name)).unwrap().trim().to_string()
+    }
+}
+
+/// An SSH server, or none on a machine without paramiko: whoever uses it then fails.
+pub struct SshServer(Option<Server>);
+
+impl std::ops::Deref for SshServer {
+    type Target = Server;
+
+    fn deref(&self) -> &Server {
+        self.0.as_ref().expect("NOT RUN: the test SSH server needs Python's paramiko, which is not installed")
     }
 }
 
@@ -175,19 +190,34 @@ pub fn backend(name: &str, extra: &[&str]) -> Server {
 pub fn certificate(folder: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = init().root.clone();
     let (cert, key) = make_certificate(&root, folder);
-    let openssl = find_program(&["openssl.exe", "openssl"]).expect("openssl");
     let der = root.join(folder).join("leaf.der");
-    let status = Command::new(openssl)
-        .args(["x509", "-outform", "der", "-in"])
-        .arg(&cert)
-        .arg("-out")
-        .arg(&der)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("run openssl");
-    assert!(status.success(), "openssl x509 (leaf der)");
+    fs::write(&der, der_of(&cert)).unwrap();
     (cert, key, der)
+}
+
+/// A server's hook that Git runs: on Linux only a file that may be executed is one.
+#[allow(dead_code)]
+pub fn write_hook(bare: &Path, name: &str, script: &str) {
+    let hook = bare.join("hooks").join(name);
+    std::fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// A certificate in DER form.
+pub fn der_of(cert: &Path) -> Vec<u8> {
+    let openssl = find_program(&["openssl.exe", "openssl"]).expect("openssl");
+    let output = Command::new(openssl)
+        .args(["x509", "-outform", "der", "-in"])
+        .arg(cert)
+        .stderr(Stdio::null())
+        .output()
+        .expect("run openssl");
+    assert!(output.status.success(), "openssl x509 (leaf der)");
+    output.stdout
 }
 
 fn find_program(names: &[&str]) -> Option<PathBuf> {
@@ -310,7 +340,16 @@ pub fn init() -> &'static Init {
             ],
         );
         let proxy_script = scripts.join("proxy_server.py");
+        let paramiko = Command::new(&python)
+            .args(["-I", "-c", "import paramiko"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
         let ssh_server = |name: &str, host_key_name: &str| {
+            if !paramiko {
+                return SshServer(None);
+            }
             let host_key = root.join(host_key_name);
             keygen(&ssh_keygen, "ed25519", &host_key, "");
             let mut args = vec![
@@ -322,7 +361,7 @@ pub fn init() -> &'static Init {
             ];
             args.extend(authorized.iter().cloned());
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            start(&python, &ssh_script, &root.join(name), &args)
+            SshServer(Some(start(&python, &ssh_script, &root.join(name), &args)))
         };
         let ssh_ed25519 = ssh_server("ssh-ed25519", "host-ed25519");
         let ssh_other = ssh_server("ssh-other", "host-other");
@@ -359,6 +398,17 @@ pub fn init() -> &'static Init {
             let after = job::total_processes(job);
             assert!(after > before, "the launch counter did not see a process start ({before} -> {after})");
         }
+        // The same control: one that ended and was waited for, and one that still runs.
+        #[cfg(target_os = "linux")]
+        {
+            let version =
+                || Command::new(&git).arg("--version").stdout(Stdio::null()).spawn().expect("run git --version");
+            let ((), ended) = count_launches(|| assert!(version().wait().unwrap().success()));
+            let (mut child, running) = count_launches(version);
+            child.wait().unwrap();
+            assert!(ended > 0 && running > 0, "the launch counter did not see a process start ({ended}, {running})");
+            assert_eq!(count_launches(|| ()).1, 0, "the launch counter counts without a start");
+        }
         // SAFETY: `atexit` registers a plain function that runs when the test binary ends.
         unsafe extern "C" {
             fn atexit(callback: extern "C" fn()) -> i32;
@@ -366,14 +416,17 @@ pub fn init() -> &'static Init {
         extern "C" fn cleanup() {
             if let Some(init) = INIT.get() {
                 for server in [
-                    &init.servers.http,
-                    &init.servers.http_auth,
-                    &init.servers.https_auth,
-                    &init.servers.http_redirect,
-                    &init.servers.ssh_ed25519,
-                    &init.servers.ssh_other,
-                    &init.servers.proxy,
-                ] {
+                    Some(&init.servers.http),
+                    Some(&init.servers.http_auth),
+                    Some(&init.servers.https_auth),
+                    Some(&init.servers.http_redirect),
+                    init.servers.ssh_ed25519.0.as_ref(),
+                    init.servers.ssh_other.0.as_ref(),
+                    Some(&init.servers.proxy),
+                ]
+                .into_iter()
+                .flatten()
+                {
                     server.stop();
                 }
                 // Exactly this run's folder (named by its process ID), never a pattern.
@@ -582,11 +635,13 @@ pub fn set_agent_socket(value: &str) {
 
 /// A fake SSH agent on a named pipe of this test run (Windows). While it lives, `SSH_AUTH_SOCK` of this process names
 /// its pipe, so that libssh2 (in this process) talks to it and to nothing else; dropping it removes the variable again.
+#[cfg(windows)]
 pub struct Agent {
     child: Mutex<Child>,
     pub log: PathBuf,
 }
 
+#[cfg(windows)]
 impl Agent {
     /// What the agent was asked, one line each: `list` and `sign SHA256:<fingerprint>`.
     pub fn log_lines(&self) -> Vec<String> {
@@ -594,9 +649,9 @@ impl Agent {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Agent {
     fn drop(&mut self) {
-        #[cfg(windows)]
         set_agent_socket(&format!("\\\\.\\pipe\\sgd-no-agent-{}", std::process::id()));
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         let _ = child.kill();
@@ -615,6 +670,12 @@ pub fn pageant_is_running() -> bool {
     unsafe { FindWindowW(wide.as_ptr(), wide.as_ptr()) != 0 }
 }
 
+/// Pageant is a Windows program. Elsewhere libssh2 asks `SSH_AUTH_SOCK` only, which `init` removes.
+#[cfg(not(windows))]
+pub fn pageant_is_running() -> bool {
+    false
+}
+
 /// Starts a test agent holding `keys` (private key files; `passphrase` opens the ones that have one). Returns None, after
 /// saying why, when it must not run: libssh2 asks Pageant before the pipe, so if a Pageant window exists the test could
 /// reach the owner's agent, and if the pipe cannot be made the default pipe would be the owner's.
@@ -624,6 +685,7 @@ pub fn start_agent(keys: &[&Path], passphrase: Option<&str>) -> Option<Agent> {
 }
 
 /// `start_agent` with more arguments for the agent script (`--fail-list`).
+#[cfg(windows)]
 pub fn start_agent_with(keys: &[&Path], passphrase: Option<&str>, more: &[&str]) -> Option<Agent> {
     if pageant_is_running() {
         println!("SKIPPED: a Pageant window exists, and libssh2 would ask it before the test agent");
@@ -800,24 +862,48 @@ pub fn commit_bulk(dir: &Path, prefix: &str, files: usize, bytes: usize, message
 
 // ---- launch counter ------------------------------------------------------------------------------------------------
 
-/// Processes this test binary has started since `init` (None where the counter is not implemented).
-pub fn launches() -> Option<u32> {
-    #[cfg(windows)]
-    {
-        Some(job::total_processes(init().job))
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+/// Runs `body` and returns how many processes were started meanwhile. Fails the test where the counter is missing.
+#[cfg(windows)]
+pub fn count_launches<T>(body: impl FnOnce() -> T) -> (T, u32) {
+    let job = init().job;
+    let before = job::total_processes(job);
+    let value = body();
+    (value, job::total_processes(job) - before)
 }
 
-/// Runs `body` and returns how many processes were started meanwhile. Fails the test where the counter is missing.
+/// Runs `body` and returns how many children this process got meanwhile: the ones that are there now and were not before,
+/// and one more when a child ended and was waited for. The system adds the page faults of a waited-for child to this
+/// process's own account (`cminflt`), and no program starts without one; how many children ended cannot be told, only that
+/// it was not none.
+#[cfg(target_os = "linux")]
 pub fn count_launches<T>(body: impl FnOnce() -> T) -> (T, u32) {
-    let before = launches().expect("the launch counter is implemented for Windows only so far");
+    /// The parent and the page faults of the waited-for children of a process.
+    fn stat(path: &Path) -> Option<(u32, u64)> {
+        let text = fs::read_to_string(path.join("stat")).ok()?;
+        // the program's name is in brackets and may hold anything: the fields count from the last bracket
+        let fields: Vec<&str> = text[text.rfind(')')? + 1..].split_whitespace().collect();
+        Some((fields.get(1)?.parse().ok()?, fields.get(8)?.parse().ok()?))
+    }
+    let look = || {
+        let me = std::process::id();
+        let children: std::collections::BTreeSet<u32> = fs::read_dir("/proc")
+            .expect("read /proc")
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok().map(|pid: u32| (pid, entry.path())))
+            .filter(|(_, path)| stat(path).is_some_and(|(parent, _)| parent == me))
+            .map(|(pid, _)| pid)
+            .collect();
+        (children, stat(Path::new("/proc/self")).expect("read /proc/self/stat").1)
+    };
+    let (before, ended_before) = look();
     let value = body();
-    let after = launches().unwrap();
-    (value, after - before)
+    let (after, ended_after) = look();
+    (value, after.difference(&before).count() as u32 + u32::from(ended_after != ended_before))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn count_launches<T>(_body: impl FnOnce() -> T) -> (T, u32) {
+    panic!("the launch counter is implemented for Windows and Linux only so far")
 }
 
 #[cfg(windows)]

@@ -76,7 +76,7 @@ impl Format {
     }
 
     /// The id stored as `bytes`: exactly [`Format::raw_len`] of them.
-    pub fn from_raw(self, bytes: &[u8]) -> Result<Oid, git2::Error> {
+    pub fn id_of(self, bytes: &[u8]) -> Result<Oid, git2::Error> {
         if bytes.len() != self.raw_len() {
             return Err(git2::Error::from_str(&format!(
                 "an object id has {} bytes instead of {}",
@@ -96,8 +96,8 @@ impl Format {
     /// The id whose parts [`Format::split`] gave.
     pub fn join(self, head: &IdHead, tail: Option<&IdTail>) -> Result<Oid, git2::Error> {
         match (self, tail) {
-            (Format::Sha1, _) => self.from_raw(head),
-            (Format::Sha256, Some(tail)) => self.from_raw(&[head.as_slice(), tail.as_slice()].concat()),
+            (Format::Sha1, _) => self.id_of(head),
+            (Format::Sha256, Some(tail)) => self.id_of(&[head.as_slice(), tail.as_slice()].concat()),
             (Format::Sha256, None) => Err(git2::Error::from_str("an object id lacks its last bytes")),
         }
     }
@@ -240,18 +240,18 @@ mod tests {
     fn raw_ids_have_the_length_of_their_format() {
         for format in FORMATS {
             let raw = vec![7u8; format.raw_len()];
-            let id = format.from_raw(&raw).unwrap();
+            let id = format.id_of(&raw).unwrap();
             assert_eq!(id.as_bytes(), raw);
             assert_eq!(id.to_string().len(), format.hex_len());
             assert_eq!(Format::of_id(id), format);
             assert_eq!(zero_beside(id), format.zero());
-            assert!(format.from_raw(&raw[1..]).is_err());
+            assert!(format.id_of(&raw[1..]).is_err());
             let (head, tail) = format.split(&raw).unwrap();
             assert_eq!(tail.is_some(), format == Format::Sha256, "a SHA-1 id is whole in its entry");
             assert_eq!(format.join(&head, tail.as_ref()).unwrap(), id);
             assert!(format.split(&raw[1..]).is_none() && format.split(&[&raw[..], &[7]].concat()).is_none());
         }
-        assert!(Format::Sha1.from_raw(&[7; 32]).is_err() && Format::Sha256.from_raw(&[7; 20]).is_err());
+        assert!(Format::Sha1.id_of(&[7; 32]).is_err() && Format::Sha256.id_of(&[7; 20]).is_err());
     }
 
     #[test]

@@ -26,7 +26,7 @@ const NOT_MOVED_YET: &[&str] = &[
 const CALLS: &[(&str, &str)] = &[
     ("Oid::from_str", "Format::parse"),
     ("parse::<Oid>", "Format::parse"),
-    ("Oid::from_bytes", "Format::from_raw"),
+    ("Oid::from_bytes", "Format::id_of"),
     ("Oid::hash_object", "Format::hash"),
     ("Oid::hash_file", "Format::hash_file"),
     ("ZERO_SHA", "Format::zero, or object_id::zero_beside an id"),

@@ -3,8 +3,12 @@
 //! writer act only on a name that is one exactly, byte for byte, in its folder's listing.
 
 use super::support::*;
+#[cfg(windows)]
 use sgd_core::Cancel;
-use sgd_core::native_write::{remove_untracked, switch_branch};
+use sgd_core::native_write::remove_untracked;
+#[cfg(windows)]
+use sgd_core::native_write::switch_branch;
+#[cfg(windows)]
 use std::path::Path;
 
 fn paths(list: &[&str]) -> Vec<String> {

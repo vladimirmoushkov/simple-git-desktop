@@ -5,7 +5,9 @@
 
 use super::g2fix3_writer::{commit_all, switch_both};
 use super::support::*;
+#[cfg(windows)]
 use sgd_core::Cancel;
+#[cfg(windows)]
 use sgd_core::native_write::switch_branch;
 use sgd_core::native_write::worktree_writer::set_workers;
 use std::path::{Path, PathBuf};

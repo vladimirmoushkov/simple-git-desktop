@@ -17,6 +17,7 @@ mod comparison;
 mod config_context;
 mod conflicts;
 mod credentials;
+mod errors;
 mod history;
 mod history_search;
 mod index;
@@ -56,6 +57,7 @@ mod network_ssh;
 mod network_stage;
 pub mod operations;
 mod parse;
+mod paths;
 mod patchformat;
 mod process;
 mod process_tree;
@@ -162,6 +164,9 @@ pub struct Git {
 #[derive(Debug)]
 struct Inner {
     process: GitProcess,
+    /// The variables this instance was given (`HOME`, `GIT_CONFIG_GLOBAL`, ...), kept here so that nothing but the
+    /// command runner needs the process object to know them.
+    variables: Vec<(String, String)>,
     options: RwLock<ReadOptions>,
     version: OnceLock<Option<GitVersion>>,
     native: native::Native,
@@ -227,6 +232,7 @@ impl Git {
     fn build(process: GitProcess) -> Git {
         Git {
             inner: Arc::new(Inner {
+                variables: process.environment().to_vec(),
                 process,
                 options: RwLock::new(ReadOptions::default()),
                 version: OnceLock::new(),
@@ -315,7 +321,20 @@ impl Git {
 
     /// A variable as Git will see it: this instance's environment first, then the process's (C#: `Variable`).
     pub(crate) fn variable(&self, key: &str) -> Option<String> {
-        self.inner.process.variable(key)
+        // (the last variable of the instance wins; names compare ignoring case on Windows)
+        let same = |name: &str| if cfg!(windows) { name.eq_ignore_ascii_case(key) } else { name == key };
+        self.inner
+            .variables
+            .iter()
+            .rev()
+            .find(|(name, _)| same(name))
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(key).ok())
+    }
+
+    /// The variables this instance was given, in order (not the process's).
+    pub(crate) fn instance_variables(&self) -> &[(String, String)] {
+        &self.inner.variables
     }
 
     /// libgit2 handles this instance opened (tests; C#: `NativeHandlesOpened`).

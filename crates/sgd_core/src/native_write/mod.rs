@@ -23,6 +23,7 @@
 //!
 //! The functions are synchronous and block: call them from a worker, inside the repository's write lock.
 
+pub(crate) mod abort;
 pub mod branches;
 pub mod checkout_guards;
 pub mod commit;

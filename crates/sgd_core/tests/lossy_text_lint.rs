@@ -226,7 +226,6 @@ const LOSSY: &[Place] = &[
     ("native_write/path_removal.rs", "spelled_exactly", 2, SHOWN),
     ("native_write/path_removal.rs", "wide", 1, WINDOWS),
     ("native_write/pick.rs", "abort_cherry_pick", 1, SHOWN),
-    ("native_write/pick.rs", "reset_merge", 2, "open LOW, merge: a conflict is looked up by this name"),
     ("native_write/pick.rs", "step", 1, "looked through for empty and comment lines"),
     (
         "native_write/staging.rs",

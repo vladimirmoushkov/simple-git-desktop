@@ -241,6 +241,49 @@ fn an_abort_run_again_keeps_what_was_changed_in_between() {
     }
 }
 
+/// A refusal says what to do after Git's words, and doing it lets the abort through.
+#[test]
+fn a_refused_abort_says_what_to_do_and_that_works() {
+    type Step = fn(&Path);
+    let cases: [(&str, Step, &str, Step); 3] = [
+        (
+            "changed after it was staged",
+            |d| write(d, "b.txt", "my own\n"),
+            "b.txt was changed after it was merged or staged, and going back would lose that change. Copy what you want \
+             to keep to another place, stage b.txt, and try again.",
+            |d| drop(git_ok(d, &["add", "b.txt"])),
+        ),
+        (
+            "untracked in the way",
+            |d| write(d, "gone.txt", "mine\n"),
+            "gone.txt is not tracked, and it is where a file comes back. Move or rename it, and try again.",
+            |d| std::fs::rename(d.join("gone.txt"), d.join("mine.txt")).unwrap(),
+        ),
+        (
+            "a folder in the way",
+            |d| write(d, "gone.txt/notes", "mine\n"),
+            "gone.txt is a folder where a file comes back, and it holds files that are not tracked. Move or rename it, \
+             and try again.",
+            |d| std::fs::rename(d.join("gone.txt"), d.join("mine")).unwrap(),
+        ),
+    ];
+    for (what, before, advice, follow) in cases {
+        let sb = Sandbox::new("abort_pick_advice");
+        let pair = stopped_pick(&sb, |_| {});
+        pair.both(before);
+        let start = whole(&pair.native);
+        let by_git = git_dated_try(&pair.git, T0 + 40, &["cherry-pick", "--abort"]);
+        assert_eq!(by_git.code, 128, "{what}");
+        let error = abort_pick(&pair.native).expect_err(what).to_string();
+        assert_eq!(error, format!("{}\n{advice}", by_git.stderr.trim_end()), "{what}");
+        assert_eq!(whole(&pair.native), start, "{what}");
+        pair.both(follow);
+        assert_eq!(git_dated_try(&pair.git, T0 + 50, &["cherry-pick", "--abort"]).code, 0, "{what}");
+        native_dated(T0 + 50).abort_cherry_pick(&location(&pair.native), None, &Cancel::new()).expect(what);
+        assert_whole(what, &pair);
+    }
+}
+
 /// A submodule is never touched by Git's `reset --merge`: one whose checkout has moved, and one that the pick added and the
 /// person checked out.
 #[test]
@@ -333,11 +376,6 @@ fn an_abort_of_a_pick_leaves_submodules_as_git_does() {
         let by_git = git_dated_try(&pair.git, T0 + 40, &["cherry-pick", "--abort"]);
         assert_eq!(by_git.code, 0, "{case}: {}", by_git.text());
         match abort_pick(&pair.native) {
-            // not done yet: a submodule in conflict whose checkout is not at the commit it goes back to
-            Err(error) if case == "conflict, moved to theirs" => {
-                assert!(error.to_string().contains("'sub/.git' would be overwritten"), "{error}");
-                assert_eq!(whole(&pair.native), start);
-            }
             Err(error) => wrong.push(format!("{case}: {error:#}\n   changed: {}", whole(&pair.native) != start)),
             Ok(()) if whole(&pair.git) != whole(&pair.native) => {
                 wrong.push(format!("{case}: git\n{}\nnative\n{}", whole(&pair.git), whole(&pair.native)));

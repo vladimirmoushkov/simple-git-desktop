@@ -134,7 +134,12 @@ pub(super) fn worked_tree(
                 if is_link(o) || is_link(t) || o.mode != t.mode {
                     return Err(refuse(format!("{name} is a link or changed its mode, and it conflicts")));
                 }
-                let entry = |m: &MergedEntry| computed.index.get_path(std::path::Path::new(&name), i32::from(m.stage));
+                // the name goes to the report and the state files as text
+                if std::str::from_utf8(&first.path).is_err() {
+                    return Err(refuse(format!("the conflict at {name} cannot be written")));
+                }
+                // the stage's path, mode and blob: what the conflict's rendering reads
+                let entry = |m: &MergedEntry| Some(stage_entry(m));
                 let (b, o_entry, t_entry) = (base.and_then(entry), entry(o), entry(t));
                 let rendered =
                     merge_state::render_conflict(repo, b.as_ref(), o_entry.as_ref(), t_entry.as_ref(), labels, style)?

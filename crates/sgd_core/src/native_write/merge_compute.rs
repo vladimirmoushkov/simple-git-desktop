@@ -7,6 +7,12 @@
 //! the names of the conflicted paths. Nothing here writes a conflict marker; that, the state files and the working
 //! folder come later.
 //!
+//! **Built from the changed folders** (S6): a merge of one merge base with no rename to look for is built from the two
+//! sides' changed walks, as libgit2's merge of the whole trees builds it, without reading a folder that only one side
+//! changed or neither did (Git's `ort` does the same: a folder one side kept is the other side's, unread). Its index
+//! then has folder lines ([`MergedEntry`]); what it does not cover goes to libgit2's merge ([`FromChanges::merge`]
+//! lists it). `SIMPLE_GIT_DESKTOP_MERGE_ROUTE=whole` (read once) switches it off: every merge is then libgit2's.
+//!
 //! **Refused** ([`Refusal::reason`] names the rule; every one of them is counted by the generated comparison):
 //! - `unrelated`: the commits have no common ancestor (Git refuses too, without `--allow-unrelated-histories`).
 //! - `settings`: a setting that changes how Git merges and is not reproduced: `merge.renormalize`,
@@ -61,7 +67,9 @@ macro_rules! gate {
     };
 }
 
-/// One line of the merged index.
+/// One line of the merged index. A merge built from the changed folders also has folder lines: mode `0o040000`, stage
+/// 0, the id of a tree the merge takes whole from one side (a folder neither side changed, or one that one side changed
+/// and the other kept), standing for all of its files; [`Computed::files`] lists them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MergedEntry {
     pub path: Vec<u8>,
@@ -71,10 +79,11 @@ pub struct MergedEntry {
 }
 
 pub struct Computed {
-    pub index: Index,
+    /// libgit2's merged index, when libgit2 made the merge; `None` when it was built from the changed folders.
+    pub index: Option<Index>,
     /// The merge bases, as the first of them is shown in Git's messages.
     pub bases: Vec<Oid>,
-    /// Every entry of the merged index.
+    /// Every entry of the merged index, sorted (folder lines stand for the files under them).
     pub entries: Vec<MergedEntry>,
     /// The conflicted paths, sorted.
     pub conflicts: Vec<Vec<u8>>,
@@ -84,6 +93,31 @@ pub struct Computed {
     pub auto_merged: Vec<Vec<u8>>,
     /// Some rename was lifted: the conflicts are laid out as Git's relocation does, and their messages are not worded.
     pub relocated: bool,
+    /// The merge was built from the folders the two sides changed ([`Route::Changed`]), not by libgit2's merge.
+    pub from_changes: bool,
+}
+
+/// How a merge of one merge base with no rename to look for is built (S6, phase 2).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// From the two sides' changed folders: a folder one side kept is taken whole from the other side, unread. What it
+    /// does not cover goes to libgit2's merge (see `FromChanges::merge`).
+    Changed,
+    /// libgit2's merge of the whole trees, every folder read: the route before S6, kept as the switch's off position
+    /// and for the comparison.
+    Whole,
+}
+
+impl Route {
+    /// The product's route: [`Route::Changed`], unless `SIMPLE_GIT_DESKTOP_MERGE_ROUTE` is `whole` (read once).
+    fn configured() -> Route {
+        static FROM_ENV: std::sync::OnceLock<Route> = std::sync::OnceLock::new();
+        *FROM_ENV.get_or_init(|| match std::env::var("SIMPLE_GIT_DESKTOP_MERGE_ROUTE") {
+            Ok(value) if value.trim().eq_ignore_ascii_case("whole") => Route::Whole,
+            _ => Route::Changed,
+        })
+    }
 }
 
 impl Computed {
@@ -106,6 +140,33 @@ impl Computed {
         let known: Vec<Tree<'_>> = self.known_trees.iter().filter_map(|id| repo.find_tree(*id).ok()).collect();
         write_level(repo, entries, &known)
     }
+
+    /// The entries with every folder line replaced by the files under it (with their modes as the tree has them),
+    /// sorted: what libgit2's index of the same merge holds. Reads every folder it lists; for tests and checks.
+    pub fn files(&self, repo: &Repository) -> Result<Vec<MergedEntry>> {
+        fn expand(repo: &Repository, tree: &Tree<'_>, folder: &[u8], out: &mut Vec<MergedEntry>) -> Result<()> {
+            for entry in tree.iter() {
+                let path = joined(folder, entry.name_bytes());
+                let mode = entry.filemode_raw() as u32;
+                if is_folder(mode) {
+                    expand(repo, &repo.find_tree(entry.id())?, &path, out)?;
+                } else {
+                    out.push(MergedEntry { path, stage: 0, mode, id: entry.id() });
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if is_folder(entry.mode) {
+                expand(repo, &repo.find_tree(entry.id)?, &entry.path, &mut out)?;
+            } else {
+                out.push(entry.clone());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
 }
 
 /// The tree of `entries` (paths relative to it, sorted), each directory written once, bottom up. The object is built
@@ -121,7 +182,12 @@ fn write_level(repo: &Repository, entries: &[(&[u8], u32, Oid)], known: &[Tree<'
         let (path, mode, id) = entries[at];
         match path.iter().position(|b| *b == b'/') {
             None => {
-                level.push((path.to_vec(), path.to_vec(), mode, id));
+                // a folder line: Git sorts a folder as if its name ended in `/`
+                let mut key = path.to_vec();
+                if is_folder(mode) {
+                    key.push(b'/');
+                }
+                level.push((key, path.to_vec(), mode, id));
                 at += 1;
             }
             Some(slash) => {
@@ -480,6 +546,213 @@ fn changed_walk(
         changed_walk(repo, old.as_ref(), new.as_ref(), &path, out)?;
     }
     Ok(())
+}
+
+/// `folder/name`, or `name` at the top.
+fn joined(folder: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = folder.to_vec();
+    if !path.is_empty() {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+/// The modes libgit2's index keeps as they are (`index_create_mode`, and `valid_filemode` for conflicts): an entry of
+/// another mode is rewritten (or refused) by libgit2, so a merge that has one goes to libgit2.
+fn canonical(mode: u32) -> bool {
+    matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000)
+}
+
+/// Whether the file at `path` is merged by libgit2's text driver for certain: `merge.default` is not set and no `merge`
+/// attribute is found where libgit2's merge looks for one. The working folder's own `.gitattributes` count there (and
+/// for Git), also when they are not committed; the attribute rule above reads the three trees only.
+fn merged_as_text(repo: &Repository, path: &[u8]) -> bool {
+    let default = repo.config().and_then(|config| match config.get_entry("merge.default") {
+        Ok(_) => Ok(true),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error),
+    });
+    let Ok(path) = std::str::from_utf8(path) else { return false };
+    matches!(default, Ok(false))
+        && matches!(
+            repo.get_attr_bytes(std::path::Path::new(path), "merge", git2::AttrCheckFlags::FILE_THEN_INDEX),
+            Ok(None)
+        )
+}
+
+/// Whether Git's `ort` opens every folder `side` changed instead of taking it whole (its `relevant_sources`): `side`
+/// deleted a file that may be the source of a rename that matters, because the other side changed or deleted that file
+/// too, or added a file to a folder `side` removed. It does so whatever `merge.renames` says.
+fn opens_its_folders(side: &Side, other: &Side) -> bool {
+    side.deleted.keys().any(|path| {
+        other.modified.contains_key(path) || other.deleted.contains_key(path) || other.typechanged.contains(path)
+    }) || side.opened.iter().any(|(folder, opened)| {
+        added_to_a_removed_folder(opened, other.opened.get(folder))
+            && side.deleted.keys().any(|path| path != folder && related(path, folder))
+    })
+}
+
+/// Whether one side removed a folder (`removed`) and the other (`kept`) added a file right in it: Git then looks for
+/// where the folder went, and opens every folder below it.
+fn added_to_a_removed_folder(removed: &Opened, kept: Option<&Opened>) -> bool {
+    !removed.base.is_empty()
+        && removed.tip.is_empty()
+        && kept.is_some_and(|kept| {
+            kept.tip.iter().any(|(name, (mode, _))| !is_folder(*mode) && !kept.base.contains_key(name))
+        })
+}
+
+/// The merge of one merge base with no rename to look for, built from what the two sides' changed walks opened
+/// (S6, phase 2).
+struct FromChanges<'a> {
+    repo: &'a Repository,
+    mine: &'a Side,
+    theirs: &'a Side,
+    /// Whether Git opens every folder our side, their side changed ([`opens_its_folders`]).
+    opens: (bool, bool),
+}
+
+/// A name in a folder being merged, with its entries in the base, our side and their side.
+struct Met<'a> {
+    name: &'a [u8],
+    entries: [Option<(u32, Oid)>; 3],
+    /// The entry the merge takes, unless both sides changed it differently.
+    taken: Option<Option<(u32, Oid)>>,
+    /// Git opens the folder of this name (some side has one): its entries are merged one by one.
+    opened: bool,
+}
+
+impl FromChanges<'_> {
+    /// The names of `folder`, and whether every folder below it is opened (`all`, see [`FromChanges::merge`]).
+    fn names(&self, folder: &[u8], all: bool, opens: (bool, bool)) -> Option<(Vec<Met<'_>>, bool)> {
+        let (mine, theirs) = (self.mine.opened.get(folder), self.theirs.opened.get(folder));
+        let any = mine.or(theirs)?;
+        // a side that did not open it has it as the base has it
+        let (b, o, t) = (&any.base, mine.map_or(&any.base, |m| &m.tip), theirs.map_or(&any.base, |t| &t.tip));
+        // (the top is no folder a side removed, also when the side has no file left)
+        let all = all
+            || !folder.is_empty()
+                && (mine.is_some_and(|m| added_to_a_removed_folder(m, theirs))
+                    || theirs.is_some_and(|t| added_to_a_removed_folder(t, mine)));
+        let names: BTreeSet<&Vec<u8>> = b.keys().chain(o.keys()).chain(t.keys()).collect();
+        let met = names.into_iter().map(|name| {
+            let entries @ [eb, eo, et] = [b, o, t].map(|side| side.get(name).copied());
+            let (taken, opened) = if eo == eb {
+                (Some(et), et != eb && (all || opens.1))
+            } else if et == eb {
+                (Some(eo), all || opens.0)
+            } else if eo == et {
+                (Some(eo), true)
+            } else {
+                (None, true)
+            };
+            let opened = opened && entries.iter().flatten().any(|(mode, _)| is_folder(*mode));
+            Met { name, entries, taken, opened }
+        });
+        Some((met.collect(), all))
+    }
+
+    /// How many paths Git looks at below `folder` when it opens the folders of `opens`.
+    fn paths(&self, folder: &[u8], all: bool, opens: (bool, bool)) -> usize {
+        let Some((names, all)) = self.names(folder, all, opens) else { return 0 };
+        let below = |met: &Met<'_>| if met.opened { self.paths(&joined(folder, met.name), all, opens) } else { 0 };
+        names.iter().map(|met| 1 + below(met)).sum()
+    }
+
+    /// Git looks for renames, and when opening the folders gave it three times the paths or more it starts again with
+    /// the renames it found, and then takes the folders whole after all (measured with Git 2.56.1: the twin sweeps the
+    /// limit). Without rename detection it does not start again.
+    fn settle_opened_folders(&mut self, renames: bool) {
+        let none = (false, false);
+        if renames && self.opens != none && self.paths(b"", false, self.opens) >= 3 * self.paths(b"", false, none) {
+            self.opens = none;
+        }
+    }
+
+    /// Merges `folder` into `out`, without reading a folder the changed walks did not read. Per name, with its entries
+    /// in the base, our side and their side:
+    /// - the same on all three, or changed by one side: that entry, or nothing if the side deleted it (libgit2's trivial
+    ///   and removal resolutions, file by file, give the same). A folder is one line, its tree kept as it is, where Git
+    ///   keeps it (an old mode or an empty folder in it stays); where Git opens it, its entries are merged one by one,
+    ///   so an empty folder goes, as in Git: a folder both sides changed alike, one of a side in `opens`, and one below
+    ///   a removed folder the other side added to (`all`);
+    /// - changed by both differently, folders on every side that has the name: their entries, the same way;
+    /// - changed by both differently, regular files on every side that has it:
+    ///   - on all three: libgit2's content merge (`git_merge_file_from_index`, which its text driver calls with the same
+    ///     default options): an automergeable result is written as a blob, with the mode it gives; otherwise stages 1,
+    ///     2 and 3;
+    ///   - deleted on one side (modify/delete): stage 1 and the other side's stage.
+    ///
+    /// `Err` names a case it does not cover; the merge then goes to libgit2: a name changed on both sides where a folder
+    /// meets a file, link or submodule (libgit2 marks directory/file conflicts), a link or submodule changed on both
+    /// sides to different entries, a file added on both sides with different content (libgit2 merges it with no
+    /// ancestor, which its public call cannot), a file to merge by content that a driver may be set for (see
+    /// [`merged_as_text`]), and an entry of a mode `canonical` does not keep.
+    fn merge(
+        &self,
+        folder: &[u8],
+        all: bool,
+        out: &mut Vec<MergedEntry>,
+    ) -> Result<std::result::Result<(), &'static str>> {
+        let Some((names, all)) = self.names(folder, all, self.opens) else {
+            return Ok(Err("a folder no side opened"));
+        };
+        for Met { name, entries: [eb, eo, et], taken, opened } in names {
+            let path = joined(folder, name);
+            if let Some(taken) = taken {
+                match taken {
+                    // its entries follow
+                    Some((mode, _)) if is_folder(mode) && opened => {}
+                    Some((mode, id)) if is_folder(mode) => {
+                        out.push(MergedEntry { path: path.clone(), stage: 0, mode: TREE_MODE, id });
+                    }
+                    Some((mode, id)) if canonical(mode) => {
+                        out.push(MergedEntry { path: path.clone(), stage: 0, mode, id });
+                    }
+                    Some(_) => return Ok(Err("an entry of a mode libgit2 rewrites")),
+                    None => {}
+                }
+                if opened && let Err(case) = self.merge(&path, all, out)? {
+                    return Ok(Err(case));
+                }
+                continue;
+            }
+            let present: Vec<(u32, Oid)> = [eb, eo, et].into_iter().flatten().collect();
+            if present.iter().all(|(mode, _)| is_folder(*mode)) {
+                if let Err(case) = self.merge(&path, all, out)? {
+                    return Ok(Err(case));
+                }
+                continue;
+            }
+            if !present.iter().all(|(mode, _)| matches!(mode, 0o100644 | 0o100755)) {
+                return Ok(Err("a folder, link or submodule changed on both sides"));
+            }
+            let stage = |stage: u16, (mode, id): (u32, Oid)| MergedEntry { path: path.clone(), stage, mode, id };
+            match (eb, eo, et) {
+                (Some(eb), Some(eo), Some(et)) => {
+                    if !merged_as_text(self.repo, &path) {
+                        return Ok(Err("a file a merge driver may be set for"));
+                    }
+                    let entry = |entry| super::integrate::stage_entry(&stage(0, entry));
+                    let result = self.repo.merge_file_from_index(&entry(eb), &entry(eo), &entry(et), None)?;
+                    if result.is_automergeable() {
+                        if !canonical(result.mode()) {
+                            return Ok(Err("an entry of a mode libgit2 rewrites"));
+                        }
+                        let id = self.repo.blob(result.content())?;
+                        out.push(stage(0, (result.mode(), id)));
+                    } else {
+                        out.extend([stage(1, eb), stage(2, eo), stage(3, et)]);
+                    }
+                }
+                (Some(eb), Some(eo), None) => out.extend([stage(1, eb), stage(2, eo)]),
+                (Some(eb), None, Some(et)) => out.extend([stage(1, eb), stage(3, et)]),
+                _ => return Ok(Err("a file added on both sides")),
+            }
+        }
+        Ok(Ok(()))
+    }
 }
 
 /// The entry at `path` (`/` between names) of `tree`: its raw mode and id. Only the folders on the way are read.
@@ -1143,7 +1416,7 @@ fn entries_of(index: &Index) -> Vec<MergedEntry> {
 
 /// Merges `theirs` into `ours` in memory. The outer error is a failure of the repository; the inner one is a refusal.
 pub fn compute(repo: &Repository, ours: Oid, theirs: Oid) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_inner(repo, None, ours, theirs, &[])
+    compute_inner(repo, None, ours, theirs, &[], Route::configured())
 }
 
 /// [`compute`] with the merge base given instead of found (`git merge-tree --write-tree --merge-base=<base>`): the same
@@ -1155,7 +1428,19 @@ pub fn compute_with_base(
     ours: Oid,
     theirs: Oid,
 ) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_inner(repo, Some(base), ours, theirs, &[])
+    compute_inner(repo, Some(base), ours, theirs, &[], Route::configured())
+}
+
+/// [`compute`] (or, with `base`, [`compute_with_base`]) by the route given: for the comparison of the two routes.
+#[doc(hidden)]
+pub fn compute_by(
+    repo: &Repository,
+    base: Option<Oid>,
+    ours: Oid,
+    theirs: Oid,
+    route: Route,
+) -> Result<std::result::Result<Computed, Refusal>> {
+    compute_inner(repo, base, ours, theirs, &[], route)
 }
 
 /// [`compute`] without the rules named in `skip`: for measuring, in the generated comparison, what each rule costs and
@@ -1167,7 +1452,7 @@ pub fn compute_without(
     theirs: Oid,
     skip: &[&str],
 ) -> Result<std::result::Result<Computed, Refusal>> {
-    compute_inner(repo, None, ours, theirs, skip)
+    compute_inner(repo, None, ours, theirs, skip, Route::configured())
 }
 
 fn compute_inner(
@@ -1176,6 +1461,7 @@ fn compute_inner(
     ours: Oid,
     theirs: Oid,
     skip: &[&str],
+    route: Route,
 ) -> Result<std::result::Result<Computed, Refusal>> {
     let our_commit = repo.find_commit(ours)?;
     let their_commit = repo.find_commit(theirs)?;
@@ -1213,6 +1499,8 @@ fn compute_inner(
     // libgit2 reads the files of a rename search even when no path was added and removed on the same side (the cost
     // grows with the files changed); with nothing to pair there are no renames to find
     let mut detect_renames = settings.renames;
+    // the two sides of one merge base, kept for the merge built from them
+    let mut single: Option<(Side, Side)> = None;
     let mut all: Vec<Tree<'_>> = vec![base_tree.clone(), our_tree.clone(), their_tree.clone()];
     for extra in &bases[1..] {
         all.push(repo.find_commit(*extra)?.tree()?);
@@ -1306,6 +1594,7 @@ fn compute_inner(
                 return Ok(Err(refusal));
             }
         }
+        single = Some((mine, theirs_side));
     } else {
         if settings.renormalize && !skip.contains(&"settings: merge.renormalize") {
             return Ok(refuse(
@@ -1341,6 +1630,32 @@ fn compute_inner(
         }
     }
 
+    let known_trees = vec![our_tree.id(), their_tree.id(), base_tree.id()];
+    if route == Route::Changed
+        && lifted.is_empty()
+        && !detect_renames
+        && let Some((mine, theirs_side)) = &single
+    {
+        let mut entries = Vec::new();
+        let opens = (opens_its_folders(mine, theirs_side), opens_its_folders(theirs_side, mine));
+        let mut merge = FromChanges { repo, mine, theirs: theirs_side, opens };
+        merge.settle_opened_folders(settings.renames);
+        if merge.merge(b"", false, &mut entries)?.is_ok() {
+            entries.sort();
+            let mut conflicts: Vec<Vec<u8>> = entries.iter().filter(|e| e.stage != 0).map(|e| e.path.clone()).collect();
+            conflicts.dedup();
+            return Ok(Ok(Computed {
+                index: None,
+                bases,
+                entries,
+                conflicts,
+                known_trees,
+                auto_merged,
+                relocated: false,
+                from_changes: true,
+            }));
+        }
+    }
     let mut options = MergeOptions::new();
     options.find_renames(detect_renames).rename_threshold(50);
     let mut index = match given_base {
@@ -1360,9 +1675,17 @@ fn compute_inner(
     let entries = entries_of(&index);
     let mut conflicts: Vec<Vec<u8>> = entries.iter().filter(|e| e.stage != 0).map(|e| e.path.clone()).collect();
     conflicts.dedup();
-    let known_trees = vec![our_tree.id(), their_tree.id(), base_tree.id()];
     let relocated = !lifted.is_empty();
-    Ok(Ok(Computed { index, bases, entries, conflicts, known_trees, auto_merged, relocated }))
+    Ok(Ok(Computed {
+        index: Some(index),
+        bases,
+        entries,
+        conflicts,
+        known_trees,
+        auto_merged,
+        relocated,
+        from_changes: false,
+    }))
 }
 
 #[cfg(test)]

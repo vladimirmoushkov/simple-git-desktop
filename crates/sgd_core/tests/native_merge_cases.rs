@@ -8,7 +8,7 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
-use sgd_core::native_write::merge_compute::{Computed, compute, compute_with_base};
+use sgd_core::native_write::merge_compute::{Computed, Route, compute, compute_by, compute_with_base};
 use std::collections::BTreeSet;
 use std::path::Path;
 use support::*;
@@ -107,7 +107,8 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
             let conflicted: BTreeSet<String> = stages.iter().map(|s| s.3.clone()).collect();
             let git_clean = tree_entries(dir, tree, &conflicted);
             let engine_clean: Vec<(String, String, String)> = computed
-                .entries
+                .files(repo)
+                .unwrap()
                 .iter()
                 .filter(|e| e.stage == 0)
                 .map(|e| (String::from_utf8_lossy(&e.path).into_owned(), mode_text(e.mode), e.id.to_string()))
@@ -773,7 +774,8 @@ fn show_the_layouts_of_kind_changes() {
 /// printed. The engine's time includes opening the repository and writing the merged tree (what `merge-tree` does).
 /// Run by hand: `cargo test -p sgd_core --test native_merge_cases merge_speed -- --ignored --nocapture`. Settings:
 /// `SGD_SPEED_CHANGED` (the sizes, `1000,5000`), `SGD_SPEED_REPS` (the turns, an odd number; 5),
-/// `SGD_SPEED_IGNORECASE=true` and `SGD_SPEED_PACK=1`.
+/// `SGD_SPEED_IGNORECASE=true` and `SGD_SPEED_PACK=1`. `SIMPLE_GIT_DESKTOP_MERGE_ROUTE=whole` measures libgit2's merge of
+/// the whole trees in the same build; the line printed names the route that was taken.
 #[test]
 #[ignore = "a measurement, not a check"]
 fn merge_speed_against_git_merge_tree() {
@@ -838,6 +840,7 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
             git_ok(&dir, &["gc", "-q", "--prune=now"]);
         }
         let (mut git_ms, mut engine_ms, mut merge_ms, mut write_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let route = std::cell::Cell::new("");
         // SGD_SPEED_REPS: more turns for a steadier median (the night runs use 9)
         let reps: usize = std::env::var("SGD_SPEED_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
         for rep in 0..reps {
@@ -859,6 +862,7 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
                 computed.write_tree(&repo).unwrap();
                 write_ms.push(writing.elapsed().as_secs_f64() * 1000.0);
                 engine_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                route.set(if computed.from_changes { "changed folders" } else { "whole trees" });
             };
             if rep % 2 == 0 {
                 run_git(&mut git_ms);
@@ -870,7 +874,8 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
         }
         let (git_median, engine_median) = (median(git_ms), median(engine_ms));
         println!(
-            "SPEED|files 10000|changed per side {changed}|ignorecase {ignorecase}|git merge-tree {git_median:.0} ms|engine {engine_median:.0} ms|engine merge only {:.0} ms|writing the tree {:.0} ms",
+            "SPEED|files 10000|changed per side {changed}|ignorecase {ignorecase}|route {}|git merge-tree {git_median:.0} ms|engine {engine_median:.0} ms|engine merge only {:.0} ms|writing the tree {:.0} ms",
+            route.get(),
             median(merge_ms),
             median(write_ms)
         );
@@ -1076,6 +1081,655 @@ fn a_submodule_changed_on_one_or_both_sides_is_judged_from_the_changed_paths() {
                 (Ok(_), None) => {}
                 (Err(reason), None) if reason != "submodule" => {}
                 (other, _) => panic!("{name} (flipped {flip}): {other:?}, expected the refusal {refused:?}"),
+            }
+        }
+    }
+}
+
+/// S6, phase 2 (twin C): the merge built from the changed folders (`Route::Changed`, the product's) against libgit2's
+/// merge of the whole trees (`Route::Whole`, the route before S6), and both against `git merge-tree --write-tree`, on
+/// random three-way histories: adds, deletes, mode changes, a file against a folder, links, submodules, names in other
+/// capitals, and both sides changing one file, cleanly and in conflict. Half the histories give the merge base, half let
+/// it be found; a third merge with `merge.renames=false`, where a file against a folder takes the new route too.
+/// `SGD_MERGE_CASES` sets the number of histories (100).
+#[test]
+fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
+    let cases: u64 = std::env::var("SGD_MERGE_CASES").ok().and_then(|text| text.parse().ok()).unwrap_or(100);
+    let sandbox = Sandbox::new("merge_routes");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    let repo = git2::Repository::open(&dir).unwrap();
+    let mut rng = Rng(0x0005_EED5_1234);
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    // the kinds of change in the histories the new route merged
+    let mut kinds_taken: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut both_differ = Vec::new();
+    for case in 0..cases {
+        let renames_off = case % 3 == 2;
+        git_ok(&dir, &["config", "merge.renames", if renames_off { "false" } else { "true" }]);
+        let base = random_files(&mut rng, &repo);
+        let shared = base.keys().filter(|path| base[*path].0 == 0o100644).cloned().collect::<Vec<_>>();
+        let mut sides = [base.clone(), base.clone()];
+        for (n, side) in sides.iter_mut().enumerate() {
+            for _ in 0..1 + rng.below(3) {
+                mutate(&mut rng, &repo, side);
+            }
+            // both sides edit one file: other lines (clean) or the same line (a conflict)
+            if !shared.is_empty() && rng.below(2) == 0 {
+                let path = &shared[(case as usize) % shared.len()];
+                if side.get(path).is_some_and(|(mode, _)| *mode == 0o100644) {
+                    let line = if rng.below(3) == 0 { 4 } else { 2 + 4 * n };
+                    side.insert(path.clone(), (0o100644, repo.blob(edited(line, n).as_bytes()).unwrap()));
+                }
+            }
+        }
+        let base_id = commit(&repo, &base, None, 0);
+        let (o, t) = (commit(&repo, &sides[0], Some(base_id), 200), commit(&repo, &sides[1], Some(base_id), 100));
+        let given = (case % 2 == 0).then_some(base_id);
+        let on = compute_by(&repo, given, o, t, Route::Changed).expect("no repository failure");
+        let off = compute_by(&repo, given, o, t, Route::Whole).expect("no repository failure");
+        let shown = |computed: &Result<Computed, sgd_core::native_write::merge_compute::Refusal>| match computed {
+            Err(refusal) => format!("refused: {}", refusal.reason),
+            Ok(c) => format!(
+                "clean {} conflicts {:?} auto-merged {:?} relocated {} files {:?} tree {:?}",
+                c.is_clean(),
+                c.conflicts,
+                c.auto_merged,
+                c.relocated,
+                c.files(&repo).unwrap(),
+                c.is_clean().then(|| c.write_tree(&repo).unwrap())
+            ),
+        };
+        assert_eq!(
+            shown(&on),
+            shown(&off),
+            "case {case} (merge.renames {}): base {base:?}\nours {:?}\ntheirs {:?}",
+            !renames_off,
+            sides[0],
+            sides[1]
+        );
+        let (Ok(on), Ok(off)) = (on, off) else {
+            *counts.entry("refused by both routes").or_default() += 1;
+            continue;
+        };
+        assert!(!off.from_changes && off.index.is_some(), "case {case}: the whole route is libgit2's");
+        if on.from_changes {
+            *counts.entry("built from the changed folders").or_default() += 1;
+            if !on.is_clean() {
+                *counts.entry("built from the changed folders, with conflicts").or_default() += 1;
+            }
+            if on.is_clean() && !on.auto_merged.is_empty() {
+                *counts.entry("built from the changed folders, a file both sides edited merged").or_default() += 1;
+            }
+            if on.entries.iter().any(|e| e.mode == 0o040000) {
+                *counts.entry("built from the changed folders, a folder taken whole").or_default() += 1;
+            }
+            *counts
+                .entry(match renames_off {
+                    true => "built from the changed folders, merge.renames=false",
+                    false => "built from the changed folders, renames looked for",
+                })
+                .or_default() += 1;
+            *counts
+                .entry(match given {
+                    Some(_) => "built from the changed folders, the base given",
+                    None => "built from the changed folders, the base found",
+                })
+                .or_default() += 1;
+            for kind in sides.iter().flat_map(|side| kinds(&base, side)).collect::<BTreeSet<_>>() {
+                *kinds_taken.entry(kind).or_default() += 1;
+            }
+        } else {
+            *counts.entry("left to libgit2's merge").or_default() += 1;
+        }
+        let oracle = match given {
+            Some(base) => run_oracle_with_base(&dir, Some(&base.to_string()), &o.to_string(), &t.to_string()),
+            None => run_oracle(&dir, &o.to_string(), &t.to_string()),
+        };
+        let from_changes = on.from_changes;
+        match (judge(&oracle, &dir, &repo, on), judge(&oracle, &dir, &repo, off)) {
+            (Ok(_), Ok(_)) => {}
+            (Err(on), Err(_)) => both_differ.push(format!("case {case} (from changes {from_changes}): {on}")),
+            (on, off) => panic!("case {case}: against Git, the changed folders {on:?}, the whole trees {off:?}"),
+        }
+    }
+    for (what, count) in &counts {
+        println!("{count:5} x {what}");
+    }
+    for (kind, count) in &kinds_taken {
+        println!("{count:5} x built from the changed folders, {kind}");
+    }
+    assert!(both_differ.is_empty(), "both routes differ from Git: {both_differ:#?}");
+    // The first run of 100 took the new route in 41: with conflicts 9, a file both sides edited merged 9, a folder taken
+    // whole 39, and each kind of change in 8 to 34. The limits are those counts less a margin for another number of cases.
+    let at_least =
+        |count: Option<&usize>, percent: usize| count.copied().unwrap_or(0) * 100 >= cases as usize * percent;
+    for (what, percent) in [
+        ("built from the changed folders", 35),
+        ("built from the changed folders, a folder taken whole", 33),
+        ("built from the changed folders, with conflicts", 6),
+        ("built from the changed folders, a file both sides edited merged", 6),
+        ("built from the changed folders, merge.renames=false", 17),
+        ("built from the changed folders, renames looked for", 14),
+        ("built from the changed folders, the base found", 18),
+        ("built from the changed folders, the base given", 12),
+    ] {
+        assert!(at_least(counts.get(what), percent), "fewer than {percent} % {what}: {counts:?}");
+    }
+    for kind in KINDS {
+        assert!(at_least(kinds_taken.get(kind), 6), "the new route merged too few with {kind}: {kinds_taken:?}");
+    }
+    eprintln!(
+        "EVIDENCE|merge routes|{cases} random histories: both routes give the same answer, and Git's; {counts:?}"
+    );
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// A path's entry: raw mode and id.
+type Files = std::collections::BTreeMap<String, (u32, git2::Oid)>;
+
+const NAMES: [&str; 9] = ["a", "b", "A", "c.txt", "d", "sub", "x.y", "x", "e"];
+
+/// Eight lines; side `n` edits line `line`.
+fn edited(line: usize, n: usize) -> String {
+    (0..8).map(|i| if i == line { format!("line {i} changed by side {n}\n") } else { format!("line {i}\n") }).collect()
+}
+
+const KINDS: [&str; 7] = [
+    "a file added",
+    "a file deleted",
+    "a file edited",
+    "a mode changed",
+    "a link changed",
+    "a submodule changed",
+    "a file against a folder",
+];
+
+/// The kinds of change (of [`KINDS`]) between `base` and `side`.
+fn kinds(base: &Files, side: &Files) -> BTreeSet<&'static str> {
+    let below = |files: &Files, path: &str| files.keys().any(|other| other.starts_with(&format!("{path}/")));
+    let mut out = BTreeSet::new();
+    for path in base.keys().chain(side.keys()) {
+        let (old, new) = (base.get(path), side.get(path));
+        if old == new {
+            continue;
+        }
+        let modes = [old, new].map(|entry| entry.map_or(0, |(mode, _)| mode & 0o170000));
+        if modes.contains(&0o120000) {
+            out.insert(KINDS[4]);
+        }
+        if modes.contains(&0o160000) {
+            out.insert(KINDS[5]);
+        }
+        if (new.is_none() && below(side, path)) || (old.is_none() && below(base, path)) {
+            out.insert(KINDS[6]);
+        }
+        out.insert(match (old, new) {
+            (None, _) => KINDS[0],
+            (_, None) => KINDS[1],
+            (Some(old), Some(new)) if old.1 == new.1 => KINDS[3],
+            _ => KINDS[2],
+        });
+    }
+    out
+}
+
+fn random_path(rng: &mut Rng) -> String {
+    let depth = 1 + rng.below(3) as usize;
+    (0..depth).map(|_| NAMES[rng.below(NAMES.len() as u64) as usize]).collect::<Vec<_>>().join("/")
+}
+
+fn random_entry(rng: &mut Rng, repo: &git2::Repository) -> (u32, git2::Oid) {
+    match rng.below(10) {
+        0 => (0o120000, repo.blob(b"target/of/a/link").unwrap()),
+        1 => (0o160000, git2::Oid::from_bytes(&[(rng.below(3) + 1) as u8; 20]).unwrap()),
+        2 => (0o100755, repo.blob(edited(9, 0).as_bytes()).unwrap()),
+        3 => (0o100644, repo.blob(format!("other {}\n", rng.below(4)).as_bytes()).unwrap()),
+        _ => (0o100644, repo.blob(edited(9, 0).as_bytes()).unwrap()),
+    }
+}
+
+/// Puts `entry` at `path`, removing what stands in its way.
+fn put(files: &mut Files, path: &str, entry: (u32, git2::Oid)) {
+    files.retain(|existing, _| {
+        let folder_of_new = path.starts_with(existing.as_str()) && path.as_bytes().get(existing.len()) == Some(&b'/');
+        let below_new = existing.starts_with(path) && existing.as_bytes().get(path.len()) == Some(&b'/');
+        !folder_of_new && !below_new
+    });
+    files.insert(path.to_string(), entry);
+}
+
+fn random_files(rng: &mut Rng, repo: &git2::Repository) -> Files {
+    let mut files = Files::new();
+    for _ in 0..4 + rng.below(14) {
+        let (path, entry) = (random_path(rng), random_entry(rng, repo));
+        put(&mut files, &path, entry);
+    }
+    files
+}
+
+/// One random change; deletes and adds are as likely as edits, moves (a delete and an add) rarer.
+fn mutate(rng: &mut Rng, repo: &git2::Repository, files: &mut Files) {
+    let pick = (!files.is_empty()).then(|| files.keys().nth(rng.below(files.len() as u64) as usize).unwrap().clone());
+    let Some(path) = pick else {
+        let (path, entry) = (random_path(rng), random_entry(rng, repo));
+        put(files, &path, entry);
+        return;
+    };
+    let (mode, id) = files[&path];
+    match rng.below(10) {
+        0 | 1 => {
+            files.insert(path, (mode, repo.blob(format!("changed {}\n", rng.below(3)).as_bytes()).unwrap()));
+        }
+        2 if mode == 0o100644 || mode == 0o100755 => {
+            files.insert(path, (if mode == 0o100644 { 0o100755 } else { 0o100644 }, id));
+        }
+        3 => {
+            let entry = random_entry(rng, repo);
+            files.insert(path, entry);
+        }
+        4 | 5 => {
+            files.remove(&path);
+        }
+        6 => {
+            let (to, entry) = (random_path(rng), random_entry(rng, repo));
+            put(files, &to, entry);
+        }
+        7 => {
+            files.remove(&path);
+            let to = random_path(rng);
+            put(files, &to, (mode, id));
+        }
+        8 => match path.rfind('/') {
+            // the folder becomes a file
+            Some(at) => {
+                let folder = path[..at].to_string();
+                let entry = random_entry(rng, repo);
+                put(files, &folder, entry);
+            }
+            None => {
+                files.remove(&path);
+            }
+        },
+        _ => {
+            // the file becomes a folder
+            let entry = random_entry(rng, repo);
+            put(files, &format!("{path}/{}", NAMES[rng.below(NAMES.len() as u64) as usize]), entry);
+        }
+    }
+}
+
+fn commit(repo: &git2::Repository, files: &Files, parent: Option<git2::Oid>, when: i64) -> git2::Oid {
+    fn write(repo: &git2::Repository, files: &Files) -> git2::Oid {
+        let mut children: std::collections::BTreeMap<&str, Files> = std::collections::BTreeMap::new();
+        let mut builder = repo.treebuilder(None).unwrap();
+        for (path, (mode, id)) in files {
+            match path.split_once('/') {
+                Some((folder, rest)) => {
+                    children.entry(folder).or_default().insert(rest.to_string(), (*mode, *id));
+                }
+                None => {
+                    builder.insert(path, *id, *mode as i32).unwrap();
+                }
+            }
+        }
+        for (folder, files) in children {
+            builder.insert(folder, write(repo, &files), 0o040000).unwrap();
+        }
+        builder.write().unwrap()
+    }
+    let tree = repo.find_tree(write(repo, files)).unwrap();
+    let who = git2::Signature::new("Robin Example", "robin@example.com", &git2::Time::new(T0 + when, 0)).unwrap();
+    let parents: Vec<git2::Commit<'_>> = parent.map(|id| repo.find_commit(id).unwrap()).into_iter().collect();
+    let parents: Vec<&git2::Commit<'_>> = parents.iter().collect();
+    repo.commit(None, &who, &who, "change", &tree, &parents).unwrap()
+}
+
+/// A tree written as it is given (libgit2's builder refuses old modes such as 100664): mode, name and id of each entry.
+fn raw_tree(repo: &git2::Repository, entries: &[(&str, &str, git2::Oid)]) -> git2::Oid {
+    let mut sorted: Vec<&(&str, &str, git2::Oid)> = entries.iter().collect();
+    // Git sorts a folder as if its name ended in `/`
+    sorted.sort_by_key(|(mode, name, _)| format!("{name}{}", if *mode == "40000" { "/" } else { "" }));
+    let mut bytes = Vec::new();
+    for (mode, name, id) in sorted {
+        bytes.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+        bytes.extend_from_slice(id.as_bytes());
+    }
+    repo.odb().unwrap().write(git2::ObjectType::Tree, &bytes).unwrap()
+}
+
+/// The two known differences of libgit2's merge from Git's (S6, phase 2): an old mode (100664) and an empty subfolder.
+/// Git keeps the tree of a folder it need not open as it is, and cleans one it opens; libgit2 rewrites every folder of
+/// the repository (100644, no empty folder). The merge built from the changed folders does as Git does in every case
+/// here that it takes: where the folder is (`place`), and what else the sides did (`cause`: some deletions make Git open the folders).
+#[test]
+fn old_modes_and_empty_folders_are_kept_or_cleaned_as_git_does() {
+    let sandbox = Sandbox::new("merge_old_modes");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    let repo = git2::Repository::open(&dir).unwrap();
+    let blob = |text: &str| repo.blob(text.as_bytes()).unwrap();
+    let commit = |tree: git2::Oid, parent: Option<git2::Oid>, when: i64| {
+        let who = git2::Signature::new("Robin Example", "robin@example.com", &git2::Time::new(T0 + when, 0)).unwrap();
+        let parents: Vec<git2::Commit<'_>> = parent.map(|id| repo.find_commit(id).unwrap()).into_iter().collect();
+        let parents: Vec<&git2::Commit<'_>> = parents.iter().collect();
+        repo.commit(None, &who, &who, "change", &repo.find_tree(tree).unwrap(), &parents).unwrap()
+    };
+    let empty = raw_tree(&repo, &[]);
+    // a folder of the files given and an old mode, an empty subfolder, or neither
+    let folder = |odd: &str, files: &[(&str, &str)]| {
+        let mut entries: Vec<(&str, &str, git2::Oid)> =
+            files.iter().map(|(name, text)| ("100644", *name, blob(text))).collect();
+        match odd {
+            "old mode" => entries.push(("100664", "old", blob("old\n"))),
+            "empty folder" => entries.push(("40000", "void", empty)),
+            _ => {}
+        }
+        raw_tree(&repo, &entries)
+    };
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut wrong = Vec::new();
+    // left to libgit2's merge, which differs from Git as it did before
+    let mut left_wrong = Vec::new();
+    let settings = [("true", "conflict"), ("true", "false"), ("false", "conflict")];
+    for (renames, directory_renames) in settings {
+        git_ok(&dir, &["config", "merge.renames", renames]);
+        git_ok(&dir, &["config", "merge.directoryRenames", directory_renames]);
+        for odd in ["old mode", "empty folder"] {
+            for place in ["untouched", "ours", "theirs", "both alike", "below both", "opened", "added", "was a file"] {
+                for cause in ["nothing", "edit/delete", "delete/edit", "both deleted", "added to a removed folder"] {
+                    // only a removed folder could ask for that setting
+                    if directory_renames == "false" && cause != "added to a removed folder" {
+                        continue;
+                    }
+                    // side 0 is the base, 1 ours, 2 theirs
+                    let top = |side: usize| {
+                        let text = |n: usize| if side == n { "changed\n" } else { "text\n" };
+                        let mut entries = vec![("100644", "a.txt", blob(text(1))), ("100644", "b.txt", blob(text(2)))];
+                        let inner = [("a", text(1)), ("b", text(2))];
+                        match place {
+                            "untouched" => entries.push(("40000", "dir", folder(odd, &[("f", "same\n")]))),
+                            "ours" => entries.push(("40000", "dir", folder(odd, &[("f", text(1))]))),
+                            "theirs" => entries.push(("40000", "dir", folder(odd, &[("f", text(2))]))),
+                            "both alike" => {
+                                let text = if side == 0 { "text\n" } else { "changed\n" };
+                                entries.push(("40000", "dir", folder(odd, &[("f", text)])));
+                            }
+                            "below both" => {
+                                let below = folder(odd, &[("f", "same\n")]);
+                                let files = inner.map(|(name, text)| ("100644", name, blob(text)));
+                                let tree = raw_tree(&repo, &[files[0], files[1], ("40000", "in", below)]);
+                                entries.push(("40000", "dir", tree));
+                            }
+                            "opened" => entries.push(("40000", "dir", folder(odd, &inner))),
+                            "was a file" if side != 2 => entries.push(("100644", "dir", blob("a file\n"))),
+                            "added" | "was a file" if side == 2 => {
+                                entries.push(("40000", "dir", folder(odd, &[("f", "same\n")])));
+                            }
+                            _ => {}
+                        }
+                        let z = match cause {
+                            "edit/delete" if side != 2 => Some(text(1)),
+                            "delete/edit" if side != 1 => Some(text(2)),
+                            "both deleted" if side == 0 => Some("text\n"),
+                            _ => None,
+                        };
+                        if let Some(text) = z {
+                            entries.push(("100644", "z.txt", blob(text)));
+                        }
+                        // theirs removed the folder `gone`, ours added a file to it
+                        if cause == "added to a removed folder" && side != 2 {
+                            let mut files = vec![("100644", "g", blob("g\n"))];
+                            if side == 1 {
+                                files.push(("100644", "new", blob("new\n")));
+                            }
+                            entries.push(("40000", "gone", raw_tree(&repo, &files)));
+                        }
+                        raw_tree(&repo, &entries)
+                    };
+                    let base = commit(top(0), None, 0);
+                    let (o, t) = (commit(top(1), Some(base), 200), commit(top(2), Some(base), 100));
+                    let case = format!("{odd}, {place}, {cause}, renames {renames}, folders {directory_renames}");
+                    let (Oracle::Clean(tree) | Oracle::Conflict { tree, .. }) =
+                        run_oracle(&dir, &o.to_string(), &t.to_string())
+                    else {
+                        panic!("{case}: git failed")
+                    };
+                    let tree = repo.find_tree(git2::Oid::from_str(&tree).unwrap()).unwrap();
+                    let git = tree.get_name("dir").unwrap().id().to_string();
+                    // the folder's tree in the merge's clean part (the conflicts are outside the folder)
+                    let answer = |route: Route| {
+                        let computed = compute_by(&repo, None, o, t, route).unwrap().ok()?;
+                        let clean: Vec<(&[u8], u32, git2::Oid)> = computed
+                            .entries
+                            .iter()
+                            .filter(|e| e.stage == 0)
+                            .map(|e| (e.path.as_slice(), e.mode, e.id))
+                            .collect();
+                        let tree = repo.find_tree(computed.write_entries(&repo, &clean).unwrap()).unwrap();
+                        Some((tree.get_name("dir").unwrap().id().to_string(), computed.from_changes))
+                    };
+                    let mut count = |what: &str| *counts.entry(format!("{odd}: {what}")).or_default() += 1;
+                    let (changed, whole) = (answer(Route::Changed), answer(Route::Whole));
+                    let (Some((changed, taken)), Some((whole, _))) = (&changed, &whole) else {
+                        assert_eq!(changed.is_none(), whole.is_none(), "{case}: refused on one route only");
+                        count("refused by both routes");
+                        continue;
+                    };
+                    if changed != &git {
+                        if *taken {
+                            wrong.push(format!("{case} (libgit2's right: {})", whole == &git));
+                        } else {
+                            left_wrong.push(case);
+                        }
+                    }
+                    count(match (taken, whole == &git) {
+                        (true, true) => "the new route, libgit2's the same",
+                        (true, false) => "the new route, where libgit2's differs from Git",
+                        (false, _) => "left to libgit2's merge",
+                    });
+                }
+            }
+        }
+    }
+    for (what, count) in &counts {
+        println!("{count:5} x {what}");
+    }
+    assert!(wrong.is_empty(), "{} folders of the new route differ from Git's: {wrong:#?}", wrong.len());
+    // A file that became a folder is a deleted path and added ones: with renames looked for, libgit2 merges it, and
+    // still cleans a folder Git keeps. A known difference, not a pass: a new one, or one that goes, shows here.
+    let known: Vec<String> = ["old mode", "empty folder"]
+        .iter()
+        .flat_map(|odd| {
+            ["nothing", "delete/edit"]
+                .map(|cause| format!("{odd}, was a file, {cause}, renames true, folders conflict"))
+        })
+        .collect();
+    assert_eq!(left_wrong, known, "the cases left to libgit2's merge that differ from Git");
+    for odd in ["old mode", "empty folder"] {
+        let what = "the new route, where libgit2's differs from Git";
+        assert!(counts.contains_key(&format!("{odd}: {what}")), "{odd}: no case of {what}: {counts:?}");
+    }
+}
+
+/// A merge driver set where libgit2's merge finds it but the attribute rule does not look: the working folder's own
+/// `.gitattributes`, not committed, and `merge.default`. The merge built from the changed folders leaves such a file to
+/// libgit2's merge.
+#[test]
+fn a_driver_set_outside_the_commits_is_followed_as_before() {
+    let base: Vec<String> = (0..9).map(|n| format!("line {n}\n")).collect();
+    let edited = |line: usize| {
+        base.iter().enumerate().map(|(n, l)| if n == line { "edited\n" } else { l.as_str() }).collect::<String>()
+    };
+    let text = base.concat();
+    for (name, attributes, default) in [
+        ("none", "", ""),
+        ("not merged", "*.txt -merge\n", ""),
+        ("union", "*.txt merge=union\n", ""),
+        ("default binary", "", "binary"),
+        ("default union", "", "union"),
+        ("default text", "", "text"),
+    ] {
+        // the second edit is far from the first (clean as text), or on the same line (a conflict as text)
+        for line in [7, 1] {
+            let theirs = if line == 1 { text.replace("line 1\n", "other\n") } else { edited(line) };
+            let (_sandbox, dir, o, t) = history(
+                &format!("driver_{}", name.replace(' ', "_")),
+                &[("f.txt", &text), ("k.txt", "k\n")],
+                &[("f.txt", Some(&edited(1)))],
+                &[("f.txt", Some(&theirs))],
+            );
+            if !attributes.is_empty() {
+                write(&dir, ".gitattributes", attributes);
+            }
+            if !default.is_empty() {
+                set_config(&dir, "merge.default", default);
+            }
+            let repo = git2::Repository::open(&dir).unwrap();
+            let id = |text: &str| git2::Oid::from_str(text).unwrap();
+            let oracle = run_oracle(&dir, &o, &t);
+            for route in [Route::Changed, Route::Whole] {
+                let computed = compute_by(&repo, None, id(&o), id(&t), route).unwrap().unwrap();
+                let taken = computed.from_changes;
+                if let Err(difference) = judge(&oracle, &dir, &repo, computed) {
+                    panic!("{name}, line {line}, {route:?}: {difference}");
+                }
+                assert_eq!(taken, route == Route::Changed && name == "none", "{name}, line {line}: the route taken");
+            }
+        }
+    }
+}
+
+/// A folder taken whole from the other side is not read by the merge, so a name in it that Git never writes (libgit2's
+/// merge fails on it, wherever it is) is met by the move of the working folder, which refuses it as Git's does: nothing
+/// is written and the branch stays.
+#[test]
+fn a_name_git_never_writes_in_a_folder_taken_whole_is_refused_before_anything_is_written() {
+    let (_sandbox, dir, o, _) =
+        history("unsafe_name", &[("a.txt", "a\n")], &[("a.txt", Some("ours\n"))], &[("b.txt", Some("b\n"))]);
+    let repo = git2::Repository::open(&dir).unwrap();
+    let blob = repo.blob(b"[core]\n").unwrap();
+    let base = repo.revparse_single("main~1").unwrap().peel_to_commit().unwrap();
+    let kept = base.tree().unwrap().get_name("a.txt").unwrap().id();
+    for (name, inner) in [(".git", "config"), ("..", "outside.txt")] {
+        let below = raw_tree(&repo, &[("40000", name, raw_tree(&repo, &[("100644", inner, blob)]))]);
+        let tree = raw_tree(&repo, &[("100644", "a.txt", kept), ("40000", "dir", below)]);
+        let who = git2::Signature::new("Robin Example", "robin@example.com", &git2::Time::new(T0 + 100, 0)).unwrap();
+        let theirs =
+            repo.commit(None, &who, &who, "unsafe", &repo.find_tree(tree).unwrap(), &[&base]).unwrap().to_string();
+        git_ok(&dir, &["update-ref", "refs/heads/unsafe", &theirs]);
+        let computed = compute(&repo, repo.revparse_single(&o).unwrap().id(), git2::Oid::from_str(&theirs).unwrap());
+        assert!(computed.unwrap().unwrap().from_changes, "{name}: the merge itself takes the folder whole");
+        let config = std::fs::read(dir.join(".git/config")).unwrap();
+        let cancel = sgd_core::Cancel::new();
+        let merged = native_dated(T0 + 300).merge_branch(&location(&dir), "main", &o, "unsafe", None, &cancel);
+        let refused = merged.expect_err("the merge must be refused").to_string();
+        println!("{name}: {refused}");
+        assert_eq!(git_ok(&dir, &["rev-parse", "main"]).trim(), o, "{name}: the branch moved");
+        assert_eq!(git_ok(&dir, &["status", "--porcelain"]), "", "{name}: something was written");
+        assert!(!dir.join("dir").exists() && !dir.join("outside.txt").exists(), "{name}: something was written");
+        assert_eq!(std::fs::read(dir.join(".git/config")).unwrap(), config, "{name}: .git/config changed");
+        assert!(!dir.join(".git/MERGE_HEAD").exists(), "{name}: a merge was left open");
+        // Git's own merge refuses it too, and leaves the same branch
+        let git = git_try(&dir, &["merge", "--no-edit", "unsafe"]);
+        assert!(!git.ok(), "{name}: git merged it");
+        assert_eq!(git_ok(&dir, &["rev-parse", "main"]).trim(), o, "{name}: git moved the branch");
+    }
+}
+
+/// Where Git takes the folders whole after all: a side that deleted a file the other side edited (or deleted too) has
+/// its folders opened, unless that makes three times the paths or more. The number of other files the side changed, or
+/// deleted with their folder, goes up one by one past the limit; an empty folder new in `dir` shows what Git did.
+#[test]
+fn folders_are_kept_whole_from_the_same_number_of_paths_as_git() {
+    let sandbox = Sandbox::new("merge_path_limit");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    let repo = git2::Repository::open(&dir).unwrap();
+    let blob = |text: &str| repo.blob(text.as_bytes()).unwrap();
+    let (text, changed, empty) = (blob("text\n"), blob("changed\n"), raw_tree(&repo, &[]));
+    let commit = |tree: git2::Oid, parent: Option<git2::Oid>, when: i64| {
+        let who = git2::Signature::new("Robin Example", "robin@example.com", &git2::Time::new(T0 + when, 0)).unwrap();
+        let parents: Vec<git2::Commit<'_>> = parent.map(|id| repo.find_commit(id).unwrap()).into_iter().collect();
+        let parents: Vec<&git2::Commit<'_>> = parents.iter().collect();
+        repo.commit(None, &who, &who, "change", &repo.find_tree(tree).unwrap(), &parents).unwrap()
+    };
+    let names: Vec<String> = (0..14).map(|n| format!("m{n:02}")).collect();
+    for renames in ["true", "false"] {
+        git_ok(&dir, &["config", "merge.renames", renames]);
+        for both_deleted in [false, true] {
+            for others in ["changed", "deleted", "changed alike by both"] {
+                let (mut kept, mut cleaned) = (Vec::new(), Vec::new());
+                for count in (1..=14).step_by(if renames == "true" { 1 } else { 13 }) {
+                    let top = |side: usize| {
+                        let by = |changes: bool| if changes { changed } else { text };
+                        // an empty folder is no added path, so no rename is looked for by either engine
+                        let folder = match side {
+                            2 => raw_tree(&repo, &[("100644", "f", changed), ("40000", "void", empty)]),
+                            _ => raw_tree(&repo, &[("100644", "f", text)]),
+                        };
+                        let mut entries = vec![("100644", "a.txt", by(side == 1)), ("40000", "dir", folder)];
+                        if !(others == "deleted" && side == 2) {
+                            let new = side == 2 || (side == 1 && others == "changed alike by both");
+                            let files: Vec<(&str, &str, git2::Oid)> =
+                                names[..count].iter().map(|name| ("100644", name.as_str(), by(new))).collect();
+                            entries.push(("40000", "many", raw_tree(&repo, &files)));
+                        }
+                        if side == 0 || (side == 1 && !both_deleted) {
+                            entries.push(("100644", "z.txt", by(side == 1)));
+                        }
+                        raw_tree(&repo, &entries)
+                    };
+                    let base = commit(top(0), None, 0);
+                    let theirs_top = top(2);
+                    let (o, t) = (commit(top(1), Some(base), 200), commit(theirs_top, Some(base), 100));
+                    let case = format!("{count} {others}, both deleted {both_deleted}, renames {renames}");
+                    let (Oracle::Clean(tree) | Oracle::Conflict { tree, .. }) =
+                        run_oracle(&dir, &o.to_string(), &t.to_string())
+                    else {
+                        panic!("{case}: git failed")
+                    };
+                    let folder = |tree: git2::Oid| repo.find_tree(tree).unwrap().get_name("dir").unwrap().id();
+                    let git = folder(git2::Oid::from_str(&tree).unwrap());
+                    let computed = compute_by(&repo, None, o, t, Route::Changed).unwrap().unwrap();
+                    assert!(computed.from_changes, "{case}: the new route is taken");
+                    let clean: Vec<(&[u8], u32, git2::Oid)> = computed
+                        .entries
+                        .iter()
+                        .filter(|e| e.stage == 0)
+                        .map(|e| (e.path.as_slice(), e.mode, e.id))
+                        .collect();
+                    let engine = folder(computed.write_entries(&repo, &clean).unwrap());
+                    let whole = git == folder(theirs_top);
+                    assert_eq!(engine, git, "{case}: git keeps the folder whole: {whole}");
+                    if whole { kept.push(count) } else { cleaned.push(count) }
+                }
+                println!(
+                    "renames {renames}, both deleted {both_deleted}, {others}: cleaned {cleaned:?}, kept {kept:?}"
+                );
+                let limit_met = renames == "true" && others != "changed alike by both";
+                assert_eq!(kept.is_empty(), !limit_met, "the sweep passes the limit where there is one");
+                assert!(!cleaned.is_empty(), "the sweep starts below the limit");
             }
         }
     }

@@ -908,8 +908,12 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                 ));
             }
             let written = computed.write_tree(repo).unwrap().to_string();
-            let mut index = computed.index;
-            let ours_tree = index.write_tree_to(repo).unwrap().to_string();
+            // libgit2's index, when libgit2 made the merge, written by libgit2 (the merge built from the changed
+            // folders has none: its tree is compared with Git's below)
+            let ours_tree = match computed.index {
+                Some(mut index) => index.write_tree_to(repo).unwrap().to_string(),
+                None => written.clone(),
+            };
             if written != ours_tree {
                 return Err(format!("the engine's two tree writers differ: {written} and {ours_tree}"));
             }
@@ -930,7 +934,8 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
             let conflicted: BTreeSet<String> = stages.iter().map(|s| s.3.clone()).collect();
             let git_clean = tree_entries(dir, tree, &conflicted);
             let engine_clean: Vec<(String, String, String)> = computed
-                .entries
+                .files(repo)
+                .unwrap()
                 .iter()
                 .filter(|e| e.stage == 0)
                 .map(|e| (String::from_utf8_lossy(&e.path).into_owned(), mode_text(e.mode), e.id.to_string()))

@@ -2,7 +2,7 @@
 //! capitals (`Main` and `main`), and what a clone that had to fall back to a plain fetch (a name that is not text) keeps:
 //! `refs/remotes/origin/HEAD`, every tag, and one download of the pack. Git keeps such references in `packed-refs`, and so
 //! does the engine. Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -128,8 +128,13 @@ fn a_reference_that_cannot_be_kept_is_named() {
     let said = no_launch(|| git.fetch_noticing(&location, None, &Cancel::new(), None))
         .unwrap_or_else(|error| panic!("the fetch failed: {error:#}"));
     let said = said.join("\n");
-    assert!(said.contains("1 reference was not kept") && said.contains("refs/remotes/origin/Main"), "{said}");
     let list = refs_of(&work);
+    if work.join(".GIT").exists() {
+        assert!(said.contains("1 reference was not kept") && said.contains("refs/remotes/origin/Main"), "{said}");
+    } else {
+        // the file system tells capitals apart: both names have a file of their own, and nothing is left out
+        assert!(said.is_empty() && list.contains("refs/remotes/origin/Main "), "{said}\n{list}");
+    }
     for odd in ["a<b", "aux", "x|y"] {
         assert!(list.contains(&format!("refs/remotes/origin/{odd} ")), "refs/remotes/origin/{odd} is missing:\n{list}");
     }

@@ -76,6 +76,8 @@ impl ClipboardService for NoClipboard {
 #[derive(Default)]
 pub(super) struct FakePicker {
     pub answer: RefCell<Option<String>>,
+    /// The system cannot show a dialog.
+    pub unavailable: std::cell::Cell<bool>,
     pub asked: RefCell<Vec<String>>,
 }
 
@@ -93,6 +95,9 @@ impl FilePicker for FakePicker {
         _cx: &mut App,
     ) -> Task<anyhow::Result<Option<String>>> {
         self.asked.borrow_mut().push(title.to_string());
+        if self.unavailable.get() {
+            return Task::ready(Err(anyhow::anyhow!("File dialogs are not available.")));
+        }
         Task::ready(Ok(self.answer.borrow().clone()))
     }
 

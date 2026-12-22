@@ -411,6 +411,25 @@ fn add_existing_says_when_no_folder_dialog_can_be_shown(cx: &mut TestAppContext)
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn browse_in_a_dialog_says_when_no_folder_dialog_can_be_shown(cx: &mut TestAppContext) {
+    let mut view = ViewHarness::open_welcome_with_files(cx, Rc::new(NoFileDialogs));
+    assert!(view.command(repository_commands::CLONE));
+    view.settle();
+    for _ in 0..12 {
+        if focused(&mut view).is_some_and(|(_, name)| name == "Choose a folder") {
+            break;
+        }
+        view.press("tab");
+    }
+    assert_eq!(focused(&mut view).map(|(_, name)| name).as_deref(), Some("Choose a folder"));
+    view.press("enter");
+    view.settle();
+    let tree = A11yTree::of(&mut view.cx);
+    assert!(tree.find(gpui::Role::Label, "File dialogs are not available.").is_some());
+    assert!(view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).is_open()), "the dialog stays");
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn f6_and_tab_stay_on_the_welcome_views_actions(cx: &mut TestAppContext) {
     let mut view = ViewHarness::open_welcome(cx);
     // C#: with nothing open the panes are the title and the welcome view; focus starts on the welcome view's action.

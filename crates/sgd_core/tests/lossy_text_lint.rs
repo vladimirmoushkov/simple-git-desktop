@@ -112,7 +112,7 @@ const LOSSY: &[Place] = &[
     ),
     ("native_patch.rs", "try_patch", 2, SHOWN),
     ("native_patch.rs", "working_side", 1, SHOWN),
-    ("native_stash_apply.rs", "apply", 1, SHOWN),
+    ("native_stash_apply.rs", "apply_commit", 1, SHOWN),
     ("native_stash_apply.rs", "flatten", 1, SHOWN),
     ("native_worktree_remove.rs", "finish_folder", 1, SHOWN),
     (

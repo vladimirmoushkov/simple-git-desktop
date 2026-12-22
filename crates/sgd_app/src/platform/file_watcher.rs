@@ -425,7 +425,8 @@ mod tests {
     /// T3 end to end: the platform watcher, the checkout watch's journal and `Git::status_since`. A file created or
     /// deleted just before the status is in it, and so is a tracked file's new content: in the main checkout, and in a
     /// linked worktree (its Git directory outside the working tree). `SGD_DRAIN_ROUNDS` sets the main checkout's
-    /// rounds (10,000); the linked worktree gets a fifth, another process a tenth.
+    /// rounds (1,000, seconds in CI); the linked worktree gets a fifth, another process a tenth. The final gate runs it
+    /// with `SGD_DRAIN_ROUNDS=10000` (about three minutes).
     #[test]
     fn a_change_made_just_before_a_status_is_in_it() {
         use sgd_workspace::platform::FileWatcher;
@@ -438,7 +439,7 @@ mod tests {
         let main = sandbox.repository("main", &[("a.txt", "one\n"), ("deep/b.txt", "two\n")]);
         let linked = sandbox.path(&["linked"]);
         run(&main, &["worktree", "add", "-b", "side", &linked.to_string_lossy()]);
-        let rounds: usize = std::env::var("SGD_DRAIN_ROUNDS").ok().and_then(|text| text.parse().ok()).unwrap_or(10_000);
+        let rounds: usize = std::env::var("SGD_DRAIN_ROUNDS").ok().and_then(|text| text.parse().ok()).unwrap_or(1_000);
         let git = sgd_core::Git::native(Vec::new());
         let watcher: Arc<dyn FileWatcher> = Arc::new(super::PlatformFileWatcher);
         let mut evidence = Vec::new();

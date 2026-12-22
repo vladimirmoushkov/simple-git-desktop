@@ -74,10 +74,25 @@ struct Guard {
     lock: PathBuf,
     work: PathBuf,
     done: bool,
+    /// A test's "the process died at this step" (`set_failpoint`): the files stay, as they would.
+    died: bool,
+}
+
+impl Guard {
+    /// A named step of the transaction, where a test can make it fail or die.
+    fn step(&mut self, name: &str) -> std::io::Result<()> {
+        self.died = true;
+        let result = super::failpoint(name);
+        self.died = false;
+        result
+    }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        if self.died {
+            return;
+        }
         let mut libgit2_lock = self.work.as_os_str().to_owned();
         libgit2_lock.push(".lock");
         let _ = std::fs::remove_file(libgit2_lock);
@@ -252,7 +267,8 @@ impl IndexTxn {
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         // From here on the guard removes what we created on any failure.
-        let guard = Guard { lock, work: work.clone(), done: false };
+        let mut guard = Guard { lock, work: work.clone(), done: false, died: false };
+        guard.step("index:locked").map_err(|e| io_anyhow(&e))?;
         // The index is read now that the lock is ours: a `git add` or `git pull` that finished before this point is part
         // of what we edit, and nobody can change the file until we are done.
         let before = read_index()?;
@@ -761,10 +777,7 @@ impl IndexTxn {
         if self.before.as_deref() == Some(after.as_slice()) {
             return Ok(false);
         }
-        let budget = Duration::from_millis(300);
-        rename_with_retry(&self.guard.work, &self.guard.lock, budget)?;
-        rename_with_retry(&self.guard.lock, &self.target, budget)?;
-        self.guard.done = true;
+        self.install()?;
         Ok(true)
     }
 
@@ -773,8 +786,15 @@ impl IndexTxn {
     pub fn commit(mut self) -> Result<(), Error> {
         self.smudge_racy_raw()?;
         self.write_unscanned()?;
+        self.install()
+    }
+
+    /// The written copy becomes the lock file, and that the index.
+    fn install(&mut self) -> Result<(), Error> {
         let budget = Duration::from_millis(300);
+        self.guard.step("index:written").map_err(|e| io_error(&e))?;
         rename_with_retry(&self.guard.work, &self.guard.lock, budget)?;
+        self.guard.step("index:install").map_err(|e| io_error(&e))?;
         rename_with_retry(&self.guard.lock, &self.target, budget)?;
         self.guard.done = true;
         Ok(())

@@ -65,6 +65,26 @@ pub(crate) fn open(folder: &Path) -> Result<Repository, NotOpened> {
     }
 }
 
+/// The repository at `folder` for a pointer in a repository with the names `ids`: None when its names are of the other
+/// format.
+pub(crate) fn open_for_pointer(folder: &Path, ids: Format) -> Result<Option<Repository>, NotOpened> {
+    let repository = match Repository::open(folder) {
+        Ok(repository) => repository,
+        Err(error) => match refused_format(&error) {
+            Some(UnreadFormat::Sha256) => return Ok(None),
+            Some(format) => return Err(NotOpened::Format(format)),
+            None => return Err(NotOpened::Git(error)),
+        },
+    };
+    if Format::of(&repository).map_err(NotOpened::Git)? != ids {
+        return Ok(None);
+    }
+    match references_not_in_files(&repository).map_err(NotOpened::Git)? {
+        Some(format) => Err(NotOpened::Format(format)),
+        None => Ok(Some(repository)),
+    }
+}
+
 /// Whether there is a repository at `folder`, of whatever kind.
 pub(crate) fn is_repository(folder: &Path) -> bool {
     match Repository::open(folder) {

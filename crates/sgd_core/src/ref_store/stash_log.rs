@@ -11,7 +11,7 @@
 //! Refused by name, before any file changes: a `refs/stash` that is in `packed-refs`, the reftable format, an active
 //! `reference-transaction` hook (Git announces the update; this does not).
 
-use super::refs::read_if_there;
+use super::refs::{lock_packed, read_if_there};
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::native_write::hooks::HookSet;
@@ -161,6 +161,15 @@ pub(crate) fn push_entry(
     Ok(())
 }
 
+/// Refuses a `refs/stash` that is in `packed-refs`.
+fn refuse_packed(common: &Path, step: &str) -> Result<()> {
+    let packed = read_if_there(&common.join("packed-refs"), "packed-refs", step)?.unwrap_or_default();
+    if packed.split(|byte| *byte == b'\n').any(|line| line.trim_ascii_end().ends_with(b" refs/stash")) {
+        return Err(unsupported_error(OP, "refs/stash is in packed-refs, which is not rewritten yet"));
+    }
+    Ok(())
+}
+
 /// Drops the entry at `index` (0 is the newest) when it is the commit `id`; false when the list holds another commit
 /// there (nothing is changed then).
 pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize, id: &str) -> Result<bool> {
@@ -168,10 +177,7 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
     if super::has_tables(common) {
         return Err(unsupported_error(OP, "the repository uses the reftable format"));
     }
-    let packed = read_if_there(&common.join("packed-refs"), "packed-refs", "stash:read-packed")?.unwrap_or_default();
-    if packed.split(|byte| *byte == b'\n').any(|line| line.trim_ascii_end().ends_with(b" refs/stash")) {
-        return Err(unsupported_error(OP, "refs/stash is in packed-refs, which is not rewritten yet"));
-    }
+    refuse_packed(common, "stash:read-packed")?;
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(OP, reason.reason().to_string()));
     }
@@ -216,7 +222,11 @@ fn drop_line(common: &Path, ids: Format, index: usize, id: &str) -> Result<bool>
         last_new = new.clone();
     }
     if !any {
-        std::fs::remove_file(&reference)
+        // held until the file is gone, as in `delete_ref`: a `git gc` must not pack the reference meanwhile
+        let _packed_lock = lock_packed(common, OP)?;
+        refuse_packed(common, "stash:read-packed-again")?;
+        super::failpoint("stash:remove-ref")
+            .and_then(|()| std::fs::remove_file(&reference))
             .map_err(|e| git_error(format!("fatal: cannot delete refs/stash: {e}"), 128))?;
         std::fs::remove_file(&log).map_err(|e| git_error(format!("fatal: cannot delete the stash list: {e}"), 128))?;
         return Ok(true);

@@ -138,7 +138,7 @@ const LOSSY: &[Place] = &[
     ("native_worktrees.rs", "add", 1, TEXT),
     ("native_worktrees.rs", "lock", 1, TEXT),
     ("native_worktrees.rs", "lock_reason", 2, SHOWN),
-    ("native_worktrees.rs", "real_text", 1, "open HIGH, leftovers: written to `gitdir` and `.git` of a worktree"),
+    ("native_worktrees.rs", "real_text", 1, "compared or shown; `written_path` refuses it for what goes into a file"),
     ("native_worktrees.rs", "refuse_conversions", 1, "looked through for ASCII words; what is found is refused"),
     (
         "native_worktrees.rs",
@@ -147,7 +147,7 @@ const LOSSY: &[Place] = &[
         "open LOW, leftovers: a submodule with such a name does not stop the move",
     ),
     ("native_worktrees.rs", "refuse_unmakeable_name", 2, WINDOWS),
-    ("native_worktrees.rs", "relocate", 2, "open LOW, leftovers: the destination of the move"),
+    ("native_worktrees.rs", "relocate", 2, "`written_path` refuses such a destination first"),
     ("native_worktrees.rs", "unlock", 1, TEXT),
     ("native_write/branches.rs", "admin_folders", 1, "open LOW, writer: the path of a stale HEAD.lock"),
     ("native_write/branches.rs", "finish_interrupted_rename", 1, ASCII),

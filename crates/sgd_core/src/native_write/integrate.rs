@@ -483,7 +483,7 @@ fn merge_branch_run(
     hooks.ensure_runnable(OP, &HOOKS)?;
     refuse_unreproduced_hooks(&mut hooks, OP)?;
     let config = repo.config()?;
-    let who = identity::reflog_committer(git, &config, None);
+    let who = identity::reflog_committer(git, &config, None)?;
     drop(config);
     let head_commit = repo.find_commit(head_id).map_err(|e| super::fatal(&e))?;
     let head_tree = head_commit.tree_id();

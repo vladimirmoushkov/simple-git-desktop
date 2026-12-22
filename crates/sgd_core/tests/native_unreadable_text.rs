@@ -27,6 +27,14 @@ fn commit_with(git: &Git, d: &Path) -> anyhow::Result<String> {
     commit(git, &location(d), &request, &Cancel::new()).map(|outcome| outcome.id)
 }
 
+/// The refusal of a write that named `setting` and changed nothing in `d`.
+fn refused<T: std::fmt::Debug>(what: &str, result: anyhow::Result<T>, setting: &str, before: &str, d: &Path) {
+    let error = result.expect_err(what);
+    assert!(sgd_core::unsupported(&error).is_some(), "{what}: {error:#}");
+    assert!(error.to_string().contains(setting), "{what}: {error:#}");
+    assert_eq!(snapshot(d), before, "{what}: something changed");
+}
+
 // ------------------------------------------------------------------------------------------------------------- hooks
 
 /// `core.hooksPath` in every form: the hook Git runs is the hook that runs here, or the write is refused by name.
@@ -221,4 +229,119 @@ fn a_branch_a_worktree_works_on_is_protected_as_git_protects_it() {
         }
     }
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+// ----------------------------------------------------------------------------------------------------------- identity
+
+type Write = fn(&Git, &Path) -> anyhow::Result<()>;
+
+/// Every write that records who made it, on a repository with a staged change, a second branch and a stash.
+const WRITES: [(&str, Write); 5] = [
+    ("commit", |git, d| commit_with(git, d).map(drop)),
+    ("switch", |git, d| sgd_core::native_write::switch_branch(git, &location(d), "side", &Cancel::new()).map(drop)),
+    ("merge", |git, d| {
+        let head = head_id(d);
+        sgd_core::native_write::merge_branch(git, &location(d), "main", &head, "side", None, &Cancel::new()).map(drop)
+    }),
+    ("stash", |git, d| git.stash(&location(d), None, false, &Cancel::new()).map(drop)),
+    ("cherry-pick", |git, d| {
+        let side = git_ok(d, &["rev-parse", "side"]).trim().to_string();
+        git.cherry_pick(&location(d), &[side], &sgd_core::CherryPickOptions::default(), None, &Cancel::new()).map(drop)
+    }),
+];
+
+fn identity_fixture(d: &Path, staged: bool) {
+    base(d);
+    git_ok(d, &["switch", "-q", "-c", "side"]);
+    write(d, "side.txt", "side\n");
+    git_ok(d, &["add", "-A"]);
+    git_dated_ok(d, T0 + 1, &["commit", "-q", "-m", "side"]);
+    git_ok(d, &["switch", "-q", "main"]);
+    write(d, "main.txt", "main\n");
+    git_ok(d, &["add", "-A"]);
+    git_dated_ok(d, T0 + 2, &["commit", "-q", "-m", "main"]);
+    if staged {
+        write(d, "a.txt", "new\n");
+        git_ok(d, &["add", "a.txt"]);
+    }
+}
+
+fn is_staged(write: &str) -> bool {
+    matches!(write, "commit" | "stash")
+}
+
+/// A name or address that is not UTF-8 is never passed over for the next setting.
+#[test]
+fn a_name_that_is_not_utf_8_is_named_not_replaced() {
+    let user = &b"[user]\n\tname = General User\n\temail = general@example.com\n"[..];
+    // (the settings, the one that is refused, whether only a commit asks for it)
+    let cases: [(&[u8], &str, bool); 5] = [
+        (b"[author]\n\tname = J\xf6rg Author\n", "author.name", true),
+        (b"[author]\n\temail = j\xf6rg@example.com\n", "author.email", true),
+        (b"[committer]\n\tname = J\xf6rg Author\n", "committer.name", false),
+        (b"[committer]\n\temail = j\xf6rg@example.com\n", "committer.email", false),
+        (b"[user]\n\tname = J\xf6rg User\n", "user.name", false),
+    ];
+    for (settings, named, only_author) in cases {
+        for (what, act) in WRITES {
+            // a switch writes a reflog entry, whose name is the committer's; a pick keeps the author it picks
+            if only_author && matches!(what, "switch" | "cherry-pick") {
+                continue;
+            }
+            let sb = Sandbox::new("unreadable_identity");
+            let pair = Pair::empty(&sb);
+            identity_fixture(&pair.native, is_staged(what));
+            append(&pair.native, user);
+            append(&pair.native, settings);
+            let before = snapshot(&pair.native);
+            refused(&format!("{named}, {what}"), act(&native(), &pair.native), named, &before, &pair.native);
+        }
+    }
+    // one that a readable setting or variable goes before is not asked
+    let sb = Sandbox::new("unreadable_identity");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        identity_fixture(d, true);
+        append(d, b"[user]\n\tname = J\xf6rg User\n[author]\n\tname = Ada\n[committer]\n\tname = Ada\n");
+    });
+    git_ok(&pair.git, &["commit", "-q", "-m", "m"]);
+    commit_with(&native(), &pair.native).unwrap();
+    let who = |d: &Path| git_ok(d, &["log", "-1", "--format=%an <%ae> / %cn <%ce>"]);
+    assert_eq!(who(&pair.git), who(&pair.native));
+}
+
+/// The same for the variables of the process, and for `i18n.commitEncoding`.
+#[cfg(unix)]
+#[test]
+fn a_variable_that_is_not_utf_8_is_named_not_replaced() {
+    use std::os::unix::ffi::OsStrExt;
+    const CHILD: &str = "SGD_UNREADABLE_VARIABLE";
+    if let Ok(name) = std::env::var(CHILD) {
+        let sb = Sandbox::new("unreadable_variable");
+        let pair = Pair::empty(&sb);
+        identity_fixture(&pair.native, true);
+        let before = snapshot(&pair.native);
+        refused(&name, commit_with(&native(), &pair.native), &name, &before, &pair.native);
+        return;
+    }
+    for name in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_DATE"]
+    {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_variable_that_is_not_utf_8_is_named_not_replaced", "--nocapture"])
+            .env(CHILD, name)
+            .env(name, std::ffi::OsStr::from_bytes(b"J\xf6rg"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn a_commit_encoding_that_is_not_utf_8_text_is_refused() {
+    let sb = Sandbox::new("unreadable_encoding");
+    let pair = Pair::empty(&sb);
+    identity_fixture(&pair.native, true);
+    append(&pair.native, b"[i18n]\n\tcommitEncoding = latin\xf6\n");
+    let before = snapshot(&pair.native);
+    refused("encoding", commit_with(&native(), &pair.native), "i18n.commitEncoding", &before, &pair.native);
 }

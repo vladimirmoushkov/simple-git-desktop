@@ -42,7 +42,8 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
             ));
         }
     }
-    if let Ok(encoding) = config.get_string("i18n.commitencoding")
+    let encoding = config.get_entry("i18n.commitencoding").ok().filter(|entry| entry.has_value());
+    if let Some(encoding) = encoding.map(|entry| String::from_utf8_lossy(entry.value_bytes()).into_owned())
         && !encoding.eq_ignore_ascii_case("utf-8")
         && !encoding.eq_ignore_ascii_case("utf8")
     {

@@ -81,7 +81,7 @@ fn exists(repo: &Repository, name: &str) -> bool {
 
 fn committer(git: &Git, repo: &Repository) -> Result<Ident> {
     let config = repo.config()?;
-    Ok(identity::reflog_committer(git, &config, None))
+    identity::reflog_committer(git, &config, None)
 }
 
 /// Git shows the old value of a symbolic-ref update as zeros, whatever HEAD pointed at.

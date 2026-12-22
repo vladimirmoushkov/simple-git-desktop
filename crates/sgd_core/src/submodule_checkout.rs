@@ -152,7 +152,7 @@ pub(crate) fn check_out_detached(
     }
     let who = {
         let config = repo.config()?;
-        identity::reflog_committer(git, &config, None)
+        identity::reflog_committer(git, &config, None)?
     };
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;

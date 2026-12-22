@@ -700,7 +700,7 @@ pub(crate) fn add(
         Some(tracking_ref) => tracking_setting(&ctx.repo, tracking_ref)?,
         None => None,
     };
-    let who = identity::reflog_committer(git, &ctx.repo.config()?, None);
+    let who = identity::reflog_committer(git, &ctx.repo.config()?, None)?;
     cancel.check()?;
 
     // nothing has been touched so far

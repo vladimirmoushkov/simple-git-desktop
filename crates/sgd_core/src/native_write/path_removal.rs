@@ -704,17 +704,18 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfoEx, SetFileInformationByHandle};
+    // the same declarations as the writer's (`open_for_delete_only`): one extern function, one signature
     #[repr(C)]
     struct UnicodeString {
         length: u16,
         maximum: u16,
-        buffer: *const u16,
+        buffer: *mut u16,
     }
     #[repr(C)]
     struct ObjectAttributes {
         length: u32,
         root: *mut c_void,
-        name: *const UnicodeString,
+        name: *mut UnicodeString,
         attributes: u32,
         descriptor: *mut c_void,
         quality: *mut c_void,
@@ -729,7 +730,7 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
         fn NtOpenFile(
             handle: *mut *mut c_void,
             access: u32,
-            attributes: *const ObjectAttributes,
+            attributes: *mut ObjectAttributes,
             status: *mut IoStatus,
             share: u32,
             options: u32,
@@ -743,13 +744,13 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
     const NON_DIRECTORY_FILE: u32 = 0x40;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const EX_DELETE_POSIX_IGNORE_READONLY: u32 = 0x1 | 0x2 | 0x10;
-    let wide: Vec<u16> = name.encode_wide().collect();
+    let mut wide: Vec<u16> = name.encode_wide().collect();
     let Ok(bytes) = u16::try_from(wide.len() * 2) else { return false };
-    let unicode = UnicodeString { length: bytes, maximum: bytes, buffer: wide.as_ptr() };
-    let attributes = ObjectAttributes {
+    let mut unicode = UnicodeString { length: bytes, maximum: bytes, buffer: wide.as_mut_ptr() };
+    let mut attributes = ObjectAttributes {
         length: std::mem::size_of::<ObjectAttributes>() as u32,
         root: folder.as_raw_handle(),
-        name: &unicode,
+        name: &mut unicode,
         attributes: CASE_INSENSITIVE,
         descriptor: std::ptr::null_mut(),
         quality: std::ptr::null_mut(),
@@ -759,7 +760,7 @@ fn delete_relative(folder: &std::fs::File, name: &OsStr, kind: Kind) -> bool {
     let mut status = IoStatus { status: 0, information: 0 };
     let mut handle: *mut c_void = std::ptr::null_mut();
     // SAFETY: every pointer is to a live local or to the held folder's open handle; a returned handle is closed below.
-    let opened = unsafe { NtOpenFile(&mut handle, DELETE | SYNCHRONIZE, &attributes, &mut status, 7, options) };
+    let opened = unsafe { NtOpenFile(&mut handle, DELETE | SYNCHRONIZE, &mut attributes, &mut status, 7, options) };
     if opened < 0 {
         return false;
     }

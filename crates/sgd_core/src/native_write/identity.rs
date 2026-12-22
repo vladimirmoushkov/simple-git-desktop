@@ -16,7 +16,7 @@ use crate::model::Identity;
 use crate::process::git_error;
 pub(crate) use crate::ref_store::update_ref;
 use anyhow::Result;
-use git2::{Config, Repository, Signature, Time};
+use git2::{Config, Signature, Time};
 
 /// What Git removes at both ends of a name or email (`strbuf_addstr_without_crud`).
 fn crud(c: char) -> bool {

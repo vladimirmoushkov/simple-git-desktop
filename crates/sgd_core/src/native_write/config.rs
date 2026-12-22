@@ -11,12 +11,13 @@
 //! comments and unrelated sections survive. A value Git would quote is quoted (leading or trailing blanks, `#`, `;`,
 //! `"`, `\`, a newline: the oracle tests read each one back with Git).
 
+use super::config_text::{ConfigEdit, count_of, unset_all};
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Config;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigScope {
@@ -104,14 +105,42 @@ pub fn set_config(
             }
             Ok(false)
         }
-        None => {
-            let Some(mut config) = open(&path, false)? else { return Ok(false) };
-            match config.remove(key) {
-                Ok(()) => Ok(true),
-                Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(false),
-                Err(e) => Err(wrap(e)),
-            }
+        None => unset(&path, key),
+    }
+}
+
+/// `git config --unset <key>` of the file at `path`. The text is edited as Git edits it: a section left with nothing in
+/// it goes too (libgit2 keeps its header). True when the setting was there; several of them are Git's error.
+fn unset(path: &Path, key: &str) -> Result<bool> {
+    const OP: &str = "change the settings";
+    if !path.exists() {
+        return Ok(false);
+    }
+    // the section and the variable are read in any case of letters, a subsection as it is written
+    let Some((section, rest)) = key.split_once('.') else {
+        return Err(git_error(format!("error: key does not contain a section: {key}"), 1));
+    };
+    let (subsection, variable) = match rest.rsplit_once('.') {
+        Some((subsection, variable)) => (Some(subsection), variable),
+        None => (None, rest),
+    };
+    let mut name = section.to_ascii_lowercase();
+    if let Some(subsection) = subsection {
+        name.push('.');
+        name.push_str(subsection);
+    }
+    name.push('.');
+    name.push_str(&variable.to_ascii_lowercase());
+    let held = ConfigEdit::begin_file(path, OP)?;
+    let bad = || git_error(format!("fatal: bad config file {}", path.display()), 128);
+    match count_of(held.text(), &name).ok_or_else(bad)? {
+        0 => Ok(false),
+        1 => {
+            let edited = unset_all(held.text(), &name).map_err(|_| bad())?.ok_or_else(bad)?;
+            held.commit(&edited)?;
+            Ok(true)
         }
+        _ => Err(git_error(format!("warning: {key} has multiple values"), 5)),
     }
 }
 

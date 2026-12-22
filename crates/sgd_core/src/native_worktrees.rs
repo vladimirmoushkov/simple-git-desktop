@@ -445,7 +445,7 @@ impl Journal {
                 |text| crate::native_write::config_text::restore_branch_sections(text, &before, &after, &name, &ours),
             );
             // a value of ours that somebody else changed was kept: say so
-            if let Ok(now) = std::fs::read_to_string(common_config) {
+            if let Some(now) = crate::native_write::config_text::read_text(common_config) {
                 notes.extend(crate::native_write::config_text::changed_by_others(&now, &name, &ours));
             }
         }
@@ -883,12 +883,12 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         if let Some((remote, merge)) = request.tracking {
             let mut config =
                 git2::Config::open(&ctx.common.join("config")).map_err(|e| crate::native_write::fatal(&e))?;
-            journal.config_before = std::fs::read_to_string(ctx.common.join("config")).ok();
+            journal.config_before = crate::native_write::config_text::read_text(&ctx.common.join("config"));
             journal.config_section_of = Some(branch.to_string());
             journal.config_set = vec![("remote".into(), remote.to_string()), ("merge".into(), merge.to_string())];
             config.set_str(&format!("branch.{branch}.remote"), remote).map_err(|e| crate::native_write::fatal(&e))?;
             config.set_str(&format!("branch.{branch}.merge"), merge).map_err(|e| crate::native_write::fatal(&e))?;
-            journal.config_after = std::fs::read_to_string(ctx.common.join("config")).ok();
+            journal.config_after = crate::native_write::config_text::read_text(&ctx.common.join("config"));
         }
     }
     cancel.check()?;

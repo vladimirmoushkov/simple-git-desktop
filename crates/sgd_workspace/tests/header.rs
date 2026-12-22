@@ -1789,6 +1789,40 @@ fn new_and_delete_branches_run_in_process(cx: &mut TestAppContext) {
     assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
+/// A file a merge removes and cannot (its folder may not be written) stays, as Git leaves it with a warning, and is
+/// named beside the result, as a switch names it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_merge_names_the_files_it_left_as_they_are(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("merge_kept");
+    let main = init(&sandbox, "merge_kept");
+    let held = main.join("held");
+    std::fs::create_dir(&held).unwrap();
+    commit(&sandbox, &main, "held/x.txt", "x", "Held file");
+    cli(&main, &["switch", "--quiet", "-c", "side"]);
+    cli(&main, &["rm", "--quiet", "held/x.txt"]);
+    commit(&sandbox, &main, "u.txt", "u", "Side work");
+    cli(&main, &["switch", "--quiet", "main"]);
+    let rights = |mode: u32| std::fs::set_permissions(&held, std::fs::Permissions::from_mode(mode)).unwrap();
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    let row = header.branch_row(cx, "side");
+    rights(0o555);
+    if std::fs::write(held.join("probe"), "").is_ok() {
+        println!("not run: a folder's rights stop nothing here");
+        return;
+    }
+    assert!(header.row_action(cx, ids::MERGE_BRANCH, RowTarget::Branch(row)));
+    let merge = header.dialog::<ConfirmationDialog>(cx);
+    header.accept(cx, &merge);
+    header.settle(cx);
+    rights(0o755);
+    assert_eq!(cli(&main, &["rev-parse", "side"]), cli(&main, &["rev-parse", "HEAD"]));
+    assert!(held.join("x.txt").exists());
+    let notice = header.notice(cx).unwrap_or_default();
+    assert!(notice.starts_with("Merged side into main. held/x.txt could not be removed ("), "{notice}");
+}
+
 /// Before the first commit "New branch" only points HEAD at the new name, as Git does.
 #[gpui::test]
 fn a_new_branch_in_an_empty_repository_moves_only_head(cx: &mut TestAppContext) {

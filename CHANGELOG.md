@@ -20,6 +20,9 @@
 
 ### Fixed
 
+- Merge, cherry-pick and stash apply with the built-in engine are refused by name, with nothing changed, when a file has to be merged by a merge driver of your own (`merge.<name>.driver`, named by `merge.default` or an uncommitted `.gitattributes`). They merged the file as text without saying so. A `merge.default` without a value no longer ends the app.
+- Merge, cherry-pick and stash apply with the built-in engine: when one side moved many files at once and the other side changed one of them, the merge is refused by name. A conflict was laid out at the file's old name, where Git uses the new one.
+- A merge with the built-in engine that has to leave a file as it is (a file it may not delete, for example) names it in the notice, as a switch and a pull do.
 - A diff in a repository with a sparse index (`git sparse-checkout init --sparse-index`) is shown instead of stopping with "cannot be read yet".
 - A text file of more than 4 MiB now shows its diff instead of a "cannot be read yet" message, and a file above `core.bigFileThreshold` shows "Binary files differ", as Git prints it.
 - The diff of a file whose name Git writes in quotes (a quote mark, a tab, a line feed, a backslash or another control character in it) is shown, with the quoted names Git prints, instead of stopping with "cannot be read yet".

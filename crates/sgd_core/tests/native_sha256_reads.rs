@@ -406,13 +406,23 @@ fn branches_worktrees_stashes_and_logs_are_gits() {
             }
         }
         // (the details are read in-process by either engine: Git's own words are the twin)
+        run(&fixture.repo, &["branch", "--quiet", "--set-upstream-to=origin/main", "feature/größe"]);
+        run(&fixture.repo, &["branch", "--quiet", "--set-upstream-to=main", "side"]);
         let details = twins.ours.read_branch_details(&at, &Cancel::new()).unwrap();
-        let main = details.tracking.get("main").unwrap_or_else(|| panic!("{kind:?}: no details of main"));
-        let counts = run(&fixture.repo, &["rev-list", "--left-right", "--count", "main...origin/main"]);
-        let ours = format!("{main:?}");
-        for count in counts.split_whitespace() {
-            assert!(ours.contains(count), "{kind:?}: {ours} has not {count}");
+        let mut different = std::collections::BTreeSet::new();
+        for (branch, upstream) in [("main", "origin/main"), ("feature/größe", "origin/main"), ("side", "main")] {
+            let ours = details.tracking.get(branch).unwrap_or_else(|| panic!("{kind:?}: no details of {branch}"));
+            let range = format!("refs/heads/{branch}...{branch}@{{upstream}}");
+            let counts = run(&fixture.repo, &["rev-list", "--left-right", "--count", &range]);
+            let counts: Vec<Option<i64>> = counts.split_whitespace().map(|count| count.parse().ok()).collect();
+            different.insert(counts.clone());
+            twins.equal(
+                format!("the details of {branch}"),
+                format!("{:?}", (ours.upstream.as_str(), vec![ours.ahead, ours.behind])),
+                format!("{:?}", (upstream, counts)),
+            );
         }
+        assert_eq!(different.len(), 3, "the branches are the same distance away");
         twins.finish(35);
     }
 }

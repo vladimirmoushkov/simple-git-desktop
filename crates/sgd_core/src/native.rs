@@ -9,6 +9,7 @@ use crate::model::*;
 use crate::native_renames::{Candidate, pair_renames};
 use crate::object_id::{Format, IdSet};
 use crate::parse::operation;
+use crate::paths::trim_separators;
 use crate::process::{Decline, OrDecline, full_path};
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::collections::{HashMap, HashSet};
@@ -282,7 +283,7 @@ impl Git {
         ];
         // C#: `Variable`: this instance's environment first, then the process's.
         let variable = |key: &str| self.variable(key).filter(|v| !v.is_empty());
-        if let Some(key) = CHANGING.iter().find(|key| variable(key).is_some()) {
+        if let Some(key) = CHANGING.iter().find(|key| self.variable_os(key).is_some_and(|value| !value.is_empty())) {
             return Err(Decline::new(format!("{key} is set, and Git and libgit2 may not read it alike")));
         }
         if let Some(count) = variable("GIT_CONFIG_COUNT").and_then(|c| c.parse::<i32>().ok()) {
@@ -596,13 +597,13 @@ pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
     if patterns.is_empty() {
         return None;
     }
-    let mut urls: Vec<String> = Vec::new();
+    let mut urls: Vec<Vec<u8>> = Vec::new();
     {
         let mut entries = config.entries(Some("^remote\\..*\\.url$")).ok()?;
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { return declined() };
             if entry.has_value() {
-                urls.push(String::from_utf8_lossy(entry.value_bytes()).into_owned());
+                urls.push(entry.value_bytes().to_vec());
             }
         }
     }
@@ -610,7 +611,7 @@ pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
         for url in &urls {
             // config.c `include_by_remote_url`: wildmatch with WM_PATHNAME (`*` stays inside a path part, and a
             // `**/` between slashes may match no folder at all).
-            if crate::native_patch::attributes::wildmatch(pattern.as_bytes(), url.as_bytes(), true, false) {
+            if crate::native_patch::attributes::wildmatch(pattern.as_bytes(), url, true, false) {
                 return declined();
             }
         }
@@ -842,7 +843,7 @@ fn can_leave_submodule_content(git: &Git, location: &RepositoryLocation, config:
         return git.can_leave_submodule_content(location);
     }
     let Some(worktree) = &location.worktree_path else { return true };
-    let set = |key: &str| git.variable(key).is_some_and(|value| !value.is_empty());
+    let set = |key: &str| git.variable_os(key).is_some_and(|value| !value.is_empty());
     if set("GIT_CONFIG_PARAMETERS") || set("GIT_CONFIG_COUNT") || set("GIT_CONFIG") {
         return false;
     }
@@ -864,6 +865,11 @@ pub(crate) fn read_status_stoppable(
     stop: &dyn Fn() -> bool,
 ) -> Result<RepositoryStatus, Decline> {
     read_status_with(git, location, false, stop)
+}
+
+/// The whole status, every untracked file on its own, what changed inside submodules included, and no renames.
+pub(crate) fn whole_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
+    read_status_with(git, location, true, &|| false)
 }
 
 /// A checkpoint of a scan: stops it when a newer request exists.
@@ -1320,7 +1326,7 @@ fn collect_changes(
         })
     };
     let statuses = match statuses {
-        Some(statuses) => Some(statuses.or_decline("libgit2 could not read the status")?),
+        Some(statuses) => Some(statuses.map_err(|error| unread_status(repo, &error))?),
         None => None,
     };
     let Some(mut walked) = walked? else { return Ok(None) };
@@ -2863,7 +2869,7 @@ pub(crate) fn try_list_commit_files(
 /// `TryReopenWorkspace`): not a linked worktree, no `core.worktree`, no links on the way. None means "ask Git".
 pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
     git.standard_attribute_files()?;
-    let directory = PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']));
+    let directory = trim_separators(&full_path(path));
     let git_directory = directory.join(".git");
     if !git_directory.is_dir()
         || git_directory.join("commondir").exists()
@@ -2882,7 +2888,7 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
         return None;
     }
     // The names libgit2 reports (long names), as Git's rev-parse would.
-    let directory = PathBuf::from(full_path(repo.workdir()?).to_string_lossy().trim_end_matches(['\\', '/']));
+    let directory = trim_separators(&full_path(repo.workdir()?));
     let git_directory = directory.join(".git");
     Some(RepositoryLocation {
         common_directory: git_directory.clone(),
@@ -2984,6 +2990,40 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
         entries.insert(key);
     }
     Ok(entries.len())
+}
+
+/// Why libgit2 gave no status. Its words are not shown: they can quote a value of the file it could not parse, and an
+/// address there may hold a password.
+fn unread_status(repo: &Repository, error: &git2::Error) -> Decline {
+    let modules = repo.workdir().map(|top| top.join(".gitmodules")).filter(|file| file.is_file());
+    match modules.and_then(|file| Some((git2::Config::open(&file).err()?, file))) {
+        Some((mistake, file)) => {
+            let line = line_of_mistake(mistake.message(), &std::fs::read(file).unwrap_or_default());
+            let place = line.map(|line| format!(", line {line}")).unwrap_or_default();
+            Decline::new(format!("the file .gitmodules has a mistake in it{place}"))
+        }
+        None => Decline::new(format!("libgit2 could not read the status ({:?}, {:?})", error.class(), error.code())),
+    }
+}
+
+/// The line libgit2 stopped at. It says `(in <file>:<line>`, but not for a `\` that starts no escape.
+fn line_of_mistake(said: &str, text: &[u8]) -> Option<usize> {
+    if said.starts_with("failed to parse config file: ") {
+        let (_, end) = said.rsplit_once(':')?;
+        return end.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
+    }
+    let has_no_escape = |line: &[u8]| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let mut bytes = line.iter();
+        while let Some(byte) = bytes.next() {
+            if *byte == b'\\' && bytes.next().is_some_and(|next| !b"ntb\"\\".contains(next)) {
+                return true;
+            }
+        }
+        false
+    };
+    let comment = |line: &[u8]| matches!(line.trim_ascii_start().first(), Some(b'#' | b';'));
+    text.split(|byte| *byte == b'\n').position(|line| !comment(line) && has_no_escape(line)).map(|index| index + 1)
 }
 
 #[cfg(test)]

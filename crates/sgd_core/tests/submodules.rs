@@ -517,7 +517,7 @@ fn add_and_remove_leave_what_git_leaves() {
             .any(|entry| entry.path == "libs/extra" && entry.is_initialized())
     );
 
-    git.remove_submodule(&location, "libs/web").unwrap();
+    git.remove_submodule(&location, "libs/web", 0).unwrap();
     let web = sup.join("libs").join("web");
     assert!(!(web.is_dir() && std::fs::read_dir(&web).unwrap().next().is_some()));
     assert_eq!(run(&sup, &["ls-files", "--", "libs/web"]).trim(), "");

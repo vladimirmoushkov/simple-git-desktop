@@ -8,6 +8,7 @@
 - Settings lists the servers you approved for your Windows account and the certificates you trusted, with Remove.
 - History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
 - With the built-in engine, Repository settings has "Refresh from file changes" in place of Speed up Git: on by default, turned off per repository, and disabled on network drives. When Git's own file monitor or untracked-files cache is still on in a repository (as an earlier version's Speed up Git left it), a line says so, and its Turn off removes them from the repository's configuration as `git config --unset` does.
+- Submodules can be removed with the built-in engine. Nothing is deleted before the removal is staged: if a step fails, the folder and every setting are as they were. The question now counts each changed file, those of submodules inside it too, says that ignored files are deleted as well, and the removal stops when there are more changes by then. A submodule that has its repository in its own folder, or another repository inside, is refused by name.
 
 
 ### Changed
@@ -21,6 +22,11 @@
 
 ### Fixed
 
+- One linked worktree whose folder has a name that is not UTF-8 text, or whose registration cannot be read, hid the lists of branches, worktrees and remotes. It is listed now, as locked with the reason.
+- Deleting a worktree that holds files whose names are not UTF-8 text works as with Git. It stopped halfway, and could not be finished.
+- A repository in a folder whose name is not UTF-8 text is refused by name when it is opened. Opened through a link, it seemed to work, and then reads and hooks went to a folder that is not there.
+- A `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL` that is not UTF-8 text is refused by name. Your Git configuration was silently not read.
+- A cherry-pick that stopped at a commit whose subject is not UTF-8 text is shown as in progress.
 - The worktree list notices that the folder of a linked worktree is gone when its path is not UTF-8.
 - Taking a side of a conflicted file works while another conflicted file has a name that is not UTF-8.
 - Concluding a cherry-pick whose state file cannot be read stops by the file's name. The commit was made with you as its author.
@@ -66,7 +72,8 @@
 - On macOS and Linux, the built-in engine uses the user name and password (or token) with a server that offers a Windows or Kerberos sign-in beside it; before, it could not use such a server. A server or proxy that offers nothing else is refused by name, as that sign-in works on Windows only.
 - With the built-in engine, an address, a redirect or a server's message that held `401` or `authentication` no longer asks for a sign-in: the real reason is shown.
 - Test connection says that a remote of the other object format (SHA-256 and SHA-1) can't be used, in the words of Git's fetch.
-- Clone, Fetch and Pull say in one sentence that the remote repository uses SHA-256 object names, with the built-in engine. A clone from such a folder is refused before anything is made.
+- Clone, Fetch, Pull and Push say in one sentence that the remote repository uses SHA-256 object names, with the built-in engine. A clone from such a folder is refused before anything is made.
+- When a `.gitmodules` with a mistake in it stops the status, the built-in engine names the file and the line.
 - On Windows, a file changed in the moment the app starts to follow a repository's files is no longer missed by the next refresh, and a repository whose folder can no longer be followed is read again each time you return to the window.
 - On Windows, a read-only file that a switch could not replace or remove keeps its read-only attribute (it was left writable).
 - Switching to a branch with names that differ only in capitals, on a disk that holds only one of them, leaves the files that Git leaves: the last name in the index's order stays, also between a file, a folder and a link, whatever the number of writers. Each file left out is named.

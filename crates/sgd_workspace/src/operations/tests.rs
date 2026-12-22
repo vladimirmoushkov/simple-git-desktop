@@ -345,6 +345,21 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
         "Choose a remote to publish this branch."
     );
     assert_eq!(OperationError::from_text("  \n ", None).summary, "The operation failed.");
+    let conflict = OperationError::from_text(
+        "Auto-merging shared.txt\nCONFLICT (content): Merge conflict in shared.txt\nAutomatic merge failed; fix conflicts and then commit the result.",
+        None,
+    );
+    assert!(conflict.summary.starts_with("The merge stopped at conflicts."), "{}", conflict.summary);
+    assert!(conflict.summary.contains("git merge --abort"), "{}", conflict.summary);
+    assert!(conflict.details.starts_with("Auto-merging shared.txt"), "Git's words stay in the details");
+    assert_eq!(
+        OperationError::from_text(
+            "error: Entry 'a.txt' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision 'HEAD'.",
+            None
+        )
+        .summary,
+        "error: Entry 'a.txt' not uptodate. Cannot merge."
+    );
     // The app's own explanation comes first, Git's output after a blank line: the explanation is the headline.
     assert_eq!(
         OperationError::from_text(

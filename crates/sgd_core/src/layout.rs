@@ -2,17 +2,14 @@
 //! creates. Port of `RepositoryLayout.cs`.
 
 use crate::model::RepositoryLocation;
+use crate::paths::trim_separators;
 use crate::process::full_path;
-use std::path::{Path, PathBuf};
-
-fn trim_separator(path: &Path) -> PathBuf {
-    PathBuf::from(path.to_string_lossy().trim_end_matches(['\\', '/']))
-}
+use std::path::Path;
 
 /// A `.git` directory, or a `.git` file ("gitdir: ...") of a linked worktree with a `commondir` file. Anything else
 /// returns None and callers use Git's command line. C#: `RepositoryLayout.Locate`.
 pub fn locate(checkout: &Path) -> Option<RepositoryLocation> {
-    let root = trim_separator(&full_path(checkout));
+    let root = trim_separators(&full_path(checkout));
     let dot_git = root.join(".git");
     let git_directory = if dot_git.is_dir() {
         dot_git
@@ -42,8 +39,8 @@ pub fn locate(checkout: &Path) -> Option<RepositoryLocation> {
         common = full_path(git_directory.join(text));
     }
     common.join("objects").is_dir().then(|| RepositoryLocation {
-        common_directory: trim_separator(&common),
-        git_directory: trim_separator(&git_directory),
+        common_directory: trim_separators(&common),
+        git_directory: trim_separators(&git_directory),
         worktree_path: Some(root),
         is_bare: false,
     })

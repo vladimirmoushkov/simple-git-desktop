@@ -119,6 +119,17 @@ impl OperationError {
         let text = text.trim().replace("\r\n", "\n").replace('\r', "\n");
         let paragraph = text.split("\n\n").next().unwrap_or("");
         let lines: Vec<&str> = paragraph.split('\n').map(str::trim).filter(|line| !line.is_empty()).collect();
+        // A merge that stopped at conflicts: Git's first line ("Auto-merging <file>") says nothing about that.
+        if lines.contains(&"Automatic merge failed; fix conflicts and then commit the result.") {
+            return "The merge stopped at conflicts. Resolve them and commit, or run \"git merge --abort\" in a terminal."
+                .to_string();
+        }
+        // A move back that was refused (Abort): the line that names the file in the way, not the summary under it.
+        if lines.iter().any(|line| line.starts_with("fatal: Could not reset index file"))
+            && let Some(blocker) = lines.iter().find(|line| line.starts_with("error:"))
+        {
+            return blocker.to_string();
+        }
         lines
             .iter()
             .find(|line| line.starts_with("fatal:"))

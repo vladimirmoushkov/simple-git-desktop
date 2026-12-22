@@ -324,7 +324,7 @@ int git_refdb_reflog_read(git_reflog **out, git_refdb *db,  const char *name)
 
 int git_refdb_should_write_reflog(int *out, git_refdb *db, const git_reference *ref)
 {
-	int error, logall;
+	int error, logall, has_log;
 
 	error = git_repository__configmap_lookup(&logall, db->repo, GIT_CONFIGMAP_LOGALLREFUPDATES);
 	if (error < 0)
@@ -334,17 +334,25 @@ int git_refdb_should_write_reflog(int *out, git_refdb *db, const git_reference *
 	if (logall == GIT_LOGALLREFUPDATES_UNSET)
 		logall = !git_repository_is_bare(db->repo);
 
+	/*
+	 * Simple Git Desktop: as in Git, a log that exists gets every line; the
+	 * setting only says which logs are made. "false" wrote none at all.
+	 * See third_party/libgit2-sys/README.md, patch 19.
+	 */
+	if ((has_log = git_refdb_has_log(db, ref->name)) < 0)
+		return has_log;
+
 	*out = 0;
 	switch (logall) {
 	case GIT_LOGALLREFUPDATES_FALSE:
-		*out = 0;
+		*out = has_log;
 		break;
 
 	case GIT_LOGALLREFUPDATES_TRUE:
 		/* Only write if it already has a log,
 		 * or if it's under heads/, remotes/ or notes/
 		 */
-		*out = git_refdb_has_log(db, ref->name) ||
+		*out = has_log ||
 			!git__prefixcmp(ref->name, GIT_REFS_HEADS_DIR) ||
 			!git__strcmp(ref->name, GIT_HEAD_REF) ||
 			!git__prefixcmp(ref->name, GIT_REFS_REMOTES_DIR) ||
@@ -380,8 +388,10 @@ int git_refdb_should_write_head_reflog(int *out, git_refdb *db, const git_refere
 
 	/* Go down the symref chain until we find the branch */
 	if ((error = git_refdb_resolve(&resolved, db, git_reference_symbolic_target(head), -1)) < 0) {
-		if (error != GIT_ENOTFOUND)
-			goto out;
+		/*
+		 * Simple Git Desktop: asked for every reference now, so a branch
+		 * that cannot be read must not stop the others (patch 19).
+		 */
 		error = 0;
 		name = git_reference_symbolic_target(head);
 	} else if (git_reference_type(resolved) == GIT_REFERENCE_SYMBOLIC) {
@@ -393,7 +403,8 @@ int git_refdb_should_write_head_reflog(int *out, git_refdb *db, const git_refere
 	if (strcmp(name, ref->name))
 		goto out;
 
-	*out = 1;
+	/* HEAD's log is asked for by itself, not with the branch's (patch 19) */
+	error = git_refdb_should_write_reflog(out, db, head);
 
 out:
 	git_reference_free(resolved);

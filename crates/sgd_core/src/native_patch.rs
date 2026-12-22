@@ -170,7 +170,9 @@ fn git_treats_as_binary(bytes: &[u8]) -> bool {
 fn request_file(request: &DiffRequest) -> Option<PathBuf> {
     let directory = full_path(&request.directory);
     let path = full_path(directory.join(&request.path));
-    let relative = path.strip_prefix(&directory).ok()?.to_string_lossy().replace('\\', "/");
+    let relative = path.strip_prefix(&directory).ok()?.to_string_lossy();
+    // a backslash separates folders on Windows only; elsewhere it is a letter of the name
+    let relative = if cfg!(windows) { relative.replace('\\', "/") } else { relative.into_owned() };
     (relative == request.path).then_some(path)
 }
 
@@ -545,9 +547,6 @@ fn render_rename(
             "the old name is still there, or the new name was there before: a copy or an overwrite, not a rename",
         );
     }
-    if format::needs_quoting(old_path) {
-        return unsupported("the old name has a character that Git writes in quotes");
-    }
     if request_file_path(old_path).is_none() {
         return unsupported("the old name is not a path inside the checkout");
     }
@@ -587,7 +586,7 @@ fn render_rename(
 /// `path` is a plain relative path inside the checkout (no `..`, no alias), as a request's path must be.
 fn request_file_path(path: &str) -> Option<()> {
     let plain = !path.is_empty()
-        && !path.contains('\\')
+        && !(cfg!(windows) && path.contains('\\'))
         && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
     plain.then_some(())
 }
@@ -765,9 +764,6 @@ fn prepare<'a>(
     }
     let attribute_locations = git.standard_attribute_locations()?;
     let limit = purpose.limit;
-    if format::needs_quoting(&request.path) {
-        return unsupported("the file's name has a character that Git writes in quotes");
-    }
     let file = request_file(request).or_stop("the file's name is not a path inside the checkout")?;
     let index_path = location.git_directory.join("index");
     let index_before = index_stamp(&index_path);

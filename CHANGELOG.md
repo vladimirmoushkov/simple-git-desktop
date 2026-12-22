@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- The diff of a file whose name Git writes in quotes (a quote mark, a tab, a line feed, a backslash or another control character in it) is shown, with the quoted names Git prints, instead of stopping with "cannot be read yet".
 - A repository opened through a link (a junction or symbolic link in its path) shows its branches, worktrees and branch tips like any other, with the real paths Git prints, instead of stopping with "cannot be read yet".
 - History and the commit composer no longer stop with "cannot be read yet" when `log.showSignature` is on in the repository's Git settings.
 - A new submodule whose first checkout is refused because another program put a file in its folder no longer loses that file: the take-back removes only files the app wrote.

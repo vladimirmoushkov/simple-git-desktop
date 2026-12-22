@@ -1934,9 +1934,6 @@ fn status_settings_supported(config: &git2::Config) -> Result<(), Decline> {
     if config_bool(config, "core.splitindex") == Some(true) {
         return Err(Decline::new("core.splitIndex is on (a split index)"));
     }
-    if config_has(config, "extensions.objectformat") {
-        return Err(Decline::new("the repository's object format is not SHA-1"));
-    }
     let Ok(mut entries) = config.entries(Some("^filter\\.")) else {
         return Err(Decline::new("the filter settings cannot be read"));
     };

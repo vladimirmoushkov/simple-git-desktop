@@ -780,3 +780,53 @@ fn a_side_is_taken_beside_a_conflicted_name_that_is_not_utf_8() {
         assert_eq!(std::fs::read(pair.native.join(other)).unwrap(), std::fs::read(pair.git.join(other)).unwrap());
     }
 }
+
+/// An entry as young as the index, whose file changed since without its stat data telling: a write of the index marks it
+/// (size 0), whatever its name is made of.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_young_entry_with_a_name_that_is_not_utf_8_is_marked_as_git_marks_it() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [&b"f.txt"[..], b"f\xe9.txt"] {
+        let shown = name.escape_ascii().to_string();
+        let sb = Sandbox::new("unreadable_young");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            base(d);
+            // the same size, and a time in the future that both contents have
+            let file = d.join(std::ffi::OsStr::from_bytes(name));
+            let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000);
+            let put = |text: &str| {
+                std::fs::write(&file, text).unwrap();
+                std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+            };
+            // (the change time cannot be set: it is left out of the comparison)
+            git_ok(d, &["config", "core.trustctime", "false"]);
+            put("aaaa\n");
+            git_ok(d, &["add", "-A"]);
+            put("bbbb\n");
+            write(d, "a.txt", "2\n");
+        });
+        git_ok(&pair.git, &["add", "a.txt"]);
+        let change = sgd_core::Change {
+            path: "a.txt".into(),
+            old_path: None,
+            index_code: '.',
+            worktree_code: 'M',
+            is_untracked: false,
+            is_unmerged: false,
+            is_submodule: false,
+            changed_inside: false,
+            commit_moved: false,
+            head_object: None,
+            index_object: None,
+        };
+        native().stage(&pair.location(), &[change]).unwrap();
+        let size = |d: &Path| {
+            let index = git2::Repository::open(d).unwrap().index().unwrap();
+            index.iter().find(|entry| entry.path == name).map(|entry| entry.file_size)
+        };
+        assert_eq!(size(&pair.git), Some(0), "{shown}: Git marks it");
+        assert_eq!(size(&pair.native), size(&pair.git), "{shown}");
+    }
+}

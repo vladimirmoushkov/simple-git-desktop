@@ -256,6 +256,22 @@ fn an_include_by_a_remote_that_is_not_text_is_not_passed_over() {
     assert!(error.to_string().contains("hasconfig"), "{error:#}");
 }
 
+/// A sequence that stopped without `CHERRY_PICK_HEAD`: the subjects in its list are the commits' own bytes.
+#[test]
+fn a_sequence_with_a_subject_that_is_not_text_is_in_progress() {
+    let sb = Sandbox::new("not_text_todo");
+    let d = sb.path("repo");
+    new_repository(&d);
+    let head = head_id(&d);
+    std::fs::create_dir_all(d.join(".git/sequencer")).unwrap();
+    std::fs::write(d.join(".git/sequencer/todo"), [b"pick ", head.as_bytes(), b" caf\xe9\n"].concat()).unwrap();
+    std::fs::write(d.join(".git/sequencer/head"), format!("{head}\n")).unwrap();
+    let said = git_ok(&d, &["status"]);
+    assert!(said.contains("Cherry-pick currently in progress"), "{said}");
+    let operation = native().status(&location(&d)).unwrap().operation;
+    assert_eq!(operation.as_deref(), Some("Cherry-pick in progress"));
+}
+
 const CHILD: &str = "SGD_TEST_NOT_TEXT_REPOSITORY";
 
 /// Run by the test below in a process of its own, whose environment is what the test is about.

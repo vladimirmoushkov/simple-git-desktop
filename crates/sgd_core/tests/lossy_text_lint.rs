@@ -1,4 +1,4 @@
-//! Two shapes in which text that is not UTF-8 changes a decision without a word. This test reads the sources and counts
+//! Three shapes in which text that is not UTF-8 changes a decision without a word. This test reads the sources and counts
 //! the places of every function; a new one fails until somebody has judged it and entered it below with a reason.
 //!
 //! 1. A lossy conversion. Decoded text may be shown. It is never written to a file, used as a path, a reference or a
@@ -7,6 +7,9 @@
 //!    A conversion inside the words of an error or of the log (`MESSAGES`) needs no entry.
 //! 2. A setting or a variable read with git2's or std's own functions, which say "error" for a value that is not text:
 //!    `.ok()` and `if let Ok` make "not set" of it. Settings are read through `config_value.rs`.
+//! 3. A file read as text (`READERS`) whose error does not go to the caller: `.ok()`, `unwrap_or_default()`, `let Ok(..)
+//!    else`, `if let Ok`, a `match`. One byte that is not UTF-8, in a comment or a name nobody asked for, makes "not
+//!    there" of the whole file. Read the bytes, or tell the two apart.
 //!
 //! A place that is not repaired yet has a reason that begins with "open", its severity and the lane that has it. The
 //! test prints how many there are. A repaired one is taken off the list, or the test fails.
@@ -22,6 +25,9 @@ use std::path::{Path, PathBuf};
 type Place = (&'static str, &'static str, usize, &'static str);
 
 const CONVERSIONS: &[&str] = &["from_utf8_lossy", "from_utf16_lossy", "to_string_lossy", "display"];
+
+/// What reads a file as text. (`std::fs::read_to_string` and `Read::read_to_string`, and the engine's own over them.)
+const READERS: &[&str] = &["read_to_string", "head_text"];
 
 /// The calls that make a message: their arguments are shown to a person.
 const MESSAGES: &[&str] = &[
@@ -574,6 +580,124 @@ const SETTINGS: &[Place] = &[
     ("transport.rs", "validate", 1, "open LOW, network: an agent whose socket path is not text counts as none"),
 ];
 
+const OURS: &str = "a file this engine writes, as text; one that cannot be read is as one that is not ours";
+const IDS: &str = "holds ids, numbers or ASCII words; anything else is no valid file, as for Git";
+
+const FILES: &[Place] = &[
+    ("commit_graph.rs", "open", 1, IDS),
+    ("config_context.rs", "include_directory", 1, OURS),
+    (
+        "inventory.rs",
+        "head",
+        1,
+        "the lists are refused by name for the main worktree, and a linked one is listed as unreadable",
+    ),
+    ("inventory.rs", "read_head_ref", 1, "only adds the branch of a bare repository to the ones in use"),
+    ("layout.rs", "locate", 2, "None: not found here; nothing in the app asks it"),
+    ("locations.rs", "read_cache", 1, COMMAND),
+    ("locations.rs", "write_cache", 1, COMMAND),
+    ("native_patch.rs", "try_blob_side", 1, "the read is refused by name"),
+    ("native_worktree_remove.rs", "marker_is_current", 1, OURS),
+    ("native_worktree_remove.rs", "marker_matches_gone", 1, OURS),
+    (
+        "native_worktree_remove.rs",
+        "marker_matches_missing_folder",
+        1,
+        "no marker of ours then: the removal is not taken for a pending one",
+    ),
+    (
+        "native_worktrees.rs",
+        "build",
+        2,
+        "open LOW, leftovers: a failed add leaves its branch settings in a configuration that is not text",
+    ),
+    ("native_worktrees.rs", "registered", 1, "compared with a name that is text, which one that is not never is"),
+    ("native_worktrees.rs", "undo", 1, "open LOW, leftovers: a setting that somebody else changed is not named"),
+    (
+        "native_write/branches.rs",
+        "create_branch",
+        1,
+        "for the undo of an edit that a configuration which is not text refuses",
+    ),
+    (
+        "native_write/branches.rs",
+        "finish_interrupted_rename",
+        1,
+        "compared with a name that is text, which one that is not never is",
+    ),
+    (
+        "native_write/branches.rs",
+        "interrupted_rename",
+        1,
+        "compared with a name that is text, which one that is not never is",
+    ),
+    ("native_write/branches.rs", "leave_branch_state", 1, IDS),
+    (
+        "native_write/branches.rs",
+        "switch_branch_with_progress",
+        1,
+        "for the undo of an edit that a configuration which is not text refuses",
+    ),
+    ("native_write/guards.rs", "branch_uses", 1, "compared with a name that is text, which one that is not never is"),
+    ("native_write/guards.rs", "text", 1, SHOWN),
+    ("native_write/lock_owner.rs", "local_stable_volume", 1, "no: a lock is then not taken over"),
+    ("native_write/lock_owner.rs", "lock_is_owners", 1, OURS),
+    (
+        "native_write/lock_owner.rs",
+        "process_start",
+        1,
+        "open LOW, writer: a process whose name is not text has no start time",
+    ),
+    ("native_write/lock_owner.rs", "read_owner", 1, OURS),
+    (
+        "native_write/merge_compute.rs",
+        "scan_attributes",
+        2,
+        "open MEDIUM, merge: a filter in an attributes file with a byte that is not text is not seen",
+    ),
+    ("native_write/pick.rs", "abort_cherry_pick", 1, IDS),
+    ("native_write/pick.rs", "sequencer_is_at_head", 1, IDS),
+    ("native_write/worktree_writer.rs", "load_record", 1, OURS),
+    ("native_write/worktree_writer.rs", "record_temps", 1, OURS),
+    (
+        "network_native.rs",
+        "merge_heads",
+        1,
+        "open LOW, network: one name that is not text, and a pull finds nothing to merge",
+    ),
+    ("network_ssh.rs", "key_needs_passphrase", 1, IDS),
+    (
+        "network_ssh.rs",
+        "key_type_of_file",
+        2,
+        "open LOW, network: a comment that is not text in the public key hides its type",
+    ),
+    ("network_stage.rs", "marker_state", 1, "a marker that cannot be read counts as held"),
+    (
+        "object_id.rs",
+        "of_git_directory",
+        1,
+        "open LOW, core: a `commondir` that is not text is taken for a repository without one",
+    ),
+    ("ref_store.rs", "head_text", 1, ERROR),
+    ("ref_store/head.rs", "content", 1, "equal to no HEAD that was expected: the write stops"),
+    ("ref_store/refs.rs", "delete_ref", 1, ERROR),
+    ("repository.rs", "worktree_entry_directory", 1, COMMAND),
+    (
+        "speed_up.rs",
+        "network_mount_of",
+        1,
+        "open LOW, core: a mount point that is not text, and no drive is a network drive",
+    ),
+    ("stamp.rs", "read_stamp", 1, "open LOW, core: whether the folder of such a worktree is there is not noticed"),
+    (
+        "stash.rs",
+        "try_read_stash_list",
+        1,
+        "open MEDIUM, merge: a packed branch that is not text: the list is refused, or replaced commits are not seen",
+    ),
+];
+
 /// The one file that reads settings with git2's functions.
 const SETTINGS_READER: &str = "config_value.rs";
 
@@ -581,6 +705,7 @@ const SETTINGS_READER: &str = "config_value.rs";
 enum Shape {
     Lossy,
     Setting,
+    File,
 }
 
 #[test]
@@ -591,6 +716,11 @@ fn every_lossy_conversion_has_been_judged() {
 #[test]
 fn every_setting_is_read_through_the_reader_or_judged() {
     judge(Shape::Setting, SETTINGS, "settings and variables read outside config_value.rs");
+}
+
+#[test]
+fn every_file_read_as_text_tells_unreadable_from_missing_or_is_judged() {
+    judge(Shape::File, FILES, "files read as text whose error is dropped");
 }
 
 fn judge(shape: Shape, list: &[Place], what: &str) {
@@ -672,6 +802,7 @@ struct Open {
 fn is_place(shape: Shape, before: &str, word: &str, rest: &str) -> bool {
     let after = &rest[word.len()..];
     match shape {
+        Shape::File => READERS.contains(&word) && after.starts_with('(') && !goes_to_the_caller(after),
         Shape::Lossy => CONVERSIONS.contains(&word) && (word != "display" || after.starts_with('(')),
         Shape::Setting => {
             if word == "var" {
@@ -692,6 +823,29 @@ fn is_place(shape: Shape, before: &str, word: &str, rest: &str) -> bool {
                 }
         }
     }
+}
+
+/// Whether the error of the call whose brackets `rest` begins with is passed on: `?` or `.map_err(` behind them.
+fn goes_to_the_caller(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let (mut at, mut depth) = (0, 0);
+    while at < bytes.len() {
+        if let Some(length) = comment(&rest[at..]).or_else(|| literal(&rest[at..])) {
+            at += length;
+            continue;
+        }
+        match bytes[at] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+        if depth == 0 {
+            let behind = rest[at..].trim_start();
+            return behind.starts_with('?') || behind.starts_with(".map_err(");
+        }
+    }
+    false
 }
 
 /// The places of one file, as line and function; lossy conversions inside messages are left out. A small reader of
@@ -883,6 +1037,24 @@ fn the_lint_finds_each_kind_of_place() {
         "// config.get_string(key).ok()",
     ] {
         assert_eq!(places(good, Shape::Setting), Vec::new(), "{good}");
+    }
+    for bad in [
+        "fn a() { let text = std::fs::read_to_string(&path).ok()?; }",
+        "fn a() { let Ok(text) = fs::read_to_string(path.join(\"a)\")) else { return }; }",
+        "fn a() { let text = std::fs::read_to_string(path)\n    .unwrap_or_default(); }",
+        "fn a() { if file.read_to_string(&mut text).is_err() { } }",
+        "fn a() { match std::fs::read_to_string(path) { Ok(_) => {} Err(_) => {} } }",
+        "fn a() { let head = crate::ref_store::head_text(git_dir).ok(); }",
+    ] {
+        assert_eq!(places(bad, Shape::File).len(), 1, "{bad}");
+    }
+    for good in [
+        "fn a() { let text = std::fs::read_to_string(path.join(name(1)))?; }",
+        "fn a() { let text = std::fs::read_to_string(path)\n    .map_err(|e| git_error(e, 1))?; }",
+        "fn a() { let bytes = std::fs::read(path).ok()?; }",
+        "fn head_text(path: &Path) { }",
+    ] {
+        assert_eq!(places(good, Shape::File), Vec::new(), "{good}");
     }
     let unrated: &[Place] = &[("a.rs", "a", 1, "open: soon")];
     let list: &[Place] = &[("a.rs", "a", 1, "shown")];

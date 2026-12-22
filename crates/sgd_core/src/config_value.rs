@@ -64,7 +64,6 @@ pub(crate) trait Choose<T> {
     /// [`Unusable::refused`]
     fn refused(self) -> anyhow::Result<T>;
     /// [`Unusable::unsupported`]
-    #[allow(dead_code)] // for the writes, which move to this reader next
     fn unsupported(self, operation: &str) -> anyhow::Result<T>;
 }
 
@@ -171,7 +170,6 @@ pub(crate) fn text(config: &Config, name: &str) -> Read<Option<String>> {
 }
 
 /// For a value Git compares with a few words, or uses as bytes: one that is not text is then no error.
-#[allow(dead_code)] // used by the next change
 pub(crate) fn bytes(config: &Config, name: &str) -> Read<Option<Vec<u8>>> {
     setting(config, name)?.map(|found| found.bytes().map(<[u8]>::to_vec)).transpose()
 }

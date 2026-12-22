@@ -189,6 +189,15 @@ fn index_time(d: &Path, racy: bool) {
     index.set_modified(if racy { file - second } else { file + second }).unwrap();
 }
 
+fn switch(what: &str, pair: &Pair, target: &str) -> bool {
+    let oracle = git_try(&pair.git, &["switch", "-q", target]);
+    let git = native();
+    let at = git.open(&pair.native).unwrap();
+    let ours = sgd_core::native_write::switch_branch(&git, &at, target, &Cancel::new());
+    assert_eq!(oracle.ok(), ours.is_ok(), "{what}: Git: {}; ours: {:?}", oracle.text(), ours.err());
+    oracle.ok()
+}
+
 /// `main` with the rules and `other` without them.
 fn two_branches(d: &Path) {
     fill(d);
@@ -212,6 +221,131 @@ const SETTINGS: [Setting; 7] = [
     ("core.filemode=false", false, &[&["config", "core.filemode", "false"]]),
     ("no stat data in the index", false, &[&["read-tree", "HEAD"]]),
 ];
+
+#[test]
+fn a_switch_refreshes_the_index_as_git_does() {
+    for trouble in [false, true] {
+        for (setting, racy, commands) in SETTINGS {
+            let what = format!("switch, {setting}, edits {trouble}");
+            let sb = Sandbox::new("refresh_switch");
+            let pair = Pair::empty(&sb);
+            pair.both(|d| {
+                two_branches(d);
+                for command in commands {
+                    git_ok(d, command);
+                }
+            });
+            // the changes fall into a later second than the files' own times
+            std::thread::sleep(Duration::from_millis(1100));
+            pair.both(|d| {
+                disturb(d, trouble);
+                index_time(d, racy);
+            });
+            std::thread::sleep(Duration::from_millis(1100));
+            assert!(switch(&what, &pair, "other"), "{what}: Git switches");
+            compare(&what, &pair.git, &pair.native);
+            let status = git_ok(&pair.native, &["status", "--porcelain"]);
+            if trouble {
+                assert!(status.contains(" M edited.txt"), "{what}: an edited file stays changed: {status}");
+            } else {
+                assert_eq!(status, "", "{what}: nobody changed a file");
+            }
+        }
+    }
+}
+
+/// The same size and the time put back: the change time tells, and where the settings leave it out and the index is newer,
+/// Git takes the file for clean before the switch and after it, and so does this engine.
+#[test]
+fn an_edited_file_never_becomes_clean_in_a_switch() {
+    for (setting, racy, commands) in SETTINGS {
+        let what = format!("an edit with its time put back, {setting}");
+        let sb = Sandbox::new("refresh_restored");
+        let pair = Pair::empty(&sb);
+        pair.both(two_branches);
+        std::thread::sleep(Duration::from_millis(1100));
+        pair.both(|d| {
+            disturb(d, true);
+            for command in commands {
+                git_ok(d, command);
+            }
+            index_time(d, racy);
+        });
+        assert!(switch(&what, &pair, "other"), "{what}: Git switches");
+        for d in [&pair.git, &pair.native] {
+            let index = std::fs::File::options().write(true).open(git_dir(d).join("index")).unwrap();
+            index.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+            let after = git_ok(d, &["status", "--porcelain", "--", "edited-restored.txt"]);
+            let blind = setting.starts_with("core.trustctime") || setting == "core.checkstat=minimal";
+            assert_eq!(after.is_empty(), blind, "{what}: {after:?}");
+        }
+    }
+}
+
+/// A switch Git refuses leaves the index file as it was, although Git has refreshed it in memory by then.
+#[test]
+fn a_refused_switch_leaves_the_index_file_as_it_was() {
+    let sb = Sandbox::new("refresh_refused");
+    let pair = Pair::empty(&sb);
+    pair.both(two_branches);
+    std::thread::sleep(Duration::from_millis(1100));
+    pair.both(|d| {
+        disturb(d, true);
+        write(d, "a.txt", "mine\n");
+    });
+    let bytes = |d: &Path| std::fs::read(git_dir(d).join("index")).unwrap();
+    let (git, native) = (bytes(&pair.git), bytes(&pair.native));
+    assert!(!switch("refused", &pair, "other"), "Git refuses");
+    assert!(git == bytes(&pair.git), "Git leaves the index file");
+    assert!(native == bytes(&pair.native), "this engine leaves the index file");
+}
+
+/// The same for a pull that moves the branch forward, and for one that Git refuses.
+#[test]
+fn a_pull_refreshes_the_index_as_git_does() {
+    for (setting, racy, commands) in SETTINGS {
+        for (trouble, refused) in [(false, false), (true, false), (true, true)] {
+            let what = format!("pull, {setting}, edits {trouble}, refused {refused}");
+            let sb = Sandbox::new("refresh_pull");
+            let pair = Pair::empty(&sb);
+            pair.both(|d| {
+                two_branches(d);
+                // the branch to pull is a repository of its own, in which `main` is ahead
+                let server = d.with_extension("server");
+                git_ok(d, &["clone", "-q", "--bare", ".", server.to_str().unwrap()]);
+                git_ok(&server, &["update-ref", "refs/heads/main", "refs/heads/other"]);
+                git_ok(d, &["remote", "add", "origin", server.to_str().unwrap()]);
+                git_ok(d, &["config", "branch.main.remote", "origin"]);
+                git_ok(d, &["config", "branch.main.merge", "refs/heads/main"]);
+                for command in commands {
+                    git_ok(d, command);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(1100));
+            pair.both(|d| {
+                disturb(d, trouble);
+                if refused {
+                    write(d, "a.txt", "mine\n");
+                }
+                index_time(d, racy);
+            });
+            std::thread::sleep(Duration::from_millis(1100));
+            let bytes = |d: &Path| std::fs::read(git_dir(d).join("index")).unwrap();
+            let before = (bytes(&pair.git), bytes(&pair.native));
+            let oracle = git_dated_try(&pair.git, T0 + 600, &["pull", "-q", "--ff-only", "--no-rebase"]);
+            let git = native_dated(T0 + 600);
+            let ours = git.pull_with_progress(&git.open(&pair.native).unwrap(), None, &Cancel::new(), None);
+            assert_eq!(oracle.ok(), ours.is_ok(), "{what}: Git: {}; ours: {:?}", oracle.text(), ours.err());
+            assert_eq!(oracle.ok(), !refused, "{what}: {}", oracle.text());
+            if refused {
+                assert!(before.0 == bytes(&pair.git), "{what}: Git leaves the index file");
+                assert!(before.1 == bytes(&pair.native), "{what}: this engine leaves the index file");
+            } else {
+                compare(&what, &pair.git, &pair.native);
+            }
+        }
+    }
+}
 
 /// Every write of the index marks a racily clean entry whose file was edited (size 0), so that no later status takes it
 /// for clean. Whether the change time counts is the repository's setting: where it does not, an edit that keeps the size and

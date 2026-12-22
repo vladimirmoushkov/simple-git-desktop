@@ -1,8 +1,13 @@
 //! The checkout watch's file watcher. Port of `Desktop/Platform/FileSystemFileWatcher.cs` (C#: `FileSystemWatcher`).
 //!
 //! Windows: one thread per watched folder runs `ReadDirectoryChangesW` (recursive, overlapped, 64 KiB buffer) and
-//! waits on the read and a stop event; a lost buffer (overflow) reports `None`. Linux and macOS use `notify_watcher`
-//! (inotify and FSEvents).
+//! waits on the read, a stop event and a drain event; a lost buffer (overflow) reports `None`. Linux and macOS use
+//! `notify_watcher` (inotify and FSEvents).
+//!
+//! The drain (`Watching::drain`, design note `speedup-native` 3.4): the thread hands over every read that has completed,
+//! re-issuing each, until none has, and only then answers. A change made before the request either completed the
+//! pending read already (its event is set) or, while no read was pending, sits in the handle's kernel buffer and
+//! completes the re-issued read at once; so after the answer the callback has seen it.
 
 use std::path::Path;
 
@@ -23,8 +28,11 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
     use anyhow::{Result, bail};
-    use sgd_workspace::platform::{ChangedCallback, WatchHandle};
+    use sgd_workspace::platform::{ChangedCallback, WatchHandle, Watching};
 
     type Handle = isize;
 
@@ -62,6 +70,7 @@ mod imp {
         fn SetEvent(event: Handle) -> i32;
         fn ResetEvent(event: Handle) -> i32;
         fn WaitForMultipleObjects(count: u32, handles: *const Handle, wait_all: i32, milliseconds: u32) -> u32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn GetOverlappedResult(file: Handle, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
         fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
@@ -81,12 +90,63 @@ mod imp {
     /// Stops the thread and closes its handles when dropped.
     struct Watch {
         stop: Handle,
+        /// Asks the thread to hand over what has completed (auto-reset).
+        drain: Handle,
+        drained: Arc<Drained>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    // SAFETY: the handles are plain kernel handles, usable from any thread.
-    unsafe impl Send for Watch {}
-    unsafe impl Sync for Watch {}
+    /// The drain requests, the last one the thread has served, and whether it has ended.
+    #[derive(Default)]
+    struct Drained {
+        state: Mutex<DrainState>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct DrainState {
+        requested: u64,
+        served: u64,
+        ended: bool,
+    }
+
+    impl Drained {
+        fn lock(&self) -> std::sync::MutexGuard<'_, DrainState> {
+            self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// A pass begins: it serves every request made so far.
+        fn begin(&self) -> u64 {
+            self.lock().requested
+        }
+
+        fn finish(&self, serving: u64, running: bool) {
+            let mut state = self.lock();
+            state.served = state.served.max(serving);
+            state.ended |= !running;
+            self.changed.notify_all();
+        }
+    }
+
+    impl Watching for Watch {
+        fn drain(&self, timeout: Duration) -> bool {
+            let deadline = std::time::Instant::now() + timeout;
+            let mut state = self.drained.lock();
+            state.requested += 1;
+            let request = state.requested;
+            // SAFETY: `drain` is a valid event handle while the watch lives.
+            unsafe { SetEvent(self.drain) };
+            while state.served < request && !state.ended {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                state =
+                    self.drained.changed.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+            !state.ended
+        }
+    }
 
     impl Drop for Watch {
         fn drop(&mut self) {
@@ -95,7 +155,10 @@ mod imp {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
-            unsafe { CloseHandle(self.stop) };
+            unsafe {
+                CloseHandle(self.stop);
+                CloseHandle(self.drain);
+            }
         }
     }
 
@@ -116,37 +179,68 @@ mod imp {
         if directory == INVALID_HANDLE_VALUE || directory == 0 {
             bail!("cannot open {} for watching: {}", folder.display(), std::io::Error::last_os_error());
         }
-        // SAFETY: plain manual-reset events.
-        let (io, stop) = unsafe {
+        // SAFETY: plain events: the read's and the stop are manual-reset, the drain request auto-reset.
+        let (io, stop, drain) = unsafe {
             (
                 CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()),
                 CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()),
+                CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()),
             )
         };
-        if io == 0 || stop == 0 {
+        if io == 0 || stop == 0 || drain == 0 {
             unsafe {
                 CloseHandle(directory);
-                if io != 0 {
-                    CloseHandle(io);
-                }
-                if stop != 0 {
-                    CloseHandle(stop);
+                for event in [io, stop, drain] {
+                    if event != 0 {
+                        CloseHandle(event);
+                    }
                 }
             }
             bail!("cannot create the watch events: {}", std::io::Error::last_os_error());
         }
         let root = folder.to_path_buf();
+        let drained = Arc::new(Drained::default());
+        let finished = drained.clone();
         let thread = std::thread::Builder::new()
             .name("checkout-watcher".into())
-            .spawn(move || run(directory, io, stop, root, changed))?;
-        Ok(Box::new(Watch { stop, thread: Some(thread) }))
+            .spawn(move || run(directory, io, stop, drain, &finished, root, changed));
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                unsafe {
+                    CloseHandle(directory);
+                    CloseHandle(io);
+                    CloseHandle(stop);
+                    CloseHandle(drain);
+                }
+                return Err(error.into());
+            }
+        };
+        Ok(Box::new(Watch { stop, drain, drained, thread: Some(thread) }))
     }
 
-    fn run(directory: Handle, io: Handle, stop: Handle, root: PathBuf, changed: ChangedCallback) {
+    /// What the completed read handed over.
+    enum Read {
+        /// Delivered (or lost and reported): issue the next read.
+        Again,
+        /// The folder went away or the read failed: the watch ends.
+        Ended,
+    }
+
+    fn run(
+        directory: Handle,
+        io: Handle,
+        stop: Handle,
+        drain: Handle,
+        drained: &Drained,
+        root: PathBuf,
+        changed: ChangedCallback,
+    ) {
         // u32-aligned, as ReadDirectoryChangesW requires DWORD alignment.
         let mut buffer = vec![0u32; BUFFER_BYTES / 4];
         let mut overlapped = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: io };
-        loop {
+        // Starts the next read; false when it cannot be started (reported as lost events).
+        let issue = |buffer: &mut Vec<u32>, overlapped: &mut Overlapped| -> bool {
             // SAFETY: the buffer and the OVERLAPPED live until the read completes or is cancelled and waited for.
             let started = unsafe {
                 ResetEvent(io);
@@ -157,37 +251,29 @@ mod imp {
                     1,
                     FILTER,
                     std::ptr::null_mut(),
-                    &mut overlapped,
+                    overlapped,
                     std::ptr::null_mut(),
                 )
             };
             if started == 0 {
                 changed(None);
-                break;
             }
-            let handles = [io, stop];
-            // SAFETY: both handles are valid events.
-            let signalled = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            started != 0
+        };
+        // Hands over a read that signalled completion.
+        let complete = |buffer: &Vec<u32>, overlapped: &mut Overlapped| -> Read {
             let mut transferred = 0u32;
-            if signalled != 0 {
-                // Stopped (or the wait failed): cancel the read and wait for it to let go of the buffer.
-                unsafe {
-                    CancelIoEx(directory, &mut overlapped);
-                    GetOverlappedResult(directory, &mut overlapped, &mut transferred, 1);
-                }
-                break;
-            }
             // SAFETY: the read signalled completion.
-            let ok = unsafe { GetOverlappedResult(directory, &mut overlapped, &mut transferred, 0) };
+            let ok = unsafe { GetOverlappedResult(directory, overlapped, &mut transferred, 0) };
             if ok == 0 {
                 // The folder went away or the read failed: what changed is unknown.
                 changed(None);
-                break;
+                return Read::Ended;
             }
             if transferred == 0 {
                 // The buffer overflowed: events were lost.
                 changed(None);
-                continue;
+                return Read::Again;
             }
             let bytes: &[u8] =
                 // SAFETY: `transferred` bytes of the buffer were written by the read.
@@ -217,8 +303,41 @@ mod imp {
                 }
                 offset += next;
             }
+            Read::Again
+        };
+        let mut running = issue(&mut buffer, &mut overlapped);
+        while running {
+            let handles = [io, stop, drain];
+            // SAFETY: the three handles are valid events.
+            let signalled = unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, INFINITE) };
+            match signalled {
+                0 => {
+                    running = matches!(complete(&buffer, &mut overlapped), Read::Again)
+                        && issue(&mut buffer, &mut overlapped);
+                }
+                2 => {
+                    // The drain: every read that has completed, until none has.
+                    let serving = drained.begin();
+                    // SAFETY: `io` is a valid event; a zero wait only asks.
+                    while running && unsafe { WaitForSingleObject(io, 0) } == 0 {
+                        running = matches!(complete(&buffer, &mut overlapped), Read::Again)
+                            && issue(&mut buffer, &mut overlapped);
+                    }
+                    drained.finish(serving, running);
+                }
+                _ => {
+                    // Stopped (or the wait failed): cancel the read and wait for it to let go of the buffer.
+                    let mut transferred = 0u32;
+                    unsafe {
+                        CancelIoEx(directory, &mut overlapped);
+                        GetOverlappedResult(directory, &mut overlapped, &mut transferred, 1);
+                    }
+                    break;
+                }
+            }
         }
-        // SAFETY: the thread owns these handles; the stop event is closed by `Watch::drop`.
+        drained.finish(0, false);
+        // SAFETY: the thread owns these handles; the stop and drain events are closed by `Watch::drop`.
         unsafe {
             CloseHandle(io);
             CloseHandle(directory);
@@ -234,5 +353,72 @@ mod imp {
 
     pub fn watch(folder: &Path, changed: ChangedCallback) -> anyhow::Result<WatchHandle> {
         super::super::notify_watcher::watch(folder, changed)
+    }
+}
+
+/// T3 (design note `speedup-native`, 3.4 and section 7): the drain. A change made before `drain` is among the paths the
+/// callback was given when it returns. `SGD_DRAIN_ROUNDS` sets the rounds written by this process (10,000); a tenth as
+/// many are written by another process.
+#[cfg(all(test, windows))]
+mod tests {
+    use std::collections::HashSet;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn a_change_made_before_a_drain_has_reached_the_callback_when_it_returns() {
+        let folder = std::env::temp_dir().join(format!("simplegit-drain-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("deep").join("er")).unwrap();
+        let seen: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+        let sink = seen.clone();
+        let watch = super::imp::watch(
+            &folder,
+            Box::new(move |path| {
+                if let Some(path) = path {
+                    sink.lock().unwrap().insert(path.to_path_buf());
+                }
+            }),
+        )
+        .expect("the folder is watched");
+        let rounds: usize = std::env::var("SGD_DRAIN_ROUNDS").ok().and_then(|text| text.parse().ok()).unwrap_or(10_000);
+        let check = |file: &PathBuf, round: usize, writer: &str| {
+            assert!(watch.drain(Duration::from_secs(5)), "round {round} ({writer}): the drain did not answer");
+            assert!(
+                seen.lock().unwrap().contains(file),
+                "round {round} ({writer}): {} was written before the drain and is not among the paths",
+                file.display()
+            );
+        };
+        for round in 0..rounds {
+            let file = match round % 3 {
+                0 => folder.join(format!("f{}.txt", round % 50)),
+                1 => folder.join("deep").join(format!("g{}.txt", round % 50)),
+                _ => folder.join("deep").join("er").join(format!("h{round}.txt")),
+            };
+            seen.lock().unwrap().clear();
+            std::fs::write(&file, round.to_string()).unwrap();
+            check(&file, round, "this process");
+        }
+        for round in 0..rounds / 10 {
+            let file = folder.join("deep").join(format!("other{}.txt", round % 20));
+            seen.lock().unwrap().clear();
+            // cmd takes its command line as it is: `raw_arg`, or the quotes around the path are escaped for it
+            let status = std::process::Command::new("cmd")
+                .args(["/D", "/C"])
+                .raw_arg(format!("\"echo {round}> \"{}\"\"", file.display()))
+                .status()
+                .expect("cmd runs");
+            assert!(status.success(), "round {round}: cmd did not write {}", file.display());
+            check(&file, round, "another process");
+        }
+        drop(watch);
+        eprintln!(
+            "EVIDENCE|drain|{rounds} writes by this process and {} by another, each among the paths when the drain \
+             returned",
+            rounds / 10
+        );
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

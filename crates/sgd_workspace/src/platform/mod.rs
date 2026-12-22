@@ -22,7 +22,7 @@ mod tool_discovery;
 pub mod fake_probe;
 
 pub use editor_launcher::EditorLauncher;
-pub use file_watcher::{ChangedCallback, FileWatcher, WatchHandle};
+pub use file_watcher::{ChangedCallback, FileWatcher, WatchHandle, Watching};
 pub use launch_planner::{LaunchMode, LaunchPlan, LaunchPlanner, LaunchStep};
 pub use packaged_app::PackagedApp;
 pub use platform_adapters::{

@@ -3046,7 +3046,12 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_lis
   a failure, when `WinHttpSetOption(WINHTTP_OPTION_PROXY)` failed. The callers look for a negative value only, so the
   request was sent to the server without the proxy, and with WinHTTP's own redirects and sign-in still on. The same for a request
   header (an `http.extraHeader`) and the options after the proxy. All of them return -1 now.
-  **Not compiled and not run**: reasoned from the source and from the documentation of `WinHttpSetOption`,
+- **WinHTTP: no proxy means none** (`winhttp_connect`). The session was opened with WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, the proxy of
+  the machine (`netsh winhttp set proxy`). Git does not read that one, and with no proxy chosen the requests, and the sign-in of
+  an http address, could go to it. The session has none now; a chosen proxy is set on each request, as before. Test:
+  `native_machine_proxy` (Windows only).
+
+  The two for WinHTTP were **not compiled and not run** here: reasoned from the source and from the documentation of `WinHttpSetOption`,
   `WinHttpAddRequestHeaders` and `MultiByteToWideChar`. The Windows CI has to check: it compiles without a warning; the proxy
   tests of `native_transport.rs` and `native_proxy.rs` pass; a proxy WinHTTP refuses (host `a b`, given to libgit2 directly, as
   the engine refuses it first) ends in "failed to set proxy" with no connection to the server; an `http.extraHeader` with a
@@ -3694,6 +3699,24 @@ Tests: `cargo test -p sgd_core --test native_challenges --test native_proxy`, an
  				goto on_error;
  			}
  
+@@ -1040,10 +1051,15 @@ static int winhttp_connect(
+ 		goto on_error;
+ 	}
+ 
+-	/* Establish session */
++	/*
++	 * Establish session. Simple Git Desktop: without a proxy unless the caller
++	 * names one, which every request then sets (`winhttp_stream_connect`). With
++	 * upstream's WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, "no proxy" meant the one of
++	 * the machine (`netsh winhttp set proxy`), which Git does not read.
++	 */
+ 	t->session = WinHttpOpen(
+ 		wide_ua,
+-		WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
++		WINHTTP_ACCESS_TYPE_NO_PROXY,
+ 		WINHTTP_NO_PROXY_NAME,
+ 		WINHTTP_NO_PROXY_BYPASS,
+ 		0);
 ```
 
 ```diff

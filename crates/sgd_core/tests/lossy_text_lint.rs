@@ -603,7 +603,6 @@ const FILES: &[Place] = &[
     ),
     ("native_write/branches.rs", "leave_branch_state", 1, IDS),
     ("native_write/guards.rs", "text", 1, SHOWN),
-    ("native_write/guards.rs", "used_branches", 1, "compared with a name that is text, which one that is not never is"),
     ("native_write/lock_owner.rs", "local_stable_volume", 1, "no: a lock is then not taken over"),
     ("native_write/lock_owner.rs", "lock_is_owners", 1, OURS),
     (
@@ -630,7 +629,6 @@ const FILES: &[Place] = &[
         "open LOW, network: a comment that is not text in the public key hides its type",
     ),
     ("network_stage.rs", "marker_state", 1, "a marker that cannot be read counts as held"),
-    ("ref_store.rs", "head_text", 1, ERROR),
     ("ref_store/head.rs", "content", 1, "equal to no HEAD that was expected: the write stops"),
     ("ref_store/refs.rs", "delete_ref", 1, ERROR),
     ("repository.rs", "worktree_entry_directory", 1, COMMAND),

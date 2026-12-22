@@ -197,7 +197,7 @@ impl Format {
         FileDigest { bytes: digest, len: self.raw_len() }
     }
 
-    const fn to_git2(self) -> ObjectFormat {
+    pub(crate) const fn to_git2(self) -> ObjectFormat {
         match self {
             Format::Sha1 => ObjectFormat::Sha1,
             Format::Sha256 => ObjectFormat::Sha256,

@@ -704,7 +704,7 @@ pub(crate) fn add(
     let all = registered(&ctx);
     refuse_registered(&ctx, &all, &path_text, "add")?;
     if new_start.is_none() {
-        let uses = branch_uses(&ctx.repo, branch, true, UsesOf::Head);
+        let uses = branch_uses(&ctx.repo, branch, true, UsesOf::Head)?;
         if !uses.is_empty() {
             return Err(branch_in_use_error(&uses, branch, BranchVerb::Switch));
         }

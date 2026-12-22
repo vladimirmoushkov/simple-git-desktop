@@ -25,7 +25,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_write::checkout_guards::{self, Change};
-use crate::native_write::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
+use crate::native_write::guards::{self, BranchVerb, UsesOf, branch_in_use_error, branch_uses};
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
@@ -685,7 +685,7 @@ pub(crate) fn add(
     let all = registered(&ctx);
     refuse_registered(&ctx, &all, &path_text, "add")?;
     if new_start.is_none() {
-        let uses = branch_uses(&ctx.repo, branch, true);
+        let uses = branch_uses(&ctx.repo, branch, true, UsesOf::Head);
         if !uses.is_empty() {
             return Err(branch_in_use_error(&uses, branch, BranchVerb::Switch));
         }

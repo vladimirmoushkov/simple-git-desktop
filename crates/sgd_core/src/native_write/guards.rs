@@ -219,13 +219,43 @@ pub fn sequencer_action(repo: &Repository) -> Option<Sequenced> {
 }
 
 /// Where a branch is in use. `place` is "main worktree" or the worktree's folder name under `worktrees/`.
+/// How a worktree uses a branch (`enum branch_checkout_kind` in Git's branch.c).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum UseKind {
+    CheckedOut,
+    Rebase,
+    Bisect,
+    /// A stopped `git rebase --update-refs` moves the branch at its end.
+    UpdateRefs,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct BranchUse {
     pub place: String,
     /// The worktree's folder, when it can be told.
     pub path: Option<PathBuf>,
     /// "checked out", "rebase in progress" or "bisect in progress".
-    pub reason: &'static str,
+    pub kind: UseKind,
+}
+
+impl BranchUse {
+    pub fn reason(&self) -> &'static str {
+        match self.kind {
+            UseKind::CheckedOut => "checked out",
+            UseKind::Rebase | UseKind::UpdateRefs => "rebase in progress",
+            UseKind::Bisect => "bisect in progress",
+        }
+    }
+}
+
+/// What the caller's Git command takes for a use.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum UsesOf {
+    /// Everything (`branch_checked_out`: a delete, a fetch into the branch).
+    Branch,
+    /// HEAD on it, or detached while a rebase or a bisect of it runs (`is_shared_symref`: a switch, `worktree add`; a
+    /// rename asks the same). A branch that a rebase only takes along may be checked out.
+    Head,
 }
 
 fn text(path: &Path) -> Option<String> {
@@ -239,16 +269,51 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Who uses `branch`? Reads the main worktree's and every `worktrees/<id>/` folder's own files the way Git does,
-/// instead of opening the worktrees (libgit2 skips a worktree whose folder is missing and does not know about rebase
-/// or bisect). `include_own` also reports the worktree of `repo` itself (wanted for delete and rename, not for
-/// switch).
-pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool) -> Vec<BranchUse> {
+/// The branch a state file names, as Git's `get_branch` reads it (bytes, line ends off): `refs/heads/x`, or `x` alone.
+fn names_branch(file: &Path, branch: &str) -> bool {
+    let Ok(bytes) = std::fs::read(file) else { return false };
+    let end = bytes.iter().rposition(|b| *b != b'\n').map_or(0, |last| last + 1);
+    let name = &bytes[..end];
+    name.strip_prefix(b"refs/heads/").unwrap_or(name) == branch.as_bytes()
+}
+
+/// Whether `rebase-merge/update-refs` lists `full`: three lines for each reference, its name and two ids. Git takes
+/// nothing from a file that is not made so (`sequencer_get_update_refs_state`).
+fn updates_ref(file: &Path, full: &str) -> bool {
+    let Ok(bytes) = std::fs::read(file) else { return false };
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
+    if lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    let is_id = |line: &&[u8]| std::str::from_utf8(line).is_ok_and(crate::parse::is_object_id);
+    lines.len() % 3 == 0
+        && lines.chunks(3).all(|record| record[1..].iter().all(is_id))
+        && lines.chunks(3).any(|record| record[0] == full.as_bytes())
+}
+
+/// Whether the main worktree is no checkout (`get_main_worktree`): then its HEAD uses no branch.
+fn main_is_bare(repo: &Repository) -> bool {
+    let bare = |config: std::result::Result<Config, git2::Error>| {
+        config.and_then(|config| config.get_bool("core.bare")).unwrap_or(false)
+    };
+    repo.is_bare() || bare(repo.config()) || {
+        let own = repo.commondir().join("config.worktree");
+        own.is_file() && bare(Config::open(&own))
+    }
+}
+
+/// Who uses `branch`? Reads the main worktree's and every `worktrees/<id>/` folder's own files the way Git does
+/// (`prepare_checked_out_branches`), instead of opening the worktrees (libgit2 skips a worktree whose folder is missing and
+/// does not know about rebase or bisect). `include_own` also reports the worktree of `repo` itself (wanted for delete and
+/// rename, not for switch).
+pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool, asked: UsesOf) -> Vec<BranchUse> {
     let full = format!("refs/heads/{branch}");
     let common = repo.commondir().to_path_buf();
-    let main_path = common.parent().map(Path::to_path_buf);
-    let mut places: Vec<(String, PathBuf, Option<PathBuf>)> =
-        vec![("main worktree".to_string(), common.clone(), main_path)];
+    let mut places: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
+    if !main_is_bare(repo) {
+        let folder = if common.ends_with(".git") { common.parent() } else { Some(common.as_path()) };
+        places.push(("main worktree".to_string(), common.clone(), folder.map(Path::to_path_buf)));
+    }
     if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
         let mut ids: Vec<_> = entries.flatten().filter(|e| e.path().is_dir()).collect();
         ids.sort_by_key(|e| e.file_name());
@@ -263,35 +328,51 @@ pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool) -> Vec<Br
         if !include_own && same_folder(&admin, repo.path()) {
             continue;
         }
-        if crate::ref_store::head_text(&admin).is_ok_and(|h| h.trim().strip_prefix("ref: ") == Some(full.as_str())) {
-            found.push(BranchUse { place: place.clone(), path: path.clone(), reason: "checked out" });
+        let mut note = |kind| found.push(BranchUse { place: place.clone(), path: path.clone(), kind });
+        let head = crate::ref_store::head_text(&admin).ok();
+        let symbolic = head.as_deref().and_then(|text| text.trim().strip_prefix("ref: "));
+        if symbolic == Some(full.as_str()) {
+            note(UseKind::CheckedOut);
         }
-        for state in ["rebase-merge", "rebase-apply"] {
-            if text(&admin.join(state).join("head-name")).as_deref() == Some(full.as_str()) {
-                found.push(BranchUse { place: place.clone(), path: path.clone(), reason: "rebase in progress" });
-            }
+        if asked == UsesOf::Head && symbolic.is_some() {
+            continue;
         }
-        if let Some(start) = text(&admin.join("BISECT_START"))
-            && (start == branch || start == full)
+        // `git am` has a folder of the same name with `applying` in it
+        let state = if admin.join("rebase-apply").exists() { "rebase-apply" } else { "rebase-merge" };
+        if !admin.join("rebase-apply").join("applying").exists()
+            && names_branch(&admin.join(state).join("head-name"), branch)
         {
-            found.push(BranchUse { place: place.clone(), path: path.clone(), reason: "bisect in progress" });
+            note(UseKind::Rebase);
+        }
+        if admin.join("BISECT_LOG").exists() && names_branch(&admin.join("BISECT_START"), branch) {
+            note(UseKind::Bisect);
+        }
+        if asked == UsesOf::Branch && updates_ref(&admin.join("rebase-merge").join("update-refs"), &full) {
+            note(UseKind::UpdateRefs);
         }
     }
     found
 }
 
 /// Git's refusal for a branch in use elsewhere: `fatal: 'x' is already used by worktree at '<path>'` (switch) or
-/// `error: cannot delete branch 'x' used by worktree at '<path>'` (delete), exit 128 or 1.
-pub fn branch_in_use_error(uses: &[BranchUse], branch: &str, verb: BranchVerb) -> anyhow::Error {
-    let at = uses
-        .first()
+/// The folder Git names in a refusal, with its separators.
+pub(crate) fn folder_of(found: Option<&BranchUse>) -> String {
+    found
         .and_then(|u| u.path.as_ref())
         .map(|p| p.display().to_string().replace('\\', "/"))
-        .unwrap_or_else(|| "another worktree".to_string());
+        .unwrap_or_else(|| "another worktree".to_string())
+}
+
+/// `error: cannot delete branch 'x' used by worktree at '<path>'` (delete), exit 128 or 1.
+pub fn branch_in_use_error(uses: &[BranchUse], branch: &str, verb: BranchVerb) -> anyhow::Error {
+    // Git keeps the last use it finds for a delete, and says a bisect first
+    let bisect = uses.iter().find(|u| u.kind == UseKind::Bisect).filter(|_| verb == BranchVerb::Delete);
+    let at = folder_of(bisect.or(if verb == BranchVerb::Delete { uses.last() } else { uses.first() }));
     match verb {
         BranchVerb::Switch => git_error(format!("fatal: '{branch}' is already used by worktree at '{at}'"), 128),
         BranchVerb::Delete => {
-            git_error(format!("error: cannot delete branch '{branch}' used by worktree at '{at}'"), 1)
+            let why = if bisect.is_some() { " for bisect" } else { "" };
+            git_error(format!("error: cannot delete branch '{branch}' used by worktree at '{at}'{why}"), 1)
         }
         BranchVerb::Rename => {
             git_error(format!("fatal: cannot force update the branch '{branch}' used by worktree at '{at}'"), 128)

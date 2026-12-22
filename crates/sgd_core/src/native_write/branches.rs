@@ -38,7 +38,7 @@
 use super::checkout_guards::{self, Change};
 use super::commit::{ref_error, transaction_line};
 use super::config_text;
-use super::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
+use super::guards::{self, BranchVerb, UseKind, UsesOf, branch_in_use_error, branch_uses};
 use super::head::{HeadLock, LogEntry, now_line};
 use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident};
@@ -457,7 +457,7 @@ pub fn delete_branch(
         return Err(git_error(format!("error: branch '{name}' not found"), 1));
     };
     drop(reference);
-    let uses = branch_uses(&repo, name, true);
+    let uses = branch_uses(&repo, name, true, UsesOf::Branch);
     if !uses.is_empty() {
         return Err(branch_in_use_error(&uses, name, BranchVerb::Delete));
     }
@@ -554,11 +554,11 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     if exists(&repo, new) {
         return Err(git_error(format!("fatal: a branch named '{new}' already exists"), 128));
     }
-    let uses = branch_uses(&repo, old, true);
-    if let Some(other) = uses.iter().find(|u| u.reason != "checked out") {
+    let uses = branch_uses(&repo, old, true, UsesOf::Head);
+    if let Some(other) = uses.iter().find(|u| u.kind != UseKind::CheckedOut) {
         return Err(unsupported_error(
             OP,
-            format!("{} has a {} on it; finish or abort that first", other.place, other.reason),
+            format!("{} has a {} on it; finish or abort that first", other.place, other.reason()),
         ));
     }
     let who = committer(git, &repo)?;
@@ -572,7 +572,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     // name (each lock held until its HEAD is moved), `config.lock`, the new settings, the old reflog (one that cannot
     // be read stops the rename; one that does not exist is empty) and the new reflog in a file of its own.
     let mut head_locks: Vec<(HeadLock, bool)> = Vec::new();
-    for used in uses.iter().filter(|u| u.reason == "checked out") {
+    for used in uses.iter().filter(|u| u.kind == UseKind::CheckedOut) {
         let admin = admin_folder(&repo, &used.place);
         let lock = HeadLock::take_in(&admin, OP, log_all)?;
         lock.verify_symref(&old_ref_name)?;
@@ -1004,7 +1004,7 @@ pub fn switch_branch_with_progress(
             stay_on_branch(git, &repo, &head, name, cancel)?;
             return Ok(Vec::new());
         }
-        let uses = branch_uses(&repo, name, false);
+        let uses = branch_uses(&repo, name, false, UsesOf::Head);
         if !uses.is_empty() {
             return Err(branch_in_use_error(&uses, name, BranchVerb::Switch));
         }

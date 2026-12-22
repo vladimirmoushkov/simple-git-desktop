@@ -270,6 +270,12 @@ pub(super) fn land(
             ),
         )
     })?;
+    // the result of a merge (a fast-forward moves to a commit as it is, like a switch)
+    if auto_merge.is_some()
+        && let Some(refusal) = super::merge_compute::case_clash(repo, &to, &changes)?
+    {
+        return Err(unsupported_error(operation.to_string(), refusal.to_string()));
+    }
     drop((from, to));
     land_changes(git, location, repo, &changes, &[], stages, auto_merge, operation, wording, progress, cancel)
 }

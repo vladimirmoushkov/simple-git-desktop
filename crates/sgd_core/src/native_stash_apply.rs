@@ -365,6 +365,9 @@ pub(crate) fn apply(
     let from = txn.repo.find_tree(c_tree).map_err(|e| native_write::fatal(&e))?;
     let to = txn.repo.find_tree(merged).map_err(|e| native_write::fatal(&e))?;
     let mut moves: Vec<Change> = checkout_guards::changes_for(&txn.repo, Some(&from), &to, OP)?;
+    if let Some(refusal) = merge_compute::case_clash(&txn.repo, &to, &moves)? {
+        return Err(unsupported_error(OP, format!("{}: {}; nothing was changed", refusal.reason, refusal.detail)));
+    }
     std::mem::drop((from, to));
     settle_submodules(&workdir, &mut moves)?;
     for (path, target) in &restored {

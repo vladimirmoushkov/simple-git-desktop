@@ -36,10 +36,13 @@
 //!   one of them.
 //! - `submodule`: a submodule changed on both sides (Git may merge it by looking inside the submodule).
 //! - `criss-cross`: more than one merge base, and merging the bases conflicts.
-//! - `case`: core.ignorecase is on and two paths differ only in capitals, one of them a path a side changed or a folder
-//!   of one (with one merge base; with several, any two such paths). A clash between paths neither side touched is
-//!   merged, as Git merges it.
+//! - `case`: core.ignorecase is on and two paths differ only in capitals, one of them a path the merge writes or a folder
+//!   of one. A merge built from the changed folders does not read what one side did in a folder of its own, so this is
+//!   asked for its result ([`case_clash`]), before anything is written. libgit2's merge follows `core.ignorecase` in its
+//!   own index, so it is refused before it (with one merge base, for a path either side changed; with several, for any
+//!   two such paths). A clash that is in the checkout already is merged, as Git merges it.
 
+use super::checkout_guards::Change;
 use crate::native_patch::attributes::{Attributes, NoIndex, Setting};
 use anyhow::Result;
 use git2::{Delta, DiffFindOptions, DiffOptions, Index, MergeFileOptions, MergeOptions, Oid, Repository, Tree};
@@ -1852,6 +1855,62 @@ fn refuse_changed_case_collisions(repo: &Repository, mine: &Side, theirs: &Side)
     Ok(())
 }
 
+/// With `core.ignorecase` on: a path of `changes` (the move from HEAD to `result`, a merge's tree) that the move writes,
+/// or a folder of it, and that has another name beside it in `result` which differs only in capitals. The disk may hold
+/// only one of the two. Only the folders on the way to those paths are read, which the move reads too. Every caller that
+/// writes a merge's result asks this before it writes anything.
+pub(crate) fn case_clash(repo: &Repository, result: &Tree<'_>, changes: &[Change]) -> Result<Option<Refusal>> {
+    // (a value that is no boolean counts as on)
+    if !crate::config_value::flag(&repo.config()?, "core.ignorecase").map_or(true, |value| value.unwrap_or(false)) {
+        return Ok(None);
+    }
+    // folder -> the names in it on the way to a path that is written
+    let mut written: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for change in changes.iter().filter(|change| change.new.is_some()) {
+        let mut path = change.path.as_str();
+        loop {
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+            // the folders above are there already when this name is
+            if !written.entry(folder).or_default().insert(name) || folder.is_empty() {
+                break;
+            }
+            path = folder;
+        }
+    }
+    for (folder, names) in written {
+        let found;
+        let tree = if folder.is_empty() {
+            result
+        } else {
+            let Some((mode, id)) = entry_at(repo, result, folder.as_bytes()) else { continue };
+            if !is_folder(mode) {
+                continue;
+            }
+            found = repo.find_tree(id)?;
+            &found
+        };
+        // a spelling in small letters -> how many names have it
+        let mut spellings: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in tree.iter() {
+            *spellings.entry(folded(entry.name_bytes())).or_default() += 1;
+        }
+        if let Some(name) = names.iter().find(|name| spellings.get(&folded(name.as_bytes())).is_some_and(|n| *n > 1)) {
+            let path = joined(folder.as_bytes(), name.as_bytes());
+            return Ok(refuse::<()>(
+                "case",
+                format!("'{}' differs from another path only in capitals", path_text(&path)),
+            )
+            .err());
+        }
+    }
+    Ok(None)
+}
+
+/// A name in small letters, to find two that differ only in capitals.
+fn folded(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).to_lowercase()
+}
+
 fn refuse_case_collisions(repo: &Repository, trees: &[&Tree<'_>]) -> std::result::Result<(), Refusal> {
     let ignorecase = repo.config().ok().and_then(|c| c.get_bool("core.ignorecase").ok()).unwrap_or(false);
     if !ignorecase {
@@ -2087,9 +2146,7 @@ fn compute_reading(
     if bases.len() == 1 {
         // The two sides first: the checks of case and submodules read only what changed from them. A side that cannot
         // be read is refused as before, after the checks that came first then (they read every folder).
-        // (two names that differ only in capitals are refused also when one side alone brings them: every folder is read)
-        let ignorecase = repo.config().and_then(|config| config.get_bool("core.ignorecase")).unwrap_or(false);
-        let sides = both_sides(repo, [&base_tree, &our_tree, &their_tree], settings.renames, whole && !ignorecase);
+        let sides = both_sides(repo, [&base_tree, &our_tree, &their_tree], settings.renames, whole);
         let (mine, theirs_side) = match sides {
             Ok(sides) => sides,
             Err(error) => {
@@ -2106,7 +2163,8 @@ fn compute_reading(
             }
         };
         for check in [
-            refuse_changed_case_collisions(repo, &mine, &theirs_side),
+            // (a merge built from the changed folders is asked by its caller, for the result: see `case_clash`)
+            if whole { Ok(()) } else { refuse_changed_case_collisions(repo, &mine, &theirs_side) },
             refuse_submodule_changes_in(repo, [&base_tree, &our_tree, &their_tree], &mine, &theirs_side),
         ] {
             if let Err(refusal) = check

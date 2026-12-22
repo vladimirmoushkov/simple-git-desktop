@@ -454,6 +454,21 @@ out:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: the records hold a time zone as Git writes it, "+0530" as
+ * the number 530; a signature holds minutes. See
+ * third_party/libgit2-sys/README.md, patch 12.
+ */
+static int16_t refdb_reftable_zone_from_minutes(int minutes)
+{
+	return (int16_t) (minutes / 60 * 100 + minutes % 60);
+}
+
+static int refdb_reftable_zone_to_minutes(int16_t zone)
+{
+	return zone / 100 * 60 + zone % 100;
+}
+
 static int refdb_reftable_log_fill(struct reftable_log_record *out,
 				   const git_signature *who,
 				   const git_oid *old_id,
@@ -470,7 +485,7 @@ static int refdb_reftable_log_fill(struct reftable_log_record *out,
 		out->value.update.name = who->name ? git__strdup(who->name) : NULL;
 		out->value.update.email = who->email ? git__strdup(who->email) : NULL;
 		out->value.update.time = who->when.time;
-		out->value.update.tz_offset = who->when.offset;
+		out->value.update.tz_offset = refdb_reftable_zone_from_minutes(who->when.offset);
 	}
 	if (old_id)
 		memcpy(out->value.update.old_hash, old_id->id, GIT_OID_MAX_SIZE);
@@ -761,6 +776,11 @@ static int refdb_reftable_iterator_new(git_reference_iterator **out,
 	char *needle = NULL;
 	int error;
 
+	/*
+	 * Simple Git Desktop: the search starts at the pattern's literal start,
+	 * and an error is returned instead of 0 without an iterator. See
+	 * third_party/libgit2-sys/README.md, patch 12.
+	 */
 	it = git__calloc(1, sizeof(*it));
 	GIT_ERROR_CHECK_ALLOC(it);
 	it->backend = backend;
@@ -768,16 +788,22 @@ static int refdb_reftable_iterator_new(git_reference_iterator **out,
 	it->parent.next_name = refdb_reftable_iterator_next_name;
 	it->parent.free = refdb_reftable_iterator_free;
 
-	if ((error = refdb_reftable_stack_for(&it->main.stack, backend, REFDB_REFTABLE_STACK_MAIN)) < 0 ||
-	    (error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->main.stack->stack),
-							     &it->main.iter) < 0))
+	if ((error = refdb_reftable_stack_for(&it->main.stack, backend, REFDB_REFTABLE_STACK_MAIN)) < 0)
 		goto out;
+	if ((error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->main.stack->stack),
+							     &it->main.iter)) < 0) {
+		error = refdb_reftable_error(error, "failed starting to list references");
+		goto out;
+	}
 
 	if (git_repository_is_worktree(backend->repo)) {
-		if ((error = refdb_reftable_stack_for(&it->worktree.stack, backend, REFDB_REFTABLE_STACK_WORKTREE)) < 0 ||
-		    (error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->worktree.stack->stack),
-								     &it->worktree.iter) < 0))
+		if ((error = refdb_reftable_stack_for(&it->worktree.stack, backend, REFDB_REFTABLE_STACK_WORKTREE)) < 0)
 			goto out;
+		if ((error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->worktree.stack->stack),
+								     &it->worktree.iter)) < 0) {
+			error = refdb_reftable_error(error, "failed starting to list references");
+			goto out;
+		}
 	}
 
 	if (glob) {
@@ -804,12 +830,14 @@ static int refdb_reftable_iterator_new(git_reference_iterator **out,
 			it->glob = git__strdup(glob);
 		} else {
 			git_str pattern = GIT_STR_INIT;
-			if ((git_str_printf(&pattern, "refs/%s", glob)) < 0)
+			if ((error = git_str_printf(&pattern, "refs/%s", glob)) < 0)
 				goto out;
 			it->glob = git_str_detach(&pattern);
 		}
 
-		needle = git__strndup(glob, glob - pos);
+		GIT_ERROR_CHECK_ALLOC(it->glob);
+		/* what comes before the first wildcard, with the "refs/" that may have been added */
+		needle = git__strndup(it->glob, strlen(it->glob) - strlen(pos));
 	} else {
 		it->glob = git__strdup("refs/*");
 		needle = git__strdup("refs/");
@@ -834,7 +862,7 @@ out:
 	if (error < 0 && it)
 		refdb_reftable_iterator_free(&it->parent);
 	git__free(needle);
-	return 0;
+	return error;
 }
 
 typedef struct {
@@ -1549,7 +1577,7 @@ static int refdb_reftable_reflog_read(git_reflog **out,
 					       record.value.update.name,
 					       record.value.update.email,
 					       record.value.update.time,
-					       record.value.update.tz_offset)) < 0)
+					       refdb_reftable_zone_to_minutes(record.value.update.tz_offset))) < 0)
 			continue;
 
 		entry = git__calloc(1, sizeof(*entry));

@@ -1744,6 +1744,134 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (needs Git 2.45 or
  	*out = stack;
 ```
 
+### 12. refdb_reftable.c (time zones, patterns, an iterator's errors)
+
+- **Time zones.** A log record holds the zone as Git writes it, `+0530` as the number 530; libgit2 stored and read minutes, so
+  Git showed `+0330` for it, and libgit2 took Git's `+0200` for 3 hours 20 minutes. Both directions are converted: with
+  only one of them, a log that libgit2 reads and writes again would change its zones.
+- **Patterns.** The search for `refs/heads/*` started at that text instead of at `refs/heads/`, so names that sort before the
+  wildcard (`#42`, `(draft)`) were left out. libgit2's pull request 7555 has the same correction (not merged on 2026-12-22);
+  this one also adds the `refs/` to the start of a pattern without a slash (`tags*` found nothing).
+- **Errors.** `refdb_reftable_iterator_new` returned 0 after every error and set no iterator, which its caller then used:
+  a list of references in a damaged store ended the process. Two of its checks also had the comparison inside the
+  assignment.
+
+Test: `cargo test -p sgd_core --test native_reftable_library`. When libgit2 takes pull request 7555, keep the rest.
+
+```diff
+--- a/libgit2/src/libgit2/refdb_reftable.c
++++ b/libgit2/src/libgit2/refdb_reftable.c
+@@ -454,6 +454,21 @@
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: the records hold a time zone as Git writes it, "+0530" as
++ * the number 530; a signature holds minutes. See
++ * third_party/libgit2-sys/README.md, patch 12.
++ */
++static int16_t refdb_reftable_zone_from_minutes(int minutes)
++{
++	return (int16_t) (minutes / 60 * 100 + minutes % 60);
++}
++
++static int refdb_reftable_zone_to_minutes(int16_t zone)
++{
++	return zone / 100 * 60 + zone % 100;
++}
++
+ static int refdb_reftable_log_fill(struct reftable_log_record *out,
+ 				   const git_signature *who,
+ 				   const git_oid *old_id,
+@@ -470,7 +485,7 @@
+ 		out->value.update.name = who->name ? git__strdup(who->name) : NULL;
+ 		out->value.update.email = who->email ? git__strdup(who->email) : NULL;
+ 		out->value.update.time = who->when.time;
+-		out->value.update.tz_offset = who->when.offset;
++		out->value.update.tz_offset = refdb_reftable_zone_from_minutes(who->when.offset);
+ 	}
+ 	if (old_id)
+ 		memcpy(out->value.update.old_hash, old_id->id, GIT_OID_MAX_SIZE);
+@@ -761,6 +776,11 @@
+ 	char *needle = NULL;
+ 	int error;
+ 
++	/*
++	 * Simple Git Desktop: the search starts at the pattern's literal start,
++	 * and an error is returned instead of 0 without an iterator. See
++	 * third_party/libgit2-sys/README.md, patch 12.
++	 */
+ 	it = git__calloc(1, sizeof(*it));
+ 	GIT_ERROR_CHECK_ALLOC(it);
+ 	it->backend = backend;
+@@ -768,16 +788,22 @@
+ 	it->parent.next_name = refdb_reftable_iterator_next_name;
+ 	it->parent.free = refdb_reftable_iterator_free;
+ 
+-	if ((error = refdb_reftable_stack_for(&it->main.stack, backend, REFDB_REFTABLE_STACK_MAIN)) < 0 ||
+-	    (error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->main.stack->stack),
+-							     &it->main.iter) < 0))
+-		goto out;
++	if ((error = refdb_reftable_stack_for(&it->main.stack, backend, REFDB_REFTABLE_STACK_MAIN)) < 0)
++		goto out;
++	if ((error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->main.stack->stack),
++							     &it->main.iter)) < 0) {
++		error = refdb_reftable_error(error, "failed starting to list references");
++		goto out;
++	}
+ 
+ 	if (git_repository_is_worktree(backend->repo)) {
+-		if ((error = refdb_reftable_stack_for(&it->worktree.stack, backend, REFDB_REFTABLE_STACK_WORKTREE)) < 0 ||
+-		    (error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->worktree.stack->stack),
+-								     &it->worktree.iter) < 0))
+-			goto out;
++		if ((error = refdb_reftable_stack_for(&it->worktree.stack, backend, REFDB_REFTABLE_STACK_WORKTREE)) < 0)
++			goto out;
++		if ((error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->worktree.stack->stack),
++								     &it->worktree.iter)) < 0) {
++			error = refdb_reftable_error(error, "failed starting to list references");
++			goto out;
++		}
+ 	}
+ 
+ 	if (glob) {
+@@ -804,12 +830,14 @@
+ 			it->glob = git__strdup(glob);
+ 		} else {
+ 			git_str pattern = GIT_STR_INIT;
+-			if ((git_str_printf(&pattern, "refs/%s", glob)) < 0)
++			if ((error = git_str_printf(&pattern, "refs/%s", glob)) < 0)
+ 				goto out;
+ 			it->glob = git_str_detach(&pattern);
+ 		}
+ 
+-		needle = git__strndup(glob, glob - pos);
++		GIT_ERROR_CHECK_ALLOC(it->glob);
++		/* what comes before the first wildcard, with the "refs/" that may have been added */
++		needle = git__strndup(it->glob, strlen(it->glob) - strlen(pos));
+ 	} else {
+ 		it->glob = git__strdup("refs/*");
+ 		needle = git__strdup("refs/");
+@@ -834,7 +862,7 @@
+ 	if (error < 0 && it)
+ 		refdb_reftable_iterator_free(&it->parent);
+ 	git__free(needle);
+-	return 0;
++	return error;
+ }
+ 
+ typedef struct {
+@@ -1549,7 +1577,7 @@
+ 					       record.value.update.name,
+ 					       record.value.update.email,
+ 					       record.value.update.time,
+-					       record.value.update.tz_offset)) < 0)
++					       refdb_reftable_zone_to_minutes(record.value.update.tz_offset))) < 0)
+ 			continue;
+ 
+ 		entry = git__calloc(1, sizeof(*entry));
+```
+
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from

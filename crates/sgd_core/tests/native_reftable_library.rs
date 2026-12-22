@@ -1,10 +1,10 @@
 //! libgit2's reftable backend, called directly: the engine still refuses reftable repositories, but whatever reads them
-//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patch 11).
+//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 11 and 12).
 //! Git makes every repository here, and Git is asked afterwards what is in it.
 
 mod common;
 
-use common::{Sandbox, run};
+use common::{Sandbox, run, run_with};
 use git2::{ErrorCode, Oid, Repository};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -169,6 +169,93 @@ fn a_listed_table_that_is_missing_is_an_error() {
     let list = std::fs::read_to_string(store.join("tables.list")).unwrap();
     std::fs::write(store.join("tables.list"), format!("{list}0x000000000099-0x000000000099-00000000.ref\n")).unwrap();
     is_an_error_not_an_empty_store(&Repository::open(&repo).unwrap(), head);
+}
+
+// ----------------------------------------------------------------- patch 12: time zones, patterns, errors, a leak
+
+#[test]
+fn time_zones_of_the_reflog_are_hours_and_minutes() {
+    let sandbox = Sandbox::new("reftable_zones");
+    let repo = reftable_repository(&sandbox, "repo");
+    let zones = [("+0000", 0), ("+0200", 120), ("+0530", 330), ("-0330", -210), ("-0045", -45), ("+1400", 840)];
+    for (index, (zone, _)) in zones.iter().enumerate() {
+        let date = format!("{} {zone}", 1_700_000_000 + index);
+        run_with(&[("GIT_COMMITTER_DATE", &date)], &repo, &["commit", "--quiet", "--allow-empty", "-m", zone]);
+    }
+    let handle = Repository::open(&repo).unwrap();
+    let log = handle.reflog("HEAD").unwrap();
+    let read: Vec<(String, i32)> = log
+        .iter()
+        .take(zones.len())
+        .map(|e| (e.message().unwrap().unwrap().replace("commit: ", ""), e.committer().when().offset_minutes()))
+        .collect();
+    let expected: Vec<(String, i32)> = zones.iter().rev().map(|(zone, minutes)| (zone.to_string(), *minutes)).collect();
+    assert_eq!(read, expected);
+
+    // and what libgit2 writes, Git reads: a log of its own for each zone
+    for (index, (_, minutes)) in zones.iter().enumerate() {
+        let name = format!("refs/notes/zone{index}");
+        let time = git2::Time::new(1_700_000_000, *minutes);
+        let who = git2::Signature::new("Ada Example", "ada@example.com", &time).unwrap();
+        run(&repo, &["-c", "core.logAllRefUpdates=false", "update-ref", &name, "HEAD"]);
+        let mut log = handle.reflog(&name).unwrap();
+        assert_eq!(log.len(), 0);
+        log.append(id_of(&repo, "HEAD"), &who, Some("one")).unwrap();
+        log.write().unwrap();
+    }
+    for (index, (zone, _)) in zones.iter().enumerate() {
+        let name = format!("refs/notes/zone{index}");
+        let shown = run(&repo, &["log", "-g", "-1", "--date=raw", "--format=%gd", &name]);
+        assert!(shown.trim().ends_with(&format!("@{{1700000000 {zone}}}")), "{zone}: {shown}");
+    }
+}
+
+/// The names a pattern finds, for libgit2 and for Git.
+#[track_caller]
+fn finds_the_same(handle: &Repository, repo: &Path, pattern: &str, git_prefix: &str) {
+    let found: BTreeSet<String> =
+        handle.references_glob(pattern).unwrap().flatten().map(|r| r.name().unwrap().to_string()).collect();
+    let expected: BTreeSet<String> =
+        run(repo, &["for-each-ref", "--format=%(refname)", git_prefix]).lines().map(String::from).collect();
+    assert!(!expected.is_empty());
+    assert_eq!(found, expected, "{pattern}");
+}
+
+#[test]
+fn a_pattern_finds_names_that_sort_before_the_star() {
+    let sandbox = Sandbox::new("reftable_patterns");
+    let repo = reftable_repository(&sandbox, "repo");
+    for name in ["#42", "!urgent", "$cash", "%25", "&more", "'quoted'", "(draft)", "a", "team/#7", "team/x"] {
+        run(&repo, &["update-ref", &format!("refs/heads/{name}"), "HEAD"]);
+        run(&repo, &["update-ref", &format!("refs/tags/{name}"), "HEAD"]);
+    }
+    let linked = sandbox.path(&["linked"]);
+    run(&repo, &["worktree", "add", "--quiet", "-b", "side", linked.to_str().unwrap()]);
+    run(&linked, &["update-ref", "refs/worktree/#1", "HEAD"]);
+    for checkout in [&repo, &linked] {
+        let handle = Repository::open(checkout).unwrap();
+        finds_the_same(&handle, checkout, "refs/heads/*", "refs/heads/");
+        finds_the_same(&handle, checkout, "refs/heads/team/*", "refs/heads/team/");
+        finds_the_same(&handle, checkout, "refs/heads/te?m/*", "refs/heads/team/");
+        finds_the_same(&handle, checkout, "refs/heads/a", "refs/heads/a");
+        finds_the_same(&handle, checkout, "refs/*", "refs/");
+        // a pattern without a slash is taken below `refs/`
+        finds_the_same(&handle, checkout, "tags*", "refs/tags/");
+        finds_the_same(&handle, checkout, "*", "refs/");
+    }
+    finds_the_same(&Repository::open(&linked).unwrap(), &linked, "refs/worktree/*", "refs/worktree/");
+}
+
+/// Without the patch this process ends with an access violation: the backend said "done" and handed over no iterator.
+#[test]
+fn a_list_of_references_that_cannot_start_is_an_error() {
+    let sandbox = Sandbox::new("reftable_iterator_error");
+    let repo = reftable_repository(&sandbox, "repo");
+    let store = repo.join(".git").join("reftable");
+    std::fs::write(store.join("tables.list"), "0x000000000099-0x000000000099-00000000.ref\n").unwrap();
+    let handle = Repository::open(&repo).unwrap();
+    assert!(handle.references().is_err());
+    assert!(handle.references_glob("refs/heads/*").is_err());
 }
 
 /// A store that could not be read again was lost with its tables still open. Windows shows it: a file that is mapped

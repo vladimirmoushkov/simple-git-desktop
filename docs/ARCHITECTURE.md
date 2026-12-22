@@ -133,6 +133,12 @@ no table is deleted (`third_party/libgit2-sys/README.md`, patches 11, 13 and 18)
 for Git too: the references of that table are missing, without an error, until the line is back, and `git pack-refs` or
 `git gc` may delete the table.
 
+**Known limit: the two Unicode forms of a name (macOS).** A macOS disk finds a file whether its accented letters are
+written composed (NFC) or decomposed (NFD). The app compares two paths by their text, ignoring capitals there and on
+Windows (`PathKeys`, `crates/sgd_workspace/src/settings/path_keys.rs`), not the form. A `core.worktree` written by hand
+in the other form than the rest of the app sees can therefore leave the current worktree unmarked in the worktree list,
+and a submodule opened so may not find its superproject (no Back and no sibling rows).
+
 ## What was rejected
 
 - **Keeping WPF and adding a second frontend later.** It would keep two interaction layers in step, and R32's code-behind holds the workflows that have to move anyway.

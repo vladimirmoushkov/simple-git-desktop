@@ -10,17 +10,6 @@ pub(crate) fn log_file(common: &Path, full_name: &str) -> PathBuf {
     common.join("logs").join(full_name)
 }
 
-/// Makes the reflog of `full_name` where there is none, whatever `core.logAllRefUpdates` says.
-pub(crate) fn ensure_log(common: &Path, full_name: &str) {
-    let log = log_file(common, full_name);
-    if let Some(folder) = log.parent() {
-        let _ = std::fs::create_dir_all(folder);
-    }
-    if !log.exists() {
-        let _ = std::fs::write(&log, b"");
-    }
-}
-
 pub(crate) fn remove_log(repo: &Repository, full_name: &str) {
     let log = log_file(repo.commondir(), full_name);
     let _ = std::fs::remove_file(&log);

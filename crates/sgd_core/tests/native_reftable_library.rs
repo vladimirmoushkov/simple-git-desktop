@@ -1,5 +1,5 @@
 //! libgit2's reftable backend, called directly: the engine still refuses reftable repositories, but whatever reads them
-//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 10 to 12).
+//! later must never take a store it cannot read for an empty one (third_party/libgit2-sys/README.md, patches 10 to 13).
 //! Git makes every repository here, and Git is asked afterwards what is in it.
 
 mod common;
@@ -171,6 +171,62 @@ fn a_listed_table_that_is_missing_is_an_error() {
     is_an_error_not_an_empty_store(&Repository::open(&repo).unwrap(), head);
 }
 
+/// Tables without their list: libgit2 took such a store for a new one, and the next write made a list without them.
+#[test]
+fn tables_whose_list_is_gone_or_empty_are_an_error() {
+    let sandbox = Sandbox::new("reftable_no_list");
+    for gone in [true, false] {
+        let repo = reftable_repository(&sandbox, if gone { "gone" } else { "empty" });
+        let head = id_of(&repo, "HEAD");
+        let store = repo.join(".git").join("reftable");
+        let list = store.join("tables.list");
+        let names = std::fs::read(&list).unwrap();
+        let before = git_references(&repo);
+        if gone {
+            std::fs::remove_file(&list).unwrap();
+        } else {
+            std::fs::write(&list, "").unwrap();
+        }
+        is_an_error_not_an_empty_store(&Repository::open(&repo).unwrap(), head);
+        std::fs::write(&list, names).unwrap();
+        assert_eq!(git_references(&repo), before, "gone {gone}");
+    }
+}
+
+/// The list disappears, or loses its names, while a handle is open. Everything the handle had read is still in its
+/// tables, and closing it (or reading again) must not delete them as tables that nobody lists any more.
+#[test]
+fn a_list_that_is_lost_is_an_error_and_no_table_is_deleted() {
+    let sandbox = Sandbox::new("reftable_lost_list");
+    let mut wrong = Vec::new();
+    for (index, (blank, read_again)) in [(false, false), (false, true), (true, false), (true, true)].iter().enumerate()
+    {
+        let repo = reftable_repository(&sandbox, &format!("repo{index}"));
+        let head = id_of(&repo, "HEAD");
+        let store = repo.join(".git").join("reftable");
+        let list = store.join("tables.list");
+        let names = std::fs::read(&list).unwrap();
+        let handle = Repository::open(&repo).unwrap();
+        assert_eq!(handle.head().unwrap().target(), Some(head));
+        if *blank {
+            std::fs::write(&list, "\n\n").unwrap();
+        } else {
+            std::fs::remove_file(&list).unwrap();
+        }
+        let refused = !*read_again || handle.head().is_err_and(|e| e.code() == ErrorCode::GenericError);
+        let wrote = *read_again && handle.reference("refs/tags/one", head, false, "").is_ok();
+        drop(handle);
+        std::fs::write(&list, &names).unwrap();
+        let (stored, listed) = stored_and_listed(&store);
+        if !refused || wrote || stored != listed {
+            wrong.push(format!(
+                "blank {blank}, read again {read_again}: refused {refused}, wrote {wrote}, left {stored:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 // ----------------------------------------------------------------- patch 12: time zones, patterns, errors, a leak
 
 #[test]
@@ -256,6 +312,23 @@ fn a_list_of_references_that_cannot_start_is_an_error() {
     let handle = Repository::open(&repo).unwrap();
     assert!(handle.references().is_err());
     assert!(handle.references_glob("refs/heads/*").is_err());
+}
+
+/// Each look at HEAD left the store's handle where nothing found it again. Windows shows it: Git replaces the tables, and
+/// the files stay as long as somebody has them open.
+#[cfg(windows)]
+#[test]
+fn a_second_look_at_head_lets_go_of_the_tables_that_git_replaced() {
+    let sandbox = Sandbox::new("reftable_head_handle");
+    let repo = reftable_repository(&sandbox, "repo");
+    let handle = Repository::open(&repo).unwrap();
+    let first = handle.head().unwrap().target();
+    sandbox.commit(&repo, "one more");
+    run(&repo, &["pack-refs"]);
+    let second = handle.head().unwrap().target();
+    assert_ne!(first, second);
+    let (stored, listed) = stored_and_listed(&repo.join(".git").join("reftable"));
+    assert_eq!(stored, listed);
 }
 
 /// A store that could not be read again was lost with its tables still open. Windows shows it: a file that is mapped

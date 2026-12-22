@@ -7,6 +7,7 @@
 
 #include "refdb_reftable.h"
 
+#include "fs_path.h"
 #include "refdb.h"
 #include "reflog.h"
 #include "signature.h"
@@ -121,6 +122,13 @@ static void refdb_reftable_return_stack(refdb_reftable *backend,
 	}
 }
 
+/* Simple Git Desktop: whether a file is a table, for refdb_reftable_stack_check. */
+static int refdb_reftable_is_table(void *payload, git_str *path)
+{
+	GIT_UNUSED(payload);
+	return git__suffixcmp(path->ptr, ".ref") == 0;
+}
+
 /*
  * Simple Git Desktop: a store that cannot be read is an error, never an empty
  * store and never "this reference does not exist": the caller would go on as if
@@ -142,15 +150,27 @@ static int refdb_reftable_stack_check(struct reftable_stack *stack,
 	if (reftable_stack_next_update_index(stack) > 1)
 		return 0;
 
-	if (git_str_joinpath(&path, parent_directory, "reftable/tables.list") < 0)
-		return -1;
+	if ((error = git_str_joinpath(&path, parent_directory, "reftable/tables.list")) < 0)
+		goto out;
 
 	if (p_stat(path.ptr, &st) == 0 && st.st_size > 0) {
 		git_error_set(GIT_ERROR_REFERENCE,
 			"failed loading the reference tables: '%s' is not empty, but no table was read", path.ptr);
 		error = GIT_ERROR;
+		goto out;
 	}
 
+	/* a list that is gone or empty next to tables was lost */
+	if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0)
+		goto out;
+	if (git_fs_path_isdir(path.ptr) &&
+	    (error = git_fs_path_direach(&path, 0, refdb_reftable_is_table, NULL)) > 0) {
+		git_error_set(GIT_ERROR_REFERENCE,
+			"failed loading the reference tables: '%s' has tables, but no list of them", path.ptr);
+		error = GIT_ERROR;
+	}
+
+out:
 	git_str_dispose(&path);
 	return error;
 }
@@ -195,6 +215,13 @@ static int refdb_reftable_stack_for(refdb_reftable_stack **out,
 
 		/* fallthru */
 	case REFDB_REFTABLE_STACK_MAIN:
+		/*
+		 * Simple Git Desktop: the handle goes back to where it was
+		 * taken from. Kept as the worktree's, it was never found
+		 * again: each look at HEAD opened the store anew. See
+		 * third_party/libgit2-sys/README.md, patch 13.
+		 */
+		which = REFDB_REFTABLE_STACK_MAIN;
 		stack_ptr = &backend->stack;
 		parent_directory = backend->repo->commondir;
 		break;

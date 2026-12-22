@@ -1914,6 +1914,93 @@ Test: `cargo test -p sgd_core --test native_reftable_library`. When libgit2 take
  		entry = git__calloc(1, sizeof(*entry));
 ```
 
+### 13. refdb_reftable.c (tables without their list, and HEAD's handle)
+
+**State: compiled on Windows, its tests have not run yet.**
+
+- **Tables without their list.** When `tables.list` is gone or has no bytes, but the folder has tables, the store was still taken
+  for a new one (patch 11 refuses only a list with something in it, or a list that disappears while a handle has its tables).
+  The next write then made a list without them. `refdb_reftable_stack_check` now refuses it. A folder with neither is a new
+  store, as before: libgit2 makes repositories that way.
+- **HEAD's handle.** In a main worktree the handle for HEAD is taken from the shared store's place, but was put back in the
+  worktree's, where nothing looks for it. Each look at HEAD opened the store again, and the first handle stayed open until
+  the repository was closed. Then it deleted the tables that the list did not name any more.
+
+Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_list`, `a_list_that_is_lost`, `a_second_look`).
+
+```diff
+--- a/libgit2/src/libgit2/refdb_reftable.c
++++ b/libgit2/src/libgit2/refdb_reftable.c
+@@ -7,6 +7,7 @@
+ 
+ #include "refdb_reftable.h"
+ 
++#include "fs_path.h"
+ #include "refdb.h"
+ #include "reflog.h"
+ #include "signature.h"
+@@ -121,6 +122,13 @@
+ 	}
+ }
+ 
++/* Simple Git Desktop: whether a file is a table, for refdb_reftable_stack_check. */
++static int refdb_reftable_is_table(void *payload, git_str *path)
++{
++	GIT_UNUSED(payload);
++	return git__suffixcmp(path->ptr, ".ref") == 0;
++}
++
+ /*
+  * Simple Git Desktop: a store that cannot be read is an error, never an empty
+  * store and never "this reference does not exist": the caller would go on as if
+@@ -142,15 +150,27 @@
+ 	if (reftable_stack_next_update_index(stack) > 1)
+ 		return 0;
+ 
+-	if (git_str_joinpath(&path, parent_directory, "reftable/tables.list") < 0)
+-		return -1;
++	if ((error = git_str_joinpath(&path, parent_directory, "reftable/tables.list")) < 0)
++		goto out;
+ 
+ 	if (p_stat(path.ptr, &st) == 0 && st.st_size > 0) {
+ 		git_error_set(GIT_ERROR_REFERENCE,
+ 			"failed loading the reference tables: '%s' is not empty, but no table was read", path.ptr);
+ 		error = GIT_ERROR;
+-	}
+-
++		goto out;
++	}
++
++	/* a list that is gone or empty next to tables was lost */
++	if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0)
++		goto out;
++	if (git_fs_path_isdir(path.ptr) &&
++	    (error = git_fs_path_direach(&path, 0, refdb_reftable_is_table, NULL)) > 0) {
++		git_error_set(GIT_ERROR_REFERENCE,
++			"failed loading the reference tables: '%s' has tables, but no list of them", path.ptr);
++		error = GIT_ERROR;
++	}
++
++out:
+ 	git_str_dispose(&path);
+ 	return error;
+ }
+@@ -195,6 +215,13 @@
+ 
+ 		/* fallthru */
+ 	case REFDB_REFTABLE_STACK_MAIN:
++		/*
++		 * Simple Git Desktop: the handle goes back to where it was
++		 * taken from. Kept as the worktree's, it was never found
++		 * again: each look at HEAD opened the store anew. See
++		 * third_party/libgit2-sys/README.md, patch 13.
++		 */
++		which = REFDB_REFTABLE_STACK_MAIN;
+ 		stack_ptr = &backend->stack;
+ 		parent_directory = backend->repo->commondir;
+ 		break;
+```
+
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from

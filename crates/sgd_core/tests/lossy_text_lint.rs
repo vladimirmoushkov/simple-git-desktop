@@ -257,7 +257,7 @@ const LOSSY: &[Place] = &[
     ("network_packed.rs", "parse", 1, ASCII),
     ("network_policy.rs", "check_local_push_target", 3, ASCII),
     ("network_policy.rs", "check_values_present", 1, "compared with ASCII words, and shown"),
-    ("network_policy.rs", "percent_decode", 1, "open LOW, network: the path of a local repository"),
+    ("network_policy.rs", "local_path", 1, WINDOWS),
     ("network_refs.rs", "apply", 1, "only adds names that could be confused, where capitals are folded"),
     ("network_refs.rs", "of", 1, ASCII),
     ("network_refs.rs", "windows_account_name", 1, WINDOWS),

@@ -12,6 +12,7 @@ pub(crate) mod proxy;
 
 use crate::Git;
 use crate::config_value::{self, Choose, Setting, Unusable, Why};
+use crate::native_write::hooks::configured_folder;
 use crate::network_error::refused;
 use crate::other_repository::NotOpened;
 use crate::process::git_error;
@@ -367,9 +368,10 @@ pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
         // file:///C:/dir -> C:/dir, file:///srv/x -> /srv/x, file://localhost/x
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
         let decoded = percent_decode(rest);
-        let trimmed =
-            decoded.strip_prefix('/').filter(|tail| tail.as_bytes().get(1) == Some(&b':')).unwrap_or(&decoded);
-        return Some(PathBuf::from(trimmed));
+        let path = decoded.strip_prefix(b"/").filter(|tail| tail.get(1) == Some(&b':')).unwrap_or(&decoded);
+        // (on Windows no file has a name that is not text: the path then shown does not exist)
+        let shown = || PathBuf::from(String::from_utf8_lossy(path).into_owned());
+        return Some(crate::paths::from_bytes(path).unwrap_or_else(shown));
     }
     if url.contains("://") || is_remote_helper(url) {
         return None;
@@ -385,7 +387,7 @@ pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url))
 }
 
-fn percent_decode(text: &str) -> String {
+fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -400,7 +402,7 @@ fn percent_decode(text: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 const SERVER_HOOKS: [&str; 8] = [
@@ -416,7 +418,7 @@ const SERVER_HOOKS: [&str; 8] = [
 
 /// A push into a local repository is made by libgit2 itself: no `receive-pack` runs, so no hook runs and no `receive.*`
 /// setting is read. Plain bare repositories are fine; anything that would have changed the outcome is refused.
-pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
+pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<()> {
     let name = path.display();
     let target = crate::other_repository::open(path).map_err(|error| match error {
         NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
@@ -446,15 +448,18 @@ pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
             ),
         ));
     }
-    if config_value::text(&config, "core.hooksPath").refused()?.is_some_and(|value| !value.trim().is_empty()) {
-        return Err(refused(
-            "core.hooksPath",
-            format!(
-                "{name} sets core.hooksPath, so it may run hooks on a push. Simple Git Desktop does not run hooks."
-            ),
-        ));
-    }
-    let hooks = target.path().join("hooks");
+    // The hooks are in the folder that all worktrees share. (`path` is that of one worktree when the address names it.)
+    let hooks = configured_folder(git, &target)
+        .map_err(|reason| {
+            refused(
+                "core.hooksPath",
+                format!(
+                    "{name} sets core.hooksPath in a way that can't be followed ({reason}), so it is not known whether a \
+                     push runs a hook. Nothing was sent."
+                ),
+            )
+        })?
+        .unwrap_or_else(|| target.commondir().join("hooks"));
     let files: Vec<String> = match std::fs::read_dir(&hooks).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) {
         Ok(entries) => entries.iter().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -491,6 +496,11 @@ mod tests {
         assert_eq!(local_path("C:/srv/repo.git"), Some(PathBuf::from("C:/srv/repo.git")));
         assert_eq!(local_path("file:///C:/srv/repo.git"), Some(PathBuf::from("C:/srv/repo.git")));
         assert_eq!(local_path("file:///srv/repo%20x.git"), Some(PathBuf::from("/srv/repo x.git")));
+        #[cfg(unix)]
+        assert_eq!(
+            local_path("file:///srv/caf%E9.git"),
+            Some(PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/srv/caf\xe9.git")))
+        );
         assert_eq!(local_path("/srv/repo.git"), Some(PathBuf::from("/srv/repo.git")));
         assert_eq!(local_path("../repo.git"), Some(PathBuf::from("../repo.git")));
         assert_eq!(local_path("https://example.com/a.git"), None);

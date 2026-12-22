@@ -125,6 +125,57 @@ fn remote(sandbox: &Sandbox, name: &str, entries: &[Entry]) -> PathBuf {
     remote
 }
 
+/// [`remote`] with one more file, at a name that `fast-import` refuses on Windows: its trees are written as they are.
+fn remote_with_refused_name(sandbox: &Sandbox, name: &str, entries: &[Entry], refused: &str) -> PathBuf {
+    let remote = remote(sandbox, name, entries);
+    let piped = |args: &[&str], bytes: &[u8]| {
+        let mut command = common::command();
+        command.current_dir(&remote).args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        output.stdout
+    };
+    let hex = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap().trim().to_string();
+    let object =
+        |kind: &str, bytes: &[u8]| hex(piped(&["hash-object", "--literally", "-t", kind, "-w", "--stdin"], bytes));
+    // one entry of a tree: `<mode> <name>`, a zero byte, the id as bytes
+    let line = |mode: &str, name: &str, id: &str| {
+        let mut line = format!("{mode} {name}\0").into_bytes();
+        line.extend((0..id.len()).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()));
+        line
+    };
+    let mut parts: Vec<&str> = refused.split('/').collect();
+    let (mut mode, mut id) = ("100644", object("blob", b"x"));
+    while parts.len() > 1 {
+        id = object("tree", &line(mode, parts.pop().unwrap(), &id));
+        mode = "40000";
+    }
+    // the commit's tree with the new entry, in Git's order (a folder sorts as if its name ended in `/`)
+    let listing = String::from_utf8(piped(&["ls-tree", "main"], b"")).unwrap();
+    let mut all: Vec<(String, Vec<u8>)> = listing
+        .lines()
+        .map(|entry| {
+            let (head, name) = entry.split_once('\t').unwrap();
+            let mut head = head.split(' ');
+            let (mode, kind, id) = (head.next().unwrap(), head.next().unwrap(), head.next().unwrap());
+            let key = if kind == "tree" { format!("{name}/") } else { name.to_string() };
+            (key, line(mode.trim_start_matches('0'), name, id))
+        })
+        .collect();
+    let key = if mode == "40000" { format!("{}/", parts[0]) } else { parts[0].to_string() };
+    all.push((key, line(mode, parts[0], &id)));
+    all.sort();
+    let tree = object("tree", &all.into_iter().flat_map(|(_, line)| line).collect::<Vec<_>>());
+    let commit = format!(
+        "tree {tree}\nauthor T <t@example.com> 1700000000 +0000\ncommitter T <t@example.com> 1700000000 +0000\n\n"
+    );
+    let commit = object("commit", commit.as_bytes());
+    run(&remote, &["update-ref", "refs/heads/main", &commit]);
+    remote
+}
+
 /// Everything in the working folder: the kind and the mode of each name, and its bytes or target.
 fn disk(root: &Path) -> Vec<String> {
     fn walk(at: &Path, name: &str, out: &mut Vec<String>) {
@@ -538,9 +589,7 @@ fn a_forbidden_name_stops_the_clone_before_the_first_file() {
     // `.git` with an ignorable letter is only a name of `.git` where core.protectHFS is on
     turn.global("[core]\n\tprotectHFS = true\n");
     for (number, name) in names.iter().enumerate() {
-        let mut entries = others(200);
-        entries.push(file(name, "x"));
-        let source = remote(&sandbox, &format!("bad{number}"), &entries);
+        let source = remote_with_refused_name(&sandbox, &format!("bad{number}"), &others(200), name);
         let oracle = sandbox.path(&[&format!("git{number}")]);
         let status = common::command()
             .current_dir(&sandbox.root)
@@ -558,7 +607,7 @@ fn a_forbidden_name_stops_the_clone_before_the_first_file() {
     // A stated difference (docs/ARCHITECTURE.md): with the protection turned off Git writes such a name, and the writer
     // still does not
     turn.global("[core]\n\tprotectNTFS = false\n");
-    let source = remote(&sandbox, "off", &[file("GIT~1", "x"), file("a", "a")]);
+    let source = remote_with_refused_name(&sandbox, "off", &[file("a", "a")], "GIT~1");
     let ours = sandbox.path(&["ours-off"]);
     let said = format!("{:#}", clone(&source, &ours).expect_err("GIT~1"));
     assert!(said.contains("GIT~1") && said.contains("core.protectNTFS"), "{said}");
@@ -692,17 +741,30 @@ fn a_folder_that_is_not_the_empty_one_is_left_alone() {
     let source = remote(&sandbox, "r", &[file("a.txt", "a"), file("b.txt", "b")]);
     let (ours, moved) = (sandbox.path(&["ours"]), sandbox.path(&["moved"]));
     let (root, away) = (ours.clone(), moved.clone());
+    // (Windows does not rename a folder in which a file is open: then there is no other folder, and the clone is made)
+    let refused = Rc::new(std::cell::Cell::new(false));
+    let seen = refused.clone();
     set_failpoint(Some(Box::new(move |step: &str| {
         if step == "worktree:writes" {
-            std::fs::rename(&root, &away).unwrap();
-            std::fs::create_dir(&root).unwrap();
-            std::fs::write(root.join("mine.txt"), "mine").unwrap();
+            match std::fs::rename(&root, &away) {
+                Ok(()) => {
+                    std::fs::create_dir(&root).unwrap();
+                    std::fs::write(root.join("mine.txt"), "mine").unwrap();
+                }
+                Err(_) if cfg!(windows) => seen.set(true),
+                Err(error) => panic!("{error}"),
+            }
         }
         None
     })));
     let result = clone(&source, &ours);
     set_failpoint(None);
-    // (Windows does not rename a folder in which a file is open)
+    if refused.get() {
+        result.expect("the folder stayed where it was");
+        assert!(ours.join("a.txt").is_file() && ours.join("b.txt").is_file() && ours.join(".git/index").is_file());
+        assert!(!moved.exists());
+        return;
+    }
     let said = format!("{:#}", result.expect_err("another folder"));
     assert!(said.contains("replaced by another one"), "{said}");
     assert_eq!(std::fs::read_dir(&ours).unwrap().count(), 1, "something was written in the other folder");

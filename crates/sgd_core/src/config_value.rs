@@ -194,6 +194,20 @@ pub(crate) fn all(config: &Config, name: &str) -> Read<Vec<Setting>> {
     Ok(found)
 }
 
+/// Every value of the settings `names` (without a part in the middle), in the one order Git reads them, for settings of
+/// which the later one counts.
+pub(crate) fn any_of(config: &Config, names: &[&str]) -> Read<Vec<Setting>> {
+    let mut found = Vec::new();
+    let mut entries = config.entries(None).map_err(|error| unreadable(names[0], error))?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|error| unreadable(names[0], error))?;
+        if let Some(name) = names.iter().find(|name| name.as_bytes().eq_ignore_ascii_case(entry.name_bytes())) {
+            found.push(Setting { name: name.to_string(), ..Setting::of(entry) });
+        }
+    }
+    Ok(found)
+}
+
 /// Every `<section>.<anything>.<key>`, and `<section>.<key>` itself, in the order Git reads them. Capitals in `section`
 /// and `key` do not count; the names are reported as the caller wrote them.
 pub(crate) fn settings(config: &Config, section: &str, key: &str) -> Read<Vec<Setting>> {

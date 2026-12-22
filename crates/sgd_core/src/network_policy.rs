@@ -6,18 +6,20 @@
 //! `http.sslCAInfo` and `http.sslCAPath` on Windows and macOS (WinHTTP and SecureTransport read the system store only),
 //! `core.sshCommand` and `GIT_SSH_COMMAND` (they name a program this engine never starts), custom remote helpers
 //! (`ext::`, `name::address`), and a push to a local repository that has a working tree, hooks or `receive.*`
-//! settings (libgit2's local push runs none of them). The proxy is in `proxy`.
+//! settings (libgit2's local push runs none of them), or to a branch one of its worktrees has checked out. The proxy is in `proxy`.
 
 pub(crate) mod proxy;
 
 use crate::Git;
 use crate::config_value::{self, Choose, Setting, Unusable, Why};
+use crate::native_write::guards::{UsesOf, used_branches};
 use crate::native_write::hooks::configured_folder;
 use crate::network_error::refused;
 use crate::other_repository::NotOpened;
 use crate::process::git_error;
 use anyhow::Result;
-use git2::Config;
+use git2::{Config, Repository};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// What the settings of a remote ask for that the engine can honour.
@@ -188,25 +190,42 @@ pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: boo
                  Simple Git Desktop does not do that yet. Turn it off, or push the tags by name.",
             ));
         }
-        if let Some(value) = config_value::text(config, "push.recurseSubmodules").refused()?
-            && config_value::boolean(&value) != Some(false)
-        {
-            if !matches!(value.as_str(), "check" | "on-demand" | "only") {
-                return Err(refused(
-                    "push.recurseSubmodules",
-                    format!("fatal: bad push.recursesubmodules argument: {value}"),
-                ));
-            }
-            return Err(refused(
-                "push.recurseSubmodules",
-                format!(
-                    "This repository sets push.recurseSubmodules to {value}, which pushes or checks the submodules \
-                     too. Simple Git Desktop does not do that yet. Set it to no, or push the submodules yourself."
-                ),
-            ));
-        }
+        submodule_recurse_counts(config)?;
     }
     Ok(())
+}
+
+/// Whether `submodule.recurse` makes Git push the submodules first (`on-demand`). It and `push.recurseSubmodules` are one
+/// setting for a push, and the later one counts; `push.recurseSubmodules` itself is refused here.
+pub(crate) fn submodule_recurse_counts(config: &Config) -> Result<bool> {
+    const PUSH: &str = "push.recurseSubmodules";
+    let mut counts = None;
+    // (each is looked at: a word Git does not know is an error in any of them)
+    for setting in config_value::any_of(config, &[PUSH, "submodule.recurse"]).refused()? {
+        if setting.name != PUSH {
+            counts = setting.flag().refused()?.then_some(setting);
+            continue;
+        }
+        let value = setting.text().refused()?;
+        if config_value::boolean(value) == Some(false) {
+            counts = None;
+        } else if matches!(value, "check" | "on-demand" | "only") {
+            counts = Some(setting);
+        } else {
+            return Err(refused(PUSH, format!("fatal: bad push.recursesubmodules argument: {value}")));
+        }
+    }
+    match counts {
+        Some(setting) if setting.name == PUSH => Err(refused(
+            PUSH,
+            format!(
+                "This repository sets push.recurseSubmodules to {}, which pushes or checks the submodules too. Simple \
+                 Git Desktop does not do that yet. Set it to no, or push the submodules yourself.",
+                setting.text().refused()?
+            ),
+        )),
+        counts => Ok(counts.is_some()),
+    }
 }
 
 /// Whether the variable has a value, text or not.
@@ -417,8 +436,9 @@ const SERVER_HOOKS: [&str; 8] = [
 ];
 
 /// A push into a local repository is made by libgit2 itself: no `receive-pack` runs, so no hook runs and no `receive.*`
-/// setting is read. Plain bare repositories are fine; anything that would have changed the outcome is refused.
-pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<()> {
+/// setting is read. Bare repositories are fine, and so are their linked worktrees; anything that would have changed the
+/// outcome is refused.
+pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<LocalTarget> {
     let name = path.display();
     let target = crate::other_repository::open(path).map_err(|error| match error {
         NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
@@ -426,7 +446,15 @@ pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<()> {
             crate::process::git_error(format!("The repository {name} could not be opened: {}.", error.message()), 128)
         }
     })?;
-    if !target.is_bare() {
+    // libgit2 pushes into bare repositories only. A linked worktree is none, but the repository it belongs to can be one.
+    let common = match target.is_worktree() {
+        true => Some(
+            crate::other_repository::open(target.commondir())
+                .map_err(|error| error.into_error("push", &format!("the repository of the worktree {name}")))?,
+        ),
+        false => None,
+    };
+    if !common.as_ref().unwrap_or(&target).is_bare() {
         return Err(refused(
             "local push",
             format!(
@@ -483,7 +511,65 @@ pub(crate) fn check_local_push_target(git: &Git, path: &Path) -> Result<()> {
             ));
         }
     }
-    Ok(())
+    let instead = match &common {
+        None => None,
+        Some(common) => Some(common.path().to_str().map(String::from).ok_or_else(|| {
+            refused(
+                "local push",
+                format!("The folder of the repository {name} belongs to has a name that is not text."),
+            )
+        })?),
+    };
+    let checked_out = checked_out_in(&target).map_err(|reason| {
+        refused(
+            "local push",
+            format!("It is not known which branches of {name} are checked out ({reason}). Nothing was sent."),
+        )
+    })?;
+    Ok(LocalTarget { instead, checked_out })
+}
+
+/// A local repository a push may go to.
+pub(crate) struct LocalTarget {
+    /// For a linked worktree: the address of the repository it belongs to, which is the one to connect to.
+    pub instead: Option<String>,
+    /// The branches in use in a worktree, without `refs/heads/`.
+    checked_out: HashSet<Vec<u8>>,
+}
+
+impl LocalTarget {
+    /// Why Git's `receive-pack` takes no update of `reference`, in its words (`receive.denyCurrentBranch` and
+    /// `receive.denyDeleteCurrent` have their defaults here: a repository that sets them is refused as a whole).
+    pub(crate) fn denies(&self, reference: &str) -> Option<&'static str> {
+        if let Some(branch) = reference.strip_prefix("refs/heads/") {
+            return self.checked_out.contains(branch.as_bytes()).then_some("branch is currently checked out");
+        }
+        // these belong to one worktree, and the connection goes to the repository
+        let own = ["refs/bisect/", "refs/worktree/", "refs/rewritten/"].iter().any(|own| reference.starts_with(own));
+        (self.instead.is_some() && (own || !reference.starts_with("refs/")))
+            .then_some("Simple Git Desktop does not push to a reference of one worktree")
+    }
+}
+
+/// The branches in use in any worktree of `target`, one whose folder is missing included, or why that can't be told.
+fn checked_out_in(target: &Repository) -> std::result::Result<HashSet<Vec<u8>>, String> {
+    let worktrees = target.commondir().join("worktrees");
+    let said = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    match std::fs::read_dir(&worktrees) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(said(&worktrees, error)),
+        Ok(entries) => {
+            for entry in entries {
+                let folder = entry.map_err(|error| said(&worktrees, error))?.path();
+                // (Git takes a folder without `gitdir` for no worktree)
+                if folder.join("gitdir").symlink_metadata().is_ok() {
+                    let head = folder.join("HEAD");
+                    std::fs::read(&head).map_err(|error| said(&head, error))?;
+                }
+            }
+        }
+    }
+    Ok(used_branches(target, true, UsesOf::Head).into_keys().collect())
 }
 
 #[cfg(test)]
@@ -583,12 +669,22 @@ mod tests {
             Some("push.recurseSubmodules")
         );
         assert_eq!(refused_by("[push]\n\trecurseSubmodules = no\n", true, false), None);
+        // `submodule.recurse` is the same setting for a push, and the later one counts
+        let counts = |text: &str| submodule_recurse_counts(&config_of(text, "recurse")).ok();
+        assert_eq!(counts(""), Some(false));
+        assert_eq!(counts("[submodule]\n\trecurse\n"), Some(true));
+        assert_eq!(counts("[submodule]\n\trecurse = true\n\trecurse = false\n"), Some(false));
+        assert_eq!(counts("[submodule]\n\trecurse = true\n[push]\n\trecurseSubmodules = no\n"), Some(false));
+        assert_eq!(counts("[push]\n\trecurseSubmodules = no\n[submodule]\n\trecurse = true\n"), Some(true));
+        assert_eq!(counts("[push]\n\trecurseSubmodules = check\n[submodule]\n\trecurse = false\n"), Some(false));
+        assert_eq!(counts("[submodule]\n\trecurse = false\n[push]\n\trecurseSubmodules = check\n"), None);
         // a word Git does not know is an error there too, not "off"
         for (text, push, setting) in [
             ("[fetch]\n\tfsckObjects = maybe\n", false, "fetch.fsckObjects"),
             ("[transfer]\n\tfsckObjects = maybe\n", false, "transfer.fsckObjects"),
             ("[push]\n\tfollowTags = maybe\n", true, "push.followTags"),
             ("[push]\n\trecurseSubmodules = maybe\n", true, "push.recurseSubmodules"),
+            ("[submodule]\n\trecurse = on-demand\n", true, "submodule.recurse"),
         ] {
             assert_eq!(refused_by(text, push, !push).as_deref(), Some(setting), "{text}");
         }

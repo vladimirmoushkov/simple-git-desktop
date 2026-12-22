@@ -159,7 +159,7 @@ fn format_of_source(source: &Path) -> Option<Format> {
     let config = common.join("config");
     std::fs::read(&config).ok()?; // (a missing file is an empty one for libgit2)
     let config = git2::Config::open(&config).ok()?;
-    let format = match config.get_entry("extensions.objectformat") {
+    match config.get_entry("extensions.objectformat") {
         // Git takes an extension from this file only, not from one it includes
         Ok(entry) if entry.include_depth() == 0 => match entry.value_bytes() {
             b"sha1" => Some(Format::Sha1),
@@ -169,8 +169,7 @@ fn format_of_source(source: &Path) -> Option<Format> {
         Ok(_) => None,
         Err(error) if error.code() == git2::ErrorCode::NotFound => Some(Format::Sha1),
         Err(_) => None,
-    };
-    format
+    }
 }
 
 /// The format that made libgit2 1.9 refuse the open. It has no error code of its own for it.

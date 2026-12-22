@@ -183,7 +183,13 @@ typedef enum {
 	 * changed; keep the conflict markers in the file and accept
 	 * that as the merge result.
 	 */
-	GIT_MERGE_FILE_ACCEPT_CONFLICTS = (1 << 9)
+	GIT_MERGE_FILE_ACCEPT_CONFLICTS = (1 << 9),
+
+	/**
+	 * Use the "histogram diff" algorithm, as Git's merge does.
+	 * Simple Git Desktop: third_party/libgit2-sys/README.md, patch 16.
+	 */
+	GIT_MERGE_FILE_DIFF_HISTOGRAM = (1 << 10)
 } git_merge_file_flag_t;
 
 /** Default size for conflict markers */

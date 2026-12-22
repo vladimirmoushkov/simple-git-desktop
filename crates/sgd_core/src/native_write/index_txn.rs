@@ -56,6 +56,14 @@ impl Settings {
     }
 }
 
+/// `core.trustctime`, and whether `core.checkstat` is not `minimal` (the change time, the owner and the inode count).
+pub(super) fn stat_settings(repo: &Repository) -> (bool, bool) {
+    let config = repo.config().ok();
+    let trust_ctime = config.as_ref().and_then(|c| c.get_bool("core.trustctime").ok()).unwrap_or(true);
+    let check_stat = config.as_ref().and_then(|c| c.get_string("core.checkstat").ok());
+    (trust_ctime, !check_stat.is_some_and(|value| value.eq_ignore_ascii_case("minimal")))
+}
+
 fn io_error(error: &std::io::Error) -> Error {
     Error::new(ErrorCode::GenericError, ErrorClass::Os, error.to_string())
 }
@@ -134,6 +142,11 @@ pub struct IndexTxn {
     /// Paths this transaction entered from the file it has just read and stat-ed (`stage`, `stage_stored`): Git marks
     /// such an entry up to date (`fill_stat_cache_info`), and its write never looks at it again.
     fresh: std::collections::HashSet<Vec<u8>>,
+    /// After a refresh (`refresh::refresh_index`): the paths it did not find clean. The write looks at no others.
+    unsure: Option<std::collections::HashSet<Vec<u8>>>,
+    /// Entries the refresh found clean by their content, whose file is so new that a later change can fall into the second
+    /// the entry names: what the file looked like then.
+    young: Vec<(Vec<u8>, git2::Oid, super::worktree_writer::Stat)>,
 }
 
 thread_local! {
@@ -270,6 +283,8 @@ impl IndexTxn {
             index_seconds,
             smudged: false,
             fresh: Default::default(),
+            unsure: None,
+            young: Vec::new(),
         })
     }
 
@@ -607,7 +622,11 @@ impl IndexTxn {
             {
                 continue;
             }
-            // Git marks an entry it has just filled from the file up to date, and its write skips it
+            // Git marks an entry it has just filled from the file, or that a refresh found clean, up to date, and its write
+            // skips it
+            if self.unsure.as_ref().is_some_and(|unsure| !unsure.contains(&entry.path)) {
+                continue;
+            }
             if self.fresh.contains(&entry.path) {
                 continue;
             }
@@ -646,6 +665,49 @@ impl IndexTxn {
         })
     }
 
+    /// The modification time (whole seconds) of the index file that was read.
+    pub(super) fn index_seconds(&self) -> Option<i64> {
+        self.index_seconds
+    }
+
+    /// Replaces entries that exist with the same ones holding other stat data (no object is looked up).
+    pub(super) fn replace_entries(&mut self, entries: Vec<IndexEntry>) -> Result<(), Error> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.without_repository(|index| entries.iter().try_for_each(|entry| index.add(entry)))
+    }
+
+    /// What a refresh leaves for the write of the index to look at (see the fields).
+    pub(super) fn refreshed(
+        &mut self,
+        unsure: std::collections::HashSet<Vec<u8>>,
+        young: Vec<(Vec<u8>, git2::Oid, super::worktree_writer::Stat)>,
+    ) {
+        self.unsure = Some(unsure);
+        self.young = young;
+    }
+
+    /// Size 0 for an entry the refresh found clean and whose file was changed since, when the entry would hide it.
+    fn smudge_young(&mut self) -> Result<(), Error> {
+        let Some(workdir) = self.repo.workdir().map(Path::to_path_buf) else { return Ok(()) };
+        let mut changed = Vec::new();
+        for (path, id, before) in std::mem::take(&mut self.young) {
+            let path = String::from_utf8_lossy(&path).into_owned();
+            let Some(mut now) = self.index.get_path(Path::new(&path), 0) else { continue };
+            // (the move may have given the path another entry)
+            let same_entry = now.id == id && now.file_size == before.size && now.mtime.seconds() == before.mtime.0;
+            if same_entry
+                && let Ok(meta) = std::fs::symlink_metadata(workdir.join(&path))
+                && super::worktree_writer::stat_of(&meta) != before
+            {
+                now.file_size = 0;
+                changed.push(now);
+            }
+        }
+        self.replace_entries(changed)
+    }
+
     /// Runs `edit` on the transaction's index while no repository owns it, then gives the repository its index back.
     /// (`Repository::set_index` takes the old index's owner away; an index with no owner does not look objects up and
     /// does not compare racily clean entries with their files when it is written.)
@@ -668,6 +730,7 @@ impl IndexTxn {
 
     /// [`IndexTxn::smudge_racy`] with the bytes of a file taken as they are, unless it was done already.
     fn smudge_racy_raw(&mut self) -> Result<(), Error> {
+        self.smudge_young()?;
         if self.smudged {
             return Ok(());
         }
@@ -889,7 +952,7 @@ fn sharing_violation(_: &std::io::Error) -> bool {
     false
 }
 
-fn file_is_executable(stat: &std::fs::Metadata) -> bool {
+pub(super) fn file_is_executable(stat: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

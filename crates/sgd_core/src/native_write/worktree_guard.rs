@@ -614,7 +614,7 @@ fn names_commit(folder: &Path, id: Oid) -> bool {
 
 /// The fields of an index entry the clean check needs.
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     id: Oid,
     mode: u32,
     flags: u16,
@@ -642,6 +642,12 @@ impl Entry {
     /// `CE_VALID` (assume-unchanged) and skip-worktree: Git does not look at the file.
     fn not_looked_at(&self) -> bool {
         self.flags & 0x8000 != 0 || self.flags_extended & 0x4000 != 0
+    }
+}
+
+impl From<&IndexEntry> for Entry {
+    fn from(entry: &IndexEntry) -> Entry {
+        Entry::of(entry)
     }
 }
 
@@ -708,7 +714,7 @@ fn stat_check(
 }
 
 /// Reads what a worker needs: the file's bytes as Git would put them in the repository, hashed.
-fn content_id(
+pub(super) fn content_id(
     repo: &Repository,
     converter: &Converter,
     workdir: &Path,
@@ -720,8 +726,9 @@ fn content_id(
     let full = workdir.join(path);
     if entry.mode == SYMLINK {
         let bytes = match std::fs::read_link(&full) {
-            // a link made on Windows may be written with `\`: the repository always has `/`
-            Ok(target) if symlinks => target.to_string_lossy().replace('\\', "/").into_bytes(),
+            // a link made on Windows may be written with `\`: the repository always has `/` (elsewhere it is a letter)
+            Ok(target) if symlinks && cfg!(windows) => target.to_string_lossy().replace('\\', "/").into_bytes(),
+            Ok(target) if symlinks => target.to_string_lossy().into_owned().into_bytes(),
             _ => std::fs::read(&full).map_err(|e| super::path_removal::reason(&e))?,
         };
         return Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());

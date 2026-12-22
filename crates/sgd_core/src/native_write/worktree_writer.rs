@@ -572,6 +572,7 @@ fn time_parts(time: std::io::Result<SystemTime>) -> (i32, u32) {
 }
 
 /// The fields of a stat that an index entry keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Stat {
     pub ctime: (i32, u32),
     pub mtime: (i32, u32),
@@ -580,6 +581,16 @@ pub(super) struct Stat {
     pub uid: u32,
     pub gid: u32,
     pub size: u32,
+}
+
+impl Stat {
+    /// Gives `entry` these stat data (`fill_stat_data`).
+    pub(super) fn fill(&self, entry: &mut IndexEntry) {
+        entry.ctime = IndexTime::new(self.ctime.0, self.ctime.1);
+        entry.mtime = IndexTime::new(self.mtime.0, self.mtime.1);
+        (entry.dev, entry.ino, entry.uid, entry.gid) = (self.dev, self.ino, self.uid, self.gid);
+        entry.file_size = self.size;
+    }
 }
 
 pub(super) fn stat_of(meta: &std::fs::Metadata) -> Stat {
@@ -1343,7 +1354,11 @@ impl Worker<'_> {
         let removed_old = matches!(now.kind, Kind::File | Kind::Link);
         if removed_old {
             if let Err(error) = delete_seen(held, path, meta.as_ref()) {
-                return Outcome::Failed(format!("{} was not written ({}); it shows as changed", job.path, reason(&error)));
+                return Outcome::Failed(format!(
+                    "{} was not written ({}); it shows as changed",
+                    job.path,
+                    reason(&error)
+                ));
             }
         } else {
             drop(held);

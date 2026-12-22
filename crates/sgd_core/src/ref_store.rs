@@ -3,6 +3,7 @@
 //! Today there is one backend, Git's files, and repositories with reftables are refused when they are opened
 //! (`native_open.rs`).
 
+pub(crate) mod files;
 pub mod head;
 mod logs;
 pub mod refs;

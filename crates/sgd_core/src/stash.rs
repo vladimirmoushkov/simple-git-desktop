@@ -22,18 +22,11 @@ impl Git {
     /// A cheap fingerprint of the stash list (the stash reference, its reflog and packed references: sizes and write
     /// times, no Git process). Equal fingerprints mean `stashes` returns the same list (C#: `ReadStashStamp`).
     pub fn read_stash_stamp(&self, location: &RepositoryLocation) -> String {
-        let common = &location.common_directory;
-        [
-            common.join("logs").join("refs").join("stash"),
-            common.join("refs").join("stash"),
-            common.join("packed-refs"),
-            // The reftable backend keeps references and logs in tables; its table list changes with every update.
-            common.join("reftable").join("tables.list"),
-        ]
-        .iter()
-        .map(|file| file_stamp(file))
-        .collect::<Vec<_>>()
-        .join("|")
+        crate::ref_store::files::stash_stamp_files(&location.common_directory)
+            .iter()
+            .map(|file| file_stamp(file))
+            .collect::<Vec<_>>()
+            .join("|")
     }
 
     /// The repository's stashes, newest first (`git stash list`; C#: `ListStashesAsync`). Empty for a bare

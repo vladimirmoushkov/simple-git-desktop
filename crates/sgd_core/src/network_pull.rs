@@ -22,6 +22,7 @@ use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::{HeadState, moved};
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
@@ -111,7 +112,7 @@ fn refuse_state(repo: &Repository) -> Result<()> {
 }
 
 fn line_of(old: Option<Oid>, new: Oid, name: &str) -> Vec<u8> {
-    transaction_line(old, Some(new), name)
+    transaction_line(Format::of_id(new), old, Some(new), name)
 }
 
 fn announce(hooks: &mut HookSet, state: &str, line: &[u8], cancel: &Cancel, strength: Strength) -> Result<()> {

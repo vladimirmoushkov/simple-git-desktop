@@ -63,6 +63,7 @@ pub use rewrite::{squash_commits, undo_commit};
 
 use crate::Git;
 use crate::model::RepositoryLocation;
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Repository;
@@ -197,6 +198,11 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
         return Err(unsupported_error(operation.to_string(), decline.reason().to_string()));
     }
     Ok(repo)
+}
+
+/// The format of a repository's object ids; one that is not known here ends the write before it starts.
+pub(crate) fn format_of(repo: &Repository) -> Result<Format> {
+    Format::of(repo).map_err(|e| fatal(&e))
 }
 
 /// A git2 error as Git would word a failed command (exit 128), or the refusal of a tree with two entries of one name in

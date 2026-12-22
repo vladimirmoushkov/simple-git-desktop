@@ -211,15 +211,16 @@ pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str
     let Ok(names) = ConversionNames::new(git, &txn.repo, operation) else { return Ok(()) };
     let Ok(converter) = names.converter(operation) else { return Ok(()) };
     let converter = converter.without_safecrlf();
+    let ids = txn.ids;
     txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
         // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its
         // path need not be read (that costs about a millisecond a path)
         if !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id") {
-            return git2::Oid::hash_object(ObjectType::Blob, &bytes).ok();
+            return ids.hash(ObjectType::Blob, &bytes).ok();
         }
         let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
         let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
-        git2::Oid::hash_object(ObjectType::Blob, &content).ok()
+        ids.hash(ObjectType::Blob, &content).ok()
     })
 }
 
@@ -841,7 +842,7 @@ fn store_file(
     }
     let Ok(bytes) = std::fs::read(&full) else { return Ok(Added::LeftToLibgit2) };
     let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
-    let id = git2::Oid::hash_object(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
+    let id = super::format_of(repo)?.hash(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     if !odb.exists(id) {
         odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     }

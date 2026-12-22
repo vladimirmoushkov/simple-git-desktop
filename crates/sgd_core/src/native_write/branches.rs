@@ -47,6 +47,7 @@ use super::lock_owner::SwitchOwner;
 use super::refs::{self, HeadState};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
+use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
@@ -83,8 +84,8 @@ fn committer(git: &Git, repo: &Repository) -> Result<Ident> {
 }
 
 /// Git shows the old value of a symbolic-ref update as zeros, whatever HEAD pointed at.
-fn symbolic_line(new_branch: &str) -> Vec<u8> {
-    format!("{} ref:refs/heads/{new_branch} HEAD\n", super::commit::zero()).into_bytes()
+fn symbolic_line(ids: Format, new_branch: &str) -> Vec<u8> {
+    format!("{} ref:refs/heads/{new_branch} HEAD\n", ids.zero_hex()).into_bytes()
 }
 
 /// What Git clears after it moves HEAD (`remove_branch_state`): the message and mode of a merge that was never
@@ -111,7 +112,8 @@ You can run \"git stash pop\" or \"git stash drop\" at any time.";
 pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
     clear_branch_state(repo.path());
     let file = repo.path().join("MERGE_AUTOSTASH");
-    let Some(id) = std::fs::read_to_string(&file).ok().and_then(|text| Oid::from_str(text.trim()).ok()) else {
+    let Some(id) = std::fs::read_to_string(&file).ok().and_then(|text| Format::of(repo).ok()?.parse(text.trim()).ok())
+    else {
         return Vec::new();
     };
     // the stash commit must be there; what is not one is left as it is
@@ -175,7 +177,7 @@ fn make_ref(
     message: &str,
     cancel: &Cancel,
 ) -> Result<()> {
-    let line = transaction_line(None, Some(tip), target);
+    let line = transaction_line(Format::of_id(tip), None, Some(tip), target);
     prepared(hooks, &line, cancel)?;
     if let Err(error) = identity::update_ref(repo, target, tip, None, who, message) {
         ended(hooks, "aborted", &line);
@@ -187,14 +189,9 @@ fn make_ref(
 
 /// Creates the new name of a rename. Git (2.56.1) does not announce it to `reference-transaction`: a rename tells the hook
 /// of the old name going away (with the id it had) and, for each HEAD that follows, of the symbolic ref moving.
-fn make_ref_quiet(
-    repo: &Repository,
-    target: &str,
-    tip: Oid,
-    who: &Ident,
-    message: &str,
-) -> Result<()> {
-    identity::update_ref(repo, target, tip, None, who, message).map_err(|error| ref_error("rename a branch", repo, target, error))
+fn make_ref_quiet(repo: &Repository, target: &str, tip: Oid, who: &Ident, message: &str) -> Result<()> {
+    identity::update_ref(repo, target, tip, None, who, message)
+        .map_err(|error| ref_error("rename a branch", repo, target, error))
 }
 
 /// Deletes `target` (still at `tip`) and its reflog, announcing it the way Git does: zeros for both values, and an
@@ -221,9 +218,9 @@ fn drop_ref_announcing(
     cancel: &Cancel,
     with_old_id: bool,
 ) -> Result<()> {
+    let line = transaction_line(Format::of_id(tip), with_old_id.then_some(tip), None, target);
     let transaction =
-        if with_old_id { RefTransaction::deletion(tip, target) } else { RefTransaction::new(transaction_line(None, None, target)) };
-    let line = if with_old_id { transaction_line(Some(tip), None, target) } else { transaction_line(None, None, target) };
+        if with_old_id { RefTransaction::deletion(tip, target) } else { RefTransaction::new(line.clone()) };
     transaction.prepare_deletion(hooks, cancel)?;
     if let Err(error) = refs::delete_ref(repo, target, tip, operation) {
         ended(hooks, "aborted", &line);
@@ -390,7 +387,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         }
     }
 
-    let line = symbolic_line(name);
+    let line = symbolic_line(Format::of_id(tip), name);
     let message = format!("checkout: moving from {} to {name}", head.reflog_name());
     if let Err(error) = prepared(&mut hooks, &line, cancel) {
         undo(&repo);
@@ -436,7 +433,7 @@ fn create_on_unborn_head(
 ) -> Result<()> {
     let lock = HeadLock::take(repo, "create a branch")?;
     lock.verify(head)?;
-    let line = symbolic_line(name);
+    let line = symbolic_line(super::format_of(repo)?, name);
     prepared(hooks, &line, cancel)?;
     if let Err(error) = lock.write_symref(name, None) {
         ended(hooks, "aborted", &line);
@@ -531,7 +528,7 @@ fn admin_folder(repo: &Repository, place: &str) -> PathBuf {
 fn repoint_head(lock: HeadLock, new: &str, tip: Oid, who: &Ident, message: &str) -> Result<()> {
     super::failpoint("rename:head").map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))?;
     // Git re-points each HEAD with a symbolic-ref update whose old value is unknown: zeros in every worktree's log
-    lock.write_symref(new, Some(LogEntry { old: Oid::ZERO_SHA1, new: tip, who, message }))
+    lock.write_symref(new, Some(LogEntry { old: zero_beside(tip), new: tip, who, message }))
 }
 
 fn fold(name: &str) -> String {
@@ -759,12 +756,12 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     // one transaction each, with no old value, announced before the write. A hook that refuses `preparing` or `prepared`
     // stops here with the branch renamed and that HEAD (and the ones after it) still naming the old name, as it does in
     // Git (the lock of each HEAD was taken before anything changed, so what is refused is only the hook).
-    let moved = format!("{} ref:{} HEAD\n", Oid::ZERO_SHA1, new_ref);
+    let moved = format!("{} ref:{} HEAD\n", zero_beside(tip), new_ref);
     // The worktree Git runs in also logs the removal of the old name on its HEAD, with the removal itself (so it is there
     // even when a hook refuses the HEAD move that follows).
     for (lock, is_own) in &head_locks {
         if *is_own {
-            lock.append_log(&LogEntry { old: tip, new: Oid::ZERO_SHA1, who: &who, message: &message });
+            lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
         }
     }
     for (lock, _) in head_locks {
@@ -887,7 +884,7 @@ fn rename_unborn(
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let lock = HeadLock::take(repo, OP)?;
     lock.verify(head)?;
-    let line = symbolic_line(new);
+    let line = symbolic_line(super::format_of(repo)?, new);
     prepared(&mut hooks, &line, cancel)?;
     if let Err(error) = config_text::edit_config(&location.common_directory, OP, |text| {
         config_text::rename_branch_sections(text, old, new)
@@ -1006,7 +1003,7 @@ fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, ca
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let lock = HeadLock::take(repo, OP)?;
     lock.verify(head)?;
-    let line = symbolic_line(name);
+    let line = symbolic_line(Format::of_id(tip), name);
     prepared(&mut hooks, &line, cancel)?;
     let message = format!("checkout: moving from {name} to {name}");
     if let Err(error) = lock.write_symref(name, Some(LogEntry { old: tip, new: tip, who: &who, message: &message })) {
@@ -1094,10 +1091,10 @@ pub fn switch_branch_with_progress(
     let lock = HeadLock::take(&repo, OP)?;
     owner.locked_head(&repo.path().join("HEAD.lock"))?;
     lock.verify(&head)?;
-    let head_line = symbolic_line(name);
+    let head_line = symbolic_line(Format::of_id(target_id), name);
     let mut lines: Vec<Vec<u8>> = Vec::new();
     if let Target::Remote { id, .. } = &target {
-        lines.push(transaction_line(None, Some(*id), &branch_ref(name)));
+        lines.push(transaction_line(Format::of_id(*id), None, Some(*id), &branch_ref(name)));
     }
     lines.push(head_line);
     prepared_all(&mut hooks, &lines, cancel)?;
@@ -1234,7 +1231,8 @@ pub fn switch_branch_with_progress(
         ended(&mut hooks, "committed", &lines[0]);
     }
     let message = format!("checkout: moving from {old_label} to {name}");
-    let entry = LogEntry { old: head.commit().unwrap_or(Oid::ZERO_SHA1), new: target_id, who: &who, message: &message };
+    let entry =
+        LogEntry { old: head.commit().unwrap_or(zero_beside(target_id)), new: target_id, who: &who, message: &message };
     let moved = super::failpoint("switch:head")
         .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))
         .and_then(|()| lock.write_symref(name, Some(entry)));
@@ -1246,7 +1244,7 @@ pub fn switch_branch_with_progress(
     kept_notices.extend(leave_branch_state(git, &repo));
     let _ = hooks.run(
         "post-checkout",
-        &[head.commit().unwrap_or(Oid::ZERO_SHA1).to_string(), target_id.to_string(), "1".into()],
+        &[head.commit().unwrap_or(zero_beside(target_id)).to_string(), target_id.to_string(), "1".into()],
         None,
         &[],
         Strength::Reports,
@@ -1388,7 +1386,7 @@ pub fn finish_interrupted_rename(
         .filter(|c| c.temporary == found.temporary)
         .ok_or_else(|| git_error("fatal: the rename is no longer interrupted; nothing was changed", 128))?;
     let common = repo.commondir().to_path_buf();
-    let tip = Oid::from_str(&current.tip).map_err(|e| super::fatal(&e))?;
+    let tip = super::format_of(&repo)?.parse(&current.tip).map_err(|e| super::fatal(&e))?;
     let who = committer(git, &repo)?;
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
@@ -1428,7 +1426,7 @@ pub fn finish_interrupted_rename(
             let lock = HeadLock::take_in(&admin, OP, log_all)?;
             lock.verify_symref(&branch_ref(old))?;
             if admin.components().eq(repo.path().components()) {
-                lock.append_log(&LogEntry { old: tip, new: Oid::ZERO_SHA1, who: &who, message: &message });
+                lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
             }
             repoint_head(lock, new, tip, &who, &message)?;
         }

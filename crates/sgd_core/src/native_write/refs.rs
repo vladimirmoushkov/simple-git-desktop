@@ -3,6 +3,7 @@
 //! delete); `force` is never used for an update. A mismatch is a [`LockHeld`](super::LockHeld)-free, plain error
 //! "the branch moved", so a competing writer that won is never overwritten.
 
+use crate::object_id::Format;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::{ErrorCode, Oid, Repository};
@@ -100,8 +101,8 @@ fn create_lock(path: &Path, operation: &str, shown: &str) -> Result<RemoveOnDrop
 }
 
 /// The line `<id> <name>` of a `packed-refs` file and the byte range it covers (with the peeled `^` line that may
-/// follow), if the ref is there.
-fn packed_entry(text: &str, full: &str) -> Option<(Oid, std::ops::Range<usize>)> {
+/// follow), if the ref is there. A line whose id has another length is passed over: Git ignores such a broken ref.
+fn packed_entry(ids: Format, text: &str, full: &str) -> Option<(Oid, std::ops::Range<usize>)> {
     let mut offset = 0;
     let mut hit: Option<(Oid, usize, usize)> = None;
     for line in text.split_inclusive('\n') {
@@ -113,7 +114,7 @@ fn packed_entry(text: &str, full: &str) -> Option<(Oid, std::ops::Range<usize>)>
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some((id, name)) = trimmed.split_once(' ')
             && name == full
-            && let Ok(id) = Oid::from_str(id)
+            && let Ok(id) = ids.parse(id)
         {
             hit = Some((id, start, offset));
         }
@@ -129,6 +130,7 @@ fn packed_entry(text: &str, full: &str) -> Option<(Oid, std::ops::Range<usize>)>
 /// the packed entry removed, then the loose file, then the empty folders. A lock somebody else holds is
 /// [`LockHeld`](super::LockHeld) and nothing has changed (the reflog included: the caller removes it afterwards).
 pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str) -> Result<()> {
+    let ids = super::format_of(repo)?;
     let common = repo.commondir().to_path_buf();
     let loose = common.join(full);
     let ref_lock =
@@ -143,21 +145,21 @@ pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str)
                     format!("{full} is a symbolic reference, which is not deleted here"),
                 ));
             }
-            Oid::from_str(text).ok()
+            ids.parse(text).ok()
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::read_to_string(&packed_path).ok().and_then(|packed| packed_entry(&packed, full).map(|(id, _)| id))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::read_to_string(&packed_path)
+            .ok()
+            .and_then(|packed| packed_entry(ids, &packed, full).map(|(id, _)| id)),
         Err(e) => return Err(git_error(format!("fatal: cannot read {full}: {e}"), 128)),
     };
     if current != Some(expected) {
         return Err(moved(full));
     }
-    if std::fs::read_to_string(&packed_path).ok().is_some_and(|packed| packed_entry(&packed, full).is_some()) {
+    if std::fs::read_to_string(&packed_path).ok().is_some_and(|packed| packed_entry(ids, &packed, full).is_some()) {
         let packed_lock = create_lock(&common.join("packed-refs.lock"), operation, "packed-refs.lock")?;
         // read again, now that nobody else can write it
         let text = std::fs::read_to_string(&packed_path).unwrap_or_default();
-        if let Some((_, range)) = packed_entry(&text, full) {
+        if let Some((_, range)) = packed_entry(ids, &text, full) {
             let mut edited = String::with_capacity(text.len());
             edited.push_str(&text[..range.start]);
             edited.push_str(&text[range.end..]);

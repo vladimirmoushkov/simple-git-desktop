@@ -22,6 +22,7 @@ use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::HeadState;
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
@@ -166,7 +167,7 @@ pub(crate) fn check_out_detached(
     lock.verify(&head)?;
     // Git's checkout updates HEAD without naming its old value, so the hooks read zeros there, detached or not (the
     // reflog line has the real one)
-    let line = transaction_line(None, Some(target), "HEAD");
+    let line = transaction_line(Format::of_id(target), None, Some(target), "HEAD");
     // Git 2.56 opens every transaction with `preparing`
     for state in ["preparing", "prepared"] {
         if let Err(error) = announce(&mut hooks, state, &line, cancel, Strength::Aborts) {

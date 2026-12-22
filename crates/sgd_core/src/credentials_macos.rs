@@ -24,10 +24,6 @@ fn is_not_found(error: &security_framework::base::Error) -> bool {
     error.code() == errSecItemNotFound
 }
 
-fn secret_of(data: &[u8]) -> String {
-    String::from_utf8_lossy(data).into_owned()
-}
-
 /// The keychain is always there on a Mac.
 pub(super) fn available() -> bool {
     true
@@ -55,7 +51,10 @@ fn accounts(name: &str, limit: Limit) -> Result<Vec<(String, String)>, String> {
 
 fn read(name: &str, account: &str) -> Result<Option<StoredCredential>, String> {
     match generic_password(PasswordOptions::new_generic_password(name, account)) {
-        Ok(data) => Ok(Some(StoredCredential { username: account.to_string(), secret: secret_of(&data) })),
+        Ok(data) => {
+            let secret = super::secret_text(&data)?;
+            Ok(Some(StoredCredential { username: account.to_string(), secret }))
+        }
         Err(error) if is_not_found(&error) => Ok(None),
         Err(error) => Err(failed("be read", error)),
     }
@@ -87,9 +86,11 @@ pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, Stri
         let (Some(name), Some(account)) = (attributes.get("svce"), attributes.get("acct")) else { continue };
         if let Some(service) = name.strip_prefix("git:")
             && name.starts_with(&wanted)
-            && let Some(credential) = read(name, account)?
         {
-            entries.push((service.to_string(), credential));
+            match read(name, account) {
+                Err(reason) if reason == super::SECRET_NOT_TEXT => {}
+                found => entries.extend(found?.map(|credential| (service.to_string(), credential))),
+            }
         }
     }
     Ok(entries)

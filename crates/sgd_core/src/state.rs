@@ -107,6 +107,11 @@ impl Git {
         formats.insert(git_directory.to_path_buf(), format);
     }
 
+    /// The format of a repository that was opened before; no file is read.
+    pub(crate) fn known_format(&self, git_directory: &Path) -> Option<Format> {
+        self.inner.state.formats.lock().unwrap().get(git_directory).copied()
+    }
+
     pub(crate) fn forget_format(&self, git_directory: &Path) {
         self.inner.state.formats.lock().unwrap().remove(git_directory);
     }

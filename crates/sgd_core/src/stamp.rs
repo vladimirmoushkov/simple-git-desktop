@@ -109,10 +109,12 @@ pub(crate) fn read_stamp(location: &RepositoryLocation, shared_config_files: &[P
             // A worktree whose folder disappeared becomes "prunable".
             let gitdir = entry.join("gitdir");
             if gitdir.is_file() {
-                match std::fs::read_to_string(&gitdir) {
-                    Ok(text) => worktrees.add(if Path::new(text.trim()).is_file() { "present" } else { "missing" }),
-                    Err(_) => worktrees.add("?"),
-                };
+                let folder = std::fs::read(&gitdir).ok().and_then(|bytes| crate::paths::from_bytes(bytes.trim_ascii()));
+                worktrees.add(match folder {
+                    Some(path) if path.is_file() => "present",
+                    Some(_) => "missing",
+                    None => "?",
+                });
             }
         }
     }

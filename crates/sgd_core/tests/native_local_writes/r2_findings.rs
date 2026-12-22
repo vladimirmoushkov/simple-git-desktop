@@ -354,3 +354,41 @@ fn n3_a_head_that_cannot_be_pointed_at_the_branch_is_named_in_gits_words() {
     assert!(text.contains("fatal: unable to update HEAD"), "{text}");
     assert!(!text.contains("update_ref failed") && !text.contains("os error"), "{text}");
 }
+
+/// The same in a linked worktree, where Git was told to keep no reflogs: the stash and its log are shared by all
+/// worktrees, and the entry must be in the list.
+#[test]
+fn an_autostash_in_a_linked_worktree_is_in_the_shared_list() {
+    for earlier in [false, true] {
+        an_autostash_in_a_linked_worktree(earlier);
+    }
+}
+
+/// `earlier`: there is a stash already, whose log is gone.
+fn an_autostash_in_a_linked_worktree(earlier: bool) {
+    let sb = Sandbox::new("r2_autostash_linked");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        git_ok(d, &["config", "core.logAllRefUpdates", "false"]);
+        if earlier {
+            write(d, "a.txt", "earlier\n");
+            git_dated_ok(d, T0 + 150, &["stash", "push", "-q", "-m", "earlier"]);
+            std::fs::remove_file(git_dir(d).join("logs/refs/stash")).unwrap();
+        }
+        let linked = d.with_extension("linked");
+        git_ok(d, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "main"]);
+        write(&linked, "a.txt", "stashed\n");
+        let id = git_dated_ok(&linked, T0 + 160, &["stash", "create"]).trim().to_string();
+        git_ok(&linked, &["checkout", "-q", "--", "a.txt"]);
+        let own = git_ok(&linked, &["rev-parse", "--absolute-git-dir"]).trim().to_string();
+        std::fs::write(std::path::Path::new(&own).join("MERGE_AUTOSTASH"), format!("{id}\n")).unwrap();
+    });
+    let (git, ours) = (pair.git.with_extension("linked"), pair.native.with_extension("linked"));
+    git_ok(&git, &["switch", "-q", "other"]);
+    let notes = switch_branch_with_notices(&native(), &location(&ours), "other", &Cancel::new()).expect("the switch");
+    assert!(notes.iter().any(|note| note.contains("Autostash exists")), "{notes:?}");
+    let list = git_ok(&git, &["stash", "list", "--format=%H %gs"]);
+    assert!(list.contains("autostash"), "{list}");
+    assert_eq!(git_ok(&ours, &["stash", "list", "--format=%H %gs"]), list);
+    assert_same("the main worktree", &pair);
+}

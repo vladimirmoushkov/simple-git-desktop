@@ -61,18 +61,18 @@ fn attributes_of(service: &str, account: Option<&str>) -> HashMap<String, String
     attributes
 }
 
-fn credential_of(item: &oo7::Item) -> Result<(HashMap<String, String>, StoredCredential), String> {
+fn credential_of(item: &oo7::Item) -> Result<StoredCredential, String> {
     let attributes = blocking(item.attributes())?;
     let secret = blocking(item.secret())?;
     let username = attributes.get("account").cloned().unwrap_or_default();
-    Ok((attributes, StoredCredential { username, secret: String::from_utf8_lossy(secret.as_bytes()).into_owned() }))
+    Ok(StoredCredential { username, secret: super::secret_text(secret.as_bytes())? })
 }
 
 pub(super) fn find(service: &str) -> Result<Option<StoredCredential>, String> {
     let Some(keyring) = open()? else { return Ok(None) };
     let items = blocking(keyring.search_items(&attributes_of(service, None)))?;
     match items.first() {
-        Some(item) => Ok(Some(credential_of(item)?.1)),
+        Some(item) => credential_of(item).map(Some),
         None => Ok(None),
     }
 }
@@ -89,7 +89,10 @@ pub(super) fn list(prefix: &str) -> Result<Vec<(String, StoredCredential)>, Stri
         let Some(name) = attributes.get("service") else { continue };
         if name.starts_with(&wanted) {
             let service = name.strip_prefix("git:").unwrap_or(name).to_string();
-            entries.push((service, credential_of(&item)?.1));
+            match credential_of(&item) {
+                Err(reason) if reason == super::SECRET_NOT_TEXT => {}
+                credential => entries.push((service, credential?)),
+            }
         }
     }
     Ok(entries)

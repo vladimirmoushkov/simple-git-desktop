@@ -14,7 +14,7 @@ use anyhow::Result;
 
 /// A write to an existing repository, as the person asked for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum WriteKind {
+pub enum WriteKind {
     Stage,
     Unstage,
     StageLines,
@@ -56,6 +56,9 @@ pub(crate) enum WriteKind {
 
 /// The writes a twin test has shown to leave a SHA-256 repository as Git 2.56 leaves it. None yet.
 const PROVEN_WITH_SHA256: &[WriteKind] = &[];
+
+/// What the app says at a command that [`Git::write_blocked`] disables. The one place with these words.
+pub const READ_ONLY: &str = "This repository uses SHA-256 object names. Simple Git Desktop can only read it for now.";
 
 impl WriteKind {
     /// In the words of the refusal: "can't ... yet".
@@ -101,9 +104,13 @@ impl WriteKind {
         }
     }
 
+    fn may_run(self, ids: Format) -> bool {
+        ids == Format::Sha1 || PROVEN_WITH_SHA256.contains(&self)
+    }
+
     /// Whether the built-in engine may do this in a repository of the format.
     fn check(self, ids: Format) -> Result<()> {
-        if ids == Format::Sha1 || PROVEN_WITH_SHA256.contains(&self) {
+        if self.may_run(ids) {
             return Ok(());
         }
         Err(unsupported_error(
@@ -114,6 +121,14 @@ impl WriteKind {
 }
 
 impl Git {
+    /// Why the app offers no `write` in the repository at `location`, or None. For the state of a button, so it reads no
+    /// file: it answers from the format `Git::open` found, and None when that is not known. The write itself is
+    /// checked again when it runs.
+    pub fn write_blocked(&self, location: &RepositoryLocation, write: WriteKind) -> Option<&'static str> {
+        let ids = self.known_format(&location.git_directory).filter(|_| self.is_native())?;
+        (!write.may_run(ids)).then_some(READ_ONLY)
+    }
+
     /// The check before the wait for the write lock, by the format `Git::open` found.
     pub(crate) fn check_write(&self, location: &RepositoryLocation, write: WriteKind) -> Result<()> {
         if self.is_native() { write.check(self.format_for(location)?) } else { Ok(()) }

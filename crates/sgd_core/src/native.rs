@@ -1239,23 +1239,6 @@ fn short_reference(full: &str) -> String {
     full.strip_prefix("refs/remotes/").or_else(|| full.strip_prefix("refs/heads/")).unwrap_or(full).to_string()
 }
 
-/// Whether `StatusOptions::pathspec` took the path: git2 0.21 answers the options, 0.22 a result.
-trait PathAdded {
-    fn is_added(&self) -> bool;
-}
-
-impl PathAdded for &mut StatusOptions {
-    fn is_added(&self) -> bool {
-        true
-    }
-}
-
-impl<T, E> PathAdded for Result<T, E> {
-    fn is_added(&self) -> bool {
-        self.is_ok()
-    }
-}
-
 /// The records of `git status --porcelain=v2` for the checkout, from libgit2's status and the index.
 #[allow(clippy::too_many_arguments)]
 fn collect_changes(
@@ -1298,9 +1281,8 @@ fn collect_changes(
     if let Some(area) = area {
         // only the journal's paths: each a path or a folder (libgit2's path list takes a folder for what is below it)
         for path in area.pathspecs() {
-            // a path libgit2 cannot take would be missing from the answer: the status is read in full (a NUL is asked
-            // about first, because git2 0.21 panics on it)
-            if path.contains('\0') || !options.pathspec(path).is_added() {
+            // a path libgit2 cannot take (a NUL in it) would be missing from the answer: the status is read in full
+            if options.pathspec(path).is_err() {
                 return Ok(None);
             }
         }

@@ -844,7 +844,10 @@ impl<'a> Engine<'a> {
         options.follow_redirects(link.redirects());
         options.download_tags(tags);
         options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
-        remote.download(specs, Some(&mut options)).map_err(|error| link.map_error(error))
+        remote.download(specs, Some(&mut options)).map_err(|error| {
+            crate::other_repository::transfer_between_formats(&error, self.cancel)
+                .unwrap_or_else(|| link.map_error(error))
+        })
     }
 
     /// The `branch.<name>.merge` values of the current branch when it follows `remote` (`branch.<name>.remote`).
@@ -1286,6 +1289,14 @@ impl Git {
     ) -> Result<(RepositoryLocation, Vec<String>)> {
         cancel.check()?;
         self.config_context().activate().map_err(|reason| unsupported_error("clone", reason.reason().to_string()))?;
+        // a source of the other object format is refused before anything is made, where it is a folder
+        if let Some(refusal) = Config::open_default()
+            .ok()
+            .and_then(|global| local_path(&instead_of(&global, &clone_address(remote, parent))))
+            .and_then(|source| crate::other_repository::refused_source(&source))
+        {
+            return Err(refusal);
+        }
         let existed = path.try_exists()?;
         let root = if existed { path } else { parent };
         // the staging folder is made by the resolved folder (see `open_repository`)

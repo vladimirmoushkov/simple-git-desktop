@@ -159,7 +159,7 @@ fn an_undo_whose_read_of_packed_refs_fails_keeps_the_branch() {
 fn while_unreadable(path: &Path, work: impl FnOnce()) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path).unwrap().permissions();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
     let unreadable = std::fs::read(path).is_err();
     if unreadable {
         work();

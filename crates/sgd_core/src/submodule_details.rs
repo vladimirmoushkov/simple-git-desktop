@@ -262,7 +262,9 @@ impl Git {
         let (lease, zulu) = native::reader_at(self, directory)?;
         let repo = lease.repository();
         let ids = Format::of(repo).ok()?;
-        let (from_id, to_id) = (ids.parse(from).ok()?, ids.parse(to).ok()?);
+        // (an id of the other length is no commit here: missing, as the zero id is)
+        let named = |text: &str| ids.parse(text).unwrap_or(ids.zero());
+        let (from_id, to_id) = (named(from), named(to));
         let present = |id: Oid| repo.find_commit(id).is_ok();
         let record = |id: Oid| native::commit_record(repo, id, zulu);
         let empty = |from: Option<Commit>, to: Option<Commit>, from_missing, to_missing| SubmoduleCommits {
@@ -340,8 +342,9 @@ impl Git {
         if let Some((lease, _)) = native::reader_at(self, directory)
             && let repo = lease.repository()
             && let Ok(ids) = Format::of(repo)
-            && let (Ok(from_id), Ok(to_id)) = (ids.parse(from), ids.parse(to))
         {
+            // (an id of the other length is no commit here)
+            let (Ok(from_id), Ok(to_id)) = (ids.parse(from), ids.parse(to)) else { return Ok(None) };
             if repo.find_commit(from_id).is_err() || repo.find_commit(to_id).is_err() {
                 return Ok(None);
             }

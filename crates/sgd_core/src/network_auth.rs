@@ -57,6 +57,15 @@ pub trait CredentialStore: Send + Sync + std::fmt::Debug {
 
 const READ_ONLY: &str = "this sign-in store cannot be written on this system";
 
+/// A saved password or token as text. One that is not text cannot be sent as it is; it is never sent changed, and never
+/// shown. (`find` gives this error; `list` leaves such a sign-in out, so that it hides no other one.)
+fn secret_text(secret: &[u8]) -> std::result::Result<String, String> {
+    std::str::from_utf8(secret).map(String::from).map_err(|_| SECRET_NOT_TEXT.to_string())
+}
+
+const SECRET_NOT_TEXT: &str =
+    "the saved password or token is not UTF-8 text and was not sent; save the sign-in for this server again";
+
 /// Git Credential Manager's stores as far as they are read here. Windows: the generic credentials named
 /// `git:https://host` in Windows Credential Manager. macOS and Linux: not read yet.
 #[derive(Debug, Default)]
@@ -120,18 +129,18 @@ mod system {
 
     /// GCM writes the secret as UTF-8 bytes; some versions wrote UTF-16. UTF-16 text with ASCII characters has a zero
     /// in every second byte, which no UTF-8 secret has.
-    pub(super) fn decode_secret(blob: &[u8]) -> String {
+    pub(super) fn decode_secret(blob: &[u8]) -> Result<String, String> {
         if blob.len() >= 2 && blob.len().is_multiple_of(2) && blob[1] == 0 {
             let units: Vec<u16> = blob.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-            String::from_utf16_lossy(&units)
+            String::from_utf16(&units).map_err(|_| super::SECRET_NOT_TEXT.to_string())
         } else {
-            String::from_utf8_lossy(blob).into_owned()
+            super::secret_text(blob)
         }
     }
 
     /// # Safety
     /// `credential` points to a CREDENTIALW the system returned.
-    unsafe fn read(credential: *const CREDENTIALW) -> (String, StoredCredential) {
+    unsafe fn read(credential: *const CREDENTIALW) -> (String, Result<StoredCredential, String>) {
         // SAFETY: see above.
         let credential = unsafe { &*credential };
         let blob = if credential.CredentialBlob.is_null() || credential.CredentialBlobSize == 0 {
@@ -143,7 +152,8 @@ mod system {
         (
             // SAFETY: both strings are terminated or null.
             unsafe { from_wide(credential.TargetName) },
-            StoredCredential { username: unsafe { from_wide(credential.UserName) }, secret: decode_secret(blob) },
+            decode_secret(blob)
+                .map(|secret| StoredCredential { username: unsafe { from_wide(credential.UserName) }, secret }),
         )
     }
 
@@ -165,7 +175,7 @@ mod system {
         let (_, credential) = unsafe { read(found) };
         // SAFETY: `found` came from CredReadW.
         unsafe { CredFree(found.cast()) };
-        Ok(Some(credential))
+        credential.map(Some)
     }
 
     /// Writes the sign-in as Git Credential Manager does: a generic credential named `git:<service>` whose user name is
@@ -237,7 +247,9 @@ mod system {
         for index in 0..count as usize {
             // SAFETY: `found` holds `count` valid pointers.
             let (target, credential) = unsafe { read(*found.add(index)) };
-            if let Some(service) = target.strip_prefix("git:") {
+            if let Some(service) = target.strip_prefix("git:")
+                && let Ok(credential) = credential
+            {
                 entries.push((service.to_string(), credential));
             }
         }
@@ -798,6 +810,19 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_secret_that_is_not_text_is_an_error_that_does_not_show_it() {
+        assert_eq!(secret_text("p\u{e4}ss".as_bytes()), Ok("p\u{e4}ss".to_string()));
+        let error = secret_text(b"hidden-\xe4").unwrap_err();
+        assert!(!error.contains("hidden") && !error.contains(char::REPLACEMENT_CHARACTER), "{error}");
+        #[cfg(windows)]
+        {
+            assert_eq!(system::decode_secret(b"a\0b\0"), Ok("ab".to_string()));
+            assert_eq!(system::decode_secret(b"a\0\x00\xd8"), Err(SECRET_NOT_TEXT.to_string()));
+            assert_eq!(system::decode_secret(b"hidden-\xe4"), Err(SECRET_NOT_TEXT.to_string()));
+        }
+    }
 
     /// A store in memory: no test touches a real one.
     #[derive(Debug, Default)]

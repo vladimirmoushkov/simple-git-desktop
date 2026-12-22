@@ -279,15 +279,6 @@ pub(crate) fn missing_commits(
     Ok((missing, true))
 }
 
-impl crate::native::Within for IdSet {
-    fn has(&self, id: &Oid) -> bool {
-        self.contains(id)
-    }
-    fn size(&self) -> usize {
-        self.len()
-    }
-}
-
 /// Every commit reachable from `tip`, in Git's order.
 fn range_all(repo: &Repository, tip: Oid) -> Option<Vec<Oid>> {
     let mut walk = repo.revwalk().ok()?;
@@ -335,7 +326,7 @@ pub(crate) fn remote_url(git: &Git, location: &RepositoryLocation, name: &str) -
 }
 
 /// `git remote get-url --push --all -- <remote>`: the push URLs, `url.<base>.insteadOf` and `pushInsteadOf` applied as
-/// Git applies them (`network_native::remote_addresses`, which the engine's push follows too). A rule or an address
+/// Git applies them (`network_native::push_addresses`, which the engine's push follows too). A rule or an address
 /// without a value, or one that is not text, stops Git or cannot be followed: it is a decline, never a guess.
 pub(crate) fn push_urls(git: &Git, directory: &Path, remote: &str) -> Result<Vec<String>, Decline> {
     let (_, repo) = config_handle(git, directory)?;
@@ -359,7 +350,7 @@ pub(crate) fn push_urls(git: &Git, directory: &Path, remote: &str) -> Result<Vec
             std::str::from_utf8(entry.value_bytes()).or_decline("a remote's URL is not text")?;
         }
     }
-    Ok(crate::network_native::remote_addresses(&config, remote, true))
+    crate::network_native::push_addresses(&config, remote).map_err(|error| Decline::new(error.to_string()))
 }
 
 /// The values of `branch.<name>.merge` in the order Git reads them: the system and global files before the local one,

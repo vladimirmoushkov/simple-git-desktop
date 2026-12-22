@@ -124,7 +124,7 @@ impl Fold {
 }
 
 /// Which blob Git would store for the bytes read from a path (see [`IndexTxn::smudge_racy`]).
-pub type BlobIdOf<'a> = dyn FnMut(&Repository, &Index, &str, Vec<u8>, &IndexEntry) -> Option<git2::Oid> + 'a;
+pub type BlobIdOf<'a> = dyn FnMut(&Repository, &Index, &[u8], Vec<u8>, &IndexEntry) -> Option<git2::Oid> + 'a;
 
 pub struct IndexTxn {
     /// A repository handle of its own, whose index is the locked copy.
@@ -643,13 +643,16 @@ impl IndexTxn {
         warm_up(&workdir, &candidates);
         let mut smudge: Vec<IndexEntry> = Vec::new();
         for entry in candidates {
-            let name = String::from_utf8_lossy(&entry.path).into_owned();
+            // (where no file can have the name, its content cannot be compared)
+            let Some(name) = crate::paths::from_bytes(&entry.path) else { continue };
             // `ce_match_stat_basic` first: a file whose size or time is no longer the entry's is a change Git (and
             // every later status) sees at once, so its content is not read; the entry keeps its stat data. The file
             // is opened once for both, as Git opens it once.
             let same = match read_racy_file(&workdir.join(&name), &entry, counts) {
                 RacyRead::StatDiffers | RacyRead::Gone => continue,
-                RacyRead::Bytes(bytes) => blob_id(&self.repo, &self.index, &name, bytes, &entry) == Some(entry.id),
+                RacyRead::Bytes(bytes) => {
+                    blob_id(&self.repo, &self.index, &entry.path, bytes, &entry) == Some(entry.id)
+                }
                 RacyRead::Unreadable => false,
             };
             if !same {
@@ -701,8 +704,8 @@ impl IndexTxn {
         let Some(workdir) = self.repo.workdir().map(Path::to_path_buf) else { return Ok(()) };
         let mut changed = Vec::new();
         for (path, id, before) in std::mem::take(&mut self.young) {
-            let path = String::from_utf8_lossy(&path).into_owned();
-            let Some(mut now) = self.index.get_path(Path::new(&path), 0) else { continue };
+            let Some(path) = crate::paths::from_bytes(&path) else { continue };
+            let Some(mut now) = self.index.get_path(&path, 0) else { continue };
             // (the move may have given the path another entry)
             let same_entry = now.id == id && now.file_size == before.size && now.mtime.seconds() == before.mtime.0;
             if same_entry
@@ -807,7 +810,8 @@ fn warm_up(workdir: &Path, entries: &[IndexEntry]) {
             scope.spawn(|| {
                 let mut buffer = vec![0u8; 64 * 1024];
                 while let Some(entry) = entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let path = workdir.join(String::from_utf8_lossy(&entry.path).as_ref());
+                    let Some(name) = crate::paths::from_bytes(&entry.path) else { continue };
+                    let path = workdir.join(name);
                     if let Some((Some(mut file), meta)) = open_itself(&path)
                         && meta.is_file()
                         && meta.len() <= WARM_LIMIT

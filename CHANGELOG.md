@@ -9,6 +9,7 @@
 - History's "History of" branch list, and long lists in dialogs such as New worktree's "Start from", open with a filter field once they have more than 8 entries: type part of a name (several words narrow it), then Enter. Names whose word starts with the text come first, so `cleanup` finds `docs/cleanup`.
 - With the built-in engine, Repository settings has "Refresh from file changes" in place of Speed up Git: on by default, turned off per repository, and disabled on network drives. When Git's own file monitor or untracked-files cache is still on in a repository (as an earlier version's Speed up Git left it), a line says so, and its Turn off removes them from the repository's configuration as `git config --unset` does.
 
+
 ### Changed
 
 - With the built-in engine on Windows, a refresh reads again only the files the watcher saw change since the last read, and gives the same answer as a full read. The first read after opening, a read while the watches are starting, a changed index (a commit or a stage from a terminal) and checkouts on network drives are read in full.
@@ -20,10 +21,19 @@
 
 ### Fixed
 
+- The worktree list notices that the folder of a linked worktree is gone when its path is not UTF-8.
+- Taking a side of a conflicted file works while another conflicted file has a name that is not UTF-8.
+- Concluding a cherry-pick whose state file cannot be read stops by the file's name. The commit was made with you as its author.
+- A commit message with letters that are not UTF-8, kept by Git or left by a hook, is recorded as Git records it (the letters taken for Latin-1), and a picked commit in ISO-8859-1 or windows-1252 is converted. Such letters became replacement characters.
+- Aborting a cherry-pick whose `sequencer/abort-safety` cannot be read stops with Git's message and keeps the sequence. It ended the sequence and left the branch where it was.
+- A merge, cherry-pick or stash apply sees a merge attribute (`merge`, `-merge`, `conflict-marker-size`) in the user's and the system's attributes file, and in a file with letters that are not UTF-8, and is refused by name. It was merged as if the attribute were not there.
 - A conflict in a file whose name is not UTF-8 leaves the index as Git leaves it.
 - A commit or stash with an author or committer name that is not UTF-8 text (`author.name`, `GIT_AUTHOR_NAME` and the like) is refused by the setting's name. Another name was recorded instead.
 - Deleting, renaming, switching to or fetching into a branch that a rebase (`--update-refs` included) or a bisect is working on, in any worktree, is refused exactly where Git refuses it.
 - Hooks run from a `core.hooksPath` with letters that are not UTF-8, and a path the built-in engine cannot follow (`~another-user/hooks`) stops the action by the setting's name. The hooks were passed over without a word.
+- A submodule whose path, name or address is not UTF-8 text was cloned into another folder (or from another address) by the built-in engine, which put a replacement character in it. It is refused by name now, before anything is made; the other submodules of the repository work as with Git, and so does the update after a pull as long as that submodule is not in use. The same holds for a submodule's settings in the repository's configuration: an address there that is not UTF-8 counted as not set, was replaced by the one of `.gitmodules`, and that one was contacted. One that belongs to a submodule with `update = none` stays as it is when the submodule is initialized, as with Git.
+- Adding a submodule with the built-in engine: when it failed and was taken back, the repository's configuration lost every character that is not UTF-8 (a Latin-1 `user.name`, for example). The file is left byte for byte as it was.
+- Stashing with untracked files with the built-in engine deleted the empty folder of a submodule that is not checked out, which then showed as deleted; the folder stays now, as with Git. And a stash can be made while a submodule has new commits or changed files: those stay in the submodule, and only a submodule's commit that is staged goes into the stash. A submodule that was added or removed, or whose folder is gone, still stops the stash by name with nothing changed.
 - A stash can be applied and popped with the built-in engine in a repository that has submodules, as Git does it: the submodule's folder is never touched, and a commit the stash has staged for it is staged again. Every such stash was refused, the one of "Stash and cherry-pick" too.
 - Merge, cherry-pick and stash apply with the built-in engine compare the contents of a file as Git does: with the histogram diff, or the one `diff.algorithm` names. Near repeated lines a conflict was laid out differently, was missing or was there without need, and a merge without a conflict could have another text than Git's.
 - A cherry-pick, its Skip and its Abort name the files they could not remove or write and left as they are, in the notice where a merge and a switch do. Only a merge and a switch did.
@@ -31,6 +41,7 @@
 - The conflict markers of an empty file keep their labels (`<<<<<<< HEAD`) with the built-in engine.
 - Merge, cherry-pick and stash apply with the built-in engine are refused by name, with nothing changed, when a file has to be merged by a merge driver of your own (`merge.<name>.driver`, named by `merge.default` or an uncommitted `.gitattributes`). They merged the file as text without saying so. A `merge.default` without a value no longer ends the app.
 - Merge, cherry-pick and stash apply with the built-in engine: when one side moved many files at once and the other side changed one of them, the merge is refused by name. A conflict was laid out at the file's old name, where Git uses the new one.
+- After a commit in a linked worktree with the built-in engine, "Committed 1a2b3c4d · …" names the new commit. It named the commit the main folder is on.
 - A merge with the built-in engine that has to leave a file as it is (a file it may not delete, for example) names it in the notice, as a switch and a pull do.
 - Merge and stash apply with the built-in engine: files with converted line ends (CRLF) no longer show as modified after a merge or a stash that takes their line-end rule away.
 - A diff in a repository with a sparse index (`git sparse-checkout init --sparse-index`) is shown instead of stopping with "cannot be read yet".
@@ -45,12 +56,17 @@
 - Security: with the built-in engine, a proxy that is set and cannot be used is refused by the name of its setting, and nothing is sent. Before, a `remote.<name>.proxy` that could not be read was left out and, on Windows, so was a proxy of a kind Windows does not know (SOCKS, for example): the server was then contacted directly. The proxy is now chosen as Git chooses it: `http.<url>.proxy` with wildcards and the closest address first, `all_proxy`, `no_proxy` also for the settings, and port 1080 when none is given. SOCKS proxies, which Git can use, and the proxy program of `core.gitProxy` are refused.
 - Security: on macOS and Linux, the built-in engine contacted the server directly for an `http://` address behind a proxy, and sent it the proxy's sign-in. The request goes to the proxy now, and the sign-in to the proxy only. A proxy that asks for a sign-in, or shows a certificate the system does not trust, is named in the message.
 - Security: with the built-in engine, a setting or variable that forbids an address or names an SSH program, a client certificate or a certificate file, and whose value is not UTF-8 text, is refused by name. It counted as not set, and the connection was made. A word Git does not know (`protocol.allow=nevr`, `http.sslVerify=maybe`) is an error too, as in Git.
+- Security: with the built-in engine, a push or a fetch no longer goes to another repository than Git's when an address, a push address, a `url.<base>.insteadOf` or `pushInsteadOf` rule or the remote a branch follows is not UTF-8 text. Such a setting counted as not set, and what was left was used. It is refused by name now, and only when it matters to the operation.
 - Security: on Windows, the built-in engine no longer uses the machine's WinHTTP proxy (`netsh winhttp set proxy`) when Git has no proxy set. Git does not use that proxy, and it would have seen the sign-in of an `http://` address.
+- Security: with the built-in engine, a saved password or token that is not UTF-8 text is not sent (it was sent with other characters), and an `IdentityFile`, host, user or other name in an SSH configuration that is not UTF-8 text is refused by its name.
+- The built-in engine takes the `http.<url>.*` settings for an address as Git does: the closest one counts wherever it is in the file, `*` stands for a part of the host, and an empty `http.extraHeader` drops the headers before it.
+- A push with the built-in engine into a local repository that sets `core.hooksPath` is refused only when that folder has a hook a push runs. Any such setting stopped it.
 - On macOS and Linux, the built-in engine goes on when a server or a proxy closes a connection it had kept open: what only asks is sent again on a new connection, as Git does. What is pushed is never sent twice.
 - On macOS and Linux, a server that stops answering over https is reported as a timeout by the built-in engine, as over http.
 - On macOS and Linux, the built-in engine uses the user name and password (or token) with a server that offers a Windows or Kerberos sign-in beside it; before, it could not use such a server. A server or proxy that offers nothing else is refused by name, as that sign-in works on Windows only.
 - With the built-in engine, an address, a redirect or a server's message that held `401` or `authentication` no longer asks for a sign-in: the real reason is shown.
 - Test connection says that a remote of the other object format (SHA-256 and SHA-1) can't be used, in the words of Git's fetch.
+- Clone, Fetch and Pull say in one sentence that the remote repository uses SHA-256 object names, with the built-in engine. A clone from such a folder is refused before anything is made.
 - On Windows, a file changed in the moment the app starts to follow a repository's files is no longer missed by the next refresh, and a repository whose folder can no longer be followed is read again each time you return to the window.
 - On Windows, a read-only file that a switch could not replace or remove keeps its read-only attribute (it was left writable).
 - Switching to a branch with names that differ only in capitals, on a disk that holds only one of them, leaves the files that Git leaves: the last name in the index's order stays, also between a file, a folder and a link, whatever the number of writers. Each file left out is named.

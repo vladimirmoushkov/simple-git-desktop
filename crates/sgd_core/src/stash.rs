@@ -53,8 +53,12 @@ impl Git {
         }
         self.used("stash", false);
         self.no_command_route("read the stash list", || {
-            "the repository uses a feature that is not followed yet (the reftable format, replaced or grafted commits, or an unusual reflog)"
-                .to_string()
+            match std::fs::read(location.common_directory.join("packed-refs")) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    format!("packed-refs cannot be read ({error})")
+                }
+                _ => "the repository uses a feature that is not followed yet (the reftable format, replaced or grafted commits, or an unusual reflog)".to_string(),
+            }
         })?;
         let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", STASH_FORMAT])?;
         result.ensure_success(&[])?;
@@ -70,8 +74,13 @@ impl Git {
         let common = &location.common_directory;
         let log = common.join("logs").join("refs").join("stash");
         let packed = common.join("packed-refs");
-        let packed_has =
-            |matches: fn(&str) -> bool| std::fs::read_to_string(&packed).is_ok_and(|text| text.lines().any(matches));
+        let packed_text = match std::fs::read(&packed) {
+            // (a branch name in it need not be UTF-8)
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return None,
+        };
+        let packed_has = |matches: fn(&str) -> bool| packed_text.lines().any(matches);
         let replace = common.join("refs").join("replace");
         if self.standard_attribute_files().is_none()
             || crate::ref_store::has_tables(common)

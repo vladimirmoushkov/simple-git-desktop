@@ -16,6 +16,7 @@ use std::rc::Rc;
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{
     Cancel, CherryPickOptions, CherryPickResult, CherryPickStop, ConflictSide, GitError, Progress, StashPushResult,
+    WriteKind,
 };
 
 use super::{
@@ -617,7 +618,7 @@ impl CherryPickActions {
             ));
         }
         {
-            let when = banner.clone();
+            let (when, reason) = (banner.clone(), banner.clone());
             handlers.push((
                 ids::SKIP,
                 CommandHandler::new({
@@ -626,28 +627,34 @@ impl CherryPickActions {
                         actions.update(cx, |this, cx| this.step(true, cx).detach()).ok();
                     }
                 })
-                .when(move |cx| when.read(cx).is_visible())
-                .disabled_reason(|_| Some("No cherry-pick is in progress".into())),
+                .when(move |cx| when.read(cx).end_blocked(WriteKind::SkipCherryPick).is_none())
+                .disabled_reason(move |cx| reason.read(cx).end_blocked(WriteKind::SkipCherryPick)),
             ));
         }
         {
-            let when = banner.clone();
+            let (when, reason) = (banner.clone(), banner.clone());
             handlers.push((
                 ids::ABORT,
                 task(&actions, Self::abort)
-                    .when(move |cx| when.read(cx).is_visible())
-                    .disabled_reason(|_| Some("No cherry-pick is in progress".into())),
+                    .when(move |cx| when.read(cx).end_blocked(WriteKind::AbortCherryPick).is_none())
+                    .disabled_reason(move |cx| reason.read(cx).end_blocked(WriteKind::AbortCherryPick)),
             ));
         }
 
         // Conflict tools: they act on the one selected conflicted file; during a cherry-pick they name the two sides.
-        let selected_conflict = {
+        let conflict_blocked = {
             let (workspace, changes) = (workspace.clone(), changes.clone());
-            Rc::new(move |cx: &App| workspace.read(cx).has_session() && changes.read(cx).selected_is_conflict())
+            Rc::new(move |write: WriteKind, cx: &App| {
+                let workspace = workspace.read(cx);
+                if workspace.has_session() && changes.read(cx).selected_is_conflict() {
+                    workspace.write_blocked(write)
+                } else {
+                    Some("Select a file with a conflict".to_string())
+                }
+            })
         };
-        let no_conflict = || Some("Select a file with a conflict".to_string());
         for (id, side) in [(ids::USE_OURS, ConflictSide::Ours), (ids::USE_THEIRS, ConflictSide::Theirs)] {
-            let when = selected_conflict.clone();
+            let (when, reason) = (conflict_blocked.clone(), conflict_blocked.clone());
             handlers.push((
                 id,
                 CommandHandler::new({
@@ -656,20 +663,20 @@ impl CherryPickActions {
                         actions.update(cx, |this, cx| this.take_side(side, cx).detach()).ok();
                     }
                 })
-                .when(move |cx| when(cx))
-                .disabled_reason(move |_| no_conflict()),
+                .when(move |cx| when(WriteKind::TakeConflictSide, cx).is_none())
+                .disabled_reason(move |cx| reason(WriteKind::TakeConflictSide, cx)),
             ));
         }
         {
-            let when = selected_conflict.clone();
+            let (when, reason) = (conflict_blocked.clone(), conflict_blocked.clone());
             let registry = commands.clone();
             handlers.push((
                 ids::MARK_RESOLVED,
                 CommandHandler::new(move |window, cx| {
                     CommandRegistry::execute(&registry, changes_commands::STAGE_FILE, window, cx);
                 })
-                .when(move |cx| when(cx))
-                .disabled_reason(move |_| no_conflict()),
+                .when(move |cx| when(WriteKind::Stage, cx).is_none())
+                .disabled_reason(move |cx| reason(WriteKind::Stage, cx)),
             ));
         }
         self.commands.update(cx, |commands, cx| {

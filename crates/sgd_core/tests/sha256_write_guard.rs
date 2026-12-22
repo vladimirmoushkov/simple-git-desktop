@@ -430,6 +430,10 @@ fn reads() -> Vec<Row> {
             let _ = git.paths_ignored(&on.repo, &["new file ü.txt"]);
             Ok(())
         }),
+        row("write_blocked", |git, on| {
+            let _ = git.write_blocked(&on.repo, sgd_core::WriteKind::Stage);
+            Ok(())
+        }),
         row("list_remotes", |git, on| done(git.list_remotes(&on.repo))),
         row("get_remote_page", |git, on| done(git.get_remote_page(&on.repo, Some("main")))),
         row("get_remote_page_for", |git, on| done(git.get_remote_page_for(&on.repo, "origin"))),
@@ -681,6 +685,7 @@ fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one
 #[test]
 fn no_read_changes_a_repository() {
     let mut wrong = Vec::new();
+    let mut errors = Vec::new();
     for kind in [Kind::FilesSha256, Kind::FilesSha1] {
         let mut failed = Vec::new();
         for with_submodule in [false, true] {
@@ -704,8 +709,20 @@ fn no_read_changes_a_repository() {
             }
         }
         println!("{kind:?}: {} reads gave an error:\n{}", failed.len(), failed.join("\n"));
+        errors.push(failed.iter().map(|text| text.split(':').next().unwrap().to_string()).collect::<Vec<_>>());
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // what was not read was not tried either: only what the engine has for no repository may fail
+    let opens = [
+        "open",
+        "get_remote",
+        "count_changes_inside",
+        "has_changes_inside",
+        "compare_submodule_commits",
+        "count_submodule_distance",
+    ];
+    errors[0].retain(|name| !opens.contains(&name.as_str())); // `Git::open` refuses SHA-256 for now
+    assert_eq!(errors[0], errors[1], "reads that fail with SHA-256 (left) and with SHA-1 (right)");
 }
 
 /// Another repository can be put into the folder after it was opened: the format is read again under the lock.
@@ -742,4 +759,16 @@ fn a_sha256_repository_is_not_added_as_a_submodule() {
     assert_eq!(config, std::fs::read(scene.repo.common_directory.join("config")).unwrap());
     assert!(!scene.fixture.repo.join("library").exists() && !scene.fixture.repo.join(".gitmodules").exists());
     assert!(!scene.repo.common_directory.join("modules").join("library").exists());
+}
+
+/// What the app disables is what the guard refuses, by the same list.
+#[test]
+fn a_blocked_write_is_one_the_guard_refuses() {
+    for (kind, blocked) in [(Kind::FilesSha1, None), (Kind::FilesSha256, Some(sgd_core::READ_ONLY))] {
+        let scene = Scene::new(kind, "blocked");
+        let git = common::native([]);
+        let stage = || git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]);
+        assert_eq!(stage().is_err(), blocked.is_some());
+        assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::Stage), blocked);
+    }
 }

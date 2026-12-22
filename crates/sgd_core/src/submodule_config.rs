@@ -16,12 +16,18 @@ use std::path::Path;
 /// One `[submodule "<name>"]` section of `.gitmodules`, as far as the engine reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Entry {
+    /// As shown: exact unless `not_text` says that the name is not UTF-8.
     pub name: String,
-    pub path: Option<String>,
+    raw_name: Vec<u8>,
+    /// The bytes of the file, which are the ones the index has for the path.
+    pub path: Option<Vec<u8>>,
     pub url: Option<String>,
     /// The `update` value as written (`checkout`, `rebase`, `merge`, `none`).
     pub update: Option<String>,
     pub branch: Option<String>,
+    /// The first of name, path, address and branch that is not UTF-8. The text above has other characters there, so
+    /// nothing may be made or written from it.
+    pub not_text: Option<&'static str>,
 }
 
 /// The sections of a `.gitmodules` file, with the warnings Git printed while reading them.
@@ -203,8 +209,12 @@ impl Modules {
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };
-            let Ok(key) = entry.name() else { continue };
+            let key = String::from_utf8_lossy(entry.name_bytes()).into_owned();
+            let key = key.as_str();
             let Some((name, variable)) = split_key(key) else { continue };
+            // (the variable is ASCII, so the raw name is what is between it and `submodule.`)
+            let raw_key = entry.name_bytes();
+            let raw_name = &raw_key["submodule.".len()..raw_key.len() - variable.len() - 1];
             if !check_submodule_name(name) {
                 let warning = format!("warning: ignoring suspicious submodule name: {name}");
                 if !modules.warnings.contains(&warning) {
@@ -212,11 +222,14 @@ impl Modules {
                 }
                 continue;
             }
-            let value = entry.has_value().then(|| String::from_utf8_lossy(entry.value_bytes()).into_owned());
-            let position = match modules.entries.iter().position(|e| e.name == name) {
+            let raw_value = entry.has_value().then(|| entry.value_bytes().to_vec());
+            let value = raw_value.as_deref().map(|value| String::from_utf8_lossy(value).into_owned());
+            let position = match modules.entries.iter().position(|e| e.raw_name == raw_name) {
                 Some(position) => position,
                 None => {
-                    modules.entries.push(Entry { name: name.to_string(), ..Entry::default() });
+                    let not_text = std::str::from_utf8(raw_name).is_err().then_some("name");
+                    let raw_name = raw_name.to_vec();
+                    modules.entries.push(Entry { name: name.to_string(), raw_name, not_text, ..Entry::default() });
                     modules.entries.len() - 1
                 }
             };
@@ -226,12 +239,17 @@ impl Modules {
                     "warning: ignoring '{key}' which may be interpreted as a command-line option: {value}"
                 ));
             };
+            if let Some(kind) = ["path", "url", "branch"].into_iter().find(|kind| *kind == variable)
+                && raw_value.as_deref().is_some_and(|value| std::str::from_utf8(value).is_err())
+            {
+                target.not_text.get_or_insert(if kind == "url" { "address" } else { kind });
+            }
             match variable {
                 "path" => match value {
                     Some(value) if looks_like_command_line_option(&value) => {
                         ignore_option(&value, &mut modules.warnings)
                     }
-                    Some(value) if target.path.is_none() => target.path = Some(value),
+                    Some(_) if target.path.is_none() => target.path = raw_value,
                     _ => {}
                 },
                 "url" => match value {
@@ -277,7 +295,7 @@ impl Modules {
     }
 
     /// The section that declares `path` (Git's `submodule_from_path`).
-    pub(crate) fn by_path(&self, path: &str) -> Option<&Entry> {
+    pub(crate) fn by_path(&self, path: &[u8]) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.path.as_deref() == Some(path))
     }
 

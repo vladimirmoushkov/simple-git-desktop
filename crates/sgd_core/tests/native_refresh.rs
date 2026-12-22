@@ -255,7 +255,8 @@ fn a_switch_refreshes_the_index_as_git_does() {
 }
 
 /// The same size and the time put back: the change time tells, and where the settings leave it out and the index is newer,
-/// Git takes the file for clean before the switch and after it, and so does this engine.
+/// Git takes the file for clean before the switch and after it, and so does this engine. (Windows has no such time: the one
+/// an index holds there is the file's creation. An edit with its time put back is seen only where the content is read.)
 #[test]
 fn an_edited_file_never_becomes_clean_in_a_switch() {
     for (setting, racy, commands) in SETTINGS {
@@ -272,13 +273,18 @@ fn an_edited_file_never_becomes_clean_in_a_switch() {
             index_time(d, racy);
         });
         assert!(switch(&what, &pair, "other"), "{what}: Git switches");
-        for d in [&pair.git, &pair.native] {
+        let [by_git, ours] = [&pair.git, &pair.native].map(|d| {
             let index = std::fs::File::options().write(true).open(git_dir(d).join("index")).unwrap();
             index.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
-            let after = git_ok(d, &["status", "--porcelain", "--", "edited-restored.txt"]);
-            let blind = setting.starts_with("core.trustctime") || setting == "core.checkstat=minimal";
-            assert_eq!(after.is_empty(), blind, "{what}: {after:?}");
-        }
+            git_ok(d, &["status", "--porcelain", "--", "edited-restored.txt"])
+        });
+        assert_eq!(ours, by_git, "{what} (right: after Git's switch)");
+        let blind = if cfg!(windows) {
+            !racy && setting != "no stat data in the index"
+        } else {
+            setting.starts_with("core.trustctime") || setting == "core.checkstat=minimal"
+        };
+        assert_eq!(by_git.is_empty(), blind, "{what}: {by_git:?}");
     }
 }
 
@@ -533,7 +539,8 @@ fn a_file_edited_after_the_refresh_is_not_hidden() {
     let workdir = many_files(&sb, 3);
     let git = native();
     let file = workdir.join("d1/1.txt");
-    let soon = SystemTime::now() + Duration::from_secs(3);
+    let seconds = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() + 3;
+    let soon = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(100);
     set_time(&file, soon);
     let mut txn = IndexTxn::begin(&workdir, "test").unwrap();
     let done = refresh_index(&mut txn, &git, "test", []).unwrap();
@@ -542,7 +549,8 @@ fn a_file_edited_after_the_refresh_is_not_hidden() {
     // (some file systems count time in steps of a few milliseconds)
     std::thread::sleep(Duration::from_millis(50));
     std::fs::write(&file, "file 7\n").unwrap();
-    set_time(&file, soon);
+    // the same time again, which only the change time tells; Windows has none, so there it is later in the same second
+    set_time(&file, if cfg!(windows) { soon + Duration::from_millis(50) } else { soon });
     assert!(txn.commit_if_changed().unwrap());
     let index = git2::Repository::open(&workdir).unwrap().index().unwrap();
     assert_eq!(index.get_path(Path::new("d1/1.txt"), 0).unwrap().file_size, 0, "a later status reads the file");

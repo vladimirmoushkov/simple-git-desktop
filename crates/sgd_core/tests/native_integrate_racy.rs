@@ -113,7 +113,9 @@ fn act_both(what: &str, action: Action, pair: &Pair, wrong: &mut Vec<String>) {
 }
 
 /// Both copies on `main` with CRLF files and a stash of a new staged file, an edit and, when `drops`, no rule.
-fn stashed(sb: &Sandbox, racy: bool, drops: bool) -> Pair {
+/// `young`: the new file counts as changed since it was staged. With the rule gone `git stash push` then stores its
+/// CRLF, else the staged LF; with the real time it is one or the other by the tick of the clock, in each copy by itself.
+fn stashed(sb: &Sandbox, racy: bool, drops: bool, young: bool) -> Pair {
     let pair = Pair::empty(sb);
     pair.both(|d| {
         git_ok(d, &["config", "core.autocrlf", "false"]);
@@ -124,6 +126,10 @@ fn stashed(sb: &Sandbox, racy: bool, drops: bool) -> Pair {
         as_git_writes_them(d, false);
         write(d, "a.txt", "a changed\r\n");
         write(d, "side.txt", "side\r\n");
+        let (now, minute) = (SystemTime::now(), Duration::from_secs(60));
+        let side = std::fs::File::options().write(true).open(d.join("side.txt")).unwrap();
+        side.set_modified(if young { now + minute } else { now - minute }).unwrap();
+        drop(side);
         git_ok(d, &["add", "side.txt"]);
         if drops {
             // (staged from the blob, or the files that keep CRLF would be in the stash too)
@@ -136,6 +142,8 @@ fn stashed(sb: &Sandbox, racy: bool, drops: bool) -> Pair {
         git_dated_ok(d, T0 + 60, &["stash", "push", "-q"]);
         let held = git_ok(d, &["diff", "--name-only", "stash@{0}^1", "stash@{0}"]);
         assert!(!held.contains("keep.txt") && held.contains("side.txt"), "fixture: {held}");
+        let stored = git_ok(d, &["cat-file", "-s", "stash@{0}:side.txt"]);
+        assert_eq!(stored.trim(), if drops && young { "6" } else { "5" }, "fixture: side.txt in the stash");
         as_git_writes_them(d, racy);
     });
     std::thread::sleep(Duration::from_millis(2100));
@@ -188,10 +196,18 @@ fn a_cherry_pick_leaves_converted_files_as_git_does() {
 #[test]
 fn a_stash_apply_leaves_converted_files_clean_as_git_does() {
     let mut wrong = Vec::new();
-    for (racy, drops) in [(true, true), (false, true), (true, false), (false, false)] {
+    let cases = [
+        (true, true, false),
+        (true, true, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (false, false, false),
+    ];
+    for (racy, drops, young) in cases {
         let sb = Sandbox::new("stash_eol");
-        let pair = stashed(&sb, racy, drops);
-        act_both(&format!("racy {racy}, rule dropped {drops}"), Action::Stash, &pair, &mut wrong);
+        let pair = stashed(&sb, racy, drops, young);
+        act_both(&format!("racy {racy}, rule dropped {drops}, young {young}"), Action::Stash, &pair, &mut wrong);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

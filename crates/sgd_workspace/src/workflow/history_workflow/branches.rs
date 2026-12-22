@@ -13,10 +13,11 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{AppContext as _, Context, Task};
-use sgd_core::{BranchTip, Cancel, MissingCommits};
+use sgd_core::{BranchTip, Cancel, MissingCommits, WriteKind};
 
 use super::{HistoryEvent, HistoryWorkflow};
 use crate::dialogs::cancel_off_ui;
+use crate::workflow::history_rules::offered;
 use crate::workflow::{CherryPickPlan, CherryPickRules, CommitItem, Eligibility, WorkspaceSession};
 
 /// One entry of History's branch selector ("History of main"): a local or remote-tracking branch and its tip, or the
@@ -393,6 +394,8 @@ impl HistoryWorkflow {
             source.as_deref(),
             self.known_missing(session),
         );
+        let eligibility = offered(eligibility, session.write_blocked(WriteKind::CherryPick));
+        let plan = plan.filter(|_| eligibility.allowed);
         self.set_cherry_pick(eligibility, plan, cx);
     }
 

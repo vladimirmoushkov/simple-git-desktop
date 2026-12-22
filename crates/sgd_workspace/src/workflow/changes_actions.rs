@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Change, Git, Identity, Progress, RepositoryLocation, UndoCommitResult};
+use sgd_core::{Cancel, Change, Git, Identity, Progress, RepositoryLocation, UndoCommitResult, WriteKind};
 
 use super::line_staging::WriteSelection;
 use super::{
@@ -234,7 +234,7 @@ impl ChangesActions {
                 item.change.is_some()
                     && item.staged == (from == ChangeSection::Staged)
                     && !(from == ChangeSection::Staged && item.is_conflict())
-                    && (from == ChangeSection::Staged || item.can_stage())
+                    && item.can_stage()
             })
             .filter_map(|item| item.change.clone())
             .filter(|change| seen.insert(change.path.clone()))
@@ -248,7 +248,7 @@ impl ChangesActions {
             Some(empty.to_string())
         } else if items.iter().any(|item| !item.staged && item.can_stage()) {
             None
-        } else if items.len() == 1 {
+        } else if items.len() == 1 || items[0].write_blocked.is_some() {
             Some(items[0].stage_blocked_reason())
         } else {
             Some(
@@ -267,7 +267,12 @@ impl ChangesActions {
 
     /// The row's own Stage button is disabled for this row (a submodule with only inner changes): the reason.
     pub fn file_stage_reason(item: &FileItem) -> Option<String> {
-        (!item.staged && !item.can_stage()).then(|| item.stage_blocked_reason())
+        (!item.can_stage()).then(|| item.stage_blocked_reason())
+    }
+
+    /// Why `items` can't be staged or unstaged in this repository, or `None`.
+    fn rows_blocked(items: &[Arc<FileItem>]) -> Option<String> {
+        items.iter().find_map(|item| item.write_blocked).map(str::to_string)
     }
 
     fn move_files(&mut self, from: ChangeSection, items: &[Arc<FileItem>], cx: &mut Context<Self>) -> Task<bool> {
@@ -605,6 +610,7 @@ impl ChangesActions {
         // The row's own buttons act on the selection's primary file (see the module's deviations).
         {
             let (run, actions) = (changes.clone(), actions.clone());
+            let (when, reason) = (self.workspace.clone(), self.workspace.clone());
             handlers.push((
                 changes_commands::STAGE_FILE,
                 CommandHandler::new(move |_, cx| {
@@ -613,11 +619,13 @@ impl ChangesActions {
                         actions.update(cx, |actions, cx| actions.stage(&[item], cx).detach()).ok();
                     }
                 })
-                .when(|_| true),
+                .when(move |cx| when.read(cx).write_blocked(WriteKind::Stage).is_none())
+                .disabled_reason(move |cx| reason.read(cx).write_blocked(WriteKind::Stage)),
             ));
         }
         {
             let (run, actions) = (changes.clone(), actions.clone());
+            let (when, reason) = (self.workspace.clone(), self.workspace.clone());
             handlers.push((
                 changes_commands::UNSTAGE_FILE,
                 CommandHandler::new(move |_, cx| {
@@ -626,7 +634,8 @@ impl ChangesActions {
                         actions.update(cx, |actions, cx| actions.unstage(&[item], cx).detach()).ok();
                     }
                 })
-                .when(|_| true),
+                .when(move |cx| when.read(cx).write_blocked(WriteKind::Unstage).is_none())
+                .disabled_reason(move |cx| reason.read(cx).write_blocked(WriteKind::Unstage)),
             ));
         }
         {
@@ -656,7 +665,7 @@ impl ChangesActions {
         }
         {
             let (run, actions) = (changes.clone(), actions.clone());
-            let when = changes.clone();
+            let (when, reason) = (changes.clone(), changes.clone());
             handlers.push((
                 changes_commands::UNSTAGE_SELECTED,
                 CommandHandler::new(move |_, cx| {
@@ -665,9 +674,14 @@ impl ChangesActions {
                 })
                 .when(move |cx| {
                     let selection = when.read(cx).selection();
-                    selection.section() == ChangeSection::Staged && !selection.is_empty()
+                    selection.section() == ChangeSection::Staged
+                        && !selection.is_empty()
+                        && Self::rows_blocked(selection.items()).is_none()
                 })
-                .disabled_reason(|_| Some("Select staged files".to_string())),
+                .disabled_reason(move |cx| {
+                    let selection = reason.read(cx).selection();
+                    Self::rows_blocked(selection.items()).or_else(|| Some("Select staged files".to_string()))
+                }),
             ));
         }
         {
@@ -685,15 +699,20 @@ impl ChangesActions {
         }
         {
             let (run, actions) = (changes.clone(), actions.clone());
-            let when = changes.clone();
+            let (when, reason) = (changes.clone(), changes.clone());
             handlers.push((
                 changes_commands::UNSTAGE_ALL,
                 CommandHandler::new(move |_, cx| {
                     let items = run.read(cx).staged().to_vec();
                     actions.update(cx, |actions, cx| actions.unstage(&items, cx).detach()).ok();
                 })
-                .when(move |cx| when.read(cx).has_staged())
-                .disabled_reason(|_| Some("Nothing staged".to_string())),
+                .when(move |cx| {
+                    let changes = when.read(cx);
+                    changes.has_staged() && Self::rows_blocked(changes.staged()).is_none()
+                })
+                .disabled_reason(move |cx| {
+                    Self::rows_blocked(reason.read(cx).staged()).or_else(|| Some("Nothing staged".to_string()))
+                }),
             ));
         }
 
@@ -786,14 +805,17 @@ impl ChangesActions {
                 })
                 .when(move |cx| when.read(cx).can_undo(cx))
                 .disabled_reason(move |cx| {
-                    Some(
-                        if reason.read(cx).has_pending_commit() {
-                            "Wait for the running Git operation to finish"
-                        } else {
-                            "No local commit to undo"
-                        }
-                        .to_string(),
-                    )
+                    let composer = reason.read(cx);
+                    composer.undo_not_offered(cx).or_else(|| {
+                        Some(
+                            if composer.has_pending_commit() {
+                                "Wait for the running Git operation to finish"
+                            } else {
+                                "No local commit to undo"
+                            }
+                            .to_string(),
+                        )
+                    })
                 }),
             ));
         }

@@ -18,6 +18,7 @@
 use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::model::{RemoteRewrite, RepositoryLocation};
+use crate::native_write::guards::{UseKind, UsesOf, branch_uses, folder_of};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_conn::Link;
 use crate::network_policy::{check_local_push_target, local_path};
@@ -32,7 +33,7 @@ use anyhow::Result;
 use git2::build::{CheckoutBuilder, CloneLocal, RepoBuilder};
 use git2::{AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// What a transfer into a staging folder needs besides the address and the folders (see [`Git::clone_to_stage`]).
 #[derive(Clone, Copy)]
@@ -449,7 +450,8 @@ impl<'a> Engine<'a> {
         // A `reference-transaction` hook sees every reference the fetch writes, as Git runs it (a clone's engine is the
         // person's own new repository, which has none yet: no hook runs for it).
         let mut hooks = (!self.all_tags.get())
-            .then(|| HookSet::locate(self.git, &self.repo))
+            .then(|| HookSet::locate(self.git, &self.repo, "fetch"))
+            .transpose()?
             .filter(|hooks| hooks.is_active("reference-transaction"));
         if let Some(hooks) = hooks.as_mut() {
             hooks.ensure_runnable("fetch", &["reference-transaction"])?;
@@ -785,58 +787,32 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Git refuses to fetch into a branch that is checked out in any worktree of the repository.
+    /// Git refuses to fetch into a branch any worktree of the repository uses: checked out, in a rebase or a bisect.
     fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
-        for (reference, path) in self.checked_out_branches() {
-            if plan.updates.iter().any(|update| update.local == reference) {
-                if self.action.is_some() {
-                    // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
-                    return Err(unsupported_error(
-                        "pull".to_string(),
-                        format!(
-                            "the fetch would update '{reference}', the branch checked out at '{}', which Git's pull allows and \
-                             this engine does not; nothing was changed",
-                            path.display()
-                        ),
-                    ));
-                }
-                return Err(git_error(
-                    format!("fatal: refusing to fetch into branch '{reference}' checked out at '{}'", path.display()),
-                    128,
+        for update in &plan.updates {
+            let Some(branch) = update.local.strip_prefix("refs/heads/") else { continue };
+            let mut uses = branch_uses(&self.repo, branch, true, UsesOf::Branch);
+            if self.action.is_some() {
+                // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
+                uses.retain(|found| found.kind == UseKind::CheckedOut);
+            }
+            let Some(last) = uses.last() else { continue };
+            let (reference, at) = (&update.local, folder_of(Some(last)));
+            if self.action.is_some() {
+                return Err(unsupported_error(
+                    "pull".to_string(),
+                    format!(
+                        "the fetch would update '{reference}', the branch checked out at '{at}', which Git's pull allows and \
+                         this engine does not; nothing was changed"
+                    ),
                 ));
             }
+            return Err(git_error(
+                format!("fatal: refusing to fetch into branch '{reference}' checked out at '{at}'"),
+                128,
+            ));
         }
         Ok(())
-    }
-
-    /// The branches checked out right now, with the worktree each is checked out in: the main worktree's and every linked
-    /// worktree's (a bare repository has none).
-    fn checked_out_branches(&self) -> Vec<(String, PathBuf)> {
-        let mut found = Vec::new();
-        let mut note = |repository: &Repository| {
-            if let (Some(branch), Some(workdir)) = (current_branch(repository), repository.workdir()) {
-                found.push((format!("refs/heads/{branch}"), workdir.to_path_buf()));
-            }
-        };
-        note(&self.repo);
-        if let Ok(main) = Repository::open(self.repo.commondir())
-            && !main.is_bare()
-            && main.workdir() != self.repo.workdir()
-        {
-            note(&main);
-        }
-        let main = Repository::open(self.repo.commondir()).ok();
-        let names = main.as_ref().and_then(|main| main.worktrees().ok());
-        for name in names.iter().flat_map(|names| names.iter().flatten()) {
-            if let Some(main) = &main
-                && let Ok(worktree) = main.find_worktree(name)
-                && let Ok(linked) = Repository::open_from_worktree(&worktree)
-                && linked.workdir() != self.repo.workdir()
-            {
-                note(&linked);
-            }
-        }
-        found
     }
 
     fn local_references(&self) -> Vec<String> {
@@ -932,7 +908,7 @@ impl<'a> Engine<'a> {
             };
             check_local_push_target(&absolute)?;
         }
-        let mut hooks = HookSet::locate(self.git, &self.repo);
+        let mut hooks = HookSet::locate(self.git, &self.repo, "push")?;
         hooks.ensure_runnable("push", &["pre-push"])?;
         let hooks = RefCell::new(hooks);
         self.cancel.check()?;

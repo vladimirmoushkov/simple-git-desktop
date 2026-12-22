@@ -87,24 +87,15 @@ fn subject_of(message: &str) -> String {
 
 /// Git's identity for a stash: each part as for a commit, and where there is none, `git stash` and `git@stash` (Git
 /// does not guess from the account here, and does not stop).
-pub(crate) fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Ident {
-    let (prefix, variable) = match role {
-        Role::Author => ("author", "AUTHOR"),
-        Role::Committer => ("committer", "COMMITTER"),
+pub(crate) fn stash_ident(git: &Git, config: &git2::Config, role: Role) -> Result<Ident> {
+    let pick = |part: &str| {
+        let found = identity::part(git, config, role, part)?;
+        anyhow::Ok(found.map(|v| identity::clean(&v)).filter(|v| !v.is_empty()))
     };
-    let pick = |part: &str| -> Option<String> {
-        git.variable(&format!("GIT_{variable}_{}", part.to_ascii_uppercase()))
-            .filter(|v| !v.is_empty())
-            .or_else(|| config.get_string(&format!("{prefix}.{part}")).ok())
-            .or_else(|| config.get_string(&format!("user.{part}")).ok())
-            .or_else(|| (part == "email").then(|| git.variable("EMAIL")).flatten().filter(|v| !v.is_empty()))
-            .map(|v| identity::clean(&v))
-            .filter(|v| !v.is_empty())
-    };
-    Ident {
-        name: pick("name").unwrap_or_else(|| "git stash".into()),
-        email: pick("email").unwrap_or_else(|| "git@stash".into()),
-    }
+    Ok(Ident {
+        name: pick("name")?.unwrap_or_else(|| "git stash".into()),
+        email: pick("email")?.unwrap_or_else(|| "git@stash".into()),
+    })
 }
 
 /// Whether Git makes HEAD's reflog when there is none: unless `core.logAllRefUpdates` says false/never (a log that
@@ -268,10 +259,10 @@ pub(crate) fn push(
         Some(text) => format!("On {branch}: {text}"),
         None => format!("WIP on {place}"),
     };
-    let author = identity::signature(git, Role::Author, &stash_ident(git, &config, Role::Author))?;
-    let committer = identity::signature(git, Role::Committer, &stash_ident(git, &config, Role::Committer))?;
+    let author = identity::signature(git, Role::Author, &stash_ident(git, &config, Role::Author)?)?;
+    let committer = identity::signature(git, Role::Committer, &stash_ident(git, &config, Role::Committer)?)?;
     drop(config);
-    if HookSet::locate(git, &repo).is_active("reference-transaction") {
+    if HookSet::locate(git, &repo, OP)?.is_active("reference-transaction") {
         return Err(unsupported_error(
             OP,
             "the reference-transaction hook is active, and Git would announce the stash to it; nothing was changed",

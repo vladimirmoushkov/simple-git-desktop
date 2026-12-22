@@ -194,8 +194,8 @@ fn write_orig_head(repo: &Repository, hooks: &mut HookSet, who: &Ident, head: Oi
 /// cannot write to is left as it was: the pull is "up to date" as before.
 pub(crate) fn record_up_to_date(git: &Git, location: &RepositoryLocation, head: Oid, cancel: &Cancel) -> Result<()> {
     let Ok(repo) = native_write::open_for_write(git, location, OP) else { return Ok(()) };
-    let who: Ident = identity::reflog_committer(git, &repo.config()?, None);
-    let mut hooks = HookSet::locate(git, &repo);
+    let who: Ident = identity::reflog_committer(git, &repo.config()?, None)?;
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
     write_orig_head(&repo, &mut hooks, &who, head, cancel)
 }
@@ -251,9 +251,9 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     }
     let who: Ident = {
         let config = repo.config()?;
-        identity::reflog_committer(git, &config, None)
+        identity::reflog_committer(git, &config, None)?
     };
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
 
     // Git writes ORIG_HEAD when it has decided to fast-forward, before it looks at the files: a refusal for local changes,

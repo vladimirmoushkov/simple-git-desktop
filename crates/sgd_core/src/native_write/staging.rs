@@ -187,7 +187,7 @@ fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<
         operation,
         &["core.autocrlf", "core.safecrlf", "core.filemode", "core.symlinks", "core.ignorecase", "core.eol"],
     )?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, operation)?;
     hooks.ensure_runnable(operation, &["post-index-change"])?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
     Ok((workdir, hooks))

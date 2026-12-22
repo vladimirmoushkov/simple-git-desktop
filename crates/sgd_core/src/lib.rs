@@ -345,6 +345,11 @@ impl Git {
             .or_else(|| std::env::var(key).ok())
     }
 
+    /// As [`Git::variable`], with a value that is not UTF-8 text told from one that is not set.
+    pub(crate) fn variable_os(&self, key: &str) -> Option<std::ffi::OsString> {
+        self.variable(key).map(Into::into).or_else(|| std::env::var_os(key))
+    }
+
     /// The variables this instance was given, in order (not the process's).
     pub(crate) fn instance_variables(&self) -> &[(String, String)] {
         &self.inner.variables

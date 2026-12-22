@@ -54,6 +54,21 @@ pub(crate) fn real_text(path: &Path) -> String {
     text.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
+/// [`real_text`] for what goes into a file (`gitdir`, a worktree's `.git`): a resolved folder that is not UTF-8 is
+/// refused. `real_text` spells it with replacement characters, which in a file names another folder, and a `git worktree
+/// prune` then drops the registration with its index. Every reader of those files here takes them as UTF-8, so the
+/// bytes are not written either. Asked before the first change.
+fn written_path(path: &Path, operation: &str) -> Result<String> {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| resolve_existing_prefix(path));
+    if resolved.to_str().is_none() {
+        return Err(unsupported_error(
+            operation,
+            format!("the folder {resolved:?} has a name that is not UTF-8 text; nothing was changed"),
+        ));
+    }
+    Ok(real_text(path))
+}
+
 /// A path that does not exist (any more) as the system would spell it: its nearest existing parent resolved (long
 /// names, links), the rest as written.
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
@@ -114,7 +129,9 @@ pub(crate) fn registered(ctx: &Context) -> Vec<Registered> {
         let mut folders: Vec<_> = entries.flatten().filter(|e| e.path().is_dir()).collect();
         folders.sort_by_key(|e| e.file_name());
         for entry in folders {
-            let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir")) else { continue };
+            let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir")) else {
+                continue;
+            };
             let line = gitdir.lines().next().unwrap_or("").trim_end();
             let path = line.strip_suffix("/.git").unwrap_or(line).to_string();
             found.push(Registered { admin: entry.path(), path, main: false });
@@ -147,7 +164,9 @@ pub(crate) fn lock_reason(admin: &Path) -> Result<Option<String>> {
 /// Git's `check_candidate_path`, after "already exists": `path` is the folder of a registered worktree (whose folder is
 /// missing), locked or not, and `command` is what Git's message tells to override with.
 fn refuse_registered(ctx: &Context, all: &[Registered], path_text: &str, command: &str) -> Result<()> {
-    let Some(known) = find(ctx, all, path_text) else { return Ok(()) };
+    let Some(known) = find(ctx, all, path_text) else {
+        return Ok(());
+    };
     if known.main {
         return Err(git_error(format!("fatal: '{path_text}' already exists"), 128));
     }
@@ -229,6 +248,7 @@ pub(crate) fn relocate(
     if found.main {
         return Err(git_error(format!("fatal: '{arg}' is a main working tree"), 128));
     }
+    written_path(destination, MOVE)?;
     let mut target = destination.to_string_lossy().into_owned();
     if destination.is_dir() {
         let name = arg.trim_end_matches(['/', '\\']);
@@ -279,11 +299,12 @@ pub(crate) fn relocate(
             ));
         }
     }
+    let moved_to = written_path(Path::new(&target), MOVE)?;
     std::fs::rename(&source, &target)
         .map_err(|e| git_error(format!("fatal: failed to move '{arg}' to '{target}': {}", clean_os(&e)), 128))?;
     let gitdir = found.admin.join("gitdir");
     let before = std::fs::read(&gitdir).ok();
-    let written = std::fs::write(&gitdir, format!("{}/.git\n", real_text(Path::new(&target))));
+    let written = std::fs::write(&gitdir, format!("{moved_to}/.git\n"));
     if let Err(error) = written {
         // put everything back: a half-moved worktree would be found by neither name
         let _ = std::fs::rename(&target, &source);
@@ -531,12 +552,16 @@ fn tracking_for(repo: &Repository, tracking_ref: &str) -> Result<Option<(String,
     let remotes = repo.remotes().map_err(|e| crate::native_write::fatal(&e))?;
     let mut matches: Vec<(String, String)> = Vec::new();
     for remote in (0..remotes.len()).filter_map(|at| remotes.get(at).ok().flatten()) {
-        let Ok(found) = repo.find_remote(remote) else { continue };
+        let Ok(found) = repo.find_remote(remote) else {
+            continue;
+        };
         for spec in found.refspecs() {
             if spec.direction() != git2::Direction::Fetch {
                 continue;
             }
-            let (Ok(src), Ok(dst)) = (spec.src(), spec.dst()) else { continue };
+            let (Ok(src), Ok(dst)) = (spec.src(), spec.dst()) else {
+                continue;
+            };
             if let (Some(src_prefix), Some(dst_prefix)) = (src.strip_suffix('*'), dst.strip_suffix('*'))
                 && let Some(rest) = tracking_ref.strip_prefix(dst_prefix)
             {
@@ -612,6 +637,8 @@ pub(crate) fn add(
 ) -> Result<()> {
     cancel.check()?;
     let ctx = context(git, location, ADD)?;
+    written_path(path, ADD)?;
+    written_path(&ctx.common, ADD)?;
     let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
     let mut hooks = hooks;
     let path_text = path.to_string_lossy().into_owned();
@@ -930,8 +957,8 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         std::fs::create_dir(path).map_err(|e| io_fatal(&e))?;
         journal.made = Some(path.to_path_buf());
     }
-    let work_text = real_text(path);
-    let admin_text = real_text(&admin);
+    let work_text = written_path(path, ADD)?;
+    let admin_text = written_path(&admin, ADD)?;
     write(&path.join(".git"), &format!("gitdir: {admin_text}\n"))?;
     write(&admin.join("gitdir"), &format!("{work_text}/.git\n"))?;
     write(&admin.join("commondir"), "../..\n")?;

@@ -316,6 +316,9 @@ impl ConfigEdit {
             }
         }
         let mut edit = ConfigEdit { path, lock, text: None, done: false };
+        super::failpoint("config:read").map_err(|e| {
+            crate::process::git_error(format!("fatal: cannot read config: {e}; nothing was changed"), 128)
+        })?;
         match std::fs::read(&edit.path) {
             Ok(bytes) => edit.text = Some(decode(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -325,6 +328,13 @@ impl ConfigEdit {
                     128,
                 ));
             }
+        }
+        // a file Git would not read is not edited: Git's own commands stop there too
+        if events(edit.text(), "a.b").is_none() {
+            return Err(crate::process::git_error(
+                format!("fatal: bad config file {}; nothing was changed", edit.path.display()),
+                128,
+            ));
         }
         Ok(edit)
     }

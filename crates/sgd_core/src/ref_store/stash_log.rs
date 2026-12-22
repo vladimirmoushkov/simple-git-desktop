@@ -128,6 +128,29 @@ pub(crate) fn push_entry(
     who: &str,
     message: &str,
 ) -> Result<()> {
+    add_entry(common, expected, new, who, message, false)
+}
+
+/// [`push_entry`] as `git stash store` does it: a `refs/stash` without a reflog gets one that begins with this entry. (`git
+/// stash push` throws such a stash away first, so there it is refused.)
+pub(crate) fn store_entry(
+    common: &Path,
+    expected: Option<git2::Oid>,
+    new: git2::Oid,
+    who: &str,
+    message: &str,
+) -> Result<()> {
+    add_entry(common, expected, new, who, message, true)
+}
+
+fn add_entry(
+    common: &Path,
+    expected: Option<git2::Oid>,
+    new: git2::Oid,
+    who: &str,
+    message: &str,
+    without_log: bool,
+) -> Result<()> {
     const OP: &str = "create a stash";
     if super::has_tables(common) {
         return Err(unsupported_error(OP, "the repository uses the reftable format; nothing was changed"));
@@ -148,7 +171,7 @@ pub(crate) fn push_entry(
         (Some((_, last, _)), Some(now)) if last != now => {
             return Err(unsupported_error(OP, "refs/stash and its reflog do not agree; nothing was changed"));
         }
-        (None, Some(_)) => {
+        (None, Some(_)) if !without_log => {
             return Err(unsupported_error(OP, "refs/stash has no reflog; nothing was changed"));
         }
         _ => {}

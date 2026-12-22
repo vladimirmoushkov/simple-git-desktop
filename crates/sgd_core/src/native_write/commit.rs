@@ -90,6 +90,35 @@ fn cleanup_mode(repo: &Repository) -> Result<Cleanup> {
     }
 }
 
+/// The text of a commit as Git records it (`ensure_utf8`): each byte that is not part of a UTF-8 character is taken for
+/// Latin-1. Git's rules are stricter than Rust's: the code points U+FFFE, U+FFFF (of every plane) and U+FDD0 to U+FDEF
+/// are no characters either, and their bytes are converted one by one.
+pub(super) fn text_as_recorded(bytes: &[u8]) -> String {
+    let not_a_character = |c: char| u32::from(c) & 0xfffe == 0xfffe || ('\u{fdd0}'..='\u{fdef}').contains(&c);
+    let mut text = String::with_capacity(bytes.len());
+    let add_valid = |text: &mut String, part: &str| {
+        for c in part.chars() {
+            if not_a_character(c) {
+                let mut buffer = [0; 4];
+                text.extend(c.encode_utf8(&mut buffer).bytes().map(char::from));
+            } else {
+                text.push(c);
+            }
+        }
+    };
+    for chunk in bytes.utf8_chunks() {
+        add_valid(&mut text, chunk.valid());
+        text.extend(chunk.invalid().iter().map(|&byte| char::from(byte)));
+    }
+    text
+}
+
+/// The message Git kept for the commit (`MERGE_MSG`).
+fn kept_message(repo: &Repository) -> Result<Vec<u8>> {
+    std::fs::read(repo.path().join("MERGE_MSG"))
+        .map_err(|e| git_error(format!("fatal: could not read MERGE_MSG: {}", super::path_removal::reason(&e)), 128))
+}
+
 /// `strbuf_stripspace`, with comment lines removed for `Strip`.
 pub(super) fn cleaned(repo: &Repository, text: &str, mode: Cleanup) -> Result<String> {
     match mode {
@@ -110,13 +139,21 @@ pub(super) fn complete_line(text: &str) -> String {
 /// What Git writes to `COMMIT_EDITMSG` before it runs the hooks: the message with its whitespace cleaned up (trailing
 /// blanks and blank lines at either end stripped, runs of blank lines made one) unless the cleanup is `verbatim`.
 /// Comment lines stay: `strip` takes them out only of the commit's own message.
-fn editmsg_text(text: &str, mode: Cleanup) -> String {
+fn editmsg_text(bytes: &[u8], mode: Cleanup) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        // the hooks get the bytes as they are: cleaned as Latin-1 text, in which each is one character (only ASCII
+        // characters count for the cleaning)
+        let latin1: String = bytes.iter().map(|&byte| char::from(byte)).collect();
+        let cleaned = String::from_utf8(editmsg_text(latin1.as_bytes(), mode)).unwrap_or(latin1);
+        return cleaned.chars().filter_map(|c| u8::try_from(u32::from(c)).ok()).collect();
+    };
     match mode {
         Cleanup::Verbatim => complete_line(text),
         Cleanup::Whitespace | Cleanup::Strip => {
             git2::message_prettify(text, None).map_or_else(|_| complete_line(text), |cleaned| complete_line(&cleaned))
         }
     }
+    .into_bytes()
 }
 
 /// How a path inside the Git folder is written in a hook's arguments: relative (`.git/COMMIT_EDITMSG`) in an
@@ -164,6 +201,10 @@ pub fn commit(
     let from_merge_msg = request.message.trim().is_empty();
     if from_merge_msg && !(pick.is_some() && repo.path().join("MERGE_MSG").is_file()) {
         anyhow::bail!("A commit message is required.");
+    }
+    if from_merge_msg {
+        // (read again after `pre-commit`, as Git does)
+        kept_message(&repo)?;
     }
     let config = repo.config()?;
     let author_id = identity::resolve(git, &config, request.default_identity.as_ref(), Role::Author)?;
@@ -244,11 +285,7 @@ pub fn commit(
         tree_without_intent_to_add(&repo, &mut index)?
     };
     // the text Git starts the message from: the caller's, or the one it kept (`MERGE_MSG`)
-    let start_text = if from_merge_msg {
-        String::from_utf8_lossy(&std::fs::read(repo.path().join("MERGE_MSG")).unwrap_or_default()).into_owned()
-    } else {
-        request.message.clone()
-    };
+    let start_text = if from_merge_msg { kept_message(&repo)? } else { request.message.clone().into_bytes() };
     let empty_tree = ids.empty_tree();
     let head_tree = head_commit.as_ref().map(|c| c.tree_id()).unwrap_or(empty_tree);
     if tree_id == head_tree && merge_heads.is_empty() {
@@ -292,13 +329,7 @@ pub fn commit(
     hooks.run("commit-msg", &[shown], None, &hook_environment, Strength::Aborts, cancel)?;
     let raw = std::fs::read(&message_path)
         .map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
-    let Ok(raw) = String::from_utf8(raw) else {
-        return Err(crate::process::unsupported_error(
-            "commit",
-            "a hook wrote a commit message that is not UTF-8, which cannot be committed here".to_string(),
-        ));
-    };
-    let message = cleaned(&repo, &raw, mode)?;
+    let message = cleaned(&repo, &text_as_recorded(&raw), mode)?;
     if message.trim().is_empty() {
         return Err(git_error("Aborting commit due to empty commit message.", 1));
     }
@@ -429,14 +460,60 @@ struct Pick {
 }
 
 fn pick_in_progress(repo: &Repository) -> Result<Option<Pick>> {
-    let Ok(bytes) = pseudo_bytes(repo.path(), Pseudo::CherryPickHead) else { return Ok(None) };
-    let Ok(text) = String::from_utf8(bytes) else { return Ok(None) };
-    let id = super::format_of(repo)?
-        .parse(text.lines().next().unwrap_or("").trim())
-        .map_err(|_| git_error("fatal: CHERRY_PICK_HEAD does not name a commit", 128))?;
+    let not_a_commit = || git_error("fatal: CHERRY_PICK_HEAD does not name a commit", 128);
+    let bytes = match pseudo_bytes(repo.path(), Pseudo::CherryPickHead) {
+        Ok(bytes) => bytes,
+        // only a file that is not there means that no pick is in progress: the commit would get another author
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            let why = super::path_removal::reason(&e);
+            return Err(git_error(format!("fatal: could not read CHERRY_PICK_HEAD: {why}"), 128));
+        }
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| not_a_commit())?;
+    let id = super::format_of(repo)?.parse(text.lines().next().unwrap_or("").trim()).map_err(|_| not_a_commit())?;
     let commit = repo.find_commit(id).map_err(|e| super::fatal(&e))?;
-    let author = commit.author().to_owned();
+    let author = picked_author(&commit, "commit")?;
     Ok(Some(Pick { id, author }))
+}
+
+/// The author of a picked commit as Git records it again: from the character set the commit names, else as
+/// [`text_as_recorded`]. A character set that is not converted here is refused by its name when the author needs it.
+pub(super) fn picked_author(commit: &git2::Commit<'_>, operation: &str) -> Result<git2::Signature<'static>> {
+    use crate::native::{Charset, charset_of, decode_text};
+    let author = commit.author();
+    let (name, email) = (author.name_bytes(), author.email_bytes());
+    if name.is_ascii() && email.is_ascii() {
+        return Ok(author.to_owned());
+    }
+    let convert = |bytes: &[u8]| match charset_of(commit)? {
+        Charset::Utf8 => Some(text_as_recorded(bytes)),
+        other => decode_text(other, bytes),
+    };
+    let (Some(name), Some(email)) = (convert(name), convert(email)) else {
+        return Err(other_character_set(commit, operation, "an author"));
+    };
+    git2::Signature::new(&name, &email, &author.when()).map_err(|e| super::fatal(&e))
+}
+
+/// The message of a picked commit as UTF-8. One with bytes that are not in the character set it names (UTF-8 when it
+/// names none) is refused: a pick that stops would have to keep those bytes in its files.
+pub(super) fn picked_message(commit: &git2::Commit<'_>, operation: &str) -> Result<String> {
+    use crate::native::{Charset, charset_of, decode_text};
+    let bytes = commit.message_bytes();
+    let refused = || other_character_set(commit, operation, "a message");
+    match charset_of(commit).ok_or_else(refused)? {
+        Charset::Utf8 => std::str::from_utf8(bytes).map(str::to_string).map_err(|_| refused()),
+        other => decode_text(other, bytes).ok_or_else(refused),
+    }
+}
+
+fn other_character_set(commit: &git2::Commit<'_>, operation: &str, what: &str) -> anyhow::Error {
+    let set = commit.message_encoding().ok().flatten().unwrap_or("UTF-8").to_string();
+    crate::process::unsupported_error(
+        operation.to_string(),
+        format!("{} has {what} that cannot be read as {set}; nothing was changed", commit.id()),
+    )
 }
 
 /// The commits a merge in progress brings in (none when there is no `MERGE_HEAD`). Each line becomes a parent, so one that

@@ -148,6 +148,7 @@ pub use transport::{
     AuthenticationProfiles, GitAuthentication, GitAuthenticationKind, address_has_no_host, url_scheme_and_host,
 };
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
+pub use write_guard::{READ_ONLY, WriteKind};
 
 use anyhow::Result;
 use process::*;

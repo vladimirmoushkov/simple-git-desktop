@@ -30,6 +30,7 @@ use std::sync::Arc;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use sgd_core::{
     Git, RepositoryLocation, RepositoryStamp, RepositoryStatus, SubmoduleCheckout, SubmoduleEntry, SuperprojectLink,
+    WriteKind,
 };
 
 use super::submodule_scan::SubmoduleScanEvent;
@@ -97,6 +98,11 @@ impl WorkspaceSession {
     pub fn with_superproject(mut self, superproject: Option<SuperprojectLink>) -> WorkspaceSession {
         self.superproject = superproject;
         self
+    }
+
+    /// Why `write` is not offered in this repository (the built-in engine only reads it), or `None`.
+    pub fn write_blocked(&self, write: WriteKind) -> Option<String> {
+        self.git.write_blocked(&self.location, write).map(str::to_string)
     }
 
     /// The checkout's folder as the user knows it (without Windows' `\\?\` prefix).
@@ -415,6 +421,11 @@ impl WorkspaceController {
         }
     }
 
+    /// Why `write` is not offered in the open repository (the built-in engine only reads it), or `None`.
+    pub fn write_blocked(&self, write: WriteKind) -> Option<String> {
+        self.session()?.write_blocked(write)
+    }
+
     pub fn session(&self) -> Option<&Rc<WorkspaceSession>> {
         self.session.as_ref()
     }
@@ -501,7 +512,8 @@ impl WorkspaceController {
                 other => other?,
             };
             watch.watch(&location);
-            let (unstaged, staged) = ChangesWorkflow::build_lists(&status);
+            let (mut unstaged, mut staged) = ChangesWorkflow::build_lists(&status);
+            super::FileItem::block_writes(&git, &location, &mut unstaged, &mut staged);
             let (entries, scan) = list_submodules(&git, &location, &status);
             // A submodule's checkout names its superproject (files only), for the title and the way back.
             let superproject = location.worktree_path.as_ref().and_then(|tree| git.find_superproject(tree));
@@ -669,7 +681,8 @@ impl WorkspaceController {
             // Kept only when nothing moved during the read: a stamp that changed meanwhile leaves the next activation
             // to read again.
             let baseline = before.filter(|before| *before == Baseline::read(&git, &location, sequence));
-            let (unstaged, staged) = ChangesWorkflow::build_lists(&status);
+            let (mut unstaged, mut staged) = ChangesWorkflow::build_lists(&status);
+            super::FileItem::block_writes(&git, &location, &mut unstaged, &mut staged);
             let (entries, scan) = list_submodules(&git, &location, &status);
             anyhow::Ok((status, baseline, unstaged, staged, entries, scan))
         }));
@@ -902,6 +915,7 @@ impl WorkspaceController {
                 scan.unknown_inside_for(&session.location),
             );
         }
+        super::FileItem::block_writes(&session.git, &session.location, unstaged, staged);
     }
 
     /// Submodule answers arrived: the lists show them (the status itself is unchanged). C#: `OnSubmodulesChanged`.

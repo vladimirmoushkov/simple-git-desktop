@@ -62,6 +62,11 @@ impl SquashPlan {
 /// C#: `HistoryRules`.
 pub struct HistoryRules;
 
+/// `eligibility`, or a no with the reason why the repository offers no such write.
+pub(crate) fn offered(eligibility: Eligibility, blocked: Option<String>) -> Eligibility {
+    blocked.map_or(eligibility, Eligibility::no)
+}
+
 impl HistoryRules {
     pub const UNDO_DESCRIPTION: &'static str = "Undo the latest commit and keep its changes in this checkout";
 

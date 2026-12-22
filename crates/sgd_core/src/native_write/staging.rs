@@ -218,6 +218,8 @@ pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str
         if !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id") {
             return ids.hash(ObjectType::Blob, &bytes).ok();
         }
+        // (the attributes are asked by text: an entry whose name is none is marked, and is read again later)
+        let path = std::str::from_utf8(path).ok()?;
         let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
         let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
         ids.hash(ObjectType::Blob, &content).ok()
@@ -752,9 +754,7 @@ fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str, inner: &Reposit
     })?;
     // Git records the folder's own stat data for a pointer (it changes nothing about what is staged).
     let entry = match std::fs::symlink_metadata(workdir.join(path)) {
-        Ok(meta) => {
-            IndexEntry { mode: MODE_GITLINK, path: path.as_bytes().to_vec(), ..stat_entry(&meta, head.id()) }
-        }
+        Ok(meta) => IndexEntry { mode: MODE_GITLINK, path: path.as_bytes().to_vec(), ..stat_entry(&meta, head.id()) },
         Err(_) => zero_entry(path, MODE_GITLINK, head.id()),
     };
     txn.index.add(&entry).map_err(|e| super::fatal(&e))

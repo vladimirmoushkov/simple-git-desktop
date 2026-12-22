@@ -19,7 +19,8 @@ use std::path::Path;
 
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
 use sgd_core::{
-    Cancel, Git, GitError, GitSpeedUpState, Linked, NativeRefreshState, Remote, RepositoryLocation, is_cancelled,
+    Cancel, Git, GitError, GitSpeedUpState, Linked, NativeRefreshState, Remote, RepositoryLocation, WriteKind,
+    is_cancelled,
 };
 
 use super::remote_authentication::{AuthenticationRules, RemoteAuthenticationStore, RemoteUrls, RepositoryPreferences};
@@ -365,7 +366,12 @@ impl RepositorySettingsDialog {
     }
 
     pub fn can_edit_remote(&self) -> bool {
-        self.is_ready && !self.is_working
+        self.is_ready && !self.is_working && self.write_blocked(WriteKind::SaveRemote).is_none()
+    }
+
+    /// Why this repository offers no such write (the built-in engine only reads it), or `None`.
+    fn write_blocked(&self, write: WriteKind) -> Option<String> {
+        self.git.as_ref()?.write_blocked(self.repository.as_ref()?, write).map(str::to_string)
     }
 
     pub fn can_check(&self) -> bool {
@@ -502,7 +508,10 @@ impl RepositorySettingsDialog {
     }
 
     pub fn can_turn_off_git_speed_ups(&self) -> bool {
-        self.git.is_some() && self.repository.is_some() && !self.is_working
+        self.git.is_some()
+            && self.repository.is_some()
+            && !self.is_working
+            && self.write_blocked(WriteKind::TurnOffGitSpeedUps).is_none()
     }
 
     /// Turn off: removes `core.fsmonitor` and `core.untrackedCache` from the repository's configuration file (the
@@ -1088,6 +1097,11 @@ impl RepositorySettingsDialog {
 
     fn remote_problem(&self, cx: &App) -> Option<String> {
         let remote = self.selected_remote()?;
+        if remote.is_new
+            && let Some(reason) = self.write_blocked(WriteKind::SaveRemote)
+        {
+            return Some(reason);
+        }
         if remote.is_new
             && !self.url.trim().is_empty()
             && let Some(name) = self.check_remote_name(&self.new_remote_name)

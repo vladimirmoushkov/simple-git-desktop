@@ -19,7 +19,7 @@ use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::config_value::{self, Choose, Read, Setting, Unusable, Why};
 use crate::model::{RemoteRewrite, RepositoryLocation};
-use crate::native_write::guards::{UseKind, UsesOf, branch_uses, folder_of};
+use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_conn::Link;
 use crate::network_policy::{check_local_push_target, local_path};
@@ -825,9 +825,12 @@ impl<'a> Engine<'a> {
 
     /// Git refuses to fetch into a branch any worktree of the repository uses: checked out, in a rebase or a bisect.
     fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
+        // (read once, and only for a fetch that updates branches: a mirror can have thousands)
+        let mut used = None;
         for update in &plan.updates {
             let Some(branch) = update.local.strip_prefix("refs/heads/") else { continue };
-            let mut uses = branch_uses(&self.repo, branch, true, UsesOf::Branch);
+            let used = used.get_or_insert_with(|| used_branches(&self.repo, true, UsesOf::Branch));
+            let Some(mut uses) = used.remove(branch.as_bytes()) else { continue };
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
                 uses.retain(|found| found.kind == UseKind::CheckedOut);
@@ -880,7 +883,10 @@ impl<'a> Engine<'a> {
         options.follow_redirects(link.redirects());
         options.download_tags(tags);
         options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
-        remote.download(specs, Some(&mut options)).map_err(|error| link.map_error(error))
+        remote.download(specs, Some(&mut options)).map_err(|error| {
+            crate::other_repository::transfer_between_formats(&error, self.cancel)
+                .unwrap_or_else(|| link.map_error(error))
+        })
     }
 
     /// The `branch.<name>.merge` values of the current branch when it follows `remote` (`branch.<name>.remote`).
@@ -1324,6 +1330,16 @@ impl Git {
     ) -> Result<(RepositoryLocation, Vec<String>)> {
         cancel.check()?;
         self.config_context().activate().map_err(|reason| unsupported_error("clone", reason.reason().to_string()))?;
+        // a source of the other object format is refused before anything is made, where it is a folder
+        // (so is an address rule that cannot be read)
+        if let Ok(global) = Config::open_default() {
+            let source = instead_of(&global, &clone_address(remote, parent)).refused()?;
+            if let Some(refusal) =
+                local_path(&source).and_then(|source| crate::other_repository::refused_source(&source))
+            {
+                return Err(refusal);
+            }
+        }
         let existed = path.try_exists()?;
         let root = if existed { path } else { parent };
         // the staging folder is made by the resolved folder (see `open_repository`)

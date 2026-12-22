@@ -533,14 +533,37 @@ fn what_changed_in_a_submodule_is_gits() {
         let mut twins = Twins::new(format!("{kind:?}"));
         run(library, &["reset", "--quiet", "--hard", &entry.recorded]);
         std::fs::remove_file(library.join("loose.txt")).unwrap();
-        let states: [(&str, &dyn Fn()); 11] = [
+        // untracked files do not count, whatever their names are
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let file = library.join(std::ffi::OsStr::from_bytes(b"not text \xff"));
+            std::fs::write(&file, "1\n").unwrap();
+            patches(&mut twins, &at, &request(&at, DiffKind::Worktree, "library"));
+            std::fs::remove_file(&file).unwrap();
+        }
+        let states: [(&str, &dyn Fn()); 14] = [
             ("clean", &|| ()),
             ("an ignored file", &|| {
                 std::fs::write(library.join(".git").join("info").join("exclude"), "*.log\n").unwrap();
                 sandbox.write(library, "a.log", "ignored\n");
             }),
             ("an untracked file", &|| drop(sandbox.write(library, "loose/one.txt", "1\n"))),
-            ("a changed file", &|| drop(sandbox.write(library, "library.txt", "changed\n"))),
+            ("a repository in an untracked folder", &|| {
+                formats::init(kind, &library.join("loose/deep/other"), &[]);
+                sandbox.write(library, "loose/deep/other/two.txt", "2\n");
+            }),
+            ("a tracked file in an ignored folder", &|| {
+                sandbox.write(library, "out/kept/a.log", "kept\n");
+                sandbox.write(library, "out/b.log", "ignored\n");
+                run(library, &["add", "--force", "out/kept/a.log"]);
+                run(library, &["commit", "--quiet", "-m", "kept"]);
+            }),
+            ("it changed", &|| drop(sandbox.write(library, "out/kept/a.log", "changed\n"))),
+            ("a changed file", &|| {
+                run(library, &["checkout", "--quiet", "--", "out"]);
+                sandbox.write(library, "library.txt", "changed\n");
+            }),
             ("a staged file", &|| drop(run(library, &["add", "library.txt"]))),
             ("another commit", &|| drop(run(library, &["commit", "--quiet", "-m", "another"]))),
             ("another commit and a deleted file", &|| std::fs::remove_file(library.join("library.txt")).unwrap()),

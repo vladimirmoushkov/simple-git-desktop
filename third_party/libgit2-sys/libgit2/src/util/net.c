@@ -1130,6 +1130,10 @@ int git_net_url_apply_redirect(
 	}
 
 	if (redirect_location[0] == '/') {
+		if ((error = reject_control_chars(redirect_location,
+				strlen(redirect_location), "path")) < 0)
+			goto done;
+
 		git__free(url->path);
 
 		if ((url->path = git__strdup(redirect_location)) == NULL) {
@@ -1246,7 +1250,13 @@ int git_net_url_fmt(git_str *buf, git_net_url *url)
 		git_str_putc(buf, '@');
 	}
 
+	if (git_net_url_is_ipv6(url))
+		git_str_putc(buf, '[');
+
 	git_str_puts(buf, url->host);
+
+	if (git_net_url_is_ipv6(url))
+		git_str_putc(buf, ']');
 
 	if (url->port && !git_net_url_is_default_port(url)) {
 		git_str_putc(buf, ':');

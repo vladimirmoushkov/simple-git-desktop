@@ -11,15 +11,15 @@
 //! is automatic as well as adding strong types to all interfaces (including
 //! `Result`).
 //!
-//! ## Creating a `Repository`
+//! ## Creating a [`Repository`]
 //!
-//! The `Repository` is the source from which almost all other objects in git-rs
+//! The [`Repository`] is the source from which almost all other objects in git-rs
 //! are spawned. A repository can be created through opening, initializing, or
 //! cloning.
 //!
 //! ### Initializing a new repository
 //!
-//! The `init` method will create a new repository, assuming one does not
+//! The [`Repository::init`] method will create a new repository, assuming one does not
 //! already exist.
 //!
 //! ```no_run
@@ -59,17 +59,18 @@
 //!
 //! To clone using SSH, refer to [RepoBuilder](./build/struct.RepoBuilder.html).
 //!
-//! ## Working with a `Repository`
+//! ## Working with a [`Repository`]
 //!
 //! All derivative objects, references, etc are attached to the lifetime of the
-//! source `Repository`, to ensure that they do not outlive the repository
+//! source [`Repository`], to ensure that they do not outlive the repository
 //! itself.
 
-#![doc(html_root_url = "https://docs.rs/git2/0.21")]
+#![doc(html_root_url = "https://docs.rs/git2/0.22.0")]
 #![allow(trivial_numeric_casts, trivial_casts)]
 #![deny(missing_docs)]
 #![warn(rust_2018_idioms)]
 #![cfg_attr(test, deny(warnings))]
+#![allow(clippy::unnecessary_cast)]
 
 use bitflags::bitflags;
 use libgit2_sys as raw;
@@ -123,7 +124,7 @@ pub use crate::pathspec::{PathspecDiffEntries, PathspecEntries};
 pub use crate::proxy_options::ProxyOptions;
 pub use crate::push_update::PushUpdate;
 pub use crate::rebase::{Rebase, RebaseOperation, RebaseOperationType, RebaseOptions};
-pub use crate::refdb::Refdb;
+pub use crate::refdb::{RefFormat, Refdb};
 pub use crate::reference::{Reference, ReferenceNames, References};
 pub use crate::reflog::{Reflog, ReflogEntry, ReflogIter};
 pub use crate::refspec::Refspec;
@@ -137,7 +138,7 @@ pub use crate::revert::RevertOptions;
 pub use crate::revspec::Revspec;
 pub use crate::revwalk::Revwalk;
 pub use crate::signature::Signature;
-pub use crate::stash::{StashApplyOptions, StashApplyProgressCb, StashCb, StashSaveOptions};
+pub use crate::stash::{StashApplyOptions, StashSaveOptions};
 pub use crate::status::{StatusEntry, StatusIter, StatusOptions, StatusShow, Statuses};
 pub use crate::submodule::{Submodule, SubmoduleUpdateOptions};
 pub use crate::tag::Tag;
@@ -150,10 +151,10 @@ pub use crate::util::{Binding, IntoCString};
 pub use crate::version::Version;
 pub use crate::worktree::{Worktree, WorktreeAddOptions, WorktreeLockStatus, WorktreePruneOptions};
 
-// Create a convinience method on bitflag struct which checks the given flag
+// Create a convenience method on a bitflag struct which checks the given flag.
 macro_rules! is_bit_set {
     ($name:ident, $flag:expr) => {
-        #[doc = concat!("Check if the ", stringify!($flag), " is set.")]
+        #[doc = concat!("Check if the [`", stringify!($flag), "`] flag is set.")]
         pub fn $name(&self) -> bool {
             self.intersects($flag)
         }
@@ -394,10 +395,8 @@ pub enum BranchType {
 /// searching for config entries.
 #[derive(PartialEq, Eq, Debug, Copy, Clone)]
 pub enum ConfigLevel {
-    /// System-wide on Windows, for compatibility with portable git
-    ProgramData = 1,
     /// System-wide configuration file, e.g. /etc/gitconfig
-    System,
+    System = 2,
     /// XDG-compatible configuration file, e.g. ~/.config/git/config
     XDG,
     /// User-specific configuration, e.g. ~/.gitconfig
@@ -474,19 +473,19 @@ bitflags! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
     pub struct CredentialType: u32 {
         #[allow(missing_docs)]
-        const USER_PASS_PLAINTEXT = raw::GIT_CREDTYPE_USERPASS_PLAINTEXT as u32;
+        const USER_PASS_PLAINTEXT = raw::GIT_CREDENTIAL_USERPASS_PLAINTEXT as u32;
         #[allow(missing_docs)]
-        const SSH_KEY = raw::GIT_CREDTYPE_SSH_KEY as u32;
+        const SSH_KEY = raw::GIT_CREDENTIAL_SSH_KEY as u32;
         #[allow(missing_docs)]
-        const SSH_MEMORY = raw::GIT_CREDTYPE_SSH_MEMORY as u32;
+        const SSH_MEMORY = raw::GIT_CREDENTIAL_SSH_MEMORY as u32;
         #[allow(missing_docs)]
-        const SSH_CUSTOM = raw::GIT_CREDTYPE_SSH_CUSTOM as u32;
+        const SSH_CUSTOM = raw::GIT_CREDENTIAL_SSH_CUSTOM as u32;
         #[allow(missing_docs)]
-        const DEFAULT = raw::GIT_CREDTYPE_DEFAULT as u32;
+        const DEFAULT = raw::GIT_CREDENTIAL_DEFAULT as u32;
         #[allow(missing_docs)]
-        const SSH_INTERACTIVE = raw::GIT_CREDTYPE_SSH_INTERACTIVE as u32;
+        const SSH_INTERACTIVE = raw::GIT_CREDENTIAL_SSH_INTERACTIVE as u32;
         #[allow(missing_docs)]
-        const USERNAME = raw::GIT_CREDTYPE_USERNAME as u32;
+        const USERNAME = raw::GIT_CREDENTIAL_USERNAME as u32;
     }
 }
 
@@ -604,18 +603,26 @@ bitflags! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash)]
     pub struct RevparseMode: u32 {
         /// The spec targeted a single object
-        const SINGLE = raw::GIT_REVPARSE_SINGLE as u32;
+        const SINGLE = raw::GIT_REVSPEC_SINGLE as u32;
         /// The spec targeted a range of commits
-        const RANGE = raw::GIT_REVPARSE_RANGE as u32;
+        const RANGE = raw::GIT_REVSPEC_RANGE as u32;
         /// The spec used the `...` operator, which invokes special semantics.
-        const MERGE_BASE = raw::GIT_REVPARSE_MERGE_BASE as u32;
+        const MERGE_BASE = raw::GIT_REVSPEC_MERGE_BASE as u32;
     }
 }
 
 impl RevparseMode {
-    is_bit_set!(is_no_single, RevparseMode::SINGLE);
+    is_bit_set!(is_single, RevparseMode::SINGLE);
     is_bit_set!(is_range, RevparseMode::RANGE);
     is_bit_set!(is_merge_base, RevparseMode::MERGE_BASE);
+
+    /// Check if the [`RevparseMode::SINGLE`] flag is set.
+    ///
+    /// For clarity, prefer [`RevparseMode::is_single`], which is equivalent.
+    #[deprecated(since = "0.22.0", note = "use `RevparseMode::is_single` instead")]
+    pub fn is_no_single(&self) -> bool {
+        self.is_single()
+    }
 }
 
 bitflags! {
@@ -903,7 +910,7 @@ fn openssl_env_init() {
 ))]
 fn openssl_env_init() {}
 
-unsafe fn opt_bytes<'a, T>(_anchor: &'a T, c: *const libc::c_char) -> Option<&'a [u8]> {
+unsafe fn opt_bytes<T>(_anchor: &T, c: *const libc::c_char) -> Option<&[u8]> {
     if c.is_null() {
         None
     } else {
@@ -921,16 +928,17 @@ fn opt_cstr<T: IntoCString>(o: Option<T>) -> Result<Option<CString>, Error> {
 impl ObjectType {
     /// Convert an object type to its string representation.
     pub fn str(&self) -> &'static str {
+        let data;
         unsafe {
             let ptr = call!(raw::git_object_type2string(*self)) as *const _;
-            let data = CStr::from_ptr(ptr).to_bytes();
-            str::from_utf8(data).unwrap()
+            data = CStr::from_ptr(ptr).to_bytes();
         }
+        str::from_utf8(data).unwrap()
     }
 
     /// Determine if the given git_object_t is a valid loose object type.
     pub fn is_loose(&self) -> bool {
-        unsafe { call!(raw::git_object_typeisloose(*self)) == 1 }
+        unsafe { call!(raw::git_object_type_is_valid(*self)) == 1 }
     }
 
     /// Convert a raw git_object_t to an ObjectType
@@ -951,8 +959,10 @@ impl ObjectType {
     }
 
     /// Convert a string object type representation to its object type.
+    #[expect(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<ObjectType> {
-        let raw = unsafe { call!(raw::git_object_string2type(CString::new(s).unwrap())) };
+        let cstr = CString::new(s).ok()?;
+        let raw = unsafe { call!(raw::git_object_string2type(cstr)) };
         ObjectType::from_raw(raw)
     }
 }
@@ -992,7 +1002,6 @@ impl ConfigLevel {
     /// Converts a raw configuration level to a ConfigLevel
     pub fn from_raw(raw: raw::git_config_level_t) -> ConfigLevel {
         match raw {
-            raw::GIT_CONFIG_LEVEL_PROGRAMDATA => ConfigLevel::ProgramData,
             raw::GIT_CONFIG_LEVEL_SYSTEM => ConfigLevel::System,
             raw::GIT_CONFIG_LEVEL_XDG => ConfigLevel::XDG,
             raw::GIT_CONFIG_LEVEL_GLOBAL => ConfigLevel::Global,
@@ -1059,17 +1068,17 @@ bitflags! {
         const INDEX_TYPECHANGE = raw::GIT_STATUS_INDEX_TYPECHANGE as u32;
 
         #[allow(missing_docs)]
-        const WT_NEW = raw::GIT_STATUS_WT_NEW as u32;
+        const WT_NEW = raw::GIT_STATUS_WORKDIR_NEW as u32;
         #[allow(missing_docs)]
-        const WT_MODIFIED = raw::GIT_STATUS_WT_MODIFIED as u32;
+        const WT_MODIFIED = raw::GIT_STATUS_WORKDIR_MODIFIED as u32;
         #[allow(missing_docs)]
-        const WT_DELETED = raw::GIT_STATUS_WT_DELETED as u32;
+        const WT_DELETED = raw::GIT_STATUS_WORKDIR_DELETED as u32;
         #[allow(missing_docs)]
-        const WT_TYPECHANGE = raw::GIT_STATUS_WT_TYPECHANGE as u32;
+        const WT_TYPECHANGE = raw::GIT_STATUS_WORKDIR_TYPECHANGE as u32;
         #[allow(missing_docs)]
-        const WT_RENAMED = raw::GIT_STATUS_WT_RENAMED as u32;
+        const WT_RENAMED = raw::GIT_STATUS_WORKDIR_RENAMED as u32;
         #[allow(missing_docs)]
-        const WT_UNREADABLE = raw::GIT_STATUS_WT_UNREADABLE as u32;
+        const WT_UNREADABLE = raw::GIT_STATUS_WORKDIR_UNREADABLE as u32;
 
         #[allow(missing_docs)]
         const IGNORED = raw::GIT_STATUS_IGNORED as u32;
@@ -1630,6 +1639,11 @@ mod tests {
         assert_eq!(ObjectType::Blob.str(), "blob");
         assert_eq!(ObjectType::from_str("blob"), Some(ObjectType::Blob));
         assert!(ObjectType::Blob.is_loose());
+    }
+
+    #[test]
+    fn object_type_invalid() {
+        assert_eq!(None, ObjectType::from_str("ab\x0012"));
     }
 
     #[test]

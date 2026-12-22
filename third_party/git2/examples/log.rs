@@ -96,8 +96,8 @@ fn run(args: &Args) -> Result<(), Error> {
         },
     )?;
     for commit in &args.arg_commit {
-        if commit.starts_with('^') {
-            let obj = repo.revparse_single(&commit[1..])?;
+        if let Some(after_caret) = commit.strip_prefix('^') {
+            let obj = repo.revparse_single(after_caret)?;
             revwalk.hide(obj.id())?;
             continue;
         }
@@ -123,8 +123,8 @@ fn run(args: &Args) -> Result<(), Error> {
     // Prepare our diff options and pathspec matcher
     let (mut diffopts, mut diffopts2) = (DiffOptions::new(), DiffOptions::new());
     for spec in &args.arg_spec {
-        diffopts.pathspec(spec);
-        diffopts2.pathspec(spec);
+        diffopts.pathspec(spec)?;
+        diffopts2.pathspec(spec)?;
     }
     let ps = Pathspec::new(args.arg_spec.iter())?;
 
@@ -226,7 +226,7 @@ fn log_message_matches(msg: Option<&str>, grep: &Option<String>) -> bool {
     match (grep, msg) {
         (&None, _) => true,
         (&Some(_), None) => false,
-        (&Some(ref s), Some(msg)) => msg.contains(s),
+        (Some(s), Some(msg)) => msg.contains(s),
     }
 }
 

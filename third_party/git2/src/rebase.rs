@@ -30,7 +30,7 @@ impl<'cb> RebaseOptions<'cb> {
             merge_options: None,
             checkout_options: None,
         };
-        assert_eq!(unsafe { raw::git_rebase_init_options(&mut opts.raw, 1) }, 0);
+        assert_eq!(unsafe { raw::git_rebase_options_init(&mut opts.raw, 1) }, 0);
         opts
     }
 
@@ -60,9 +60,12 @@ impl<'cb> RebaseOptions<'cb> {
     /// is examined, unless the configuration option `notes.rewrite.rebase`
     /// is set to false.  If `notes.rewriteRef` is also NULL, notes will
     /// not be rewritten.
-    pub fn rewrite_notes_ref(&mut self, rewrite_notes_ref: &str) -> &mut RebaseOptions<'cb> {
-        self.rewrite_notes_ref = Some(CString::new(rewrite_notes_ref).unwrap());
-        self
+    pub fn rewrite_notes_ref(
+        &mut self,
+        rewrite_notes_ref: &str,
+    ) -> Result<&mut RebaseOptions<'cb>, Error> {
+        self.rewrite_notes_ref = Some(CString::new(rewrite_notes_ref)?);
+        Ok(self)
     }
 
     /// Options to control how trees are merged during `next()`.
@@ -83,19 +86,21 @@ impl<'cb> RebaseOptions<'cb> {
 
     /// Acquire a pointer to the underlying raw options.
     pub fn raw(&mut self) -> *const raw::git_rebase_options {
-        unsafe {
-            if let Some(opts) = self.merge_options.as_mut().take() {
+        if let Some(opts) = self.merge_options.as_mut() {
+            unsafe {
                 ptr::copy_nonoverlapping(opts.raw(), &mut self.raw.merge_options, 1);
             }
-            if let Some(opts) = self.checkout_options.as_mut() {
+        }
+        if let Some(opts) = self.checkout_options.as_mut() {
+            unsafe {
                 opts.configure(&mut self.raw.checkout_options);
             }
-            self.raw.rewrite_notes_ref = self
-                .rewrite_notes_ref
-                .as_ref()
-                .map(|s| s.as_ptr())
-                .unwrap_or(ptr::null());
         }
+        self.raw.rewrite_notes_ref = self
+            .rewrite_notes_ref
+            .as_ref()
+            .map(|s| s.as_ptr())
+            .unwrap_or(ptr::null());
         &self.raw
     }
 }
@@ -112,12 +117,17 @@ impl<'repo> Rebase<'repo> {
         unsafe { raw::git_rebase_operation_entrycount(self.raw) }
     }
 
+    /// Checks if ther are no rebase operations that are to be applied.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Gets the original `HEAD` ref name for merge rebases.
     pub fn orig_head_name(&self) -> Result<Option<&str>, Error> {
         let name_bytes =
             unsafe { crate::opt_bytes(self, raw::git_rebase_orig_head_name(self.raw)) };
         match name_bytes {
-            Some(nb) => str::from_utf8(nb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(nb) => str::from_utf8(nb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -129,13 +139,11 @@ impl<'repo> Rebase<'repo> {
 
     ///  Gets the rebase operation specified by the given index.
     pub fn nth(&mut self, n: usize) -> Option<RebaseOperation<'_>> {
-        unsafe {
-            let op = raw::git_rebase_operation_byindex(self.raw, n);
-            if op.is_null() {
-                None
-            } else {
-                Some(RebaseOperation::from_raw(op))
-            }
+        let op = unsafe { raw::git_rebase_operation_byindex(self.raw, n) };
+        if op.is_null() {
+            None
+        } else {
+            Some(unsafe { RebaseOperation::from_raw(op) })
         }
     }
 
@@ -321,7 +329,7 @@ impl<'rebase> RebaseOperation<'rebase> {
     pub fn exec(&self) -> Result<Option<&str>, Error> {
         let exec_bytes = unsafe { crate::opt_bytes(self, (*self.raw).exec) };
         match exec_bytes {
-            Some(eb) => str::from_utf8(eb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(eb) => str::from_utf8(eb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -342,7 +350,9 @@ impl<'rebase> Binding for RebaseOperation<'rebase> {
 
 #[cfg(test)]
 mod tests {
+    use crate::build::CheckoutBuilder;
     use crate::{RebaseOperationType, RebaseOptions, Signature};
+    use std::panic::{self, AssertUnwindSafe};
     use std::{fs, path};
 
     #[test]
@@ -388,6 +398,29 @@ mod tests {
             let op = rebase.next();
             assert!(op.is_none());
         }
+    }
+
+    #[test]
+    fn checkout_callback_panic_in_next() {
+        let (_td, repo) = crate::test::repo_init();
+        let head = repo.head().unwrap();
+        let upstream = repo.reference_to_annotated_commit(&head).unwrap();
+        crate::test::commit(&repo);
+        repo.rebase(None, Some(&upstream), None, None).unwrap();
+
+        // Install the callback after the initial checkout so only next() can panic.
+        let mut checkout = CheckoutBuilder::new();
+        checkout.progress(|_, _, _| panic!("checkout progress"));
+        let mut opts = RebaseOptions::new();
+        opts.checkout_options(checkout);
+        let mut rebase = repo.open_rebase(Some(&mut opts)).unwrap();
+
+        let err = panic::catch_unwind(AssertUnwindSafe(|| {
+            rebase.next().map(|op| op.map(|op| op.id()))
+        }))
+        .expect_err("Rebase::next did not resume the panic");
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"checkout progress"));
+        assert!(!crate::panic::panicked());
     }
 
     #[test]
@@ -444,5 +477,22 @@ mod tests {
             assert_eq!(commit.author().email(), Ok("testemail"));
         }
         rebase.finish(None).unwrap();
+    }
+
+    #[test]
+    fn invalid_rebase_options_rewrite_notes_ref() {
+        let mut options = RebaseOptions::new();
+        let result = match options.rewrite_notes_ref("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
     }
 }

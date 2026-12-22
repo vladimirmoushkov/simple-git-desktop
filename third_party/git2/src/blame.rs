@@ -1,5 +1,5 @@
 use crate::util::{self, Binding};
-use crate::{raw, signature, Error, Oid, Repository, Signature};
+use crate::{raw, signature, Error, ErrorClass, ErrorCode, Oid, Repository, Signature};
 use libc::c_char;
 use std::iter::FusedIterator;
 use std::mem;
@@ -36,6 +36,22 @@ impl<'repo> Blame<'repo> {
     /// Lines that differ between the buffer and the committed version are
     /// marked as having a zero OID for their final_commit_id.
     pub fn blame_buffer(&self, buffer: &[u8]) -> Result<Blame<'_>, Error> {
+        // If the buffer is empty, and libgit2 has assertions enabled, it will
+        // abort due to a failing assertion. If libgit2 is in release mode and
+        // does not have assertions enabled it will instead emit an error;
+        // recreate that error handling here (but with a better message) to
+        // avoid aborting.
+        if buffer.is_empty() {
+            return Err(Error::new(
+                // Matches libgit2
+                ErrorCode::GenericError,
+                // Matches libgit2
+                ErrorClass::Invalid,
+                // libgit2 would say "invalid argument: 'buffer && buffer_len'"
+                // but let's have a nicer message
+                "buffer cannot be empty",
+            ));
+        }
         let mut raw = ptr::null_mut();
 
         unsafe {
@@ -51,7 +67,7 @@ impl<'repo> Blame<'repo> {
 
     /// Gets the number of hunks that exist in the blame structure.
     pub fn len(&self) -> usize {
-        unsafe { raw::git_blame_get_hunk_count(self.raw) as usize }
+        unsafe { raw::git_blame_hunkcount(self.raw) }
     }
 
     /// Return `true` is there is no hunk in the blame structure.
@@ -61,26 +77,22 @@ impl<'repo> Blame<'repo> {
 
     /// Gets the blame hunk at the given index.
     pub fn get_index(&self, index: usize) -> Option<BlameHunk<'_>> {
-        unsafe {
-            let ptr = raw::git_blame_get_hunk_byindex(self.raw(), index as u32);
-            if ptr.is_null() {
-                None
-            } else {
-                Some(BlameHunk::from_raw_const(ptr))
-            }
+        let ptr = unsafe { raw::git_blame_hunk_byindex(self.raw(), index) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { BlameHunk::from_raw_const(ptr) })
         }
     }
 
     /// Gets the hunk that relates to the given line number in the newest
     /// commit.
     pub fn get_line(&self, lineno: usize) -> Option<BlameHunk<'_>> {
-        unsafe {
-            let ptr = raw::git_blame_get_hunk_byline(self.raw(), lineno);
-            if ptr.is_null() {
-                None
-            } else {
-                Some(BlameHunk::from_raw_const(ptr))
-            }
+        let ptr = unsafe { raw::git_blame_hunk_byline(self.raw(), lineno) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { BlameHunk::from_raw_const(ptr) })
         }
     }
 
@@ -181,12 +193,11 @@ impl<'blame> BlameHunk<'blame> {
     ///
     /// Note: `None` could be returned for non-unicode paths on Windows.
     pub fn path(&self) -> Option<&Path> {
-        unsafe {
-            if let Some(bytes) = crate::opt_bytes(self, (*self.raw).orig_path) {
-                Some(util::bytes2path(bytes))
-            } else {
-                None
-            }
+        let opt_bytes = unsafe { crate::opt_bytes(self, (*self.raw).orig_path) };
+        if let Some(bytes) = opt_bytes {
+            Some(util::bytes2path(bytes))
+        } else {
+            None
         }
     }
 
@@ -209,7 +220,7 @@ impl<'blame> BlameHunk<'blame> {
     /// `Ok(None)` may be returned if there is no summary.
     pub fn summary(&self) -> Result<Option<&str>, Error> {
         match self.summary_bytes() {
-            Some(sb) => str::from_utf8(sb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(sb) => str::from_utf8(sb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -234,15 +245,14 @@ impl Default for BlameOptions {
 impl BlameOptions {
     /// Initialize options
     pub fn new() -> BlameOptions {
-        unsafe {
-            let mut raw: raw::git_blame_options = mem::zeroed();
-            assert_eq!(
-                raw::git_blame_init_options(&mut raw, raw::GIT_BLAME_OPTIONS_VERSION),
-                0
-            );
+        let mut raw: raw::git_blame_options = unsafe { mem::zeroed() };
 
-            Binding::from_raw(&raw as *const _ as *mut _)
-        }
+        assert_eq!(
+            unsafe { raw::git_blame_options_init(&mut raw, raw::GIT_BLAME_OPTIONS_VERSION) },
+            0
+        );
+
+        unsafe { Binding::from_raw(&raw as *const _ as *mut _) }
     }
 
     fn flag(&mut self, opt: u32, val: bool) -> &mut BlameOptions {
@@ -403,8 +413,8 @@ mod tests {
         let mut index = repo.index().unwrap();
 
         let root = repo.workdir().unwrap();
-        fs::create_dir(&root.join("foo")).unwrap();
-        File::create(&root.join("foo/bar")).unwrap();
+        fs::create_dir(root.join("foo")).unwrap();
+        File::create(root.join("foo/bar")).unwrap();
         index.add_path(Path::new("foo/bar")).unwrap();
 
         let committer_sig = crate::Signature::now("FizzBuzz", "bar@example.com")
@@ -474,10 +484,10 @@ mod tests {
             config.set_str("user.name", "name").unwrap();
             config.set_str("user.email", "email").unwrap();
 
-            fs::write(&path.join("README.md"), "Testing").unwrap();
+            fs::write(path.join("README.md"), "Testing").unwrap();
 
             let mut index = repo.index().unwrap();
-            index.add_path(&Path::new("README.md")).unwrap();
+            index.add_path(Path::new("README.md")).unwrap();
             index.write().unwrap();
 
             let id = index.write_tree().unwrap();
@@ -487,7 +497,7 @@ mod tests {
                 .unwrap();
         }
 
-        let blame = repo.blame_file(&Path::new("README.md"), None).unwrap();
+        let blame = repo.blame_file(Path::new("README.md"), None).unwrap();
         // This hunk is safe to use
         let hunk = blame.get_index(0).unwrap();
 
@@ -525,7 +535,7 @@ mod tests {
             assert_eq!(1, hunk.final_start_line());
             assert_eq!(0, hunk.orig_start_line());
             assert_eq!(Some(Path::new("README.md")), hunk.path());
-            assert_eq!(false, hunk.is_boundary());
+            assert!(!hunk.is_boundary());
             assert_eq!(1, hunk.lines_in_hunk());
             assert_eq!(Ok(None), hunk.summary());
             assert_eq!(None, hunk.summary_bytes());
@@ -544,5 +554,47 @@ mod tests {
             let original_committer = hunk.orig_committer();
             assert!(original_committer.is_none());
         }
+    }
+
+    #[test]
+    fn buffer_empty() {
+        // Regression tests for #1288
+        let td = tempfile::TempDir::new().unwrap();
+        let path = td.path();
+
+        let repo = crate::Repository::init(path).unwrap();
+
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("user.name", "name").unwrap();
+            config.set_str("user.email", "email").unwrap();
+
+            fs::write(path.join("README.md"), "Testing").unwrap();
+
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("README.md")).unwrap();
+            index.write().unwrap();
+
+            let id = index.write_tree().unwrap();
+            let tree = repo.find_tree(id).unwrap();
+            let sig = repo.signature().unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "Add README.md", &tree, &[])
+                .unwrap();
+        }
+
+        let blame = repo.blame_file(Path::new("README.md"), None).unwrap();
+        // Cannot use unwrap_err() because Blame does not implement Debug
+        let result = match blame.blame_buffer(b"") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::Invalid,
+                "buffer cannot be empty"
+            ),
+            result
+        );
     }
 }

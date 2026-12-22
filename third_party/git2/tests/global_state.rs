@@ -16,7 +16,7 @@ fn search_path() -> Result<(), Box<dyn std::error::Error>> {
 
     // Set
     unsafe {
-        opts::set_search_path(ConfigLevel::Global, &path)?;
+        opts::set_search_path(ConfigLevel::Global, path)?;
     }
     assert_eq!(
         unsafe { opts::get_search_path(ConfigLevel::Global) },

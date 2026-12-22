@@ -1,6 +1,6 @@
 # git2, patched
 
-This folder is the published crate **git2 0.21.0** with changes in five source files, so that text from a server (or a file name in a checkout) that is not
+This folder is the published crate **git2 0.22.0** with changes in five source files, so that text from a server (or a file name in a checkout) that is not
 UTF-8 cannot panic, and so that the SSH agent can be asked for one key. git2 turns the bytes a server sends (reference names, push refusal reasons, the host name of a
 certificate) into `&str` with `from_utf8(..).unwrap()` inside callbacks that libgit2 calls from its own threads (the
 Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
@@ -26,7 +26,7 @@ Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as 
 that reason. `diff -ru` of this folder against the published crate shows exactly the changes above:
 
 ```
-diff -ru ~/.cargo/registry/src/<index>/git2-0.21.0 third_party/git2
+diff -ru ~/.cargo/registry/src/<index>/git2-0.22.0 third_party/git2
 ```
 
 Not changed: the other `unwrap`s of `from_utf8` in git2 (reference, tag and worktree names) read the person's own

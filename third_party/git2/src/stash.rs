@@ -1,6 +1,6 @@
 use crate::build::CheckoutBuilder;
 use crate::util::{self, Binding};
-use crate::{panic, raw, IntoCString, Oid, Signature, StashApplyProgress, StashFlags};
+use crate::{panic, raw, Error, IntoCString, Oid, Signature, StashApplyProgress, StashFlags};
 use libc::{c_char, c_int, c_void, size_t};
 use std::ffi::{c_uint, CStr, CString};
 use std::mem;
@@ -45,14 +45,16 @@ impl<'a> StashSaveOptions<'a> {
     }
 
     /// Add to the array of paths patterns to build the stash.
-    pub fn pathspec<T: IntoCString>(&mut self, pathspec: T) -> &mut Self {
-        let s = util::cstring_to_repo_path(pathspec).unwrap();
+    pub fn pathspec<T: IntoCString>(&mut self, pathspec: T) -> Result<&mut Self, Error> {
+        let s = util::cstring_to_repo_path(pathspec)?;
         self.pathspec_ptrs.push(s.as_ptr());
         self.pathspec.push(s);
-        self
+        Ok(self)
     }
 
     /// Acquire a pointer to the underlying raw options.
+    ///
+    /// # Safety
     ///
     /// This function is unsafe as the pointer is only valid so long as this
     /// structure is not moved, modified, or used elsewhere.
@@ -71,13 +73,11 @@ impl<'a> StashSaveOptions<'a> {
 ///
 /// Return `true` to continue processing, or `false` to
 /// abort the stash application.
-// FIXME: This probably should have been pub(crate) since it is not used anywhere.
-pub type StashApplyProgressCb<'a> = dyn FnMut(StashApplyProgress) -> bool + 'a;
+pub(crate) type StashApplyProgressCb<'a> = dyn FnMut(StashApplyProgress) -> bool + 'a;
 
 /// This is a callback function you can provide to iterate over all the
 /// stashed states that will be invoked per entry.
-// FIXME: This probably should have been pub(crate) since it is not used anywhere.
-pub type StashCb<'a> = dyn FnMut(usize, &str, &Oid) -> bool + 'a;
+pub(crate) type StashCb<'a> = dyn FnMut(usize, &str, &Oid) -> bool + 'a;
 
 /// Stash application options structure
 pub struct StashApplyOptions<'cb> {
@@ -101,7 +101,7 @@ impl<'cb> StashApplyOptions<'cb> {
             raw_opts: unsafe { mem::zeroed() },
         };
         assert_eq!(
-            unsafe { raw::git_stash_apply_init_options(&mut opts.raw_opts, 1) },
+            unsafe { raw::git_stash_apply_options_init(&mut opts.raw_opts, 1) },
             0
         );
         opts
@@ -129,14 +129,18 @@ impl<'cb> StashApplyOptions<'cb> {
     {
         self.progress = Some(Box::new(callback) as Box<StashApplyProgressCb<'cb>>);
         self.raw_opts.progress_cb = Some(stash_apply_progress_cb);
-        self.raw_opts.progress_payload = self as *mut _ as *mut _;
         self
     }
 
     /// Pointer to a raw git_stash_apply_options
     pub fn raw(&mut self) -> &raw::git_stash_apply_options {
-        unsafe {
-            if let Some(opts) = self.checkout_options.as_mut() {
+        // Set the payload here instead of when the callback is registered, so
+        // that it still points at `self` if the options have been moved since.
+        if self.progress.is_some() {
+            self.raw_opts.payload = self as *mut _ as *mut _;
+        }
+        if let Some(opts) = self.checkout_options.as_mut() {
+            unsafe {
                 opts.configure(&mut self.raw_opts.checkout_options);
             }
         }
@@ -154,14 +158,14 @@ pub(crate) extern "C" fn stash_cb(
     stash_id: *const raw::git_oid,
     payload: *mut c_void,
 ) -> c_int {
-    panic::wrap(|| unsafe {
-        let data = &mut *(payload as *mut StashCbData<'_>);
+    panic::wrap(|| {
+        let data = unsafe { &mut *(payload as *mut StashCbData<'_>) };
         let res = {
             let callback = &mut data.callback;
             callback(
                 index,
-                CStr::from_ptr(message).to_str().unwrap(),
-                &Binding::from_raw(stash_id),
+                unsafe { CStr::from_ptr(message) }.to_str().unwrap(),
+                unsafe { &Binding::from_raw(stash_id) },
             )
         };
 
@@ -193,8 +197,8 @@ extern "C" fn stash_apply_progress_cb(
     progress: raw::git_stash_apply_progress_t,
     payload: *mut c_void,
 ) -> c_int {
-    panic::wrap(|| unsafe {
-        let options = &mut *(payload as *mut StashApplyOptions<'_>);
+    panic::wrap(|| {
+        let options = unsafe { &mut *(payload as *mut StashApplyOptions<'_>) };
         let res = {
             let callback = options.progress.as_mut().unwrap();
             callback(convert_progress(progress))
@@ -213,7 +217,7 @@ extern "C" fn stash_apply_progress_cb(
 mod tests {
     use crate::stash::{StashApplyOptions, StashSaveOptions};
     use crate::test::repo_init;
-    use crate::{IndexAddOption, Repository, StashFlags, Status};
+    use crate::{IndexAddOption, Repository, Signature, StashFlags, Status};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -230,12 +234,12 @@ mod tests {
         fs::write(&p, "data".as_bytes()).unwrap();
 
         let rel_p = Path::new("file_b.txt");
-        assert!(repo.status_file(&rel_p).unwrap() == Status::WT_NEW);
+        assert!(repo.status_file(rel_p).unwrap() == Status::WT_NEW);
 
         repo.stash_save(&signature, "msg1", Some(StashFlags::INCLUDE_UNTRACKED))
             .unwrap();
 
-        assert!(repo.status_file(&rel_p).is_err());
+        assert!(repo.status_file(rel_p).is_err());
 
         let mut count = 0;
         repo.stash_foreach(|index, name, _oid| {
@@ -291,6 +295,26 @@ mod tests {
     }
 
     #[test]
+    fn stash_apply_progress_cb_after_options_moved() {
+        make_stash(|repo| {
+            let mut count = 0;
+            {
+                let mut options = StashApplyOptions::new();
+                options.progress_cb(|_progress| {
+                    count += 1;
+                    true
+                });
+                // Move the callback to another value after registering it.
+                let mut moved = StashApplyOptions::new();
+                std::mem::swap(&mut options, &mut moved);
+                repo.stash_apply(0, Some(&mut moved)).unwrap();
+            }
+            assert!(count > 0);
+            assert!(count_stash(repo) == 1)
+        })
+    }
+
+    #[test]
     fn test_stash_save2_msg_none() {
         let (_td, mut repo) = repo_init();
         let signature = repo.signature().unwrap();
@@ -336,7 +360,7 @@ mod tests {
         assert_eq!(repo.statuses(None).unwrap().len(), 2);
 
         let mut opt = StashSaveOptions::new(signature);
-        opt.pathspec("file_a");
+        opt.pathspec("file_a").expect("Should be a valid path spec");
         repo.stash_save_ext(Some(&mut opt)).unwrap();
 
         assert_eq!(repo.statuses(None).unwrap().len(), 0);
@@ -344,5 +368,24 @@ mod tests {
         repo.stash_pop(0, None).unwrap();
 
         assert_eq!(repo.statuses(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_stash_invalid_path() {
+        let sig = Signature::now("name", "email").unwrap();
+        let mut opts = StashSaveOptions::new(sig);
+        // Cannot use unwrap_err() because StashSaveOptions does not implement Debug
+        let result = match opts.pathspec("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
     }
 }

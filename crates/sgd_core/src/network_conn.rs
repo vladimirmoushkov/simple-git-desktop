@@ -883,7 +883,9 @@ impl<'a> Link<'a> {
                 options.auto();
             }
             (crate::network_policy::ProxyChoice::Url(_), Some(raw)) => {
-                options.url(raw.trim());
+                // git2 0.22 refuses a NUL byte, which a configuration value cannot hold. (F-phase: make a refusal
+                // stop the connection instead of going direct.)
+                let _ = options.url(raw.trim());
             }
             _ => {}
         }

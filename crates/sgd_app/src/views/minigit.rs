@@ -341,7 +341,7 @@ fn init(directory: &Path, args: &[&str]) -> Result<String> {
     options.mkdir(true).bare(flags.contains(&"--bare"));
     for flag in &flags {
         if let Some(branch) = flag.strip_prefix("--initial-branch=") {
-            options.initial_head(branch);
+            options.initial_head(branch)?;
         }
     }
     let path = rest.first().map_or_else(|| directory.to_path_buf(), |path| absolute(directory, path));
@@ -419,7 +419,7 @@ fn branch(directory: &Path, args: &[&str]) -> Result<String> {
         let mut text = String::new();
         for entry in repo.branches(Some(git2::BranchType::Local))? {
             let (branch, _) = entry?;
-            let name = branch.name()?.unwrap_or_default().to_string();
+            let name = branch.name()?.to_string();
             if rest.first().is_none_or(|wanted| *wanted == name.as_str()) {
                 text.push_str(&format!("{} {name}\n", if current.as_deref() == Some(name.as_str()) { '*' } else { ' ' }));
             }
@@ -809,7 +809,7 @@ fn clone(directory: &Path, args: &[&str]) -> Result<String> {
     let [url, destination] = rest.as_slice() else { bail!("clone: `clone <url> <folder>` is supported") };
     let mut builder = git2::build::RepoBuilder::new();
     if let Some(branch) = branch {
-        builder.branch(branch);
+        builder.branch(branch)?;
     }
     builder.clone(url, &absolute(directory, destination))?;
     Ok(String::new())
@@ -922,7 +922,7 @@ fn worktree(directory: &Path, args: &[&str]) -> Result<String> {
 
 /// The names of the linked worktrees' administrative folders.
 fn worktree_names(repo: &Repository) -> Result<Vec<String>> {
-    Ok(repo.worktrees()?.iter().filter_map(|name| name.ok().flatten().map(str::to_string)).collect())
+    Ok(repo.worktrees()?.iter().filter_map(|name| name.ok().map(str::to_string)).collect())
 }
 
 fn find_worktree(repo: &Repository, path: &Path) -> Result<git2::Worktree> {

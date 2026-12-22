@@ -343,7 +343,10 @@ pub fn render_conflict(
     };
     let base = ancestor.unwrap_or(&empty);
     let mut options = MergeFileOptions::new();
-    options.ancestor_label(&labels.base).our_label(&labels.ours).their_label(&labels.theirs);
+    let label = |e: git2::Error| super::fatal(&e);
+    options.ancestor_label(&labels.base).map_err(label)?;
+    options.our_label(&labels.ours).map_err(label)?;
+    options.their_label(&labels.theirs).map_err(label)?;
     match style {
         Style::Merge => {}
         Style::Diff3 => {

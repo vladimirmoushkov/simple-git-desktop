@@ -66,7 +66,7 @@ impl MergeOptions {
         let mut opts = MergeOptions {
             raw: unsafe { mem::zeroed() },
         };
-        assert_eq!(unsafe { raw::git_merge_init_options(&mut opts.raw, 1) }, 0);
+        assert_eq!(unsafe { raw::git_merge_options_init(&mut opts.raw, 1) }, 0);
         opts
     }
 
@@ -182,6 +182,11 @@ impl MergeOptions {
     }
 
     /// Acquire a pointer to the underlying raw options.
+    ///
+    /// # Safety
+    ///
+    /// The provided pointer must not be used to manipulate the options, and
+    /// must not outlive the [`MergeOptions`] instance.
     pub unsafe fn raw(&self) -> *const raw::git_merge_options {
         &self.raw as *const _
     }
@@ -230,8 +235,8 @@ impl MergeFileOptions {
 
     /// Label for the ancestor file side of the conflict which will be prepended
     /// to labels in diff3-format merge files.
-    pub fn ancestor_label<T: IntoCString>(&mut self, t: T) -> &mut MergeFileOptions {
-        self.ancestor_label = Some(t.into_c_string().unwrap());
+    pub fn ancestor_label<T: IntoCString>(&mut self, t: T) -> Result<&mut MergeFileOptions, Error> {
+        self.ancestor_label = Some(t.into_c_string()?);
 
         self.raw.ancestor_label = self
             .ancestor_label
@@ -239,13 +244,13 @@ impl MergeFileOptions {
             .map(|s| s.as_ptr())
             .unwrap_or(ptr::null());
 
-        self
+        Ok(self)
     }
 
     /// Label for our file side of the conflict which will be prepended to labels
     /// in merge files.
-    pub fn our_label<T: IntoCString>(&mut self, t: T) -> &mut MergeFileOptions {
-        self.our_label = Some(t.into_c_string().unwrap());
+    pub fn our_label<T: IntoCString>(&mut self, t: T) -> Result<&mut MergeFileOptions, Error> {
+        self.our_label = Some(t.into_c_string()?);
 
         self.raw.our_label = self
             .our_label
@@ -253,13 +258,13 @@ impl MergeFileOptions {
             .map(|s| s.as_ptr())
             .unwrap_or(ptr::null());
 
-        self
+        Ok(self)
     }
 
     /// Label for their file side of the conflict which will be prepended to labels
     /// in merge files.
-    pub fn their_label<T: IntoCString>(&mut self, t: T) -> &mut MergeFileOptions {
-        self.their_label = Some(t.into_c_string().unwrap());
+    pub fn their_label<T: IntoCString>(&mut self, t: T) -> Result<&mut MergeFileOptions, Error> {
+        self.their_label = Some(t.into_c_string()?);
 
         self.raw.their_label = self
             .their_label
@@ -267,7 +272,7 @@ impl MergeFileOptions {
             .map(|s| s.as_ptr())
             .unwrap_or(ptr::null());
 
-        self
+        Ok(self)
     }
 
     /// Specify a side to favor for resolving conflicts
@@ -362,7 +367,7 @@ impl MergeFileResult {
     /// returns `Ok(None)` if a filename conflict would occur
     pub fn path(&self) -> Result<Option<&str>, Error> {
         match self.path_bytes() {
-            Some(pb) => str::from_utf8(pb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(pb) => str::from_utf8(pb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -379,7 +384,18 @@ impl MergeFileResult {
 
     /// The contents of the merge.
     pub fn content(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.raw.ptr as *const u8, self.raw.len as usize) }
+        // If the pointer is null, slice::from_raw_parts() cannot be used
+        let ptr = self.raw.ptr as *const u8;
+        let len = self.raw.len as usize;
+        if ptr.is_null() {
+            assert_eq!(
+                0, len,
+                "git_merge_file_result has a null pointer for data of len {}",
+                len
+            );
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 }
 
@@ -462,8 +478,8 @@ impl<'a> MergeFileInput<'a> {
     }
 
     /// Sets the path of the file.
-    pub fn path<T: IntoCString>(&mut self, t: T) -> &mut MergeFileInput<'a> {
-        self.path = Some(t.into_c_string().unwrap());
+    pub fn path<T: IntoCString>(&mut self, t: T) -> Result<&mut MergeFileInput<'a>, Error> {
+        self.path = Some(t.into_c_string()?);
 
         self.raw.path = self
             .path
@@ -471,7 +487,7 @@ impl<'a> MergeFileInput<'a> {
             .map(|s| s.as_ptr())
             .unwrap_or(ptr::null());
 
-        self
+        Ok(self)
     }
 
     /// Sets the mode of the file.
@@ -488,12 +504,13 @@ pub fn merge_file(
     theirs: &MergeFileInput<'_>,
     opts: Option<&mut MergeFileOptions>,
 ) -> Result<MergeFileResult, Error> {
-    unsafe {
-        let ancestor = ancestor.raw();
-        let ours = ours.raw();
-        let theirs = theirs.raw();
+    crate::init();
+    let ancestor = ancestor.raw();
+    let ours = ours.raw();
+    let theirs = theirs.raw();
 
-        let mut ret = mem::zeroed();
+    let mut ret = unsafe { mem::zeroed() };
+    unsafe {
         try_call!(raw::git_merge_file(
             &mut ret,
             ancestor,
@@ -516,26 +533,27 @@ mod tests {
         let file_path = Path::new("file");
         let base = {
             let mut input = MergeFileInput::new();
-            input.content(b"base").path(file_path);
+            input.content(b"base").path(file_path).expect("valid path");
             input
         };
 
         let ours = {
             let mut input = MergeFileInput::new();
-            input.content(b"foo").path(file_path);
+            input.content(b"foo").path(file_path).expect("valid path");
             input
         };
 
         let theirs = {
             let mut input = MergeFileInput::new();
-            input.content(b"bar").path(file_path);
+            input.content(b"bar").path(file_path).expect("valid path");
             input
         };
 
         let mut opts = MergeFileOptions::new();
-        opts.ancestor_label("ancestor");
-        opts.our_label("ours");
-        opts.their_label("theirs");
+        opts.ancestor_label("ancestor")
+            .expect("valid ancestor label");
+        opts.our_label("ours").expect("valid our label");
+        opts.their_label("theirs").expect("valid their label");
         opts.style_diff3(true);
         let merge_file_result = crate::merge_file(&base, &ours, &theirs, Some(&mut opts)).unwrap();
 
@@ -551,6 +569,98 @@ base
 bar
 >>>>>>> theirs
 ",
+        );
+    }
+
+    #[test]
+    fn test_merge_no_content() {
+        // Trigger calls to git2::init(), otherwise the use of libgit2 stuff
+        // fails, e.g. the unwrapping below reports
+        // `called `Result::unwrap()` on an `Err` value: Error { code: -1, klass: 0, message: "no error" }`
+        crate::init();
+
+        // Create a merge result with empty content
+        let base = MergeFileInput::new();
+        let ours = MergeFileInput::new();
+        let theirs = MergeFileInput::new();
+        let result = crate::merge_file(&base, &ours, &theirs, None).unwrap();
+
+        // These are all okay
+        assert!(result.is_automergeable());
+        assert_eq!(Ok(Some("file.txt")), result.path());
+        assert_eq!(Some("file.txt".as_bytes()), result.path_bytes());
+        assert_eq!(33188, result.mode());
+
+        // This triggered unsoundness
+        let expected: &[u8] = &[];
+        assert_eq!(expected, result.content());
+    }
+
+    #[test]
+    fn invalid_merge_file_options_ancestor_label() {
+        let mut options = MergeFileOptions::new();
+        let result = match options.ancestor_label("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_merge_file_options_our_label() {
+        let mut options = MergeFileOptions::new();
+        let result = match options.our_label("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_merge_file_options_their_label() {
+        let mut options = MergeFileOptions::new();
+        let result = match options.their_label("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_merge_file_input_path() {
+        let mut input = MergeFileInput::new();
+        let result = match input.path("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
         );
     }
 }

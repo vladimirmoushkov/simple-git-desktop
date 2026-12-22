@@ -599,7 +599,8 @@ fn plan_folder(
         .renames_head_to_index(false)
         .renames_index_to_workdir(false)
         .disable_pathspec_match(true)
-        .pathspec(path);
+        .pathspec(path)
+        .map_err(|e| super::fatal(&e))?;
     let statuses = txn.repo.statuses(Some(&mut options)).map_err(|e| super::fatal(&e))?;
     // (path, whether Git's rules must still be asked)
     let mut found_adds: Vec<(String, bool)> = Vec::new();

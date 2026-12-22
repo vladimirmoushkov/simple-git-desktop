@@ -33,7 +33,7 @@ pub struct RemoteCallbacks<'a> {
 ///
 /// * `url` - the resource for which the credentials are required.
 /// * `username_from_url` - the username that was embedded in the URL, or `None`
-///                         if it was not included.
+///   if it was not included.
 /// * `allowed_types` - a bitmask stating which cred types are OK to return.
 pub type Credentials<'a> =
     dyn FnMut(&str, Option<&str>, CredentialType) -> Result<Cred, Error> + 'a;
@@ -259,93 +259,96 @@ impl<'a> Binding for RemoteCallbacks<'a> {
     }
 
     fn raw(&self) -> raw::git_remote_callbacks {
-        unsafe {
-            let mut callbacks: raw::git_remote_callbacks = mem::zeroed();
-            assert_eq!(
-                raw::git_remote_init_callbacks(&mut callbacks, raw::GIT_REMOTE_CALLBACKS_VERSION),
-                0
-            );
-            if self.progress.is_some() {
-                callbacks.transfer_progress = Some(transfer_progress_cb);
-            }
-            if self.credentials.is_some() {
-                callbacks.credentials = Some(credentials_cb);
-            }
-            if self.sideband_progress.is_some() {
-                callbacks.sideband_progress = Some(sideband_progress_cb);
-            }
-            if self.certificate_check.is_some() {
-                callbacks.certificate_check = Some(certificate_check_cb);
-            }
-            if self.push_update_reference.is_some() {
-                callbacks.push_update_reference = Some(push_update_reference_cb);
-            }
-            if self.push_progress.is_some() {
-                callbacks.push_transfer_progress = Some(push_transfer_progress_cb);
-            }
-            if self.pack_progress.is_some() {
-                callbacks.pack_progress = Some(pack_progress_cb);
-            }
-            if self.update_tips.is_some() {
-                let f: extern "C" fn(
-                    *const c_char,
-                    *const raw::git_oid,
-                    *const raw::git_oid,
-                    *mut c_void,
-                ) -> c_int = update_tips_cb;
-                callbacks.update_tips = Some(f);
-            }
-            if self.push_negotiation.is_some() {
-                callbacks.push_negotiation = Some(push_negotiation_cb);
-            }
-            callbacks.payload = self as *const _ as *mut _;
-            callbacks
+        let mut callbacks: raw::git_remote_callbacks = unsafe { mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                raw::git_remote_init_callbacks(&mut callbacks, raw::GIT_REMOTE_CALLBACKS_VERSION)
+            },
+            0
+        );
+
+        if self.progress.is_some() {
+            callbacks.transfer_progress = Some(transfer_progress_cb);
         }
+        if self.credentials.is_some() {
+            callbacks.credentials = Some(credentials_cb);
+        }
+        if self.sideband_progress.is_some() {
+            callbacks.sideband_progress = Some(sideband_progress_cb);
+        }
+        if self.certificate_check.is_some() {
+            callbacks.certificate_check = Some(certificate_check_cb);
+        }
+        if self.push_update_reference.is_some() {
+            callbacks.push_update_reference = Some(push_update_reference_cb);
+        }
+        if self.push_progress.is_some() {
+            callbacks.push_transfer_progress = Some(push_transfer_progress_cb);
+        }
+        if self.pack_progress.is_some() {
+            callbacks.pack_progress = Some(pack_progress_cb);
+        }
+        if self.update_tips.is_some() {
+            let f: extern "C" fn(
+                *const c_char,
+                *const raw::git_oid,
+                *const raw::git_oid,
+                *mut c_void,
+            ) -> c_int = update_tips_cb;
+            callbacks.update_tips = Some(f);
+        }
+        if self.push_negotiation.is_some() {
+            callbacks.push_negotiation = Some(push_negotiation_cb);
+        }
+        callbacks.payload = self as *const _ as *mut _;
+        callbacks
     }
 }
 
 extern "C" fn credentials_cb(
-    ret: *mut *mut raw::git_cred,
+    ret: *mut *mut raw::git_credential,
     url: *const c_char,
     username_from_url: *const c_char,
     allowed_types: c_uint,
     payload: *mut c_void,
 ) -> c_int {
-    unsafe {
-        let ok = panic::wrap(|| {
-            let payload = &mut *(payload as *mut RemoteCallbacks<'_>);
-            let callback = payload
-                .credentials
-                .as_mut()
-                .ok_or(raw::GIT_PASSTHROUGH as c_int)?;
+    let ok = panic::wrap(|| {
+        let payload = unsafe { &mut *(payload as *mut RemoteCallbacks<'_>) };
+        let callback = payload
+            .credentials
+            .as_mut()
+            .ok_or(raw::GIT_PASSTHROUGH as c_int)?;
+        unsafe {
             *ret = ptr::null_mut();
-            let url = str::from_utf8(CStr::from_ptr(url).to_bytes())
-                .map_err(|_| raw::GIT_PASSTHROUGH as c_int)?;
-            let username_from_url = match crate::opt_bytes(&url, username_from_url) {
-                Some(username) => {
-                    Some(str::from_utf8(username).map_err(|_| raw::GIT_PASSTHROUGH as c_int)?)
-                }
-                None => None,
-            };
-
-            let cred_type = CredentialType::from_bits_truncate(allowed_types as u32);
-
-            callback(url, username_from_url, cred_type).map_err(|e| e.raw_set_git_error())
-        });
-        match ok {
-            Some(Ok(cred)) => {
-                // Turns out it's a memory safety issue if we pass through any
-                // and all credentials into libgit2
-                if allowed_types & (cred.credtype() as c_uint) != 0 {
-                    *ret = cred.unwrap();
-                    0
-                } else {
-                    raw::GIT_PASSTHROUGH as c_int
-                }
-            }
-            Some(Err(e)) => e,
-            None => -1,
         }
+        let url = str::from_utf8(unsafe { CStr::from_ptr(url) }.to_bytes())
+            .map_err(|_| raw::GIT_PASSTHROUGH as c_int)?;
+        let username_from_url = match unsafe { crate::opt_bytes(&url, username_from_url) } {
+            Some(username) => {
+                Some(str::from_utf8(username).map_err(|_| raw::GIT_PASSTHROUGH as c_int)?)
+            }
+            None => None,
+        };
+
+        let cred_type = CredentialType::from_bits_truncate(allowed_types as u32);
+
+        callback(url, username_from_url, cred_type).map_err(|e| unsafe { e.raw_set_git_error() })
+    });
+    match ok {
+        Some(Ok(cred)) => {
+            // Turns out it's a memory safety issue if we pass through any
+            // and all credentials into libgit2
+            if allowed_types & (cred.credtype() as c_uint) != 0 {
+                unsafe {
+                    *ret = cred.unwrap();
+                }
+                0
+            } else {
+                raw::GIT_PASSTHROUGH as c_int
+            }
+        }
+        Some(Err(e)) => e,
+        None => -1,
     }
 }
 
@@ -353,13 +356,13 @@ extern "C" fn transfer_progress_cb(
     stats: *const raw::git_indexer_progress,
     payload: *mut c_void,
 ) -> c_int {
-    let ok = panic::wrap(|| unsafe {
-        let payload = &mut *(payload as *mut RemoteCallbacks<'_>);
+    let ok = panic::wrap(|| {
+        let payload = unsafe { &mut *(payload as *mut RemoteCallbacks<'_>) };
         let callback = match payload.progress {
             Some(ref mut c) => c,
             None => return true,
         };
-        let progress = Binding::from_raw(stats);
+        let progress = unsafe { Binding::from_raw(stats) };
         callback(progress)
     });
     if ok == Some(true) {
@@ -370,13 +373,13 @@ extern "C" fn transfer_progress_cb(
 }
 
 extern "C" fn sideband_progress_cb(str: *const c_char, len: c_int, payload: *mut c_void) -> c_int {
-    let ok = panic::wrap(|| unsafe {
-        let payload = &mut *(payload as *mut RemoteCallbacks<'_>);
+    let ok = panic::wrap(|| {
+        let payload = unsafe { &mut *(payload as *mut RemoteCallbacks<'_>) };
         let callback = match payload.sideband_progress {
             Some(ref mut c) => c,
             None => return true,
         };
-        let buf = slice::from_raw_parts(str as *const u8, len as usize);
+        let buf = unsafe { slice::from_raw_parts(str as *const u8, len as usize) };
         callback(buf)
     });
     if ok == Some(true) {
@@ -392,17 +395,17 @@ extern "C" fn update_tips_cb(
     b: *const raw::git_oid,
     data: *mut c_void,
 ) -> c_int {
-    let ok = panic::wrap(|| unsafe {
-        let payload = &mut *(data as *mut RemoteCallbacks<'_>);
+    let ok = panic::wrap(|| {
+        let payload = unsafe { &mut *(data as *mut RemoteCallbacks<'_>) };
         let callback = match payload.update_tips {
             Some(ref mut c) => c,
             None => return true,
         };
         // Simple Git Desktop: text from a server may not be UTF-8; it is shown with replacement characters
-        let refname = String::from_utf8_lossy(CStr::from_ptr(refname).to_bytes());
+        let refname = String::from_utf8_lossy(unsafe { CStr::from_ptr(refname) }.to_bytes());
         let refname = &*refname;
-        let a = Binding::from_raw(a);
-        let b = Binding::from_raw(b);
+        let a = unsafe { Binding::from_raw(a) };
+        let b = unsafe { Binding::from_raw(b) };
         callback(refname, a, b)
     });
     if ok == Some(true) {
@@ -418,14 +421,14 @@ extern "C" fn certificate_check_cb(
     hostname: *const c_char,
     data: *mut c_void,
 ) -> c_int {
-    let ok = panic::wrap(|| unsafe {
-        let payload = &mut *(data as *mut RemoteCallbacks<'_>);
+    let ok = panic::wrap(|| {
+        let payload = unsafe { &mut *(data as *mut RemoteCallbacks<'_>) };
         let callback = match payload.certificate_check {
             Some(ref mut c) => c,
             None => return Ok(CertificateCheckStatus::CertificatePassthrough),
         };
-        let cert = Binding::from_raw(cert);
-        let hostname = String::from_utf8_lossy(CStr::from_ptr(hostname).to_bytes());
+        let cert = unsafe { Binding::from_raw(cert) };
+        let hostname = String::from_utf8_lossy(unsafe { CStr::from_ptr(hostname) }.to_bytes());
         let hostname = &*hostname;
         callback(&cert, hostname)
     });
@@ -445,21 +448,21 @@ extern "C" fn push_update_reference_cb(
     status: *const c_char,
     data: *mut c_void,
 ) -> c_int {
-    panic::wrap(|| unsafe {
-        let payload = &mut *(data as *mut RemoteCallbacks<'_>);
+    panic::wrap(|| {
+        let payload = unsafe { &mut *(data as *mut RemoteCallbacks<'_>) };
         let callback = match payload.push_update_reference {
             Some(ref mut c) => c,
             None => return 0,
         };
-        let refname = String::from_utf8_lossy(CStr::from_ptr(refname).to_bytes());
+        let refname = String::from_utf8_lossy(unsafe { CStr::from_ptr(refname) }.to_bytes());
         let status = if status.is_null() {
             None
         } else {
-            Some(String::from_utf8_lossy(CStr::from_ptr(status).to_bytes()))
+            Some(String::from_utf8_lossy(unsafe { CStr::from_ptr(status) }.to_bytes()))
         };
         match callback(&refname, status.as_deref()) {
             Ok(()) => 0,
-            Err(e) => e.raw_set_git_error(),
+            Err(e) => unsafe { e.raw_set_git_error() },
         }
     })
     .unwrap_or(-1)
@@ -471,8 +474,8 @@ extern "C" fn push_transfer_progress_cb(
     bytes: size_t,
     data: *mut c_void,
 ) -> c_int {
-    panic::wrap(|| unsafe {
-        let payload = &mut *(data as *mut RemoteCallbacks<'_>);
+    panic::wrap(|| {
+        let payload = unsafe { &mut *(data as *mut RemoteCallbacks<'_>) };
         let callback = match payload.push_progress {
             Some(ref mut c) => c,
             None => return 0,
@@ -491,14 +494,14 @@ extern "C" fn pack_progress_cb(
     total: c_uint,
     data: *mut c_void,
 ) -> c_int {
-    panic::wrap(|| unsafe {
-        let payload = &mut *(data as *mut RemoteCallbacks<'_>);
+    panic::wrap(|| {
+        let payload = unsafe { &mut *(data as *mut RemoteCallbacks<'_>) };
         let callback = match payload.pack_progress {
             Some(ref mut c) => c,
             None => return 0,
         };
 
-        let stage = Binding::from_raw(stage);
+        let stage = unsafe { Binding::from_raw(stage) };
 
         callback(stage, current as usize, total as usize);
 
@@ -512,17 +515,17 @@ extern "C" fn push_negotiation_cb(
     len: size_t,
     payload: *mut c_void,
 ) -> c_int {
-    panic::wrap(|| unsafe {
-        let payload = &mut *(payload as *mut RemoteCallbacks<'_>);
+    panic::wrap(|| {
+        let payload = unsafe { &mut *(payload as *mut RemoteCallbacks<'_>) };
         let callback = match payload.push_negotiation {
             Some(ref mut c) => c,
             None => return 0,
         };
 
-        let updates = slice::from_raw_parts(updates as *mut PushUpdate<'_>, len);
+        let updates = unsafe { slice::from_raw_parts(updates as *mut PushUpdate<'_>, len) };
         match callback(updates) {
             Ok(()) => 0,
-            Err(e) => e.raw_set_git_error(),
+            Err(e) => unsafe { e.raw_set_git_error() },
         }
     })
     .unwrap_or(-1)

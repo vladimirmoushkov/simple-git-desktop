@@ -1,11 +1,13 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.9+1.9.8** (libgit2 1.9.8, a security release) with changes to libgit2 in ten files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
-copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (687 files,
-8.7 MB), plus this README; the `.crate` file's SHA-256 (`a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3`)
-is the `checksum` crates.io's API gives for that version. The patches were written against 0.18.8+1.9.7 and apply to
-0.18.9+1.9.8 unchanged (only `util/net.c` moved, by 19 to 41 lines; the hunk headers below keep the 1.9.7 line numbers). `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in eleven files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what. It replaces the crates.io
+copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
+plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
+is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
+to 2.0.0 with offsets (the hunk headers below keep the 1.9.7 line numbers), except the `lib.rs` declaration, which moved
+next to `git_credential_ssh_key_from_agent` (the `git_cred_*` names are deprecated in 0.19), and one hunk of `util/net.c`
+(the redirect function), which 2.0 changed around: its own check for control characters in a redirect path stays. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
 are and the diffs below are exact.
 
 ## Why (1: the Git probe)
@@ -1419,19 +1421,19 @@ app tells from a refused key.
 ```diff
 --- a/lib.rs
 +++ b/lib.rs
-@@ -3547,6 +3547,12 @@
-         payload: *mut c_void,
+@@ -3829,6 +3829,12 @@
+         out: *mut *mut git_credential,
+         username: *const c_char,
      ) -> c_int;
-     pub fn git_cred_ssh_key_from_agent(out: *mut *mut git_cred, username: *const c_char) -> c_int;
 +    /// Simple Git Desktop: the agent, offering only the key whose public half is `publickey` (base64).
 +    pub fn git_credential_ssh_key_from_agent_matching(
-+        out: *mut *mut git_cred,
++        out: *mut *mut git_credential,
 +        username: *const c_char,
 +        publickey: *const c_char,
 +    ) -> c_int;
+     #[deprecated(since = "0.19.0", note = "use `git_credential_ssh_key_new`")]
      pub fn git_cred_ssh_key_new(
-         out: *mut *mut git_cred,
-         username: *const c_char,
+         out: *mut *mut git_credential,
 ```
 
 ### 6. attr.c (an attribute lookup does not resolve the folder again)
@@ -1475,9 +1477,46 @@ without and with the patch. Measured at 20,000 files with no attributes, the che
  		error = git_fs_path_dirname_r(&dir, path);
 ```
 
+### 7. diff_generate.c (a read never refreshes the index)
+
+libgit2 2.0 made a status or a working-folder diff refresh the stat data of index entries it finds unchanged, and write the
+index, "on a best-effort basis" unless the caller says otherwise (`git_index_update_t`, `GIT_INDEX_UPDATE_DEFAULT`). The app
+writes the index only under its own `index.lock` (`IndexTxn`), and Git may hold that lock at the same moment; a read that
+writes the file behind both changes what they are working on. The patch makes the default "no update", as in libgit2 1.9.
+A caller that wants the refresh still asks for it (`GIT_INDEX_UPDATE_BEST_EFFORT` or `_REQUIRED`); the app never does.
+
+Test: `cargo test -p sgd_core --test native_index_untouched` (the index file's bytes and modification time are the same
+after the engine's status, a working-folder diff and a refresh, on a checkout whose files are racily clean).
+
+```diff
+--- a/libgit2/src/libgit2/diff_generate.c
++++ b/libgit2/src/libgit2/diff_generate.c
+@@ -1296,10 +1296,16 @@
+ 	    (index = git_iterator_index(index_iter)) == NULL)
+ 		mode = GIT_INDEX_UPDATE_NONE;
+ 
++	/*
++	 * Simple Git Desktop: a read never writes the index unless its caller
++	 * asks for it (GIT_INDEX_UPDATE_BEST_EFFORT or _REQUIRED), as in
++	 * libgit2 1.9. The app writes the index only under its own lock, and a
++	 * status or diff that refreshed the stat data behind it would change
++	 * the file the app (or Git, which may hold index.lock) is working on.
++	 * See third_party/libgit2-sys/README.md in the repository.
++	 */
+ 	if (mode == GIT_INDEX_UPDATE_DEFAULT)
+-		mode = git_index__optional_locks_enabled(diff->base.repo) ?
+-			GIT_INDEX_UPDATE_BEST_EFFORT :
+-			GIT_INDEX_UPDATE_NONE;
++		mode = GIT_INDEX_UPDATE_NONE;
+ 
+ 	/*
+ 	 * A best-effort update must not write an in-memory index, nor
+```
+
 ## Licence
 
-libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); the crate's own files are MIT OR Apache-2.0
+libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
+Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`); the crate's own files are MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.

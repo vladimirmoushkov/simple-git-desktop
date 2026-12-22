@@ -23,7 +23,7 @@ impl<'repo> Submodule<'repo> {
     /// Returns `Ok(None)` if the branch is not yet available.
     pub fn branch(&self) -> Result<Option<&str>, Error> {
         match self.branch_bytes() {
-            Some(bb) => str::from_utf8(bb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(bb) => str::from_utf8(bb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -42,9 +42,9 @@ impl<'repo> Submodule<'repo> {
         &mut self,
         opts: Option<&mut SubmoduleUpdateOptions<'_>>,
     ) -> Result<Repository, Error> {
+        let mut raw_repo = ptr::null_mut();
+        let raw_opts = opts.map(|o| unsafe { o.raw() });
         unsafe {
-            let raw_opts = opts.map(|o| o.raw());
-            let mut raw_repo = ptr::null_mut();
             try_call!(raw::git_submodule_clone(
                 &mut raw_repo,
                 self.raw,
@@ -58,26 +58,25 @@ impl<'repo> Submodule<'repo> {
     ///
     /// Returns `Ok(None)` if the URL isn't present
     pub fn url(&self) -> Result<Option<&str>, Error> {
-        match self.opt_url_bytes() {
-            Some(oub) => str::from_utf8(oub).map(|s| Some(s)).map_err(|e| e.into()),
+        match self.url_bytes() {
+            Some(oub) => str::from_utf8(oub).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
 
     /// Get the URL for the submodule.
-    #[doc(hidden)]
-    #[deprecated(note = "renamed to `opt_url_bytes`")]
-    pub fn url_bytes(&self) -> &[u8] {
-        self.opt_url_bytes().unwrap()
+    ///
+    /// Returns `None` if the URL isn't present
+    pub fn url_bytes(&self) -> Option<&[u8]> {
+        unsafe { crate::opt_bytes(self, raw::git_submodule_url(self.raw)) }
     }
 
     /// Get the URL for the submodule.
     ///
     /// Returns `None` if the URL isn't present
-    // TODO: delete this method and fix the signature of `url_bytes` on next
-    // major version bump
+    #[deprecated(since = "0.22.0", note = "use `Submodule::url_bytes` instead")]
     pub fn opt_url_bytes(&self) -> Option<&[u8]> {
-        unsafe { crate::opt_bytes(self, raw::git_submodule_url(self.raw)) }
+        self.url_bytes()
     }
 
     /// Get the submodule's name.
@@ -146,12 +145,12 @@ impl<'repo> Submodule<'repo> {
     ///
     /// This function can be called to init and set up a submodule repository
     /// from a submodule in preparation to clone it from its remote.
-
+    ///
     /// use_gitlink: Should the workdir contain a gitlink to the repo in
     /// .git/modules vs. repo directly in workdir.
     pub fn repo_init(&mut self, use_gitlink: bool) -> Result<Repository, Error> {
+        let mut raw_repo = ptr::null_mut();
         unsafe {
-            let mut raw_repo = ptr::null_mut();
             try_call!(raw::git_submodule_repo_init(
                 &mut raw_repo,
                 self.raw,
@@ -239,8 +238,8 @@ impl<'repo> Submodule<'repo> {
         init: bool,
         opts: Option<&mut SubmoduleUpdateOptions<'_>>,
     ) -> Result<(), Error> {
+        let mut raw_opts = opts.map(|o| unsafe { o.raw() });
         unsafe {
-            let mut raw_opts = opts.map(|o| o.raw());
             try_call!(raw::git_submodule_update(
                 self.raw,
                 init as c_int,
@@ -290,16 +289,15 @@ impl<'cb> SubmoduleUpdateOptions<'cb> {
     unsafe fn raw(&mut self) -> raw::git_submodule_update_options {
         let mut checkout_opts: raw::git_checkout_options = mem::zeroed();
         let init_res =
-            raw::git_checkout_init_options(&mut checkout_opts, raw::GIT_CHECKOUT_OPTIONS_VERSION);
+            raw::git_checkout_options_init(&mut checkout_opts, raw::GIT_CHECKOUT_OPTIONS_VERSION);
         assert_eq!(0, init_res);
         self.checkout_builder.configure(&mut checkout_opts);
-        let opts = raw::git_submodule_update_options {
+        raw::git_submodule_update_options {
             version: raw::GIT_SUBMODULE_UPDATE_OPTIONS_VERSION,
             checkout_opts,
             fetch_opts: self.fetch_opts.raw(),
             allow_fetch: self.allow_fetch as c_int,
-        };
-        opts
+        }
     }
 
     /// Set checkout options.
@@ -358,6 +356,7 @@ mod tests {
         let mut s = submodules.remove(0);
         assert_eq!(s.name(), Ok("bar"));
         assert_eq!(s.url(), Ok(Some("/path/to/nowhere")));
+        assert_eq!(s.url_bytes(), Some(&b"/path/to/nowhere"[..]));
         assert_eq!(s.branch(), Ok(None));
         assert!(s.head_id().is_none());
         assert!(s.index_id().is_none());
@@ -374,12 +373,12 @@ mod tests {
         let (_td, repo1) = crate::test::repo_init();
         let (td, repo2) = crate::test::repo_init();
 
-        let url = Url::from_file_path(&repo1.workdir().unwrap()).unwrap();
+        let url = Url::from_file_path(repo1.workdir().unwrap()).unwrap();
         let mut s = repo2
-            .submodule(&url.to_string(), Path::new("bar"), true)
+            .submodule(url.as_ref(), Path::new("bar"), true)
             .unwrap();
         t!(fs::remove_dir_all(td.path().join("bar")));
-        t!(Repository::clone(&url.to_string(), td.path().join("bar")));
+        t!(Repository::clone(url.as_ref(), td.path().join("bar")));
         t!(s.add_to_index(false));
         t!(s.add_finalize());
     }
@@ -391,12 +390,12 @@ mod tests {
         let (_td, repo1) = crate::test::repo_init();
         let (td, repo2) = crate::test::repo_init();
 
-        let url = Url::from_file_path(&repo1.workdir().unwrap()).unwrap();
+        let url = Url::from_file_path(repo1.workdir().unwrap()).unwrap();
         let mut s = repo2
-            .submodule(&url.to_string(), Path::new("bar"), true)
+            .submodule(url.as_ref(), Path::new("bar"), true)
             .unwrap();
         t!(fs::remove_dir_all(td.path().join("bar")));
-        t!(Repository::clone(&url.to_string(), td.path().join("bar")));
+        t!(Repository::clone(url.as_ref(), td.path().join("bar")));
         t!(s.add_to_index(false));
         t!(s.add_finalize());
         // -----------------------------------
@@ -420,13 +419,13 @@ mod tests {
         let (_td, repo2) = crate::test::repo_init();
         let (_td, parent) = crate::test::repo_init();
 
-        let url1 = Url::from_file_path(&repo1.workdir().unwrap()).unwrap();
-        let url2 = Url::from_file_path(&repo2.workdir().unwrap()).unwrap();
+        let url1 = Url::from_file_path(repo1.workdir().unwrap()).unwrap();
+        let url2 = Url::from_file_path(repo2.workdir().unwrap()).unwrap();
         let mut s1 = parent
-            .submodule(&url1.to_string(), Path::new("bar"), true)
+            .submodule(url1.as_ref(), Path::new("bar"), true)
             .unwrap();
         let mut s2 = parent
-            .submodule(&url2.to_string(), Path::new("bar2"), true)
+            .submodule(url2.as_ref(), Path::new("bar2"), true)
             .unwrap();
         // -----------------------------------
 
@@ -441,10 +440,10 @@ mod tests {
         let (_td, child) = crate::test::repo_init();
         let (_td, parent) = crate::test::repo_init();
 
-        let url_child = Url::from_file_path(&child.workdir().unwrap()).unwrap();
-        let url_parent = Url::from_file_path(&parent.workdir().unwrap()).unwrap();
+        let url_child = Url::from_file_path(child.workdir().unwrap()).unwrap();
+        let url_parent = Url::from_file_path(parent.workdir().unwrap()).unwrap();
         let mut sub = parent
-            .submodule(&url_child.to_string(), Path::new("bar"), true)
+            .submodule(url_child.as_ref(), Path::new("bar"), true)
             .unwrap();
 
         // -----------------------------------
@@ -457,7 +456,7 @@ mod tests {
 
         // Clone the parent to init its submodules
         let td = TempDir::new().unwrap();
-        let new_parent = Repository::clone(&url_parent.to_string(), &td).unwrap();
+        let new_parent = Repository::clone(url_parent.as_ref(), &td).unwrap();
 
         let mut submodules = new_parent.submodules().unwrap();
         let child = submodules.first_mut().unwrap();

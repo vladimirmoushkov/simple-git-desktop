@@ -1,5 +1,6 @@
 #[cfg(feature = "cred")]
 use log::{debug, trace};
+use std::ffi::CStr;
 use std::ffi::CString;
 use std::mem;
 use std::path::Path;
@@ -12,7 +13,7 @@ use crate::{raw, Error, IntoCString};
 
 /// A structure to represent git credentials in libgit2.
 pub struct Cred {
-    raw: *mut raw::git_cred,
+    raw: *mut raw::git_credential,
 }
 
 /// Management of the gitcredentials(7) interface.
@@ -32,11 +33,12 @@ pub struct CredentialHelper {
 impl Cred {
     /// Create a "default" credential usable for Negotiate mechanisms like NTLM
     /// or Kerberos authentication.
+    #[expect(clippy::should_implement_trait)]
     pub fn default() -> Result<Cred, Error> {
         crate::init();
         let mut out = ptr::null_mut();
         unsafe {
-            try_call!(raw::git_cred_default_new(&mut out));
+            try_call!(raw::git_credential_default_new(&mut out));
             Ok(Binding::from_raw(out))
         }
     }
@@ -49,7 +51,7 @@ impl Cred {
         let mut out = ptr::null_mut();
         let username = CString::new(username)?;
         unsafe {
-            try_call!(raw::git_cred_ssh_key_from_agent(&mut out, username));
+            try_call!(raw::git_credential_ssh_key_from_agent(&mut out, username));
             Ok(Binding::from_raw(out))
         }
     }
@@ -82,7 +84,7 @@ impl Cred {
         let passphrase = crate::opt_cstr(passphrase)?;
         let mut out = ptr::null_mut();
         unsafe {
-            try_call!(raw::git_cred_ssh_key_new(
+            try_call!(raw::git_credential_ssh_key_new(
                 &mut out, username, publickey, privatekey, passphrase
             ));
             Ok(Binding::from_raw(out))
@@ -103,7 +105,7 @@ impl Cred {
         let passphrase = crate::opt_cstr(passphrase)?;
         let mut out = ptr::null_mut();
         unsafe {
-            try_call!(raw::git_cred_ssh_key_memory_new(
+            try_call!(raw::git_credential_ssh_key_memory_new(
                 &mut out, username, publickey, privatekey, passphrase
             ));
             Ok(Binding::from_raw(out))
@@ -117,7 +119,7 @@ impl Cred {
         let password = CString::new(password)?;
         let mut out = ptr::null_mut();
         unsafe {
-            try_call!(raw::git_cred_userpass_plaintext_new(
+            try_call!(raw::git_credential_userpass_plaintext_new(
                 &mut out, username, password
             ));
             Ok(Binding::from_raw(out))
@@ -162,34 +164,56 @@ impl Cred {
         let username = CString::new(username)?;
         let mut out = ptr::null_mut();
         unsafe {
-            try_call!(raw::git_cred_username_new(&mut out, username));
+            try_call!(raw::git_credential_username_new(&mut out, username));
             Ok(Binding::from_raw(out))
         }
     }
 
     /// Check whether a credential object contains username information.
     pub fn has_username(&self) -> bool {
-        unsafe { raw::git_cred_has_username(self.raw) == 1 }
+        unsafe { raw::git_credential_has_username(self.raw) == 1 }
     }
 
     /// Return the type of credentials that this object represents.
-    pub fn credtype(&self) -> raw::git_credtype_t {
+    pub fn credtype(&self) -> raw::git_credential_t {
         unsafe { (*self.raw).credtype }
     }
 
+    /// Borrow the username and password bytes of a plaintext credential.
+    ///
+    /// Returns `None` for other credential types.
+    pub fn userpass(&self) -> Option<(&[u8], &[u8])> {
+        if self.credtype() != raw::GIT_CREDENTIAL_USERPASS_PLAINTEXT {
+            return None;
+        }
+        unsafe {
+            // The credential owns them until its free callback runs.
+            let credential = &*(self.raw as *const raw::git_credential_userpass_plaintext);
+            Some((
+                CStr::from_ptr(credential.username).to_bytes(),
+                CStr::from_ptr(credential.password).to_bytes(),
+            ))
+        }
+    }
+
     /// Unwrap access to the underlying raw pointer, canceling the destructor
-    pub unsafe fn unwrap(mut self) -> *mut raw::git_cred {
+    ///
+    /// # Safety
+    ///
+    /// The caller must assume responsibility for freeing the credential if
+    /// needed. See the drop implementation for guidance.
+    pub unsafe fn unwrap(mut self) -> *mut raw::git_credential {
         mem::replace(&mut self.raw, ptr::null_mut())
     }
 }
 
 impl Binding for Cred {
-    type Raw = *mut raw::git_cred;
+    type Raw = *mut raw::git_credential;
 
-    unsafe fn from_raw(raw: *mut raw::git_cred) -> Cred {
+    unsafe fn from_raw(raw: *mut raw::git_credential) -> Cred {
         Cred { raw }
     }
-    fn raw(&self) -> *mut raw::git_cred {
+    fn raw(&self) -> *mut raw::git_credential {
         self.raw
     }
 }
@@ -197,10 +221,9 @@ impl Binding for Cred {
 impl Drop for Cred {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe {
-                if let Some(f) = (*self.raw).free {
-                    f(self.raw)
-                }
+            let free_cb = unsafe { (*self.raw).free };
+            if let Some(f) = free_cb {
+                f(self.raw)
             }
         }
     }
@@ -285,14 +308,14 @@ impl CredentialHelper {
     // Discover `useHttpPath` from `config`
     fn config_use_http_path(&mut self, config: &Config) {
         let mut use_http_path = false;
-        if let Some(value) = config.get_bool(&self.exact_key("useHttpPath")).ok() {
+        if let Ok(value) = config.get_bool(&self.exact_key("useHttpPath")) {
             use_http_path = value;
         } else if let Some(value) = self
             .url_key("useHttpPath")
             .and_then(|key| config.get_bool(&key).ok())
         {
             use_http_path = value;
-        } else if let Some(value) = config.get_bool("credential.useHttpPath").ok() {
+        } else if let Ok(value) = config.get_bool("credential.useHttpPath") {
             use_http_path = value;
         }
 
@@ -321,8 +344,8 @@ impl CredentialHelper {
             Some(s) => s,
         };
 
-        if cmd.starts_with('!') {
-            self.commands.push(cmd[1..].to_string());
+        if let Some(stripped) = cmd.strip_prefix('!') {
+            self.commands.push(stripped.to_string());
         } else if is_absolute_path(cmd) {
             self.commands.push(cmd.to_string());
         } else {
@@ -336,7 +359,7 @@ impl CredentialHelper {
 
     fn url_key(&self, name: &str) -> Option<String> {
         match (&self.host, &self.protocol) {
-            (&Some(ref host), &Some(ref protocol)) => {
+            (Some(host), Some(protocol)) => {
                 Some(format!("credential.{}://{}.{}", protocol, host, name))
             }
             _ => None,
@@ -406,7 +429,7 @@ impl CredentialHelper {
             c.creation_flags(CREATE_NO_WINDOW);
         }
         c.arg("-c")
-            .arg(&format!("{} get", cmd))
+            .arg(format!("{} get", cmd))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -533,6 +556,13 @@ mod test {
     }
 
     #[test]
+    fn userpass_checks_the_credential_type() {
+        let credential = Cred::userpass_plaintext("alice", "").unwrap();
+        assert_eq!(credential.userpass(), Some((&b"alice"[..], &b""[..])));
+        assert!(Cred::username("alice").unwrap().userpass().is_none());
+    }
+
+    #[test]
     fn credential_helper1() {
         let cfg = test_cfg! {
             "credential.helper" => "!f() { echo username=a; echo password=b; }; f"
@@ -577,7 +607,7 @@ mod test {
 
         let td = TempDir::new().unwrap();
         let path = td.path().join("script");
-        File::create(&path)
+        let written_bytes = File::create(&path)
             .unwrap()
             .write(
                 br"\
@@ -586,6 +616,7 @@ echo username=c
 ",
             )
             .unwrap();
+        assert_eq!(28, written_bytes);
         chmod(&path);
         let cfg = test_cfg! {
             "credential.https://example.com.helper" =>
@@ -607,7 +638,7 @@ echo username=c
         } // shell scripts don't work on Windows
         let td = TempDir::new().unwrap();
         let path = td.path().join("git-credential-some-script");
-        File::create(&path)
+        let written_bytes = File::create(&path)
             .unwrap()
             .write(
                 br"\
@@ -616,12 +647,12 @@ echo username=$1
 ",
             )
             .unwrap();
+        assert_eq!(29, written_bytes);
         chmod(&path);
 
         let paths = env::var("PATH").unwrap();
-        let paths =
-            env::split_paths(&paths).chain(path.parent().map(|p| p.to_path_buf()).into_iter());
-        env::set_var("PATH", &env::join_paths(paths).unwrap());
+        let paths = env::split_paths(&paths).chain(path.parent().map(|p| p.to_path_buf()));
+        env::set_var("PATH", env::join_paths(paths).unwrap());
 
         let cfg = test_cfg! {
             "credential.https://example.com.helper" => "some-script \"value/with\\slashes\"",
@@ -653,7 +684,7 @@ echo username=$1
         } // shell scripts don't work on Windows
         let td = TempDir::new().unwrap();
         let path = td.path().join("script");
-        File::create(&path)
+        let written_bytes = File::create(&path)
             .unwrap()
             .write(
                 br"\
@@ -663,6 +694,7 @@ echo password=$2
 ",
             )
             .unwrap();
+        assert_eq!(46, written_bytes);
         chmod(&path);
         let cfg = test_cfg! {
             "credential.helper" => &format!("{} a b", path.display())

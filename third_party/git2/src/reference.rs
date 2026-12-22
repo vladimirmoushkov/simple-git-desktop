@@ -165,9 +165,9 @@ impl<'repo> Reference<'repo> {
                 refname,
                 flags.bits()
             ));
-            let s = &dst[..dst.iter().position(|&a| a == 0).unwrap()];
-            Ok(str::from_utf8(s).unwrap().to_owned())
         }
+        let s = &dst[..dst.iter().position(|&a| a == 0).unwrap()];
+        Ok(str::from_utf8(s).unwrap().to_owned())
     }
 
     /// Get access to the underlying raw pointer.
@@ -260,7 +260,7 @@ impl<'repo> Reference<'repo> {
     /// May return `Ok(None)` if the reference is not symbolic.
     pub fn symbolic_target(&self) -> Result<Option<&str>, Error> {
         match self.symbolic_target_bytes() {
-            Some(stb) => str::from_utf8(stb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(stb) => str::from_utf8(stb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -429,11 +429,9 @@ impl<'repo> Eq for Reference<'repo> {}
 impl<'repo> Clone for Reference<'repo> {
     fn clone(&self) -> Reference<'repo> {
         let mut raw = ptr::null_mut();
-        unsafe {
-            let rc = raw::git_reference_dup(&mut raw, self.raw);
-            assert_eq!(rc, 0);
-            Binding::from_raw(raw)
-        }
+        let rc = unsafe { raw::git_reference_dup(&mut raw, self.raw) };
+        assert_eq!(rc, 0);
+        unsafe { Binding::from_raw(raw) }
     }
 }
 
@@ -503,15 +501,16 @@ impl<'repo, 'references> Iterator for ReferenceNames<'repo, 'references> {
     type Item = Result<&'references str, Error>;
     fn next(&mut self) -> Option<Result<&'references str, Error>> {
         let mut out = ptr::null();
+        let bytes;
         unsafe {
             try_call_iter!(raw::git_reference_next_name(&mut out, self.inner.raw));
-            let bytes = crate::opt_bytes(self, out).unwrap();
-            let s = match str::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(e) => return Some(Err(e.into())),
-            };
-            Some(Ok(mem::transmute::<&str, &'references str>(s)))
+            bytes = crate::opt_bytes(self, out).unwrap();
         }
+        let s = match str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e.into())),
+        };
+        Some(Ok(unsafe { mem::transmute::<&str, &'references str>(s) }))
     }
 }
 
@@ -529,7 +528,25 @@ mod tests {
         assert!(!Reference::is_valid_name("_FOO_BAR"));
 
         // Previously would panic, see #1218
-        assert!(!Reference::is_valid_name("ab\012"));
+        assert!(!Reference::is_valid_name("ab\x0012"));
+    }
+
+    #[test]
+    fn cmp_refs_with_same_target() {
+        let (_td, repo) = crate::test::repo_init();
+        let target = repo.head().unwrap().target().unwrap();
+        let a = repo.reference("refs/tags/a", target, false, "").unwrap();
+        let b = repo.reference("refs/tags/b", target, false, "").unwrap();
+        assert!(a != b);
+        assert_eq!(a.cmp(&b), std::cmp::Ordering::Less);
+
+        let sym_a = repo
+            .reference_symbolic("refs/sym/a", "refs/heads/main", false, "")
+            .unwrap();
+        let sym_b = repo
+            .reference_symbolic("refs/sym/b", "refs/heads/main", false, "")
+            .unwrap();
+        assert!(sym_a != sym_b);
     }
 
     #[test]

@@ -82,7 +82,7 @@ impl<'repo> Commit<'repo> {
     pub fn message_encoding(&self) -> Result<Option<&str>, Error> {
         let bytes = unsafe { crate::opt_bytes(self, raw::git_commit_message_encoding(&*self.raw)) };
         match bytes {
-            Some(b) => str::from_utf8(b).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(b) => str::from_utf8(b).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -129,7 +129,7 @@ impl<'repo> Commit<'repo> {
     /// `Ok(None)` may be returned if there is no summary
     pub fn summary(&self) -> Result<Option<&str>, Error> {
         match self.summary_bytes() {
-            Some(sb) => str::from_utf8(sb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(sb) => str::from_utf8(sb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -153,7 +153,7 @@ impl<'repo> Commit<'repo> {
     /// `Ok(None)` may be returned if there is no body.
     pub fn body(&self) -> Result<Option<&str>, Error> {
         match self.body_bytes() {
-            Some(sb) => str::from_utf8(sb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(sb) => str::from_utf8(sb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -175,12 +175,9 @@ impl<'repo> Commit<'repo> {
     /// The second element is the offset, in minutes, of the time zone of the
     /// committer's preferred time zone.
     pub fn time(&self) -> Time {
-        unsafe {
-            Time::new(
-                raw::git_commit_time(&*self.raw) as i64,
-                raw::git_commit_time_offset(&*self.raw) as i32,
-            )
-        }
+        let time = unsafe { raw::git_commit_time(&*self.raw) } as i64;
+        let offset = unsafe { raw::git_commit_time_offset(&*self.raw) } as i32;
+        Time::new(time, offset)
     }
 
     /// Creates a new iterator over the parents of this commit.
@@ -291,8 +288,8 @@ impl<'repo> Commit<'repo> {
     ///
     /// Use the `parents` iterator to return an iterator over all parents.
     pub fn parent(&self, i: usize) -> Result<Commit<'repo>, Error> {
+        let mut raw = ptr::null_mut();
         unsafe {
-            let mut raw = ptr::null_mut();
             try_call!(raw::git_commit_parent(
                 &mut raw,
                 &*self.raw,
@@ -309,13 +306,11 @@ impl<'repo> Commit<'repo> {
     ///
     /// Use the `parent_ids` iterator to return an iterator over all parents.
     pub fn parent_id(&self, i: usize) -> Result<Oid, Error> {
-        unsafe {
-            let id = raw::git_commit_parent_id(self.raw, i as libc::c_uint);
-            if id.is_null() {
-                Err(Error::from_str("parent index out of bounds"))
-            } else {
-                Ok(Binding::from_raw(id))
-            }
+        let id = unsafe { raw::git_commit_parent_id(self.raw, i as libc::c_uint) };
+        if id.is_null() {
+            Err(Error::from_str("parent index out of bounds"))
+        } else {
+            Ok(unsafe { Binding::from_raw(id) })
         }
     }
 
@@ -475,7 +470,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn smoke_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let head = repo.head().unwrap();
@@ -496,8 +490,7 @@ mod tests {
         let tree_header_bytes = commit.header_field_bytes("tree").unwrap();
         let tree_oid = {
             let str = tree_header_bytes.as_str().unwrap();
-            let oid = crate::Oid::from_str_ext(str, repo.object_format()).unwrap();
-            oid
+            crate::Oid::from_str_ext(str, repo.object_format()).unwrap()
         };
         assert_eq!(tree_oid, commit.tree_id());
 

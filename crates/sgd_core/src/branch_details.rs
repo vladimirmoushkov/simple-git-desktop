@@ -51,7 +51,7 @@ impl Git {
         for branch in branches {
             cancel.check()?;
             let Ok((branch, kind)) = branch else { continue };
-            let Ok(Some(name)) = branch.name() else { continue };
+            let Ok(name) = branch.name() else { continue };
             let name = name.to_string();
             if kind == BranchType::Remote {
                 if !name.ends_with("/HEAD") {

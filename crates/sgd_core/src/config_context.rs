@@ -411,7 +411,7 @@ pub(crate) fn set_search_paths(wanted: SearchPaths, owner: Owner) -> Result<(), 
             (ConfigLevel::System, &wanted.system),
             (ConfigLevel::Global, &wanted.global),
             (ConfigLevel::XDG, &wanted.xdg),
-            (ConfigLevel::ProgramData, &wanted.programdata),
+            // libgit2 2.0 has no program-data level (%PROGRAMDATA%\Git\config), so there is nothing to turn off.
         ] {
             if let Some(path) = path {
                 ok &= set_search_path(level, path).is_ok();

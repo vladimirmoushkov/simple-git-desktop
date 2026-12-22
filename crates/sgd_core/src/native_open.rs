@@ -105,11 +105,11 @@ pub(crate) fn core_worktree_setting(
 
 /// Whether a user or system configuration file (not the repository's files) has `core.worktree`.
 fn core_worktree_in_user_or_system_files(config: &git2::Config) -> bool {
-    use git2::ConfigLevel::{App, Global, ProgramData, System, XDG};
+    use git2::ConfigLevel::{App, Global, System, XDG};
     let Ok(mut entries) = config.entries(Some("^core\\.worktree$")) else { return true };
     while let Some(entry) = entries.next() {
         match entry {
-            Ok(entry) if matches!(entry.level(), System | XDG | Global | ProgramData | App) => return true,
+            Ok(entry) if matches!(entry.level(), System | XDG | Global | App) => return true,
             Ok(_) => {}
             Err(_) => return true,
         }

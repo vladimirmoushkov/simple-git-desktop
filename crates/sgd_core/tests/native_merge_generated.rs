@@ -985,7 +985,6 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
             git2::ConfigLevel::Global,
             git2::ConfigLevel::XDG,
             git2::ConfigLevel::System,
-            git2::ConfigLevel::ProgramData,
         ] {
             // SAFETY: called before any repository is opened by this test process
             unsafe {

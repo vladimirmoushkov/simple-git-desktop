@@ -36,7 +36,7 @@ impl Buf {
 
     /// Attempt to view this buffer as a string slice.
     pub fn as_str(&self) -> Result<&str, Error> {
-        str::from_utf8(&**self).map_err(|e| e.into())
+        str::from_utf8(self).map_err(|e| e.into())
     }
 }
 
@@ -78,8 +78,8 @@ impl Drop for Buf {
 #[test]
 fn empty_buf() {
     let mut buf = Buf::new();
-    let x: &[u8] = &*buf;
+    let x: &[u8] = &buf;
     assert_eq!(x.len(), 0);
-    let x: &mut [u8] = &mut *buf;
+    let x: &mut [u8] = &mut buf;
     assert_eq!(x.len(), 0);
 }

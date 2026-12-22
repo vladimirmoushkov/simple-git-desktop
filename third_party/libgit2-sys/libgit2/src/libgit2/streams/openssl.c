@@ -241,6 +241,17 @@ int git_openssl_set_locking(void)
 #endif
 
 
+typedef struct {
+	git_stream parent;
+	git_stream *io;
+	int owned;
+	bool connected;
+	char *host;
+	SSL *ssl;
+	git_cert_x509 cert_info;
+	int io_error; /* Simple Git Desktop: what `io` failed with last */
+} openssl_stream;
+
 static int bio_create(BIO *b)
 {
 	BIO_set_init(b, 1);
@@ -261,15 +272,24 @@ static int bio_destroy(BIO *b)
 
 static int bio_read(BIO *b, char *buf, int len)
 {
-	git_stream *io = (git_stream *) BIO_get_data(b);
+	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
+	int ret = (int) git_stream_read(st->io, buf, len);
 
-	return (int) git_stream_read(io, buf, len);
+	if (ret < 0)
+		st->io_error = ret;
+
+	return ret;
 }
 
 static int bio_write(BIO *b, const char *buf, int len)
 {
-	git_stream *io = (git_stream *) BIO_get_data(b);
-	return (int) git_stream_write(io, buf, len, 0);
+	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
+	int ret = (int) git_stream_write(st->io, buf, len, 0);
+
+	if (ret < 0)
+		st->io_error = ret;
+
+	return ret;
 }
 
 static long bio_ctrl(BIO *b, int cmd, long num, void *ptr)
@@ -620,15 +640,17 @@ cleanup:
 	return error;
 }
 
-typedef struct {
-	git_stream parent;
-	git_stream *io;
-	int owned;
-	bool connected;
-	char *host;
-	SSL *ssl;
-	git_cert_x509 cert_info;
-} openssl_stream;
+/*
+ * Simple Git Desktop: `ssl_set_error` answers -1 for whatever went wrong. A
+ * timeout of the socket below keeps its code and its message.
+ */
+static int openssl_failed(openssl_stream *st, int ret)
+{
+	if (st->io_error == GIT_TIMEOUT)
+		return GIT_TIMEOUT;
+
+	return ssl_set_error(st->ssl, ret);
+}
 
 static int openssl_connect(git_stream *stream)
 {
@@ -642,7 +664,7 @@ static int openssl_connect(git_stream *stream)
 	bio = BIO_new(git_stream_bio_method);
 	GIT_ERROR_CHECK_ALLOC(bio);
 
-	BIO_set_data(bio, st->io);
+	BIO_set_data(bio, st);
 	SSL_set_bio(st->ssl, bio, bio);
 
 	/* specify the host in case SNI is needed */
@@ -650,8 +672,10 @@ static int openssl_connect(git_stream *stream)
 	SSL_set_tlsext_host_name(st->ssl, st->host);
 #endif
 
+	st->io_error = 0;
+
 	if ((ret = SSL_connect(st->ssl)) <= 0)
-		return ssl_set_error(st->ssl, ret);
+		return openssl_failed(st, ret);
 
 	st->connected = true;
 
@@ -713,8 +737,10 @@ static ssize_t openssl_write(git_stream *stream, const char *data, size_t data_l
 
 	GIT_UNUSED(flags);
 
+	st->io_error = 0;
+
 	if ((ret = SSL_write(st->ssl, data, len)) <= 0)
-		return ssl_set_error(st->ssl, ret);
+		return openssl_failed(st, ret);
 
 	return ret;
 }
@@ -724,8 +750,10 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
 	openssl_stream *st = (openssl_stream *) stream;
 	int ret;
 
+	st->io_error = 0;
+
 	if ((ret = SSL_read(st->ssl, data, len)) <= 0)
-		return ssl_set_error(st->ssl, ret);
+		return openssl_failed(st, ret);
 
 	return ret;
 }

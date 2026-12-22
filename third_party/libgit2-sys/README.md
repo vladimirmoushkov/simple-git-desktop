@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-two files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-four files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `refdb_reftable.c`,
 `include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
@@ -3918,6 +3918,154 @@ Tests: `cargo test -p sgd_core --test native_merge_algorithm`.
  	if (options.flags & GIT_MERGE_FILE_DIFF_MINIMAL)
  		xmparam.xpp.flags |= XDF_NEED_MINIMAL;
  
+```
+
+### 17. streams/openssl.c and stream.h (a timeout over TLS)
+
+`ssl_set_error` answers -1 for whatever goes wrong below OpenSSL, so over https a server that never answers was "SSL error: syscall
+failure" and not a timeout. The app then said the wrong thing, and patch 14, which sends a request again when a used connection
+was closed, took the timeout for that and sent it twice. The BIO keeps what the socket failed with, and `openssl_connect`,
+`openssl_read` and `openssl_write` return `GIT_TIMEOUT` for it, with the socket's own message (`openssl_failed`).
+`git_stream__write_full` made -1 of every code; a timeout stays one. SecureTransport (`streams/stransport.c`, which this build
+does not compile: macOS has OpenSSL too) passes the code on by itself, except from its handshake; found by reading only.
+
+Tests: `native_g2` with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` (a server that never answers the handshake, or a POST).
+
+```diff
+--- a/libgit2/src/libgit2/stream.h
++++ b/libgit2/src/libgit2/stream.h
+@@ -61,8 +61,9 @@ GIT_INLINE(int) git_stream__write_full(git_stream *st, const char *data, size_t
+ 
+ 	while (total_written < len) {
+ 		ssize_t written = git_stream_write(st, data + total_written, len - total_written, flags);
++		/* Simple Git Desktop: a timeout stays one */
+ 		if (written <= 0)
+-			return -1;
++			return written == GIT_TIMEOUT ? GIT_TIMEOUT : -1;
+ 
+ 		total_written += written;
+ 	}
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -241,6 +241,17 @@ int git_openssl_set_locking(void)
+ #endif
+ 
+ 
++typedef struct {
++	git_stream parent;
++	git_stream *io;
++	int owned;
++	bool connected;
++	char *host;
++	SSL *ssl;
++	git_cert_x509 cert_info;
++	int io_error; /* Simple Git Desktop: what `io` failed with last */
++} openssl_stream;
++
+ static int bio_create(BIO *b)
+ {
+ 	BIO_set_init(b, 1);
+@@ -261,15 +272,24 @@ static int bio_destroy(BIO *b)
+ 
+ static int bio_read(BIO *b, char *buf, int len)
+ {
+-	git_stream *io = (git_stream *) BIO_get_data(b);
++	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
++	int ret = (int) git_stream_read(st->io, buf, len);
++
++	if (ret < 0)
++		st->io_error = ret;
+ 
+-	return (int) git_stream_read(io, buf, len);
++	return ret;
+ }
+ 
+ static int bio_write(BIO *b, const char *buf, int len)
+ {
+-	git_stream *io = (git_stream *) BIO_get_data(b);
+-	return (int) git_stream_write(io, buf, len, 0);
++	openssl_stream *st = (openssl_stream *) BIO_get_data(b);
++	int ret = (int) git_stream_write(st->io, buf, len, 0);
++
++	if (ret < 0)
++		st->io_error = ret;
++
++	return ret;
+ }
+ 
+ static long bio_ctrl(BIO *b, int cmd, long num, void *ptr)
+@@ -620,15 +640,17 @@ cleanup:
+ 	return error;
+ }
+ 
+-typedef struct {
+-	git_stream parent;
+-	git_stream *io;
+-	int owned;
+-	bool connected;
+-	char *host;
+-	SSL *ssl;
+-	git_cert_x509 cert_info;
+-} openssl_stream;
++/*
++ * Simple Git Desktop: `ssl_set_error` answers -1 for whatever went wrong. A
++ * timeout of the socket below keeps its code and its message.
++ */
++static int openssl_failed(openssl_stream *st, int ret)
++{
++	if (st->io_error == GIT_TIMEOUT)
++		return GIT_TIMEOUT;
++
++	return ssl_set_error(st->ssl, ret);
++}
+ 
+ static int openssl_connect(git_stream *stream)
+ {
+@@ -642,7 +664,7 @@ static int openssl_connect(git_stream *stream)
+ 	bio = BIO_new(git_stream_bio_method);
+ 	GIT_ERROR_CHECK_ALLOC(bio);
+ 
+-	BIO_set_data(bio, st->io);
++	BIO_set_data(bio, st);
+ 	SSL_set_bio(st->ssl, bio, bio);
+ 
+ 	/* specify the host in case SNI is needed */
+@@ -650,8 +672,10 @@ static int openssl_connect(git_stream *stream)
+ 	SSL_set_tlsext_host_name(st->ssl, st->host);
+ #endif
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_connect(st->ssl)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	st->connected = true;
+ 
+@@ -713,8 +737,10 @@ static ssize_t openssl_write(git_stream *stream, const char *data, size_t data_l
+ 
+ 	GIT_UNUSED(flags);
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_write(st->ssl, data, len)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	return ret;
+ }
+@@ -724,8 +750,10 @@ static ssize_t openssl_read(git_stream *stream, void *data, size_t len)
+ 	openssl_stream *st = (openssl_stream *) stream;
+ 	int ret;
+ 
++	st->io_error = 0;
++
+ 	if ((ret = SSL_read(st->ssl, data, len)) <= 0)
+-		return ssl_set_error(st->ssl, ret);
++		return openssl_failed(st, ret);
+ 
+ 	return ret;
+ }
 ```
 
 ## Licence

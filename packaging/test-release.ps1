@@ -597,6 +597,15 @@ try {
     Invoke-FixtureGit $fx.Repo remote set-url origin $fx.Remote | Out-Null
     $null = Expect $fx 'a version that is not one: refused' 1 'is not <major>' @{ Version = 'latest' }
 
+    # publish-release.ps1 by itself: a run that failed still has artifacts, and no release is made from them
+    Set-World $fx { param($w) $w.runs[2].conclusion = 'failure' }
+    $env:FAKE_GH_WORLD = $fx.World
+    $creates = @(Get-Calls $fx '^release create').Count
+    $publish = @{ Tag = $tag; NotesFile = (Join-Path $fx.Release 'notes.md'); RunId = '200'; GhPath = (Join-Path $fx.Folder 'gh\gh.ps1'); OutputDirectory = (Join-Path $fx.Folder 'refused'); Create = $true }
+    $said = try { & (Join-Path $fx.Repo 'packaging/publish-release.ps1') @publish *>&1 | Out-String } catch { $_.Exception.Message }
+    Check 'publish-release.ps1 -Create refuses a run that did not succeed' ($said -match 'not a success: no release is made' -and @(Get-Calls $fx '^release create').Count -eq $creates) $said
+    Set-World $fx
+
     $logs = Join-Path $root 'logs'
     $commit = 'a' * 40
     Write-Text (Join-Path $logs 'commit.txt') "$commit`n"

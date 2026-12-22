@@ -20,6 +20,18 @@
  */
 #ifdef GIT_WIN32
 #  define fstat(fd, st) p_fstat(fd, st)
+
+/*
+ * Simple Git Desktop: the C runtime takes a path in the ANSI code page, but
+ * libgit2's paths are UTF-8. A list or table the runtime does not find below a
+ * path with other letters counts as missing, so the whole store was taken for
+ * an empty one. These are all the functions of this library that take a path
+ * and were not redefined yet (stat(3p) and opendir(3p) are). See
+ * third_party/libgit2-sys/README.md, patch 11.
+ */
+#  define open(path, flags) p_open(path, flags)
+#  define unlink(path) p_unlink(path)
+#  define chmod(path, mode) p_chmod(path, mode)
 #endif
 
 #define fsync(fd) p_fsync(fd)

@@ -29,6 +29,7 @@ use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
 use crate::model::{Identity, RepositoryLocation};
+use crate::object_id::Format;
 use crate::process::git_error;
 use crate::{Cancel, Git};
 use anyhow::Result;
@@ -151,12 +152,9 @@ pub(crate) fn ref_error(operation: &str, repo: &Repository, name: &str, error: g
     }
 }
 
-pub(crate) fn zero() -> String {
-    "0".repeat(40)
-}
-
-pub(crate) fn transaction_line(old: Option<Oid>, new: Option<Oid>, name: &str) -> Vec<u8> {
-    let show = |id: Option<Oid>| id.map(|i| i.to_string()).unwrap_or_else(zero);
+/// The line `<old> <new> <ref>` of a `reference-transaction` hook; no id is the zeros of the repository's format.
+pub(crate) fn transaction_line(ids: Format, old: Option<Oid>, new: Option<Oid>, name: &str) -> Vec<u8> {
+    let show = |id: Option<Oid>| id.unwrap_or(ids.zero());
     format!("{} {} {}\n", show(old), show(new), name).into_bytes()
 }
 
@@ -173,6 +171,8 @@ pub fn commit(
     guards::refuse_state_for_commit(&repo)?;
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
     let pick = pick_in_progress(&repo)?;
+    let ids = super::format_of(&repo)?;
+    merge_heads(&repo)?;
     let from_merge_msg = request.message.trim().is_empty();
     if from_merge_msg && !(pick.is_some() && repo.path().join("MERGE_MSG").is_file()) {
         anyhow::bail!("A commit message is required.");
@@ -242,7 +242,7 @@ pub fn commit(
         Some(id) => Some(repo.find_commit(id).map_err(|e| super::fatal(&e))?),
         None => None,
     };
-    let merge_heads = merge_heads(&repo);
+    let merge_heads = merge_heads(&repo)?;
     for (key, value) in &persistent {
         hooks.set_environment(key, value);
     }
@@ -261,7 +261,7 @@ pub fn commit(
     } else {
         request.message.clone()
     };
-    let empty_tree = Oid::from_str("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
+    let empty_tree = ids.empty_tree();
     let head_tree = head_commit.as_ref().map(|c| c.tree_id()).unwrap_or(empty_tree);
     if tree_id == head_tree && merge_heads.is_empty() {
         let place = match &head {
@@ -341,8 +341,8 @@ pub fn commit(
     };
     // On a branch Git announces `preparing` with HEAD and the later states with the branch alone (`RefTransaction`)
     let transaction = match &head {
-        HeadState::Branch { .. } => RefTransaction::head_update(old, Some(new_id), &ref_name),
-        HeadState::Detached(_) => RefTransaction::new(transaction_line(old, Some(new_id), "HEAD")),
+        HeadState::Branch { .. } => RefTransaction::head_update(old, new_id, &ref_name),
+        HeadState::Detached(_) => RefTransaction::new(transaction_line(ids, old, Some(new_id), "HEAD")),
     };
     transaction.prepare(&mut hooks, cancel)?;
     // On a branch, HEAD must still be what it was when the commit started: its lock is held for the update, so
@@ -422,7 +422,7 @@ pub(crate) fn tree_without_intent_to_add(repo: &Repository, index: &mut git2::In
     if !has_intent_to_add(index) {
         return index.write_tree().map_err(|e| super::fatal(&e));
     }
-    let mut clean = git2::Index::new().map_err(|e| super::fatal(&e))?;
+    let mut clean = super::format_of(repo)?.new_index().map_err(|e| super::fatal(&e))?;
     for entry in index.iter().filter(|entry| !is_intent_to_add(entry)) {
         clean.add(&entry).map_err(|e| super::fatal(&e))?;
     }
@@ -447,17 +447,44 @@ struct Pick {
 
 fn pick_in_progress(repo: &Repository) -> Result<Option<Pick>> {
     let Ok(text) = std::fs::read_to_string(repo.path().join("CHERRY_PICK_HEAD")) else { return Ok(None) };
-    let id = Oid::from_str(text.lines().next().unwrap_or("").trim())
+    let id = super::format_of(repo)?
+        .parse(text.lines().next().unwrap_or("").trim())
         .map_err(|_| git_error("fatal: CHERRY_PICK_HEAD does not name a commit", 128))?;
     let commit = repo.find_commit(id).map_err(|e| super::fatal(&e))?;
     let author = commit.author().to_owned();
     Ok(Some(Pick { id, author }))
 }
 
-fn merge_heads(repo: &Repository) -> Vec<Oid> {
-    std::fs::read_to_string(repo.path().join("MERGE_HEAD"))
-        .map(|text| text.lines().filter_map(|line| Oid::from_str(line.trim()).ok()).collect())
-        .unwrap_or_default()
+/// The commits a merge in progress brings in (none when there is no `MERGE_HEAD`). Each line becomes a parent, so one that
+/// is not understood stops the commit: a merge committed without it would lose that side for good. Git also takes what
+/// it can resolve to a commit (a shortened id, a name), which no Git writes there: refused by name.
+fn merge_heads(repo: &Repository) -> Result<Vec<Oid>> {
+    let text = match std::fs::read(repo.path().join("MERGE_HEAD")) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(git_error(format!("fatal: could not open MERGE_HEAD for reading: {e}"), 128)),
+    };
+    let ids = super::format_of(repo)?;
+    text.lines()
+        .map(|line| {
+            let line = line.trim();
+            if let Ok(id) = ids.parse(line)
+                && repo.find_commit(id).is_ok()
+            {
+                return Ok(id);
+            }
+            // (Git 2.56 reads an id with more digits behind it as that id, Git 2.34 does not)
+            let digits = line.bytes().all(|byte| byte.is_ascii_hexdigit());
+            let longer = digits && line.get(..ids.hex_len()).is_some_and(|id| repo.revparse_single(id).is_ok());
+            if longer || repo.revparse_single(line).is_ok_and(|object| object.peel_to_commit().is_ok()) {
+                return Err(crate::process::unsupported_error(
+                    "commit",
+                    format!("MERGE_HEAD has '{line}', which is not the full id of a commit; nothing was changed"),
+                ));
+            }
+            Err(git_error(format!("fatal: Corrupt MERGE_HEAD file ({line})"), 128))
+        })
+        .collect()
 }
 
 #[allow(dead_code)]

@@ -142,6 +142,7 @@ impl ScanGate {
         let slot = {
             let mut slots = self.slots.lock().unwrap();
             // The table stays small: a checkout's slot goes when nothing runs or waits.
+            // id-lint: a count of slots
             if slots.len() > 64 {
                 slots.retain(|_, slot| {
                     let state = slot.state.lock().unwrap();

@@ -150,7 +150,7 @@ REVIEWED = [
     "stay GPL-2.0 with the same exception.",
     "libgit2 2.0 bundles Git's reftable library (libgit2/deps/reftable): BSD-3-Clause, Copyright (c) 2020, Google LLC. "
     "Its LICENSE is in the bundle (the scan of vendored code finds it), and THIRD-PARTY-NOTICES.md names it.",
-    "The app changes libgit2 in fourteen files: third_party/libgit2-sys is the published libgit2-sys 0.19.0+2.0.0 "
+    "The app changes libgit2 in nineteen files: third_party/libgit2-sys is the published libgit2-sys 0.19.0+2.0.0 "
     "(checksum of the .crate in its README) with a small patch to libgit2's src/libgit2/sysdir.c, so that "
     "git_win32__find_system_dirs finds no folders instead of looking for git.exe or git.cmd on PATH and in Git for "
     "Windows' registry key; patches to src/libgit2/transports/winhttp.c, src/libgit2/transports/http.c and src/util/net.c, so that WinHTTP and "
@@ -161,8 +161,9 @@ REVIEWED = [
     "the one key a public key file names; and a patch to src/libgit2/attr.c, so that an attribute lookup does not resolve the folder "
     "of every file again (the checkout of a large tree took three times as long); and a patch to src/libgit2/diff_generate.c, so that a "
     "status or a diff never writes the index unless its caller asks; and a patch to src/libgit2/repository.c, so that "
-    "a repository folder as long as libgit2 1.9 allowed still opens on Windows; and a patch to src/libgit2/index.c, so that "
-    "an index extension libgit2 does not know is not written back; and a patch to src/libgit2/transports/httpclient.c, so that a server's "
+    "a repository folder as long as libgit2 1.9 allowed still opens on Windows; and patches to src/libgit2/refdb_reftable.c, include/git2/sys/refdb_backend.h and "
+    "deps/reftable/reftable-system.h, reftable-stack.h and stack.c (BSD-3-Clause: the notices are kept and the changes marked), so that a "
+    "reftable store that cannot be read is never taken for an empty one, time zones and name patterns are read as Git does, a written reflog keeps the store's order, and several references can be written at once; and a patch to src/libgit2/index.c, so that an index extension libgit2 does not know is not written back; and a patch to src/libgit2/transports/httpclient.c, so that a server's "
     "authentication challenge in an answer that refuses nothing does not end the program and an http address uses its proxy. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
     "the crate's LICENSE files and libgit2/COPYING are unchanged, and the README next to it has the diff.",
     "self_cell: 'Apache-2.0 OR GPL-2.0-only': used under Apache-2.0 (GPL-2.0-only cannot be combined with GPL-3.0).",
@@ -605,13 +606,15 @@ def bundle_text(entries) -> str:
     out.append("* libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the")
     out.append("  libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,")
     out.append("  under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the")
-    out.append("  published libgit2-sys release with small changes to fourteen files of libgit2 (sysdir.c: no look-up of a")
+    out.append("  published libgit2-sys release with small changes to nineteen files of libgit2 (sysdir.c: no look-up of a")
     out.append("  Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and")
     out.append("  timeouts;")
     out.append("  config.c and config_file.c: no crash on a setting without a value; transports/credential.c, ssh_libssh2.c and")
     out.append("  include/git2/credential.h: the SSH agent's key that a public key file names; attr.c: no path resolution for every")
     out.append("  attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest")
-    out.append("  repository folder on Windows as in 1.9; index.c: an extension libgit2 does not know is not written back;")
+    out.append("  repository folder on Windows as in 1.9; deps/reftable/reftable-system.h, reftable-stack.h and stack.c, include/git2/sys/refdb_backend.h and")
+    out.append("  refdb_reftable.c: a store of references that cannot be read is an error, not an empty one,")
+    out.append("  time zones and name patterns are read as Git does, a written reflog keeps the store's order, and several references are written at once; index.c: an extension libgit2 does not know is not written back;")
     out.append("  transports/httpclient.c: no crash on a challenge that refuses nothing, http through a proxy);")
     out.append("  the changed source is")
     out.append("  that folder, and its README has the diffs.")

@@ -880,6 +880,12 @@ fn a_pick_that_stops_after_a_commit_once_the_changes_are_stashed_says_where_they
         "#!/bin/sh\nn=$(cat .git/hook-count 2>/dev/null || echo 0)\necho $((n+1)) > .git/hook-count\n[ \"$n\" -ge 1 ] && exit 1\nexit 0\n",
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // without the executable bit neither Git nor the engine runs a hook
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let h = Harness::open(cx, &checkout);
     show_branch(&h, cx, "main", true);
     select(&h, cx, &["Log the sensor that timed out", "Add g.txt"]);

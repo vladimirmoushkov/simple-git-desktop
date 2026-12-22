@@ -441,6 +441,7 @@ fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
     files.extend(git.shared_config_files());
     // The files the configuration files include (and theirs, a few levels down): libgit2 reads them once per handle.
     let mut index = 0;
+    // id-lint: a count of files
     while index < files.len() && files.len() < 64 {
         let found = crate::stamp::includes(&files[index]);
         for file in found {
@@ -685,7 +686,7 @@ impl crate::native_patch::attributes::IndexBlobs for ParsedIndex<'_> {
         if !entry.is_regular_file() {
             return Ok(IndexBlob::Other);
         }
-        let id = Oid::from_bytes(&entry.id).or_decline("an index entry has no object id")?;
+        let id = index.oid(entry).or_decline("an index entry has no object id")?;
         let small = self
             .repo
             .odb()
@@ -931,7 +932,8 @@ fn read_status_from(
     let index = if index_missing {
         None
     } else {
-        let index = git.engine().indexes.read(&index_path).or_decline("the index cannot be read")?;
+        let ids = git.format_at(git_directory).or_decline("the format of the object ids cannot be read")?;
+        let index = git.engine().indexes.read(&index_path, ids).or_decline("the index cannot be read")?;
         if index.has_extension("link") || index.has_extension("sdir") {
             return Err(Decline::new("the index is a split or sparse index"));
         }
@@ -1660,7 +1662,7 @@ fn stale_verdicts(
                 continue;
             }
         };
-        let Ok(id) = Oid::from_bytes(&entry.id) else { continue };
+        let Ok(id) = index.oid(entry) else { continue };
         let file = directory.join(&item.path);
         let hashed = if plan.crlf == Crlf::Binary && !plan.ident {
             // Nothing is converted: the file's own bytes.
@@ -1723,8 +1725,9 @@ fn lfs_verdict(
     path: &str,
     rules: &ConversionRules<'_>,
 ) -> Option<crate::native_lfs::Verdict> {
-    let entry = index?.find(path)?;
-    let id = Oid::from_bytes(&entry.id).ok()?;
+    let index = index?;
+    let entry = index.find(path)?;
+    let id = index.oid(entry).ok()?;
     // A blob above a pointer's size is not a pointer: it is compared as such without reading it.
     let (size, _) = repo.odb().ok()?.read_header(id).ok()?;
     if size > 1024 {
@@ -1869,9 +1872,9 @@ fn describe_submodule(
         .filter(|entry| entry.filemode() == 0o160000)
         .map(|entry| entry.id());
     let in_index = index
-        .and_then(|index| index.find(path))
-        .filter(|entry| entry.mode == 0o160000)
-        .and_then(|entry| Oid::from_bytes(&entry.id).ok());
+        .and_then(|index| Some((index, index.find(path)?)))
+        .filter(|(_, entry)| entry.mode == 0o160000)
+        .and_then(|(index, entry)| index.oid(entry).ok());
     change.head_object = object(in_head);
     change.index_object = object(in_index);
     Ok(())
@@ -2942,7 +2945,8 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
     let index_path = location.git_directory.join("index");
     let mut tracked_folders: HashSet<String> = HashSet::new();
     if index_path.exists() {
-        let index = git.engine().indexes.read(&index_path).or_decline("the index cannot be read")?;
+        let ids = git.format_at(&location.git_directory).or_decline("the format of the object ids cannot be read")?;
+        let index = git.engine().indexes.read(&index_path, ids).or_decline("the index cannot be read")?;
         for entry in &index.entries {
             let mut end = 0;
             while let Some(slash) = entry.path[end..].find('/') {

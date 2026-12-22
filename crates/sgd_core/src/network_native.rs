@@ -22,6 +22,7 @@ use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_conn::Link;
 use crate::network_policy::{check_local_push_target, local_path};
 use crate::network_refs::{self, Plan, RemoteRef, Spec, TagMode, apply, followed_tags, plan, stale};
+use crate::object_id::Format;
 use crate::parse::{ensure_object_id, operation};
 use crate::process::{full_path, git_error, unsupported_error};
 use crate::progress::{Progress, parse_progress};
@@ -333,21 +334,24 @@ impl<'a> Engine<'a> {
     // ---- pull ---------------------------------------------------------------------------------------------------
 
     /// The merge heads the fetch recorded in FETCH_HEAD (the lines Git does not mark `not-for-merge`).
-    fn merge_heads(&self) -> Vec<Oid> {
+    /// A line that does not start with an id of this repository's length is passed over, as Git does.
+    fn merge_heads(&self) -> Result<Vec<Oid>> {
+        let ids = Format::of(&self.repo)?;
         let text = std::fs::read_to_string(self.repo.path().join("FETCH_HEAD")).unwrap_or_default();
-        text.lines()
+        Ok(text
+            .lines()
             .filter_map(|line| {
                 let mut fields = line.splitn(3, '\t');
                 let (id, flag) = (fields.next()?, fields.next()?);
-                (flag.is_empty()).then(|| Oid::from_str(id).ok()).flatten()
+                (flag.is_empty()).then(|| ids.parse(id).ok()).flatten()
             })
-            .collect()
+            .collect())
     }
 
     /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
     fn decide_pull(&self, tip_before: Option<Oid>) -> Result<Vec<String>> {
         let branch = current_branch(&self.repo);
-        let heads = self.merge_heads();
+        let heads = self.merge_heads()?;
         if heads.is_empty() {
             let Some(branch) = branch else {
                 return Err(git_error(
@@ -790,9 +794,8 @@ impl<'a> Engine<'a> {
         // ls-remote` lists such a server; here the answer is what a fetch would say, as the check is about whether the remote
         // works. (On a closed connection the format is not known, and reads as SHA-1.)
         if asked.is_err() && anonymous.connected() {
-            let name = |format| if format == git2::ObjectFormat::Sha1 { "sha1" } else { "sha256" };
-            let (client, server) = (name(self.repo.object_format()), anonymous.object_format().map(name).ok());
-            if let Some(server) = server.filter(|server| *server != client) {
+            let client = self.repo.object_format();
+            if let Some(server) = anonymous.object_format().ok().filter(|server| *server != client) {
                 return Err(git_error(format!("fatal: mismatched algorithms: client {client}; server {server}"), 128));
             }
         }
@@ -1287,8 +1290,10 @@ impl Git {
                 1,
             )
         };
-        let local = Oid::from_str(&rewrite.local_commit).map_err(|_| changed_head())?;
-        let expected = Oid::from_str(&rewrite.expected_remote_commit)
+        let ids = Format::of(&engine.repo)?;
+        let local = ids.parse(&rewrite.local_commit).map_err(|_| changed_head())?;
+        let expected = ids
+            .parse(&rewrite.expected_remote_commit)
             .map_err(|_| invalid_argument("A full Git object ID is required."))?;
         let head = engine.repo.find_reference("HEAD").map_err(|_| changed_head())?;
         let on_branch =
@@ -1393,6 +1398,14 @@ impl Git {
             let repository = Repository::open(crate::native_write::resolved_folder(path))
                 .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             if repository.head().is_ok() {
+                // the engine's own writer, where it is asked for; `None`: the tree has names only libgit2 can write
+                if crate::network_clone_files::own_writer()
+                    && let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)?
+                {
+                    let mut notes = std::mem::take(&mut clone_notes);
+                    notes.extend(lines);
+                    return Ok((location, notes));
+                }
                 let mut options = CheckoutBuilder::new();
                 options.safe().recreate_missing(true);
                 options.progress(|_, current, total| {

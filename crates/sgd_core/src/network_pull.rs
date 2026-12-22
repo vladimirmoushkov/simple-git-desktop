@@ -22,6 +22,7 @@ use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::{HeadState, moved};
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
@@ -111,7 +112,7 @@ fn refuse_state(repo: &Repository) -> Result<()> {
 }
 
 fn line_of(old: Option<Oid>, new: Oid, name: &str) -> Vec<u8> {
-    transaction_line(old, Some(new), name)
+    transaction_line(Format::of_id(new), old, Some(new), name)
 }
 
 fn announce(hooks: &mut HookSet, state: &str, line: &[u8], cancel: &Cancel, strength: Strength) -> Result<()> {
@@ -320,6 +321,19 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             ),
         )
     };
+    // The racily clean entries are compared with their files before the move, by the attributes the files were written with:
+    // Git's fast-forward refreshes the index first (`checkout_fast_forward`) and takes an entry found clean there as up to
+    // date from then on, also when the new commit's attributes no longer explain the file's line ends.
+    if let Err(error) = native_write::staging::smudge_racy_entries(&mut txn, git, OP) {
+        let cause = error.message();
+        return Err(stop(
+            &mut hooks,
+            git_error(
+                format!("fatal: the index could not be compared with the files ({cause}); nothing was changed"),
+                128,
+            ),
+        ));
+    }
     let applied = match worktree_writer::apply(token, &mut txn.index) {
         Ok(applied) => applied,
         Err(stopped) => {
@@ -331,12 +345,8 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
             return Err(stop(&mut hooks, error));
         }
     };
-    // the files the write made are up to date, as Git marks them; an entry it did not stat is smudged when it is racily
-    // clean, compared as `git add` reads the file (a converted one keeps its size), as Git does when it writes the index
+    // Not compared again, as in a switch: see `native_write::branches`.
     txn.mark_fresh(applied.written.iter().cloned());
-    if let Err(error) = native_write::staging::smudge_racy_entries(&mut txn, git, OP) {
-        return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
-    }
     match txn.commit_if_changed() {
         Ok(_) => {}
         Err(error) => {

@@ -116,8 +116,14 @@ fn reads_after_a_count_are_not_slower_than_git() {
     };
     let run_git = |theirs: &mut Vec<Vec<Duration>>| {
         theirs[0].push(baseline_git(&dir, &["rev-list", "--count", &head, "--"]));
-        theirs[1].push(baseline_git(&dir, &["log", "--max-count=51", "-z", "--format=%H%x00%P%x00%an%x00%aI%x00%s", &head, "--"]));
-        theirs[2].push(baseline_git(&dir, &["log", "--max-count=1", "-z", "--format=%H%x00%P%x00%an%x00%aI%x00%s", &head, "--not", "--remotes", "--"]));
+        theirs[1].push(baseline_git(
+            &dir,
+            &["log", "--max-count=51", "-z", "--format=%H%x00%P%x00%an%x00%aI%x00%s", &head, "--"],
+        ));
+        theirs[2].push(baseline_git(
+            &dir,
+            &["log", "--max-count=1", "-z", "--format=%H%x00%P%x00%an%x00%aI%x00%s", &head, "--not", "--remotes", "--"],
+        ));
         theirs[3].push(baseline_git(&dir, &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"]));
     };
     // One warm-up of each, then turns in alternating order.
@@ -143,7 +149,7 @@ fn big_text(megabytes: usize, version: usize) -> String {
     let mut text = String::with_capacity(megabytes << 20);
     let mut n = 0usize;
     while text.len() < megabytes << 20 {
-        if n % 97 == 0 {
+        if n.is_multiple_of(97) {
             text.push_str(&format!("changed line {n} of version {version}\n"));
         } else {
             text.push_str(&line);

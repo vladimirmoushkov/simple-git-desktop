@@ -74,6 +74,8 @@ fn a_panicking_helper_leaves_no_file_unconverted_and_refused_settings_are_named(
     let oracle = sandbox.path(&["oracle"]);
     run_with(&NO_SYSTEM, &sandbox.root, &["clone", "--quiet", "--no-hardlinks", &text(&remote), &text(&oracle)]);
     let git = native();
+    // this is about the pass that follows libgit2's checkout; the writer's own workers: `native_clone_writer`
+    sgd_core::set_clone_own_writer_for_tests(Some(false));
 
     // 1. a helper thread dies with its block: the calling thread does the files again
     sgd_core::set_clone_worker_panic_for_tests(true);

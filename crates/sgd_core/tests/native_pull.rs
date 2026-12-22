@@ -374,6 +374,42 @@ fn a_fast_forward_moves_the_branch_the_index_and_the_files_as_git_does() {
     drop(pair.sandbox);
 }
 
+/// A pull that takes away the attributes the files were written with (CRLF by `eol=crlf`). Git's fast-forward refreshes the
+/// index first, by the old attributes: an entry as new as the index ("racily clean") is found clean there and written as it
+/// is, so the files stay clean on both sides of that second. The time of the index is set for each case.
+#[test]
+fn a_fast_forward_that_drops_an_eol_rule_leaves_the_files_clean_as_git_does() {
+    for racy in [true, false] {
+        let sandbox = Sandbox::new("pull_drops_eol");
+        let server = sandbox.init_with("server", false);
+        sandbox.write(&server, ".gitattributes", "*.txt text eol=crlf\n");
+        sandbox.write(&server, "a.txt", "a\n");
+        sandbox.write(&server, "keep.txt", "keep\n");
+        sandbox.commit(&server, "one");
+        let (oracle, ours) = (sandbox.path(&["oracle"]), sandbox.path(&["ours"]));
+        for clone in [&oracle, &ours] {
+            run_with(&NO_SYSTEM, &sandbox.root, &["clone", "--quiet", "--no-hardlinks", &text(&server), &text(clone)]);
+            assert_eq!(std::fs::read(clone.join("keep.txt")).unwrap(), b"keep\r\n", "fixture: Git writes CRLF");
+            let written = std::fs::metadata(clone.join("keep.txt")).unwrap().modified().unwrap();
+            let second = std::time::Duration::from_secs(1);
+            let index = std::fs::File::options().write(true).open(clone.join(".git/index")).unwrap();
+            index.set_modified(if racy { written - second } else { written + 5 * second }).unwrap();
+        }
+        sandbox.write(&server, "a.txt", "a changed\n");
+        std::fs::remove_file(server.join(".gitattributes")).unwrap();
+        sandbox.commit(&server, "two");
+        // the index the pull writes is newer than the files, or the status after it reads them whatever the entries say
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let (worked, said) = git_pull_stderr(&oracle);
+        assert!(worked, "{said}");
+        let (_, outcome) = engine_pull(&ours);
+        outcome.expect("the engine's pull");
+        assert_eq!(run(&oracle, &["status", "--porcelain"]).trim(), "", "Git's own pull leaves the files clean");
+        assert_same_clones(&format!("an eol rule dropped, racy: {racy}"), &oracle, &ours);
+        assert_eq!(run(&ours, &["diff-files", "--name-only"]).trim(), "", "racy: {racy}");
+    }
+}
+
 /// A file with local changes that the pull would replace: Git's words, nothing changed but ORIG_HEAD, which Git leaves
 /// behind when it refuses for local changes or untracked files, and so does the engine.
 #[test]

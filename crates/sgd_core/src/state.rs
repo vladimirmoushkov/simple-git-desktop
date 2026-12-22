@@ -5,8 +5,10 @@
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::model::{ConfiguredAuthor, RepositoryLocation, RepositoryStamp, UnpushedCommits};
+use crate::object_id::Format;
 use anyhow::Result;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// A binary semaphore (C#: `SemaphoreSlim(1, 1)`).
@@ -76,6 +78,8 @@ pub(crate) struct State {
     pub(crate) authors: Mutex<HashMap<String, (i64, i64, ConfiguredAuthor)>>,
     /// The gitlinks of the last indexes read (`GitRepository.Submodules.cs`).
     pub(crate) gitlinks: crate::submodules::GitlinkCache,
+    /// The object format of the Git folders `Git::open` found (`Git::format_at`).
+    formats: Mutex<HashMap<PathBuf, Format>>,
     /// Where Git's file monitor can run (`GitRepository.SpeedUp.cs`; tests replace it), and the build features of the
     /// selected Git once they were read.
     pub(crate) speed_up: crate::speed_up::SpeedUpState,
@@ -93,6 +97,26 @@ fn key_of(text: &str) -> String {
 }
 
 impl Git {
+    /// Keeps what `Git::open` read, so that the reads of an index need not ask again.
+    pub(crate) fn remember_format(&self, git_directory: &Path, format: Format) {
+        let mut formats = self.inner.state.formats.lock().unwrap();
+        if formats.len() >= 256 {
+            formats.clear();
+        }
+        formats.insert(git_directory.to_path_buf(), format);
+    }
+
+    /// The object format of the repository with this Git folder. None when its configuration cannot be read or names
+    /// one that is not known.
+    pub(crate) fn format_at(&self, git_directory: &Path) -> Option<Format> {
+        let known = self.inner.state.formats.lock().unwrap().get(git_directory).copied();
+        known.or_else(|| {
+            let format = Format::of_git_directory(git_directory).ok()?;
+            self.remember_format(git_directory, format);
+            Some(format)
+        })
+    }
+
     /// Runs `action` while holding the repository's write lock (C#: `InWriteLockAsync`). One write at a time per
     /// repository (keyed by its common directory); writers wait in turn.
     ///

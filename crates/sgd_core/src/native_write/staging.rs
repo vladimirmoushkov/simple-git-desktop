@@ -39,7 +39,7 @@
 
 use super::guards::IndexView;
 use super::hooks::{HookSet, Strength};
-use super::index_txn::IndexTxn;
+use super::index_txn::{IndexTxn, stat_entry};
 use super::leading_link::leading_link;
 use super::resolved_folder;
 use crate::IgnoreAnswer;
@@ -211,15 +211,16 @@ pub(crate) fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str
     let Ok(names) = ConversionNames::new(git, &txn.repo, operation) else { return Ok(()) };
     let Ok(converter) = names.converter(operation) else { return Ok(()) };
     let converter = converter.without_safecrlf();
+    let ids = txn.ids;
     txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
         // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its
         // path need not be read (that costs about a millisecond a path)
         if !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id") {
-            return git2::Oid::hash_object(ObjectType::Blob, &bytes).ok();
+            return ids.hash(ObjectType::Blob, &bytes).ok();
         }
         let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
         let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
-        git2::Oid::hash_object(ObjectType::Blob, &content).ok()
+        ids.hash(ObjectType::Blob, &content).ok()
     })
 }
 
@@ -749,21 +750,13 @@ fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str, inner: &Reposit
             128,
         )
     })?;
-    let mut entry = zero_entry(path, MODE_GITLINK, head.id());
     // Git records the folder's own stat data for a pointer (it changes nothing about what is staged).
-    if let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) {
-        entry.file_size = meta.len() as u32;
-        if let Ok(modified) =
-            meta.modified().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
-        {
-            entry.mtime = IndexTime::new(modified.as_secs() as i32, modified.subsec_nanos());
+    let entry = match std::fs::symlink_metadata(workdir.join(path)) {
+        Ok(meta) => {
+            IndexEntry { mode: MODE_GITLINK, path: path.as_bytes().to_vec(), ..stat_entry(&meta, head.id()) }
         }
-        if let Ok(created) =
-            meta.created().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
-        {
-            entry.ctime = IndexTime::new(created.as_secs() as i32, created.subsec_nanos());
-        }
-    }
+        Err(_) => zero_entry(path, MODE_GITLINK, head.id()),
+    };
     txn.index.add(&entry).map_err(|e| super::fatal(&e))
 }
 
@@ -841,7 +834,7 @@ fn store_file(
     }
     let Ok(bytes) = std::fs::read(&full) else { return Ok(Added::LeftToLibgit2) };
     let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
-    let id = git2::Oid::hash_object(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
+    let id = super::format_of(repo)?.hash(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     if !odb.exists(id) {
         odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     }

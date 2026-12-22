@@ -28,6 +28,7 @@ use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move_with};
 use crate::native_write::worktree_writer;
 use crate::native_write::{self, failpoint, partial_error};
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, IndexEntry, Oid};
@@ -89,9 +90,10 @@ pub(crate) fn take(
     native_write::guards::refuse_filtered_staging(git, &txn.repo, &txn.index, OP, &[path])?;
     // a private copy of the index in which the path holds what is on the disk now (and no other path is conflicted),
     // so that the proof sees a path whose file is what the index says and the move is the choice of a side
-    let mut scratch = Index::open(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
+    let ids = Format::of(&txn.repo).map_err(|e| native_write::fatal(&e))?;
+    let mut scratch = ids.open_index(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
     // the index as it is now, conflicts and all: what Git reads the attributes and the "ours" copy from
-    let conflicted = Index::open(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
+    let conflicted = ids.open_index(txn.index_path()).map_err(|e| native_write::fatal(&e))?;
     let reader = native_write::open_for_write(git, location, OP)?;
     let cleaner = Cleaner::new(git, &reader, &conflicted, path)?;
     let paths: Vec<Vec<u8>> = scratch

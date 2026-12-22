@@ -688,6 +688,7 @@ fn a_read_only_file_goes_with_the_worktree() {
 
 /// What Git says about `folder` of the git side, and what this engine says about `folder` of the native side, for the
 /// two worktrees in the same state; and that nothing the person made is gone.
+#[cfg(windows)]
 fn same_refusal(s: &Sides, folder: &str, label: &str, kept: &[&str]) {
     let expected = git_side(s, folder, 0);
     let actual = native_side(s, folder, 0);

@@ -7,6 +7,10 @@
 
 #include "refdb_reftable.h"
 
+#include "array.h"
+#include "buf.h"
+#include "odb.h"
+#include "fs_path.h"
 #include "refdb.h"
 #include "reflog.h"
 #include "signature.h"
@@ -121,6 +125,59 @@ static void refdb_reftable_return_stack(refdb_reftable *backend,
 	}
 }
 
+/* Simple Git Desktop: whether a file is a table, for refdb_reftable_stack_check. */
+static int refdb_reftable_is_table(void *payload, git_str *path)
+{
+	GIT_UNUSED(payload);
+	return git__suffixcmp(path->ptr, ".ref") == 0;
+}
+
+/*
+ * Simple Git Desktop: a store that cannot be read is an error, never an empty
+ * store and never "this reference does not exist": the caller would go on as if
+ * there were no references, and a write would replace the list of tables. See
+ * third_party/libgit2-sys/README.md, patch 11.
+ */
+static int refdb_reftable_stack_check(struct reftable_stack *stack,
+				      const char *parent_directory, int error)
+{
+	git_str path = GIT_STR_INIT;
+	struct stat st;
+
+	if (error < 0) {
+		error = refdb_reftable_error(error, "failed loading the reference tables");
+		return error == GIT_ENOTFOUND ? GIT_ERROR : error;
+	}
+
+	/* 1 is the first update index there is: no table was loaded */
+	if (reftable_stack_next_update_index(stack) > 1)
+		return 0;
+
+	if ((error = git_str_joinpath(&path, parent_directory, "reftable/tables.list")) < 0)
+		goto out;
+
+	if (p_stat(path.ptr, &st) == 0 && st.st_size > 0) {
+		git_error_set(GIT_ERROR_REFERENCE,
+			"failed loading the reference tables: '%s' is not empty, but no table was read", path.ptr);
+		error = GIT_ERROR;
+		goto out;
+	}
+
+	/* a list that is gone or empty next to tables was lost */
+	if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0)
+		goto out;
+	if (git_fs_path_isdir(path.ptr) &&
+	    (error = git_fs_path_direach(&path, 0, refdb_reftable_is_table, NULL)) > 0) {
+		git_error_set(GIT_ERROR_REFERENCE,
+			"failed loading the reference tables: '%s' has tables, but no list of them", path.ptr);
+		error = GIT_ERROR;
+	}
+
+out:
+	git_str_dispose(&path);
+	return error;
+}
+
 static int refdb_reftable_stack_for(refdb_reftable_stack **out,
 				    refdb_reftable *backend, refdb_reftable_stack_t which)
 {
@@ -161,6 +218,13 @@ static int refdb_reftable_stack_for(refdb_reftable_stack **out,
 
 		/* fallthru */
 	case REFDB_REFTABLE_STACK_MAIN:
+		/*
+		 * Simple Git Desktop: the handle goes back to where it was
+		 * taken from. Kept as the worktree's, it was never found
+		 * again: each look at HEAD opened the store anew. See
+		 * third_party/libgit2-sys/README.md, patch 13.
+		 */
+		which = REFDB_REFTABLE_STACK_MAIN;
 		stack_ptr = &backend->stack;
 		parent_directory = backend->repo->commondir;
 		break;
@@ -171,21 +235,27 @@ static int refdb_reftable_stack_for(refdb_reftable_stack **out,
 
 	stack = git_atomic_swap(*stack_ptr, NULL);
 	if (stack) {
-		if ((error = reftable_stack_reload(stack->stack)) < 0) {
-			error = refdb_reftable_error(error, "failed reloading stack");
-			goto out;
-		}
+		error = reftable_stack_reload(stack->stack);
 	} else {
 		stack = git__calloc(1, sizeof(*stack));
 		GIT_ERROR_CHECK_ALLOC(stack);
 		stack->which = which;
 
-		if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0 ||
-		    (error = reftable_new_stack(&stack->stack, path.ptr, &options)) < 0) {
+		if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0) {
 			refdb_reftable_stack_free(stack);
-			error = refdb_reftable_error(error, "failed loading stack");
 			goto out;
 		}
+		error = reftable_new_stack(&stack->stack, path.ptr, &options);
+	}
+
+	/*
+	 * Simple Git Desktop: a stack that could not be reloaded is freed too
+	 * (it leaked, with its tables mapped). See
+	 * third_party/libgit2-sys/README.md, patch 11.
+	 */
+	if ((error = refdb_reftable_stack_check(stack->stack, parent_directory, error)) < 0) {
+		refdb_reftable_stack_free(stack);
+		goto out;
 	}
 
 	*out = stack;
@@ -414,6 +484,21 @@ out:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: the records hold a time zone as Git writes it, "+0530" as
+ * the number 530; a signature holds minutes. See
+ * third_party/libgit2-sys/README.md, patch 12.
+ */
+static int16_t refdb_reftable_zone_from_minutes(int minutes)
+{
+	return (int16_t) (minutes / 60 * 100 + minutes % 60);
+}
+
+static int refdb_reftable_zone_to_minutes(int16_t zone)
+{
+	return zone / 100 * 60 + zone % 100;
+}
+
 static int refdb_reftable_log_fill(struct reftable_log_record *out,
 				   const git_signature *who,
 				   const git_oid *old_id,
@@ -430,7 +515,7 @@ static int refdb_reftable_log_fill(struct reftable_log_record *out,
 		out->value.update.name = who->name ? git__strdup(who->name) : NULL;
 		out->value.update.email = who->email ? git__strdup(who->email) : NULL;
 		out->value.update.time = who->when.time;
-		out->value.update.tz_offset = who->when.offset;
+		out->value.update.tz_offset = refdb_reftable_zone_from_minutes(who->when.offset);
 	}
 	if (old_id)
 		memcpy(out->value.update.old_hash, old_id->id, GIT_OID_MAX_SIZE);
@@ -721,6 +806,11 @@ static int refdb_reftable_iterator_new(git_reference_iterator **out,
 	char *needle = NULL;
 	int error;
 
+	/*
+	 * Simple Git Desktop: the search starts at the pattern's literal start,
+	 * and an error is returned instead of 0 without an iterator. See
+	 * third_party/libgit2-sys/README.md, patch 12.
+	 */
 	it = git__calloc(1, sizeof(*it));
 	GIT_ERROR_CHECK_ALLOC(it);
 	it->backend = backend;
@@ -728,16 +818,22 @@ static int refdb_reftable_iterator_new(git_reference_iterator **out,
 	it->parent.next_name = refdb_reftable_iterator_next_name;
 	it->parent.free = refdb_reftable_iterator_free;
 
-	if ((error = refdb_reftable_stack_for(&it->main.stack, backend, REFDB_REFTABLE_STACK_MAIN)) < 0 ||
-	    (error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->main.stack->stack),
-							     &it->main.iter) < 0))
+	if ((error = refdb_reftable_stack_for(&it->main.stack, backend, REFDB_REFTABLE_STACK_MAIN)) < 0)
 		goto out;
+	if ((error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->main.stack->stack),
+							     &it->main.iter)) < 0) {
+		error = refdb_reftable_error(error, "failed starting to list references");
+		goto out;
+	}
 
 	if (git_repository_is_worktree(backend->repo)) {
-		if ((error = refdb_reftable_stack_for(&it->worktree.stack, backend, REFDB_REFTABLE_STACK_WORKTREE)) < 0 ||
-		    (error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->worktree.stack->stack),
-								     &it->worktree.iter) < 0))
+		if ((error = refdb_reftable_stack_for(&it->worktree.stack, backend, REFDB_REFTABLE_STACK_WORKTREE)) < 0)
 			goto out;
+		if ((error = reftable_merged_table_init_ref_iterator(reftable_stack_merged_table(it->worktree.stack->stack),
+								     &it->worktree.iter)) < 0) {
+			error = refdb_reftable_error(error, "failed starting to list references");
+			goto out;
+		}
 	}
 
 	if (glob) {
@@ -764,12 +860,14 @@ static int refdb_reftable_iterator_new(git_reference_iterator **out,
 			it->glob = git__strdup(glob);
 		} else {
 			git_str pattern = GIT_STR_INIT;
-			if ((git_str_printf(&pattern, "refs/%s", glob)) < 0)
+			if ((error = git_str_printf(&pattern, "refs/%s", glob)) < 0)
 				goto out;
 			it->glob = git_str_detach(&pattern);
 		}
 
-		needle = git__strndup(glob, glob - pos);
+		GIT_ERROR_CHECK_ALLOC(it->glob);
+		/* what comes before the first wildcard, with the "refs/" that may have been added */
+		needle = git__strndup(it->glob, strlen(it->glob) - strlen(pos));
 	} else {
 		it->glob = git__strdup("refs/*");
 		needle = git__strdup("refs/");
@@ -794,7 +892,7 @@ out:
 	if (error < 0 && it)
 		refdb_reftable_iterator_free(&it->parent);
 	git__free(needle);
-	return 0;
+	return error;
 }
 
 typedef struct {
@@ -1509,7 +1607,7 @@ static int refdb_reftable_reflog_read(git_reflog **out,
 					       record.value.update.name,
 					       record.value.update.email,
 					       record.value.update.time,
-					       record.value.update.tz_offset)) < 0)
+					       refdb_reftable_zone_to_minutes(record.value.update.tz_offset))) < 0)
 			continue;
 
 		entry = git__calloc(1, sizeof(*entry));
@@ -1594,20 +1692,12 @@ static int refdb_reftable_write_reflog_table(struct reftable_writer *writer, voi
 		goto out;
 	}
 
-	if (updates_nr) {
-		update_index = 0;
-		min_update_index = UINT64_MAX;
-
-		for (i = 0; i < updates_nr; i++) {
-			if (updates[i].update_index > update_index)
-				update_index = updates[i].update_index;
-		}
-
-		update_index++;
-	} else {
-		update_index = reftable_stack_next_update_index(data->stack->stack);
-		min_update_index = reftable_stack_next_update_index(data->stack->stack);
-	}
+	/*
+	 * Simple Git Desktop: the new entries are numbered from the stack's next
+	 * index, never from this log's highest one, which made the indices of the
+	 * store go backwards. See third_party/libgit2-sys/README.md, patch 10.
+	 */
+	min_update_index = update_index = reftable_stack_next_update_index(data->stack->stack);
 
 	reflog_entries = git_reflog_entrycount(data->reflog);
 	updates = git__reallocarray(updates, updates_nr + reflog_entries, sizeof(*updates));
@@ -1874,6 +1964,679 @@ out:
 	if (backend)
 		git__free(backend);
 	git_str_dispose(&dir);
+	return error;
+}
+
+/*
+ * Simple Git Desktop: several references and their logs in one table for each
+ * store. See third_party/libgit2-sys/README.md, patch 9.
+ */
+
+typedef struct {
+	git_repository *repo;
+	refdb_reftable_stack *stack;
+	const git_reftable_edit *edits;
+	size_t edits_len;
+	git_vector changes;
+	/* the store that this table goes to */
+	bool worktree;
+	size_t failed;
+	/* libgit2's error, where the library's would say less */
+	int error;
+} refdb_reftable_apply_data;
+
+static bool refdb_reftable_apply_is_here(const refdb_reftable_apply_data *data, const char *refname)
+{
+	return !git_repository_is_worktree(data->repo) ||
+		git_reference__is_per_worktree_ref(refname) == data->worktree;
+}
+
+/* What the caller got wrong; everything else depends on the store. */
+static int refdb_reftable_apply_check(git_repository *repo, const git_reftable_edit *edit)
+{
+	git_oid_t type = repo->oid_type;
+	bool good = edit->refname != NULL;
+	size_t i;
+	int valid, error;
+
+	if (edit->expect == GIT_REFTABLE_EXPECT_ID)
+		good = good && edit->expect_id.type == type;
+	else if (edit->expect == GIT_REFTABLE_EXPECT_SYMBOLIC)
+		good = good && edit->expect_target != NULL;
+
+	/* a log moves within its store only */
+	if (good && edit->log_from && git_repository_is_worktree(repo))
+		good = !git_reference__is_per_worktree_ref(edit->log_from) ==
+			!git_reference__is_per_worktree_ref(edit->refname);
+
+	if (edit->change == GIT_REFTABLE_SET_ID)
+		good = good && edit->id.type == type && !git_oid_is_zero(&edit->id);
+	else if (edit->change == GIT_REFTABLE_SET_SYMBOLIC)
+		good = good && edit->target != NULL;
+
+	for (i = 0; good && i < edit->lines_len; i++)
+		good = edit->lines[i].old_id.type == type && edit->lines[i].new_id.type == type;
+
+	if (!good) {
+		git_error_set(GIT_ERROR_REFERENCE, "invalid change of the reference '%s'",
+			edit->refname ? edit->refname : "");
+		return GIT_EINVALID;
+	}
+
+	if (edit->change != GIT_REFTABLE_SET_ID && edit->change != GIT_REFTABLE_SET_SYMBOLIC)
+		return 0;
+
+	if ((error = git_reference_name_is_valid(&valid, edit->refname)) < 0)
+		return error;
+	if (valid && edit->change == GIT_REFTABLE_SET_SYMBOLIC &&
+	    (error = git_reference_name_is_valid(&valid, edit->target)) < 0)
+		return error;
+	if (!valid) {
+		git_error_set(GIT_ERROR_REFERENCE, "'%s' is not a valid reference name", edit->refname);
+		return GIT_EINVALIDSPEC;
+	}
+	return 0;
+}
+
+static int refdb_reftable_apply_expect(refdb_reftable_apply_data *data,
+				       const git_reftable_edit *edit, bool *exists)
+{
+	struct reftable_ref_record ref = { 0 };
+	const unsigned char *id;
+	bool holds = true;
+	int error;
+
+	if ((error = reftable_stack_read_ref(data->stack->stack, edit->refname, &ref)) < 0) {
+		error = refdb_reftable_error(error, "failed reading reference");
+		goto out;
+	}
+	*exists = (error == 0);
+	error = 0;
+
+	switch (edit->expect) {
+	case GIT_REFTABLE_EXPECT_ANY:
+		break;
+	case GIT_REFTABLE_EXPECT_ABSENT:
+		holds = !*exists;
+		break;
+	case GIT_REFTABLE_EXPECT_ID:
+		id = *exists ? reftable_ref_record_val1(&ref) : NULL;
+		holds = id && !memcmp(id, edit->expect_id.id, git_oid_size(data->repo->oid_type));
+		break;
+	case GIT_REFTABLE_EXPECT_SYMBOLIC:
+		holds = *exists && ref.value_type == REFTABLE_REF_SYMREF &&
+			!strcmp(ref.value.symref, edit->expect_target);
+		break;
+	}
+
+	if (!holds) {
+		git_error_set(GIT_ERROR_REFERENCE,
+			"old value of reference '%s' does not match", edit->refname);
+		error = GIT_EMODIFIED;
+	}
+
+out:
+	reftable_ref_record_release(&ref);
+	return error;
+}
+
+/* The edits that change a reference, by name, for `data->changes`. */
+static int refdb_reftable_apply_cmp(const void *a, const void *b)
+{
+	return strcmp(((const git_reftable_edit *) a)->refname, ((const git_reftable_edit *) b)->refname);
+}
+
+static int refdb_reftable_apply_key_cmp(const void *name, const void *edit)
+{
+	return strcmp(name, ((const git_reftable_edit *) edit)->refname);
+}
+
+static bool refdb_reftable_apply_deletes(refdb_reftable_apply_data *data, const char *refname)
+{
+	size_t pos;
+
+	if (git_vector_bsearch2(&pos, &data->changes, refdb_reftable_apply_key_cmp, refname) < 0)
+		return false;
+	return ((const git_reftable_edit *) git_vector_get(&data->changes, pos))->change == GIT_REFTABLE_DELETE;
+}
+
+/*
+ * A new reference `a/b` is refused when there is a reference `a` or `a/b/c`
+ * that this batch does not delete, or when the batch makes one.
+ */
+static int refdb_reftable_apply_available(refdb_reftable_apply_data *data, const char *refname)
+{
+	struct reftable_ref_record ref = { 0 };
+	struct reftable_iterator iter = { 0 };
+	const git_reftable_edit *other;
+	git_str buf = GIT_STR_INIT;
+	int error;
+	size_t i;
+
+	if ((error = git_str_printf(&buf, "%s/", refname)) < 0)
+		goto out;
+
+	/* the first one that this batch makes below it, if any */
+	git_vector_bsearch2(&i, &data->changes, refdb_reftable_apply_key_cmp, buf.ptr);
+	for (; (other = git_vector_get(&data->changes, i)) != NULL &&
+	       !git__prefixcmp(other->refname, buf.ptr); i++) {
+		if (other->change == GIT_REFTABLE_DELETE)
+			continue;
+		git_error_set(GIT_ERROR_REFERENCE,
+			"cannot create '%s' and '%s' together", refname, other->refname);
+		error = GIT_EDIRECTORY;
+		goto out;
+	}
+
+	if ((error = reftable_stack_init_ref_iterator(data->stack->stack, &iter)) < 0 ||
+	    (error = reftable_iterator_seek_ref(&iter, buf.ptr)) < 0) {
+		error = refdb_reftable_error(error, "could not check for nested references");
+		goto out;
+	}
+
+	while (1) {
+		if ((error = reftable_iterator_next_ref(&iter, &ref)) < 0) {
+			error = refdb_reftable_error(error, "could not check for nested references");
+			goto out;
+		}
+		if (error > 0 || git__prefixcmp(ref.refname, buf.ptr))
+			break;
+		if (refdb_reftable_apply_deletes(data, ref.refname))
+			continue;
+
+		git_error_set(GIT_ERROR_REFERENCE,
+			"cannot create '%s': '%s' exists", refname, ref.refname);
+		error = GIT_EDIRECTORY;
+		goto out;
+	}
+
+	if ((error = git_str_sets(&buf, refname)) < 0)
+		goto out;
+	while (strchr(buf.ptr, '/')) {
+		git_str_rtruncate_at_char(&buf, '/');
+
+		if ((error = reftable_stack_read_ref(data->stack->stack, buf.ptr, &ref)) < 0) {
+			error = refdb_reftable_error(error, "could not check for nested references");
+			goto out;
+		}
+		if (error == 0 && !refdb_reftable_apply_deletes(data, buf.ptr)) {
+			git_error_set(GIT_ERROR_REFERENCE,
+				"cannot create '%s': '%s' exists", refname, buf.ptr);
+			error = GIT_EDIRECTORY;
+			goto out;
+		}
+	}
+	error = 0;
+
+out:
+	reftable_ref_record_release(&ref);
+	reftable_iterator_destroy(&iter);
+	git_str_dispose(&buf);
+	return error;
+}
+
+static int refdb_reftable_apply_ref(struct reftable_ref_record *out,
+				    refdb_reftable_apply_data *data,
+				    const git_reftable_edit *edit, uint64_t update_index)
+{
+	git_object *object = NULL, *peeled = NULL;
+	size_t id_size = git_oid_size(data->repo->oid_type), len;
+	git_object_t type;
+	git_odb *odb;
+	int error = 0;
+
+	/* the name and the target stay the caller's: the record is not released */
+	out->refname = (char *) edit->refname;
+	out->update_index = update_index;
+
+	switch (edit->change) {
+	case GIT_REFTABLE_DELETE:
+		out->value_type = REFTABLE_REF_DELETION;
+		break;
+	case GIT_REFTABLE_SET_SYMBOLIC:
+		out->value_type = REFTABLE_REF_SYMREF;
+		out->value.symref = (char *) edit->target;
+		break;
+	default:
+		if ((error = git_repository_odb__weakptr(&odb, data->repo)) < 0 ||
+		    (error = git_odb_read_header(&len, &type, odb, &edit->id)) < 0)
+			break;
+		if (type != GIT_OBJECT_TAG) {
+			out->value_type = REFTABLE_REF_VAL1;
+			memcpy(out->value.val1, edit->id.id, id_size);
+			break;
+		}
+		/* a tag's record holds what it points at, too */
+		if ((error = git_object_lookup(&object, data->repo, &edit->id, GIT_OBJECT_TAG)) < 0 ||
+		    (error = git_object_peel(&peeled, object, GIT_OBJECT_ANY)) < 0)
+			break;
+		out->value_type = REFTABLE_REF_VAL2;
+		memcpy(out->value.val2.value, edit->id.id, id_size);
+		memcpy(out->value.val2.target_value, git_object_id(peeled)->id, id_size);
+		break;
+	}
+
+	git_object_free(peeled);
+	git_object_free(object);
+	return error;
+}
+
+typedef git_array_t(struct reftable_log_record) refdb_reftable_logs;
+
+static int refdb_reftable_apply_line(refdb_reftable_logs *logs,
+				     refdb_reftable_apply_data *data,
+				     const char *refname,
+				     const git_reftable_log_line *line, uint64_t key)
+{
+	struct reftable_log_record *record = git_array_alloc(*logs);
+	size_t id_size = git_oid_size(data->repo->oid_type);
+
+	GIT_ERROR_CHECK_ALLOC(record);
+	memset(record, 0, sizeof(*record));
+	record->value_type = REFTABLE_LOG_UPDATE;
+	record->update_index = key;
+	memcpy(record->value.update.old_hash, line->old_id.id, id_size);
+	memcpy(record->value.update.new_hash, line->new_id.id, id_size);
+	record->value.update.time = (uint64_t) line->time;
+	record->value.update.tz_offset = refdb_reftable_zone_from_minutes(line->offset);
+	record->refname = git__strdup(refname);
+	record->value.update.name = git__strdup(line->name ? line->name : "");
+	record->value.update.email = git__strdup(line->email ? line->email : "");
+	record->value.update.message = git__strdup(line->message ? line->message : "");
+
+	if (!record->refname || !record->value.update.name ||
+	    !record->value.update.email || !record->value.update.message)
+		return -1;
+	return 0;
+}
+
+static int refdb_reftable_apply_drop(refdb_reftable_logs *logs, const char *refname, uint64_t key)
+{
+	struct reftable_log_record *record = git_array_alloc(*logs);
+
+	GIT_ERROR_CHECK_ALLOC(record);
+	memset(record, 0, sizeof(*record));
+	record->value_type = REFTABLE_LOG_DELETION;
+	record->update_index = key;
+	record->refname = git__strdup(refname);
+	GIT_ERROR_CHECK_ALLOC(record->refname);
+	return 0;
+}
+
+/* Delete the log of `refname`; with `new_name`, that reference gets it. */
+static int refdb_reftable_apply_whole_log(refdb_reftable_logs *logs,
+					  refdb_reftable_apply_data *data,
+					  const char *refname, const char *new_name)
+{
+	struct reftable_log_record record = { 0 }, *moved;
+	struct reftable_iterator iter = { 0 };
+	int error;
+
+	if ((error = reftable_stack_init_log_iterator(data->stack->stack, &iter)) < 0 ||
+	    (error = reftable_iterator_seek_log(&iter, refname)) < 0) {
+		error = refdb_reftable_error(error, "could not read the reflog");
+		goto out;
+	}
+
+	while (1) {
+		if ((error = reftable_iterator_next_log(&iter, &record)) < 0) {
+			error = refdb_reftable_error(error, "could not read the reflog");
+			goto out;
+		}
+		if (error > 0 || strcmp(record.refname, refname))
+			break;
+		if ((error = refdb_reftable_apply_drop(logs, refname, record.update_index)) < 0)
+			goto out;
+		if (!new_name)
+			continue;
+
+		/* the copy takes the record's strings over */
+		if ((moved = git_array_alloc(*logs)) == NULL) {
+			error = -1;
+			goto out;
+		}
+		*moved = record;
+		memset(&record, 0, sizeof(record));
+		git__free(moved->refname);
+		moved->refname_cap = 0;
+		if ((moved->refname = git__strdup(new_name)) == NULL) {
+			error = -1;
+			goto out;
+		}
+	}
+	error = 0;
+
+out:
+	reftable_log_record_release(&record);
+	reftable_iterator_destroy(&iter);
+	return error;
+}
+
+static int refdb_reftable_apply_logs(refdb_reftable_logs *logs, uint64_t *max_index,
+				     refdb_reftable_apply_data *data,
+				     const git_reftable_edit *edit, uint64_t update_index)
+{
+	uint64_t next = update_index;
+	size_t i;
+	int error;
+
+	if (edit->drop_log &&
+	    (error = refdb_reftable_apply_whole_log(logs, data, edit->refname, NULL)) < 0)
+		return error;
+	if (edit->log_from &&
+	    (error = refdb_reftable_apply_whole_log(logs, data, edit->log_from, edit->refname)) < 0)
+		return error;
+
+	for (i = 0; i < edit->drop_keys_len; i++)
+		if ((error = refdb_reftable_apply_drop(logs, edit->refname, edit->drop_keys[i])) < 0)
+			return error;
+
+	for (i = 0; i < edit->lines_len; i++) {
+		uint64_t key = edit->lines[i].key ? edit->lines[i].key : next++;
+
+		if (edit->lines[i].key >= update_index) {
+			git_error_set(GIT_ERROR_REFERENCE,
+				"'%s' has no log line to replace with that key", edit->refname);
+			return GIT_EINVALID;
+		}
+		if ((error = refdb_reftable_apply_line(logs, data, edit->refname, &edit->lines[i], key)) < 0)
+			return error;
+		if (key > *max_index)
+			*max_index = key;
+	}
+	return 0;
+}
+
+static int refdb_reftable_apply_table(struct reftable_writer *writer, void *payload)
+{
+	refdb_reftable_apply_data *data = payload;
+	uint64_t update_index = reftable_stack_next_update_index(data->stack->stack);
+	uint64_t max_index = update_index;
+	refdb_reftable_logs logs = GIT_ARRAY_INIT;
+	struct reftable_ref_record *refs = NULL;
+	size_t refs_len = 0, i;
+	int error = 0;
+
+	refs = git__calloc(data->edits_len, sizeof(*refs));
+	if (!refs) {
+		error = -1;
+		goto out;
+	}
+
+	for (i = 0; i < data->edits_len; i++) {
+		const git_reftable_edit *edit = &data->edits[i];
+		bool exists;
+
+		if (!refdb_reftable_apply_is_here(data, edit->refname))
+			continue;
+		data->failed = i;
+
+		if ((error = refdb_reftable_apply_expect(data, edit, &exists)) < 0)
+			goto out;
+		if (!exists && (edit->change == GIT_REFTABLE_SET_ID ||
+				edit->change == GIT_REFTABLE_SET_SYMBOLIC) &&
+		    (error = refdb_reftable_apply_available(data, edit->refname)) < 0)
+			goto out;
+		if (edit->change != GIT_REFTABLE_KEEP &&
+		    (exists || edit->change != GIT_REFTABLE_DELETE) &&
+		    (error = refdb_reftable_apply_ref(&refs[refs_len++], data, edit, update_index)) < 0)
+			goto out;
+		if ((error = refdb_reftable_apply_logs(&logs, &max_index, data, edit, update_index)) < 0)
+			goto out;
+	}
+	data->failed = SIZE_MAX;
+
+	if ((error = reftable_writer_set_limits(writer, update_index, max_index)) < 0 ||
+	    (error = reftable_writer_add_refs(writer, refs, refs_len)) < 0 ||
+	    (error = reftable_writer_add_logs(writer, logs.ptr, logs.size)) < 0)
+		error = refdb_reftable_error(error, "failed writing the table");
+
+out:
+	data->error = error;
+	for (i = 0; i < logs.size; i++)
+		reftable_log_record_release(&logs.ptr[i]);
+	git_array_clear(logs);
+	git__free(refs);
+	return error;
+}
+
+int git_reftable_apply(size_t *failed, git_repository *repo,
+		       const git_reftable_edit *edits, size_t edits_len,
+		       const git_reftable_options *options)
+{
+	struct reftable_write_options write_opts = { 0 };
+	struct reftable_addition *additions[2] = { NULL, NULL };
+	refdb_reftable_apply_data data[2];
+	refdb_reftable *backend = NULL;
+	git_refdb *refdb;
+	size_t i, stores = 0, done = 0;
+	int error;
+
+	GIT_ASSERT_ARG(failed);
+	GIT_ASSERT_ARG(repo);
+	GIT_ASSERT_ARG(edits || !edits_len);
+
+	*failed = SIZE_MAX;
+	memset(data, 0, sizeof(data));
+
+	if ((error = git_repository_refdb__weakptr(&refdb, repo)) < 0)
+		return error;
+	if (!refdb->backend || refdb->backend->init != refdb_reftable_init) {
+		git_error_set(GIT_ERROR_REFERENCE, "the repository does not keep its references in reftables");
+		return GIT_ENOTSUPPORTED;
+	}
+	backend = GIT_CONTAINER_OF(refdb->backend, refdb_reftable, parent);
+
+	write_opts.lock_timeout_ms = 100;
+	if (options) {
+		if (options->lock_timeout_ms)
+			write_opts.lock_timeout_ms = options->lock_timeout_ms;
+		write_opts.default_permissions = options->permissions;
+		write_opts.block_size = options->block_size;
+		write_opts.restart_interval = options->restart_interval;
+		write_opts.auto_compaction_factor = options->compaction_factor;
+		write_opts.skip_index_objects = !!options->skip_index_objects;
+	}
+
+	for (i = 0; i < edits_len; i++) {
+		if ((error = refdb_reftable_apply_check(repo, &edits[i])) < 0) {
+			*failed = i;
+			return error;
+		}
+	}
+
+	/* Lock every store before anything is compared: the shared one first. */
+	for (i = 0; i < 2; i++) {
+		refdb_reftable_apply_data *d = &data[stores];
+		size_t j;
+
+		d->repo = repo;
+		d->edits = edits;
+		d->edits_len = edits_len;
+		d->worktree = (i == 1);
+		d->failed = SIZE_MAX;
+
+		if (i == 1 && !git_repository_is_worktree(repo))
+			break;
+		for (j = 0; j < edits_len && !refdb_reftable_apply_is_here(d, edits[j].refname); j++)
+			/* nothing */;
+		if (j == edits_len)
+			continue;
+
+		stores++;
+		if ((error = git_vector_init(&d->changes, 0, refdb_reftable_apply_cmp)) < 0)
+			goto out;
+		for (j = 0; j < edits_len; j++)
+			if (edits[j].change != GIT_REFTABLE_KEEP &&
+			    refdb_reftable_apply_is_here(d, edits[j].refname) &&
+			    (error = git_vector_insert(&d->changes, (void *) &edits[j])) < 0)
+				goto out;
+		git_vector_sort(&d->changes);
+		for (j = 1; j < d->changes.length; j++) {
+			const git_reftable_edit *edit = d->changes.contents[j];
+
+			if (!refdb_reftable_apply_cmp(d->changes.contents[j - 1], edit)) {
+				git_error_set(GIT_ERROR_REFERENCE,
+					"several changes of the reference '%s'", edit->refname);
+				*failed = (size_t) (edit - edits);
+				error = GIT_EINVALID;
+				goto out;
+			}
+		}
+
+		if ((error = refdb_reftable_stack_for(&d->stack, backend,
+				i ? REFDB_REFTABLE_STACK_WORKTREE : REFDB_REFTABLE_STACK_MAIN)) < 0)
+			goto out;
+		if ((error = reftable_stack_addition_new(&additions[stores - 1], d->stack->stack, &write_opts)) < 0) {
+			error = refdb_reftable_error(error, "failed locking the references");
+			goto out;
+		}
+	}
+
+	for (i = 0; i < stores; i++) {
+		if ((error = reftable_addition_add(additions[i], refdb_reftable_apply_table, &data[i])) < 0) {
+			*failed = data[i].failed;
+			error = data[i].error ? data[i].error :
+				refdb_reftable_error(error, "failed writing the table");
+			goto out;
+		}
+	}
+
+	for (i = 0; i < stores; i++) {
+		/*
+		 * A table that is in the list is written, whatever becomes of
+		 * the reload and the merging of tables after it.
+		 */
+		error = reftable_addition_commit(additions[i]);
+		if (error < 0 && !reftable_addition_is_committed(additions[i])) {
+			error = refdb_reftable_error(error, "failed writing the list of tables");
+			if (done)
+				error = GIT_REFTABLE_PARTLY;
+			goto out;
+		}
+		done++;
+	}
+	error = 0;
+
+out:
+	for (i = 0; i < 2; i++) {
+		reftable_addition_destroy(additions[i]);
+		refdb_reftable_return_stack(backend, data[i].stack);
+		git_vector_dispose(&data[i].changes);
+	}
+	return error;
+}
+
+/* A store that no open repository needs to belong to. */
+static int refdb_reftable_open_folder(struct reftable_stack **out, const char *folder, git_oid_t oid_type)
+{
+	struct reftable_stack_options options = { 0 };
+	git_str path = GIT_STR_INIT;
+	int error;
+
+	*out = NULL;
+	options.hash_id = (oid_type == GIT_OID_SHA256) ? REFTABLE_HASH_SHA256 : REFTABLE_HASH_SHA1;
+	options.suppress_deletions = 1;
+
+	if ((error = git_str_joinpath(&path, folder, "reftable")) < 0)
+		return error;
+	error = reftable_new_stack(out, path.ptr, &options);
+	git_str_dispose(&path);
+
+	return refdb_reftable_stack_check(*out, folder, error);
+}
+
+int git_reftable_read(git_oid *id, git_buf *target, const char *folder,
+		      git_oid_t oid_type, const char *refname)
+{
+	struct reftable_stack *stack = NULL;
+	struct reftable_ref_record ref = { 0 };
+	int error;
+
+	GIT_ASSERT_ARG(id);
+	GIT_ASSERT_ARG(target);
+	GIT_ASSERT_ARG(folder);
+	GIT_ASSERT_ARG(refname);
+
+	memset(id, 0, sizeof(*id));
+	id->type = (unsigned char) oid_type;
+
+	if ((error = refdb_reftable_open_folder(&stack, folder, oid_type)) < 0)
+		goto out;
+
+	if ((error = reftable_stack_read_ref(stack, refname, &ref)) < 0) {
+		error = refdb_reftable_error(error, "failed reading reference");
+	} else if (error > 0) {
+		git_error_set(GIT_ERROR_REFERENCE, "reference '%s' not found", refname);
+		error = GIT_ENOTFOUND;
+	} else if (ref.value_type == REFTABLE_REF_SYMREF) {
+		git_str name = GIT_STR_INIT;
+
+		if ((error = git_str_sets(&name, ref.value.symref)) == 0)
+			error = git_buf_fromstr(target, &name);
+		git_str_dispose(&name);
+	} else {
+		error = git_oid_from_raw(id, reftable_ref_record_val1(&ref), oid_type);
+	}
+
+out:
+	reftable_ref_record_release(&ref);
+	if (stack)
+		reftable_stack_destroy(stack);
+	return error;
+}
+
+int git_reftable_read_log(const char *folder, git_oid_t oid_type, const char *refname,
+			  git_reftable_log_cb callback, void *payload)
+{
+	struct reftable_stack *stack = NULL;
+	struct reftable_log_record record = { 0 };
+	struct reftable_iterator iter = { 0 };
+	int error;
+
+	GIT_ASSERT_ARG(folder);
+	GIT_ASSERT_ARG(refname);
+	GIT_ASSERT_ARG(callback);
+
+	if ((error = refdb_reftable_open_folder(&stack, folder, oid_type)) < 0)
+		goto out;
+	if ((error = reftable_stack_init_log_iterator(stack, &iter)) < 0 ||
+	    (error = reftable_iterator_seek_log(&iter, refname)) < 0) {
+		error = refdb_reftable_error(error, "could not read the reflog");
+		goto out;
+	}
+
+	while (1) {
+		git_reftable_log_line line = { 0 };
+
+		if ((error = reftable_iterator_next_log(&iter, &record)) < 0) {
+			error = refdb_reftable_error(error, "could not read the reflog");
+			goto out;
+		}
+		if (error > 0 || strcmp(record.refname, refname))
+			break;
+
+		line.key = record.update_index;
+		line.name = record.value.update.name;
+		line.email = record.value.update.email;
+		line.message = record.value.update.message;
+		line.time = (int64_t) record.value.update.time;
+		line.offset = refdb_reftable_zone_to_minutes(record.value.update.tz_offset);
+		if ((error = git_oid_from_raw(&line.old_id, record.value.update.old_hash, oid_type)) < 0 ||
+		    (error = git_oid_from_raw(&line.new_id, record.value.update.new_hash, oid_type)) < 0)
+			goto out;
+		if ((error = callback(&line, payload)) != 0) {
+			git_error_set_after_callback_function(error, "git_reftable_read_log");
+			goto out;
+		}
+	}
+	error = 0;
+
+out:
+	reftable_log_record_release(&record);
+	reftable_iterator_destroy(&iter);
+	if (stack)
+		reftable_stack_destroy(stack);
 	return error;
 }
 

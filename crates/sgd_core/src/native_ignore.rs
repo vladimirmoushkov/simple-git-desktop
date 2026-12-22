@@ -694,7 +694,9 @@ impl IgnoreSetup {
         let ignore = Ignore::new(&config, git.standard_ignore_file()?, &location.common_directory, worktree)?;
         let index_path = location.git_directory.join("index");
         let index = if index_path.exists() {
-            let index = git.engine().indexes.read(&index_path).or_decline("the index cannot be read")?;
+            let ids =
+                git.format_at(&location.git_directory).or_decline("the format of the object ids cannot be read")?;
+            let index = git.engine().indexes.read(&index_path, ids).or_decline("the index cannot be read")?;
             if index.has_extension("link") || index.has_extension("sdir") {
                 return Err(Decline::new("the index is a split or sparse index"));
             }

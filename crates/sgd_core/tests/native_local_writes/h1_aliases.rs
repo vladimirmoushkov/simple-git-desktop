@@ -3,8 +3,12 @@
 //! writer act only on a name that is one exactly, byte for byte, in its folder's listing.
 
 use super::support::*;
+#[cfg(windows)]
 use sgd_core::Cancel;
-use sgd_core::native_write::{remove_untracked, switch_branch};
+use sgd_core::native_write::remove_untracked;
+#[cfg(windows)]
+use sgd_core::native_write::switch_branch;
+#[cfg(windows)]
 use std::path::Path;
 
 fn paths(list: &[&str]) -> Vec<String> {
@@ -57,9 +61,24 @@ fn a_name_ending_in_a_dot_or_a_space_never_reaches_another_file() {
     std::fs::write(dir.join("x"), "tracked\n").unwrap();
     #[cfg(windows)]
     assert!(literal(&dir, "x.", "untracked\n"), "this account cannot make a name with a trailing dot");
-    let out = remove_untracked(&dir, &paths(&["x.", "x ", "keep.txt."]));
-    assert!(out.removed.is_empty(), "{out:?}");
-    assert_eq!(out.notices.len(), 3, "{:?}", out.notices);
+    // elsewhere these are names like any other: each file goes, and only it
+    #[cfg(not(windows))]
+    for name in ["x.", "x ", "keep.txt."] {
+        std::fs::write(dir.join(name), "untracked\n").unwrap();
+    }
+    let given = paths(&["x.", "x ", "keep.txt."]);
+    let out = remove_untracked(&dir, &given);
+    #[cfg(windows)]
+    {
+        assert!(out.removed.is_empty(), "{out:?}");
+        assert_eq!(out.notices.len(), 3, "{:?}", out.notices);
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(out.removed, given, "{out:?}");
+        assert!(out.notices.is_empty(), "{:?}", out.notices);
+        assert!(given.iter().all(|name| !dir.join(name).exists()), "the named files are gone");
+    }
     assert_eq!(std::fs::read_to_string(dir.join("x")).unwrap(), "tracked\n", "the tracked file stays");
     assert!(dir.join("keep.txt").is_file());
     #[cfg(windows)]

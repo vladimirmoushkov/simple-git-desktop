@@ -238,7 +238,7 @@ fn undo_stops_at_a_hook_that_refuses_and_changes_nothing_but_orig_head_like_git(
         let folder = git_dir(d).join("hooks");
         std::fs::create_dir_all(&folder).unwrap();
         // refuse the move of the branch, not the write of ORIG_HEAD
-        std::fs::write(
+        crate::common::write_hook(
             folder.join("reference-transaction"),
             "#!/bin/sh\nif [ \"$1\" = prepared ]; then if grep -q refs/heads/main; then exit 1; fi; fi\n",
         )

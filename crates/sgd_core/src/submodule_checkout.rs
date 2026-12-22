@@ -22,6 +22,7 @@ use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::HeadState;
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
+use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
@@ -166,7 +167,7 @@ pub(crate) fn check_out_detached(
     lock.verify(&head)?;
     // Git's checkout updates HEAD without naming its old value, so the hooks read zeros there, detached or not (the
     // reflog line has the real one)
-    let line = transaction_line(None, Some(target), "HEAD");
+    let line = transaction_line(Format::of_id(target), None, Some(target), "HEAD");
     // Git 2.56 opens every transaction with `preparing`
     for state in ["preparing", "prepared"] {
         if let Err(error) = announce(&mut hooks, state, &line, cancel, Strength::Aborts) {
@@ -231,7 +232,7 @@ pub(crate) fn check_out_detached(
         // Git writes its index for every checkout, a move to a commit with the same tree too, and says so to the hook
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
         let message = format!("checkout: moving from {old_label} to {target}");
-        let entry = LogEntry { old: from.unwrap_or(Oid::ZERO_SHA1), new: target, who: &who, message: &message };
+        let entry = LogEntry { old: from.unwrap_or(zero_beside(target)), new: target, who: &who, message: &message };
         let moved = native_write::failpoint("submodule:head")
             .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))
             .and_then(|()| lock.write_detached(target, Some(entry)));
@@ -259,7 +260,7 @@ pub(crate) fn check_out_detached(
     let _ = announce(&mut hooks, "committed", &line, &Cancel::new(), Strength::Reports);
     let hook = hooks.run(
         "post-checkout",
-        &[from.unwrap_or(Oid::ZERO_SHA1).to_string(), target.to_string(), "1".into()],
+        &[from.unwrap_or(zero_beside(target)).to_string(), target.to_string(), "1".into()],
         None,
         &[],
         Strength::Reports,

@@ -7,7 +7,7 @@
 //!
 //! Differences from Git: a SOCKS proxy is refused (Git's libcurl speaks SOCKS), so is an address without a host
 //! (`http://`, which Git takes for "no proxy"), a host name with characters outside `A-Z a-z 0-9 . _ -` (WinHTTP reads
-//! some of them as a list of proxies and then uses none), an http address behind a proxy outside Windows (see `proxy_for`),
+//! some of them as a list of proxies and then uses none),
 //! and the program of `core.gitProxy` / `GIT_PROXY_COMMAND`.
 
 use crate::Git;

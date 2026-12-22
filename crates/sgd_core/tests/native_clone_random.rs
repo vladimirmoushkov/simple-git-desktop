@@ -318,6 +318,20 @@ fn compare(label: &str, case: &Case, oracle: &Path, ours: &Path, notes: &str, vi
                 entry.mtime.nanoseconds()
             ));
         }
+        // and its change time, as Git records it (`st_ctime`, not the time of birth, which some file systems do not have)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(ours.join(&path)).unwrap();
+            let recorded = (i64::from(entry.ctime.seconds()), i64::from(entry.ctime.nanoseconds()));
+            if recorded != (meta.ctime(), meta.ctime_nsec()) {
+                violations.push(format!(
+                    "{label}: the index entry of {path} says ctime {recorded:?}, the file has {}.{}",
+                    meta.ctime(),
+                    meta.ctime_nsec()
+                ));
+            }
+        }
     }
     // A file may show as modified only where Git would see a change too: when cleaning the working file again does not give the
     // blob of the index (a conversion that does not round-trip: mixed endings under autocrlf, a stored UTF-16 file with an

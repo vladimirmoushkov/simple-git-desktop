@@ -25,6 +25,7 @@
 
 use crate::Cancel;
 use crate::Git;
+use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Repository;
@@ -520,16 +521,18 @@ impl RefTransaction {
     /// The deletion of `reference` that was at `old`, as `update-ref -d <reference> <old>` announces it.
     pub(crate) fn deletion(old: git2::Oid, reference: &str) -> Self {
         use super::commit::transaction_line;
-        let lines = transaction_line(Some(old), None, reference);
-        RefTransaction { preparing: lines.clone(), first_pass: transaction_line(None, None, reference), lines }
+        let ids = Format::of_id(old);
+        let lines = transaction_line(ids, Some(old), None, reference);
+        RefTransaction { preparing: lines.clone(), first_pass: transaction_line(ids, None, None, reference), lines }
     }
 
     /// The update of the branch `branch_ref` (`refs/heads/<name>`) that HEAD points at: `old` to `new` (`None` is
-    /// zeros, as a deletion or a creation shows them).
-    pub(crate) fn head_update(old: Option<git2::Oid>, new: Option<git2::Oid>, branch_ref: &str) -> Self {
+    /// zeros, as a creation shows them).
+    pub(crate) fn head_update(old: Option<git2::Oid>, new: git2::Oid, branch_ref: &str) -> Self {
         use super::commit::transaction_line;
-        let lines = transaction_line(old, new, branch_ref);
-        RefTransaction { preparing: transaction_line(old, new, "HEAD"), first_pass: lines.clone(), lines }
+        let line = |name: &str| transaction_line(Format::of_id(new), old, Some(new), name);
+        let lines = line(branch_ref);
+        RefTransaction { preparing: line("HEAD"), first_pass: lines.clone(), lines }
     }
 
     fn run(

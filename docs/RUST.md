@@ -489,7 +489,8 @@ lane also runs the gated network tests against the fixture servers (`SIMPLE_GIT_
 `tripwire` job (Linux) puts a `git` that records every call and fails first on `PATH`, sets no `SIMPLE_GIT_DESKTOP_*`
 override for the app, runs all tests and the `shell` and `history` self-checks, and fails when the tripwire was called once. The
 tests that use Git as the oracle, and the self-check fixtures, get the real Git by its full path in
-`SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable of the tests only. Neither job could be run when it was written (no actionlint
+`SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable of the tests only. A test therefore never starts `git` by name, nor does a hook
+script it writes (`common::git_in_sh`). Neither job could be run when it was written (no actionlint
 and no Linux or macOS machine there): the first run on GitHub is its test.
 
 ### Repeated launches

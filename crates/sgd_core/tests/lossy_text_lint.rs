@@ -158,10 +158,10 @@ const LOSSY: &[Place] = &[
     ("native_write/commit.rs", "git_path", 1, OPENED),
     ("native_write/commit.rs", "merge_heads", 1, ASCII),
     ("native_write/config.rs", "set_config", 2, OPENED),
-    ("native_write/config_text.rs", "begin_file", 1, SHOWN),
+    ("native_write/config_text.rs", "begin_file", 2, SHOWN),
     ("native_write/config_text.rs", "section_name", 1, TEXT),
-    ("native_write/guards.rs", "branch_uses", 1, SHOWN),
     ("native_write/guards.rs", "folder_of", 1, SHOWN),
+    ("native_write/guards.rs", "used_branches", 1, SHOWN),
     (
         "native_write/guards.rs",
         "refuse_attribute_files_naming_filters",
@@ -201,7 +201,14 @@ const LOSSY: &[Place] = &[
     ("native_write/lock_owner.rs", "host_name", 2, "compared with what this function wrote"),
     ("native_write/lock_owner.rs", "local_stable_volume", 3, ASCII),
     ("native_write/lock_owner.rs", "sweep_litter", 1, ASCII),
-    ("native_write/merge_compute.rs", "blob_text", 1, "open LOW, merge: a .gitattributes is parsed from it"),
+    ("native_write/merge_compute.rs", "blob_text", 1, "looked through for ASCII words, which a replaced byte is not"),
+    ("native_write/merge_compute.rs", "marker_size_attribute", 1, SHOWN),
+    (
+        "native_write/merge_compute.rs",
+        "scan_attributes",
+        1,
+        "looked through for ASCII words, which a replaced byte is not",
+    ),
     ("native_write/merge_compute.rs", "of", 1, SHOWN),
     ("native_write/merge_compute.rs", "path_text", 1, SHOWN),
     ("native_write/merge_compute.rs", "refuse_case_collisions", 1, "two names that become one are refused"),
@@ -215,6 +222,7 @@ const LOSSY: &[Place] = &[
     ("native_write/path_removal.rs", "shown", 1, SHOWN),
     ("native_write/path_removal.rs", "spelled_exactly", 1, SHOWN),
     ("native_write/path_removal.rs", "wide", 1, WINDOWS),
+    ("native_write/pick.rs", "abort_cherry_pick", 1, SHOWN),
     ("native_write/pick.rs", "reset_merge", 2, "open LOW, merge: a conflict is looked up by this name"),
     ("native_write/pick.rs", "step", 1, "looked through for empty and comment lines"),
     (
@@ -290,7 +298,6 @@ const LOSSY: &[Place] = &[
     ("reads.rs", "status_native", 1, OPENED),
     ("reads.rs", "status_since", 1, OPENED),
     ("reads.rs", "use_native_status", 1, OPENED),
-    ("ref_store/refs.rs", "delete_ref", 1, OPENED),
     ("ref_store/stash_log.rs", "read_reference", 1, ASCII),
     ("ref_store/stash_log.rs", "take", 1, OPENED),
     ("repository.rs", "text", 1, OPENED),
@@ -307,6 +314,7 @@ const LOSSY: &[Place] = &[
     ("state.rs", "in_write_lock_with_progress", 1, OPENED),
     ("state.rs", "write_in_progress", 1, OPENED),
     ("state.rs", "writes_waiting_behind", 1, OPENED),
+    ("stash.rs", "try_read_stash_list", 1, "ids and ASCII names are looked for"),
     ("submodule_clone.rs", "place_submodule", 1, SHOWN),
     ("submodule_clone.rs", "refuse_staged_changes", 1, SHOWN),
     ("submodule_clone.rs", "relative_path", 1, OPENED),
@@ -557,17 +565,12 @@ const SETTINGS: &[Place] = &[
     ("submodule_native.rs", "default_remote_of", 1, "open MEDIUM, submodule: origin is used instead of the remote"),
     (
         "submodule_native.rs",
-        "init_one",
-        2,
-        "open HIGH, submodule: with `update = none` the person's address is overwritten (it is not looked at first)",
-    ),
-    (
-        "submodule_native.rs",
         "is_active",
         2,
         "`refuse_what_is_not_text` looks at the bytes of both before; an add writes them as Git does",
     ),
     ("submodule_native.rs", "native_update_remote", 1, "`refuse_what_is_not_text` refuses it by name first"),
+    ("submodule_native.rs", "refuse_what_is_not_text", 1, "asks whether it is set; an error only means one more check"),
     ("submodule_native.rs", "strategy_of", 1, "`refuse_what_is_not_text` refuses it by name first"),
     ("submodule_native.rs", "update_one", 1, "`refuse_what_is_not_text` refuses it by name first"),
     (
@@ -577,6 +580,8 @@ const SETTINGS: &[Place] = &[
         "open LOW, core: a variable that is not text is taken for unset",
     ),
     ("transport.rs", "validate", 1, "open LOW, network: an agent whose socket path is not text counts as none"),
+    ("other_repository.rs", "format_of_source", 1, "only \"not found\" is not set; any other error gives no answer"),
+    ("ref_store/refs.rs", "packed_timeout", 1, KEYWORD),
 ];
 
 /// The one file that reads settings with git2's functions.

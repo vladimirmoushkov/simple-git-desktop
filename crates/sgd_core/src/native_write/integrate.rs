@@ -371,9 +371,14 @@ fn set_stages(index: &mut Index, stages: &[&MergedEntry]) -> Result<()> {
     let mut done: Vec<&[u8]> = Vec::new();
     for entry in stages {
         if !done.contains(&entry.path.as_slice()) {
-            let path = std::path::Path::new(std::str::from_utf8(&entry.path).unwrap_or(""));
-            let _ = index.conflict_remove(path);
-            let _ = index.remove(path, 0);
+            let path = crate::paths::from_bytes(&entry.path).ok_or_else(|| {
+                git_error(
+                    format!("fatal: {} is not a name a file can have here", String::from_utf8_lossy(&entry.path)),
+                    128,
+                )
+            })?;
+            let _ = index.conflict_remove(&path);
+            let _ = index.remove(&path, 0);
             done.push(&entry.path);
         }
         index.add(&stage_entry(entry)).map_err(|e| super::fatal(&e))?;

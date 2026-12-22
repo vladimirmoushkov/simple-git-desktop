@@ -345,3 +345,39 @@ fn a_commit_encoding_that_is_not_utf_8_text_is_refused() {
     let before = snapshot(&pair.native);
     refused("encoding", commit_with(&native(), &pair.native), "i18n.commitEncoding", &before, &pair.native);
 }
+
+// ------------------------------------------------------------------------------------------------------------- merges
+
+/// A conflicted path that is not UTF-8 has its stages and no stage 0, as with Git.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_conflicted_name_that_is_not_utf_8_leaves_no_stage_0() {
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new("unreadable_stages");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        let file = d.join(std::ffi::OsStr::from_bytes(b"f\xe9.txt"));
+        std::fs::write(&file, "1\n2\n3\n4\n5\n").unwrap();
+        base(d);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        std::fs::remove_file(&file).unwrap();
+        git_dated_ok(d, T0 + 1, &["commit", "-q", "-am", "side"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        std::fs::write(&file, "1\n2\n3\n4\nx\n").unwrap();
+        git_dated_ok(d, T0 + 2, &["commit", "-q", "-am", "main"]);
+    });
+    assert_eq!(git_dated_try(&pair.git, T0 + 9, &["merge", "--no-edit", "side"]).code, 1);
+    let head = head_id(&pair.native);
+    let ours = sgd_core::native_write::merge_branch(
+        &native_dated(T0 + 9),
+        &pair.location(),
+        "main",
+        &head,
+        "side",
+        None,
+        &Cancel::new(),
+    );
+    assert!(ours.is_err(), "a conflict");
+    assert_eq!(git_ok(&pair.git, &["ls-files", "-s"]), git_ok(&pair.native, &["ls-files", "-s"]));
+    assert_eq!(git_ok(&pair.git, &["status", "--porcelain"]), git_ok(&pair.native, &["status", "--porcelain"]));
+}

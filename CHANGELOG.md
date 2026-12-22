@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- A conflict in a file whose name is not UTF-8 leaves the index as Git leaves it.
 - A commit or stash with an author or committer name that is not UTF-8 text (`author.name`, `GIT_AUTHOR_NAME` and the like) is refused by the setting's name. Another name was recorded instead.
 - Deleting, renaming, switching to or fetching into a branch that a rebase (`--update-refs` included) or a bisect is working on, in any worktree, is refused exactly where Git refuses it.
 - Hooks run from a `core.hooksPath` with letters that are not UTF-8, and a path the built-in engine cannot follow (`~another-user/hooks`) stops the action by the setting's name. The hooks were passed over without a word.

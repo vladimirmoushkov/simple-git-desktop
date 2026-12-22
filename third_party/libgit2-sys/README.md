@@ -1,7 +1,8 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twelve files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what. It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in fifteen files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`,
+`deps/reftable/reftable-system.h`, `deps/reftable/stack.c`, `refdb_reftable.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -1546,10 +1547,207 @@ Test: `cargo test -p sgd_core --test native_conflict_attrs`.
  		path, suffix_len);
 ```
 
+### 11. deps/reftable and refdb_reftable.c (a store that cannot be read is never an empty one)
+
+(Number 9 is kept for the batch function.)
+
+Reported to libgit2 as issue 7622 (https://github.com/libgit2/libgit2/issues/7622): the paths on Windows, not the guard.
+When a release has a fix for it, drop the lines of `reftable-system.h` and keep the guard.
+
+**Paths on Windows.** The reftable library calls the C runtime's `open` and `unlink`, which take a path in the system's code
+page, while its lock and its renames go through libgit2's functions, which take UTF-8. A `tables.list` it does not find
+means "an empty store" to it. So below a folder named `bücher` a repository had no HEAD and no branches, and the next write
+replaced its list with one that held only the new table: a fetched tag was then the only reference left. Every function of the library that takes a path was
+checked:
+
+| Function | Where | Now |
+| --- | --- | --- |
+| `open` | `stack.c` (3), `blocksource.c` (1) | `p_open` |
+| `unlink` | `stack.c` (8), `system.c` (1) | `p_unlink` |
+| `chmod` | `stack.c` (4), only with `default_permissions`, which libgit2 does not set | `p_chmod` |
+| `stat`, `opendir`, `readdir`, `closedir` | `stack.c` | were redefined already (`win32-compat.h`, `win32/dir.h`) |
+| `p_open`, `p_rename`, `p_unlink` | `system.c` | right already |
+
+`fstat`, `lseek`, `read`, `write`, `close`, `fsync` and the mapping take a descriptor. Only Windows is changed.
+Paths over 260 characters do not occur: libgit2 does not open a repository folder longer than 192 characters (patch 8), and the
+longest name in a store adds 59.
+
+**The guard**, on every system, for whatever else makes a store unreadable:
+
+- `refdb_reftable_stack_check`: no table was loaded, but `tables.list` is not empty: an error.
+- A list that is not empty but names nothing is damaged (`fd_read_lines`).
+- A list that is gone although its tables were loaded is an error. The library went on with an empty store: it deleted the table
+  files, as no longer listed, and the next write started a new list. Closing a handle did the same; now only tables that a
+  list with names in it leaves out are deleted.
+- A listed table that is missing was reported as `GIT_ENOTFOUND`, which callers read as "no such reference"; it is
+  `GIT_ERROR` now.
+
+A stack that could not be read again was not freed either, and its tables stayed mapped; it is freed now.
+
+A repository whose `tables.list` does not exist when the store is opened still counts as empty, as before; patch 13 changes that.
+
+Test: `cargo test -p sgd_core --test native_reftable_library` (needs Git 2.45 or later).
+
+```diff
+--- a/libgit2/deps/reftable/reftable-system.h
++++ b/libgit2/deps/reftable/reftable-system.h
+@@ -20,6 +20,18 @@
+  */
+ #ifdef GIT_WIN32
+ #  define fstat(fd, st) p_fstat(fd, st)
++
++/*
++ * Simple Git Desktop: the C runtime takes a path in the ANSI code page, but
++ * libgit2's paths are UTF-8. A list or table the runtime does not find below a
++ * path with other letters counts as missing, so the whole store was taken for
++ * an empty one. These are all the functions of this library that take a path
++ * and were not redefined yet (stat(3p) and opendir(3p) are). See
++ * third_party/libgit2-sys/README.md, patch 11.
++ */
++#  define open(path, flags) p_open(path, flags)
++#  define unlink(path) p_unlink(path)
++#  define chmod(path, mode) p_chmod(path, mode)
+ #endif
+ 
+ #define fsync(fd) p_fsync(fd)
+--- a/libgit2/deps/reftable/stack.c
++++ b/libgit2/deps/reftable/stack.c
+@@ -103,6 +103,15 @@
+ 	buf[size] = 0;
+ 
+ 	err = parse_names(buf, size, namesp);
++	/*
++	 * Simple Git Desktop: a list that is not empty but names nothing is
++	 * damaged, not the list of an empty stack. See
++	 * third_party/libgit2-sys/README.md, patch 11.
++	 */
++	if (!err && size && !(*namesp)[0]) {
++		REFTABLE_FREE_AND_NULL(*namesp);
++		err = REFTABLE_FORMAT_ERROR;
++	}
+ done:
+ 	reftable_free(buf);
+ 	return err;
+@@ -185,7 +194,12 @@
+ 			int try_unlinking = 1;
+ 
+ 			reftable_buf_reset(&filename);
+-			if (names && !has_name(names, name)) {
++			/*
++			 * Simple Git Desktop: a list that is gone or names
++			 * nothing does not make our tables stale. See
++			 * third_party/libgit2-sys/README.md, patch 11.
++			 */
++			if (names && names[0] && !has_name(names, name)) {
+ 				if (stack_filename(&filename, st, name) < 0)
+ 					try_unlinking = 0;
+ 			}
+@@ -392,6 +406,19 @@
+ 		if (fd < 0) {
+ 			if (errno != ENOENT) {
+ 				err = REFTABLE_IO_ERROR;
++				goto out;
++			}
++
++			/*
++			 * Simple Git Desktop: a list that was there when the
++			 * tables were loaded is never removed by a writer, it
++			 * is replaced. Going on with an empty stack would
++			 * delete the tables (as no longer listed) and let the
++			 * next write start a new list. See
++			 * third_party/libgit2-sys/README.md, patch 11.
++			 */
++			if (st->tables_len) {
++				err = REFTABLE_FORMAT_ERROR;
+ 				goto out;
+ 			}
+ 
+--- a/libgit2/src/libgit2/refdb_reftable.c
++++ b/libgit2/src/libgit2/refdb_reftable.c
+@@ -121,6 +121,40 @@
+ 	}
+ }
+ 
++/*
++ * Simple Git Desktop: a store that cannot be read is an error, never an empty
++ * store and never "this reference does not exist": the caller would go on as if
++ * there were no references, and a write would replace the list of tables. See
++ * third_party/libgit2-sys/README.md, patch 11.
++ */
++static int refdb_reftable_stack_check(struct reftable_stack *stack,
++				      const char *parent_directory, int error)
++{
++	git_str path = GIT_STR_INIT;
++	struct stat st;
++
++	if (error < 0) {
++		error = refdb_reftable_error(error, "failed loading the reference tables");
++		return error == GIT_ENOTFOUND ? GIT_ERROR : error;
++	}
++
++	/* 1 is the first update index there is: no table was loaded */
++	if (reftable_stack_next_update_index(stack) > 1)
++		return 0;
++
++	if (git_str_joinpath(&path, parent_directory, "reftable/tables.list") < 0)
++		return -1;
++
++	if (p_stat(path.ptr, &st) == 0 && st.st_size > 0) {
++		git_error_set(GIT_ERROR_REFERENCE,
++			"failed loading the reference tables: '%s' is not empty, but no table was read", path.ptr);
++		error = GIT_ERROR;
++	}
++
++	git_str_dispose(&path);
++	return error;
++}
++
+ static int refdb_reftable_stack_for(refdb_reftable_stack **out,
+ 				    refdb_reftable *backend, refdb_reftable_stack_t which)
+ {
+@@ -171,21 +205,27 @@
+ 
+ 	stack = git_atomic_swap(*stack_ptr, NULL);
+ 	if (stack) {
+-		if ((error = reftable_stack_reload(stack->stack)) < 0) {
+-			error = refdb_reftable_error(error, "failed reloading stack");
+-			goto out;
+-		}
++		error = reftable_stack_reload(stack->stack);
+ 	} else {
+ 		stack = git__calloc(1, sizeof(*stack));
+ 		GIT_ERROR_CHECK_ALLOC(stack);
+ 		stack->which = which;
+ 
+-		if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0 ||
+-		    (error = reftable_new_stack(&stack->stack, path.ptr, &options)) < 0) {
++		if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0) {
+ 			refdb_reftable_stack_free(stack);
+-			error = refdb_reftable_error(error, "failed loading stack");
+-			goto out;
+-		}
++			goto out;
++		}
++		error = reftable_new_stack(&stack->stack, path.ptr, &options);
++	}
++
++	/*
++	 * Simple Git Desktop: a stack that could not be reloaded is freed too
++	 * (it leaked, with its tables mapped). See
++	 * third_party/libgit2-sys/README.md, patch 11.
++	 */
++	if ((error = refdb_reftable_stack_check(stack->stack, parent_directory, error)) < 0) {
++		refdb_reftable_stack_free(stack);
++		goto out;
+ 	}
+ 
+ 	*out = stack;
+```
+
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
-Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`); the crate's own files are MIT OR Apache-2.0
+Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`), changed here in two files (patch 11); the crate's own files are MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.

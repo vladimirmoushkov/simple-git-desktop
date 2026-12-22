@@ -121,6 +121,40 @@ static void refdb_reftable_return_stack(refdb_reftable *backend,
 	}
 }
 
+/*
+ * Simple Git Desktop: a store that cannot be read is an error, never an empty
+ * store and never "this reference does not exist": the caller would go on as if
+ * there were no references, and a write would replace the list of tables. See
+ * third_party/libgit2-sys/README.md, patch 11.
+ */
+static int refdb_reftable_stack_check(struct reftable_stack *stack,
+				      const char *parent_directory, int error)
+{
+	git_str path = GIT_STR_INIT;
+	struct stat st;
+
+	if (error < 0) {
+		error = refdb_reftable_error(error, "failed loading the reference tables");
+		return error == GIT_ENOTFOUND ? GIT_ERROR : error;
+	}
+
+	/* 1 is the first update index there is: no table was loaded */
+	if (reftable_stack_next_update_index(stack) > 1)
+		return 0;
+
+	if (git_str_joinpath(&path, parent_directory, "reftable/tables.list") < 0)
+		return -1;
+
+	if (p_stat(path.ptr, &st) == 0 && st.st_size > 0) {
+		git_error_set(GIT_ERROR_REFERENCE,
+			"failed loading the reference tables: '%s' is not empty, but no table was read", path.ptr);
+		error = GIT_ERROR;
+	}
+
+	git_str_dispose(&path);
+	return error;
+}
+
 static int refdb_reftable_stack_for(refdb_reftable_stack **out,
 				    refdb_reftable *backend, refdb_reftable_stack_t which)
 {
@@ -171,21 +205,27 @@ static int refdb_reftable_stack_for(refdb_reftable_stack **out,
 
 	stack = git_atomic_swap(*stack_ptr, NULL);
 	if (stack) {
-		if ((error = reftable_stack_reload(stack->stack)) < 0) {
-			error = refdb_reftable_error(error, "failed reloading stack");
-			goto out;
-		}
+		error = reftable_stack_reload(stack->stack);
 	} else {
 		stack = git__calloc(1, sizeof(*stack));
 		GIT_ERROR_CHECK_ALLOC(stack);
 		stack->which = which;
 
-		if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0 ||
-		    (error = reftable_new_stack(&stack->stack, path.ptr, &options)) < 0) {
+		if ((error = git_str_joinpath(&path, parent_directory, "reftable")) < 0) {
 			refdb_reftable_stack_free(stack);
-			error = refdb_reftable_error(error, "failed loading stack");
 			goto out;
 		}
+		error = reftable_new_stack(&stack->stack, path.ptr, &options);
+	}
+
+	/*
+	 * Simple Git Desktop: a stack that could not be reloaded is freed too
+	 * (it leaked, with its tables mapped). See
+	 * third_party/libgit2-sys/README.md, patch 11.
+	 */
+	if ((error = refdb_reftable_stack_check(stack->stack, parent_directory, error)) < 0) {
+		refdb_reftable_stack_free(stack);
+		goto out;
 	}
 
 	*out = stack;

@@ -440,11 +440,40 @@ fn a_setting_that_cannot_be_read_is_declined_with_its_own_words() {
     assert!(git.cli_attempts().is_empty());
 }
 
+/// Git reports the folder `core.worktree` names by its `real_path`: `.` and `..` worked out, links followed.
+#[test]
+fn a_core_worktree_written_in_another_way_gives_the_working_folder_git_reports() {
+    let sandbox = Sandbox::new("cwt_spelled");
+    let (root, module) = superproject(&sandbox);
+    let file = git_directory_of(&module).join("config");
+    let absolute = module.to_str().unwrap().replace('\\', "/");
+    let around = format!("{}/../../libs/./lib/", absolute);
+    let mut values = vec![absolute, around, "../../../../libs/../libs/lib".to_string()];
+    #[cfg(unix)]
+    {
+        let link = sandbox.path(&["link"]);
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        values.push(format!("{}/libs/lib", link.to_str().unwrap()));
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    for value in values {
+        run_with(&[], &sandbox.root, &["config", "--file", file.to_str().unwrap(), "core.worktree", &value]);
+        let expected = oracle(&[], &module).unwrap_or_else(|| panic!("Git does not open {value}"));
+        let location = native().open(&module).unwrap_or_else(|error| panic!("{value}: {error:#}"));
+        assert_eq!(
+            location.worktree_path.as_deref().map(|path| path.to_string_lossy().replace('\\', "/")),
+            Some(expected[4].clone()),
+            "{value}"
+        );
+    }
+}
+
 /// An absolute `core.worktree` spelled in another case than the folder has names that folder (the disk ignores the case on
-/// Windows and macOS); Git's working folder is the one the disk spells.
+/// Windows and macOS); Git's working folder is the one the disk spells on Windows and the setting's spelling on macOS.
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn a_core_worktree_in_another_case_gives_the_working_folder_as_the_disk_spells_it() {
+fn a_core_worktree_in_another_case_gives_the_working_folder_git_reports() {
     let sandbox = Sandbox::new("cwt_case");
     let (_root, module) = superproject(&sandbox);
     let spelled = module.to_str().unwrap().to_uppercase();

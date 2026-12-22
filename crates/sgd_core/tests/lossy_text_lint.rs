@@ -407,7 +407,7 @@ const SETTINGS: &[Place] = &[
     ("native_convert.rs", "from_config", 3, BYTES),
     ("native_convert.rs", "safecrlf_is_valid", 2, BYTES),
     ("native_ignore.rs", "new", 2, KEYWORD),
-    ("native_open.rs", "core_worktree_setting", 3, "a value that is not text is declined, like one without a value"),
+    ("native_open.rs", "own_worktree_value", 3, "a value that is not text is declined, like one without a value"),
     ("native_open.rs", "linked_worktree_is_bare_for_git", 1, KEYWORD),
     ("native_open.rs", "worktree_config_extension", 1, KEYWORD),
     ("native_patch.rs", "abbrev_setting", 2, BYTES),

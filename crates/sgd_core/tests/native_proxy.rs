@@ -5,9 +5,8 @@
 //! repository), one stands for the proxy. Every case says where Git's fetch goes and where the engine's goes, so a fetch
 //! that passes the proxy by is seen at the remote. The differences from Git are the cases written with `ours`.
 //!
-//! libgit2's own HTTP client, outside Windows, uses a proxy for https addresses only. Until that is repaired an http address
-//! with a proxy is refused there: a case that says "to the proxy" then means "refused" for the engine. The cases about the
-//! settings run for http and again for https, where the proxy is asked to connect.
+//! The cases about the settings run for http, where the proxy gets the request itself, and again for https, where it is asked
+//! to connect. What it gets, and what it does with a sign-in, is in `native_http_proxy.rs`.
 //!
 //! WinHTTP never uses a proxy for a loopback address, so on Windows the cases that end at the proxy are left out: the
 //! refusals and the direct connections are checked there, the use of a proxy is in `native_transport.rs`.
@@ -18,7 +17,9 @@ use common::Sandbox;
 use sgd_core::{Cancel, Git, network_refused};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -285,17 +286,11 @@ fn run_case(bench: &Bench, case: &Case, refusals: &mut Vec<(String, String)>) {
     if cfg!(windows) && (case.git == ToTheProxy || case.ours == ToTheProxy) {
         return;
     }
-    // to be lifted with the patch of libgit2's client
-    let http_behind_a_proxy = case.ours == ToTheProxy && case.url.starts_with("http://");
-    let case = Case { ours: if http_behind_a_proxy { Nowhere } else { case.ours }, ..*case };
-    let error = bench.fetch(&case);
+    let error = bench.fetch(case);
     if case.ours == Nowhere {
         let error = error.unwrap_or_else(|| panic!("{}: nothing was sent and nothing was said", case.show()));
         let refusal = network_refused(&error).unwrap_or_else(|| panic!("{}: not a refusal: {error:#}", case.show()));
-        assert_eq!(refusal.message.contains("only for https"), http_behind_a_proxy, "{}: {refusal}", case.show());
-        if !http_behind_a_proxy {
-            refusals.push((refusal.setting.clone(), refusal.message.clone()));
-        }
+        refusals.push((refusal.setting.clone(), refusal.message.clone()));
     }
 }
 
@@ -546,11 +541,6 @@ fn every_operation_refuses_an_unusable_proxy() {
         (b"[http]\nproxy = foo://ann:secret-word@127.0.0.1:{P}\n", &[], "http.proxy"),
         (b"[remote \"origin\"]\nproxy = http://ann:secret-word@pr\xf6xy.invalid:1\n", &[], "remote.origin.proxy"),
         (b"", &[("http_proxy", "foo://ann:secret-word@127.0.0.1:{P}")], "http_proxy"),
-        // a proxy that is fine, for an http address: libgit2 would send its sign-in to the server
-        #[cfg(not(windows))]
-        (b"[http]\nproxy = http://ann:secret-word@127.0.0.1:{P}\n", &[], "http.proxy"),
-        #[cfg(not(windows))]
-        (b"", &[("http_proxy", "http://ann:secret-word@127.0.0.1:{P}")], "http_proxy"),
     ];
     for &(settings, variables, expected) in cases {
         bench.configure(REMOTE, settings);
@@ -587,6 +577,7 @@ fn every_operation_refuses_an_unusable_proxy() {
     }
 }
 
+#[cfg(unix)]
 const CHILD: &str = "SGD_PROXY_CHILD";
 
 /// What only the process or the person's own configuration can hold: a variable and a global setting that are not UTF-8,

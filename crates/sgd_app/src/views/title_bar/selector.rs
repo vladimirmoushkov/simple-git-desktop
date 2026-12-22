@@ -534,6 +534,9 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
             .on_action(cx.listener(Self::page_down))
             .on_action(cx.listener(Self::page_up))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+            // A press on a row or on the panel's own room leaves the keyboard in the filter field: without this the
+            // panel takes it, and Escape, Enter and typing go nowhere.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .occlude()
             .w(px(self.width))
             .max_h(px(MAX_HEIGHT))

@@ -605,7 +605,7 @@ fn a_merge_with_a_date_the_engine_does_not_read_is_declined_before_it_writes() {
 
 /// A folder whose files cannot be removed while this lives (its rights are taken away). `None` where rights stop
 /// nothing (Windows, or a superuser).
-struct Kept(Vec<std::path::PathBuf>);
+struct Kept(#[cfg_attr(not(unix), allow(dead_code))] Vec<std::path::PathBuf>);
 
 impl Kept {
     fn folder(pair: &Pair, name: &str) -> Option<Kept> {

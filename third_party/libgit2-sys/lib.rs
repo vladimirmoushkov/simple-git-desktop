@@ -699,6 +699,18 @@ pub struct git_diff_file {
 
 pub type git_repository_create_cb =
     Option<extern "C" fn(*mut *mut git_repository, *const c_char, c_int, *mut c_void) -> c_int>;
+pub const GIT_REMOTE_CREATE_OPTIONS_VERSION: c_uint = 1;
+pub const GIT_REMOTE_CREATE_SKIP_INSTEADOF: c_uint = 1 << 0;
+
+#[repr(C)]
+pub struct git_remote_create_options {
+    pub version: c_uint,
+    pub repository: *mut git_repository,
+    pub name: *const c_char,
+    pub fetchspec: *const c_char,
+    pub flags: c_uint,
+}
+
 pub type git_remote_create_cb = Option<
     extern "C" fn(
         *mut *mut git_remote,
@@ -1754,6 +1766,7 @@ git_enum! {
         GIT_MERGE_FILE_DIFF_MINIMAL = 1 << 7,
         GIT_MERGE_FILE_STYLE_ZDIFF3 = 1 << 8,
         GIT_MERGE_FILE_ACCEPT_CONFLICTS = 1 << 9,
+        GIT_MERGE_FILE_DIFF_HISTOGRAM = 1 << 10,
     }
 }
 
@@ -2792,6 +2805,11 @@ extern "C" {
         url: *const c_char,
     ) -> c_int;
     pub fn git_remote_create_detached(out: *mut *mut git_remote, url: *const c_char) -> c_int;
+    pub fn git_remote_create_with_opts(
+        out: *mut *mut git_remote,
+        url: *const c_char,
+        opts: *const git_remote_create_options,
+    ) -> c_int;
     pub fn git_remote_delete(repo: *mut git_repository, name: *const c_char) -> c_int;
     pub fn git_remote_free(remote: *mut git_remote);
     pub fn git_remote_name(remote: *const git_remote) -> *const c_char;

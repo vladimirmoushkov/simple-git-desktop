@@ -113,6 +113,12 @@ pub fn git_executable() -> PathBuf {
     environment().git.clone()
 }
 
+/// The test's Git as a word of an `sh` script (a hook), by its full path. Never `git` by name: a hook the engine runs
+/// finds that on `PATH`, where CI's tripwire job puts a stand-in that fails.
+pub fn git_in_sh() -> String {
+    format!("'{}'", git_executable().to_string_lossy().replace('\\', "/").replace('\'', "'\\''"))
+}
+
 /// The test's Git as a command for a test that has to start it by hand (a pipe, an input, a failing exit it checks
 /// itself): the same private configuration as [`run`] gives every Git it starts (no system file, no `GIT_CONFIG_GLOBAL`
 /// of the person who runs the tests), `LC_ALL=C`, no optional locks. Never `Command::new(git_executable())`: that reads

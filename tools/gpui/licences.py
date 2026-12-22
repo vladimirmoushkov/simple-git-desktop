@@ -150,7 +150,7 @@ REVIEWED = [
     "stay GPL-2.0 with the same exception.",
     "libgit2 2.0 bundles Git's reftable library (libgit2/deps/reftable): BSD-3-Clause, Copyright (c) 2020, Google LLC. "
     "Its LICENSE is in the bundle (the scan of vendored code finds it), and THIRD-PARTY-NOTICES.md names it.",
-    "The app changes libgit2 in eighteen files: third_party/libgit2-sys is the published libgit2-sys 0.19.0+2.0.0 "
+    "The app changes libgit2 in twenty-four files: third_party/libgit2-sys is the published libgit2-sys 0.19.0+2.0.0 "
     "(checksum of the .crate in its README) with a small patch to libgit2's src/libgit2/sysdir.c, so that "
     "git_win32__find_system_dirs finds no folders instead of looking for git.exe or git.cmd on PATH and in Git for "
     "Windows' registry key; patches to src/libgit2/transports/winhttp.c, src/libgit2/transports/http.c and src/util/net.c, so that WinHTTP and "
@@ -163,7 +163,8 @@ REVIEWED = [
     "status or a diff never writes the index unless its caller asks; and a patch to src/libgit2/repository.c, so that "
     "a repository folder as long as libgit2 1.9 allowed still opens on Windows; and patches to src/libgit2/refdb_reftable.c, include/git2/sys/refdb_backend.h and "
     "deps/reftable/reftable-system.h, reftable-stack.h and stack.c (BSD-3-Clause: the notices are kept and the changes marked), so that a "
-    "reftable store that cannot be read is never taken for an empty one, time zones and name patterns are read as Git does, a written reflog keeps the store's order, and several references can be written at once; and a patch to src/libgit2/index.c, so that an index extension libgit2 does not know is not written back. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
+    "reftable store that cannot be read is never taken for an empty one, time zones and name patterns are read as Git does, a written reflog keeps the store's order, and several references can be written at once; and a patch to src/libgit2/index.c, so that an index extension libgit2 does not know is not written back; and a patch to src/libgit2/transports/httpclient.c and httpclient.h, so that a server's "
+    "authentication challenge in an answer that refuses nothing does not end the program, an http address uses its proxy, and a connection the server closed is opened again; and patches to src/libgit2/streams/openssl.c and src/libgit2/stream.h, so that a timeout over TLS is known as one; and patches to src/libgit2/merge_file.c and include/git2/merge.h, so that a merge can use the histogram diff as Git does and an empty file keeps its label in a conflict. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
     "the crate's LICENSE files and libgit2/COPYING are unchanged, and the README next to it has the diff.",
     "self_cell: 'Apache-2.0 OR GPL-2.0-only': used under Apache-2.0 (GPL-2.0-only cannot be combined with GPL-3.0).",
     "ring: Apache-2.0 AND ISC; its LICENSE files (ISC, Apache-2.0 from BoringSSL, MIT for fiat) are in the bundle; "
@@ -605,7 +606,7 @@ def bundle_text(entries) -> str:
     out.append("* libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the")
     out.append("  libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,")
     out.append("  under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the")
-    out.append("  published libgit2-sys release with small changes to eighteen files of libgit2 (sysdir.c: no look-up of a")
+    out.append("  published libgit2-sys release with small changes to twenty-four files of libgit2 (sysdir.c: no look-up of a")
     out.append("  Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and")
     out.append("  timeouts;")
     out.append("  config.c and config_file.c: no crash on a setting without a value; transports/credential.c, ssh_libssh2.c and")
@@ -613,12 +614,14 @@ def bundle_text(entries) -> str:
     out.append("  attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest")
     out.append("  repository folder on Windows as in 1.9; deps/reftable/reftable-system.h, reftable-stack.h and stack.c, include/git2/sys/refdb_backend.h and")
     out.append("  refdb_reftable.c: a store of references that cannot be read is an error, not an empty one,")
-    out.append("  time zones and name patterns are read as Git does, a written reflog keeps the store's order, and several references are written at once; index.c: an extension libgit2 does not know is not written back);")
+    out.append("  time zones and name patterns are read as Git does, a written reflog keeps the store's order, and several references are written at once; index.c: an extension libgit2 does not know is not written back;")
+    out.append("  transports/httpclient.c and httpclient.h: no crash on a challenge that refuses nothing, http through a proxy,")
+    out.append("  a closed connection is opened again; streams/openssl.c and stream.h: a timeout over TLS is one; merge_file.c and include/git2/merge.h: the histogram diff for merges, and an empty file's label);")
     out.append("  the changed source is")
     out.append("  that folder, and its README has the diffs.")
-    out.append("* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to five source")
+    out.append("* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to six source")
     out.append("  files (remote.rs, remote_callbacks.rs, repo.rs: text from a server that is not UTF-8 no longer ends the")
-    out.append("  program; util.rs: nor does a file name that is not UTF-8 in a checkout callback; cred.rs: the SSH agent's key that a public key file names). The changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files")
+    out.append("  program; util.rs: nor does a file name that is not UTF-8 in a checkout callback; cred.rs: the SSH agent's key that a public key file names; merge.rs: the histogram diff for merges). The changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files")
     out.append("  are unchanged.")
     out.append("* Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,")
     out.append("  BoringSSL code in ring): covered by the licence files of those crates, in part 3.")

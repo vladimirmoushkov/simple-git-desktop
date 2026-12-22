@@ -78,7 +78,7 @@ pub fn disk_ignores_case(folder: &Path) -> bool {
 }
 
 /// Removes its file when dropped.
-struct RemoveOnDrop(PathBuf);
+pub(super) struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
@@ -100,20 +100,32 @@ fn create_lock(path: &Path, operation: &str, shown: &str) -> Result<RemoveOnDrop
     }
 }
 
+/// The file at `path`, `None` when there is none. Any other failure stops the caller: a file that cannot be read is not an
+/// empty one. `step` is the failpoint of the read.
+pub(super) fn read_if_there(path: &Path, shown: &str, step: &str) -> Result<Option<Vec<u8>>> {
+    match super::failpoint(step).and_then(|()| std::fs::read(path)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(git_error(format!("fatal: cannot read {shown}: {e}"), 128)),
+    }
+}
+
 /// The line `<id> <name>` of a `packed-refs` file and the byte range it covers (with the peeled `^` line that may
-/// follow), if the ref is there. A line whose id has another length is passed over: Git ignores such a broken ref.
-fn packed_entry(ids: Format, text: &str, full: &str) -> Option<(Oid, std::ops::Range<usize>)> {
+/// follow), if the ref is there. The names are bytes: one that is not UTF-8 is nothing special to Git. A line whose id has
+/// another length is passed over: Git ignores such a broken ref.
+fn packed_entry(ids: Format, packed: &[u8], full: &str) -> Option<(Oid, std::ops::Range<usize>)> {
     let mut offset = 0;
     let mut hit: Option<(Oid, usize, usize)> = None;
-    for line in text.split_inclusive('\n') {
+    for line in packed.split_inclusive(|byte| *byte == b'\n') {
         let start = offset;
         offset += line.len();
         if let Some((id, from, to)) = hit {
-            return Some((id, from..if line.starts_with('^') { offset } else { to }));
+            return Some((id, from..if line.starts_with(b"^") { offset } else { to }));
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some((id, name)) = trimmed.split_once(' ')
-            && name == full
+        let end = line.iter().rposition(|byte| !matches!(byte, b'\r' | b'\n')).map_or(0, |last| last + 1);
+        if let Some(space) = line[..end].iter().position(|byte| *byte == b' ')
+            && line[space + 1..end] == *full.as_bytes()
+            && let Ok(id) = std::str::from_utf8(&line[..space])
             && let Ok(id) = ids.parse(id)
         {
             hit = Some((id, start, offset));
@@ -122,20 +134,51 @@ fn packed_entry(ids: Format, text: &str, full: &str) -> Option<(Oid, std::ops::R
     hit.map(|(id, from, to)| (id, from..to))
 }
 
+/// `packed-refs.lock`, held until it is dropped. Like Git, it waits up to a second for another writer: every deletion takes
+/// this lock, so two that meet are ordinary.
+pub(super) fn lock_packed(common: &Path, operation: &str) -> Result<RemoveOnDrop> {
+    let started = std::time::Instant::now();
+    loop {
+        match create_lock(&common.join("packed-refs.lock"), operation, "packed-refs.lock") {
+            Err(error)
+                if crate::native_write::lock_held(&error).is_some() && started.elapsed() < Duration::from_secs(1) =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Replaces `packed-refs` while its lock stays held: the text goes to `packed-refs.new`, as Git's does, because renaming
+/// the lock file itself would let the next writer in before the loose file is gone.
+fn rewrite_packed(common: &Path, text: &[u8], _held: &RemoveOnDrop) -> Result<()> {
+    let failed = |e: std::io::Error| git_error(format!("fatal: cannot write packed-refs.new: {e}"), 128);
+    let path = common.join("packed-refs.new");
+    let mut file = super::lock_file::create_exclusive(&path).map_err(failed)?;
+    let new = RemoveOnDrop(path);
+    std::io::Write::write_all(&mut file, text).and_then(|()| file.sync_all()).map_err(failed)?;
+    drop(file);
+    super::index_txn::rename_with_retry(&new.0, &common.join("packed-refs"), Duration::from_millis(300))
+        .map_err(|e| super::fatal(&e))
+}
+
 /// Deletes the direct reference `full` (for example `refs/heads/x`) when it still has the value `expected`.
 ///
 /// What `libgit2`'s delete does not do: it removes the reflog before it knows the delete worked, and reads
 /// `packed-refs` before it locks it, so a `git gc` running at the same moment could have its work undone. Here, in
 /// Git's order: the ref's own lock, the value checked under it, `packed-refs.lock` taken and `packed-refs` read under it,
-/// the packed entry removed, then the loose file, then the empty folders. A lock somebody else holds is
-/// [`LockHeld`](crate::native_write::LockHeld) and nothing has changed (the reflog included: the caller removes it afterwards).
+/// the packed entry removed, then the loose file, then both locks released, then the empty folders. `packed-refs.lock` is
+/// taken when the name is not packed too: a `git gc` could pack it before the loose file is gone, and the branch would be
+/// back. A lock somebody else holds is [`LockHeld`](crate::native_write::LockHeld) and nothing has changed (the reflog
+/// included: the caller removes it afterwards).
 pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str) -> Result<()> {
     let ids = crate::native_write::format_of(repo)?;
     let common = repo.commondir().to_path_buf();
     let loose = common.join(full);
     let ref_lock =
         create_lock(&PathBuf::from(format!("{}.lock", loose.display())), operation, &format!("{full}.lock"))?;
-    let packed_path = common.join("packed-refs");
+    // `None`: there is no loose file, so the packed line is the value
     let current = match std::fs::read_to_string(&loose) {
         Ok(text) => {
             let text = text.trim();
@@ -145,42 +188,31 @@ pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str)
                     format!("{full} is a symbolic reference, which is not deleted here"),
                 ));
             }
-            ids.parse(text).ok()
+            Some(ids.parse(text).ok())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::read_to_string(&packed_path)
-            .ok()
-            .and_then(|packed| packed_entry(ids, &packed, full).map(|(id, _)| id)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(git_error(format!("fatal: cannot read {full}: {e}"), 128)),
     };
-    if current != Some(expected) {
+    if current.is_some_and(|id| id != Some(expected)) {
         return Err(moved(full));
     }
-    if std::fs::read_to_string(&packed_path).ok().is_some_and(|packed| packed_entry(ids, &packed, full).is_some()) {
-        let packed_lock = create_lock(&common.join("packed-refs.lock"), operation, "packed-refs.lock")?;
-        // read again, now that nobody else can write it
-        let text = std::fs::read_to_string(&packed_path).unwrap_or_default();
-        if let Some((_, range)) = packed_entry(ids, &text, full) {
-            let mut edited = String::with_capacity(text.len());
-            edited.push_str(&text[..range.start]);
-            edited.push_str(&text[range.end..]);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&packed_lock.0)
-                .map_err(|e| git_error(format!("fatal: cannot write packed-refs.lock: {e}"), 128))?;
-            std::io::Write::write_all(&mut file, edited.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|e| git_error(format!("fatal: cannot write packed-refs.lock: {e}"), 128))?;
-            drop(file);
-            super::index_txn::rename_with_retry(&packed_lock.0, &packed_path, Duration::from_millis(300))
-                .map_err(|e| super::fatal(&e))?;
-        }
+    super::failpoint("delete-ref:packed-lock").map_err(|e| git_error(format!("fatal: packed-refs.lock: {e}"), 128))?;
+    let packed_lock = lock_packed(&common, operation)?;
+    let packed =
+        read_if_there(&common.join("packed-refs"), "packed-refs", "delete-ref:read-packed")?.unwrap_or_default();
+    let entry = packed_entry(ids, &packed, full);
+    if current.is_none() && entry.as_ref().map(|(id, _)| *id) != Some(expected) {
+        return Err(moved(full));
     }
-    match std::fs::remove_file(&loose) {
+    if let Some((_, range)) = entry {
+        rewrite_packed(&common, &[&packed[..range.start], &packed[range.end..]].concat(), &packed_lock)?;
+    }
+    match super::failpoint("delete-ref:loose").and_then(|()| std::fs::remove_file(&loose)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(git_error(format!("fatal: cannot remove {full}: {e}"), 128)),
     }
+    drop(packed_lock);
     drop(ref_lock);
     // empty folders left by a name such as `feature/x`, up to `refs/heads`
     let stop = common.join("refs").join("heads");

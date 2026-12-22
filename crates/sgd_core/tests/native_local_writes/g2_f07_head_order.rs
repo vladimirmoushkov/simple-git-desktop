@@ -13,7 +13,8 @@ fn a_hook_that_moves_the_branch_makes_the_commit_fail_and_is_not_built_on() {
         write(d, "n.txt", "n\n");
         git_ok(d, &["add", "n.txt"]);
         // the hook moves main to the tip of `other` while the commit is being made
-        install_hook(d, "pre-commit", "git update-ref refs/heads/main refs/heads/other");
+        let script = format!("{} update-ref refs/heads/main refs/heads/other", crate::common::git_in_sh());
+        install_hook(d, "pre-commit", &script);
     });
     let oracle = git_dated_try(&pair.git, T0 + 700, &["commit", "-q", "-m", "late"]);
     evidence("g2 f07 git", oracle.text());

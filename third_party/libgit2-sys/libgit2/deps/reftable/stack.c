@@ -156,22 +156,15 @@ reftable_stack_merged_table(struct reftable_stack *st)
 	return st->merged;
 }
 
-static int has_name(char **names, const char *name)
-{
-	while (*names) {
-		if (!strcmp(*names, name))
-			return 1;
-		names++;
-	}
-	return 0;
-}
-
-/* Close and free the stack */
+/*
+ * Close and free the stack.
+ *
+ * Simple Git Desktop: no table is deleted here, whatever the list says. The
+ * process that replaced a table deletes it, and reftable_stack_clean() what
+ * stayed. See third_party/libgit2-sys/README.md, patch 18.
+ */
 void reftable_stack_destroy(struct reftable_stack *st)
 {
-	char **names = NULL;
-	int err = 0;
-
 	if (!st)
 		return;
 
@@ -180,38 +173,9 @@ void reftable_stack_destroy(struct reftable_stack *st)
 		st->merged = NULL;
 	}
 
-	if (st->list_file)
-		err = read_lines(st->list_file, &names);
-	if (err < 0) {
-		REFTABLE_FREE_AND_NULL(names);
-	}
-
 	if (st->tables) {
-		struct reftable_buf filename = REFTABLE_BUF_INIT;
-
-		for (size_t i = 0; i < st->tables_len; i++) {
-			const char *name = reftable_table_name(st->tables[i]);
-			int try_unlinking = 1;
-
-			reftable_buf_reset(&filename);
-			/*
-			 * Simple Git Desktop: a list that is gone or names
-			 * nothing does not make our tables stale. See
-			 * third_party/libgit2-sys/README.md, patch 11.
-			 */
-			if (names && names[0] && !has_name(names, name)) {
-				if (stack_filename(&filename, st, name) < 0)
-					try_unlinking = 0;
-			}
+		for (size_t i = 0; i < st->tables_len; i++)
 			reftable_table_decref(st->tables[i]);
-
-			if (try_unlinking && filename.len) {
-				/* On Windows, can only unlink after closing. */
-				unlink(filename.buf);
-			}
-		}
-
-		reftable_buf_release(&filename);
 		st->tables_len = 0;
 		REFTABLE_FREE_AND_NULL(st->tables);
 	}
@@ -224,7 +188,6 @@ void reftable_stack_destroy(struct reftable_stack *st)
 	REFTABLE_FREE_AND_NULL(st->list_file);
 	REFTABLE_FREE_AND_NULL(st->reftable_dir);
 	reftable_free(st);
-	free_names(names);
 }
 
 static struct reftable_table **stack_copy_tables(struct reftable_stack *st,
@@ -331,23 +294,17 @@ static int reftable_stack_reload_once(struct reftable_stack *st,
 		goto done;
 
 	/*
-	 * Close the old, non-reused tables and proactively try to unlink
-	 * them. This is done for systems like Windows, where the underlying
-	 * file of such an open table wouldn't have been possible to be
-	 * unlinked by the compacting process.
+	 * Close the old, non-reused tables.
+	 *
+	 * Simple Git Desktop: they were deleted here too, for systems like
+	 * Windows, where the compacting process cannot delete a file that is
+	 * open elsewhere. But a list that lost a name to damage looks the same,
+	 * and then the table is still needed. See
+	 * third_party/libgit2-sys/README.md, patch 18.
 	 */
-	for (i = 0; i < cur_len; i++) {
-		if (cur[i]) {
-			const char *name = reftable_table_name(cur[i]);
-
-			err = stack_filename(&table_path, st, name);
-			if (err < 0)
-				goto done;
-
+	for (i = 0; i < cur_len; i++)
+		if (cur[i])
 			reftable_table_decref(cur[i]);
-			unlink(table_path.buf);
-		}
-	}
 
 	/* Update the stack to point to the new tables. */
 	if (st->merged)
@@ -431,6 +388,16 @@ static int reftable_stack_reload_maybe_reuse(struct reftable_stack *st,
 			err = fd_read_lines(fd, &names);
 			if (err < 0)
 				goto out;
+
+			/*
+			 * Simple Git Desktop: nor does a list lose all its
+			 * names: a store has HEAD at least. See
+			 * third_party/libgit2-sys/README.md, patch 18.
+			 */
+			if (st->tables_len && !names[0]) {
+				err = REFTABLE_FORMAT_ERROR;
+				goto out;
+			}
 		}
 
 		err = reftable_stack_reload_once(st, (const char **) names, reuse_open);

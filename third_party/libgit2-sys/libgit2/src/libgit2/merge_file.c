@@ -92,23 +92,30 @@ static int merge_file__xdiff(
 		goto done;
 	}
 
-	if (ancestor && ancestor->size) {
+	/* Simple Git Desktop: an empty file keeps its label (patch 16). */
+	if (ancestor)
 		xmparam.ancestor = (options.ancestor_label) ?
 			options.ancestor_label : ancestor->path;
+
+	if (ancestor && ancestor->size) {
 		ancestor_mmfile.ptr = (char *)ancestor->ptr;
 		ancestor_mmfile.size = (long)ancestor->size;
 	}
 
-	if (ours && ours->size) {
+	if (ours)
 		xmparam.file1 = (options.our_label) ?
 			options.our_label : ours->path;
+
+	if (ours && ours->size) {
 		our_mmfile.ptr = (char *)ours->ptr;
 		our_mmfile.size = (long)ours->size;
 	}
 
-	if (theirs && theirs->size) {
+	if (theirs)
 		xmparam.file2 = (options.their_label) ?
 			options.their_label : theirs->path;
+
+	if (theirs && theirs->size) {
 		their_mmfile.ptr = (char *)theirs->ptr;
 		their_mmfile.size = (long)theirs->size;
 	}
@@ -137,6 +144,10 @@ static int merge_file__xdiff(
 
 	if (options.flags & GIT_MERGE_FILE_DIFF_PATIENCE)
 		xmparam.xpp.flags |= XDF_PATIENCE_DIFF;
+
+	/* Simple Git Desktop: third_party/libgit2-sys/README.md, patch 16. */
+	if (options.flags & GIT_MERGE_FILE_DIFF_HISTOGRAM)
+		xmparam.xpp.flags |= XDF_HISTOGRAM_DIFF;
 
 	if (options.flags & GIT_MERGE_FILE_DIFF_MINIMAL)
 		xmparam.xpp.flags |= XDF_NEED_MINIMAL;

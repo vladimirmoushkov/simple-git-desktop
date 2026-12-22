@@ -61,7 +61,7 @@ pub(super) struct Seen {
 
 /// Whether what `meta` describes is a link, a junction or any other reparse point. The metadata says it by itself (its
 /// attributes carry the reparse bit), so no second look at the path is made.
-pub(super) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
+pub(crate) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1425,6 +1425,26 @@ impl Worker<'_> {
                 let meta = std::fs::symlink_metadata(&path).ok().filter(|_| self.prepared.first_checkout);
                 entry_from(&job.path, mode, id, meta.map(|meta| stat_of(&meta)).as_ref())
             };
+            // a file or link that becomes a submodule goes first: the second look and the delete on one handle, as in a
+            // removal. One that is not what the proof saw stays, and so does a folder
+            if matches!(job.old, Some((_, old)) if old != GITLINK) {
+                let (now, meta, held) = second_look(&path);
+                if now != job.seen {
+                    return Outcome::Kept(format!(
+                        "{} changed while {} and was left as it is; it shows as changed",
+                        job.path, self.prepared.during
+                    ));
+                }
+                if !matches!(now.kind, Kind::Missing | Kind::Dir)
+                    && let Err(error) = delete_seen(held, &path, meta.as_ref())
+                {
+                    return Outcome::Kept(format!(
+                        "{} could not be removed ({}) and was left as it is; it shows as changed",
+                        job.path,
+                        reason(&error)
+                    ));
+                }
+            }
             return match std::fs::create_dir(&path) {
                 Ok(()) => {
                     Made::file(self.made, &path);

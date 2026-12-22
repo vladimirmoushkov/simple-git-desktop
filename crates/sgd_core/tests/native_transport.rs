@@ -331,7 +331,6 @@ fn test_connection_reads_the_references_with_the_engine_and_sends_nothing_else()
     assert_eq!(rev(&bare, "main").len(), 40);
 }
 
-#[cfg(windows)] // http behind a proxy is refused elsewhere, until libgit2's client is patched
 #[test]
 fn http_through_a_proxy_uses_the_proxy() {
     gated!();
@@ -353,7 +352,6 @@ fn http_through_a_proxy_uses_the_proxy() {
 }
 
 /// Fetches through the proxy `proxy` (the clone's `http.proxy`, as typed) of a clone whose remote is `git.example.test`.
-#[cfg(windows)]
 fn fetch_through(proxy_url: &str, scratch: &Scratch) -> anyhow::Result<()> {
     let servers = &init().servers;
     let (_, _) = seeded(&servers.http, scratch, "a");
@@ -369,7 +367,6 @@ fn fetch_through(proxy_url: &str, scratch: &Scratch) -> anyhow::Result<()> {
 
 /// A proxy that wants Negotiate or NTLM must not be answered with the Windows account the program runs as: WinHTTP's
 /// automatic sign-in is off, so the proxy sees a request without any `Proxy-Authorization` and the fetch fails.
-#[cfg(windows)] // http behind a proxy is refused elsewhere, until libgit2's client is patched
 #[test]
 fn a_proxy_that_asks_for_negotiate_never_gets_the_windows_account() {
     gated!();
@@ -386,7 +383,6 @@ fn a_proxy_that_asks_for_negotiate_never_gets_the_windows_account() {
 }
 
 /// The credentials typed in the proxy's address are sent as Basic, and the fetch goes through.
-#[cfg(windows)] // http behind a proxy is refused elsewhere, until libgit2's client is patched
 #[test]
 fn a_proxy_that_asks_for_basic_gets_the_sign_in_of_its_address() {
     gated!();

@@ -91,6 +91,16 @@ fn stage_all_with_50000_files() {
     measure(50_000);
 }
 
+/// `before`, and `after` without the object lines (the last section of `state`) that `before` does not have. An object
+/// that was there and is gone still differs.
+fn without_new_objects(before: &str, after: &str) -> (String, String) {
+    let (_, had) = before.split_once("-- objects\n").expect("the objects");
+    let had: std::collections::HashSet<&str> = had.lines().collect();
+    let (rest, objects) = after.split_once("-- objects\n").expect("the objects");
+    let kept: String = objects.lines().filter(|line| had.contains(line)).map(|line| format!("{line}\n")).collect();
+    (before.to_string(), format!("{rest}-- objects\n{kept}"))
+}
+
 #[test]
 fn a_cancelled_stage_leaves_nothing_behind() {
     let rig = Rig::empty("timing_cancel");
@@ -114,7 +124,9 @@ fn a_cancelled_stage_leaves_nothing_behind() {
     match result {
         Err(error) => {
             assert!(sgd_core::is_cancelled(&error), "{error:#}");
-            assert_eq!(before, state(&rig.pair.native), "a cancelled call changed the repository");
+            // blobs written before the cancellation stay, unreferenced, as after an interrupted `git add`
+            let (kept, stored) = without_new_objects(&before, &state(&rig.pair.native));
+            assert_eq!(kept, stored, "a cancelled call changed the repository");
             assert!(!git_dir(&rig.pair.native).join("index.lock").exists());
             evidence(
                 "staging-timing",

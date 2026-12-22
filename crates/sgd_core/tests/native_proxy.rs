@@ -8,8 +8,9 @@
 //! The cases about the settings run for http, where the proxy gets the request itself, and again for https, where it is asked
 //! to connect. What it gets, and what it does with a sign-in, is in `native_http_proxy.rs`.
 //!
-//! WinHTTP never uses a proxy for a loopback address, so on Windows the cases that end at the proxy are left out: the
-//! refusals and the direct connections are checked there, the use of a proxy is in `native_transport.rs`.
+//! WinHTTP does not use a proxy for an address of this computer, and every address here is one. So on Windows the cases in
+//! which the engine goes to the proxy must end in a refusal instead, by the name of a setting and with nothing sent. The use
+//! of a proxy is checked there in `native_transport.rs`.
 
 mod common;
 
@@ -283,7 +284,12 @@ fn check(bench: &Bench, cases: &[Case]) -> Vec<(String, String)> {
 }
 
 fn run_case(bench: &Bench, case: &Case, refusals: &mut Vec<(String, String)>) {
-    if cfg!(windows) && (case.git == ToTheProxy || case.ours == ToTheProxy) {
+    if cfg!(windows) && case.ours == ToTheProxy {
+        // (not among the refusals the caller counts: those are the same on every system)
+        let error = bench.fetch(&Case { ours: Nowhere, ..*case });
+        let error = error.unwrap_or_else(|| panic!("{}: nothing was sent and nothing was said", case.show()));
+        let refusal = network_refused(&error).unwrap_or_else(|| panic!("{}: not a refusal: {error:#}", case.show()));
+        assert!(refusal.message.contains("on this computer"), "{}: {}", case.show(), refusal.message);
         return;
     }
     let error = bench.fetch(case);
@@ -453,8 +459,7 @@ fn the_variables_name_the_proxy_as_for_git() {
         ],
     );
     let names: Vec<&str> = refusals.iter().map(|(setting, _)| setting.as_str()).collect();
-    let expected = ["http_proxy", "all_proxy", "ALL_PROXY"];
-    assert_eq!(names, if cfg!(windows) { &expected[..2] } else { &expected[..] });
+    assert_eq!(names, ["http_proxy", "all_proxy", "ALL_PROXY"]);
 }
 
 /// On Windows the names of variables have no case; elsewhere `HTTP_PROXY` is not read, as a web server sets it from a

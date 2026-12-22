@@ -108,6 +108,13 @@ int git_refdb_reflog_write(git_reflog *reflog);
  * @param ref The reference one wants to check.
  * @return `0` on success, a negative error code otherwise.
  */
+/*
+ * Simple Git Desktop: `update_reflog` of `git_refdb_unlock` for a reference
+ * that is known not to be HEAD's branch, so that nobody needs to look at HEAD.
+ * See third_party/libgit2-sys/README.md, patch 19.
+ */
+#define GIT_REFDB_REFLOG_NOT_HEAD 2
+
 int git_refdb_should_write_reflog(int *out, git_refdb *db, const git_reference *ref);
 
 /**

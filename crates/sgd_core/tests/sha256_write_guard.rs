@@ -1,0 +1,739 @@
+//! No write of the engine reaches a repository with SHA-256 object names, unless `write_guard` lists it as proven.
+//!
+//! 1. Every public method of `Git` is in one of the lists below, so a new one has to be put into one.
+//! 2. Every write is called in a SHA-256 repository, with arguments that work in the same SHA-1 repository, and is
+//!    refused by name with nothing changed. `Git::open` refuses such a repository too, so the location is made by hand:
+//!    the guard is there without that refusal.
+//! 3. Every read is called in both and changes nothing, so a write among the reads is found.
+
+mod common;
+#[path = "common/formats.rs"]
+mod formats;
+
+use common::run;
+use formats::{Fixture, Kind};
+use sgd_core::*;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Makes a new repository, which is always SHA-1; a clone of a SHA-256 one is refused (`native_other_formats`).
+const NEW_REPOSITORY: &[&str] =
+    &["initialize", "clone_repository", "clone_repository_noticing", "clone_repository_with_progress"];
+
+/// Has no repository: the program, sign-ins, settings of the `Git` value.
+const NO_REPOSITORY: &[&str] = &[
+    "find",
+    "with_executable",
+    "with_environment",
+    "native",
+    "is_native",
+    "executable",
+    "cli_attempts",
+    "cli_attempts_total",
+    "set_read_options",
+    "read_options",
+    "version",
+    "last_route",
+    "native_handles_opened",
+    "processes_started",
+    "locations",
+    "comparison_children",
+    "credential_manager_version",
+    "list_github_accounts",
+    "sign_in_to_github",
+    "forget_github_account",
+    "set_network_timeouts",
+    "set_credential_store",
+    "set_session_credential",
+    "clear_session_credentials",
+    "approve_windows_sign_in",
+    "forget_windows_sign_in",
+    "approved_windows_sign_ins",
+    "set_approved_windows_sign_ins",
+    "forget_trusted_certificate",
+    "set_trusted_certificate_fingerprints",
+    "set_ssh_passphrase",
+    "trust_certificate",
+    "rejected_sign_ins",
+    "forget_rejection",
+    "save_sign_in",
+    "forget_saved_sign_in",
+    "trust_certificate_fingerprint",
+    "can_save_sign_ins",
+    "save_session_sign_in",
+    "saved_github_accounts",
+    "trust_host_key",
+    "read_version",
+    "validate_executable",
+    "set_speed_up",
+    "is_missing_upstream",
+    "stash_diff_request",
+];
+
+/// Starts a Git program, which the built-in engine has none of.
+const ONLY_WITH_GIT: &[&str] = &["run_git", "stop_file_monitor"];
+
+/// One repository with what the calls need, and its checkouts as `Git::open` would give them.
+struct Scene {
+    fixture: Fixture,
+    repo: RepositoryLocation,
+    side: RepositoryLocation,
+    stopped: RepositoryLocation,
+}
+
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn location(checkout: &Path) -> RepositoryLocation {
+    let ask = |what: &str| PathBuf::from(run(checkout, &["rev-parse", "--path-format=absolute", what]).trim());
+    RepositoryLocation {
+        common_directory: ask("--git-common-dir"),
+        git_directory: ask("--git-dir"),
+        worktree_path: Some(ask("--show-toplevel")),
+        is_bare: false,
+    }
+}
+
+impl Scene {
+    fn new(kind: Kind, name: &str) -> Scene {
+        // before the first repository is made: submodules are cloned from folders
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            common::prepare();
+            let config = PathBuf::from(std::env::var_os("HOME").expect("the test home")).join(".gitconfig");
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str("[protocol \"file\"]\n\tallow = always\n");
+            std::fs::write(&config, text).unwrap();
+        });
+        let fixture = formats::make(kind, name);
+        // the remote, as far as `origin/main` knows it
+        let origin = fixture.sandbox.path(&["origin.git"]);
+        formats::init(kind, &origin, &["--bare"]);
+        run(&fixture.repo, &["push", "--quiet", &slashed(&origin), "origin/main:refs/heads/main"]);
+        // a branch that can be deleted
+        run(&fixture.repo, &["branch", "gone", "main"]);
+        let (repo, side, stopped) = (location(&fixture.repo), location(&fixture.side), location(&fixture.stopped));
+        Scene { fixture, repo, side, stopped }
+    }
+
+    fn id(&self, revision: &str) -> String {
+        run(&self.fixture.repo, &["rev-parse", "--verify", revision]).trim().to_string()
+    }
+
+    fn worktree(&self, path: &Path) -> Worktree {
+        Worktree {
+            path: path.to_path_buf(),
+            head: Some(run(path, &["rev-parse", "HEAD"]).trim().to_string()),
+            branch: Some("side".to_string()),
+            is_main: false,
+            is_bare: false,
+            is_detached: false,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            prune_reason: None,
+            removal_pending: false,
+        }
+    }
+
+    fn stash(&self, index: usize) -> StashEntry {
+        let name = format!("stash@{{{index}}}");
+        let parents = run(&self.fixture.repo, &["rev-parse", &format!("{name}^@")]);
+        StashEntry {
+            index,
+            id: self.id(&name),
+            subject: "On main: the second stash".to_string(),
+            message: "the second stash".to_string(),
+            branch: Some("main".to_string()),
+            is_work_in_progress: false,
+            created: 1_600_100_000,
+            parents: parents.lines().map(String::from).collect(),
+        }
+    }
+
+    /// The submodule `library` in `repo`, one commit behind its remote; `repo` has nothing else changed.
+    fn with_submodule(&self) {
+        let library = self.fixture.sandbox.path(&["library"]);
+        formats::init(self.fixture.kind, &library, &[]);
+        self.fixture.sandbox.write(&library, "library.txt", "one\n");
+        self.fixture.sandbox.commit(&library, "one");
+        let repo = &self.fixture.repo;
+        run(repo, &["reset", "--quiet", "--hard"]);
+        std::fs::remove_file(repo.join("new file ü.txt")).unwrap();
+        run(repo, &["submodule", "add", "--quiet", &slashed(&library), "library"]);
+        self.fixture.sandbox.commit(repo, "a submodule");
+        self.fixture.sandbox.write(&library, "library.txt", "two\n");
+        self.fixture.sandbox.commit(&library, "two");
+    }
+
+    fn library(&self) -> Vec<String> {
+        vec!["library".to_string()]
+    }
+}
+
+fn change(path: &str, index_code: char, worktree_code: char) -> Change {
+    Change {
+        path: path.to_string(),
+        old_path: None,
+        index_code,
+        worktree_code,
+        is_untracked: false,
+        is_unmerged: false,
+        is_submodule: false,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
+    }
+}
+
+fn request(place: &RepositoryLocation, kind: DiffKind, path: &str) -> DiffRequest {
+    DiffRequest {
+        directory: place.worktree_path.clone().unwrap(),
+        path: path.to_string(),
+        old_path: None,
+        kind,
+        commit: None,
+        parent: None,
+        ignore_whitespace: false,
+        full_context: false,
+    }
+}
+
+type Call = fn(&Git, &Scene) -> anyhow::Result<()>;
+
+struct Row {
+    name: &'static str,
+    /// What the call needs besides [`Scene::new`], made by Git.
+    before: fn(&Scene),
+    call: Call,
+}
+
+fn row(name: &'static str, call: Call) -> Row {
+    Row { name, before: |_| {}, call }
+}
+
+fn after(before: fn(&Scene), name: &'static str, call: Call) -> Row {
+    Row { name, before, call }
+}
+
+fn done<T>(result: anyhow::Result<T>) -> anyhow::Result<()> {
+    result.map(|_| ())
+}
+
+fn resolved(scene: &Scene) {
+    scene.fixture.sandbox.write(&scene.fixture.stopped, "shared.txt", "resolved\n");
+    run(&scene.fixture.stopped, &["add", "shared.txt"]);
+}
+
+fn locked_side(scene: &Scene) {
+    run(&scene.fixture.repo, &["worktree", "lock", &slashed(&scene.fixture.side)]);
+}
+
+fn moved_submodule(scene: &Scene) {
+    scene.with_submodule();
+    run(&scene.fixture.repo.join("library"), &["pull", "--quiet"]);
+}
+
+fn left_submodule(scene: &Scene) {
+    scene.with_submodule();
+    run(&scene.fixture.repo, &["submodule", "deinit", "--quiet", "--force", "library"]);
+}
+
+fn other_address(scene: &Scene) {
+    scene.with_submodule();
+    let file = scene.fixture.repo.join(".gitmodules");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("/library\n", "/./library\n")).unwrap();
+}
+
+fn rewrite(scene: &Scene) -> RemoteRewrite {
+    RemoteRewrite {
+        branch: "main".to_string(),
+        local_commit: scene.id("main"),
+        remote: "origin".to_string(),
+        remote_ref: "refs/heads/main".to_string(),
+        expected_remote_commit: scene.id("refs/remotes/origin/main"),
+        push_url: slashed(&scene.fixture.sandbox.path(&["origin.git"])),
+    }
+}
+
+/// The real address of the remote in the configuration (the fixture has a relative one).
+fn absolute_remote(scene: &Scene) {
+    let address = slashed(&scene.fixture.sandbox.path(&["origin.git"]));
+    run(&scene.fixture.repo, &["remote", "set-url", "origin", &address]);
+}
+
+/// The remote's branch is one commit away: a rewrite is for a small difference.
+fn one_behind(scene: &Scene) {
+    absolute_remote(scene);
+    run(&scene.fixture.repo, &["push", "--quiet", "origin", "+main~1:refs/heads/main"]);
+}
+
+fn clean(scene: &Scene) {
+    absolute_remote(scene);
+    run(&scene.fixture.repo, &["reset", "--quiet", "--hard"]);
+    std::fs::remove_file(scene.fixture.repo.join("new file ü.txt")).unwrap();
+}
+
+fn writes() -> Vec<Row> {
+    vec![
+        row("stage", |git, on| git.stage(&on.repo, &[change("src/code.txt", '.', 'M')])),
+        row("stage_cancellable", |git, on| {
+            git.stage_cancellable(&on.repo, &[change("src/code.txt", '.', 'M')], &Cancel::new())
+        }),
+        row("unstage", |git, on| git.unstage(&on.repo, &[change("notes.txt", 'M', '.')])),
+        row("unstage_cancellable", |git, on| {
+            git.unstage_cancellable(&on.repo, &[change("notes.txt", 'M', '.')], &Cancel::new())
+        }),
+        row("apply_lines", |git, on| {
+            let pick =
+                LinePick { removed: Vec::new(), added: vec![PickedLine { number: 21, text: "not staged".into() }] };
+            git.apply_lines(&on.repo, &request(&on.repo, DiffKind::Worktree, "src/code.txt"), &pick)
+        }),
+        row("take_conflict_side", |git, on| {
+            git.take_conflict_side(&on.stopped, "shared.txt", ConflictSide::Ours, &Cancel::new())
+        }),
+        row("commit", |git, on| git.commit(&on.repo, "a commit", None, None, &Cancel::new())),
+        row("switch", |git, on| git.switch(&on.side, "feature/größe", None, &Cancel::new())),
+        row("switch_noticing", |git, on| done(git.switch_noticing(&on.side, "feature/größe", None, &Cancel::new()))),
+        row("create_branch", |git, on| git.create_branch(&on.repo, "new")),
+        row("delete_branch", |git, on| git.delete_branch(&on.repo, "gone")),
+        row("merge_branch", |git, on| {
+            git.merge_branch(&on.side, "side", &on.id("side"), "feature/größe", None, &Cancel::new())
+        }),
+        row("undo_commit", |git, on| done(git.undo_commit(&on.side, "side", &on.id("side")))),
+        row("undo_commit_with_placement", |git, on| {
+            done(git.undo_commit_with_placement(&on.side, "side", &on.id("side")))
+        }),
+        row("squash_commits", |git, on| {
+            let commits = [on.id("side"), on.id("side~1")];
+            git.squash_commits(&on.side, "side", &on.id("side"), &commits, "one commit", None)
+        }),
+        row("cherry_pick", |git, on| {
+            let commits = [on.id("feature/größe")];
+            done(git.cherry_pick(&on.side, &commits, &CherryPickOptions::default(), None, &Cancel::new()))
+        }),
+        after(resolved, "continue_cherry_pick", |git, on| {
+            done(git.continue_cherry_pick(&on.stopped, None, &Cancel::new()))
+        }),
+        row("skip_cherry_pick", |git, on| done(git.skip_cherry_pick(&on.stopped, None, &Cancel::new()))),
+        row("abort_cherry_pick", |git, on| git.abort_cherry_pick(&on.stopped, None, &Cancel::new())),
+        row("stash", |git, on| done(git.stash(&on.repo, Some("a stash"), true, &Cancel::new()))),
+        row("apply_stash", |git, on| done(git.apply_stash(&on.side, &on.stash(0), false, &Cancel::new()))),
+        row("drop_stash", |git, on| git.drop_stash(&on.repo, &on.stash(1), &Cancel::new())),
+        row("add_worktree", |git, on| {
+            let path = on.fixture.sandbox.path(&["added"]);
+            git.add_worktree(&on.repo, &path, "added", Some("main"), None, &Cancel::new())
+        }),
+        row("move_worktree", |git, on| {
+            git.move_worktree(&on.repo, &on.worktree(&on.fixture.side), &on.fixture.sandbox.path(&["moved"]))
+        }),
+        row("lock_worktree", |git, on| git.lock_worktree(&on.repo, &on.worktree(&on.fixture.side), Some("away"))),
+        after(locked_side, "unlock_worktree", |git, on| git.unlock_worktree(&on.repo, &on.worktree(&on.fixture.side))),
+        row("remove_worktree", |git, on| git.remove_worktree(&on.repo, &on.worktree(&on.fixture.side))),
+        row("remove_worktree_with", |git, on| git.remove_worktree_with(&on.repo, &on.worktree(&on.fixture.side), 1)),
+        after(absolute_remote, "fetch", |git, on| git.fetch(&on.repo, &Cancel::new(), None)),
+        after(absolute_remote, "fetch_with_progress", |git, on| {
+            git.fetch_with_progress(&on.repo, None, &Cancel::new(), None)
+        }),
+        after(absolute_remote, "fetch_noticing", |git, on| {
+            done(git.fetch_noticing(&on.repo, None, &Cancel::new(), None))
+        }),
+        after(clean, "pull", |git, on| git.pull(&on.repo, None)),
+        after(clean, "pull_with_progress", |git, on| git.pull_with_progress(&on.repo, None, &Cancel::new(), None)),
+        after(clean, "pull_noticing", |git, on| done(git.pull_noticing(&on.repo, None, &Cancel::new(), None))),
+        after(absolute_remote, "push", |git, on| git.push(&on.repo, "main", None, None)),
+        after(absolute_remote, "push_with_progress", |git, on| {
+            git.push_with_progress(&on.repo, "main", None, None, &Cancel::new(), None)
+        }),
+        after(one_behind, "rewrite_remote", |git, on| {
+            git.rewrite_remote(&on.repo, &rewrite(on), None, &Cancel::new(), None)
+        }),
+        row("save_remote", |git, on| {
+            let remote = Remote {
+                name: "second".to_string(),
+                url: "https://example.com/second.git".to_string(),
+                account: String::new(),
+            };
+            git.save_remote(&on.repo, &remote, true)
+        }),
+        after(left_submodule, "initialize_submodules", |git, on| {
+            git.initialize_submodules(&on.repo, &on.library(), None, &Cancel::new())
+        }),
+        after(moved_submodule, "check_out_recorded_submodules", |git, on| {
+            git.check_out_recorded_submodules(&on.repo, &on.library(), None, &Cancel::new())
+        }),
+        after(Scene::with_submodule, "check_out_latest_submodule", |git, on| {
+            git.check_out_latest_submodule(&on.repo, "library", None, &Cancel::new())
+        }),
+        after(other_address, "sync_submodule_url", |git, on| git.sync_submodule_url(&on.repo, "library")),
+        after(Scene::with_submodule, "add_submodule", |git, on| {
+            let address = slashed(&on.fixture.sandbox.path(&["library"]));
+            git.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new())
+        }),
+        after(Scene::with_submodule, "remove_submodule", |git, on| git.remove_submodule(&on.repo, "library")),
+        row("apply_speed_up", |git, on| done(git.apply_speed_up(&on.repo, &Cancel::new()))),
+        row("remove_speed_up", |git, on| git.remove_speed_up(&on.repo, &Cancel::new())),
+        row("turn_off_git_speed_ups", |git, on| git.turn_off_git_speed_ups(&on.repo, &Cancel::new())),
+    ]
+}
+
+/// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
+const NOT_IN_THE_ENGINE: &[&str] = &["remove_submodule", "apply_speed_up", "remove_speed_up"];
+
+/// These say that before they come to the write lock.
+const REFUSED_FOR_EVERY_REPOSITORY: &[&str] = &["apply_speed_up", "remove_speed_up"];
+
+fn reads() -> Vec<Row> {
+    vec![
+        row("open", |git, on| done(git.open(&on.fixture.repo))),
+        row("close_repository", |git, on| {
+            git.close_repository(&on.repo);
+            Ok(())
+        }),
+        row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
+        row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
+        row("list_missing_commits", |git, on| {
+            done(git.list_missing_commits(&on.repo, Some(&on.id("main")), &on.id("side"), &Cancel::new()))
+        }),
+        row("list_branch_tips", |git, on| done(git.list_branch_tips(&on.repo))),
+        row("patch", |git, on| done(git.patch(&on.repo, &request(&on.repo, DiffKind::Worktree, "src/code.txt")))),
+        row("export_diff", |git, on| {
+            git.export_diff(&request(&on.repo, DiffKind::Worktree, "src/code.txt"), &mut Vec::new(), None)
+        }),
+        row("export_patch", |git, on| {
+            git.export_patch(&on.repo, &request(&on.repo, DiffKind::Index, "notes.txt"), &mut Vec::new(), None)
+        }),
+        row("side_text", |git, on| {
+            done(git.side_text(&on.repo, &request(&on.repo, DiffKind::Worktree, "src/code.txt"), true))
+        }),
+        row("history_page", |git, on| done(git.history_page(&on.repo, &on.id("main"), 0, 50))),
+        row("history_command", |git, on| done(git.history_command(&on.repo, &on.id("main"), 0, 50))),
+        row("history_search_page", |git, on| done(git.history_search_page(&on.repo, &on.id("main"), "merge", 0, 50))),
+        row("commit_files", |git, on| done(git.commit_files(&on.repo, &on.id("main"), None))),
+        row("commit_files_command", |git, on| done(git.commit_files_command(&on.repo, &on.id("main"), None))),
+        row("read_inventory", |git, on| done(git.read_inventory(&on.repo, None))),
+        row("try_read_inventory", |git, on| {
+            let _ = git.try_read_inventory(&on.repo, &git.read_repository_stamp(&on.repo));
+            Ok(())
+        }),
+        row("line_staging_blocker", |git, on| done(git.line_staging_blocker(&on.repo, "src/code.txt"))),
+        row("paths_ignored", |git, on| {
+            let _ = git.paths_ignored(&on.repo, &["new file ü.txt"]);
+            Ok(())
+        }),
+        row("list_remotes", |git, on| done(git.list_remotes(&on.repo))),
+        row("get_remote_page", |git, on| done(git.get_remote_page(&on.repo, Some("main")))),
+        row("get_remote_page_for", |git, on| done(git.get_remote_page_for(&on.repo, "origin"))),
+        row("status", |git, on| done(git.status(&on.repo))),
+        row("status_since", |git, on| {
+            done(git.status_since(&on.repo, &WatchJournal { since: 0, now: 1, paths: None }))
+        }),
+        row("status_or_refusal", |git, on| done(git.status_or_refusal(&on.repo))),
+        row("status_since_or_refusal", |git, on| {
+            done(git.status_since_or_refusal(&on.repo, &WatchJournal { since: 0, now: 1, paths: None }))
+        }),
+        row("status_command", |git, on| done(git.status_command(&on.repo))),
+        row("status_recursive", |git, on| done(git.status_recursive(&on.repo))),
+        row("resolve_tip", |git, on| done(git.resolve_tip(&on.repo))),
+        row("worktrees", |git, on| done(git.worktrees(&on.repo))),
+        row("branches", |git, on| done(git.branches(&on.repo))),
+        row("identity", |git, on| done(git.identity(&on.repo))),
+        row("worktree_removal_pending", |git, on| {
+            git.worktree_removal_pending(&on.repo, &on.worktree(&on.fixture.side));
+            Ok(())
+        }),
+        row("read_pending_tip", |git, on| done(git.read_pending_tip(&on.repo, &on.id("main"), false, &Cancel::new()))),
+        row("count_commits", |git, on| done(git.count_commits(&on.repo, &on.id("main")))),
+        row("read_messages", |git, on| done(git.read_messages(&on.repo, &[on.id("main")], &Cancel::new()))),
+        row("prepare_remote_rewrite", |git, on| {
+            done(git.prepare_remote_rewrite(&on.repo, "main", &on.id("main"), &Cancel::new()))
+        }),
+        row("configured_identity", |git, on| done(git.configured_identity(Some(&on.repo)))),
+        row("configured_author", |git, on| done(git.configured_author(Some(&on.repo)))),
+        row("get_remote", |git, on| done(git.get_remote(&on.repo, "origin"))),
+        row("history_arguments", |git, on| done(git.history_arguments(&on.repo, &on.id("main"), None))),
+        row("read_speed_up", |git, on| done(git.read_speed_up(&on.repo, &Cancel::new()))),
+        row("read_native_refresh", |git, on| done(git.read_native_refresh(&on.repo))),
+        row("read_repository_stamp", |git, on| {
+            git.read_repository_stamp(&on.repo);
+            Ok(())
+        }),
+        row("read_stash_stamp", |git, on| {
+            git.read_stash_stamp(&on.repo);
+            Ok(())
+        }),
+        row("stashes", |git, on| done(git.stashes(&on.repo))),
+        row("stash_changes", |git, on| done(git.stash_changes(&on.repo, &on.stash(1)))),
+        row("write_in_progress", |git, on| {
+            assert!(!git.write_in_progress(&on.repo));
+            Ok(())
+        }),
+        row("writes_waiting_behind", |git, on| {
+            assert_eq!(git.writes_waiting_behind(&on.repo, SPEED_UP_WRITE), 0);
+            Ok(())
+        }),
+        row("find_superproject", |git, on| {
+            let _ = git.find_superproject(&on.fixture.repo);
+            Ok(())
+        }),
+        row("read_sync_tips", |git, on| done(git.read_sync_tips(&on.repo))),
+        row("list_incoming_commits", |git, on| done(git.list_incoming_commits(&on.repo, 10))),
+        row("list_outgoing_commits", |git, on| done(git.list_outgoing_commits(&on.repo, 10))),
+        row("list_unpublished_commits", |git, on| done(git.list_unpublished_commits(&on.repo, 10))),
+        row("read_last_fetch_time", |_, on| {
+            let _ = Git::read_last_fetch_time(&on.repo);
+            Ok(())
+        }),
+        row("list_unpushed_commits", |git, on| done(git.list_unpushed_commits(&on.repo, 10))),
+        row("check_remote", |git, on| git.check_remote(&on.repo, "origin", &Cancel::new(), None)),
+    ]
+}
+
+/// The reads of submodules, in a repository that has one.
+fn submodule_reads() -> Vec<Row> {
+    let calls: [(&'static str, Call); 10] = [
+        ("list_submodules", |git, on| {
+            let _ = git.list_submodules(&on.repo);
+            Ok(())
+        }),
+        ("list_submodules_of", |git, on| {
+            let _ = git.list_submodules_of(&on.fixture.repo);
+            Ok(())
+        }),
+        ("read_submodule_declarations", |git, on| done(git.read_submodule_declarations(&on.repo, &Cancel::new()))),
+        ("count_changes_inside", |git, on| done(git.count_changes_inside(&submodule(on), 10, &Cancel::new()))),
+        ("has_changes_inside", |git, on| done(git.has_changes_inside(&submodule(on), &Cancel::new()))),
+        ("compare_submodule_commits", |git, on| {
+            let (from, to) = submodule_commits(on);
+            done(git.compare_submodule_commits(&submodule(on).directory, &from, &to, 10, &Cancel::new()))
+        }),
+        ("count_submodule_distance", |git, on| {
+            let (from, to) = submodule_commits(on);
+            done(git.count_submodule_distance(&submodule(on).directory, &from, &to, &Cancel::new()))
+        }),
+        ("count_unreferenced_commits", |git, on| {
+            let checkout = submodule(on);
+            let head = submodule_commits(on).1;
+            let entry = SubmoduleEntry {
+                path: checkout.path,
+                recorded: head.clone(),
+                directory: checkout.directory,
+                git_directory: Some(checkout.git_directory),
+                head: Some(head),
+                branch: Some("main".to_string()),
+                stamp: None,
+            };
+            done(git.count_unreferenced_commits(&entry, &Cancel::new()))
+        }),
+        ("list_submodule_checkouts", |git, on| {
+            let _ = git.list_submodule_checkouts(&on.repo);
+            Ok(())
+        }),
+        ("can_leave_submodule_content", |git, on| {
+            git.can_leave_submodule_content(&on.repo);
+            Ok(())
+        }),
+    ];
+    calls.into_iter().map(|(name, call)| row(name, call)).collect()
+}
+
+fn submodule(scene: &Scene) -> SubmoduleCheckout {
+    SubmoduleCheckout {
+        path: "library".to_string(),
+        directory: scene.fixture.repo.join("library"),
+        git_directory: scene.repo.common_directory.join("modules").join("library"),
+        stamp: String::new(),
+    }
+}
+
+fn submodule_commits(scene: &Scene) -> (String, String) {
+    let id = |revision: &str| run(&scene.fixture.repo.join("library"), &["rev-parse", revision]).trim().to_string();
+    (id("HEAD~1"), id("HEAD"))
+}
+
+/// The public methods of `Git`, from the sources.
+fn methods() -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let mut inside = false;
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                if line.starts_with("impl") {
+                    inside = line.trim_end_matches(['{', ' ']).ends_with(" Git") && !line.contains(" for ");
+                } else if line == "}" {
+                    inside = false;
+                } else if inside && let Some(rest) = line.strip_prefix("    pub fn ") {
+                    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                    found.insert(name);
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn every_public_method_is_a_write_a_read_or_neither() {
+    let (writes, reads, inside) = (writes(), reads(), submodule_reads());
+    let mut listed: Vec<&str> = writes.iter().chain(&reads).chain(&inside).map(|row| row.name).collect();
+    listed.extend([NEW_REPOSITORY, NO_REPOSITORY, ONLY_WITH_GIT].concat());
+    let count = listed.len();
+    let listed: BTreeSet<String> = listed.into_iter().map(String::from).collect();
+    assert_eq!(listed.len(), count, "a method is listed twice");
+    let methods = methods();
+    assert!(methods.len() > 150, "the sources were not read: {}", methods.len());
+    let missing: Vec<_> = methods.difference(&listed).collect();
+    assert!(missing.is_empty(), "say in this file whether these write to a repository: {missing:?}");
+    let gone: Vec<_> = listed.difference(&methods).collect();
+    assert!(gone.is_empty(), "these are no methods of Git any more: {gone:?}");
+}
+
+/// The writes of `native_write` do not take the lock themselves: only `Git` may call them, never the app.
+#[test]
+fn the_app_writes_through_git_only() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut folders: Vec<PathBuf> =
+        ["sgd_workspace", "sgd_app", "sgd_model"].iter().map(|name| crates.join(name).join("src")).collect();
+    let mut read = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") && !path.ends_with("tests.rs") {
+                read += 1;
+                for line in std::fs::read_to_string(&path).unwrap().lines() {
+                    let other = line.replace("native_write::set_failpoint", "");
+                    assert!(!other.contains("native_write::"), "{}: {line}", path.display());
+                }
+            }
+        }
+    }
+    assert!(read > 50, "the sources of the app were not read");
+}
+
+/// The paths that differ, without the bytes.
+fn differences(before: &Scene, taken: &std::collections::BTreeMap<PathBuf, Kept>) -> Vec<PathBuf> {
+    let now = formats::snapshot(&before.fixture.sandbox.root);
+    let mut paths: Vec<PathBuf> =
+        taken.iter().filter(|(path, kept)| now.get(*path) != Some(kept)).map(|p| p.0.clone()).collect();
+    paths.extend(now.keys().filter(|path| !taken.contains_key(*path)).cloned());
+    paths
+}
+
+type Kept = (std::time::SystemTime, Option<Vec<u8>>);
+
+#[test]
+fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one() {
+    let mut wrong = Vec::new();
+    for Row { name, before, call } in writes() {
+        let scene = Scene::new(Kind::FilesSha256, "guard");
+        before(&scene);
+        let taken = formats::snapshot(&scene.fixture.sandbox.root);
+        match call(&common::native([]), &scene) {
+            Ok(()) => wrong.push(format!("{name}: not refused with SHA-256")),
+            Err(error) => {
+                let named = unsupported(&error).is_some_and(|refusal| {
+                    REFUSED_FOR_EVERY_REPOSITORY.contains(&name)
+                        || refusal.requirement.contains("SHA-256") && refusal.requirement.contains("does not write yet")
+                });
+                if !named {
+                    wrong.push(format!("{name}: refused for another reason with SHA-256: {error:#}"));
+                }
+            }
+        }
+        let changed = differences(&scene, &taken);
+        if !changed.is_empty() {
+            wrong.push(format!("{name}: refused with SHA-256 after it changed {changed:?}"));
+        }
+
+        let scene = Scene::new(Kind::FilesSha1, "guard");
+        before(&scene);
+        match call(&common::native([]), &scene) {
+            Ok(()) => {}
+            Err(error)
+                if NOT_IN_THE_ENGINE.contains(&name)
+                    && unsupported(&error).is_some_and(|refusal| !refusal.requirement.contains("SHA-256")) => {}
+            Err(error) => wrong.push(format!("{name}: the call does not work with SHA-1 either: {error:#}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn no_read_changes_a_repository() {
+    let mut wrong = Vec::new();
+    for kind in [Kind::FilesSha256, Kind::FilesSha1] {
+        let mut failed = Vec::new();
+        for with_submodule in [false, true] {
+            let rows = if with_submodule { submodule_reads() } else { reads() };
+            let scene = Scene::new(kind, "reads");
+            if with_submodule {
+                moved_submodule(&scene);
+            } else {
+                absolute_remote(&scene);
+            }
+            let git = common::native([]);
+            for Row { name, call, .. } in rows {
+                let taken = formats::snapshot(&scene.fixture.sandbox.root);
+                if let Err(error) = call(&git, &scene) {
+                    failed.push(format!("{name}: {error:#}"));
+                }
+                let changed = differences(&scene, &taken);
+                if !changed.is_empty() {
+                    wrong.push(format!("{name}, {kind:?}: changed {changed:?}"));
+                }
+            }
+        }
+        println!("{kind:?}: {} reads gave an error:\n{}", failed.len(), failed.join("\n"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Another repository can be put into the folder after it was opened: the format is read again under the lock.
+#[test]
+fn a_repository_that_was_replaced_since_it_was_opened_is_refused() {
+    let old = Scene::new(Kind::FilesSha1, "replaced_old");
+    let new = Scene::new(Kind::FilesSha256, "replaced_new");
+    let git = common::native([]);
+    let opened = git.open(&old.fixture.repo).unwrap();
+    std::fs::rename(&old.fixture.repo, old.fixture.sandbox.path(&["away"])).unwrap();
+    std::fs::rename(&new.fixture.repo, &old.fixture.repo).unwrap();
+    let taken = formats::snapshot(&old.fixture.sandbox.root);
+    let error = git.stage(&opened, &[change("src/code.txt", '.', 'M')]).expect_err("the repository is another one");
+    assert!(unsupported(&error).is_some_and(|refusal| refusal.requirement.contains("SHA-256")), "{error}");
+    assert_eq!(differences(&old, &taken), Vec::<PathBuf>::new());
+}
+
+/// A submodule takes the format of its source; one the engine does not write is not put into the superproject.
+#[test]
+fn a_sha256_repository_is_not_added_as_a_submodule() {
+    let scene = Scene::new(Kind::FilesSha1, "add_submodule");
+    clean(&scene);
+    let library = scene.fixture.sandbox.path(&["library"]);
+    formats::init(Kind::FilesSha256, &library, &[]);
+    scene.fixture.sandbox.write(&library, "library.txt", "one\n");
+    scene.fixture.sandbox.commit(&library, "one");
+    let status = run(&scene.fixture.repo, &["status", "--porcelain"]);
+    let config = std::fs::read(scene.repo.common_directory.join("config")).unwrap();
+    let error = common::native([])
+        .add_submodule(&scene.repo, &slashed(&library), "library", None, None, &Cancel::new())
+        .expect_err("refused");
+    assert!(error.to_string().contains("SHA-256"), "{error}");
+    assert_eq!(status, run(&scene.fixture.repo, &["status", "--porcelain"]));
+    assert_eq!(config, std::fs::read(scene.repo.common_directory.join("config")).unwrap());
+    assert!(!scene.fixture.repo.join("library").exists() && !scene.fixture.repo.join(".gitmodules").exists());
+    assert!(!scene.repo.common_directory.join("modules").join("library").exists());
+}

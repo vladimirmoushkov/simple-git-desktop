@@ -11,6 +11,7 @@ use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{RunOptions, git_error};
 use crate::progress::Progress;
 use crate::repository::require_worktree;
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::io::Write;
@@ -59,11 +60,11 @@ impl Git {
         expected_head: &str,
     ) -> Result<UndoCommitResult> {
         if self.is_native() {
-            return self.in_write_lock(location, &Cancel::new(), None, || {
+            return self.in_write_lock(location, WriteKind::UndoCommit, &Cancel::new(), None, || {
                 crate::native_write::undo_commit(self, location, branch, expected_head, &Cancel::new())
             });
         }
-        self.in_write_lock(location, &Cancel::new(), None, || {
+        self.in_write_lock(location, WriteKind::UndoCommit, &Cancel::new(), None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
             let message = self.read_messages(location, &[expected_head.to_string()], &Cancel::new())?.remove(0);
             let spec = format!("{expected_head}^1");
@@ -240,7 +241,7 @@ impl Git {
         }
         if self.is_native() {
             return self
-                .in_write_lock(location, &Cancel::new(), None, || {
+                .in_write_lock(location, WriteKind::Squash, &Cancel::new(), None, || {
                     crate::native_write::squash_commits(
                         self,
                         location,
@@ -254,7 +255,7 @@ impl Git {
                 })
                 .map(|_| ());
         }
-        self.in_write_lock(location, &Cancel::new(), None, || {
+        self.in_write_lock(location, WriteKind::Squash, &Cancel::new(), None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
             let mut args = strings(&["rev-list", "--no-walk=unsorted", "--parents"]);
             args.extend(commits.iter().cloned());
@@ -432,11 +433,11 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         if self.is_native() {
-            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            return self.in_write_lock_with_progress(location, WriteKind::Merge, cancel, progress, None, || {
                 crate::native_write::merge_branch(self, location, branch, expected_head, source, progress, cancel)
             });
         }
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, WriteKind::Merge, cancel, progress, None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
             let mut args = strings(&["merge"]);
             if progress.is_some() {

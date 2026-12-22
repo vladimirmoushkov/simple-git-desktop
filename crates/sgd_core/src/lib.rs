@@ -89,6 +89,7 @@ mod sync_commits;
 mod tracked;
 mod transport;
 mod unpushed;
+mod write_guard;
 
 #[cfg(test)]
 mod index_tests;

@@ -10,6 +10,7 @@ use crate::object_id::Format;
 use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{GitResult, git_error};
 use crate::repository::require_worktree;
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::path::Path;
 
@@ -123,7 +124,7 @@ impl Git {
         include_untracked: bool,
         cancel: &Cancel,
     ) -> Result<StashPushResult> {
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, WriteKind::Stash, cancel, None, || {
             let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before stashing."), 1));
@@ -164,7 +165,7 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<StashApplyResult> {
         ensure_object_id(&stash.id)?;
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, WriteKind::ApplyStash, cancel, None, || {
             let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
@@ -207,7 +208,7 @@ impl Git {
     /// Drops `stash` (`git stash drop stash@{n}`) after checking that it is still that commit (C#: `DropStashAsync`).
     pub fn drop_stash(&self, location: &RepositoryLocation, stash: &StashEntry, cancel: &Cancel) -> Result<()> {
         ensure_object_id(&stash.id)?;
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock(location, WriteKind::DropStash, cancel, None, || {
             let directory = require_worktree(location)?;
             if !self.drop_if_current(&directory, stash)? {
                 return Err(git_error(STASH_LIST_CHANGED, 1));

@@ -14,6 +14,7 @@ use crate::process::{full_path, git_error};
 use crate::progress::{Progress, TrackedOperation};
 use crate::repository::require_worktree;
 use crate::transport::{AuthenticationProfiles, GitAuthentication, Url, authentication_for};
+use crate::write_guard::WriteKind;
 use anyhow::Result;
 use std::fs;
 use std::path::Path;
@@ -70,7 +71,7 @@ impl Git {
             Flavour::Tracked(progress) => progress,
             Flavour::Plain => None,
         };
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, WriteKind::Fetch, cancel, progress, None, || {
             if self.is_native() {
                 return self.native_fetch(location, cancel, progress, authentication);
             }
@@ -132,35 +133,42 @@ impl Git {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
             Flavour::Plain => (None, None),
         };
-        self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
-            if self.is_native() {
-                return self.native_pull(
-                    location,
-                    cancel,
-                    progress,
-                    authentication,
-                    matches!(flavour, Flavour::Tracked(_)),
-                );
-            }
-            let directory = require_worktree(location)?;
-            let remote = if authentication.is_some_and(|a| !a.is_empty()) {
-                self.fetch_remote(&directory, lock_cancel)?
-            } else {
-                None
-            };
-            let profile = authentication_for(authentication, remote.as_deref());
-            let mut args: Vec<&str> = Vec::new();
-            if profile.is_some() {
-                args.extend(["-c", "fetch.all=false"]);
-            }
-            args.push("pull");
-            if matches!(flavour, Flavour::Tracked(_)) {
-                args.push("--progress");
-            }
-            args.extend(["--ff-only", "--no-rebase"]);
-            self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Pull, cancel, profile)?;
-            Ok(Vec::new())
-        })
+        self.in_write_lock_with_progress(
+            location,
+            WriteKind::Pull,
+            lock_cancel.unwrap_or(&Cancel::new()),
+            progress,
+            None,
+            || {
+                if self.is_native() {
+                    return self.native_pull(
+                        location,
+                        cancel,
+                        progress,
+                        authentication,
+                        matches!(flavour, Flavour::Tracked(_)),
+                    );
+                }
+                let directory = require_worktree(location)?;
+                let remote = if authentication.is_some_and(|a| !a.is_empty()) {
+                    self.fetch_remote(&directory, lock_cancel)?
+                } else {
+                    None
+                };
+                let profile = authentication_for(authentication, remote.as_deref());
+                let mut args: Vec<&str> = Vec::new();
+                if profile.is_some() {
+                    args.extend(["-c", "fetch.all=false"]);
+                }
+                args.push("pull");
+                if matches!(flavour, Flavour::Tracked(_)) {
+                    args.push("--progress");
+                }
+                args.extend(["--ff-only", "--no-rebase"]);
+                self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Pull, cancel, profile)?;
+                Ok(Vec::new())
+            },
+        )
     }
 
     /// Push (C#: `PushAsync(repository, branch, firstRemote, authentication)`; it has no token).
@@ -200,42 +208,49 @@ impl Git {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
             Flavour::Plain => (None, None),
         };
-        self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
-            if self.is_native() {
-                return self.native_push(location, branch, first_remote, cancel, progress, authentication);
-            }
-            let directory = require_worktree(location)?;
-            let tracked = matches!(flavour, Flavour::Tracked(_));
-            if let Some(tracking) = self.find_upstream_cancellable(&directory, branch, lock_cancel)? {
-                let refspec = format!("refs/heads/{branch}:{}", tracking.remote_ref);
+        self.in_write_lock_with_progress(
+            location,
+            WriteKind::Push,
+            lock_cancel.unwrap_or(&Cancel::new()),
+            progress,
+            None,
+            || {
+                if self.is_native() {
+                    return self.native_push(location, branch, first_remote, cancel, progress, authentication);
+                }
+                let directory = require_worktree(location)?;
+                let tracked = matches!(flavour, Flavour::Tracked(_));
+                if let Some(tracking) = self.find_upstream_cancellable(&directory, branch, lock_cancel)? {
+                    let refspec = format!("refs/heads/{branch}:{}", tracking.remote_ref);
+                    let mut args = vec!["push"];
+                    if tracked {
+                        args.push("--progress");
+                    }
+                    args.extend(["--", &tracking.remote, &refspec]);
+                    let profile = authentication_for(authentication, Some(&tracking.remote));
+                    return self.run_remote_command(
+                        location,
+                        &directory,
+                        &args,
+                        flavour,
+                        TrackedOperation::Push,
+                        cancel,
+                        profile,
+                    );
+                }
+                let Some(first_remote) = first_remote.filter(|r| !r.trim().is_empty()) else {
+                    return Err(git_error("Choose a remote to publish this branch.", -1));
+                };
+                let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
                 let mut args = vec!["push"];
                 if tracked {
                     args.push("--progress");
                 }
-                args.extend(["--", &tracking.remote, &refspec]);
-                let profile = authentication_for(authentication, Some(&tracking.remote));
-                return self.run_remote_command(
-                    location,
-                    &directory,
-                    &args,
-                    flavour,
-                    TrackedOperation::Push,
-                    cancel,
-                    profile,
-                );
-            }
-            let Some(first_remote) = first_remote.filter(|r| !r.trim().is_empty()) else {
-                return Err(git_error("Choose a remote to publish this branch.", -1));
-            };
-            let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-            let mut args = vec!["push"];
-            if tracked {
-                args.push("--progress");
-            }
-            args.extend(["--set-upstream", "--", first_remote, &refspec]);
-            let profile = authentication_for(authentication, Some(first_remote));
-            self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Push, cancel, profile)
-        })
+                args.extend(["--set-upstream", "--", first_remote, &refspec]);
+                let profile = authentication_for(authentication, Some(first_remote));
+                self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Push, cancel, profile)
+            },
+        )
     }
 
     /// Replaces the remote branch with the local one (`git push --force-with-lease=<ref>:<id> -- <remote>
@@ -251,7 +266,7 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&GitAuthentication>,
     ) -> Result<()> {
-        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+        self.in_write_lock_with_progress(location, WriteKind::RewriteRemote, cancel, progress, None, || {
             cancel.check()?;
             if self.is_native() {
                 return self.native_rewrite_remote(location, rewrite, progress, cancel, authentication);

@@ -19,6 +19,22 @@ use anyhow::Result;
 use std::fs;
 use std::path::Path;
 
+/// The engine opens no repository whose real path is not text (`native_open`), so it makes none there: the clone would be
+/// complete, and of no use. `path` need not exist; the closest folder above it that does says where it will be.
+fn refuse_a_place_that_is_not_text(path: &Path) -> Result<()> {
+    let real = path.ancestors().find_map(|folder| fs::canonicalize(folder).ok());
+    if path.to_str().is_some() && real.as_deref().is_none_or(|real| real.to_str().is_some()) {
+        return Ok(());
+    }
+    Err(crate::process::unsupported_error(
+        "clone",
+        format!(
+            "the path of the new repository, {}, is not UTF-8 text; nothing was sent and nothing was made",
+            real.as_deref().unwrap_or(path).display()
+        ),
+    ))
+}
+
 /// Plain or with progress: the two C# overload families share their steps.
 #[derive(Clone, Copy)]
 enum Flavour<'a> {
@@ -498,6 +514,9 @@ impl Git {
             && !self.is_native()
         {
             profile.validate(remote)?;
+        }
+        if self.is_native() {
+            refuse_a_place_that_is_not_text(&path)?;
         }
         Ok((path, parent))
     }

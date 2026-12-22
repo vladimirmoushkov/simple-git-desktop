@@ -182,6 +182,59 @@ fn a_file_that_is_not_merged_keeps_our_side_and_all_stages() {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// Edits far apart in a file with a NUL, which a text merge would join: Git makes a conflict of it when the NUL is in the
+/// first 8,000 bytes of a version, and merges it as text when it comes later. The merge is the one built from the changed
+/// folders.
+#[test]
+fn a_file_with_a_nul_is_not_merged_as_text_when_the_edits_are_apart() {
+    let text = |first: &str, last: &str, nul: Option<usize>| {
+        let mut bytes = format!("{first}\n{}{last}\n", "a line of the middle\n".repeat(600)).into_bytes();
+        if let Some(at) = nul {
+            bytes[at] = 0;
+        }
+        bytes
+    };
+    for (at, binary) in [(100, true), (7_999, true), (8_000, false), (12_000, false)] {
+        // the versions that have it: all three, or one side alone (added by it, near its own edit or not)
+        for (name, [base, ours, theirs]) in
+            [("all", [true; 3]), ("ours", [false, true, false]), ("theirs", [false, false, true])]
+        {
+            for rule in ["", "*.txt merge\n", "*.txt merge=union\n"] {
+                for pick in [false, true] {
+                    let case = format!("NUL at {at} in {name}, {rule:?}, pick {pick}");
+                    let sb = Sandbox::new("merge_nul_apart");
+                    let pair = Pair::empty(&sb);
+                    let has = |there: bool| there.then_some(at);
+                    pair.both(|d| {
+                        let put = |bytes: Vec<u8>, branch: &str, when: i64| {
+                            std::fs::write(d.join("a.txt"), bytes).unwrap();
+                            git_ok(d, &["add", "-A"]);
+                            git_dated_ok(d, T0 + when, &["commit", "-q", "-m", branch]);
+                        };
+                        write(d, ".gitattributes", rule);
+                        put(text("first", "last", has(base)), "one", 0);
+                        git_ok(d, &["switch", "-q", "-c", "side"]);
+                        put(text("first", "last of side", has(theirs)), "side", 1);
+                        git_ok(d, &["switch", "-q", "main"]);
+                        // (as long as before: the NUL stays at its place)
+                        put(text("FIRST", "last", has(ours)), "main", 2);
+                    });
+                    let repo = git2::Repository::open(&pair.native).unwrap();
+                    let id = |name: &str| repo.revparse_single(name).unwrap().id();
+                    let computed = sgd_core::native_write::merge_compute::compute(&repo, id("main"), id("side"));
+                    let computed = computed.unwrap().unwrap_or_else(|refusal| panic!("{case}: {refusal}"));
+                    // (a rule sends the merge to libgit2's own, which has the drivers)
+                    assert_eq!(computed.from_changes, rule.is_empty(), "{case}");
+                    assert_eq!(computed.is_clean(), !binary, "{case}");
+                    assert_eq!(act(&pair, pick), Ok(false), "{case}");
+                    let unmerged = git_ok(&pair.git, &["ls-files", "-u"]);
+                    assert_eq!(unmerged.lines().count(), if binary { 3 } else { 0 }, "fixture, {case}");
+                }
+            }
+        }
+    }
+}
+
 /// One side changed only the mode, the other the content: nothing is merged by content, so no attribute matters.
 #[cfg(unix)]
 #[test]

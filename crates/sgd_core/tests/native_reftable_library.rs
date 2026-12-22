@@ -314,21 +314,29 @@ fn a_list_of_references_that_cannot_start_is_an_error() {
     assert!(handle.references_glob("refs/heads/*").is_err());
 }
 
-/// Each look at HEAD left the store's handle where nothing found it again. Windows shows it: Git replaces the tables, and
-/// the files stay as long as somebody has them open.
-#[cfg(windows)]
+/// Each look at HEAD left the store's handle where nothing found it again, with the tables of that moment. Linux shows it: the
+/// tables that Git has replaced since stay mapped, as deleted files.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_second_look_at_head_lets_go_of_the_tables_that_git_replaced() {
     let sandbox = Sandbox::new("reftable_head_handle");
     let repo = reftable_repository(&sandbox, "repo");
+    let store = repo.join(".git").join("reftable");
+    let mapped = || {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines()
+            .filter_map(|line| Some(line[line.find(store.to_str().unwrap())?..].to_string()))
+            .collect::<Vec<_>>()
+    };
     let handle = Repository::open(&repo).unwrap();
     let first = handle.head().unwrap().target();
+    assert!(!mapped().is_empty(), "the tables are mapped while the handle is open");
     sandbox.commit(&repo, "one more");
     run(&repo, &["pack-refs"]);
     let second = handle.head().unwrap().target();
     assert_ne!(first, second);
-    let (stored, listed) = stored_and_listed(&repo.join(".git").join("reftable"));
-    assert_eq!(stored, listed);
+    let stale: Vec<_> = mapped().into_iter().filter(|name| name.ends_with(" (deleted)")).collect();
+    assert!(stale.is_empty(), "{stale:?}");
 }
 
 /// A store that could not be read again was lost with its tables still open. Windows shows it: a file that is mapped

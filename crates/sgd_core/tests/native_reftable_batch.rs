@@ -31,7 +31,7 @@ fn git(folder: &Path, args: &[&str]) -> String {
 }
 
 fn start(sandbox: &Sandbox, name: &str, format: ObjectFormat) -> Start {
-    common::require_git_at_least(2, 45);
+    common::require_git_at_least(2, 48);
     let folder = sandbox.path(&[name]);
     std::fs::create_dir_all(&folder).unwrap();
     let object_format = format!("--object-format={}", format.str());

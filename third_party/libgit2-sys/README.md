@@ -1566,7 +1566,8 @@ main worktree's log, and an update to the same value wrote no line, which Git do
 
 The functions are declared in `include/git2/sys/refdb_backend.h` and `lib.rs`; `third_party/git2/src/reftable.rs` wraps them.
 
-Test: `cargo test -p sgd_core --test native_reftable_batch` (needs Git 2.45 or later).
+Test: `cargo test -p sgd_core --test native_reftable_batch --test native_reftable_safety` (need Git 2.48 or later). The second one
+has Git writing the same store at the same time, killed writers, and a store that fails between the two.
 
 ```diff
 --- a/libgit2/deps/reftable/reftable-stack.h

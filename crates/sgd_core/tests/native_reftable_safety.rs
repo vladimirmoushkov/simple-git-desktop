@@ -183,7 +183,8 @@ fn git_and_batches_write_one_store_at_the_same_time() {
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 if let Err(said) = try_git(&repo, &["pack-refs"]) {
-                    assert!(said.contains("lock"), "{said}");
+                    // somebody else was writing, or merged the same tables first
+                    assert!(said.contains("lock") || said.contains("concurrently modified"), "{said}");
                 }
             }
         });

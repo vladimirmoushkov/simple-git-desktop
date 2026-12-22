@@ -760,13 +760,7 @@ fn finish_merge(
         )?;
         hooks.run("commit-msg", std::slice::from_ref(&shown), None, &environment, Strength::Aborts, cancel)?;
         let raw = std::fs::read(git_dir.join("MERGE_MSG")).map_err(|e| io_failure("could not read MERGE_MSG", &e))?;
-        let Ok(raw) = String::from_utf8(raw) else {
-            return Err(unsupported_error(
-                "merge".to_string(),
-                "a hook wrote a commit message that is not UTF-8, which cannot be committed here".to_string(),
-            ));
-        };
-        cleaned(repo, &complete_line(&raw), Cleanup::Whitespace)
+        cleaned(repo, &complete_line(&super::commit::text_as_recorded(&raw)), Cleanup::Whitespace)
     })();
     let text = match hooked {
         Ok(text) => text,

@@ -159,7 +159,7 @@ impl<'a> Run<'a> {
             }
             (_, Some(number)) => commit.parent_id(number as usize - 1).map_err(|e| super::fatal(&e))?,
         };
-        let original = super::rewrite::plain_message(&commit, "the picked commit")?;
+        let original = super::commit::picked_message(&commit, OP)?;
         let head_tree = self.head_tree()?;
         let staged = staged_paths(&self.repo, head_tree)?;
         if !staged.is_empty() {
@@ -259,7 +259,7 @@ impl<'a> Run<'a> {
             );
             return Ok(Step::Stopped { kind: CherryPickStop::Empty, paths: Vec::new(), message: text });
         }
-        let author = commit.author().to_owned();
+        let author = super::commit::picked_author(&commit, OP)?;
         drop(commit);
         // while it is committed the pick shows as in progress, to the hooks too; a hook that refuses leaves it so
         write_state_file(&git_dir, "CHERRY_PICK_HEAD", format!("{picked}\n").as_bytes())?;
@@ -310,13 +310,7 @@ impl<'a> Run<'a> {
             )?;
             let raw = std::fs::read(git_dir.join("COMMIT_EDITMSG"))
                 .map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
-            let Ok(raw) = String::from_utf8(raw) else {
-                return Err(unsupported_error(
-                    OP.to_string(),
-                    "a hook wrote a commit message that is not UTF-8, which cannot be committed here".to_string(),
-                ));
-            };
-            cleaned(&self.repo, &complete_line(&raw), Cleanup::Whitespace)?
+            cleaned(&self.repo, &complete_line(&super::commit::text_as_recorded(&raw)), Cleanup::Whitespace)?
         } else {
             message.to_string()
         };
@@ -432,7 +426,7 @@ impl<'a> Run<'a> {
 }
 
 fn summary_of(commit: &git2::Commit<'_>) -> String {
-    commit.summary().ok().flatten().unwrap_or("").to_string()
+    merge_state::picked_subject(commit)
 }
 
 fn short_id(repo: &Repository, id: Oid) -> String {

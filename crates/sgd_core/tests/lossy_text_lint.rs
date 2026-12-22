@@ -154,7 +154,6 @@ const LOSSY: &[Place] = &[
     ("native_write/branches.rs", "refuse_name_conflict", 1, SHOWN),
     ("native_write/branches.rs", "rename_branch", 1, SHOWN),
     ("native_write/branches.rs", "rename_through_a_temporary_name", 2, SHOWN),
-    ("native_write/commit.rs", "commit", 1, "open MEDIUM, writer: the message of the commit"),
     ("native_write/commit.rs", "git_path", 1, OPENED),
     ("native_write/commit.rs", "merge_heads", 1, ASCII),
     ("native_write/config.rs", "set_config", 2, OPENED),

@@ -310,10 +310,18 @@ impl Labels {
 
     /// `git cherry-pick`: `HEAD`, and `<abbreviated id> (<subject>)` for the picked commit and for its parent.
     pub fn for_pick(picked: &git2::Commit<'_>, short: usize) -> Labels {
-        let theirs =
-            format!("{} ({})", &picked.id().to_string()[..short], picked.summary().ok().flatten().unwrap_or(""));
+        let theirs = format!("{} ({})", &picked.id().to_string()[..short], picked_subject(picked));
         let base = if picked.parent_count() == 0 { "empty tree".to_string() } else { format!("parent of {theirs}") };
         Labels { ours: "HEAD".into(), theirs, base }
+    }
+}
+
+/// The subject of a picked commit, from the character set the commit names (as `picked_message` reads it).
+pub(super) fn picked_subject(commit: &git2::Commit<'_>) -> String {
+    use crate::native::{Charset, charset_of, decode_text, git_subject};
+    match charset_of(commit) {
+        Some(Charset::Utf8) | None => commit.summary().ok().flatten().unwrap_or("").to_string(),
+        Some(other) => decode_text(other, commit.message_bytes()).map(|text| git_subject(&text)).unwrap_or_default(),
     }
 }
 

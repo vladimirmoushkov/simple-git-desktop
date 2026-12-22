@@ -11,6 +11,10 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// An address prefix the test home's global configuration rewrites (`url.<base>.insteadOf`) to the binary's test root:
+/// `sgd-test-mirror://<sandbox folder>/remote.git` is the `remote.git` of that sandbox.
+pub const MIRROR: &str = "sgd-test-mirror://";
+
 struct Environment {
     root: PathBuf,
     git: PathBuf,
@@ -39,10 +43,17 @@ fn environment() -> &'static Environment {
         let root = temp.join(format!("simplegit-core-tests-{}", std::process::id()));
         let home = root.join("home");
         std::fs::create_dir_all(home.join(".config").join("git")).expect("create the test home");
+        // The global file is read by every test's Git and engine at once, so nothing writes it after this point (on
+        // Windows a reader meets "Permission denied" while `git config --global` replaces it): what a test needs there
+        // is here, such as the address rewrite of `MIRROR`.
+        let mirror_base = format!("{}/", root.to_string_lossy().replace('\\', "/"));
         std::fs::write(
             home.join(".gitconfig"),
-            "[user]\n\tname = Core Tests\n\temail = core-tests@example.invalid\n[init]\n\tdefaultBranch = main\n\
-             [advice]\n\tdetachedHead = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
+            format!(
+                "[user]\n\tname = Core Tests\n\temail = core-tests@example.invalid\n[init]\n\tdefaultBranch = main\n\
+                 [advice]\n\tdetachedHead = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n\
+                 [url \"{mirror_base}\"]\n\tinsteadOf = {MIRROR}\n"
+            ),
         )
         .expect("write the test .gitconfig");
         // SAFETY: runs once, before any test of this binary reads the environment or starts Git (see above).

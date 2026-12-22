@@ -199,6 +199,9 @@ fn an_unchanged_file_keeps_its_size() {
 fn make_racy_assume_unchanged(dir: &Path) {
     write(dir, "f", "bbbb");
     git_ok(dir, &["add", "f"]);
+    // the second write changes the file's change time, which no test can put back: once a second has passed in between,
+    // Git would see the entry as changed by its stat data and leave it alone
+    git_ok(dir, &["config", "core.trustctime", "false"]);
     git_ok(dir, &["update-index", "--assume-unchanged", "f"]);
     let second = index_mtime_second(dir, "f");
     write(dir, "f", "cccc");

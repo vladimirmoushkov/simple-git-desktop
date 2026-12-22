@@ -529,7 +529,7 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         refuse_second_rewrite(&self.config, &link.connect_url, false)?;
-        link.use_remote_proxy(self.config.get_string(&format!("remote.{name}.proxy")).ok());
+        link.choose_proxy(&self.config, &name)?;
         let anonymous_merges = self.repo.find_remote(&name).is_err() && !merges_of.is_empty();
         let mut specs: Vec<Spec> = specs.iter().filter_map(|text| Spec::parse(text)).collect();
         if specs.is_empty() {
@@ -776,9 +776,7 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         refuse_second_rewrite(&self.config, &link.connect_url, false)?;
-        if saved {
-            link.use_remote_proxy(self.config.get_string(&format!("remote.{name}.proxy")).ok());
-        }
+        link.choose_proxy(&self.config, name)?;
         self.cancel.check()?;
         let mut anonymous = self
             .repo
@@ -886,7 +884,8 @@ impl<'a> Engine<'a> {
         callbacks.sideband_progress(|data| self.on_sideband(data));
         let mut options = FetchOptions::new();
         options.remote_callbacks(callbacks);
-        options.proxy_options(link.proxy());
+        options.proxy_options(link.proxy()?);
+        options.follow_redirects(link.redirects());
         options.download_tags(tags);
         options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
         remote.download(specs, Some(&mut options)).map_err(|error| link.map_error(error))
@@ -945,7 +944,7 @@ impl<'a> Engine<'a> {
         crate::network_policy::check_transfer_settings(&self.config, true, false)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         refuse_second_rewrite(&self.config, &link.connect_url, true)?;
-        link.use_remote_proxy(self.config.get_string(&format!("remote.{remote_name}.proxy")).ok());
+        link.choose_proxy(&self.config, remote_name)?;
         if let Some(path) = local_path(&url) {
             let absolute = if path.is_absolute() {
                 path
@@ -1056,7 +1055,8 @@ impl<'a> Engine<'a> {
             });
             let mut options = PushOptions::new();
             options.remote_callbacks(callbacks);
-            options.proxy_options(link.proxy());
+            options.proxy_options(link.proxy()?);
+            options.follow_redirects(link.redirects());
             options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
             let sent = anonymous.push(&[refspec], Some(&mut options));
             if let Err(error) = sent {
@@ -1388,6 +1388,14 @@ impl Git {
             let repository = Repository::open(crate::native_write::resolved_folder(path))
                 .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             if repository.head().is_ok() {
+                // the engine's own writer, where it is asked for; `None`: the tree has names only libgit2 can write
+                if crate::network_clone_files::own_writer()
+                    && let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)?
+                {
+                    let mut notes = std::mem::take(&mut clone_notes);
+                    notes.extend(lines);
+                    return Ok((location, notes));
+                }
                 let mut options = CheckoutBuilder::new();
                 options.safe().recreate_missing(true);
                 options.progress(|_, current, total| {
@@ -1640,8 +1648,9 @@ impl Git {
         let connect = instead_of(&global, &address);
         crate::network_policy::check_protocol_allowed_as(self, &global, &connect, from_user)?;
         crate::network_policy::check_transfer_settings(&global, false, true)?;
-        let link = Link::new(self, &global, &connect, profile, cancel)?;
+        let mut link = Link::new(self, &global, &connect, profile, cancel)?;
         refuse_second_rewrite(&global, &link.connect_url, false)?;
+        link.choose_proxy(&global, "origin")?;
         let report = |progress_value: Progress| {
             if let Some(report) = progress {
                 report(progress_value);
@@ -1675,7 +1684,8 @@ impl Git {
         });
         let mut fetch = FetchOptions::new();
         fetch.remote_callbacks(callbacks);
-        fetch.proxy_options(link.proxy());
+        fetch.proxy_options(link.proxy()?);
+        fetch.follow_redirects(link.redirects());
         fetch.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
         // the tags that point into the history that arrives, as `git clone` follows them
         fetch.download_tags(AutotagOption::Auto);

@@ -123,7 +123,9 @@ pub use network_auth::{
     SystemCredentialStore, normalize_origin, origin_of,
 };
 #[doc(hidden)]
-pub use network_clone_files::{set_clone_rewrite_panic_for_tests, set_clone_worker_panic_for_tests};
+pub use network_clone_files::{
+    set_clone_own_writer_for_tests, set_clone_rewrite_panic_for_tests, set_clone_worker_panic_for_tests,
+};
 pub use network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,
     TimedOut, UnknownHostKey, UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase,

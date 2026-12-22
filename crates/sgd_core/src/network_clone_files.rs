@@ -1,4 +1,12 @@
-//! What the first checkout of a clone did to files whose attributes say they need more than libgit2 does.
+//! The first checkout of a clone, by one of two routes ([`own_writer`] says which).
+//!
+//! **The engine's own writer** ([`first_checkout`]): the names of the whole tree are checked before the first file is
+//! written (`worktree_guard::prove_first_checkout`), every file is written once, with the bytes Git gives it
+//! (`worktree_writer`), and the index is written once, at the end. A file that cannot be written is an error that names it,
+//! and there is no index then, as after a `git clone` whose checkout failed.
+//!
+//! **libgit2's checkout and a second pass over its files** ([`after_checkout`]), described in the rest of this text. It
+//! also stays the route of a tree with names the writer cannot take (see [`tree_changes`]).
 //!
 //! libgit2 writes the files of a clone. It reads `.gitattributes` itself and misreads quoted patterns and `!` lines, and
 //! it knows no `filter` (Git LFS, a person's own) and no `working-tree-encoding`. After the checkout this reads the
@@ -12,10 +20,16 @@
 //!
 //! Nothing here fails the clone. What cannot be read or written becomes a line of the notice.
 
-use crate::Git;
 use crate::native_patch::attributes::{Attributes, Git2Index, IndexFallback, ReadOrder, Sources};
 use crate::native_patch::convert::{Converter, Plan};
-use git2::{IndexEntry, IndexTime, Repository};
+use crate::native_write::checkout_guards::Change;
+use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::lock_owner::SwitchOwner;
+use crate::native_write::{self, path_rules, worktree_guard, worktree_writer};
+use crate::process::git_error;
+use crate::{Git, Progress};
+use anyhow::Result;
+use git2::{IndexEntry, Repository};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -28,6 +42,159 @@ struct Left {
     path: String,
     attribute: &'static str,
     value: String,
+}
+
+/// What a clone's checkout is called in a refusal, and in a notice about a file that was in the way.
+const OP: &str = "clone";
+const DURING: &str = "the repository was being cloned";
+
+/// How many files an error names.
+const NAMED_IN_ERROR: usize = 20;
+
+thread_local! {
+    static ROUTE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: the clones this thread makes use the engine's own writer (`Some(true)`), libgit2's checkout (`Some(false)`), or
+/// what the environment says (`None`).
+#[doc(hidden)]
+pub fn set_clone_own_writer_for_tests(on: Option<bool>) {
+    ROUTE.with(|route| route.set(on));
+}
+
+/// Whether a clone's files are written by the engine's own writer. `SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=writer` turns it
+/// on (read once); without it, or with anything else, libgit2 writes them.
+pub(crate) fn own_writer() -> bool {
+    if let Some(on) = ROUTE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static FROM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| std::env::var_os("SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT").is_some_and(|v| v == "writer"))
+}
+
+/// Every file, link and submodule of HEAD's tree as an addition, in the order of Git's index. `None` when a name is one the
+/// writer cannot take: it is not UTF-8 text, or (not on Windows, where `\` separates folders) it has a `\` in a way that the
+/// rules for Windows' names refuse, though Git writes it here (`\x`, `a\\b`).
+fn tree_changes(repo: &Repository) -> Result<Option<Vec<Change>>> {
+    let failed = |error: git2::Error| match native_write::duplicate_entries(&error) {
+        Some(refusal) => git_error(refusal, 1),
+        None => git_error(format!("error: {}", error.message()), 1),
+    };
+    let root = repo.head().and_then(|head| head.peel_to_tree()).map_err(failed)?;
+    let mut changes = Vec::new();
+    let mut folders = vec![(String::new(), root)];
+    while let Some((folder, tree)) = folders.pop() {
+        for entry in tree.iter() {
+            let Ok(name) = std::str::from_utf8(entry.name_bytes()) else { return Ok(None) };
+            let path = format!("{folder}{name}");
+            if entry.filemode() == i32::from(git2::FileMode::Tree) {
+                folders.push((format!("{path}/"), repo.find_tree(entry.id()).map_err(failed)?));
+                continue;
+            }
+            if !cfg!(windows) && path.contains('\\') && path_rules::alias_problem(&path).is_some() {
+                return Ok(None);
+            }
+            changes.push(Change { path, old: None, new: Some((entry.id(), entry.filemode() as u32)) });
+        }
+    }
+    changes.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    Ok(Some(changes))
+}
+
+/// Writes the files of HEAD and the index of `repo`, a clone whose folder holds nothing but `.git`, with the engine's own
+/// writer. The notice lines, or `None` with nothing done when the tree has names it cannot take (see [`tree_changes`]).
+pub(crate) fn first_checkout(
+    git: &Git,
+    repo: &Repository,
+    progress: Option<&dyn Fn(Progress)>,
+) -> Result<Option<Vec<String>>> {
+    let Some(changes) = tree_changes(repo)? else { return Ok(None) };
+    // a panic of a worker is an error of this clone; what was held (the lock, its owner file) goes on the way up
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_files(git, repo, &changes, progress)));
+    result
+        .unwrap_or_else(|_| {
+            Err(git_error("error: a part of the checkout stopped unexpectedly; no index was written", 1))
+        })
+        .map(Some)
+}
+
+fn write_files(
+    git: &Git,
+    repo: &Repository,
+    changes: &[Change],
+    progress: Option<&dyn Fn(Progress)>,
+) -> Result<Vec<String>> {
+    // before any handle reads configuration (the workers open their own)
+    git.activate_search_paths().map_err(|decline| git_error(format!("error: {decline}"), 1))?;
+    let workdir = repo.workdir().ok_or_else(|| git_error("fatal: the repository has no working folder", 128))?;
+    // The index is locked for the whole checkout, as Git locks it. The owner file says whose lock it is, so that the lock
+    // of a clone that was killed is recognised and removed by the next write.
+    let mut owner = SwitchOwner::claim(repo.path(), OP)?;
+    let mut txn = IndexTxn::begin(workdir, OP)?;
+    owner.locked_index(txn.lock_path())?;
+    let proof = worktree_guard::prove_first_checkout(git, &txn.repo, &txn.index, changes, DURING)?;
+    let report = |completed: usize, total: usize| {
+        if let Some(report) = progress {
+            report(Progress {
+                phase: "Updating files".to_string(),
+                percent: (total > 0).then(|| (completed * 100 / total) as i32),
+                completed: Some(completed as i64),
+                total: Some(total as i64),
+                can_cancel: false,
+                is_remote: false,
+                detail: None,
+            });
+        }
+    };
+    let applied = worktree_writer::apply_with_progress(proof.token, &mut txn.index, Some(&report))
+        .map_err(|stopped| git_error(format!("error: {}; no index was written", stopped.cause), 1))?;
+    if !applied.failed.is_empty() {
+        let mut text = format!("error: {} could not be written:\n", count_of_files(applied.failed.len()));
+        for line in applied.failed.iter().take(NAMED_IN_ERROR) {
+            text.push_str(&format!("\t{line}\n"));
+        }
+        if applied.failed.len() > NAMED_IN_ERROR {
+            text.push_str(&format!("\tand {} more\n", applied.failed.len() - NAMED_IN_ERROR));
+        }
+        text.push_str("The other files were written; no index was.");
+        return Err(git_error(text, 1));
+    }
+    let saved = |error: git2::Error| {
+        git_error(format!("error: the files were written, but not the index ({})", error.message()), 1)
+    };
+    txn.add_trusted(&applied.entries).map_err(saved)?;
+    txn.mark_fresh(applied.written);
+    txn.commit().map_err(saved)?;
+    drop(owner);
+
+    let mut lines = Vec::new();
+    if !applied.clashed.is_empty() {
+        let paths: Vec<String> = changes.iter().map(|change| change.path.clone()).collect();
+        lines.push(collision_notice(&paths, &mut Disk::new(workdir)).unwrap_or_else(|| {
+            format!(
+                "{} not written, because this file system cannot hold them beside others whose names are the same to \
+                 it{}.",
+                if applied.clashed.len() == 1 {
+                    "1 file was".to_string()
+                } else {
+                    format!("{} files were", applied.clashed.len())
+                },
+                names(applied.clashed.iter().map(String::as_str))
+            )
+        }));
+    }
+    let left: Vec<Left> =
+        proof.stored.into_iter().map(|(path, attribute, value)| Left { path, attribute, value }).collect();
+    lines.extend(left_notice(&left));
+    lines.extend(applied.notices);
+    if !proof.undecided.is_empty() {
+        lines.push(format!(
+            "The attributes of {} could not be read{}: those files were written as they are stored.",
+            count_of_files(proof.undecided.len()),
+            names(proof.undecided.iter().map(String::as_str))
+        ));
+    }
+    Ok(lines)
 }
 
 /// The notice lines for the checkout of `repo` (empty when nothing needs saying). Files that need Git's own conversions
@@ -244,7 +411,9 @@ fn run_jobs(first: &Repository, jobs: &[&Job], converter: &Converter, git_dir: &
                 })
             })
             .collect();
-        if WORKER_PANIC.load(std::sync::atomic::Ordering::SeqCst) || REWRITE_PANIC.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        if WORKER_PANIC.load(std::sync::atomic::Ordering::SeqCst)
+            || REWRITE_PANIC.load(std::sync::atomic::Ordering::SeqCst) != 0
+        {
             // tests: the helpers take their blocks (and die with them) before the calling thread takes any
             for worker in workers {
                 let _ = worker.join();
@@ -269,6 +438,13 @@ fn run_jobs(first: &Repository, jobs: &[&Job], converter: &Converter, git_dir: &
 
 /// Tests: makes every helper thread of the attribute pass panic once it has taken its first block of files.
 static WORKER_PANIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The same for a worker of the writer (they have no name, as the helpers of the pass).
+pub(crate) fn inject_writer_panic() {
+    if WORKER_PANIC.load(std::sync::atomic::Ordering::Relaxed) && std::thread::current().name().is_none() {
+        panic!("a worker of the clone's writer panicked (test)");
+    }
+}
 
 #[doc(hidden)]
 pub fn set_clone_worker_panic_for_tests(on: bool) {
@@ -547,17 +723,12 @@ fn collision_notice(entries: &[String], disk: &mut Disk) -> Option<String> {
 fn refresh_stat(index: &mut git2::Index, path: &str, file: &Path) -> bool {
     let Some(entry) = index.get_path(Path::new(path), 0) else { return false };
     let Ok(metadata) = std::fs::metadata(file) else { return false };
-    let time = |value: std::io::Result<std::time::SystemTime>| {
-        value
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(IndexTime::new(0, 0), |since| IndexTime::new(since.as_secs() as i32, since.subsec_nanos()))
-    };
     let updated = IndexEntry {
-        ctime: time(metadata.created()),
-        mtime: time(metadata.modified()),
-        file_size: metadata.len() as u32,
-        ..entry
+        mode: entry.mode,
+        flags: entry.flags,
+        flags_extended: entry.flags_extended,
+        path: entry.path,
+        ..crate::native_write::index_txn::stat_entry(&metadata, entry.id)
     };
     index.add(&updated).is_ok()
 }

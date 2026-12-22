@@ -4,6 +4,7 @@
 use super::support::*;
 use sgd_core::native_write::{remove_untracked, set_failpoint};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 

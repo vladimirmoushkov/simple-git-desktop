@@ -3,7 +3,7 @@
 //! there. The third recheck (new finding 1) reproduced it for clone, fetch, push and Test connection, over http and
 //! https. The operations run in a child process of this test binary, so that a crash fails the test instead of ending
 //! the binary. Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;

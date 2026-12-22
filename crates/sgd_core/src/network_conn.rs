@@ -870,26 +870,35 @@ impl<'a> Link<'a> {
         callbacks
     }
 
-    /// `remote.<name>.proxy` of the remote this link goes to (None when unset).
-    pub(crate) fn use_remote_proxy(&mut self, value: Option<String>) {
-        self.settings.remote_proxy = value;
+    /// Finds the proxy for this connection, which belongs to the remote `remote`. Fails, naming the setting, when one is
+    /// set and cannot be used.
+    pub(crate) fn choose_proxy(&mut self, config: &Config, remote: &str) -> Result<()> {
+        self.settings.proxy =
+            Some(crate::network_policy::proxy::proxy_for(self.git, config, &self.connect_url, remote)?);
+        Ok(())
     }
 
-    pub(crate) fn proxy(&self) -> ProxyOptions<'_> {
+    /// The proxy for libgit2: the one that was chosen, or none. libgit2 never looks for one by itself, and a connection for
+    /// which none was chosen is not made.
+    pub(crate) fn proxy(&self) -> Result<ProxyOptions<'_>> {
+        use crate::network_policy::proxy::ProxyChoice;
         let mut options = ProxyOptions::new();
-        let raw = self.settings.remote_proxy.as_deref();
-        match (crate::network_policy::proxy_choice(raw), raw) {
-            (crate::network_policy::ProxyChoice::Auto, _) => {
-                options.auto();
+        match &self.settings.proxy {
+            Some(ProxyChoice::Direct | ProxyChoice::DirectWithoutRedirect(_)) => {}
+            Some(ProxyChoice::Url(address)) => {
+                options.url(address).map_err(|error| self.map_error(error))?;
             }
-            (crate::network_policy::ProxyChoice::Url(_), Some(raw)) => {
-                // git2 0.22 refuses a NUL byte, which a configuration value cannot hold. (F-phase: make a refusal
-                // stop the connection instead of going direct.)
-                let _ = options.url(raw.trim());
-            }
-            _ => {}
+            None => anyhow::bail!("the proxy of the connection to {} was not looked up", self.display_url),
         }
-        options
+        Ok(options)
+    }
+
+    /// Whether the first answer may send the connection to another address (of the same server).
+    pub(crate) fn redirects(&self) -> git2::RemoteRedirect {
+        match self.settings.proxy {
+            Some(crate::network_policy::proxy::ProxyChoice::DirectWithoutRedirect(_)) => git2::RemoteRedirect::None,
+            _ => git2::RemoteRedirect::Initial,
+        }
     }
 
     pub(crate) fn headers(&self) -> Vec<&str> {
@@ -915,6 +924,19 @@ impl<'a> Link<'a> {
             return TimedOut { host: self.host.clone(), port: self.port }.into();
         }
         if let Some(redirect) = redirect_refused_in(&message) {
+            if let Some(crate::network_policy::proxy::ProxyChoice::DirectWithoutRedirect(setting)) =
+                &self.settings.proxy
+            {
+                return refused(
+                    setting.clone(),
+                    format!(
+                        "{} redirected the request to {}. The proxy set by {setting} is for https addresses, and a \
+                         redirect would pass it by, so nothing was sent there. If you trust {}, change the remote's \
+                         address to it.",
+                        redirect.from, redirect.to, redirect.to
+                    ),
+                );
+            }
             return redirect.into();
         }
         if let Some(part) = control_characters_in(&message) {
@@ -977,10 +999,31 @@ impl<'a> Link<'a> {
             }
             .into();
         }
-        if error.code() == git2::ErrorCode::Certificate
-            && let Some((host, der)) = self.state.pending_certificate.borrow().clone()
-        {
+        // libgit2's OpenSSL and SecureTransport clients lose the code when the callback leaves the verdict to the system:
+        // only their words are left
+        let certificate_refused = error.code() == git2::ErrorCode::Certificate
+            || (error.class() == git2::ErrorClass::Ssl
+                && [
+                    "the ssl certificate is invalid",
+                    "hostname does not match certificate",
+                    "untrusted connection error",
+                ]
+                .iter()
+                .any(|words| lower.contains(words)));
+        if certificate_refused && let Some((host, der)) = self.state.pending_certificate.borrow().clone() {
             return Git::untrusted_certificate_error(&host, self.port, &der);
+        }
+        // The proxy's own question (407). Its sign-in stands in the proxy's address; the server's is not asked for, and is
+        // never sent to the proxy.
+        if lower.contains("proxy authentication required") {
+            return git_error(
+                format!(
+                    "fatal: unable to access '{}': the proxy asks for a sign-in, or did not accept the one in its address \
+                     (HTTP 407). Set the user name and password in the address of the proxy.",
+                    self.display_url
+                ),
+                128,
+            );
         }
         if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
             if !self.is_ssh() {
@@ -1307,6 +1350,28 @@ mod tests {
             link.map_error(git2::Error::new(git2::ErrorCode::Auth, git2::ErrorClass::Http, "authentication required"));
         assert!(crate::needs_sign_in(&refused).is_some());
         assert_eq!(git.save_session_sign_in(url, "ann", true).unwrap(), crate::SaveOutcome::NotAccepted);
+    }
+
+    /// The words of libgit2's OpenSSL client, which gives no code when the callback leaves the verdict to the system.
+    #[test]
+    fn a_certificate_refused_without_a_code_and_a_proxys_question_are_told_apart_from_other_failures() {
+        let url = "https://example.test/r.git";
+        let git = Git::native(Vec::new());
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        *link.state.pending_certificate.borrow_mut() = Some(("example.test".to_string(), vec![1, 2, 3]));
+        let ssl =
+            |words: &str| link.map_error(git2::Error::new(git2::ErrorCode::GenericError, git2::ErrorClass::Ssl, words));
+        assert!(crate::untrusted_certificate(&ssl("the SSL certificate is invalid")).is_some());
+        assert!(crate::untrusted_certificate(&ssl("hostname does not match certificate")).is_some());
+        assert!(crate::untrusted_certificate(&ssl("SSL error: unknown error")).is_none());
+        let proxy = link.map_error(git2::Error::new(
+            git2::ErrorCode::Auth,
+            git2::ErrorClass::Http,
+            "proxy authentication required but no callback set",
+        ));
+        assert!(crate::needs_sign_in(&proxy).is_none() && format!("{proxy:#}").contains("407"), "{proxy:#}");
     }
 
     fn typed_sign_in(link: &Link<'_>) -> NeedsSignIn {

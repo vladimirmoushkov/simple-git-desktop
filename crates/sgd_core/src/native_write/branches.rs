@@ -1183,6 +1183,16 @@ pub fn switch_branch_with_progress(
             });
         }
     };
+    // The racily clean entries are compared with their files now, while the files and the attributes are still those of the
+    // branch being left: Git refreshes the index before a switch and takes an entry found clean there as up to date from
+    // then on, also when the new branch's attributes no longer explain the file's line ends. (The write stats the
+    // entries of the files it makes itself.)
+    if let Err(error) = super::staging::smudge_racy_entries(&mut txn, git, OP) {
+        take_back();
+        let cause =
+            format!("fatal: the index could not be compared with the files ({}); nothing was changed", error.message());
+        return Err(stop(&mut hooks, git_error(cause, 128)));
+    }
     let applied = match worktree_writer::apply_with_progress(
         token,
         &mut txn.index,
@@ -1199,12 +1209,9 @@ pub fn switch_branch_with_progress(
             return Err(stop(&mut hooks, error));
         }
     };
+    // Not compared again: the comparison above ends the transaction's own (by raw bytes) also for what the write made. Where
+    // the settings could not be read it did not run, and this mark keeps the write's files out of the raw one.
     txn.mark_fresh(applied.written.iter().cloned());
-    // the entries the write did not stat: a racy file is compared as `git add` reads it (a converted one keeps its size)
-    if let Err(error) = super::staging::smudge_racy_entries(&mut txn, git, OP) {
-        take_back();
-        return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
-    }
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {

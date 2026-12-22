@@ -39,7 +39,7 @@
 
 use super::guards::IndexView;
 use super::hooks::{HookSet, Strength};
-use super::index_txn::IndexTxn;
+use super::index_txn::{IndexTxn, stat_entry};
 use super::leading_link::leading_link;
 use super::resolved_folder;
 use crate::IgnoreAnswer;
@@ -750,21 +750,13 @@ fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str, inner: &Reposit
             128,
         )
     })?;
-    let mut entry = zero_entry(path, MODE_GITLINK, head.id());
     // Git records the folder's own stat data for a pointer (it changes nothing about what is staged).
-    if let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) {
-        entry.file_size = meta.len() as u32;
-        if let Ok(modified) =
-            meta.modified().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
-        {
-            entry.mtime = IndexTime::new(modified.as_secs() as i32, modified.subsec_nanos());
+    let entry = match std::fs::symlink_metadata(workdir.join(path)) {
+        Ok(meta) => {
+            IndexEntry { mode: MODE_GITLINK, path: path.as_bytes().to_vec(), ..stat_entry(&meta, head.id()) }
         }
-        if let Ok(created) =
-            meta.created().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
-        {
-            entry.ctime = IndexTime::new(created.as_secs() as i32, created.subsec_nanos());
-        }
-    }
+        Err(_) => zero_entry(path, MODE_GITLINK, head.id()),
+    };
     txn.index.add(&entry).map_err(|e| super::fatal(&e))
 }
 

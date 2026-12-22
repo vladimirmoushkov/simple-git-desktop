@@ -261,6 +261,23 @@ fn an_embedded_repository_becomes_a_pointer() {
     assert!(matches!(outcome, Outcome::Git { code: 128, .. }), "{outcome:?}");
 }
 
+/// Git records the folder's own stat data in a pointer's entry, the change time among them (`st_ctime`, not the time of
+/// birth). Both stage the same folder of the same repository, so every field must be the same.
+#[test]
+fn the_entry_of_a_pointer_holds_the_stat_data_git_records() {
+    let rig = Rig::based("sc_pointer_stat");
+    rig.both(|d| nested_repository(d, "inner", true));
+    done(rig.stage("an embedded repository", &["inner"]));
+    let dir = &rig.pair.native;
+    let entry = || git_ok(dir, &["ls-files", "--stage", "--debug", "--", "inner"]);
+    let ours = entry();
+    assert_eq!(git_ok(dir, &["diff-files"]), "", "after our staging");
+    git_ok(dir, &["rm", "-q", "-f", "--cached", "inner"]);
+    git_ok(dir, &["add", "inner"]);
+    assert_eq!(ours, entry(), "the entry: ours, then Git's");
+    assert_eq!(git_ok(dir, &["diff-files"]), "", "after Git's staging");
+}
+
 #[test]
 fn a_submodule_pointer_moves_and_is_unstaged() {
     let rig = Rig::based("sc_pointer");

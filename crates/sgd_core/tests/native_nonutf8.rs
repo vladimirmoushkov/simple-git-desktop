@@ -3,7 +3,7 @@
 //! app. `third_party/git2` no longer panics. The fixture server is Git's own `http-backend` with same-length byte
 //! substitutions in every response (`http_backend_server.py --rewrite-hex`), so every length field stays right.
 //! Same rules as `native_g2.rs`: gated by `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, every engine call under `no_launch`.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "native_transport/harness.rs"]
 mod harness;
@@ -163,7 +163,7 @@ fn a_push_refusal_that_is_not_utf8_is_always_shown() {
     let bare = server.bare("r3-push");
     let seed = scratch.work("seed");
     run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
-    std::fs::write(bare.join("hooks").join("pre-receive"), "#!/bin/sh\nexit 1\n").unwrap();
+    harness::write_hook(&bare, "pre-receive", "#!/bin/sh\nexit 1\n");
     let git = engine();
     let target = scratch.path("clone");
     let url = format!("http://127.0.0.1:{}/r3-push.git", server.port);

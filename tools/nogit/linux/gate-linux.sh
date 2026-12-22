@@ -128,7 +128,9 @@ run_lane() {
   count_log "$run/strace.log" | grep '^git-exec' > "$run/git-execs.txt"
   last_others=$(count_others "$run/strace.log")
   last_execs=$(field "$counts" execs); last_git=$(field "$counts" git); last_gitfailed=$(field "$counts" gitfailed)
-  last_tripwire=$(grep -c . "$run/tripwire.log" 2>/dev/null || echo 0)
+  # (grep -c prints 0 and exits 1 on an empty log: adding an "|| echo 0" would give two numbers)
+  last_tripwire=$(grep -c . "$run/tripwire.log" 2>/dev/null)
+  last_tripwire=${last_tripwire:-0}
 }
 
 if [ "$mode" = controls ]; then
@@ -140,8 +142,9 @@ if [ "$mode" = controls ]; then
   check B1 "sh runs git (tripwire on PATH): grandchild" "$([ "$last_git" -ge 1 ] && [ "$last_tripwire" -eq 1 ] && echo 1 || echo 0)" "git execs=$last_git tripwire lines=$last_tripwire"
   run_lane tripwire "$out/B2" sh -c 'sh -c "git --version"'
   check B2 "sh -> sh -> git: two levels" "$([ "$last_git" -ge 1 ] && [ "$last_tripwire" -eq 1 ] && echo 1 || echo 0)" "git execs=$last_git tripwire lines=$last_tripwire"
-  run_lane real "$out/C1" sh -c 'PATH=/nonexistent-folder; git status'
-  check C1 "failed launch (no git on PATH): strace still sees the attempt" "$([ "$last_git" -ge 1 ] && [ "$last_gitfailed" -ge 1 ] && [ "$last_tripwire" -eq 0 ] && echo 1 || echo 0)" "git execs=$last_git failed=$last_gitfailed tripwire lines=$last_tripwire (the tripwire cannot see it)"
+  # (by path: a shell that searches PATH may look with stat first and then try no exec at all, as dash does)
+  run_lane real "$out/C1" sh -c '/nonexistent-folder/git status'
+  check C1 "failed launch (a git that does not exist): strace still sees the attempt" "$([ "$last_git" -ge 1 ] && [ "$last_gitfailed" -ge 1 ] && [ "$last_tripwire" -eq 0 ] && echo 1 || echo 0)" "git execs=$last_git failed=$last_gitfailed tripwire lines=$last_tripwire (the tripwire cannot see it)"
   run_lane tripwire "$out/D1" sh -c 'true'
   check D1 "negative control: starts nothing" "$([ "$last_git" -eq 0 ] && [ "$last_tripwire" -eq 0 ] && echo 1 || echo 0)" "git execs=$last_git tripwire lines=$last_tripwire"
   run_lane tripwire "$out/E1" sh -c '/bin/echo hello'

@@ -406,31 +406,81 @@ fn eol_attributes_of_the_target_branch_are_applied() {
     }
 }
 
-/// The attributes of the branch being left matter too (a file written back after the switch).
+/// The attributes of the branch being left matter too (a file written back after the switch). The working files carry
+/// CRLF that the target branch's attributes no longer explain, so `git status` calls them clean only while their stat
+/// data is trusted. Git's switch refreshes the index first, with the attributes of the branch being left: an entry as new
+/// as the index it read ("racily clean", in whole seconds) is read there, found clean, and written as it is. So the files
+/// stay clean on both sides of that second, and the switch must not compare them again by the new branch's attributes.
+/// The time of the index is set for each case: the clock would pick one of the two.
 #[test]
 fn eol_attributes_of_the_branch_being_left_are_handled() {
-    let sb = Sandbox::new("co_eol_leave");
+    for racy in [true, false] {
+        let sb = Sandbox::new("co_eol_leave");
+        let pair = Pair::new(&sb);
+        // the app's own switch beside the prototype of this file
+        let product = Pair { git: pair.git.clone(), native: recipe(&sb, "product-side") };
+        for d in [&pair.git, &pair.native, &product.native] {
+            git_ok(d, &["config", "core.autocrlf", "false"]);
+            attr_setup("main", "*.txt text eol=crlf\n")(d);
+            // on main with the attribute: refresh the working files to CRLF
+            git_ok(d, &["rm", "-q", "--cached", "-r", "."]);
+            git_ok(d, &["reset", "-q", "--hard"]);
+            let written = std::fs::metadata(d.join("a.txt")).unwrap().modified().unwrap();
+            let second = std::time::Duration::from_secs(1);
+            let read_at = if racy { written - second } else { written + 5 * second };
+            let index = std::fs::File::options().write(true).open(git_dir(d).join("index")).unwrap();
+            index.set_modified(read_at).unwrap();
+        }
+        assert!(read(&pair.git, "a.txt").windows(2).any(|w| w == b"\r\n"), "fixture: Git should have written CRLF");
+        assert_eq!(read(&pair.git, "a.txt"), read(&pair.native, "a.txt"));
+        // The index the switch writes must be newer than the files, or the status after it reads them whatever the
+        // entries say.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let (git, native) = switch_pair(&pair, "other");
+        assert!(git.ok(), "{}", git.text());
+        native.expect("native switch away from a branch with eol attributes");
+        let engine = common::native([]);
+        let location = engine.open(&product.native).unwrap();
+        sgd_core::native_write::switch_branch(&engine, &location, "other", &sgd_core::Cancel::new()).unwrap();
+        assert_eq!(status(&pair.git), "", "Git's own switch leaves the files clean (racy: {racy})");
+        let when = if racy { "files as new as the index" } else { "files older than the index" };
+        assert_same_result(&format!("the app's switch away from eol=crlf, {when}"), &product);
+        // (the prototype has no refresh before its checkout: where the entries are racy it is only recorded)
+        if racy {
+            evidence("checkout", format!("prototype switch, {when}: status {:?}", status(&pair.native)));
+        } else {
+            assert_same_result(&format!("switch away from eol=crlf, {when}"), &pair);
+        }
+    }
+}
+
+/// The files a switch writes with CRLF hold other bytes than their blobs, and they are newer than the index the switch
+/// read, so a comparison by raw bytes when the index is written would take each of them for changed (size 0, and
+/// `git diff-files` lists it). Git marks what it checks out as up to date.
+#[test]
+fn the_files_a_switch_writes_with_crlf_keep_their_size_in_the_index() {
+    let sb = Sandbox::new("co_eol_written");
     let pair = Pair::new(&sb);
     pair.both(|d| {
         git_ok(d, &["config", "core.autocrlf", "false"]);
-        attr_setup("main", "*.txt text eol=crlf\n")(d);
-        // on main with the attribute: refresh the working files to CRLF
-        git_ok(d, &["rm", "-q", "--cached", "-r", "."]);
-        git_ok(d, &["reset", "-q", "--hard"]);
+        attr_setup("other", "*.txt text eol=crlf\n")(d);
+        // the entries that stay are racy too
+        let index = std::fs::File::options().write(true).open(git_dir(d).join("index")).unwrap();
+        index.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5)).unwrap();
     });
-    assert!(read(&pair.git, "a.txt").windows(2).any(|w| w == b"\r\n"), "fixture: Git should have written CRLF");
-    assert_eq!(read(&pair.git, "a.txt"), read(&pair.native, "a.txt"));
-    // The working files carry CRLF that the target branch's attributes no longer explain, so `git status` only calls
-    // them clean while their stat data is trusted. Git (like libgit2) distrusts an entry whose mtime is in the same
-    // second as the index file ("racily clean") and rehashes it. The two sides of the pair are set up at different
-    // moments, so without a pause the native side lands in that window and Git's does not: the observed " M" came
-    // from exactly that (entry mtime and index mtime in the same second, entry stat identical to the file's stat),
-    // not from the index copy. Wait out the window so that both sides take the same path.
-    std::thread::sleep(std::time::Duration::from_millis(2100));
-    let (git, native) = switch_pair(&pair, "other");
+    let git = git_try(&pair.git, &["switch", "-q", "other"]);
     assert!(git.ok(), "{}", git.text());
-    native.expect("native switch away from a branch with eol attributes");
-    assert_same_result("switch away from eol=crlf", &pair);
+    let engine = common::native([]);
+    let location = engine.open(&pair.native).unwrap();
+    sgd_core::native_write::switch_branch(&engine, &location, "other", &sgd_core::Cancel::new()).unwrap();
+    assert!(read(&pair.native, "x.txt").ends_with(b"\r\n"), "fixture: the switch writes CRLF");
+    assert_same_result("the app's switch to eol=crlf", &pair);
+    let sizes = |d: &Path| -> Vec<(String, u32)> {
+        let index = Repository::open(d).unwrap().index().unwrap();
+        index.iter().map(|entry| (String::from_utf8_lossy(&entry.path).into_owned(), entry.file_size)).collect()
+    };
+    assert_eq!(sizes(&pair.git), sizes(&pair.native), "the sizes in the index");
+    assert_eq!(git_ok(&pair.native, &["diff-files", "--name-only"]), "", "nothing was changed");
 }
 
 /// A clean/smudge filter driver: libgit2 cannot run it. The working file differs from Git's, so the app has to refuse

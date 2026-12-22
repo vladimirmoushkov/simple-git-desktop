@@ -34,6 +34,7 @@
 - The conflict markers of an empty file keep their labels (`<<<<<<< HEAD`) with the built-in engine.
 - Merge, cherry-pick and stash apply with the built-in engine are refused by name, with nothing changed, when a file has to be merged by a merge driver of your own (`merge.<name>.driver`, named by `merge.default` or an uncommitted `.gitattributes`). They merged the file as text without saying so. A `merge.default` without a value no longer ends the app.
 - Merge, cherry-pick and stash apply with the built-in engine: when one side moved many files at once and the other side changed one of them, the merge is refused by name. A conflict was laid out at the file's old name, where Git uses the new one.
+- With the built-in engine, the commit selected after you commit in a linked worktree is the one you made: the app looked at the HEAD of the main folder.
 - A merge with the built-in engine that has to leave a file as it is (a file it may not delete, for example) names it in the notice, as a switch and a pull do.
 - Merge and stash apply with the built-in engine: files with converted line ends (CRLF) no longer show as modified after a merge or a stash that takes their line-end rule away.
 - A diff in a repository with a sparse index (`git sparse-checkout init --sparse-index`) is shown instead of stopping with "cannot be read yet".

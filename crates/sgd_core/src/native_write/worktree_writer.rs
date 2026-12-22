@@ -60,7 +60,7 @@ pub(super) struct Seen {
 
 /// Whether what `meta` describes is a link, a junction or any other reparse point. The metadata says it by itself (its
 /// attributes carry the reparse bit), so no second look at the path is made.
-pub(super) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
+pub(crate) fn is_link(meta: &std::fs::Metadata, _path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

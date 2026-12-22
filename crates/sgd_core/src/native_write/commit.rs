@@ -473,7 +473,10 @@ fn merge_heads(repo: &Repository) -> Result<Vec<Oid>> {
             {
                 return Ok(id);
             }
-            if repo.revparse_single(line).is_ok_and(|object| object.peel_to_commit().is_ok()) {
+            // (Git 2.56 reads an id with more digits behind it as that id, Git 2.34 does not)
+            let digits = line.bytes().all(|byte| byte.is_ascii_hexdigit());
+            let longer = digits && line.get(..ids.hex_len()).is_some_and(|id| repo.revparse_single(id).is_ok());
+            if longer || repo.revparse_single(line).is_ok_and(|object| object.peel_to_commit().is_ok()) {
                 return Err(crate::process::unsupported_error(
                     "commit",
                     format!("MERGE_HEAD has '{line}', which is not the full id of a commit; nothing was changed"),

@@ -117,7 +117,7 @@ fn a_merge_head_that_is_not_understood_never_costs_a_parent() {
     let (head, id) = (head_id(&pair.native), right.trim());
     let before = snapshot(&pair.native);
 
-    for wrong in ["not an id".to_string(), format!("{id}0"), "1".repeat(id.len())] {
+    for wrong in ["not an id".to_string(), format!("{id} and more"), "1".repeat(id.len())] {
         set(&format!("{right}{wrong}\n"));
         let (oracle, native) = commit_pair(&pair, "Merge other", T0 + 710);
         let native = native.expect_err("a line of MERGE_HEAD is no commit").to_string();
@@ -128,7 +128,7 @@ fn a_merge_head_that_is_not_understood_never_costs_a_parent() {
         set(&right);
         assert_eq!(snapshot(&pair.native), before, "{wrong}: nothing changed");
     }
-    for resolved in [&id[..12], "other"] {
+    for resolved in [&id[..12], "other", &format!("{id}0")] {
         set(&format!("{resolved}\n"));
         let request = CommitRequest { message: "Merge other".into(), default_identity: None };
         let error = commit(&native(), &pair.location(), &request, &Cancel::new()).expect_err("not a full id");

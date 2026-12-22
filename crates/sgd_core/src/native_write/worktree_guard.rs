@@ -608,7 +608,7 @@ fn uncovered_below(
 }
 
 /// Whether `folder` is a repository whose HEAD is `id` (an embedded repository that is the submodule the target names).
-fn names_commit(folder: &Path, id: Oid) -> bool {
+pub(crate) fn names_commit(folder: &Path, id: Oid) -> bool {
     git2::Repository::open(folder).ok().and_then(|repo| repo.head().ok()?.target()).is_some_and(|head| head == id)
 }
 

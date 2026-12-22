@@ -18,7 +18,11 @@
 //! a merge the computation does not reproduce exactly (its `reason` is named), a staged change of the stash that does
 //! not apply to the index exactly as it was staged (Git may still apply it by its context; this engine does not guess),
 //! some untracked files of the stash with others already there, assume-unchanged or skip-worktree or intent-to-add
-//! entries, a sparse checkout, a submodule.
+//! entries, a sparse checkout, a path that changes between a submodule and a file or link, a submodule the stash and the
+//! index both changed.
+//!
+//! **A submodule** is a commit in the index and a folder. As with Git, the stash can move the commit; the folder and
+//! everything in it stay as they are (see [`settle_submodules`]).
 //!
 //! The order, and what each stop leaves: everything that can refuse, and the proof, change nothing. The files come
 //! next; a stop after the first file says so and keeps the index as it was (the paths read as changes of the person's,
@@ -48,6 +52,7 @@ const WORDING: Wording = Wording {
     keep_advice: "Please commit your changes or stash them before you merge.",
     move_advice: "Please move or remove them before you merge.",
     during: "the stash was being applied",
+    submodule_gone: "is not in the stash",
     ..Wording::SWITCH
 };
 const GITLINK: u32 = 0o160000;
@@ -88,7 +93,7 @@ fn log_index_reset(git: &Git, location: &RepositoryLocation, repo: &Repository, 
         let committer = identity::signature(
             git,
             Role::Committer,
-            &crate::native_stash_push::stash_ident(git, &config, Role::Committer),
+            &crate::native_stash_push::stash_ident(git, &config, Role::Committer)?,
         )?;
         crate::native_stash_push::record_reset_to_head(
             &location.git_directory,
@@ -143,6 +148,41 @@ fn flatten(repo: &Repository, tree: Oid) -> Result<BTreeMap<String, (Oid, u32)>>
     Ok(out)
 }
 
+/// What Git does with the submodules of a move. A folder that is there is left alone, whatever commit it is at and
+/// whatever it holds; a missing one is made (empty). A submodule the stash does not have loses its folder only when that
+/// is empty: Git tries to remove it, warns, and goes on, so such a removal is not a move of any file and is taken out.
+fn settle_submodules(workdir: &Path, moves: &mut Vec<Change>) -> Result<()> {
+    let refuse = |path: &str, why: &str| Err(unsupported_error(OP, format!("{path} {why}; nothing was changed")));
+    let link = |side: Option<(Oid, u32)>| side.is_some_and(|(_, mode)| mode == GITLINK);
+    let mut stays: BTreeSet<String> = BTreeSet::new();
+    for change in moves.iter().filter(|change| link(change.old) || link(change.new)) {
+        let path = change.path.as_str();
+        if (change.old.is_some() && !link(change.old)) || (change.new.is_some() && !link(change.new)) {
+            return refuse(path, "is a submodule on one side and a file or link on the other");
+        }
+        let folder = workdir.join(path);
+        let holds_something = match std::fs::symlink_metadata(&folder) {
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                false
+            }
+            Ok(meta) if meta.is_dir() && !worktree_writer::is_link(&meta, &folder) => {
+                std::fs::read_dir(&folder).map_or(true, |mut entries| entries.next().is_some())
+            }
+            _ => return refuse(path, "is a submodule, and something else than its folder is there"),
+        };
+        if change.new.is_none() && holds_something {
+            stays.insert(change.path.clone());
+        }
+        if let (None, Some((id, _)), true) = (change.old, change.new, holds_something)
+            && !crate::native_write::worktree_guard::names_commit(&folder, id)
+        {
+            return refuse(path, "is a submodule the stash adds, and its folder is there at another commit");
+        }
+    }
+    moves.retain(|change| !stays.contains(&change.path));
+    Ok(())
+}
+
 /// `git stash apply [--index]` of `stash`, under the repository's write lock. With `drop` (a pop) the entry goes after
 /// the files and the index are in place.
 pub(crate) fn apply(
@@ -188,15 +228,6 @@ pub(crate) fn apply(
                 OP,
                 format!(
                     "{} is marked assume-unchanged, skip-worktree or intent-to-add, which Git treats in its own way; nothing was changed",
-                    String::from_utf8_lossy(&entry.path)
-                ),
-            ));
-        }
-        if entry.mode == GITLINK {
-            return Err(unsupported_error(
-                OP,
-                format!(
-                    "{} is a submodule, whose files are not written by this engine; nothing was changed",
                     String::from_utf8_lossy(&entry.path)
                 ),
             ));
@@ -335,6 +366,7 @@ pub(crate) fn apply(
     let to = txn.repo.find_tree(merged).map_err(|e| native_write::fatal(&e))?;
     let mut moves: Vec<Change> = checkout_guards::changes_for(&txn.repo, Some(&from), &to, OP)?;
     std::mem::drop((from, to));
+    settle_submodules(&workdir, &mut moves)?;
     for (path, target) in &restored {
         moves.push(Change { path: path.clone(), old: None, new: Some(*target) });
     }

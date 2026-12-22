@@ -666,6 +666,35 @@ impl Repository {
         }
     }
 
+    /// [`Repository::remote`] for an address that is final: no `url.<base>.insteadOf` or `pushInsteadOf` rule is
+    /// applied to it, neither here nor when the remote connects (added by Simple Git Desktop).
+    pub fn remote_exact(&self, name: &str, url: &str) -> Result<Remote<'_>, Error> {
+        let name = CString::new(name)?;
+        self.create_exact(Some(&name), url)
+    }
+
+    /// [`Repository::remote_anonymous`] for an address that is final, as [`Repository::remote_exact`] (added by
+    /// Simple Git Desktop).
+    pub fn remote_anonymous_exact(&self, url: &str) -> Result<Remote<'_>, Error> {
+        self.create_exact(None, url)
+    }
+
+    fn create_exact(&self, name: Option<&CString>, url: &str) -> Result<Remote<'_>, Error> {
+        let mut ret = ptr::null_mut();
+        let url = CString::new(url)?;
+        let options = raw::git_remote_create_options {
+            version: raw::GIT_REMOTE_CREATE_OPTIONS_VERSION,
+            repository: self.raw,
+            name: name.map_or(ptr::null(), |name| name.as_ptr()),
+            fetchspec: ptr::null(),
+            flags: raw::GIT_REMOTE_CREATE_SKIP_INSTEADOF,
+        };
+        unsafe {
+            try_call!(raw::git_remote_create_with_opts(&mut ret, url, &options));
+            Ok(Binding::from_raw(ret))
+        }
+    }
+
     /// Give a remote a new name
     ///
     /// All remote-tracking branches and configuration settings for the remote

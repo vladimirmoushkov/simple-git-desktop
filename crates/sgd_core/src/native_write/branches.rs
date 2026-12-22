@@ -38,7 +38,7 @@
 use super::checkout_guards::{self, Change};
 use super::commit::{ref_error, transaction_line};
 use super::config_text;
-use super::guards::{self, BranchVerb, branch_in_use_error, branch_uses};
+use super::guards::{self, BranchVerb, UseKind, UsesOf, branch_in_use_error, branch_uses};
 use super::head::{HeadLock, LogEntry, now_line};
 use super::hooks::{HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident};
@@ -81,7 +81,7 @@ fn exists(repo: &Repository, name: &str) -> bool {
 
 fn committer(git: &Git, repo: &Repository) -> Result<Ident> {
     let config = repo.config()?;
-    Ok(identity::reflog_committer(git, &config, None))
+    identity::reflog_committer(git, &config, None)
 }
 
 /// Git shows the old value of a symbolic-ref update as zeros, whatever HEAD pointed at.
@@ -349,7 +349,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     refuse_name_conflict(&repo, name)?;
     let head = HeadState::read(&repo)?;
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let Some(tip) = head.commit() else {
         return create_on_unborn_head(&repo, &mut hooks, &head, name, cancel);
@@ -457,7 +457,7 @@ pub fn delete_branch(
         return Err(git_error(format!("error: branch '{name}' not found"), 1));
     };
     drop(reference);
-    let uses = branch_uses(&repo, name, true);
+    let uses = branch_uses(&repo, name, true, UsesOf::Branch);
     if !uses.is_empty() {
         return Err(branch_in_use_error(&uses, name, BranchVerb::Delete));
     }
@@ -476,7 +476,7 @@ pub fn delete_branch(
             ));
         }
     }
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     // the settings are read and `config.lock` taken before the branch goes: a config that cannot be edited stops the
     // delete with nothing changed, and nobody can change it between the two steps
@@ -554,15 +554,15 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     if exists(&repo, new) {
         return Err(git_error(format!("fatal: a branch named '{new}' already exists"), 128));
     }
-    let uses = branch_uses(&repo, old, true);
-    if let Some(other) = uses.iter().find(|u| u.reason != "checked out") {
+    let uses = branch_uses(&repo, old, true, UsesOf::Head);
+    if let Some(other) = uses.iter().find(|u| u.kind != UseKind::CheckedOut) {
         return Err(unsupported_error(
             OP,
-            format!("{} has a {} on it; finish or abort that first", other.place, other.reason),
+            format!("{} has a {} on it; finish or abort that first", other.place, other.reason()),
         ));
     }
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let message = format!("Branch: renamed {} to {}", branch_ref(old), branch_ref(new));
     let (old_ref_name, new_ref) = (branch_ref(old), branch_ref(new));
@@ -572,7 +572,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     // name (each lock held until its HEAD is moved), `config.lock`, the new settings, the old reflog (one that cannot
     // be read stops the rename; one that does not exist is empty) and the new reflog in a file of its own.
     let mut head_locks: Vec<(HeadLock, bool)> = Vec::new();
-    for used in uses.iter().filter(|u| u.reason == "checked out") {
+    for used in uses.iter().filter(|u| u.kind == UseKind::CheckedOut) {
         let admin = admin_folder(&repo, &used.place);
         let lock = HeadLock::take_in(&admin, OP, log_all)?;
         lock.verify_symref(&old_ref_name)?;
@@ -821,7 +821,7 @@ fn rename_unborn(
     if exists(repo, new) {
         return Err(git_error(format!("fatal: a branch named '{new}' already exists"), 128));
     }
-    let mut hooks = HookSet::locate(git, repo);
+    let mut hooks = HookSet::locate(git, repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let lock = HeadLock::take(repo, OP)?;
     lock.verify(head)?;
@@ -940,7 +940,7 @@ fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, ca
         return Ok(());
     };
     let who = committer(git, repo)?;
-    let mut hooks = HookSet::locate(git, repo);
+    let mut hooks = HookSet::locate(git, repo, OP)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let lock = HeadLock::take(repo, OP)?;
     lock.verify(head)?;
@@ -1004,13 +1004,13 @@ pub fn switch_branch_with_progress(
             stay_on_branch(git, &repo, &head, name, cancel)?;
             return Ok(Vec::new());
         }
-        let uses = branch_uses(&repo, name, false);
+        let uses = branch_uses(&repo, name, false, UsesOf::Head);
         if !uses.is_empty() {
             return Err(branch_in_use_error(&uses, name, BranchVerb::Switch));
         }
     }
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let new_commit = repo.find_commit(target_id).map_err(|e| super::fatal(&e))?;
     let new_tree = new_commit.tree().map_err(|e| super::fatal(&e))?;
@@ -1334,7 +1334,7 @@ pub fn finish_interrupted_rename(
     let common = repo.commondir().to_path_buf();
     let tip = super::format_of(&repo)?.parse(&current.tip).map_err(|e| super::fatal(&e))?;
     let who = committer(git, &repo)?;
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction"])?;
     let (old, new) = (current.old.as_str(), current.new.as_str());
     let message = format!("Branch: renamed {} to {}", branch_ref(old), branch_ref(new));

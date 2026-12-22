@@ -854,7 +854,12 @@ fn end_to_end(
         failures.push("the commit");
     }
     let (g, n) = (snapshot(&git_copy), snapshot(&native_copy));
-    if g != n {
+    // when `git merge` cannot bring back what it had put aside for itself, it has reset the checkout before: the person's
+    // staged change is gone there. The engine puts nothing aside, and a refusal of its has changed nothing
+    let git_lost_changes = matches!(&git_result, Err(e) if e.to_string().contains("Index was not unstashed."));
+    if g != n && git_lost_changes && n == before {
+        keys.push(format!("{kind}: Git lost the staged change it had put aside, the engine changed nothing"));
+    } else if g != n {
         failures.push("refs, index or files");
         let diff: Vec<String> = g
             .lines()
@@ -929,8 +934,8 @@ fn end_to_end(
 /// Git's text without two things it says that are not so, which the engine does not repeat:
 /// - `directory in the way of <file> from <side>; moving it to <name> instead`, for a file only one side turned into a
 ///   folder, while no `<name>` is made (`ort` says it when it has opened the folders, also in a merge that is clean);
-/// - the refusal for local changes a second time with `Index was not unstashed.`, when `git merge` cannot bring back the
-///   changes it had put aside for itself (a file whose line endings always read as changed).
+/// - a second refusal for local changes with `Index was not unstashed.`, when `git merge` cannot bring back the changes it
+///   had put aside for itself (a file whose line endings always read as changed).
 fn beside_the_point(text: &str, dir: &Path) -> String {
     let listed = git_ok(dir, &["ls-files"]);
     let moved_nowhere = |line: &str| {
@@ -943,12 +948,12 @@ fn beside_the_point(text: &str, dir: &Path) -> String {
     };
     let text = text.split('\n').filter(|line| !moved_nowhere(line)).collect::<Vec<_>>().join("\n");
     const NOT_BACK: &str = "\nIndex was not unstashed.";
+    const AGAIN: &str = "\nerror: Your local changes to the following files would be overwritten by merge:\n\t";
     if let Some(at) = text.find(NOT_BACK) {
         let (said, rest) = (&text[..at], &text[at + NOT_BACK.len()..]);
-        let half = said.len() / 2;
-        if said.is_char_boundary(half) && said.as_bytes().get(half) == Some(&b'\n') && said[..half] == said[half + 1..]
-        {
-            return format!("{}{rest}", &said[..half]);
+        // the merge's own refusal comes first, so there is something before the one of the stash
+        if let Some(again) = said.rfind(AGAIN).filter(|_| said.ends_with("\nAborting")) {
+            return format!("{}{rest}", &said[..again]);
         }
     }
     text

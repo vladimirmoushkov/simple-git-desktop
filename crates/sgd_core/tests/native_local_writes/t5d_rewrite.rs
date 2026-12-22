@@ -257,7 +257,7 @@ fn undo_stops_at_a_hook_that_refuses_and_changes_nothing_but_orig_head_like_git(
         .unwrap();
     });
     let done = undo_pair(&pair, "main", T0 + 911);
-    assert!(done.oracle.is_err() && done.native.is_err());
+    assert!(done.oracle.is_err() && done.native.is_err(), "Git: {:?}\nthe engine: {:?}", done.oracle, done.native);
     assert_same("a refused undo", &pair);
     assert_eq!(orig_head(&pair.git), orig_head(&pair.native));
     no_residue(&pair.native);

@@ -20,8 +20,14 @@
 
 ### Fixed
 
+- A conflict in a file whose name is not UTF-8 leaves the index as Git leaves it.
+- A commit or stash with an author or committer name that is not UTF-8 text (`author.name`, `GIT_AUTHOR_NAME` and the like) is refused by the setting's name. Another name was recorded instead.
+- Deleting, renaming, switching to or fetching into a branch that a rebase (`--update-refs` included) or a bisect is working on, in any worktree, is refused exactly where Git refuses it.
+- Hooks run from a `core.hooksPath` with letters that are not UTF-8, and a path the built-in engine cannot follow (`~another-user/hooks`) stops the action by the setting's name. The hooks were passed over without a word.
+- A stash can be applied and popped with the built-in engine in a repository that has submodules, as Git does it: the submodule's folder is never touched, and a commit the stash has staged for it is staged again. Every such stash was refused, the one of "Stash and cherry-pick" too.
 - Merge, cherry-pick and stash apply with the built-in engine compare the contents of a file as Git does: with the histogram diff, or the one `diff.algorithm` names. Near repeated lines a conflict was laid out differently, was missing or was there without need, and a merge without a conflict could have another text than Git's.
 - A cherry-pick, its Skip and its Abort name the files they could not remove or write and left as they are, in the notice where a merge and a switch do. Only a merge and a switch did.
+- With the built-in engine, `url.<base>.insteadOf` rules whose result matches a rule again (a mirror below the address it stands for) work as in Git: an address is rewritten once. Before, such a fetch, push or clone was refused. A clone from a `file://` address remembers it as you typed it.
 - The conflict markers of an empty file keep their labels (`<<<<<<< HEAD`) with the built-in engine.
 - Merge, cherry-pick and stash apply with the built-in engine are refused by name, with nothing changed, when a file has to be merged by a merge driver of your own (`merge.<name>.driver`, named by `merge.default` or an uncommitted `.gitattributes`). They merged the file as text without saying so. A `merge.default` without a value no longer ends the app.
 - Merge, cherry-pick and stash apply with the built-in engine: when one side moved many files at once and the other side changed one of them, the merge is refused by name. A conflict was laid out at the file's old name, where Git uses the new one.

@@ -152,9 +152,9 @@ pub(crate) fn check_out_detached(
     }
     let who = {
         let config = repo.config()?;
-        identity::reflog_committer(git, &config, None)
+        identity::reflog_committer(git, &config, None)?
     };
-    let mut hooks = HookSet::locate(git, &repo);
+    let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
     let changes = changes_between(&repo, from, target)?;
     let request = MoveRequest { git, location, operation: OP, wording: CHECKOUT, changes: &changes };

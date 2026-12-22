@@ -81,13 +81,7 @@ impl Twins {
 }
 
 fn place(checkout: &Path) -> RepositoryLocation {
-    let ask = |what: &str| PathBuf::from(run(checkout, &["rev-parse", "--path-format=absolute", what]).trim());
-    RepositoryLocation {
-        common_directory: ask("--git-common-dir"),
-        git_directory: ask("--git-dir"),
-        worktree_path: Some(ask("--show-toplevel")),
-        is_bare: false,
-    }
+    common::native([]).open(checkout).unwrap()
 }
 
 fn id(checkout: &Path, revision: &str) -> String {
@@ -466,8 +460,9 @@ fn with_submodule(fixture: &Fixture, inner: Kind) -> SubmoduleEntry {
 #[test]
 fn submodules_and_repositories_of_another_format_are_read_as_git_does() {
     for (outer, inner) in [
-        // (a SHA-256 submodule is opened by `Git::open`, which refuses it for now)
         (Kind::FilesSha1, Kind::FilesSha1),
+        (Kind::FilesSha256, Kind::FilesSha256),
+        (Kind::FilesSha1, Kind::FilesSha256),
         (Kind::FilesSha256, Kind::FilesSha1),
     ] {
         let fixture = formats::make(outer, "reads_submodules");
@@ -520,9 +515,6 @@ fn an_id_of_another_length_is_refused() {
     }
 }
 
-/// The formats `Git::open` takes, for the reads that open a submodule themselves.
-const OPENED: &[Kind] = &[Kind::FilesSha1];
-
 /// Git's answer in one line for each record.
 fn git_lines(directory: &Path, args: &[&str]) -> Vec<String> {
     run(directory, args).split(['\0', '\n']).filter(|line| !line.is_empty()).map(String::from).collect()
@@ -531,7 +523,7 @@ fn git_lines(directory: &Path, args: &[&str]) -> Vec<String> {
 /// The unstaged change of a submodule in each state of its checkout, and what the app counts as lost with it.
 #[test]
 fn what_changed_in_a_submodule_is_gits() {
-    for &kind in OPENED {
+    for kind in KINDS {
         let fixture = formats::make(kind, "reads_pointer");
         let sandbox = &fixture.sandbox;
         let entry = with_submodule(&fixture, kind);
@@ -840,15 +832,12 @@ fn a_refused_status_and_the_other_ways_to_ask_are_gits() {
         run(repo, &["push", "--quiet", "origin", "+main~1:refs/heads/main"]);
         for (branch, commit) in [("main", "main"), ("side", "side")] {
             let commit = id(repo, commit);
-            if !OPENED.contains(&kind) {
-                break; // (it opens the repository itself)
-            }
             twins.ask(format!("a rewrite of {branch}"), |git| {
                 // (one is allowed, the other is too far from its upstream)
                 Ok(git.prepare_remote_rewrite(&at, branch, &commit, &Cancel::new()).map_err(|error| error.to_string()))
             });
         }
-        twins.finish(if OPENED.contains(&kind) { 5 } else { 3 });
+        twins.finish(5);
     }
 }
 
@@ -901,5 +890,17 @@ fn the_stamps_follow_gits_changes() {
             }
         }
         assert!(wrong.is_empty(), "{kind:?}:\n{}", wrong.join("\n"));
+    }
+}
+
+/// SHA-256 names with references in a reftable stay refused, by the reftable's name.
+#[test]
+fn a_reftable_repository_is_refused_with_either_format() {
+    for kind in [Kind::ReftableSha1, Kind::ReftableSha256] {
+        let sandbox = common::Sandbox::new("reads_reftable");
+        let repo = sandbox.path(&["repo"]);
+        formats::init(kind, &repo, &[]);
+        let refused = common::native([]).open(&repo).expect_err("a reftable");
+        assert!(unsupported(&refused).is_some_and(|r| r.requirement.contains("reftable")), "{refused:#}");
     }
 }

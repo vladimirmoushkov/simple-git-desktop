@@ -48,7 +48,10 @@ fn state(checkout: &Path) -> String {
 fn a_submodule_with_clashing_names_is_checked_out_as_git_does() {
     let _ = common::git_executable();
     let home = PathBuf::from(std::env::var_os("HOME").expect("the test home"));
-    std::fs::write(home.join(".gitconfig"), "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    // added to what the test home has (the identity of the commits)
+    let config = home.join(".gitconfig");
+    let original = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{original}[protocol \"file\"]\n\tallow = always\n")).unwrap();
     let sandbox = Sandbox::new("submodule_clash");
     let library = sandbox.init("library");
     sandbox.write(&library, "a.txt", "a\n");

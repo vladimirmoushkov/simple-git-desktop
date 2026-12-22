@@ -13,8 +13,17 @@
 
 - With the built-in engine on Windows, a refresh reads again only the files the watcher saw change since the last read, and gives the same answer as a full read. The first read after opening, a read while the watches are starting, a changed index (a commit or a stage from a terminal) and checkouts on network drives are read in full.
 
+### Changed
+
+- Merge, cherry-pick and stash apply with the built-in engine, where `core.ignorecase` is on (the default on Windows and macOS): two names that differ only in capitals stop the merge only when one of them is a path either side changed, or a folder of one. A clash that both sides left as it was is merged, as Git merges it (it was refused).
+- Merge, cherry-pick and stash apply with the built-in engine, when no file was moved, keep old file modes (100664) and empty folders in the folders the merge does not touch, as Git does (they were rewritten).
+
 ### Fixed
 
+- Merge, cherry-pick and stash apply with the built-in engine are refused by name, with nothing changed, when a file has to be merged by a merge driver of your own (`merge.<name>.driver`, named by `merge.default` or an uncommitted `.gitattributes`). They merged the file as text without saying so. A `merge.default` without a value no longer ends the app.
+- Merge, cherry-pick and stash apply with the built-in engine: when one side moved many files at once and the other side changed one of them, the merge is refused by name. A conflict was laid out at the file's old name, where Git uses the new one.
+- A merge with the built-in engine that has to leave a file as it is (a file it may not delete, for example) names it in the notice, as a switch and a pull do.
+- Merge and stash apply with the built-in engine: files with converted line ends (CRLF) no longer show as modified after a merge or a stash that takes their line-end rule away.
 - A diff in a repository with a sparse index (`git sparse-checkout init --sparse-index`) is shown instead of stopping with "cannot be read yet".
 - A text file of more than 4 MiB now shows its diff instead of a "cannot be read yet" message, and a file above `core.bigFileThreshold` shows "Binary files differ", as Git prints it.
 - The diff of a file whose name Git writes in quotes (a quote mark, a tab, a line feed, a backslash or another control character in it) is shown, with the quoted names Git prints, instead of stopping with "cannot be read yet".

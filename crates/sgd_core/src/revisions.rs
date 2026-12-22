@@ -431,9 +431,31 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        self.merge_branch_noticing(location, branch, expected_head, source, progress, cancel).map(|_| ())
+    }
+
+    /// As `merge_branch`; also returns the notices of files the built-in engine could not handle and left as they are (Git
+    /// prints them as warnings and goes on). Empty with Git.
+    pub fn merge_branch_noticing(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        expected_head: &str,
+        source: &str,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
         if self.is_native() {
             return self.in_write_lock_with_progress(location, cancel, progress, None, || {
-                crate::native_write::merge_branch(self, location, branch, expected_head, source, progress, cancel)
+                crate::native_write::merge_branch_with_notices(
+                    self,
+                    location,
+                    branch,
+                    expected_head,
+                    source,
+                    progress,
+                    cancel,
+                )
             });
         }
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
@@ -445,6 +467,7 @@ impl Git {
             args.extend(strings(&["--ff", "--no-edit", "--", &format!("refs/heads/{source}")]));
             self.run_local_write(location, &directory, &args, progress, &[])
         })
+        .map(|()| Vec::new())
     }
 
     /// Checks that a rewrite of `branch` to `local_commit` is possible (the branch tracks a remote branch, which was

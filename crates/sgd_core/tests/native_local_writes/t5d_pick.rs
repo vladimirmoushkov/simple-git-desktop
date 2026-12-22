@@ -1169,7 +1169,76 @@ fn a_pick_without_an_identity_stops_where_git_does() {
     let cancel = Cancel::new();
     let git = Git::with_environment(super::common::git_executable(), base_variables());
     git.locations().confirmed();
-    let o = git.cherry_pick(&location(&pair.git), std::slice::from_ref(&id), &CherryPickOptions::default(), None, &cancel);
+    let o =
+        git.cherry_pick(&location(&pair.git), std::slice::from_ref(&id), &CherryPickOptions::default(), None, &cancel);
     let n = native().cherry_pick(&pair.location(), &[id], &CherryPickOptions::default(), None, &cancel);
     same("a pick without an identity", &pair, &o, &n, false);
+}
+
+/// Git runs a merge driver of the user's own in a cherry-pick too; the engine declines the pick by name and leaves
+/// everything as it was.
+#[test]
+fn a_pick_a_custom_driver_would_make_is_declined_and_changes_nothing() {
+    let sb = Sandbox::new("t5dp_driver");
+    let pair = Pair::empty(&sb);
+    let lines: String = (1..=8).map(|n| format!("line {n}\n")).collect();
+    pair.both(|d| {
+        let save = |time: i64, text: &str| {
+            write(d, "a.txt", text);
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, time, &["commit", "-q", "-m", "a"]);
+        };
+        save(T0, &lines);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        save(T0 + 100, &lines.replace("line 2", "line two"));
+        git_ok(d, &["switch", "-q", "main"]);
+        save(T0 + 200, &lines.replace("line 7", "line seven"));
+        git_ok(d, &["config", "merge.mine.driver", "echo DRIVER > %A"]);
+        git_ok(d, &["config", "merge.default", "mine"]);
+    });
+    let before = (snapshot(&pair.native), state_files(&pair.native));
+    let (o, n) = pick_both(&pair, &["side"], &CherryPickOptions::default(), T0 + 300);
+    assert!(o.is_ok(), "{o:?}");
+    assert_eq!(read(&pair.git, "a.txt"), "DRIVER\n", "Git runs the driver");
+    let error = n.expect_err("declined");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    assert!(error.to_string().contains("'a.txt'") && error.to_string().contains("'mine'"), "{error}");
+    assert_eq!((snapshot(&pair.native), state_files(&pair.native)), before, "something changed");
+    assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
+}
+
+/// A file the pick removes and cannot (its folder may not be written): Git warns, leaves it and goes on; the engine's
+/// answer names it.
+#[cfg(unix)]
+#[test]
+fn a_file_a_pick_cannot_remove_is_left_and_named_as_git_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("t5dp_kept");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        write(d, "a.txt", "a\n");
+        write(d, "held/x.txt", "x\n");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        git_ok(d, &["rm", "-q", "held/x.txt"]);
+        git_dated_ok(d, T0 + 100, &["commit", "-q", "-m", "removed"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        write(d, "a.txt", "a main\n");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 200, &["commit", "-q", "-m", "main"]);
+    });
+    let rights = |mode: u32| {
+        pair.both(|d| std::fs::set_permissions(d.join("held"), std::fs::Permissions::from_mode(mode)).unwrap());
+    };
+    rights(0o555);
+    if std::fs::write(pair.git.join("held/probe"), "").is_ok() {
+        evidence("pick notices", "not run: a folder's rights stop nothing here");
+        return;
+    }
+    let (o, n) = pick_both(&pair, &["side"], &CherryPickOptions::default(), T0 + 300);
+    rights(0o755);
+    same("a file kept", &pair, &o, &n, false);
+    let said = n.unwrap().message;
+    assert_eq!(said.matches("held/x.txt could not be removed").count(), 1, "{said}");
 }

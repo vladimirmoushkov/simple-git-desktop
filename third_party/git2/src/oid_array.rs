@@ -21,11 +21,11 @@ impl Deref for OidArray {
     type Target = [Oid];
 
     fn deref(&self) -> &[Oid] {
-        unsafe {
-            debug_assert_eq!(mem::size_of::<Oid>(), mem::size_of_val(&*self.raw.ids));
-
-            slice::from_raw_parts(self.raw.ids as *const Oid, self.raw.count as usize)
-        }
+        debug_assert_eq!(
+            mem::size_of::<Oid>(),
+            mem::size_of_val(unsafe { &*self.raw.ids })
+        );
+        unsafe { slice::from_raw_parts(self.raw.ids as *const Oid, self.raw.count as usize) }
     }
 }
 
@@ -39,7 +39,7 @@ impl Binding for OidArray {
     }
 }
 
-impl<'repo> std::fmt::Debug for OidArray {
+impl std::fmt::Debug for OidArray {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         f.debug_tuple("OidArray").field(&self.deref()).finish()
     }
@@ -47,6 +47,6 @@ impl<'repo> std::fmt::Debug for OidArray {
 
 impl Drop for OidArray {
     fn drop(&mut self) {
-        unsafe { raw::git_oidarray_free(&mut self.raw) }
+        unsafe { raw::git_oidarray_dispose(&mut self.raw) }
     }
 }

@@ -1,3 +1,4 @@
+use std::cmp;
 use std::ffi::CString;
 use std::marker;
 use std::ptr;
@@ -84,9 +85,9 @@ impl<'repo> Branch<'repo> {
 
     /// Return the name of the given local or remote branch.
     ///
-    /// May return `Ok(None)` if the name is not valid utf-8.
-    pub fn name(&self) -> Result<Option<&str>, Error> {
-        self.name_bytes().map(|s| str::from_utf8(s).ok())
+    /// Return an error if the name is not valid utf-8.
+    pub fn name(&self) -> Result<&str, Error> {
+        Ok(str::from_utf8(self.name_bytes()?)?)
     }
 
     /// Return the name of the given local or remote branch.
@@ -119,16 +120,39 @@ impl<'repo> Branch<'repo> {
                 self.get().raw(),
                 upstream_name
             ));
-            Ok(())
         }
+        Ok(())
     }
 }
+
+impl<'repo> PartialOrd for Branch<'repo> {
+    fn partial_cmp(&self, other: &Branch<'repo>) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'repo> Ord for Branch<'repo> {
+    fn cmp(&self, other: &Branch<'repo>) -> cmp::Ordering {
+        self.inner.cmp(&other.inner)
+    }
+}
+
+impl<'repo> PartialEq for Branch<'repo> {
+    fn eq(&self, other: &Branch<'repo>) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl<'repo> Eq for Branch<'repo> {}
 
 impl<'repo> Branches<'repo> {
     /// Creates a new iterator from the raw pointer given.
     ///
+    /// # Safety
+    ///
     /// This function is unsafe as it is not guaranteed that `raw` is a valid
-    /// pointer.
+    /// pointer. The caller must ensure that `raw` is a valid pointer and lives
+    /// as long as the [`Branches`] object.
     pub unsafe fn from_raw(raw: *mut raw::git_branch_iterator) -> Branches<'repo> {
         Branches {
             raw,
@@ -173,18 +197,41 @@ mod tests {
 
         let mut b1 = repo.branch("foo", &commit, false).unwrap();
         assert!(!b1.is_head());
-        repo.branch("foo2", &commit, false).unwrap();
+        let b2 = repo.branch("foo2", &commit, false).unwrap();
+
+        assert!(b1 != b2);
 
         assert_eq!(repo.branches(None).unwrap().count(), 3);
         repo.find_branch("foo", BranchType::Local).unwrap();
         let mut b1 = b1.rename("bar", false).unwrap();
-        assert_eq!(b1.name().unwrap(), Some("bar"));
+        assert_eq!(b1.name(), Ok("bar"));
         assert!(b1.upstream().is_err());
         b1.set_upstream(Some("main")).unwrap();
         b1.upstream().unwrap();
         b1.set_upstream(None).unwrap();
 
         b1.delete().unwrap();
+    }
+
+    #[test]
+    fn test_unequal() {
+        let (_td, repo) = crate::test::repo_init();
+        let head1 = repo.head().unwrap();
+        let target1 = head1.target().unwrap();
+        let commit1 = repo.find_commit(target1).unwrap();
+
+        let b1 = repo.branch("foo", &commit1, false).unwrap();
+
+        crate::test::commit(&repo);
+        let head2 = repo.head().unwrap();
+        let target2 = head2.target().unwrap();
+        let commit2 = repo.find_commit(target2).unwrap();
+
+        assert!(commit1.id() != commit2.id());
+
+        let b2 = repo.branch("bar", &commit2, false).unwrap();
+
+        assert!(b1 != b2);
     }
 
     #[test]

@@ -21,7 +21,10 @@ impl<'repo> Tag<'repo> {
     /// (eg, it cannot start with a -).
     pub fn is_valid_name(tag_name: &str) -> bool {
         crate::init();
-        let tag_name = CString::new(tag_name).unwrap();
+        let tag_name = match CString::new(tag_name) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
         let mut valid: libc::c_int = 0;
         unsafe {
             call::c_try(raw::git_tag_name_is_valid(&mut valid, tag_name.as_ptr())).unwrap();
@@ -39,7 +42,7 @@ impl<'repo> Tag<'repo> {
     /// Returns Ok(None) if there is no message
     pub fn message(&self) -> Result<Option<&str>, Error> {
         match self.message_bytes() {
-            Some(mb) => str::from_utf8(mb).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(mb) => str::from_utf8(mb).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -74,13 +77,11 @@ impl<'repo> Tag<'repo> {
     ///
     /// If the author is unspecified, then `None` is returned.
     pub fn tagger(&self) -> Option<Signature<'_>> {
-        unsafe {
-            let ptr = raw::git_tag_tagger(&*self.raw);
-            if ptr.is_null() {
-                None
-            } else {
-                Some(signature::from_raw_const(self, ptr))
-            }
+        let ptr = unsafe { raw::git_tag_tagger(&*self.raw) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { signature::from_raw_const(self, ptr) })
         }
     }
 
@@ -161,23 +162,20 @@ mod tests {
     // Reference -- https://git-scm.com/docs/git-check-ref-format
     #[test]
     fn name_is_valid() {
-        assert_eq!(Tag::is_valid_name("blah_blah"), true);
-        assert_eq!(Tag::is_valid_name("v1.2.3"), true);
-        assert_eq!(Tag::is_valid_name("my/tag"), true);
-        assert_eq!(Tag::is_valid_name("@"), true);
+        assert!(Tag::is_valid_name("blah_blah"));
+        assert!(Tag::is_valid_name("v1.2.3"));
+        assert!(Tag::is_valid_name("my/tag"));
+        assert!(Tag::is_valid_name("@"));
 
-        assert_eq!(Tag::is_valid_name("-foo"), false);
-        assert_eq!(Tag::is_valid_name("foo:bar"), false);
-        assert_eq!(Tag::is_valid_name("foo^bar"), false);
-        assert_eq!(Tag::is_valid_name("foo."), false);
-        assert_eq!(Tag::is_valid_name("@{"), false);
-        assert_eq!(Tag::is_valid_name("as\\cd"), false);
-    }
+        assert!(!Tag::is_valid_name("-foo"));
+        assert!(!Tag::is_valid_name("foo:bar"));
+        assert!(!Tag::is_valid_name("foo^bar"));
+        assert!(!Tag::is_valid_name("foo."));
+        assert!(!Tag::is_valid_name("@{"));
+        assert!(!Tag::is_valid_name("as\\cd"));
 
-    #[test]
-    #[should_panic]
-    fn is_valid_name_for_invalid_tag() {
-        Tag::is_valid_name("ab\012");
+        // Previously would panic, see #1290
+        assert!(!Tag::is_valid_name("ab\x0012"));
     }
 
     #[test]

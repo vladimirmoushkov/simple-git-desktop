@@ -246,7 +246,7 @@ fn default_remote(repo: &Repository, config: &Config) -> Option<String> {
     {
         return Some(remote);
     }
-    let names: Vec<String> = repo.remotes().ok()?.iter().flatten().flatten().map(String::from).collect();
+    let names: Vec<String> = repo.remotes().ok()?.iter().flatten().map(String::from).collect();
     match names.len() {
         1 => names.into_iter().next(),
         _ if names.iter().any(|name| name == "origin") => Some("origin".to_string()),
@@ -485,11 +485,8 @@ impl<'a> Engine<'a> {
                     .into_iter()
                     .next()
                     .ok_or_else(|| is_missing_remote(&name))?;
-                let specs: Vec<String> = remote
-                    .fetch_refspecs()
-                    .iter()
-                    .flat_map(|all| all.iter().flatten().flatten().map(String::from))
-                    .collect();
+                let specs: Vec<String> =
+                    remote.fetch_refspecs().iter().flat_map(|all| all.iter().flatten().map(String::from)).collect();
                 (url, specs)
             }
             // `branch.<name>.remote` may be `.` (this repository) or an address: an anonymous remote that fetches the
@@ -846,7 +843,7 @@ impl<'a> Engine<'a> {
         }
         let main = Repository::open(self.repo.commondir()).ok();
         let names = main.as_ref().and_then(|main| main.worktrees().ok());
-        for name in names.iter().flat_map(|names| names.iter().flatten().flatten()) {
+        for name in names.iter().flat_map(|names| names.iter().flatten()) {
             if let Some(main) = &main
                 && let Ok(worktree) = main.find_worktree(name)
                 && let Ok(linked) = Repository::open_from_worktree(&worktree)
@@ -886,7 +883,7 @@ impl<'a> Engine<'a> {
         options.proxy_options(link.proxy()?);
         options.follow_redirects(link.redirects());
         options.download_tags(tags);
-        options.custom_headers(&link.headers());
+        options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
         remote.download(specs, Some(&mut options)).map_err(|error| link.map_error(error))
     }
 
@@ -934,11 +931,8 @@ impl<'a> Engine<'a> {
             ));
         }
         let url = addresses.pop().ok_or_else(|| is_missing_remote(remote_name))?;
-        let fetch_specs: Vec<Spec> = remote
-            .fetch_refspecs()
-            .iter()
-            .flat_map(|all| all.iter().flatten().flatten().filter_map(Spec::parse))
-            .collect();
+        let fetch_specs: Vec<Spec> =
+            remote.fetch_refspecs().iter().flat_map(|all| all.iter().flatten().filter_map(Spec::parse)).collect();
         drop(remote);
         let spec = Spec::parse(refspec).ok_or_else(|| invalid_argument("The refspec is not valid."))?;
         let url = self.relative_to_worktree(url);
@@ -1059,7 +1053,7 @@ impl<'a> Engine<'a> {
             options.remote_callbacks(callbacks);
             options.proxy_options(link.proxy()?);
             options.follow_redirects(link.redirects());
-            options.custom_headers(&link.headers());
+            options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
             let sent = anonymous.push(&[refspec], Some(&mut options));
             if let Err(error) = sent {
                 if let Some(reason) = rejection.borrow_mut().take() {
@@ -1678,7 +1672,7 @@ impl Git {
         fetch.remote_callbacks(callbacks);
         fetch.proxy_options(link.proxy()?);
         fetch.follow_redirects(link.redirects());
-        fetch.custom_headers(&link.headers());
+        fetch.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
         // the tags that point into the history that arrives, as `git clone` follows them
         fetch.download_tags(AutotagOption::Auto);
         let mut checkout = CheckoutBuilder::new();
@@ -1732,7 +1726,6 @@ impl Git {
             .remotes()
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?
             .iter()
-            .flatten()
             .flatten()
             .map(String::from)
             .collect();

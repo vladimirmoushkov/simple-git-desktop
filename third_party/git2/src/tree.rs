@@ -55,20 +55,15 @@ pub enum TreeWalkResult {
     Abort = raw::GIT_EUSER,
 }
 
-impl Into<i32> for TreeWalkResult {
-    fn into(self) -> i32 {
-        self as i32
+impl From<TreeWalkResult> for i32 {
+    fn from(val: TreeWalkResult) -> i32 {
+        val as i32
     }
 }
 
-impl Into<raw::git_treewalk_mode> for TreeWalkMode {
-    #[cfg(target_env = "msvc")]
-    fn into(self) -> raw::git_treewalk_mode {
-        self as i32
-    }
-    #[cfg(not(target_env = "msvc"))]
-    fn into(self) -> raw::git_treewalk_mode {
-        self as u32
+impl From<TreeWalkMode> for raw::git_treewalk_mode {
+    fn from(val: TreeWalkMode) -> raw::git_treewalk_mode {
+        val as raw::git_treewalk_mode
     }
 }
 
@@ -123,41 +118,37 @@ impl<'repo> Tree<'repo> {
         C: FnMut(&str, &TreeEntry<'_>) -> T,
         T: Into<i32>,
     {
+        let mut data = TreeWalkCbData {
+            callback: &mut callback,
+        };
         unsafe {
-            let mut data = TreeWalkCbData {
-                callback: &mut callback,
-            };
             try_call!(raw::git_tree_walk(
                 self.raw(),
                 mode as raw::git_treewalk_mode,
                 treewalk_cb::<T>,
                 &mut data as *mut _ as *mut c_void
             ));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Lookup a tree entry by SHA value.
     pub fn get_id(&self, id: Oid) -> Option<TreeEntry<'_>> {
-        unsafe {
-            let ptr = raw::git_tree_entry_byid(&*self.raw(), &*id.raw());
-            if ptr.is_null() {
-                None
-            } else {
-                Some(entry_from_raw_const(ptr))
-            }
+        let ptr = unsafe { raw::git_tree_entry_byid(&*self.raw(), &*id.raw()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { entry_from_raw_const(ptr) })
         }
     }
 
     /// Lookup a tree entry by its position in the tree
     pub fn get(&self, n: usize) -> Option<TreeEntry<'_>> {
-        unsafe {
-            let ptr = raw::git_tree_entry_byindex(&*self.raw(), n as libc::size_t);
-            if ptr.is_null() {
-                None
-            } else {
-                Some(entry_from_raw_const(ptr))
-            }
+        let ptr = unsafe { raw::git_tree_entry_byindex(&*self.raw(), n as libc::size_t) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { entry_from_raw_const(ptr) })
         }
     }
 
@@ -170,14 +161,12 @@ impl<'repo> Tree<'repo> {
     ///
     /// This allows for non-UTF-8 filenames.
     pub fn get_name_bytes(&self, filename: &[u8]) -> Option<TreeEntry<'_>> {
-        let filename = CString::new(filename).unwrap();
-        unsafe {
-            let ptr = call!(raw::git_tree_entry_byname(&*self.raw(), filename));
-            if ptr.is_null() {
-                None
-            } else {
-                Some(entry_from_raw_const(ptr))
-            }
+        let filename = CString::new(filename).ok()?;
+        let ptr = unsafe { call!(raw::git_tree_entry_byname(&*self.raw(), filename)) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { entry_from_raw_const(ptr) })
         }
     }
 
@@ -215,19 +204,17 @@ extern "C" fn treewalk_cb<T: Into<i32>>(
     entry: *const raw::git_tree_entry,
     payload: *mut c_void,
 ) -> c_int {
-    match panic::wrap(|| unsafe {
-        let root = match CStr::from_ptr(root).to_str() {
+    panic::wrap(|| {
+        let root = match unsafe { CStr::from_ptr(root) }.to_str() {
             Ok(value) => value,
             _ => return -1,
         };
-        let entry = entry_from_raw_const(entry);
-        let payload = &mut *(payload as *mut TreeWalkCbData<'_, T>);
+        let entry = unsafe { entry_from_raw_const(entry) };
+        let payload = unsafe { &mut *(payload as *mut TreeWalkCbData<'_, T>) };
         let callback = &mut payload.callback;
         callback(root, &entry).into()
-    }) {
-        Some(value) => value,
-        None => -1,
-    }
+    })
+    .unwrap_or(-1)
 }
 
 impl<'repo> Binding for Tree<'repo> {
@@ -331,10 +318,8 @@ impl<'tree> TreeEntry<'tree> {
     ///
     /// This will use the `Clone::clone` implementation under the hood.
     pub fn to_owned(&self) -> TreeEntry<'static> {
-        unsafe {
-            let me = mem::transmute::<&TreeEntry<'tree>, &TreeEntry<'static>>(self);
-            me.clone()
-        }
+        let me = unsafe { mem::transmute::<&TreeEntry<'tree>, &TreeEntry<'static>>(self) };
+        me.clone()
     }
 }
 
@@ -431,17 +416,14 @@ mod tests {
             } else {
                 let entry = self.entries.remove(0);
 
-                match entry.kind() {
-                    Some(ObjectType::Tree) => {
-                        let obj: Object<'a> = entry.to_object(self.repo).unwrap();
+                if let Some(ObjectType::Tree) = entry.kind() {
+                    let obj: Object<'a> = entry.to_object(self.repo).unwrap();
 
-                        let tree: &Tree<'a> = obj.as_tree().unwrap();
+                    let tree: &Tree<'a> = obj.as_tree().unwrap();
 
-                        for entry in tree.iter() {
-                            self.entries.push(entry.to_owned());
-                        }
+                    for entry in tree.iter() {
+                        self.entries.push(entry.to_owned());
                     }
-                    _ => {}
                 }
 
                 Some(entry)
@@ -458,7 +440,7 @@ mod tests {
 
         TestTreeIter {
             entries: initial,
-            repo: repo,
+            repo,
         }
     }
 
@@ -503,7 +485,7 @@ mod tests {
         let mut index = repo.index().unwrap();
         for n in 0..8 {
             let name = format!("f{n}");
-            File::create(&td.path().join(&name))
+            File::create(td.path().join(&name))
                 .unwrap()
                 .write_all(name.as_bytes())
                 .unwrap();
@@ -600,6 +582,14 @@ mod tests {
     }
 
     #[test]
+    fn tree_walk_mode_into_raw() {
+        let mode: crate::raw::git_treewalk_mode = TreeWalkMode::PreOrder.into();
+        assert_eq!(mode, crate::raw::GIT_TREEWALK_PRE);
+        let mode: crate::raw::git_treewalk_mode = TreeWalkMode::PostOrder.into();
+        assert_eq!(mode, crate::raw::GIT_TREEWALK_POST);
+    }
+
+    #[test]
     fn tree_walk_error() {
         let (td, repo) = crate::test::repo_init();
 
@@ -611,5 +601,23 @@ mod tests {
         let tree = repo.find_tree(commit.tree_id()).unwrap();
         let e = tree.walk(TreeWalkMode::PreOrder, |_, _| -1).unwrap_err();
         assert_eq!(e.class(), crate::ErrorClass::Callback);
+    }
+
+    #[test]
+    fn invalid_name_bytes() {
+        let (td, repo) = crate::test::repo_init();
+
+        setup_repo(&td, &repo);
+
+        let head = repo.head().unwrap();
+        let target = head.target().unwrap();
+        let commit = repo.find_commit(target).unwrap();
+
+        let tree = repo.find_tree(commit.tree_id()).unwrap();
+        assert_eq!(tree.id(), commit.tree_id());
+        assert_eq!(tree.len(), 8);
+
+        let result = tree.get_name_bytes(b"ab\x0012");
+        assert!(result.is_none());
     }
 }

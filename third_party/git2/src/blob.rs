@@ -97,7 +97,7 @@ impl<'repo> BlobWriter<'repo> {
         self.need_cleanup = false;
         let mut raw = crate::util::zeroed_raw_oid();
         unsafe {
-            try_call!(raw::git_blob_create_fromstream_commit(&mut raw, self.raw));
+            try_call!(raw::git_blob_create_from_stream_commit(&mut raw, self.raw));
             Ok(Binding::from_raw(&raw as *const _))
         }
     }
@@ -122,10 +122,8 @@ impl<'repo> Drop for BlobWriter<'repo> {
     fn drop(&mut self) {
         // We need cleanup in case the stream has not been committed
         if self.need_cleanup {
-            unsafe {
-                if let Some(f) = (*self.raw).free {
-                    f(self.raw)
-                }
+            if let Some(f) = unsafe { (*self.raw).free } {
+                f(self.raw)
             }
         }
     }
@@ -133,17 +131,16 @@ impl<'repo> Drop for BlobWriter<'repo> {
 
 impl<'repo> io::Write for BlobWriter<'repo> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        unsafe {
-            if let Some(f) = (*self.raw).write {
-                let res = f(self.raw, buf.as_ptr() as *const _, buf.len());
-                if res < 0 {
-                    Err(io::Error::new(io::ErrorKind::Other, "Write error"))
-                } else {
-                    Ok(buf.len())
-                }
+        let write_cb = unsafe { (*self.raw).write };
+        if let Some(f) = write_cb {
+            let res = f(self.raw, buf.as_ptr() as *const _, buf.len());
+            if res < 0 {
+                Err(io::Error::other("Write error"))
             } else {
-                Err(io::Error::new(io::ErrorKind::Other, "no write callback"))
+                Ok(buf.len())
             }
+        } else {
+            Err(io::Error::other("no write callback"))
         }
     }
     fn flush(&mut self) -> io::Result<()> {

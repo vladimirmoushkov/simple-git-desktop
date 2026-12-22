@@ -74,8 +74,8 @@ impl Mailmap {
                 replace_name,
                 replace_email
             ));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Resolves a signature to its real name and email address.
@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn from_buffer() {
         let buf = "<prøper@emæil> <email>";
-        let mm = t!(Mailmap::from_buffer(&buf));
+        let mm = t!(Mailmap::from_buffer(buf));
 
         let sig = t!(Signature::now("name", "email"));
         let mailmapped_sig = t!(mm.resolve_signature(&sig));

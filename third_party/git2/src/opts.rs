@@ -11,11 +11,13 @@ use crate::{raw, Buf, ConfigLevel, Error, IntoCString, ObjectType};
 /// shared attributes and ignore files, too.
 ///
 /// `level` must be one of [`ConfigLevel::System`], [`ConfigLevel::Global`],
-/// [`ConfigLevel::XDG`], [`ConfigLevel::ProgramData`].
+/// [`ConfigLevel::XDG`].
 ///
 /// `path` lists directories delimited by `GIT_PATH_LIST_SEPARATOR`.
 /// Use magic path `$PATH` to include the old value of the path
 /// (if you want to prepend or append, for instance).
+///
+/// # Safety
 ///
 /// This function is unsafe as it mutates the global state but cannot guarantee
 /// thread-safety. It needs to be externally synchronized with calls to access
@@ -37,7 +39,9 @@ where
 /// (generally based on environment variables).
 ///
 /// `level` must be one of [`ConfigLevel::System`], [`ConfigLevel::Global`],
-/// [`ConfigLevel::XDG`], [`ConfigLevel::ProgramData`].
+/// [`ConfigLevel::XDG`].
+///
+/// # Safety
 ///
 /// This function is unsafe as it mutates the global state but cannot guarantee
 /// thread-safety. It needs to be externally synchronized with calls to access
@@ -55,7 +59,9 @@ pub unsafe fn reset_search_path(level: ConfigLevel) -> Result<(), Error> {
 /// Get the search path for a given level of config data.
 ///
 /// `level` must be one of [`ConfigLevel::System`], [`ConfigLevel::Global`],
-/// [`ConfigLevel::XDG`], [`ConfigLevel::ProgramData`].
+/// [`ConfigLevel::XDG`].
+///
+/// # Safety
 ///
 /// This function is unsafe as it mutates the global state but cannot guarantee
 /// thread-safety. It needs to be externally synchronized with calls to access
@@ -76,7 +82,15 @@ pub unsafe fn get_search_path(level: ConfigLevel) -> Result<CString, Error> {
 /// loading a large number of objects that will not be referenced again.
 /// Disabling this will cause repository objects to clear their caches when next
 /// accessed.
-pub fn enable_caching(enabled: bool) {
+///
+/// # Safety
+///
+/// This modifies libgit2's process-wide `git_cache__enabled` flag, which object
+/// cache lookups and stores read without synchronization. The caller must
+/// ensure that no other thread performs libgit2 operations that read this flag
+/// while the setter runs, and that no other thread calls this setter
+/// concurrently.
+pub unsafe fn enable_caching(enabled: bool) {
     crate::init();
     let error = unsafe {
         raw::git_libgit2_opts(
@@ -151,7 +165,14 @@ pub unsafe fn get_cached_memory() -> Result<(libc::ssize_t, libc::ssize_t), Erro
 /// significantly improve performance, at the cost of potentially allowing the
 /// creation of objects that reference invalid objects (due to programming
 /// error or repository corruption).
-pub fn strict_object_creation(enabled: bool) {
+///
+/// # Safety
+///
+/// This modifies libgit2's process-wide `git_object__strict_input_validation`
+/// flag, which object creation and parsing read without synchronization. The
+/// caller must ensure that no other thread performs those operations while the
+/// setter runs, and that no other thread calls this setter concurrently.
+pub unsafe fn strict_object_creation(enabled: bool) {
     crate::init();
     let error = unsafe {
         raw::git_libgit2_opts(
@@ -168,7 +189,14 @@ pub fn strict_object_creation(enabled: bool) {
 /// expected hash. Enabled by default, but disabling this can significantly
 /// improve performance, at the cost of relying on repository integrity
 /// without checking it.
-pub fn strict_hash_verification(enabled: bool) {
+///
+/// # Safety
+///
+/// This modifies libgit2's process-wide `git_odb__strict_hash_verification`
+/// flag, which object database reads use without synchronization. The caller
+/// must ensure that no other thread performs those reads while the setter runs,
+/// and that no other thread calls this setter concurrently.
+pub unsafe fn strict_hash_verification(enabled: bool) {
     crate::init();
     let error = unsafe {
         raw::git_libgit2_opts(
@@ -240,6 +268,11 @@ where
 
 /// Set whether or not to verify ownership before performing a repository.
 /// Enabled by default, but disabling this can lead to code execution vulnerabilities.
+///
+/// # Safety
+///
+/// This function is modifying a C global without synchronization, so it is not
+/// thread safe, and should only be called before any thread is spawned.
 pub unsafe fn set_verify_owner_validation(enabled: bool) -> Result<(), Error> {
     crate::init();
     let error = raw::git_libgit2_opts(
@@ -254,6 +287,14 @@ pub unsafe fn set_verify_owner_validation(enabled: bool) -> Result<(), Error> {
 
 /// Set the SSL certificate-authority location to `file`. `file` is the location
 /// of a file containing several certificates concatenated together.
+///
+/// On Apple targets,
+/// setting this stops libgit2 from consulting the system trust store.
+///
+/// # Safety
+///
+/// This function is modifying a C global without synchronization, so it is not
+/// thread safe, and should only be called before any thread is spawned.
 pub unsafe fn set_ssl_cert_file<P>(file: P) -> Result<(), Error>
 where
     P: IntoCString,
@@ -273,6 +314,14 @@ where
 
 /// Set the SSL certificate-authority location to `path`. `path` is the location
 /// of a directory holding several certificates, one per file.
+///
+/// On Apple targets,
+/// setting this stops libgit2 from consulting the system trust store.
+///
+/// # Safety
+///
+/// This function is modifying a C global without synchronization, so it is not
+/// thread safe, and should only be called before any thread is spawned.
 pub unsafe fn set_ssl_cert_dir<P>(path: P) -> Result<(), Error>
 where
     P: IntoCString,
@@ -476,8 +525,13 @@ mod test {
     use super::*;
 
     #[test]
-    fn smoke() {
-        strict_hash_verification(false);
+    fn setters_have_bool_signature() {
+        // A safe `fn` also coerces to an `unsafe fn` pointer, so this only
+        // checks the argument/return shape. The compile-fail test
+        // `opts_unsafe_setters` is the regression test for the unsafe contract.
+        let _: unsafe fn(bool) = enable_caching;
+        let _: unsafe fn(bool) = strict_object_creation;
+        let _: unsafe fn(bool) = strict_hash_verification;
     }
 
     #[test]

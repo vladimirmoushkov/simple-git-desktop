@@ -1,11 +1,13 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.9+1.9.8** (libgit2 1.9.8, a security release) with changes to libgit2 in ten files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what). It replaces the crates.io
-copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (687 files,
-8.7 MB), plus this README; the `.crate` file's SHA-256 (`a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3`)
-is the `checksum` crates.io's API gives for that version. The patches were written against 0.18.8+1.9.7 and apply to
-0.18.9+1.9.8 unchanged (only `util/net.c` moved, by 19 to 41 lines; the hunk headers below keep the 1.9.7 line numbers). `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirteen files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what. It replaces the crates.io
+copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
+plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
+is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
+to 2.0.0 with offsets (the hunk headers below keep the 1.9.7 line numbers), except the `lib.rs` declaration, which moved
+next to `git_credential_ssh_key_from_agent` (the `git_cred_*` names are deprecated in 0.19), and one hunk of `util/net.c`
+(the redirect function), which 2.0 changed around: its own check for control characters in a redirect path stays. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
 are and the diffs below are exact.
 
 ## Why (1: the Git probe)
@@ -1419,19 +1421,19 @@ app tells from a refused key.
 ```diff
 --- a/lib.rs
 +++ b/lib.rs
-@@ -3547,6 +3547,12 @@
-         payload: *mut c_void,
+@@ -3829,6 +3829,12 @@
+         out: *mut *mut git_credential,
+         username: *const c_char,
      ) -> c_int;
-     pub fn git_cred_ssh_key_from_agent(out: *mut *mut git_cred, username: *const c_char) -> c_int;
 +    /// Simple Git Desktop: the agent, offering only the key whose public half is `publickey` (base64).
 +    pub fn git_credential_ssh_key_from_agent_matching(
-+        out: *mut *mut git_cred,
++        out: *mut *mut git_credential,
 +        username: *const c_char,
 +        publickey: *const c_char,
 +    ) -> c_int;
+     #[deprecated(since = "0.19.0", note = "use `git_credential_ssh_key_new`")]
      pub fn git_cred_ssh_key_new(
-         out: *mut *mut git_cred,
-         username: *const c_char,
+         out: *mut *mut git_credential,
 ```
 
 ### 6. attr.c (an attribute lookup does not resolve the folder again)
@@ -1475,9 +1477,145 @@ without and with the patch. Measured at 20,000 files with no attributes, the che
  		error = git_fs_path_dirname_r(&dir, path);
 ```
 
+### 7. diff_generate.c (a read never refreshes the index)
+
+libgit2 2.0 made a status or a working-folder diff refresh the stat data of index entries it finds unchanged, and write the
+index, "on a best-effort basis" unless the caller says otherwise (`git_index_update_t`, `GIT_INDEX_UPDATE_DEFAULT`). The app
+writes the index only under its own `index.lock` (`IndexTxn`), and Git may hold that lock at the same moment; a read that
+writes the file behind both changes what they are working on. The patch makes the default "no update", as in libgit2 1.9.
+A caller that wants the refresh still asks for it (`GIT_INDEX_UPDATE_BEST_EFFORT` or `_REQUIRED`); the app never does.
+
+Test: `cargo test -p sgd_core --test native_index_untouched` (the index file's bytes and modification time are the same
+after the engine's status, a working-folder diff and a refresh, on a checkout whose files are racily clean).
+
+```diff
+--- a/libgit2/src/libgit2/diff_generate.c
++++ b/libgit2/src/libgit2/diff_generate.c
+@@ -1296,10 +1296,16 @@
+ 	    (index = git_iterator_index(index_iter)) == NULL)
+ 		mode = GIT_INDEX_UPDATE_NONE;
+ 
++	/*
++	 * Simple Git Desktop: a read never writes the index unless its caller
++	 * asks for it (GIT_INDEX_UPDATE_BEST_EFFORT or _REQUIRED), as in
++	 * libgit2 1.9. The app writes the index only under its own lock, and a
++	 * status or diff that refreshed the stat data behind it would change
++	 * the file the app (or Git, which may hold index.lock) is working on.
++	 * See third_party/libgit2-sys/README.md in the repository.
++	 */
+ 	if (mode == GIT_INDEX_UPDATE_DEFAULT)
+-		mode = git_index__optional_locks_enabled(diff->base.repo) ?
+-			GIT_INDEX_UPDATE_BEST_EFFORT :
+-			GIT_INDEX_UPDATE_NONE;
++		mode = GIT_INDEX_UPDATE_NONE;
+ 
+ 	/*
+ 	 * A best-effort update must not write an in-memory index, nor
+```
+
+### 8. repository.c (the longest repository folder on Windows, as in 1.9)
+
+Before it opens a repository on Windows, libgit2 checks that the folder leaves room for its longest file name below it
+(`objects/pack/pack-<id>.pack.lock`) within `MAX_PATH`. libgit2 2.0 reserves room for a SHA-256 id (64 characters) for
+every repository, 1.9 for a SHA-1 id (40), so a repository whose folder is within 24 characters of 1.9's limit no
+longer opened, SHA-1 or not (`native_conflict_attrs` makes such a folder). The patch reserves the SHA-1 length again; a
+SHA-256 repository near the limit fails at the file that is too long, with libgit2's "path too long".
+
+Test: `cargo test -p sgd_core --test native_conflict_attrs`.
+
+```diff
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -257,9 +257,16 @@
+ 	 * include the reference name, but will be validated when the
+ 	 * path is constructed.)
+ 	 */
++	/*
++	 * Simple Git Desktop: the SHA-1 length, as in libgit2 1.9. With the
++	 * SHA-256 length (2.0), a repository whose folder is within 24
++	 * characters of 1.9's limit no longer opens on Windows, SHA-1 or not;
++	 * a SHA-256 repository near the limit fails at the file that is too
++	 * long instead. See third_party/libgit2-sys/README.md.
++	 */
+ 	static size_t suffix_len =
+ 		CONST_STRLEN("objects/pack/pack-.pack.lock") +
+-		GIT_OID_MAX_HEXSIZE;
++		GIT_OID_SHA1_HEXSIZE;
+ 
+ 	return git_fs_path_validate_str_length_with_suffix(
+ 		path, suffix_len);
+```
+
+### 9. index.c (an index extension that libgit2 does not know is not written back)
+
+libgit2 2.0 keeps a copy of every optional index extension it does not know and writes it back with the changed
+entries; 1.9 left them out, and so does Git with one it does not know. Four of them describe the index as it was before
+the write: the file monitor's data (`FSMN`), the untracked cache (`UNTR`) and the offsets of the entries (`EOIE`,
+`IEOT`). Git would trust them afterwards. The patch leaves them out again; Git makes them anew at its next index write.
+A mandatory extension that libgit2 does not know is still an error.
+
+Tests: `cargo test -p sgd_core --test native_write_safety index_features` (each extension) and `t6_with_gits_own_monitor`.
+
+```diff
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -328,16 +328,6 @@ static int extension_cmp(const void *a, const void *b)
+ 		sizeof(info_a->signature));
+ }
+ 
+-static int extension_ondup(void **existing, void *new)
+-{
+-	const struct index_extension *info = *existing;
+-
+-	GIT_UNUSED(new);
+-
+-	git_error_set(GIT_ERROR_INDEX, "found duplicate extension '%.4s'", info->header.signature);
+-	return GIT_EEXISTS;
+-}
+-
+ static void index_entry_free(git_index_entry *entry)
+ {
+ 	if (!entry)
+@@ -2849,7 +2839,6 @@ static int read_header(struct index_header *dest, const void *buffer)
+ 
+ static int read_extension(size_t *read_len, git_index *index, size_t checksum_size, const char *buffer, size_t buffer_size)
+ {
+-	struct index_extension *ext;
+ 	struct index_extension_header dest;
+ 	size_t total_size;
+ 
+@@ -2878,18 +2867,14 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
+ 		} else if (memcmp(dest.signature, INDEX_EXT_CONFLICT_NAME_SIG, 4) == 0) {
+ 			if (read_conflict_names(index, buffer + 8, dest.extension_size) < 0)
+ 				return -1;
+-		} else {
+-			/* Unknown extension; keep a copy of this. */
+-			ext = git__malloc(total_size);
+-			GIT_ERROR_CHECK_ALLOC(ext);
+-
+-			memcpy(ext->header.signature, dest.signature, 4);
+-			ext->header.extension_size = dest.extension_size;
+-
+-			memcpy(ext->data, buffer + sizeof(struct index_extension_header), ext->header.extension_size);
+-
+-			git_vector_insert_sorted(&index->extensions, ext, extension_ondup);
+ 		}
++		/*
++		 * Simple Git Desktop: any other optional extension is left out, as in
++		 * libgit2 1.9 and in Git. 2.0 keeps a copy and writes it back, but the
++		 * file monitor's data (FSMN), the untracked cache (UNTR) and the entry
++		 * offsets (EOIE, IEOT) describe the index as it was before the write.
++		 * See third_party/libgit2-sys/README.md.
++		 */
+ 	} else {
+ 		/* we cannot handle non-ignorable extensions */
+ 		git_error_set(GIT_ERROR_INDEX, "unsupported mandatory extension: '%.4s'", dest.signature);
+```
+
 ## Licence
 
-libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); the crate's own files are MIT OR Apache-2.0
+libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
+Git) is BSD-3-Clause, "Copyright (c) 2020, Google LLC" (`libgit2/deps/reftable/LICENSE`); the crate's own files are MIT OR Apache-2.0
 (`LICENSE-MIT`, `LICENSE-APACHE`). A modified libgit2 stays under its licence, and this folder is its source. The licence
 files are unchanged. `tools/gpui/licences.py` (`REVIEWED`) records the decision, and the generated
 `licenses/THIRD-PARTY-LICENSES.txt` lists the crate as coming from this folder.

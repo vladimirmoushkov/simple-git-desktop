@@ -147,8 +147,10 @@ fn blob_within(repo: &Repository, id: Oid, limit: u64) -> Option<git2::Blob<'_>>
 
 fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
     let mut options = DiffOptions::new();
+    // git2 0.22 refuses a path with a NUL byte, which no Git path has; the comparison reads two buffers, which no pathspec
+    // narrows, so a refusal changes nothing.
+    let _ = options.pathspec(path);
     options
-        .pathspec(path)
         .disable_pathspec_match(true)
         .context_lines(3)
         .interhunk_lines(config.get_i32("diff.interhunkcontext").ok().filter(|lines| *lines > 0).unwrap_or(0) as u32)

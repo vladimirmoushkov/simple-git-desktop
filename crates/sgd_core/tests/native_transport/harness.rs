@@ -286,7 +286,6 @@ pub fn init() -> &'static Init {
         unsafe {
             use git2::{ConfigLevel, opts::set_search_path};
             set_search_path(ConfigLevel::System, &empty).unwrap();
-            set_search_path(ConfigLevel::ProgramData, &empty).unwrap();
             set_search_path(ConfigLevel::Global, &home).unwrap();
             set_search_path(ConfigLevel::XDG, home.join(".config").join("git")).unwrap();
         }

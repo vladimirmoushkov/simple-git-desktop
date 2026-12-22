@@ -142,7 +142,7 @@ impl Git {
                 continue;
             }
             let (rank, scope) = match level {
-                ConfigLevel::ProgramData | ConfigLevel::System => (1, "system"),
+                ConfigLevel::System => (1, "system"),
                 ConfigLevel::XDG => (2, "global"),
                 ConfigLevel::Global => (3, "global"),
                 ConfigLevel::Local => (4, "local"),

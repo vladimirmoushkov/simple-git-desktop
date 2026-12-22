@@ -1,7 +1,282 @@
 # Changelog
 
-## 0.21.0 - TBD
-[0.20.4...main](https://github.com/rust-lang/git2-rs/compare/git2-0.20.4...main)
+## 0.22.0 - 2026-12-20
+[0.21.0...0.22.0](https://github.com/rust-lang/git2-rs/compare/git2-0.21.0...git2-0.22.0)
+
+### Added
+
+- Added `RepositoryInitOptions::ref_format()` to select ref storage format for new repositories.
+  [#1360](https://github.com/rust-lang/git2-rs/pull/1360)
+- Added `Config::create_from_str()` for building an in-memory configuration from a string.
+  [#1249](https://github.com/rust-lang/git2-rs/pull/1249)
+- `Branch` now implements `PartialEq`, `Eq`, `PartialOrd`, and `Ord`,
+  comparing the underlying `Reference`s.
+  [#1234](https://github.com/rust-lang/git2-rs/pull/1234)
+- Added `DiffDelta::similarity()`.
+  [#1285](https://github.com/rust-lang/git2-rs/pull/1285)
+- Implemented `Default` for `ApplyOptions`, `CherrypickOptions`, `DiffPatchidOptions`,
+  `RepositoryInitOptions`, `RevertOptions`, `WorktreeAddOptions`, and `WorktreePruneOptions`.
+  [#1291](https://github.com/rust-lang/git2-rs/pull/1291)
+- Added `is_empty()` to `MessageTrailersStrs`, `MessageTrailersBytes`, `OdbObject`, and `Rebase`.
+  [#1291](https://github.com/rust-lang/git2-rs/pull/1291)
+- Added these APIs so a stateless smart subtransport can ask the remote's credential callback:
+  - `Cred::userpass()`
+  - `SmartSubtransportStreamWithContext`
+  - `Transport::smart_rpc_with_context()`
+  - `TransportContext`
+  - `TransportContext::credentials()`
+  <!-- -->
+  [#1390](https://github.com/rust-lang/git2-rs/pull/1390)
+- A stream of a `Transport::smart_rpc_with_context()` transport can fail with a `git2::Error`
+  that reaches the caller of the remote operation.
+  [#1390](https://github.com/rust-lang/git2-rs/pull/1390)
+- Added `RevparseMode::is_single()`.
+  Deprecated `RevparseMode::is_no_single()`, use `RevparseMode::is_single()` instead.
+  [#1391](https://github.com/rust-lang/git2-rs/pull/1391)
+
+### Changed
+
+- ❗ Linking against a system libgit2 now requires 2.0.x.
+  [#1363](https://github.com/rust-lang/git2-rs/pull/1363)
+- ❗ SHA-256 support is no longer experimental.
+  The `unstable-sha256` Cargo feature is removed,
+  and `ObjectFormat::Sha256` and `Oid::ZERO_SHA256` are always available.
+  [#1363](https://github.com/rust-lang/git2-rs/pull/1363)
+- ❗ `Reference` and `Branch` equality and ordering now take the reference name into account,
+  following [libgit2#6346](https://github.com/libgit2/libgit2/pull/6346).
+  Two branches pointing at the same commit are no longer equal.
+  [#1363](https://github.com/rust-lang/git2-rs/pull/1363)
+- ❗ `RepositoryInitOptions::workdir_path()` no longer appends `.git` to the repository path.
+  [#1363](https://github.com/rust-lang/git2-rs/pull/1363)
+- ❗ Status and workdir diffs now refresh stale index entries on a best-effort basis.
+  `update_index(false)` opts out.
+  [#1396](https://github.com/rust-lang/git2-rs/pull/1396)
+- ❗ `StatusOptions::recurse_untracked_dirs()` now has no effect without `include_untracked(true)`.
+  [#1396](https://github.com/rust-lang/git2-rs/pull/1396)
+- ❗ The `CheckoutBuilder::progress()` callback is now also called while checkout plans its work.
+  [#1396](https://github.com/rust-lang/git2-rs/pull/1396)
+- ❗ Returning `false` from the `CheckoutBuilder::notify()` callback now returns an error instead of `Ok`.
+  [#1396](https://github.com/rust-lang/git2-rs/pull/1396)
+- ❗ `Branch::name()` now returns `Result<&str, Error>` instead of `Result<Option<&str>, Error>`,
+  and a non-UTF-8 name is an error.
+  [#1274](https://github.com/rust-lang/git2-rs/pull/1274)
+- ❗ `Repository::get_attr()` now returns an error for a non-UTF-8 value instead of `Ok(None)`.
+  [#1274](https://github.com/rust-lang/git2-rs/pull/1274)
+- ❗ `StringArray` iterators now yield `Result<&str, Error>` instead of `Result<Option<&str>, Error>`.
+  [#1266](https://github.com/rust-lang/git2-rs/pull/1266)
+- ❗ These methods now return `Result<&mut Self, Error>`
+  and return an error instead of panicking when the input contains a NUL byte:
+  - `CheckoutBuilder::ancestor_label()`
+  - `CheckoutBuilder::our_label()`
+  - `CheckoutBuilder::path()`
+  - `CheckoutBuilder::their_label()`
+  - `DescribeFormatOptions::dirty_suffix()`
+  - `DescribeOptions::pattern()`
+  - `DiffOptions::new_prefix()`
+  - `DiffOptions::old_prefix()`
+  - `DiffOptions::pathspec()`
+  - `EmailCreateOptions::subject_prefix()`
+  - `FetchOptions::custom_headers()`
+  - `MergeFileInput::path()`
+  - `MergeFileOptions::ancestor_label()`
+  - `MergeFileOptions::our_label()`
+  - `MergeFileOptions::their_label()`
+  - `ProxyOptions::url()`
+  - `PushOptions::custom_headers()`
+  - `PushOptions::remote_push_options()`
+  - `RebaseOptions::rewrite_notes_ref()`
+  - `RepoBuilder::branch()`
+  - `RepositoryInitOptions::description()`
+  - `RepositoryInitOptions::initial_head()`
+  - `RepositoryInitOptions::origin_url()`
+  - `RepositoryInitOptions::template_path()`
+  - `RepositoryInitOptions::workdir_path()`
+  - `StashSaveOptions::pathspec()`
+  - `StatusOptions::pathspec()`
+  - `TreeUpdateBuilder::remove()`
+  - `TreeUpdateBuilder::upsert()`
+  <!-- -->
+  [#1295](https://github.com/rust-lang/git2-rs/pull/1295)
+  [#1296](https://github.com/rust-lang/git2-rs/pull/1296)
+  [#1368](https://github.com/rust-lang/git2-rs/pull/1368)
+- ❗ These methods now require `&mut self`:
+  - `Repository::remove_namespace()`
+  - `Repository::set_namespace()`
+  - `Repository::set_namespace_bytes()`
+  - `Repository::set_workdir()`
+  <!-- -->
+  [#1343](https://github.com/rust-lang/git2-rs/pull/1343)
+  [#1344](https://github.com/rust-lang/git2-rs/pull/1344)
+- ❗ `Diff` no longer implements `Send`.
+  [#1342](https://github.com/rust-lang/git2-rs/pull/1342)
+- ❗ `Reflog<'repo>` now borrows the `Repository` it came from.
+  [#1355](https://github.com/rust-lang/git2-rs/pull/1355)
+- ❗ These constructors now borrow the supplied `Odb` for the indexer's lifetime:
+  - `Indexer::new()`
+  - `Indexer::new_ext()`
+  <!-- -->
+  [#1353](https://github.com/rust-lang/git2-rs/pull/1353)
+- ❗ `OdbWriter::finalize()` now consumes the writer.
+  [#1345](https://github.com/rust-lang/git2-rs/pull/1345)
+- ❗ These functions are now `unsafe`,
+  as callers must ensure that no other thread reads or writes the affected global setting during the call:
+  - `opts::enable_caching()`
+  - `opts::strict_hash_verification()`
+  - `opts::strict_object_creation()`
+  <!-- -->
+  [#1362](https://github.com/rust-lang/git2-rs/pull/1362)
+- ❗ The `Refspec` returned by `Remote::get_refspec()` now borrows the `Remote`
+  instead of the `Repository`.
+  Holding it past the `Remote` was a use-after-free.
+  [#1287](https://github.com/rust-lang/git2-rs/pull/1287)
+- ❗ The `PathspecMatchList` returned by `Pathspec::match_diff()` now borrows the `Diff`
+  instead of the `Pathspec`.
+  Holding it past the `Diff` was a use-after-free.
+  [#1386](https://github.com/rust-lang/git2-rs/pull/1386)
+- ❗ `Transport` now borrows the `Remote` it was created for.
+  Holding it past the `Remote` was a use-after-free.
+  [#1395](https://github.com/rust-lang/git2-rs/pull/1395)
+- ❗ `CloneLocal` is now `#[non_exhaustive]`, and the hidden `__Nonexhaustive` variant is removed.
+  [#1291](https://github.com/rust-lang/git2-rs/pull/1291)
+- ❗ Removed deprecated APIs:
+  - `Diff::format_email()`, replaced by `Email::from_diff()`
+  - `Oid::zero()`, replaced by `Oid::ZERO_SHA1`
+  - `PackBuilder::hash()`, replaced by `PackBuilder::name()`
+  - `RepoBuilder::hardlinks()`, replaced by `RepoBuilder::clone_local()`
+  - `RepoBuilder::local()`, replaced by `RepoBuilder::clone_local()`
+  - `TransportProgress`, replaced by `IndexerProgress`
+  <!-- -->
+  [#1326](https://github.com/rust-lang/git2-rs/pull/1326)
+  [#1327](https://github.com/rust-lang/git2-rs/pull/1327)
+- ❗ Removed APIs that libgit2 2.0 makes obsolete:
+  - `ConfigLevel::ProgramData`, which has no replacement
+  - `RepositoryInitOptions::no_dotgit_dir()`, replaced by `RepositoryInitOptions::workdir_path()`
+  <!-- -->
+  [#1363](https://github.com/rust-lang/git2-rs/pull/1363)
+- ❗ `Submodule::url_bytes()` now returns `Option<&[u8]>` instead of `&[u8]`.
+  Also deprecated `Submodule::opt_url_bytes()`, use `Submodule::url_bytes()` instead.
+  [#1398](https://github.com/rust-lang/git2-rs/pull/1398)
+- ❗ Removed type aliases that no public API uses:
+  - `StashApplyProgressCb`
+  - `StashCb`
+  [#1398](https://github.com/rust-lang/git2-rs/pull/1398)
+- The `log` dependency is now optional and enabled by the `cred` Cargo feature.
+  [#1369](https://github.com/rust-lang/git2-rs/pull/1369)
+- `opts::get_extensions()` now includes `refstorage` by default.
+  [#1363](https://github.com/rust-lang/git2-rs/pull/1363)
+- Declared the minimum supported Rust version as 1.87.
+  [#1277](https://github.com/rust-lang/git2-rs/pull/1277)
+- HTTPS on Apple targets now uses OpenSSL instead of Secure Transport.
+  This enables TLS 1.3 and post-quantum cryptography there.
+  [#1397](https://github.com/rust-lang/git2-rs/pull/1397)
+
+### Fixed
+
+- A panic in a `CheckoutBuilder` callback now stops the checkout and propagates to the caller.
+  [#1396](https://github.com/rust-lang/git2-rs/pull/1396)
+  [#1402](https://github.com/rust-lang/git2-rs/pull/1402)
+- Fixed an out-of-bounds read of an index entry's path
+  when the index file stores a longer path length.
+  [#1370](https://github.com/rust-lang/git2-rs/pull/1370)
+- Fixed memory leaks in these methods:
+  - `Indexer::new()`, when it returns an error
+  - `Odb::packwriter()`, when it returns an error
+  - `PackBuilder::write()`
+  - `Repository::author_from_env()`
+  - `Repository::committer_from_env()`
+  <!-- -->
+  [#1364](https://github.com/rust-lang/git2-rs/pull/1364)
+  [#1371](https://github.com/rust-lang/git2-rs/pull/1371)
+  [#1384](https://github.com/rust-lang/git2-rs/pull/1384)
+- Fixed a use-after-free when the options are moved after registering one of these callbacks:
+  - `ApplyOptions::delta_callback()`
+  - `ApplyOptions::hunk_callback()`
+  - `StashApplyOptions::progress_cb()`
+  <!-- -->
+  [#1392](https://github.com/rust-lang/git2-rs/pull/1392)
+- Errors from custom transport factories and `SmartSubtransport::close()`
+  now preserve the original error class and message.
+  [#1349](https://github.com/rust-lang/git2-rs/pull/1349)
+- These functions now return `false`, `None`, or an error instead of panicking
+  when a string argument contains a NUL byte:
+  - `ObjectType::from_str()`
+  - `Refspec::src_matches()`
+  - `Refspec::dst_matches()`
+  - `Refspec::transform()`
+  - `Refspec::rtransform()`
+  - `Transaction::lock_ref()`
+  - `Transaction::set_target()`
+  - `Transaction::set_symbolic_target()`
+  - `Transaction::set_reflog()`
+  - `Transaction::remove()`
+  - `Tree::get_name()`
+  - `Tree::get_name_bytes()`
+  - `Remote::is_valid_name()`
+  - `Tag::is_valid_name()`
+  <!-- -->
+  [#1290](https://github.com/rust-lang/git2-rs/pull/1290)
+  [#1294](https://github.com/rust-lang/git2-rs/pull/1294)
+  [#1308](https://github.com/rust-lang/git2-rs/pull/1308)
+- Fixed `merge_file()` failing with an empty error message
+  when called before anything else initialized libgit2.
+  [#1315](https://github.com/rust-lang/git2-rs/pull/1315)
+- Fixed assertion failures in `Blame::blame_buffer()` with an empty buffer.
+  [#1289](https://github.com/rust-lang/git2-rs/pull/1289)
+- Fixed unsoundness in `MergeFileResult::content()` and `DiffBinaryFile::data()` for empty content.
+  [#1279](https://github.com/rust-lang/git2-rs/pull/1279)
+  [#1282](https://github.com/rust-lang/git2-rs/pull/1282)
+- The `Index::add_all()`, `Index::remove_all()`, and `Index::update_all()` callbacks
+  no longer panic when the matched pathspec is empty;
+  they receive an empty slice instead.
+  [#1267](https://github.com/rust-lang/git2-rs/pull/1267)
+  [#1273](https://github.com/rust-lang/git2-rs/pull/1273)
+
+### Documentation
+
+- Documented the `stage` parameter of these methods:
+  - `Index::get_path()`
+  - `Index::remove()`
+  - `Index::remove_dir()`
+  <!-- -->
+  [#1382](https://github.com/rust-lang/git2-rs/pull/1382)
+- Fixed `RepoBuilder` documentation indentation.
+  [#1298](https://github.com/rust-lang/git2-rs/pull/1298)
+- Fixed intra-doc links.
+  [#1319](https://github.com/rust-lang/git2-rs/pull/1319)
+
+### Internals
+
+- Skipped the `git_rebase_operation` check in systest, which fails to compile with clang 21.
+  [#1261](https://github.com/rust-lang/git2-rs/pull/1261)
+- Fixed changelogs and `html_root_url` missed in the 0.21.0 release.
+  [#1264](https://github.com/rust-lang/git2-rs/pull/1264)
+- Reduced the amount of code in `unsafe` blocks.
+  [#1271](https://github.com/rust-lang/git2-rs/pull/1271)
+  [#1306](https://github.com/rust-lang/git2-rs/pull/1306)
+- Added clippy to CI and addressed its lints.
+  [#1280](https://github.com/rust-lang/git2-rs/pull/1280)
+  [#1292](https://github.com/rust-lang/git2-rs/pull/1292)
+  [#1293](https://github.com/rust-lang/git2-rs/pull/1293)
+  [#1299](https://github.com/rust-lang/git2-rs/pull/1299)
+  [#1318](https://github.com/rust-lang/git2-rs/pull/1318)
+- Switched to trusted publishing.
+  [#1312](https://github.com/rust-lang/git2-rs/pull/1312)
+- Added regression tests for behavior changes in libgit2 2.0.
+  [#1329](https://github.com/rust-lang/git2-rs/pull/1329)
+- Restricted workflow token permissions.
+  [#1350](https://github.com/rust-lang/git2-rs/pull/1350)
+- Enabled manual test runs in GitHub Actions.
+  [#1351](https://github.com/rust-lang/git2-rs/pull/1351)
+- Sped up CI:
+  - Ran the Windows HTTPS and SSH tests in a separate job.
+  - Skipped building libgit2 for compile-fail tests.
+  - Reduced debug info in builds.
+  <!-- -->
+  [#1399](https://github.com/rust-lang/git2-rs/pull/1399)
+  [#1400](https://github.com/rust-lang/git2-rs/pull/1400)
+
+## 0.21.0 - 2026-05-18
+[0.20.4...0.21.0](https://github.com/rust-lang/git2-rs/compare/git2-0.20.4...git2-0.21.0)
 
 ### Added
 

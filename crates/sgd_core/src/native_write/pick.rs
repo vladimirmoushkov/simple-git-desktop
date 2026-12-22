@@ -818,7 +818,7 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         let mut options = git2::DiffOptions::new();
         options.disable_pathspec_match(true);
         for path in &ordinary {
-            options.pathspec(path);
+            options.pathspec(path).map_err(|e| super::fatal(&e))?;
         }
         let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
         let dirty = diff

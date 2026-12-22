@@ -3,7 +3,6 @@ use std::marker;
 use std::ops::Range;
 use std::path::Path;
 use std::ptr;
-use std::slice;
 
 use libc::{c_char, c_int, c_uint, c_void, size_t};
 
@@ -48,6 +47,10 @@ pub struct IndexConflict {
 /// Used by `Index::{add_all,remove_all,update_all}`.  The first argument is the
 /// path, and the second is the pathspec that matched it.  Return 0 to confirm
 /// the operation on the item, > 0 to skip the item, and < 0 to abort the scan.
+///
+/// An empty pathspec means that either no pathspecs were specified or one of
+/// them was the empty string, both of which mean "match all paths" in
+/// libgit2.
 pub type IndexMatchedPath<'a> = dyn FnMut(&Path, &[u8]) -> i32 + 'a;
 
 /// A structure to represent an entry or a file inside of an index.
@@ -104,21 +107,13 @@ impl Index {
     pub fn new_ext(format: ObjectFormat) -> Result<Index, Error> {
         crate::init();
         let mut raw = ptr::null_mut();
+        let mut opts: raw::git_index_options = unsafe { std::mem::zeroed() };
+        opts.version = raw::GIT_INDEX_OPTIONS_VERSION;
+        opts.oid_type = format.raw();
         unsafe {
-            #[cfg(not(feature = "unstable-sha256"))]
-            {
-                let _ = format;
-                try_call!(raw::git_index_new(&mut raw));
-            }
-            #[cfg(feature = "unstable-sha256")]
-            {
-                let mut opts: raw::git_index_options = std::mem::zeroed();
-                opts.version = raw::GIT_INDEX_OPTIONS_VERSION;
-                opts.oid_type = format.raw();
-                try_call!(raw::git_index_new(&mut raw, &opts));
-            }
-            Ok(Binding::from_raw(raw))
+            try_call!(raw::git_index_new_ext(&mut raw, &opts));
         }
+        Ok(unsafe { Binding::from_raw(raw) })
     }
 
     /// Create a new bare Git index object as a memory representation of the Git
@@ -144,21 +139,11 @@ impl Index {
         let mut raw = ptr::null_mut();
         // Normal file path OK (does not need Windows conversion).
         let index_path = index_path.into_c_string()?;
-        unsafe {
-            #[cfg(not(feature = "unstable-sha256"))]
-            {
-                let _ = format;
-                try_call!(raw::git_index_open(&mut raw, index_path));
-            }
-            #[cfg(feature = "unstable-sha256")]
-            {
-                let mut opts: raw::git_index_options = std::mem::zeroed();
-                opts.version = raw::GIT_INDEX_OPTIONS_VERSION;
-                opts.oid_type = format.raw();
-                try_call!(raw::git_index_open(&mut raw, index_path, &opts));
-            }
-            Ok(Binding::from_raw(raw))
-        }
+        let mut opts: raw::git_index_options = unsafe { std::mem::zeroed() };
+        opts.version = raw::GIT_INDEX_OPTIONS_VERSION;
+        opts.oid_type = format.raw();
+        unsafe { try_call!(raw::git_index_open_ext(&mut raw, index_path, &opts)) };
+        Ok(unsafe { Binding::from_raw(raw) })
     }
 
     /// Get index on-disk version.
@@ -201,30 +186,30 @@ impl Index {
             flags |= raw::GIT_INDEX_ENTRY_NAMEMASK;
         }
 
+        let raw = raw::git_index_entry {
+            dev: entry.dev,
+            ino: entry.ino,
+            mode: entry.mode,
+            uid: entry.uid,
+            gid: entry.gid,
+            file_size: entry.file_size,
+            id: unsafe { *entry.id.raw() },
+            flags,
+            flags_extended: entry.flags_extended,
+            path: path.as_ptr(),
+            mtime: raw::git_index_time {
+                seconds: entry.mtime.seconds(),
+                nanoseconds: entry.mtime.nanoseconds(),
+            },
+            ctime: raw::git_index_time {
+                seconds: entry.ctime.seconds(),
+                nanoseconds: entry.ctime.nanoseconds(),
+            },
+        };
         unsafe {
-            let raw = raw::git_index_entry {
-                dev: entry.dev,
-                ino: entry.ino,
-                mode: entry.mode,
-                uid: entry.uid,
-                gid: entry.gid,
-                file_size: entry.file_size,
-                id: *entry.id.raw(),
-                flags,
-                flags_extended: entry.flags_extended,
-                path: path.as_ptr(),
-                mtime: raw::git_index_time {
-                    seconds: entry.mtime.seconds(),
-                    nanoseconds: entry.mtime.nanoseconds(),
-                },
-                ctime: raw::git_index_time {
-                    seconds: entry.ctime.seconds(),
-                    nanoseconds: entry.ctime.nanoseconds(),
-                },
-            };
             try_call!(raw::git_index_add(self.raw, &raw));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Add or update an index entry from a buffer in memory
@@ -258,33 +243,33 @@ impl Index {
             flags |= raw::GIT_INDEX_ENTRY_NAMEMASK;
         }
 
-        unsafe {
-            let raw = raw::git_index_entry {
-                dev: entry.dev,
-                ino: entry.ino,
-                mode: entry.mode,
-                uid: entry.uid,
-                gid: entry.gid,
-                file_size: entry.file_size,
-                id: *entry.id.raw(),
-                flags,
-                flags_extended: entry.flags_extended,
-                path: path.as_ptr(),
-                mtime: raw::git_index_time {
-                    seconds: entry.mtime.seconds(),
-                    nanoseconds: entry.mtime.nanoseconds(),
-                },
-                ctime: raw::git_index_time {
-                    seconds: entry.ctime.seconds(),
-                    nanoseconds: entry.ctime.nanoseconds(),
-                },
-            };
+        let raw = raw::git_index_entry {
+            dev: entry.dev,
+            ino: entry.ino,
+            mode: entry.mode,
+            uid: entry.uid,
+            gid: entry.gid,
+            file_size: entry.file_size,
+            id: unsafe { *entry.id.raw() },
+            flags,
+            flags_extended: entry.flags_extended,
+            path: path.as_ptr(),
+            mtime: raw::git_index_time {
+                seconds: entry.mtime.seconds(),
+                nanoseconds: entry.mtime.nanoseconds(),
+            },
+            ctime: raw::git_index_time {
+                seconds: entry.ctime.seconds(),
+                nanoseconds: entry.ctime.nanoseconds(),
+            },
+        };
 
-            let ptr = data.as_ptr() as *const c_void;
-            let len = data.len() as size_t;
-            try_call!(raw::git_index_add_frombuffer(self.raw, &raw, ptr, len));
-            Ok(())
+        let ptr = data.as_ptr() as *const c_void;
+        let len = data.len() as size_t;
+        unsafe {
+            try_call!(raw::git_index_add_from_buffer(self.raw, &raw, ptr, len));
         }
+        Ok(())
     }
 
     /// Add or update an index entry from a file on disk
@@ -304,8 +289,8 @@ impl Index {
         let posix_path = path_to_repo_path(path)?;
         unsafe {
             try_call!(raw::git_index_add_bypath(self.raw, posix_path));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Add or update index entries matching files in the working directory.
@@ -404,13 +389,11 @@ impl Index {
 
     /// Get one of the entries in the index by its position.
     pub fn get(&self, n: usize) -> Option<IndexEntry> {
-        unsafe {
-            let ptr = raw::git_index_get_byindex(self.raw, n as size_t);
-            if ptr.is_null() {
-                None
-            } else {
-                Some(Binding::from_raw(*ptr))
-            }
+        let ptr = unsafe { raw::git_index_get_byindex(self.raw, n as size_t) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { Binding::from_raw(*ptr) })
         }
     }
 
@@ -436,15 +419,18 @@ impl Index {
     }
 
     /// Get one of the entries in the index by its path.
+    ///
+    /// `stage` selects which version of the path to get. See
+    /// [`git_index_stage_t`] for the values.
+    ///
+    /// [`git_index_stage_t`]: https://libgit2.org/docs/reference/main/index/git_index_stage_t.html
     pub fn get_path(&self, path: &Path, stage: i32) -> Option<IndexEntry> {
         let path = path_to_repo_path(path).unwrap();
-        unsafe {
-            let ptr = call!(raw::git_index_get_bypath(self.raw, path, stage as c_int));
-            if ptr.is_null() {
-                None
-            } else {
-                Some(Binding::from_raw(*ptr))
-            }
+        let ptr = unsafe { call!(raw::git_index_get_bypath(self.raw, path, stage as c_int)) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { Binding::from_raw(*ptr) })
         }
     }
 
@@ -470,22 +456,21 @@ impl Index {
                 self.raw,
                 path
             ));
-
-            Ok(IndexConflict {
-                ancestor: match ancestor.is_null() {
-                    false => Some(IndexEntry::from_raw(*ancestor)),
-                    true => None,
-                },
-                our: match our.is_null() {
-                    false => Some(IndexEntry::from_raw(*our)),
-                    true => None,
-                },
-                their: match their.is_null() {
-                    false => Some(IndexEntry::from_raw(*their)),
-                    true => None,
-                },
-            })
         }
+        Ok(IndexConflict {
+            ancestor: match ancestor.is_null() {
+                false => Some(unsafe { IndexEntry::from_raw(*ancestor) }),
+                true => None,
+            },
+            our: match our.is_null() {
+                false => Some(unsafe { IndexEntry::from_raw(*our) }),
+                true => None,
+            },
+            their: match their.is_null() {
+                false => Some(unsafe { IndexEntry::from_raw(*their) }),
+                true => None,
+            },
+        })
     }
 
     /// Get the full path to the index file on disk.
@@ -524,6 +509,11 @@ impl Index {
     }
 
     /// Remove an entry from the index
+    ///
+    /// `stage` selects which version of the path to remove. See
+    /// [`git_index_stage_t`] for the values.
+    ///
+    /// [`git_index_stage_t`]: https://libgit2.org/docs/reference/main/index/git_index_stage_t.html
     pub fn remove(&mut self, path: &Path, stage: i32) -> Result<(), Error> {
         let path = path_to_repo_path(path)?;
         unsafe {
@@ -549,6 +539,11 @@ impl Index {
     }
 
     /// Remove all entries from the index under a given directory.
+    ///
+    /// Only entries at the given `stage` are removed. See
+    /// [`git_index_stage_t`] for the values.
+    ///
+    /// [`git_index_stage_t`]: https://libgit2.org/docs/reference/main/index/git_index_stage_t.html
     pub fn remove_dir(&mut self, path: &Path, stage: i32) -> Result<(), Error> {
         let path = path_to_repo_path(path)?;
         unsafe {
@@ -690,8 +685,8 @@ impl Index {
                 self.raw,
                 entry_path
             ));
-            Ok(at_pos)
         }
+        Ok(at_pos)
     }
 }
 
@@ -714,30 +709,28 @@ impl IndexEntry {
             flags |= raw::GIT_INDEX_ENTRY_NAMEMASK;
         }
 
-        unsafe {
-            let raw = raw::git_index_entry {
-                dev: self.dev,
-                ino: self.ino,
-                mode: self.mode,
-                uid: self.uid,
-                gid: self.gid,
-                file_size: self.file_size,
-                id: *self.id.raw(),
-                flags,
-                flags_extended: self.flags_extended,
-                path: path.as_ptr(),
-                mtime: raw::git_index_time {
-                    seconds: self.mtime.seconds(),
-                    nanoseconds: self.mtime.nanoseconds(),
-                },
-                ctime: raw::git_index_time {
-                    seconds: self.ctime.seconds(),
-                    nanoseconds: self.ctime.nanoseconds(),
-                },
-            };
+        let raw = raw::git_index_entry {
+            dev: self.dev,
+            ino: self.ino,
+            mode: self.mode,
+            uid: self.uid,
+            gid: self.gid,
+            file_size: self.file_size,
+            id: unsafe { *self.id.raw() },
+            flags,
+            flags_extended: self.flags_extended,
+            path: path.as_ptr(),
+            mtime: raw::git_index_time {
+                seconds: self.mtime.seconds(),
+                nanoseconds: self.mtime.nanoseconds(),
+            },
+            ctime: raw::git_index_time {
+                seconds: self.ctime.seconds(),
+                nanoseconds: self.ctime.nanoseconds(),
+            },
+        };
 
-            Ok((raw, path))
-        }
+        Ok((raw, path))
     }
 }
 
@@ -771,10 +764,9 @@ extern "C" fn index_matched_path_cb(
     payload: *mut c_void,
 ) -> c_int {
     unsafe {
-        let path = CStr::from_ptr(path).to_bytes();
-        let matched_pathspec = CStr::from_ptr(matched_pathspec).to_bytes();
-
         panic::wrap(|| {
+            let path = crate::opt_bytes(&payload, path).unwrap();
+            let matched_pathspec = crate::opt_bytes(&payload, matched_pathspec).unwrap_or_default();
             let payload = payload as *mut &mut IndexMatchedPath<'_>;
             (*payload)(util::bytes2path(path), matched_pathspec) as c_int
         })
@@ -814,21 +806,21 @@ impl<'index> Iterator for IndexConflicts<'index> {
                 &mut their,
                 self.conflict_iter
             ));
-            Some(Ok(IndexConflict {
-                ancestor: match ancestor.is_null() {
-                    false => Some(IndexEntry::from_raw(*ancestor)),
-                    true => None,
-                },
-                our: match our.is_null() {
-                    false => Some(IndexEntry::from_raw(*our)),
-                    true => None,
-                },
-                their: match their.is_null() {
-                    false => Some(IndexEntry::from_raw(*their)),
-                    true => None,
-                },
-            }))
         }
+        Some(Ok(IndexConflict {
+            ancestor: match ancestor.is_null() {
+                false => Some(unsafe { IndexEntry::from_raw(*ancestor) }),
+                true => None,
+            },
+            our: match our.is_null() {
+                false => Some(unsafe { IndexEntry::from_raw(*our) }),
+                true => None,
+            },
+            their: match their.is_null() {
+                false => Some(unsafe { IndexEntry::from_raw(*their) }),
+                true => None,
+            },
+        }))
     }
 }
 
@@ -851,15 +843,11 @@ impl Binding for IndexEntry {
             path,
         } = raw;
 
-        // libgit2 encodes the length of the path in the lower bits of `flags`,
-        // but if the length exceeds the number of bits then the path is
-        // nul-terminated.
-        let mut pathlen = (flags & raw::GIT_INDEX_ENTRY_NAMEMASK) as usize;
-        if pathlen == raw::GIT_INDEX_ENTRY_NAMEMASK as usize {
-            pathlen = CStr::from_ptr(path).to_bytes().len();
-        }
-
-        let path = slice::from_raw_parts(path as *const u8, pathlen);
+        // libgit2 NUL-terminates the path of an entry it hands out, and sizes it
+        // by the string, not by the length bits of `flags`: an entry read from
+        // an index file keeps `flags` as stored, so those bits can disagree
+        // with the path. Read the string.
+        let path = CStr::from_ptr(path).to_bytes();
 
         IndexEntry {
             dev,
@@ -896,7 +884,7 @@ mod tests {
     #[test]
     fn smoke() {
         let mut index = Index::new().unwrap();
-        assert!(index.add_path(&Path::new(".")).is_err());
+        assert!(index.add_path(Path::new(".")).is_err());
         index.clear().unwrap();
         assert_eq!(index.len(), 0);
         assert!(index.get(0).is_none());
@@ -927,8 +915,8 @@ mod tests {
         let mut index = repo.index().unwrap();
 
         let root = repo.path().parent().unwrap();
-        fs::create_dir(&root.join("foo")).unwrap();
-        File::create(&root.join("foo/bar")).unwrap();
+        fs::create_dir(root.join("foo")).unwrap();
+        File::create(root.join("foo/bar")).unwrap();
         let mut called = false;
         index
             .add_all(
@@ -967,8 +955,8 @@ mod tests {
         let mut index = repo.index().unwrap();
 
         let root = repo.path().parent().unwrap();
-        fs::create_dir(&root.join("foo")).unwrap();
-        File::create(&root.join("foo/bar")).unwrap();
+        fs::create_dir(root.join("foo")).unwrap();
+        File::create(root.join("foo/bar")).unwrap();
         index.add_path(Path::new("foo/bar")).unwrap();
         index.write().unwrap();
         assert_eq!(index.iter().count(), 1);
@@ -986,7 +974,7 @@ mod tests {
         repo.reset(&obj, ResetType::Hard, None).unwrap();
 
         let td2 = TempDir::new().unwrap();
-        let url = crate::test::path2url(&root);
+        let url = crate::test::path2url(root);
         let repo = Repository::clone(&url, td2.path()).unwrap();
         let obj = repo.find_object(commit, None).unwrap();
         repo.reset(&obj, ResetType::Hard, None).unwrap();
@@ -1049,10 +1037,7 @@ mod tests {
             uid: 0,
             gid: 0,
             file_size: 0,
-            #[cfg(not(feature = "unstable-sha256"))]
             id: Oid::ZERO_SHA1,
-            #[cfg(feature = "unstable-sha256")]
-            id: Oid::ZERO_SHA256,
             flags: 0,
             flags_extended: 0,
             path: Vec::new(),
@@ -1060,7 +1045,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn index_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let mut index = repo.index().unwrap();
@@ -1079,8 +1063,51 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn smoke_in_memory_index_sha256() {
         let _index = Index::new_ext(ObjectFormat::Sha256).unwrap();
+    }
+
+    #[test]
+    fn empty_pathspec_with_cb() {
+        // Try with both an empty pathspec set and a set with an empty string.
+        for pathspecs in [&[][..], &[""]] {
+            let (td, repo) = crate::test::repo_init();
+            crate::test::commit(&repo);
+            fs::write(td.path().join("foo"), "modified").unwrap();
+            let mut index = repo.index().unwrap();
+            let mut cb_called = false;
+            index
+                .add_all(
+                    pathspecs,
+                    Default::default(),
+                    Some(&mut |path, matched_pathspec| {
+                        assert_eq!(path, Path::new("foo"));
+                        assert_eq!(matched_pathspec, &[]);
+                        cb_called = true;
+                        0
+                    }),
+                )
+                .unwrap();
+            assert!(cb_called);
+        }
+    }
+
+    #[test]
+    fn entry_path_ignores_stored_length() {
+        use crate::{raw, Binding};
+        use std::os::raw::c_char;
+
+        // libgit2 keeps `flags` as stored in an index file, but the path it
+        // allocates is exactly as long as the string and is nul-terminated.
+        // The bytes after the nul pad the buffer so that every stored length
+        // below stays in bounds even if it were trusted.
+        let path = b"abc\0padding-padding\0";
+        for stored_len in [0, 3, 4, 12, raw::GIT_INDEX_ENTRY_NAMEMASK] {
+            let mut raw: raw::git_index_entry = unsafe { std::mem::zeroed() };
+            raw.path = path.as_ptr() as *const c_char;
+            raw.flags = stored_len;
+            let entry = unsafe { IndexEntry::from_raw(raw) };
+            assert_eq!(entry.path, b"abc".to_vec(), "stored length {stored_len}");
+        }
     }
 }

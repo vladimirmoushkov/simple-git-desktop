@@ -59,7 +59,7 @@ impl Worktree {
     pub fn name(&self) -> Result<Option<&str>, Error> {
         let opt_bytes = unsafe { crate::opt_bytes(self, raw::git_worktree_name(self.raw)) };
         match opt_bytes {
-            Some(ob) => str::from_utf8(ob).map(|s| Some(s)).map_err(|e| e.into()),
+            Some(ob) => str::from_utf8(ob).map(Some).map_err(|e| e.into()),
             None => Ok(None),
         }
     }
@@ -70,9 +70,9 @@ impl Worktree {
     /// .git file within the worktree. This path can be passed to
     /// repo::Repository::open.
     pub fn path(&self) -> &Path {
-        unsafe {
-            util::bytes2path(crate::opt_bytes(self, raw::git_worktree_path(self.raw)).unwrap())
-        }
+        util::bytes2path(unsafe {
+            crate::opt_bytes(self, raw::git_worktree_path(self.raw)).unwrap()
+        })
     }
 
     /// Validates the worktree
@@ -106,16 +106,15 @@ impl Worktree {
     /// Checks if worktree is locked
     pub fn is_locked(&self) -> Result<WorktreeLockStatus, Error> {
         let buf = Buf::new();
-        unsafe {
-            match try_call!(raw::git_worktree_is_locked(buf.raw(), self.raw)) {
-                0 => Ok(WorktreeLockStatus::Unlocked),
-                _ => {
-                    let v = buf.to_vec();
-                    Ok(WorktreeLockStatus::Locked(match v.len() {
-                        0 => None,
-                        _ => Some(String::from_utf8(v).unwrap()),
-                    }))
-                }
+        let locked = unsafe { try_call!(raw::git_worktree_is_locked(buf.raw(), self.raw)) };
+        match locked {
+            0 => Ok(WorktreeLockStatus::Unlocked),
+            _ => {
+                let v = buf.to_vec();
+                Ok(WorktreeLockStatus::Locked(match v.len() {
+                    0 => None,
+                    _ => Some(String::from_utf8(v).unwrap()),
+                }))
             }
         }
     }
@@ -132,13 +131,13 @@ impl Worktree {
 
     /// Checks if the worktree is prunable
     pub fn is_prunable(&self, opts: Option<&mut WorktreePruneOptions>) -> Result<bool, Error> {
-        unsafe {
-            let rv = try_call!(raw::git_worktree_is_prunable(
+        let rv = unsafe {
+            try_call!(raw::git_worktree_is_prunable(
                 self.raw,
                 opts.map(|o| o.raw())
-            ));
-            Ok(rv != 0)
-        }
+            ))
+        };
+        Ok(rv != 0)
     }
 }
 
@@ -147,16 +146,16 @@ impl<'a> WorktreeAddOptions<'a> {
     ///
     /// By default this will not lock the worktree
     pub fn new() -> WorktreeAddOptions<'a> {
-        unsafe {
-            let mut raw = mem::zeroed();
-            assert_eq!(
-                raw::git_worktree_add_options_init(&mut raw, raw::GIT_WORKTREE_ADD_OPTIONS_VERSION),
-                0
-            );
-            WorktreeAddOptions {
-                raw,
-                _marker: marker::PhantomData,
-            }
+        let mut raw = unsafe { mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                raw::git_worktree_add_options_init(&mut raw, raw::GIT_WORKTREE_ADD_OPTIONS_VERSION)
+            },
+            0
+        );
+        WorktreeAddOptions {
+            raw,
+            _marker: marker::PhantomData,
         }
     }
 
@@ -191,23 +190,32 @@ impl<'a> WorktreeAddOptions<'a> {
     }
 }
 
+impl<'a> Default for WorktreeAddOptions<'a> {
+    /// Creates a default set of add options.
+    ///
+    /// See [`WorktreeAddOptions::new()`] for more details.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WorktreePruneOptions {
     /// Creates a default set of pruning options
     ///
     /// By defaults this will prune only worktrees that are no longer valid
     /// unlocked and not checked out
     pub fn new() -> WorktreePruneOptions {
-        unsafe {
-            let mut raw = mem::zeroed();
-            assert_eq!(
+        let mut raw = unsafe { mem::zeroed() };
+        assert_eq!(
+            unsafe {
                 raw::git_worktree_prune_options_init(
                     &mut raw,
-                    raw::GIT_WORKTREE_PRUNE_OPTIONS_VERSION
-                ),
-                0
-            );
-            WorktreePruneOptions { raw }
-        }
+                    raw::GIT_WORKTREE_PRUNE_OPTIONS_VERSION,
+                )
+            },
+            0
+        );
+        WorktreePruneOptions { raw }
     }
 
     /// Controls whether valid (still existing on the filesystem) worktrees
@@ -244,6 +252,15 @@ impl WorktreePruneOptions {
     /// Get a set of raw prune options to be used with `git_worktree_prune`
     pub fn raw(&mut self) -> *mut raw::git_worktree_prune_options {
         &mut self.raw
+    }
+}
+
+impl Default for WorktreePruneOptions {
+    /// Creates a default set of pruning options
+    ///
+    /// See [`WorktreePruneOptions::new()`] for more details.
+    fn default() -> Self {
+        Self::new()
     }
 }
 

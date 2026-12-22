@@ -84,6 +84,30 @@ impl Config {
         }
     }
 
+    /// Create a new config instance based on the provided string contents
+    pub fn create_from_str(contents: &str) -> Result<Config, Error> {
+        let config = Self::new()?;
+
+        let mut raw_backend = ptr::null_mut();
+        unsafe {
+            try_call!(raw::git_config_backend_from_string(
+                &mut raw_backend,
+                contents.into_c_string()?,
+                contents.len(),
+                ptr::null_mut()
+            ));
+            try_call!(raw::git_config_add_backend(
+                config.raw,
+                raw_backend,
+                // Match the level used by git_config_open_ondisk()
+                ConfigLevel::Local,
+                ptr::null(),
+                0 as libc::c_int
+            ));
+        }
+        Ok(config)
+    }
+
     /// Open the global, XDG and system configuration files
     ///
     /// Utility wrapper that finds the global, XDG and system configuration
@@ -163,8 +187,8 @@ impl Config {
                 ptr::null(),
                 force
             ));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Delete a config variable from the config file with the highest level
@@ -173,8 +197,8 @@ impl Config {
         let name = CString::new(name)?;
         unsafe {
             try_call!(raw::git_config_delete_entry(self.raw, name));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Remove multivar config variables in the config file with the highest level (usually the
@@ -334,18 +358,16 @@ impl Config {
     /// ```
     pub fn entries(&self, glob: Option<&str>) -> Result<ConfigEntries<'_>, Error> {
         let mut ret = ptr::null_mut();
-        unsafe {
-            match glob {
-                Some(s) => {
-                    let s = CString::new(s)?;
-                    try_call!(raw::git_config_iterator_glob_new(&mut ret, &*self.raw, s));
-                }
-                None => {
-                    try_call!(raw::git_config_iterator_new(&mut ret, &*self.raw));
-                }
+        match glob {
+            Some(s) => {
+                let s = CString::new(s)?;
+                unsafe { try_call!(raw::git_config_iterator_glob_new(&mut ret, &*self.raw, s)) };
             }
-            Ok(Binding::from_raw(ret))
+            None => {
+                unsafe { try_call!(raw::git_config_iterator_new(&mut ret, &*self.raw)) };
+            }
         }
+        Ok(unsafe { Binding::from_raw(ret) })
     }
 
     /// Iterate over the values of a multivar
@@ -558,7 +580,7 @@ impl<'cfg> ConfigEntry<'cfg> {
 
     /// Gets the configuration level of this entry.
     pub fn level(&self) -> ConfigLevel {
-        unsafe { ConfigLevel::from_raw((*self.raw).level) }
+        ConfigLevel::from_raw(unsafe { (*self.raw).level })
     }
 
     /// Depth of includes where this variable was found
@@ -601,19 +623,20 @@ impl<'cfg> ConfigEntries<'cfg> {
     /// Advances the iterator and returns the next value.
     ///
     /// Returns `None` when iteration is finished.
+    #[expect(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<Result<&ConfigEntry<'cfg>, Error>> {
         let mut raw = ptr::null_mut();
         drop(self.current.take());
         unsafe {
             try_call_iter!(raw::git_config_next(&mut raw, self.raw));
-            let entry = ConfigEntry {
-                owned: false,
-                raw,
-                _marker: marker::PhantomData,
-            };
-            self.current = Some(entry);
-            Some(Ok(self.current.as_ref().unwrap()))
         }
+        let entry = ConfigEntry {
+            owned: false,
+            raw,
+            _marker: marker::PhantomData,
+        };
+        self.current = Some(entry);
+        Some(Ok(self.current.as_ref().unwrap()))
     }
 
     /// Calls the given closure for each remaining entry in the iterator.
@@ -671,7 +694,7 @@ mod tests {
         drop(cfg);
 
         let cfg = Config::open(&path).unwrap().snapshot().unwrap();
-        assert_eq!(cfg.get_bool("foo.k1").unwrap(), true);
+        assert!(cfg.get_bool("foo.k1").unwrap());
         assert_eq!(cfg.get_i32("foo.k2").unwrap(), 1);
         assert_eq!(cfg.get_i64("foo.k3").unwrap(), 2);
         assert_eq!(cfg.get_str("foo.k4").unwrap(), "bar");
@@ -737,18 +760,86 @@ mod tests {
     }
 
     #[test]
-    fn parse() {
-        assert_eq!(Config::parse_bool("").unwrap(), false);
-        assert_eq!(Config::parse_bool("false").unwrap(), false);
-        assert_eq!(Config::parse_bool("no").unwrap(), false);
-        assert_eq!(Config::parse_bool("off").unwrap(), false);
-        assert_eq!(Config::parse_bool("0").unwrap(), false);
+    fn cfg_create_from_str() {
+        // Empty string, no entries
+        let empty = Config::create_from_str("").unwrap();
+        let mut entries = empty.entries(None).unwrap();
+        // Should start with None because it is empty
+        assert!(entries.next().is_none());
 
-        assert_eq!(Config::parse_bool("true").unwrap(), true);
-        assert_eq!(Config::parse_bool("yes").unwrap(), true);
-        assert_eq!(Config::parse_bool("on").unwrap(), true);
-        assert_eq!(Config::parse_bool("1").unwrap(), true);
-        assert_eq!(Config::parse_bool("42").unwrap(), true);
+        let dump = |entries: super::ConfigEntries<'_>| -> Vec<String> {
+            let mut string_entries = vec![];
+            let _ = entries.for_each(|ent| {
+                string_entries.push(format!(
+                    "{} = {}",
+                    ent.name().unwrap(),
+                    ent.value().unwrap()
+                ));
+            });
+            string_entries.sort();
+            string_entries
+        };
+
+        // One entry
+        let signed = Config::create_from_str("[commit]\ngpgsign=true\n").unwrap();
+        assert_eq!(
+            dump(signed.entries(Some("commit.gpgsign")).unwrap()),
+            ["commit.gpgsign = true"]
+        );
+        assert!(signed.get_bool("commit.gpgsign").unwrap());
+
+        // A few entries
+        let big_config = Config::create_from_str(
+            "[core]\n
+                \tbare=false\n
+                \tignorecase=true\n
+            [remote \"origin\"]\n
+                \turl = https://github.com/rust-lang/rust.git\n
+            [branch \"main\"]\n
+                remote = origin\n
+            [foo]\n
+                \tbar = 123\n
+                \tbaz = -123\n",
+        )
+        .unwrap();
+        assert_eq!(
+            dump(big_config.entries(None).unwrap()),
+            [
+                "branch.main.remote = origin",
+                "core.bare = false",
+                "core.ignorecase = true",
+                "foo.bar = 123",
+                "foo.baz = -123",
+                "remote.origin.url = https://github.com/rust-lang/rust.git",
+            ]
+        );
+        assert_eq!(
+            "origin",
+            big_config.get_string("branch.main.remote").unwrap()
+        );
+        assert!(!big_config.get_bool("core.bare").unwrap());
+        assert!(big_config.get_bool("core.ignorecase").unwrap());
+        assert_eq!(
+            "https://github.com/rust-lang/rust.git",
+            big_config.get_string("remote.origin.url").unwrap()
+        );
+        assert_eq!(123, big_config.get_i32("foo.bar").unwrap());
+        assert_eq!(-123, big_config.get_i32("foo.baz").unwrap());
+    }
+
+    #[test]
+    fn parse() {
+        assert!(!Config::parse_bool("").unwrap());
+        assert!(!Config::parse_bool("false").unwrap());
+        assert!(!Config::parse_bool("no").unwrap());
+        assert!(!Config::parse_bool("off").unwrap());
+        assert!(!Config::parse_bool("0").unwrap());
+
+        assert!(Config::parse_bool("true").unwrap());
+        assert!(Config::parse_bool("yes").unwrap());
+        assert!(Config::parse_bool("on").unwrap());
+        assert!(Config::parse_bool("1").unwrap());
+        assert!(Config::parse_bool("42").unwrap());
 
         assert!(Config::parse_bool(" ").is_err());
         assert!(Config::parse_bool("some-string").is_err());

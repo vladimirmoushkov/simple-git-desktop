@@ -42,7 +42,7 @@ struct Args {
     /// permissions to create the repository with
     flag_shared: Option<String>,
     #[structopt(name = "object-format", long, value_parser = parse_object_format)]
-    /// object format to use (sha1 or sha256, requires unstable-sha256 feature to use the sha256 format)
+    /// object format to use (sha1 or sha256)
     flag_object_format: Option<ObjectFormat>,
 }
 
@@ -59,14 +59,14 @@ fn run(args: &Args) -> Result<(), Error> {
         let mut opts = RepositoryInitOptions::new();
         opts.bare(args.flag_bare);
         if let Some(ref s) = args.flag_template {
-            opts.template_path(Path::new(s));
+            opts.template_path(Path::new(s))?;
         }
 
         // If you specified a separate git directory, then initialize
         // the repository at that path and use the second path as the
         // working directory of the repository (with a git-link file)
         if let Some(ref s) = args.flag_separate_git_dir {
-            opts.workdir_path(&path);
+            opts.workdir_path(&path)?;
             path = PathBuf::from(s);
         }
 
@@ -74,7 +74,6 @@ fn run(args: &Args) -> Result<(), Error> {
             opts.mode(parse_shared(s)?);
         }
 
-        #[cfg(feature = "unstable-sha256")]
         if let Some(format) = args.flag_object_format {
             opts.object_format(format);
         }
@@ -135,8 +134,8 @@ fn parse_shared(shared: &str) -> Result<RepositoryInitMode, Error> {
         "true" | "group" => Ok(git2::RepositoryInitMode::SHARED_GROUP),
         "all" | "world" => Ok(git2::RepositoryInitMode::SHARED_ALL),
         _ => {
-            if shared.starts_with('0') {
-                match u32::from_str_radix(&shared[1..], 8).ok() {
+            if let Some(after_zero) = shared.strip_prefix('0') {
+                match u32::from_str_radix(after_zero, 8).ok() {
                     Some(n) => Ok(RepositoryInitMode::from_bits_truncate(n)),
                     None => Err(Error::from_str("invalid octal value for --shared")),
                 }
@@ -150,7 +149,6 @@ fn parse_shared(shared: &str) -> Result<RepositoryInitMode, Error> {
 fn parse_object_format(format: &str) -> Result<ObjectFormat, Error> {
     match format {
         "sha1" => Ok(ObjectFormat::Sha1),
-        #[cfg(feature = "unstable-sha256")]
         "sha256" => Ok(ObjectFormat::Sha256),
         _ => Err(Error::from_str("object format must be 'sha1' or 'sha256'")),
     }

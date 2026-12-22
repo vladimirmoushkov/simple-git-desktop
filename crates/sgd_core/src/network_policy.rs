@@ -12,6 +12,7 @@ pub(crate) mod proxy;
 
 use crate::Git;
 use crate::network_error::refused;
+use crate::other_repository::NotOpened;
 use crate::process::git_error;
 use anyhow::Result;
 use git2::Config;
@@ -403,8 +404,11 @@ const SERVER_HOOKS: [&str; 8] = [
 /// setting is read. Plain bare repositories are fine; anything that would have changed the outcome is refused.
 pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
     let name = path.display();
-    let target = git2::Repository::open(path).map_err(|error| {
-        crate::process::git_error(format!("The repository {name} could not be opened: {}.", error.message()), 128)
+    let target = crate::other_repository::open(path).map_err(|error| match error {
+        NotOpened::Format(format) => refused("local push", format!("The repository {name} {}.", format.reason())),
+        NotOpened::Git(error) => {
+            crate::process::git_error(format!("The repository {name} could not be opened: {}.", error.message()), 128)
+        }
     })?;
     if !target.is_bare() {
         return Err(refused(

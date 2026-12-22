@@ -60,12 +60,12 @@ fn run(args: &Args) -> Result<(), Error> {
         println!(
             "Deleted tag '{}' (was {})",
             name,
-            str::from_utf8(&*id).unwrap()
+            str::from_utf8(&id).unwrap()
         );
     } else if args.flag_list {
         let pattern = args.arg_pattern.as_ref().map(|s| &s[..]).unwrap_or("*");
         for name in repo.tag_names(Some(pattern))?.iter() {
-            let name = name.expect("Not invalid utf8").expect("Not None");
+            let name = name.expect("Not invalid utf8");
             let obj = repo.revparse_single(name)?;
 
             if let Some(tag) = obj.as_tag() {

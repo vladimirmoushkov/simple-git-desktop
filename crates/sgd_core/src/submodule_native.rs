@@ -17,6 +17,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
 use crate::native_write::config::{ConfigScope, set_config};
+use crate::other_repository::{self, NotOpened};
 use crate::process::{full_path, git_error};
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place};
@@ -112,14 +113,32 @@ fn fatal(error: &git2::Error) -> anyhow::Error {
     git_error(format!("fatal: {}", error.message()), 128)
 }
 
+/// How a refusal names the repository of a submodule.
+fn named(folder: &Path) -> String {
+    format!("the repository of '{}'", folder.display())
+}
+
+/// The repository `submodule deinit` left in `.git/modules/<name>` is used again by an update, so one the engine cannot
+/// read is refused with the populated ones, before the first write. Any other fault of it is `place_submodule`'s to say.
+fn refuse_unread_left_behind(location: &RepositoryLocation, name: &str) -> Result<()> {
+    let Ok(gitdir) = crate::submodule_clone::checked_git_dir(&location.common_directory, name) else { return Ok(()) };
+    if !gitdir.join("HEAD").is_file() {
+        return Ok(());
+    }
+    match other_repository::open(&gitdir) {
+        Err(error @ NotOpened::Format(_)) => Err(error.into_error("update submodules", &named(&gitdir))),
+        _ => Ok(()),
+    }
+}
+
 impl Git {
     pub(crate) fn open_for_submodules(&self, location: &RepositoryLocation) -> Result<Repository> {
         self.config_context()
             .activate()
             .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
         // by the resolved folder: see `network_native::open_repository`
-        Repository::open(crate::native_write::resolved_folder(location.command_directory()))
-            .map_err(|error| fatal(&error))
+        other_repository::open(&crate::native_write::resolved_folder(location.command_directory()))
+            .map_err(|error| error.into_error("update submodules", &named(location.command_directory())))
     }
 
     /// The location of the repository of a populated submodule. `Git::open` declines a repository with `core.worktree`
@@ -129,7 +148,8 @@ impl Git {
         self.config_context()
             .activate()
             .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
-        let repo = Repository::open(crate::native_write::resolved_folder(folder)).map_err(|error| fatal(&error))?;
+        let repo = other_repository::open(&crate::native_write::resolved_folder(folder))
+            .map_err(|error| error.into_error("update submodules", &named(folder)))?;
         let workdir = repo.workdir().map(Path::to_path_buf);
         let same = workdir.as_ref().is_some_and(|workdir| {
             matches!((std::fs::canonicalize(workdir), std::fs::canonicalize(folder)), (Ok(a), Ok(b)) if a == b)
@@ -272,6 +292,7 @@ impl Git {
     /// `sync --recursive -- <path>`.
     pub(crate) fn native_sync_submodule(&self, location: &RepositoryLocation, path: &str) -> Result<()> {
         let path = submodule_path(path)?;
+        self.refuse_unread_before_sync(location, std::slice::from_ref(&path))?;
         self.sync_in(location, &[path])
     }
 
@@ -409,7 +430,8 @@ impl Git {
     }
 
     fn head_of(folder: &Path) -> Result<Option<Oid>> {
-        let repo = Repository::open(folder).map_err(|error| fatal(&error))?;
+        let repo =
+            other_repository::open(folder).map_err(|error| error.into_error("update submodules", &named(folder)))?;
         Ok(repo.head().ok().and_then(|head| head.target()))
     }
 
@@ -459,6 +481,7 @@ impl Git {
             }
             let folder = worktree.join(&link.path);
             if !Self::is_populated(&folder) {
+                refuse_unread_left_behind(location, &entry.name)?;
                 continue;
             }
             // the commit this submodule is recorded at when the update gets to it (None: not known)
@@ -680,6 +703,32 @@ impl Git {
     }
 
     // ---- sync -----------------------------------------------------------------------------------------------------
+
+    /// The submodules a sync reaches, looked at before it writes the first address: it goes from the superproject inwards
+    /// and would otherwise stop at a repository the engine cannot read after it changed the one above.
+    fn refuse_unread_before_sync(&self, location: &RepositoryLocation, paths: &[String]) -> Result<()> {
+        let repo = self.open_for_submodules(location)?;
+        let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+        let modules = Self::modules_of(location)?;
+        let (links, all) = Self::index_links(&repo)?;
+        let worktree = location.worktree_path.clone().unwrap_or_default();
+        for link in Self::select(links, &all, paths)? {
+            let folder = worktree.join(&link.path);
+            let synced = modules
+                .by_path(&link.path)
+                .is_some_and(|entry| entry.url.is_some() && Self::is_active(&config, &entry.name));
+            if !synced || !Self::is_populated(&folder) {
+                continue;
+            }
+            match self.open_submodule(&folder) {
+                Ok(nested) => self.refuse_unread_before_sync(&nested, &[])?,
+                Err(error) if crate::process::unsupported(&error).is_some() => return Err(error),
+                // any other fault is the sync's own to report, when it gets there
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
 
     fn sync_in(&self, location: &RepositoryLocation, paths: &[String]) -> Result<()> {
         let repo = self.open_for_submodules(location)?;

@@ -239,11 +239,11 @@ fn checkout_pieces() {
     let source = no_checkout(&scratch, &bare, "src");
     for round in 0..2 {
         timed(&format!("1a libgit2 odb read all, defaults (round {round})"), || read_all(&source, &ids));
-        git2::opts::strict_hash_verification(false);
+        unsafe { git2::opts::strict_hash_verification(false) }; // SAFETY: the measurement runs alone
         timed(&format!("1a libgit2 odb read all, strict hash verification off (round {round})"), || {
             read_all(&source, &ids)
         });
-        git2::opts::strict_hash_verification(true);
+        unsafe { git2::opts::strict_hash_verification(true) }; // SAFETY: the measurement runs alone
         // SAFETY: the measurement runs alone.
         unsafe {
             git2::opts::set_cache_max_size(1024 * 1024 * 1024).unwrap();
@@ -368,10 +368,10 @@ fn checkout_pieces() {
                     options.disable_filters(true);
                 }
                 if other == 1 {
-                    git2::opts::strict_hash_verification(false);
+                    unsafe { git2::opts::strict_hash_verification(false) }; // SAFETY: the measurement runs alone
                 }
                 repo.checkout_head(Some(&mut options)).unwrap();
-                git2::opts::strict_hash_verification(true);
+                unsafe { git2::opts::strict_hash_verification(true) }; // SAFETY: the measurement runs alone
             }
         });
         let _ = std::fs::remove_dir_all(&target);

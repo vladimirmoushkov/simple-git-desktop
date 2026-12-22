@@ -23,8 +23,6 @@ pub struct Diff<'repo> {
     _marker: marker::PhantomData<&'repo Repository>,
 }
 
-unsafe impl<'repo> Send for Diff<'repo> {}
-
 /// Description of changes to one entry.
 pub struct DiffDelta<'a> {
     raw: *mut raw::git_diff_delta,
@@ -53,11 +51,6 @@ pub struct DiffOptions {
 /// Control behavior of rename and copy detection
 pub struct DiffFindOptions {
     raw: raw::git_diff_find_options,
-}
-
-/// Control behavior of formatting emails
-pub struct DiffFormatEmailOptions {
-    raw: raw::git_diff_format_email_options,
 }
 
 /// Control behavior of formatting emails
@@ -179,8 +172,8 @@ impl<'repo> Diff<'repo> {
         let print: raw::git_diff_line_cb = Some(print_cb);
         unsafe {
             try_call!(raw::git_diff_print(self.raw, format, print, ptr as *mut _));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Loop over all deltas in a diff issuing callbacks.
@@ -201,23 +194,23 @@ impl<'repo> Diff<'repo> {
             line: line_cb,
         };
         let ptr = &mut cbs as *mut _;
+        let binary_cb_c: raw::git_diff_binary_cb = if cbs.binary.is_some() {
+            Some(binary_cb_c)
+        } else {
+            None
+        };
+        let hunk_cb_c: raw::git_diff_hunk_cb = if cbs.hunk.is_some() {
+            Some(hunk_cb_c)
+        } else {
+            None
+        };
+        let line_cb_c: raw::git_diff_line_cb = if cbs.line.is_some() {
+            Some(line_cb_c)
+        } else {
+            None
+        };
+        let file_cb: raw::git_diff_file_cb = Some(file_cb_c);
         unsafe {
-            let binary_cb_c: raw::git_diff_binary_cb = if cbs.binary.is_some() {
-                Some(binary_cb_c)
-            } else {
-                None
-            };
-            let hunk_cb_c: raw::git_diff_hunk_cb = if cbs.hunk.is_some() {
-                Some(hunk_cb_c)
-            } else {
-                None
-            };
-            let line_cb_c: raw::git_diff_line_cb = if cbs.line.is_some() {
-                Some(line_cb_c)
-            } else {
-                None
-            };
-            let file_cb: raw::git_diff_file_cb = Some(file_cb_c);
             try_call!(raw::git_diff_foreach(
                 self.raw,
                 file_cb,
@@ -226,8 +219,8 @@ impl<'repo> Diff<'repo> {
                 line_cb_c,
                 ptr as *mut _
             ));
-            Ok(())
         }
+        Ok(())
     }
 
     /// Accumulate diff statistics for all patches.
@@ -251,41 +244,6 @@ impl<'repo> Diff<'repo> {
             try_call!(raw::git_diff_find_similar(self.raw, opts));
         }
         Ok(())
-    }
-
-    /// Create an e-mail ready patch from a diff.
-    ///
-    /// Matches the format created by `git format-patch`
-    #[doc(hidden)]
-    #[deprecated(note = "refactored to `Email::from_diff` to match upstream")]
-    pub fn format_email(
-        &mut self,
-        patch_no: usize,
-        total_patches: usize,
-        commit: &crate::Commit<'repo>,
-        opts: Option<&mut DiffFormatEmailOptions>,
-    ) -> Result<Buf, Error> {
-        assert!(patch_no > 0);
-        assert!(patch_no <= total_patches);
-        let mut default = DiffFormatEmailOptions::default();
-        let raw_opts = opts.map_or(&mut default.raw, |opts| &mut opts.raw);
-        let summary = commit.summary_bytes().unwrap();
-        let mut message = commit.message_bytes();
-        assert!(message.starts_with(summary));
-        message = &message[summary.len()..];
-        raw_opts.patch_no = patch_no;
-        raw_opts.total_patches = total_patches;
-        let id = commit.id();
-        raw_opts.id = id.raw();
-        raw_opts.summary = summary.as_ptr() as *const _;
-        raw_opts.body = message.as_ptr() as *const _;
-        raw_opts.author = commit.author().raw();
-        let buf = Buf::new();
-        #[allow(deprecated)]
-        unsafe {
-            try_call!(raw::git_diff_format_email(buf.raw(), self.raw, &*raw_opts));
-        }
-        Ok(buf)
     }
 
     /// Create a patch ID from a diff.
@@ -328,21 +286,15 @@ impl Diff<'static> {
         let data = buffer.as_ptr() as *const c_char;
         let len = buffer.len();
         // NOTE: Doesn't depend on repo, so lifetime can be 'static
+        let mut opts: raw::git_diff_parse_options = unsafe { std::mem::zeroed() };
+        opts.version = raw::GIT_DIFF_PARSE_OPTIONS_VERSION;
+        opts.oid_type = format.raw();
         unsafe {
-            #[cfg(not(feature = "unstable-sha256"))]
-            {
-                let _ = format;
-                try_call!(raw::git_diff_from_buffer(&mut diff, data, len));
-            }
-            #[cfg(feature = "unstable-sha256")]
-            {
-                let mut opts: raw::git_diff_parse_options = std::mem::zeroed();
-                opts.version = raw::GIT_DIFF_PARSE_OPTIONS_VERSION;
-                opts.oid_type = format.raw();
-                try_call!(raw::git_diff_from_buffer(&mut diff, data, len, &mut opts));
-            }
-            Ok(Diff::from_raw(diff))
+            try_call!(raw::git_diff_from_buffer_ext(
+                &mut diff, data, len, &mut opts
+            ));
         }
+        Ok(unsafe { Diff::from_raw(diff) })
     }
 }
 
@@ -352,20 +304,21 @@ pub extern "C" fn print_cb(
     line: *const raw::git_diff_line,
     data: *mut c_void,
 ) -> c_int {
+    let r;
     unsafe {
         let delta = Binding::from_raw(delta as *mut _);
         let hunk = Binding::from_raw_opt(hunk);
         let line = Binding::from_raw(line);
 
-        let r = panic::wrap(|| {
+        r = panic::wrap(|| {
             let data = data as *mut &mut PrintCb<'_>;
             (*data)(delta, hunk, line)
         });
-        if r == Some(true) {
-            raw::GIT_OK
-        } else {
-            raw::GIT_EUSER
-        }
+    }
+    if r == Some(true) {
+        raw::GIT_OK
+    } else {
+        raw::GIT_EUSER
     }
 }
 
@@ -374,21 +327,22 @@ pub extern "C" fn file_cb_c(
     progress: f32,
     data: *mut c_void,
 ) -> c_int {
+    let r;
     unsafe {
         let delta = Binding::from_raw(delta as *mut _);
 
-        let r = panic::wrap(|| {
+        r = panic::wrap(|| {
             let cbs = data as *mut DiffCallbacks<'_, '_, '_, '_, '_, '_, '_, '_>;
             match (*cbs).file {
                 Some(ref mut cb) => cb(delta, progress),
                 None => false,
             }
         });
-        if r == Some(true) {
-            raw::GIT_OK
-        } else {
-            raw::GIT_EUSER
-        }
+    }
+    if r == Some(true) {
+        raw::GIT_OK
+    } else {
+        raw::GIT_EUSER
     }
 }
 
@@ -397,22 +351,23 @@ pub extern "C" fn binary_cb_c(
     binary: *const raw::git_diff_binary,
     data: *mut c_void,
 ) -> c_int {
+    let r;
     unsafe {
         let delta = Binding::from_raw(delta as *mut _);
         let binary = Binding::from_raw(binary);
 
-        let r = panic::wrap(|| {
+        r = panic::wrap(|| {
             let cbs = data as *mut DiffCallbacks<'_, '_, '_, '_, '_, '_, '_, '_>;
             match (*cbs).binary {
                 Some(ref mut cb) => cb(delta, binary),
                 None => false,
             }
         });
-        if r == Some(true) {
-            raw::GIT_OK
-        } else {
-            raw::GIT_EUSER
-        }
+    }
+    if r == Some(true) {
+        raw::GIT_OK
+    } else {
+        raw::GIT_EUSER
     }
 }
 
@@ -421,22 +376,23 @@ pub extern "C" fn hunk_cb_c(
     hunk: *const raw::git_diff_hunk,
     data: *mut c_void,
 ) -> c_int {
+    let r;
     unsafe {
         let delta = Binding::from_raw(delta as *mut _);
         let hunk = Binding::from_raw(hunk);
 
-        let r = panic::wrap(|| {
+        r = panic::wrap(|| {
             let cbs = data as *mut DiffCallbacks<'_, '_, '_, '_, '_, '_, '_, '_>;
             match (*cbs).hunk {
                 Some(ref mut cb) => cb(delta, hunk),
                 None => false,
             }
         });
-        if r == Some(true) {
-            raw::GIT_OK
-        } else {
-            raw::GIT_EUSER
-        }
+    }
+    if r == Some(true) {
+        raw::GIT_OK
+    } else {
+        raw::GIT_EUSER
     }
 }
 
@@ -446,23 +402,24 @@ pub extern "C" fn line_cb_c(
     line: *const raw::git_diff_line,
     data: *mut c_void,
 ) -> c_int {
+    let r;
     unsafe {
         let delta = Binding::from_raw(delta as *mut _);
         let hunk = Binding::from_raw_opt(hunk);
         let line = Binding::from_raw(line);
 
-        let r = panic::wrap(|| {
+        r = panic::wrap(|| {
             let cbs = data as *mut DiffCallbacks<'_, '_, '_, '_, '_, '_, '_, '_>;
             match (*cbs).line {
                 Some(ref mut cb) => cb(delta, hunk, line),
                 None => false,
             }
         });
-        if r == Some(true) {
-            raw::GIT_OK
-        } else {
-            raw::GIT_EUSER
-        }
+    }
+    if r == Some(true) {
+        raw::GIT_OK
+    } else {
+        raw::GIT_EUSER
     }
 }
 
@@ -517,10 +474,11 @@ impl<'a> DiffDelta<'a> {
         result
     }
 
-    // TODO: expose when diffs are more exposed
-    // pub fn similarity(&self) -> u16 {
-    //     unsafe { (*self.raw).similarity }
-    // }
+    /// Returns the similarity score (0-100) for a `Renamed` or `Copied`
+    /// delta, or 0 if rename detection has not run.
+    pub fn similarity(&self) -> u16 {
+        unsafe { (*self.raw).similarity }
+    }
 
     /// Returns the number of files in this delta.
     pub fn nfiles(&self) -> u16 {
@@ -696,7 +654,7 @@ impl DiffOptions {
             old_prefix: None,
             new_prefix: None,
         };
-        assert_eq!(unsafe { raw::git_diff_init_options(&mut opts.raw, 1) }, 0);
+        assert_eq!(unsafe { raw::git_diff_options_init(&mut opts.raw, 1) }, 0);
         opts
     }
 
@@ -797,10 +755,18 @@ impl DiffOptions {
 
     /// When diff finds a file in the working directory with stat information
     /// different from the index, but the OID ends up being the same, write the
-    /// correct stat information into the index. Note: without this flag, diff
-    /// will always leave the index untouched.
+    /// correct stat information into the index.
+    ///
+    /// When enabled, failing to update the index fails the diff.
+    /// When disabled, the index is left untouched.
+    /// When not set, the index is updated on a best-effort basis.
     pub fn update_index(&mut self, update: bool) -> &mut DiffOptions {
-        self.flag(raw::GIT_DIFF_UPDATE_INDEX, update)
+        self.raw.update_index = if update {
+            raw::GIT_INDEX_UPDATE_REQUIRED
+        } else {
+            raw::GIT_INDEX_UPDATE_NONE
+        };
+        self
     }
 
     /// Include unreadable files in the diff
@@ -921,28 +887,30 @@ impl DiffOptions {
     /// The virtual "directory" to prefix old file names with in hunk headers.
     ///
     /// The default value for this is "a".
-    pub fn old_prefix<T: IntoCString>(&mut self, t: T) -> &mut DiffOptions {
-        self.old_prefix = Some(t.into_c_string().unwrap());
-        self
+    pub fn old_prefix<T: IntoCString>(&mut self, t: T) -> Result<&mut DiffOptions, Error> {
+        self.old_prefix = Some(t.into_c_string()?);
+        Ok(self)
     }
 
     /// The virtual "directory" to prefix new file names with in hunk headers.
     ///
     /// The default value for this is "b".
-    pub fn new_prefix<T: IntoCString>(&mut self, t: T) -> &mut DiffOptions {
-        self.new_prefix = Some(t.into_c_string().unwrap());
-        self
+    pub fn new_prefix<T: IntoCString>(&mut self, t: T) -> Result<&mut DiffOptions, Error> {
+        self.new_prefix = Some(t.into_c_string()?);
+        Ok(self)
     }
 
     /// Add to the array of paths/fnmatch patterns to constrain the diff.
-    pub fn pathspec<T: IntoCString>(&mut self, pathspec: T) -> &mut DiffOptions {
-        let s = util::cstring_to_repo_path(pathspec).unwrap();
+    pub fn pathspec<T: IntoCString>(&mut self, pathspec: T) -> Result<&mut DiffOptions, Error> {
+        let s = util::cstring_to_repo_path(pathspec)?;
         self.pathspec_ptrs.push(s.as_ptr());
         self.pathspec.push(s);
-        self
+        Ok(self)
     }
 
     /// Acquire a pointer to the underlying raw options.
+    ///
+    /// # Safety
     ///
     /// This function is unsafe as the pointer is only valid so long as this
     /// structure is not moved, modified, or used elsewhere.
@@ -988,9 +956,9 @@ impl<'diff> ExactSizeIterator for Deltas<'diff> {}
 pub enum DiffLineType {
     /// These values will be sent to `git_diff_line_cb` along with the line
     Context,
-    ///
+    /// Line was added
     Addition,
-    ///
+    /// Line was removed
     Deletion,
     /// Both files have no LF at end
     ContextEOFNL,
@@ -1001,7 +969,7 @@ pub enum DiffLineType {
     /// The following values will only be sent to a `git_diff_line_cb` when
     /// the content of a diff is being formatted through `git_diff_print`.
     FileHeader,
-    ///
+    /// Line represents the header of a hunk, e.g. "@@ -1,2 +0,0 @@\n"
     HunkHeader,
     /// For "Binary files x and y differ"
     Binary,
@@ -1296,9 +1264,18 @@ impl<'a> DiffBinaryFile<'a> {
 
     /// The binary data, deflated
     pub fn data(&self) -> &[u8] {
-        unsafe {
-            slice::from_raw_parts((*self.raw).data as *const u8, (*self.raw).datalen as usize)
+        // If the data pointer is null, slice::from_raw_parts() cannot be used
+        let ptr = unsafe { (*self.raw).data };
+        let datalen = unsafe { (*self.raw).datalen };
+        if ptr.is_null() {
+            assert_eq!(
+                0, datalen,
+                "git_diff_binary_file has a null pointer for data of len {}",
+                datalen
+            );
+            return &[];
         }
+        unsafe { slice::from_raw_parts(ptr as *const u8, datalen as usize) }
     }
 
     /// The length of the binary data after inflation
@@ -1355,7 +1332,7 @@ impl DiffFindOptions {
             raw: unsafe { mem::zeroed() },
         };
         assert_eq!(
-            unsafe { raw::git_diff_find_init_options(&mut opts.raw, 1) },
+            unsafe { raw::git_diff_find_options_init(&mut opts.raw, 1) },
             0
         );
         opts
@@ -1508,46 +1485,13 @@ impl DiffFindOptions {
     // TODO: expose git_diff_similarity_metric
 
     /// Acquire a pointer to the underlying raw options.
+    ///
+    /// # Safety
+    ///
+    /// The provided pointer must not be used to manipulate the options, and
+    /// must not outlive the [`DiffFindOptions`] instance.
     pub unsafe fn raw(&mut self) -> *const raw::git_diff_find_options {
         &self.raw
-    }
-}
-
-impl Default for DiffFormatEmailOptions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DiffFormatEmailOptions {
-    /// Creates a new set of email options,
-    /// initialized to the default values
-    pub fn new() -> Self {
-        let mut opts = DiffFormatEmailOptions {
-            raw: unsafe { mem::zeroed() },
-        };
-        assert_eq!(
-            unsafe { raw::git_diff_format_email_options_init(&mut opts.raw, 1) },
-            0
-        );
-        opts
-    }
-
-    fn flag(&mut self, opt: u32, val: bool) -> &mut Self {
-        if val {
-            self.raw.flags |= opt;
-        } else {
-            self.raw.flags &= !opt;
-        }
-        self
-    }
-
-    /// Exclude `[PATCH]` from the subject header
-    pub fn exclude_subject_patch_header(&mut self, should_exclude: bool) -> &mut Self {
-        self.flag(
-            raw::GIT_DIFF_FORMAT_EMAIL_EXCLUDE_SUBJECT_PATCH_MARKER,
-            should_exclude,
-        )
     }
 }
 
@@ -1571,15 +1515,62 @@ impl DiffPatchidOptions {
     }
 }
 
+impl Default for DiffPatchidOptions {
+    /// Creates a new set of patchid options,
+    /// initialized to the default values
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "unstable-sha256")]
     use crate::Diff;
-    use crate::{DiffLineType, DiffOptions, Oid, Signature, Time};
+    use crate::{Delta, DiffLineType, DiffOptions, Oid, Signature, Time};
     use std::borrow::Borrow;
     use std::fs::File;
     use std::io::Write;
     use std::path::Path;
+
+    #[test]
+    fn diff_index_to_workdir_with_stale_index_stat() {
+        let (_td, repo) = crate::test::repo_init();
+        let (_staged, current) = crate::test::stage_with_stale_stat(&repo, "foo");
+
+        t!(repo.diff_index_to_workdir(None, None));
+
+        let index = t!(crate::Index::open(&repo.path().join("index")));
+        let entry = index.get_path(Path::new("foo"), 0).unwrap();
+        assert_eq!(entry.mtime.seconds(), current);
+    }
+
+    #[test]
+    fn diff_index_to_workdir_without_update_index() {
+        let (_td, repo) = crate::test::repo_init();
+        let (staged, _current) = crate::test::stage_with_stale_stat(&repo, "foo");
+
+        let mut opts = DiffOptions::new();
+        opts.update_index(false);
+        t!(repo.diff_index_to_workdir(None, Some(&mut opts)));
+
+        let index = t!(crate::Index::open(&repo.path().join("index")));
+        let entry = index.get_path(Path::new("foo"), 0).unwrap();
+        assert_eq!(entry.mtime.seconds(), staged);
+    }
+
+    #[test]
+    fn diff_index_to_workdir_update_index() {
+        let (_td, repo) = crate::test::repo_init();
+        let (_staged, current) = crate::test::stage_with_stale_stat(&repo, "foo");
+
+        let mut opts = DiffOptions::new();
+        opts.update_index(true);
+        t!(repo.diff_index_to_workdir(None, Some(&mut opts)));
+
+        let index = t!(crate::Index::open(&repo.path().join("index")));
+        let entry = index.get_path(Path::new("foo"), 0).unwrap();
+        assert_eq!(entry.mtime.seconds(), current);
+    }
 
     #[test]
     fn smoke() {
@@ -1601,7 +1592,7 @@ mod tests {
         let mut count = 0;
         t!(diff.foreach(
             &mut |_file, _progress| {
-                count = count + 1;
+                count += 1;
                 true
             },
             None,
@@ -1615,7 +1606,7 @@ mod tests {
     fn foreach_file_only() {
         let path = Path::new("foo");
         let (td, repo) = crate::test::repo_init();
-        t!(t!(File::create(&td.path().join(path))).write_all(b"bar"));
+        t!(t!(File::create(td.path().join(path))).write_all(b"bar"));
         let mut opts = DiffOptions::new();
         opts.include_untracked(true);
         let diff = t!(repo.diff_tree_to_workdir(None, Some(&mut opts)));
@@ -1623,7 +1614,7 @@ mod tests {
         let mut result = None;
         t!(diff.foreach(
             &mut |file, _progress| {
-                count = count + 1;
+                count += 1;
                 result = file.new_file().path().map(ToOwned::to_owned);
                 true
             },
@@ -1639,7 +1630,7 @@ mod tests {
     fn foreach_file_and_hunk() {
         let path = Path::new("foo");
         let (td, repo) = crate::test::repo_init();
-        t!(t!(File::create(&td.path().join(path))).write_all(b"bar"));
+        t!(t!(File::create(td.path().join(path))).write_all(b"bar"));
         let mut index = t!(repo.index());
         t!(index.add_path(path));
         let mut opts = DiffOptions::new();
@@ -1667,8 +1658,8 @@ mod tests {
         let foo_path = Path::new("foo");
         let bin_path = Path::new("bin");
         let (td, repo) = crate::test::repo_init();
-        t!(t!(File::create(&td.path().join(foo_path))).write_all(b"bar\n"));
-        t!(t!(File::create(&td.path().join(bin_path))).write_all(&fib));
+        t!(t!(File::create(td.path().join(foo_path))).write_all(b"bar\n"));
+        t!(t!(File::create(td.path().join(bin_path))).write_all(&fib));
         let mut index = t!(repo.index());
         t!(index.add_path(foo_path));
         t!(index.add_path(bin_path));
@@ -1801,16 +1792,25 @@ mod tests {
             )
             .unwrap();
         let updated_commit = repo.find_commit(updated_commit).unwrap();
-        let mut diff = repo
+        let diff = repo
             .diff_tree_to_tree(
                 Some(&repo.find_tree(original_tree).unwrap()),
                 Some(&repo.find_tree(updated_tree).unwrap()),
                 None,
             )
             .unwrap();
-        #[allow(deprecated)]
-        let actual_email = diff.format_email(1, 1, &updated_commit, None).unwrap();
-        let actual_email = actual_email.as_str().unwrap();
+        let actual_email = crate::Email::from_diff(
+            &diff,
+            1,
+            1,
+            &updated_commit.id(),
+            COMMIT_MESSAGE,
+            "",
+            &author,
+            &mut crate::EmailCreateOptions::default(),
+        )
+        .unwrap();
+        let actual_email = std::str::from_utf8(actual_email.as_slice()).unwrap();
         assert!(
             actual_email.starts_with(EXPECTED_EMAIL_START),
             "Unexpected email:\n{}",
@@ -1823,7 +1823,7 @@ mod tests {
             "Invalid version line: {:?}",
             version_line
         );
-        while let Some(line) = remaining_lines.next() {
+        for line in remaining_lines {
             assert_eq!(line.trim(), "")
         }
     }
@@ -1832,7 +1832,7 @@ mod tests {
     fn foreach_diff_line_origin_value() {
         let foo_path = Path::new("foo");
         let (td, repo) = crate::test::repo_init();
-        t!(t!(File::create(&td.path().join(foo_path))).write_all(b"bar\n"));
+        t!(t!(File::create(td.path().join(foo_path))).write_all(b"bar\n"));
         let mut index = t!(repo.index());
         t!(index.add_path(foo_path));
         let mut opts = DiffOptions::new();
@@ -1858,7 +1858,7 @@ mod tests {
         let bar_path = Path::new("foo");
 
         let (td, repo) = crate::test::repo_init();
-        t!(t!(File::create(&td.path().join(foo_path))).write_all(b"bar\n"));
+        t!(t!(File::create(td.path().join(foo_path))).write_all(b"bar\n"));
 
         let mut index = t!(repo.index());
         t!(index.add_path(foo_path));
@@ -1883,7 +1883,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn diff_sha256() {
         let (_td, repo) = crate::test::repo_init_sha256();
         let diff = repo.diff_tree_to_workdir(None, None).unwrap();
@@ -1899,7 +1898,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable-sha256")]
     fn diff_from_buffer_sha256() {
         // Minimal patch with SHA256 OID (64 chars)
         let patch = b"diff --git a/file.txt b/file.txt
@@ -1913,5 +1911,185 @@ index 0000000000000000000000000000000000000000000000000000000000000000..11111111
 
         let diff = Diff::from_buffer_ext(patch, crate::ObjectFormat::Sha256).unwrap();
         assert_eq!(diff.deltas().len(), 1);
+    }
+
+    #[test]
+    fn diff_with_non_empty_binary_data() {
+        let buffer = "commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Author: Daniel Scherzer <daniel.e.scherzer@gmail.com>
+Date:   Fri May 1 00:00:00 2026 -0700
+
+    Binary
+
+diff --git a/file.binary b/file.binary
+new file mode 100644
+index 0000000..abcdef9
+GIT binary patch
+literal 6
+NcmYdHN=`}T0ssfX0r~&{
+
+literal 0
+HcmV?d00001
+
+
+";
+        let diff = crate::Diff::from_buffer(buffer.as_bytes()).unwrap();
+        println!("stats: {:?}", diff.stats().unwrap());
+        diff.foreach(
+            &mut |_f, _n| true,
+            Some(&mut |_d, b| {
+                println!("Have a diff binary...");
+                let old = b.old_file();
+                assert!(matches!(old.kind(), crate::DiffBinaryKind::Literal));
+                assert_eq!(&([120, 1, 3, 0, 0, 0, 0, 1] as [u8; 8]), old.data());
+                let new = b.new_file();
+                assert!(matches!(new.kind(), crate::DiffBinaryKind::Literal));
+                assert_eq!(
+                    &([120, 1, 75, 76, 74, 78, 73, 229, 2, 0, 7, 194, 1, 250] as [u8; 14]),
+                    new.data()
+                );
+                true
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn diff_with_empty_binary_data() {
+        let buffer = "commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Author: Daniel Scherzer <daniel.e.scherzer@gmail.com>
+Date:   Fri May 1 00:00:00 2026 -0700
+
+    Binary
+
+diff --git a/binary.pdf b/binary.pdf
+new file mode 100644
+index 0000000..74acd53
+Binary files /dev/null and b/binary.pdf differ
+";
+        let diff = crate::Diff::from_buffer(buffer.as_bytes()).unwrap();
+        println!("stats: {:?}", diff.stats().unwrap());
+        diff.foreach(
+            &mut |_f, _n| true,
+            Some(&mut |_d, b| {
+                println!("Have a diff binary...");
+                let old = b.old_file();
+                assert!(matches!(old.kind(), crate::DiffBinaryKind::None));
+                // libgit2_sys::git_diff_binary_file {kind: 0, data: 0x0, datalen: 0, inflatedlen: 0}
+                // This violates the slice::from_raw_parts() requirements
+                assert_eq!(&[] as &[u8], old.data());
+                let new = b.new_file();
+                assert!(matches!(new.kind(), crate::DiffBinaryKind::None));
+                // libgit2_sys::git_diff_binary_file {kind: 0, data: 0x0, datalen: 0, inflatedlen: 0}
+                // This violates the slice::from_raw_parts() requirements
+                assert_eq!(&[] as &[u8], new.data());
+                true
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn delta_similarity() {
+        let (td, repo) = crate::test::repo_init();
+        let root = td.path();
+
+        // Commit a file with enough content for rename detection to latch onto.
+        let body = "alpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\n";
+        t!(t!(File::create(root.join("orig.txt"))).write_all(body.as_bytes()));
+        let mut index = t!(repo.index());
+        t!(index.add_path(Path::new("orig.txt")));
+        let tree1 = t!(repo.find_tree(t!(index.write_tree())));
+
+        // Pure rename: identical content at a new path scores 100.
+        t!(std::fs::remove_file(root.join("orig.txt")));
+        t!(t!(File::create(root.join("renamed.txt"))).write_all(body.as_bytes()));
+        t!(index.remove_path(Path::new("orig.txt")));
+        t!(index.add_path(Path::new("renamed.txt")));
+        let tree2 = t!(repo.find_tree(t!(index.write_tree())));
+        {
+            let mut diff = t!(repo.diff_tree_to_tree(Some(&tree1), Some(&tree2), None));
+            t!(diff.find_similar(None));
+            let delta = diff
+                .deltas()
+                .find(|d| d.status() == Delta::Renamed)
+                .expect("expected a rename");
+            assert_eq!(delta.similarity(), 100);
+        }
+
+        // Rename + edit: a changed line drops the score below 100 while keeping
+        // it above the default 50 rename threshold.
+        let edited = "ALPHA is different now\nbravo\ncharlie\ndelta\necho\nfoxtrot\n";
+        t!(t!(File::create(root.join("renamed.txt"))).write_all(edited.as_bytes()));
+        t!(index.add_path(Path::new("renamed.txt")));
+        let tree3 = t!(repo.find_tree(t!(index.write_tree())));
+        {
+            let mut diff = t!(repo.diff_tree_to_tree(Some(&tree1), Some(&tree3), None));
+            t!(diff.find_similar(None));
+            let delta = diff
+                .deltas()
+                .find(|d| d.status() == Delta::Renamed)
+                .expect("expected a rename");
+            let score = delta.similarity();
+            assert!(
+                score > 0 && score < 100,
+                "unexpected similarity score {score}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_diff_options_old_prefix() {
+        let mut options = DiffOptions::new();
+        let result = match options.old_prefix("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_diff_options_new_prefix() {
+        let mut options = DiffOptions::new();
+        let result = match options.new_prefix("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_diff_options_pathspec() {
+        let mut options = DiffOptions::new();
+        let result = match options.pathspec("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
     }
 }

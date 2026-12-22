@@ -886,7 +886,7 @@ impl<'a> Link<'a> {
         match &self.settings.proxy {
             Some(ProxyChoice::Direct | ProxyChoice::DirectWithoutRedirect(_)) => {}
             Some(ProxyChoice::Url(address)) => {
-                options.url(address);
+                options.url(address).map_err(|error| self.map_error(error))?;
             }
             None => anyhow::bail!("the proxy of the connection to {} was not looked up", self.display_url),
         }

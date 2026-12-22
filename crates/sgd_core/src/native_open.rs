@@ -105,11 +105,11 @@ pub(crate) fn core_worktree_setting(
 
 /// Whether a user or system configuration file (not the repository's files) has `core.worktree`.
 fn core_worktree_in_user_or_system_files(config: &git2::Config) -> bool {
-    use git2::ConfigLevel::{App, Global, ProgramData, System, XDG};
+    use git2::ConfigLevel::{App, Global, System, XDG};
     let Ok(mut entries) = config.entries(Some("^core\\.worktree$")) else { return true };
     while let Some(entry) = entries.next() {
         match entry {
-            Ok(entry) if matches!(entry.level(), System | XDG | Global | ProgramData | App) => return true,
+            Ok(entry) if matches!(entry.level(), System | XDG | Global | App) => return true,
             Ok(_) => {}
             Err(_) => return true,
         }
@@ -181,6 +181,18 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     })?;
     if let Some(decline) = crate::native::unreadable_include(&config) {
         return Err(unsupported_error("open this repository", decline.reason().to_string()));
+    }
+    match crate::other_repository::unread_format(&repository) {
+        Ok(None) => {}
+        Ok(Some(format)) => {
+            return Err(unsupported_error("open this repository", format!("the repository {}", format.reason())));
+        }
+        Err(error) => {
+            return Err(unsupported_error(
+                "open this repository",
+                format!("the repository's format cannot be read ({})", error.message()),
+            ));
+        }
     }
     // A bare repository (`core.bare=true`) has no working folder whatever `core.worktree` says (Git warns that the two
     // "do not make sense" and opens it bare).

@@ -47,8 +47,8 @@ impl Pathspec {
     {
         crate::init();
         let (_a, _b, arr) = crate::util::iter2cstrs_paths(specs)?;
+        let mut ret = ptr::null_mut();
         unsafe {
-            let mut ret = ptr::null_mut();
             try_call!(raw::git_pathspec_new(&mut ret, &arr));
             Ok(Binding::from_raw(ret))
         }
@@ -60,11 +60,11 @@ impl Pathspec {
     /// pass `PATHSPEC_FAILURES_ONLY` in the flags) and may also contain the
     /// list of pathspecs with no match if the `PATHSPEC_FIND_FAILURES` flag is
     /// specified.
-    pub fn match_diff(
+    pub fn match_diff<'diff>(
         &self,
-        diff: &Diff<'_>,
+        diff: &'diff Diff<'_>,
         flags: PathspecFlags,
-    ) -> Result<PathspecMatchList<'_>, Error> {
+    ) -> Result<PathspecMatchList<'diff>, Error> {
         let mut ret = ptr::null_mut();
         unsafe {
             try_call!(raw::git_pathspec_match_diff(
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(list.diff_entries().len(), 0);
         assert_eq!(list.failed_entries().len(), 0);
 
-        File::create(&td.path().join("a")).unwrap();
+        File::create(td.path().join("a")).unwrap();
 
         let list = ps
             .match_workdir(&repo, crate::PathspecFlags::FIND_FAILURES)

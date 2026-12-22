@@ -22,36 +22,34 @@ use crate::{CheckoutNotificationType, DiffFile, FileMode, Remote};
 /// use std::env;
 /// use std::path::Path;
 ///
-///   // Prepare callbacks.
-///   let mut callbacks = RemoteCallbacks::new();
-///   callbacks.credentials(|_url, username_from_url, _allowed_types| {
-///     Cred::ssh_key(
-///       username_from_url.unwrap(),
-///       None,
-///       Path::new(&format!("{}/.ssh/id_rsa", env::var("HOME").unwrap())),
-///       None,
-///     )
-///   });
+///  // Prepare callbacks.
+///  let mut callbacks = RemoteCallbacks::new();
+///  callbacks.credentials(|_url, username_from_url, _allowed_types| {
+///      Cred::ssh_key(
+///          username_from_url.unwrap(),
+///          None,
+///          Path::new(&format!("{}/.ssh/id_rsa", env::var("HOME").unwrap())),
+///          None,
+///      )
+///  });
 ///
-///   // Prepare fetch options.
-///   let mut fo = git2::FetchOptions::new();
-///   fo.remote_callbacks(callbacks);
+///  // Prepare fetch options.
+///  let mut fo = git2::FetchOptions::new();
+///  fo.remote_callbacks(callbacks);
 ///
-///   // Prepare builder.
-///   let mut builder = git2::build::RepoBuilder::new();
-///   builder.fetch_options(fo);
+///  // Prepare builder.
+///  let mut builder = git2::build::RepoBuilder::new();
+///  builder.fetch_options(fo);
 ///
-///   // Clone the project.
-///   builder.clone(
-///     "git@github.com:rust-lang/git2-rs.git",
-///     Path::new("/tmp/git2-rs"),
-///   );
+///  // Clone the project.
+///  builder.clone(
+///      "git@github.com:rust-lang/git2-rs.git",
+///      Path::new("/tmp/git2-rs"),
+///  );
 /// ```
 pub struct RepoBuilder<'cb> {
     bare: bool,
     branch: Option<CString>,
-    local: bool,
-    hardlinks: bool,
     checkout: Option<CheckoutBuilder<'cb>>,
     fetch_opts: Option<FetchOptions<'cb>>,
     clone_local: Option<CloneLocal>,
@@ -125,6 +123,7 @@ impl<'cb> Default for RepoBuilder<'cb> {
 
 /// Options that can be passed to `RepoBuilder::clone_local`.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum CloneLocal {
     /// Auto-detect (default)
     ///
@@ -140,9 +139,6 @@ pub enum CloneLocal {
 
     /// Bypass the git-aware transport, but don't try to use hardlinks.
     NoLinks = raw::GIT_CLONE_LOCAL_NO_LINKS as isize,
-
-    #[doc(hidden)]
-    __Nonexhaustive = 0xff,
 }
 
 impl<'cb> RepoBuilder<'cb> {
@@ -155,9 +151,7 @@ impl<'cb> RepoBuilder<'cb> {
         RepoBuilder {
             bare: false,
             branch: None,
-            local: true,
             clone_local: None,
-            hardlinks: true,
             checkout: None,
             fetch_opts: None,
             remote_create: None,
@@ -174,9 +168,9 @@ impl<'cb> RepoBuilder<'cb> {
     /// Specify the name of the branch to check out after the clone.
     ///
     /// If not specified, the remote's default branch will be used.
-    pub fn branch(&mut self, branch: &str) -> &mut RepoBuilder<'cb> {
-        self.branch = Some(CString::new(branch).unwrap());
-        self
+    pub fn branch(&mut self, branch: &str) -> Result<&mut RepoBuilder<'cb>, Error> {
+        self.branch = Some(CString::new(branch)?);
+        Ok(self)
     }
 
     /// Configures options for bypassing the git-aware transport on clone.
@@ -186,27 +180,6 @@ impl<'cb> RepoBuilder<'cb> {
     /// faster. If possible, it will hardlink the files to save space.
     pub fn clone_local(&mut self, clone_local: CloneLocal) -> &mut RepoBuilder<'cb> {
         self.clone_local = Some(clone_local);
-        self
-    }
-
-    /// Set the flag for bypassing the git aware transport mechanism for local
-    /// paths.
-    ///
-    /// If `true`, the git-aware transport will be bypassed for local paths. If
-    /// `false`, the git-aware transport will not be bypassed.
-    #[deprecated(note = "use `clone_local` instead")]
-    #[doc(hidden)]
-    pub fn local(&mut self, local: bool) -> &mut RepoBuilder<'cb> {
-        self.local = local;
-        self
-    }
-
-    /// Set the flag for whether hardlinks are used when using a local git-aware
-    /// transport mechanism.
-    #[deprecated(note = "use `clone_local` instead")]
-    #[doc(hidden)]
-    pub fn hardlinks(&mut self, links: bool) -> &mut RepoBuilder<'cb> {
-        self.hardlinks = links;
         self
     }
 
@@ -243,7 +216,7 @@ impl<'cb> RepoBuilder<'cb> {
     pub fn clone(&mut self, url: &str, into: &Path) -> Result<Repository, Error> {
         let mut opts: raw::git_clone_options = unsafe { mem::zeroed() };
         unsafe {
-            try_call!(raw::git_clone_init_options(
+            try_call!(raw::git_clone_options_init(
                 &mut opts,
                 raw::GIT_CLONE_OPTIONS_VERSION
             ));
@@ -255,15 +228,10 @@ impl<'cb> RepoBuilder<'cb> {
             .map(|s| s.as_ptr())
             .unwrap_or(ptr::null());
 
-        if let Some(ref local) = self.clone_local {
-            opts.local = *local as raw::git_clone_local_t;
-        } else {
-            opts.local = match (self.local, self.hardlinks) {
-                (true, false) => raw::GIT_CLONE_LOCAL_NO_LINKS,
-                (false, _) => raw::GIT_CLONE_NO_LOCAL,
-                (true, _) => raw::GIT_CLONE_LOCAL_AUTO,
-            };
-        }
+        opts.local = match self.clone_local {
+            Some(local) => local as raw::git_clone_local_t,
+            None => raw::GIT_CLONE_LOCAL_AUTO,
+        };
 
         if let Some(ref mut cbs) = self.fetch_opts {
             opts.fetch_opts = cbs.raw();
@@ -277,7 +245,7 @@ impl<'cb> RepoBuilder<'cb> {
 
         if let Some(ref mut callback) = self.remote_create {
             opts.remote_cb = Some(remote_create_cb);
-            opts.remote_cb_payload = callback as *mut _ as *mut _;
+            opts.payload = callback as *mut _ as *mut _;
         }
 
         let url = CString::new(url)?;
@@ -298,23 +266,21 @@ extern "C" fn remote_create_cb(
     url: *const c_char,
     payload: *mut c_void,
 ) -> c_int {
-    unsafe {
-        let repo = Repository::from_raw(repo);
-        let code = panic::wrap(|| {
-            let name = CStr::from_ptr(name).to_str().unwrap();
-            let url = CStr::from_ptr(url).to_str().unwrap();
-            let f = payload as *mut Box<RemoteCreate<'_>>;
-            match (*f)(&repo, name, url) {
-                Ok(remote) => {
-                    *out = crate::remote::remote_into_raw(remote);
-                    0
-                }
-                Err(e) => e.raw_code(),
+    let repo = unsafe { Repository::from_raw(repo) };
+    let code = panic::wrap(|| {
+        let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap();
+        let url = unsafe { CStr::from_ptr(url) }.to_str().unwrap();
+        let f = payload as *mut Box<RemoteCreate<'_>>;
+        match unsafe { (*f)(&repo, name, url) } {
+            Ok(remote) => {
+                unsafe { *out = crate::remote::remote_into_raw(remote) };
+                0
             }
-        });
-        mem::forget(repo);
-        code.unwrap_or(-1)
-    }
+            Err(e) => e.raw_code(),
+        }
+    });
+    mem::forget(repo);
+    code.unwrap_or(-1)
 }
 
 impl<'cb> Default for CheckoutBuilder<'cb> {
@@ -528,11 +494,11 @@ impl<'cb> CheckoutBuilder<'cb> {
     /// only these specified paths are checked out.
     ///
     /// [pathspec]: https://git-scm.com/docs/gitglossary.html#Documentation/gitglossary.txt-aiddefpathspecapathspec
-    pub fn path<T: IntoCString>(&mut self, path: T) -> &mut CheckoutBuilder<'cb> {
-        let path = util::cstring_to_repo_path(path).unwrap();
+    pub fn path<T: IntoCString>(&mut self, path: T) -> Result<&mut CheckoutBuilder<'cb>, Error> {
+        let path = util::cstring_to_repo_path(path)?;
         self.path_ptrs.push(path.as_ptr());
         self.paths.push(path);
-        self
+        Ok(self)
     }
 
     /// Set the directory to check out to
@@ -543,21 +509,21 @@ impl<'cb> CheckoutBuilder<'cb> {
     }
 
     /// The name of the common ancestor side of conflicts
-    pub fn ancestor_label(&mut self, label: &str) -> &mut CheckoutBuilder<'cb> {
-        self.ancestor_label = Some(CString::new(label).unwrap());
-        self
+    pub fn ancestor_label(&mut self, label: &str) -> Result<&mut CheckoutBuilder<'cb>, Error> {
+        self.ancestor_label = Some(CString::new(label)?);
+        Ok(self)
     }
 
     /// The name of the common our side of conflicts
-    pub fn our_label(&mut self, label: &str) -> &mut CheckoutBuilder<'cb> {
-        self.our_label = Some(CString::new(label).unwrap());
-        self
+    pub fn our_label(&mut self, label: &str) -> Result<&mut CheckoutBuilder<'cb>, Error> {
+        self.our_label = Some(CString::new(label)?);
+        Ok(self)
     }
 
     /// The name of the common their side of conflicts
-    pub fn their_label(&mut self, label: &str) -> &mut CheckoutBuilder<'cb> {
-        self.their_label = Some(CString::new(label).unwrap());
-        self
+    pub fn their_label(&mut self, label: &str) -> Result<&mut CheckoutBuilder<'cb>, Error> {
+        self.their_label = Some(CString::new(label)?);
+        Ok(self)
     }
 
     /// Set a callback to receive notifications of checkout progress.
@@ -590,8 +556,14 @@ impl<'cb> CheckoutBuilder<'cb> {
 
     /// Configure a raw checkout options based on this configuration.
     ///
+    /// # Safety
+    ///
     /// This method is unsafe as there is no guarantee that this structure will
-    /// outlive the provided checkout options.
+    /// outlive the provided checkout options. The caller must ensure that
+    /// `opts` does not outlive the [`CheckoutBuilder`], and also that for any
+    /// fields configured in the `CheckoutBuilder` that are provided to the
+    /// `opts` as pointers, those pointers are not used if the original
+    /// references held in the `CheckoutBuilder` are dropped.
     pub unsafe fn configure(&mut self, opts: &mut raw::git_checkout_options) {
         opts.version = raw::GIT_CHECKOUT_OPTIONS_VERSION;
         opts.disable_filters = self.disable_filters as c_int;
@@ -617,11 +589,17 @@ impl<'cb> CheckoutBuilder<'cb> {
         }
         if self.progress.is_some() {
             opts.progress_cb = Some(progress_cb);
-            opts.progress_payload = self as *mut _ as *mut _;
+            #[expect(deprecated, reason = "remove if libgit2 drops it")]
+            {
+                opts.progress_payload = self as *mut _ as *mut _;
+            }
         }
         if self.notify.is_some() {
             opts.notify_cb = Some(notify_cb);
-            opts.notify_payload = self as *mut _ as *mut _;
+            #[expect(deprecated, reason = "remove if libgit2 drops it")]
+            {
+                opts.notify_payload = self as *mut _ as *mut _;
+            }
             opts.notify_flags = self.notify_flags.bits() as c_uint;
         }
         opts.checkout_strategy = self.checkout_opts as c_uint;
@@ -633,20 +611,22 @@ extern "C" fn progress_cb(
     completed: size_t,
     total: size_t,
     data: *mut c_void,
-) {
-    panic::wrap(|| unsafe {
-        let payload = &mut *(data as *mut CheckoutBuilder<'_>);
+) -> c_int {
+    panic::wrap(|| {
+        let payload = unsafe { &mut *(data as *mut CheckoutBuilder<'_>) };
         let callback = match payload.progress {
             Some(ref mut c) => c,
-            None => return,
+            None => return 0,
         };
         let path = if path.is_null() {
             None
         } else {
-            Some(util::bytes2path(CStr::from_ptr(path).to_bytes()))
+            Some(util::bytes2path(unsafe { CStr::from_ptr(path) }.to_bytes()))
         };
-        callback(path, completed as usize, total as usize)
-    });
+        callback(path, completed as usize, total as usize);
+        0
+    })
+    .unwrap_or(-1)
 }
 
 extern "C" fn notify_cb(
@@ -658,8 +638,8 @@ extern "C" fn notify_cb(
     data: *mut c_void,
 ) -> c_int {
     // pack callback etc
-    panic::wrap(|| unsafe {
-        let payload = &mut *(data as *mut CheckoutBuilder<'_>);
+    panic::wrap(|| {
+        let payload = unsafe { &mut *(data as *mut CheckoutBuilder<'_>) };
         let callback = match payload.notify {
             Some(ref mut c) => c,
             None => return 0,
@@ -667,25 +647,25 @@ extern "C" fn notify_cb(
         let path = if path.is_null() {
             None
         } else {
-            Some(util::bytes2path(CStr::from_ptr(path).to_bytes()))
+            Some(util::bytes2path(unsafe { CStr::from_ptr(path) }.to_bytes()))
         };
 
         let baseline = if baseline.is_null() {
             None
         } else {
-            Some(DiffFile::from_raw(baseline))
+            Some(unsafe { DiffFile::from_raw(baseline) })
         };
 
         let target = if target.is_null() {
             None
         } else {
-            Some(DiffFile::from_raw(target))
+            Some(unsafe { DiffFile::from_raw(target) })
         };
 
         let workdir = if workdir.is_null() {
             None
         } else {
-            Some(DiffFile::from_raw(workdir))
+            Some(unsafe { DiffFile::from_raw(workdir) })
         };
 
         let why = CheckoutNotificationType::from_bits_truncate(why as u32);
@@ -693,10 +673,10 @@ extern "C" fn notify_cb(
         if keep_going {
             0
         } else {
-            1
+            -1
         }
     })
-    .unwrap_or(2)
+    .unwrap_or(-1)
 }
 
 unsafe impl Send for TreeUpdateBuilder {}
@@ -717,8 +697,8 @@ impl TreeUpdateBuilder {
     }
 
     /// Add an update removing the specified `path` from a tree.
-    pub fn remove<T: IntoCString>(&mut self, path: T) -> &mut Self {
-        let path = util::cstring_to_repo_path(path).unwrap();
+    pub fn remove<T: IntoCString>(&mut self, path: T) -> Result<&mut Self, Error> {
+        let path = util::cstring_to_repo_path(path)?;
         let path_ptr = path.as_ptr();
         self.paths.push(path);
         self.updates.push(raw::git_tree_update {
@@ -727,7 +707,7 @@ impl TreeUpdateBuilder {
             filemode: raw::GIT_FILEMODE_UNREADABLE,
             path: path_ptr,
         });
-        self
+        Ok(self)
     }
 
     /// Add an update setting the specified `path` to a specific Oid, whether it currently exists
@@ -735,8 +715,13 @@ impl TreeUpdateBuilder {
     ///
     /// Note that libgit2 does not support an upsert of a previously removed path, or an upsert
     /// that changes the type of an object (such as from tree to blob or vice versa).
-    pub fn upsert<T: IntoCString>(&mut self, path: T, id: Oid, filemode: FileMode) -> &mut Self {
-        let path = util::cstring_to_repo_path(path).unwrap();
+    pub fn upsert<T: IntoCString>(
+        &mut self,
+        path: T,
+        id: Oid,
+        filemode: FileMode,
+    ) -> Result<&mut Self, Error> {
+        let path = util::cstring_to_repo_path(path)?;
         let path_ptr = path.as_ptr();
         self.paths.push(path);
         self.updates.push(raw::git_tree_update {
@@ -745,7 +730,7 @@ impl TreeUpdateBuilder {
             filemode: u32::from(filemode) as raw::git_filemode_t,
             path: path_ptr,
         });
-        self
+        Ok(self)
     }
 
     /// Create a new tree from the specified baseline and this series of updates.
@@ -769,7 +754,8 @@ impl TreeUpdateBuilder {
 #[cfg(test)]
 mod tests {
     use super::{CheckoutBuilder, RepoBuilder, TreeUpdateBuilder};
-    use crate::{CheckoutNotificationType, FileMode, Repository};
+    use crate::util::Binding;
+    use crate::{raw, CheckoutNotificationType, FileMode, Repository};
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
@@ -783,7 +769,7 @@ mod tests {
     #[test]
     fn smoke2() {
         let td = TempDir::new().unwrap();
-        Repository::init_bare(&td.path().join("bare")).unwrap();
+        Repository::init_bare(td.path().join("bare")).unwrap();
         let url = if cfg!(unix) {
             format!("file://{}/bare", td.path().display())
         } else {
@@ -796,7 +782,27 @@ mod tests {
         let dst = td.path().join("foo");
         RepoBuilder::new().clone(&url, &dst).unwrap();
         fs::remove_dir_all(&dst).unwrap();
-        assert!(RepoBuilder::new().branch("foo").clone(&url, &dst).is_err());
+        let mut builder = RepoBuilder::new();
+        builder.branch("foo").expect("Foo is a valid branch name");
+        assert!(builder.clone(&url, &dst).is_err());
+    }
+
+    #[test]
+    fn remote_create_callback() {
+        let td = TempDir::new().unwrap();
+        let bare = td.path().join("bare");
+        Repository::init_bare(&bare).unwrap();
+
+        let mut names = Vec::new();
+        let mut builder = RepoBuilder::new();
+        builder.remote_create(|repo, name, url| {
+            names.push(name.to_owned());
+            repo.remote(name, url)
+        });
+        t!(builder.clone(&crate::test::path2url(&bare), &td.path().join("foo")));
+        drop(builder);
+
+        assert_eq!(names, ["origin"]);
     }
 
     #[test]
@@ -808,7 +814,9 @@ mod tests {
         let foo_id = tree.get_name("foo").unwrap().id();
         let tree2_id = t!(TreeUpdateBuilder::new()
             .remove("foo")
+            .expect("foo is a valid path")
             .upsert("bar/baz", foo_id, FileMode::Blob)
+            .expect("bar/baz is a valid path")
             .create_updated(&repo, &tree));
         let tree2 = t!(repo.find_tree(tree2_id));
         assert!(tree2.get_name("foo").is_none());
@@ -824,8 +832,8 @@ mod tests {
 
         {
             let mut opts = crate::RepositoryInitOptions::new();
-            opts.initial_head("main");
-            let repo = Repository::init_opts(&td.path(), &opts).unwrap();
+            opts.initial_head("main").expect("valid initial head");
+            let repo = Repository::init_opts(td.path(), &opts).unwrap();
 
             let mut config = repo.config().unwrap();
             config.set_str("user.name", "name").unwrap();
@@ -835,7 +843,7 @@ mod tests {
             let p = Path::new(td.path()).join("file");
             println!("using path {:?}", p);
             fs::File::create(&p).unwrap();
-            index.add_path(&Path::new("file")).unwrap();
+            index.add_path(Path::new("file")).unwrap();
             let id = index.write_tree().unwrap();
 
             let tree = repo.find_tree(id).unwrap();
@@ -844,9 +852,9 @@ mod tests {
                 .unwrap();
         }
 
-        let repo = Repository::open_bare(&td.path().join(".git")).unwrap();
+        let repo = Repository::open_bare(td.path().join(".git")).unwrap();
         let tree = repo
-            .revparse_single(&"main")
+            .revparse_single("main")
             .unwrap()
             .peel_to_tree()
             .unwrap();
@@ -854,7 +862,7 @@ mod tests {
         index.read_tree(&tree).unwrap();
 
         let mut checkout_opts = CheckoutBuilder::new();
-        checkout_opts.target_dir(&cd.path());
+        checkout_opts.target_dir(cd.path());
         checkout_opts.notify_on(CheckoutNotificationType::all());
         checkout_opts.notify(|_notif, _path, baseline, target, workdir| {
             assert!(baseline.is_none());
@@ -864,5 +872,231 @@ mod tests {
         });
         repo.checkout_index(Some(&mut index), Some(&mut checkout_opts))
             .unwrap();
+    }
+
+    #[test]
+    fn notify_callback_cancels() {
+        let (_td, repo) = crate::test::repo_init();
+        crate::test::commit(&repo);
+        let foo = repo.workdir().unwrap().join("foo");
+        fs::write(&foo, "changed").unwrap();
+
+        let mut opts = CheckoutBuilder::new();
+        opts.force()
+            .notify_on(CheckoutNotificationType::all())
+            .notify(|_, _, _, _, _| false);
+        assert!(repo.checkout_head(Some(&mut opts)).is_err());
+        assert_eq!(fs::read_to_string(&foo).unwrap(), "changed");
+    }
+
+    #[test]
+    fn configure_overrides_callback_payloads() {
+        let (_td, repo) = crate::test::repo_init();
+        crate::test::commit(&repo);
+        let cd = TempDir::new().unwrap();
+
+        let mut called = false;
+        let mut opts = CheckoutBuilder::new();
+        opts.target_dir(cd.path())
+            .force()
+            .progress(|_, _, _| called = true);
+        // A builder without callbacks, standing in for a payload `opts` already holds.
+        let mut other = CheckoutBuilder::new();
+        unsafe {
+            let mut raw_opts = std::mem::zeroed();
+            let version = raw::GIT_CHECKOUT_OPTIONS_VERSION;
+            assert_eq!(raw::git_checkout_options_init(&mut raw_opts, version), 0);
+            #[expect(deprecated, reason = "remove if libgit2 drops it")]
+            {
+                raw_opts.progress_payload = (&mut other as *mut CheckoutBuilder<'_>).cast();
+            }
+            opts.configure(&mut raw_opts);
+            assert_eq!(raw::git_checkout_head(repo.raw(), &raw_opts), 0);
+        }
+        drop(opts);
+
+        assert!(called);
+    }
+
+    #[test]
+    fn configure_keeps_other_callbacks() {
+        let (_td, repo) = crate::test::repo_init();
+        crate::test::commit(&repo);
+        fs::write(repo.workdir().unwrap().join("foo"), "changed").unwrap();
+
+        let mut progressed = false;
+        let mut notified = false;
+        let mut progress = CheckoutBuilder::new();
+        progress.force().progress(|_, _, _| progressed = true);
+        let mut notify = CheckoutBuilder::new();
+        notify
+            .force()
+            .notify_on(CheckoutNotificationType::all())
+            .notify(|_, _, _, _, _| {
+                notified = true;
+                true
+            });
+        // Each builder installs one callback on the same options.
+        unsafe {
+            let mut raw_opts = std::mem::zeroed();
+            let version = raw::GIT_CHECKOUT_OPTIONS_VERSION;
+            assert_eq!(raw::git_checkout_options_init(&mut raw_opts, version), 0);
+            progress.configure(&mut raw_opts);
+            notify.configure(&mut raw_opts);
+            assert_eq!(raw::git_checkout_head(repo.raw(), &raw_opts), 0);
+        }
+        drop(progress);
+        drop(notify);
+
+        assert!(progressed);
+        assert!(notified);
+    }
+
+    #[test]
+    fn progress_callback() {
+        let (_td, repo) = crate::test::repo_init();
+        crate::test::commit(&repo);
+        let cd = TempDir::new().unwrap();
+
+        let mut calls = Vec::new();
+        let mut opts = CheckoutBuilder::new();
+        opts.target_dir(cd.path())
+            .force()
+            .progress(|path, completed, total| {
+                calls.push((path.map(Path::to_path_buf), completed, total));
+            });
+        t!(repo.checkout_head(Some(&mut opts)));
+        drop(opts);
+
+        assert_eq!(
+            calls,
+            vec![
+                (Some("foo".into()), 0, 0),
+                (Some("foo".into()), 0, 0),
+                (None, 0, 1),
+                (Some("foo".into()), 1, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_repo_builder_branch() {
+        let mut builder = RepoBuilder::new();
+        // Cannot use unwrap_err() because StashSaveOptions does not implement Debug
+        let result = match builder.branch("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_checkout_builder_path() {
+        let mut builder = CheckoutBuilder::new();
+        // Cannot use unwrap_err() because CheckoutBuilder does not implement Debug
+        let result = match builder.path("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_checkout_builder_ancestor_label() {
+        let mut builder = CheckoutBuilder::new();
+        let result = match builder.ancestor_label("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_checkout_builder_our_label() {
+        let mut builder = CheckoutBuilder::new();
+        let result = match builder.our_label("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_checkout_builder_their_label() {
+        let mut builder = CheckoutBuilder::new();
+        let result = match builder.their_label("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_tree_update_builder_remove() {
+        let mut builder = TreeUpdateBuilder::new();
+        let result = match builder.remove("abc\x00xyz") {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
+    }
+
+    #[test]
+    fn invalid_tree_update_builder_upsert() {
+        let mut builder = TreeUpdateBuilder::new();
+        let result = match builder.upsert("abc\x00xyz", crate::Oid::ZERO_SHA1, FileMode::Blob) {
+            Ok(_) => panic!("Expected an error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::Error::new(
+                crate::ErrorCode::GenericError,
+                crate::ErrorClass::None,
+                "data contained a nul byte that could not be represented as a string"
+            ),
+            result
+        );
     }
 }

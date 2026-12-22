@@ -831,6 +831,11 @@ fn a_trust_removal_is_applied_on_save_and_dropped_on_cancel(cx: &mut TestAppCont
         rows.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(),
         ["https://tfs.example.com", "git.example.com:8443", "other.example.com"]
     );
+    // The texts speak of a Windows account only where there is one.
+    let hint = settings.read_with(cx, |dialog, _| dialog.trust_hint());
+    assert_eq!(hint.contains("Windows"), cfg!(windows), "{hint}");
+    let approved = if cfg!(windows) { "Signs in with your Windows account" } else { "used on Windows only" };
+    assert!(rows[0].detail.contains(approved), "{}", rows[0].detail);
     settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[0], cx));
     settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[1], cx));
     assert_eq!(settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx).len()), 1);

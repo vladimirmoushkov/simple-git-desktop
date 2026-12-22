@@ -602,3 +602,17 @@ fn the_branch_chip_hugs_its_content_and_the_note_beside_it_is_whole(cx: &mut Tes
         }
     }
 }
+
+#[sgd_selfcheck_macros::view_test]
+fn the_branch_list_is_wide_enough_for_its_names(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_list_width");
+    let dir = fixture(&sandbox);
+    common::run(&dir, &["branch", "feature/a-name-well-wider-than-the-chip-of-main", "HEAD~6"]);
+    let mut view = open_history(cx, &dir);
+    let chip = view.bounds("history:branch-picker").expect("the chip is drawn");
+    view.click("history:branch-picker");
+    view.settle();
+    let list = view.bounds("dropdown:popup").expect("the list is open");
+    assert!(list.size.width > chip.size.width + gpui::px(40.), "the list {list:?} keeps to the chip {chip:?}");
+    assert!(list.size.width <= gpui::px(420.5), "{list:?}");
+}

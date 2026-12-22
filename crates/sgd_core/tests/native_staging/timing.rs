@@ -92,13 +92,28 @@ fn stage_all_with_50000_files() {
 }
 
 /// `before`, and `after` without the object lines (the last section of `state`) that `before` does not have. An object
-/// that was there and is gone still differs.
+/// that was there and is gone still differs. Both are written the same way: with no object the section is one empty
+/// line, which the filtered side would otherwise lose.
 fn without_new_objects(before: &str, after: &str) -> (String, String) {
-    let (_, had) = before.split_once("-- objects\n").expect("the objects");
-    let had: std::collections::HashSet<&str> = had.lines().collect();
+    let (rest_before, had) = before.split_once("-- objects\n").expect("the objects");
+    let had: std::collections::HashSet<&str> = had.lines().filter(|line| !line.is_empty()).collect();
     let (rest, objects) = after.split_once("-- objects\n").expect("the objects");
-    let kept: String = objects.lines().filter(|line| had.contains(line)).map(|line| format!("{line}\n")).collect();
-    (before.to_string(), format!("{rest}-- objects\n{kept}"))
+    let listed = |rest: &str, objects: &str, keep: &dyn Fn(&str) -> bool| {
+        let kept: String =
+            objects.lines().filter(|line| !line.is_empty() && keep(line)).map(|line| format!("{line}\n")).collect();
+        format!("{rest}-- objects\n{kept}")
+    };
+    let (_, all) = before.split_once("-- objects\n").expect("the objects");
+    (listed(rest_before, all, &|_| true), listed(rest, objects, &|line| had.contains(line)))
+}
+
+/// An empty repository has no object before a stage, and may have new ones after a cancelled one.
+#[test]
+fn new_objects_in_an_empty_repository_are_not_a_change() {
+    let (before, after) = without_new_objects("x\n-- objects\n\n", "x\n-- objects\nabc blob 1\n");
+    assert_eq!(before, after);
+    let (before, after) = without_new_objects("x\n-- objects\nabc blob 1\n", "x\n-- objects\n\n");
+    assert_ne!(before, after, "an object that is gone differs");
 }
 
 #[test]

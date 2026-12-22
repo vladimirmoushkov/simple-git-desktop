@@ -584,9 +584,17 @@ fn file_row(
                 })
                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                 .when(selected, |d| d.child(selection_bar(&palette)))
+                .when(selected && primary, |d| d.child(kit::probe("changes:selected-row")))
                 .when(selected && primary && list_focused && keyboard, |d| {
+                    // (placed by its corner: left to the layout, it would start after the row's left padding)
                     d.child(
-                        div().absolute().size_full().rounded(px(4.)).border(px(1.5)).border_color(palette.focus_ring),
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .child(kit::probe("changes:focus-ring"))
+                            .child(div().size_full().rounded(px(4.)).border(px(1.5)).border_color(palette.focus_ring)),
                     )
                 })
                 .child(path_text(row.name.clone(), row.directory.clone(), palette.text, palette.text_muted))

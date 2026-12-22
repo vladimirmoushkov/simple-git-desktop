@@ -1062,6 +1062,11 @@ impl<'a> Engine<'a> {
                 if let Some(reason) = rejection.borrow_mut().take() {
                     return Err(reason);
                 }
+                if !link.is_pack_sent()
+                    && let Some(refusal) = crate::other_repository::push_between_formats(&error, self.cancel)
+                {
+                    return Err(refusal);
+                }
                 let failure = link.map_error(error);
                 if link.is_pack_sent() {
                     // A timeout, a lost connection, a cancel: the pack is out, so the remote may have taken it.

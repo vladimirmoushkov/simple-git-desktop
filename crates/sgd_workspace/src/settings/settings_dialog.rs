@@ -186,7 +186,11 @@ impl SettingsDialog {
                     host: origin.clone(),
                     port: 0,
                     title: origin.clone(),
-                    detail: "Signs in with your Windows account".into(),
+                    detail: match self.host.os() {
+                        OsFamily::Windows => "Signs in with your Windows account".into(),
+                        // (an approval made on Windows that came along with the settings; no other system uses it)
+                        _ => "Approved for a Windows account (used on Windows only)".into(),
+                    },
                 });
             }
         }
@@ -213,7 +217,14 @@ impl SettingsDialog {
     }
 
     pub fn trust_hint(&self) -> &'static str {
-        "Servers you approve for your Windows account, or whose certificate you trust, are listed here. The app asks again after you remove one."
+        match self.host.os() {
+            OsFamily::Windows => {
+                "Servers you approve for your Windows account, or whose certificate you trust, are listed here. The app asks again after you remove one."
+            }
+            OsFamily::MacOs | OsFamily::Linux => {
+                "Servers whose certificate you trust are listed here. The app asks again after you remove one."
+            }
+        }
     }
 
     pub fn editor_candidates(&self) -> &[String] {
@@ -377,13 +388,21 @@ impl SettingsDialog {
             None
         };
         let pick = self.host.platform.files.pick_file("Choose an editor", start.as_deref(), &filters, cx);
-        self.browse = cx.spawn(async move |this, cx| {
-            if let Ok(Some(picked)) = pick.await {
+        self.browse = cx.spawn(async move |this, cx| match pick.await {
+            Ok(Some(picked)) => {
                 let _ = this.update(cx, |dialog, cx| {
                     if !dialog.editor_candidates.contains(&picked) {
                         dialog.editor_candidates.push(picked.clone());
                     }
                     dialog.set_editor_path(&picked, cx);
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!("the file dialog failed: {error:#}");
+                let _ = this.update(cx, |dialog, cx| {
+                    dialog.state.error = Some(error.to_string());
+                    cx.notify();
                 });
             }
         });

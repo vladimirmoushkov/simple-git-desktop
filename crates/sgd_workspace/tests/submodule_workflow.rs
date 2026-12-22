@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{AppContext as _, Entity, TestAppContext};
+use sgd_core::Git;
 use sgd_workspace::commands::{CommandRegistry, changes_commands, submodule_commands as ids};
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{
@@ -55,7 +56,7 @@ fn name_of(path: &Path) -> String {
 }
 
 impl Header {
-    fn new(cx: &mut TestAppContext) -> Header {
+    fn new(cx: &mut TestAppContext, git: Git) -> Header {
         let folder = Sandbox::new("submodule-settings");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
         settings.load();
@@ -67,7 +68,7 @@ impl Header {
         let shell = cx.new(|cx| {
             ShellViewModel::new(
                 ShellOptions {
-                    git: common::git(),
+                    git,
                     watcher: None,
                     settings,
                     comparisons: None,
@@ -118,7 +119,11 @@ impl Header {
 
     /// C#: `OpenSettled`: the checkout is open and the submodule scan and every operation are done.
     fn opened(cx: &mut TestAppContext, checkout: &Path) -> Header {
-        let header = Header::new(cx);
+        Header::opened_with(cx, checkout, common::git())
+    }
+
+    fn opened_with(cx: &mut TestAppContext, checkout: &Path, git: Git) -> Header {
+        let header = Header::new(cx, git);
         header.open(cx, checkout);
         assert!(pump(cx, |cx| header.is_idle(cx)), "the open did not settle");
         header
@@ -210,6 +215,11 @@ impl Header {
         pump(cx, |cx| {
             dialog.read_with(cx, |d, _| d.dialog().is_closed() || (d.dialog().has_error() && !d.dialog().is_busy()))
         });
+    }
+
+    /// The question before a removal knows what is lost.
+    fn counted(&self, cx: &mut TestAppContext, dialog: &Entity<ConfirmationDialog>) {
+        assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.waiting)), "the count did not end");
     }
 
     fn cancel<D: DialogModel>(&self, cx: &mut TestAppContext, dialog: &Entity<D>) {
@@ -734,6 +744,7 @@ fn add_and_remove_stage_what_git_stages(cx: &mut TestAppContext) {
     assert_eq!(harness.label(cx, ids::REMOVE), "Remove web…");
     assert!(harness.execute(cx, ids::REMOVE));
     let confirm = harness.dialog::<ConfirmationDialog>(cx);
+    harness.counted(cx, &confirm);
     confirm.read_with(cx, |confirm, _| {
         assert_eq!(confirm.dialog().title.as_ref(), "Remove the submodule web?");
         assert_eq!(confirm.target.as_deref(), Some("libs/web"));
@@ -748,6 +759,49 @@ fn add_and_remove_stage_what_git_stages(cx: &mut TestAppContext) {
     harness.until_list(cx, "web gone from the list", |list| list.items().iter().all(|item| item.path() != "libs/web"));
     assert_eq!(AddSubmoduleDialog::default_path("https://example.com/acme/web.git/"), "web");
     assert_eq!(AddSubmoduleDialog::default_path("git@example.com:acme/tool.git"), "tool");
+}
+
+/// The question before a removal counts file by file, says that ignored files go too, and waits for the count; a file
+/// more after it was read stops the built-in engine, and the next question has the new number.
+#[gpui::test]
+fn remove_says_what_is_lost_and_stops_when_there_is_more_by_then(cx: &mut TestAppContext) {
+    let fixture = fixture("sm-remove-count");
+    std::fs::create_dir(fixture.api.join("drafts")).unwrap();
+    std::fs::write(fixture.api.join("drafts").join("a.txt"), "a\n").unwrap();
+    std::fs::write(fixture.api.join("drafts").join("b.txt"), "b\n").unwrap();
+    let harness = Header::opened_with(cx, &fixture.root, Git::native(Vec::<(String, String)>::new()));
+    harness.open_list(cx);
+    harness.select_in_list(cx, "libs/api");
+    let ask = |cx: &mut TestAppContext, waits: bool| {
+        assert!(harness.execute(cx, ids::REMOVE));
+        let confirm = harness.current_dialog(cx).and_then(|dialog| dialog.downcast::<ConfirmationDialog>()).unwrap();
+        if waits {
+            confirm.read_with(cx, |confirm, cx| {
+                assert!(!confirm.can_accept(cx), "Remove waits for the count");
+                assert!(confirm.message.contains("Counting what changed inside"), "{}", confirm.message);
+            });
+        }
+        harness.counted(cx, &confirm);
+        (confirm.read_with(cx, |confirm, _| confirm.message.to_string()), confirm)
+    };
+    let (message, confirm) = ask(cx, true);
+    assert!(message.contains("Its 4 changed files inside are discarded."), "{message}");
+    assert!(message.contains("Files in it that Git ignores are deleted too."), "{message}");
+    std::fs::write(fixture.api.join("drafts").join("c.txt"), "c\n").unwrap();
+    harness.accept(cx, &confirm);
+    harness.settle(cx);
+    let error = harness.error(cx).expect("the removal stops");
+    assert!(error.contains("changed since you confirmed"), "{error}");
+    assert!(fixture.api.join("drafts").join("c.txt").exists());
+    assert_ne!(run(&fixture.root, &["ls-files", "--", "libs/api"]), "");
+    cx.update_entity(&harness.operations, |operations, cx| operations.dismiss_error(cx));
+    let (message, confirm) = ask(cx, false);
+    assert!(message.contains("Its 5 changed files inside are discarded."), "{message}");
+    harness.accept(cx, &confirm);
+    harness.settle(cx);
+    assert_eq!(harness.error(cx), None);
+    assert!(!fixture.api.exists());
+    assert_eq!(run(&fixture.root, &["ls-files", "--", "libs/api"]), "");
 }
 
 // C#: SubmoduleWorkflowTests.A_detached_checkout_with_commits_on_no_branch_names_them_before_it_moves.

@@ -379,7 +379,7 @@ fn writes() -> Vec<Row> {
             let address = slashed(&on.fixture.sandbox.path(&["library"]));
             git.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new())
         }),
-        after(Scene::with_submodule, "remove_submodule", |git, on| git.remove_submodule(&on.repo, "library")),
+        after(Scene::with_submodule, "remove_submodule", |git, on| done(git.remove_submodule(&on.repo, "library", 0))),
         row("apply_speed_up", |git, on| done(git.apply_speed_up(&on.repo, &Cancel::new()))),
         row("remove_speed_up", |git, on| git.remove_speed_up(&on.repo, &Cancel::new())),
         row("turn_off_git_speed_ups", |git, on| git.turn_off_git_speed_ups(&on.repo, &Cancel::new())),
@@ -387,7 +387,7 @@ fn writes() -> Vec<Row> {
 }
 
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
-const NOT_IN_THE_ENGINE: &[&str] = &["remove_submodule", "apply_speed_up", "remove_speed_up"];
+const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];
 
 /// These say that before they come to the write lock.
 const REFUSED_FOR_EVERY_REPOSITORY: &[&str] = &["apply_speed_up", "remove_speed_up"];
@@ -500,7 +500,7 @@ fn reads() -> Vec<Row> {
 
 /// The reads of submodules, in a repository that has one.
 fn submodule_reads() -> Vec<Row> {
-    let calls: [(&'static str, Call); 10] = [
+    let calls: [(&'static str, Call); 11] = [
         ("list_submodules", |git, on| {
             let _ = git.list_submodules(&on.repo);
             Ok(())
@@ -510,6 +510,7 @@ fn submodule_reads() -> Vec<Row> {
             Ok(())
         }),
         ("read_submodule_declarations", |git, on| done(git.read_submodule_declarations(&on.repo, &Cancel::new()))),
+        ("count_lost_with_submodule", |git, on| done(git.count_lost_with_submodule(&on.repo, "library"))),
         ("count_changes_inside", |git, on| done(git.count_changes_inside(&submodule(on), 10, &Cancel::new()))),
         ("has_changes_inside", |git, on| done(git.has_changes_inside(&submodule(on), &Cancel::new()))),
         ("compare_submodule_commits", |git, on| {
@@ -713,6 +714,7 @@ fn no_read_changes_a_repository() {
         "open",
         "get_remote",
         "count_changes_inside",
+        "count_lost_with_submodule",
         "has_changes_inside",
         "compare_submodule_commits",
         "count_submodule_distance",

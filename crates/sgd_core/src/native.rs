@@ -866,6 +866,11 @@ pub(crate) fn read_status_stoppable(
     read_status_with(git, location, false, stop)
 }
 
+/// The whole status, every untracked file on its own, what changed inside submodules included, and no renames.
+pub(crate) fn whole_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
+    read_status_with(git, location, true, &|| false)
+}
+
 /// A checkpoint of a scan: stops it when a newer request exists.
 fn checkpoint(stop: &dyn Fn() -> bool) -> Result<(), Decline> {
     if stop() { Err(Decline::new(crate::scan_gate::SUPERSEDED)) } else { Ok(()) }

@@ -84,6 +84,7 @@ mod submodule_clone;
 mod submodule_config;
 mod submodule_details;
 mod submodule_native;
+mod submodule_remove;
 mod submodule_update;
 mod submodules;
 mod sync_commits;

@@ -143,6 +143,18 @@ fn files(store: &Path) -> Vec<(String, Vec<u8>)> {
     files
 }
 
+/// The files of the store are what they were; says which are not.
+#[track_caller]
+fn same_files(store: &Path, before: &[(String, Vec<u8>)]) {
+    let after = files(store);
+    let without = |these: &[(String, Vec<u8>)], those: &[(String, Vec<u8>)]| {
+        let other: Vec<_> = these.iter().filter(|file| !those.contains(file)).collect();
+        other.iter().map(|(name, bytes)| format!("{name} ({} bytes)", bytes.len())).collect::<Vec<_>>()
+    };
+    let (gone, new) = (without(before, &after), without(&after, before));
+    assert!(gone.is_empty() && new.is_empty(), "{}: before {gone:?}, now {new:?}", store.display());
+}
+
 #[track_caller]
 fn done(result: Result<ReftableApplied, ReftableRefused>) {
     assert_eq!(result.expect("the batch is written"), ReftableApplied::Done);
@@ -456,6 +468,60 @@ fn a_refusal_in_one_store_leaves_the_other_alone() {
     assert_eq!(everything(&linked, start.format), before);
 }
 
+/// The list of tables cannot be replaced at the last step: no table and no lock stays, and the next batch is written.
+/// (A folder takes the list's place while the table is being written; on Windows an open file does the same, below.)
+#[cfg(unix)]
+#[test]
+fn a_list_that_cannot_be_replaced_leaves_nothing_behind() {
+    let sandbox = Sandbox::new("batch_no_list");
+    let start = start(&sandbox, "repo", ObjectFormat::Sha1);
+    let repo = Repository::open(&start.folder).unwrap();
+    let store = repo.path().join("reftable");
+    let (list, aside) = (store.join("tables.list"), sandbox.path(&["tables.list"]));
+    // many references, so that there is time while the table is written
+    let many: Vec<_> =
+        (0..30_000).map(|i| set(&format!("refs/tags/t{i:05}"), RefExpect::Any, start.id(&start.old))).collect();
+    let mut refused = false;
+    for _ in 0..10 {
+        let before = files(&store);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let swap = scope.spawn(|| {
+                let writing = |e: std::io::Result<std::fs::DirEntry>| {
+                    e.is_ok_and(|e| e.file_name().to_string_lossy().contains(".temp."))
+                };
+                while !std::fs::read_dir(&store).unwrap().any(writing) {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return false;
+                    }
+                }
+                std::fs::rename(&list, &aside).unwrap();
+                std::fs::create_dir(&list).unwrap();
+                true
+            });
+            let result = repo.reftable_apply(&many, &ReftableOptions::default());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            (result, swap.join().unwrap())
+        });
+        let (Err(_), true) = result else {
+            // the table was finished first: put things in order and try again
+            if list.is_dir() {
+                std::fs::remove_dir(&list).unwrap();
+                std::fs::rename(&aside, &list).unwrap();
+            }
+            continue;
+        };
+        std::fs::remove_dir(&list).unwrap();
+        std::fs::rename(&aside, &list).unwrap();
+        same_files(&store, &before);
+        refused = true;
+        break;
+    }
+    assert!(refused, "the folder never came in time: nothing was tested");
+    done(repo.reftable_apply(&a_commit(&start), &ReftableOptions::default()));
+    assert_eq!(run(&start.folder, &["rev-parse", "HEAD"]).trim(), start.new);
+}
+
 /// The list of tables cannot be replaced while someone has it open without sharing (Windows): in the shared store nothing
 /// is written; in the worktree's own, after the shared one, the batch says so.
 #[cfg(windows)]
@@ -479,14 +545,15 @@ fn a_batch_that_stops_between_the_stores_says_what_is_written() {
     let held = hold(repo.commondir());
     assert!(repo.reftable_apply(&edits, &ReftableOptions::default()).is_err());
     drop(held);
-    assert!((files(&repo.commondir().join("reftable")), files(&repo.path().join("reftable"))) == before);
+    same_files(&repo.commondir().join("reftable"), &before.0);
+    same_files(&repo.path().join("reftable"), &before.1);
 
     let held = hold(repo.path());
     let result = repo.reftable_apply(&edits, &ReftableOptions::default()).unwrap();
     drop(held);
     assert_eq!(result, ReftableApplied::WorktreeStoreNotWritten);
     assert_eq!(run(&linked, &["rev-parse", "HEAD"]).trim(), start.new);
-    assert!(files(&repo.path().join("reftable")) == before.1);
+    same_files(&repo.path().join("reftable"), &before.1);
     git(&linked, &["commit", "--quiet", "--allow-empty", "-m", "later"]);
 }
 

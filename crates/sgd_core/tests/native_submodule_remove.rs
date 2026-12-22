@@ -410,3 +410,108 @@ fn a_folder_that_cannot_be_deleted_is_named_and_the_removal_is_done() {
     assert!(next.len() == 1 && next[0].contains("earlier removal did not finish"), "{next:?}");
     assert!(left[0].join("o.txt").exists(), "it is not deleted unasked");
 }
+
+/// The working folder on another volume than the Git folder (`git init --separate-git-dir`): the submodule's folder is set
+/// aside beside itself. Git and the engine run at the same two paths, each on the same bytes. The second volume is the
+/// one of this source tree (its ignored `target` folder), or the folder in `SGD_OTHER_VOLUME`.
+#[cfg(unix)]
+#[test]
+fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
+    use std::os::unix::fs::MetadataExt;
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    let sb = Sandbox::new("sub_remove_volume");
+    let place = std::env::var_os("SGD_OTHER_VOLUME").map(PathBuf::from);
+    let place = place.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    std::fs::create_dir_all(&place).unwrap();
+    let place = Gone(place.canonicalize().unwrap().join(format!("sgd-volume-test-{}", std::process::id())));
+    std::fs::create_dir_all(&place.0).unwrap();
+    let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
+    if device(&place.0) == device(&sb.path("")) {
+        println!("SKIPPED: not run, both folders are on one volume; SGD_OTHER_VOLUME names a folder on another one");
+        return;
+    }
+    let (inner, one, work, git_dir) = (sb.path("inner"), sb.path("one"), place.0.join("work"), sb.path("work.git"));
+    repository(&inner);
+    write(&inner, "i.txt", "inner\n");
+    commit_all(&inner, T0);
+    repository(&one);
+    write(&one, "o.txt", "one\n");
+    git_ok(&one, &["submodule", "--quiet", "add", &address(&inner), "deep/inner"]);
+    commit_all(&one, T0 + 1);
+    std::fs::create_dir(&work).unwrap();
+    git_ok(&work, &["init", "-q", "--initial-branch=main", "--separate-git-dir", &address(&git_dir)]);
+    assert!(work.join(".git").is_file());
+    write(&work, "libs/kept.txt", "kept\n");
+    git_ok(&work, &["submodule", "--quiet", "add", "--name", "first", &address(&one), PATH]);
+    git_ok(&work, &["submodule", "--quiet", "add", &address(&inner), "other"]);
+    commit_all(&work, T0 + 2);
+    git_ok(&work, &["submodule", "--quiet", "update", "--init", "--recursive"]);
+    let (saved_work, saved_git) = (place.0.join("saved"), sb.path("saved.git"));
+    copy(&work, &saved_work);
+    copy(&git_dir, &saved_git);
+    let again = || {
+        for (from, to) in [(&saved_work, &work), (&saved_git, &git_dir)] {
+            std::fs::remove_dir_all(to).unwrap();
+            copy(from, to);
+        }
+        git_ok(&work, &["status"]);
+    };
+    let aside = |folder: &Path| -> Vec<PathBuf> {
+        let found = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path());
+        found.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sgd-removed-")).collect()
+    };
+
+    again();
+    by_git(&work, PATH);
+    let right = state(&work, &git_dir);
+    let staged = git_ok(&work, &["ls-files", "--stage"]);
+
+    // done: what Git leaves, `git status` included
+    again();
+    assert_eq!(remove(&native(), &work, PATH).unwrap(), Vec::<String>::new());
+    assert_lines(&state(&work, &git_dir), &right, "removed");
+
+    // a failure after the folder was set aside: beside itself, seen from the step, and back afterwards
+    for step in ["edit-0", "edit-2", "index"] {
+        again();
+        let before = bytes(&git_dir);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, name, libs) = (seen.clone(), format!("submodule-remove:{step}"), work.join("libs"));
+        refused(&work, step, "not", || {
+            set_failpoint(Some(Box::new(move |at| {
+                (at == name).then(|| {
+                    count.set(aside(&libs).len());
+                    false
+                })
+            })));
+            let outcome = native().remove_submodule(&location(&work), PATH, 0);
+            set_failpoint(None);
+            outcome
+        });
+        assert_eq!(seen.get(), 1, "{step}: the folder was not beside itself");
+        // (the text of the new `.gitmodules`, as in `refused`)
+        let after = bytes(&git_dir).into_iter().filter(|line| before.contains(line) || !line.starts_with("objects/"));
+        assert_lines(&after.collect::<Vec<String>>(), &before, step);
+        assert!(aside(&work.join("libs")).is_empty() && aside(&git_dir).is_empty(), "{step}");
+        assert_eq!(git_ok(&work.join(PATH).join("deep/inner"), &["status", "--porcelain=v2"]), "", "{step}");
+    }
+
+    // a deletion that fails: done, the notice names the folder beside itself, and it is not in the index
+    again();
+    set_failpoint(Some(Box::new(|at| at.starts_with("remove-untracked:sgd-removed-").then_some(false))));
+    let notes = native().remove_submodule(&location(&work), PATH, 0);
+    set_failpoint(None);
+    let notes = notes.unwrap();
+    let left = aside(&work.join("libs"));
+    assert_eq!((left.len(), aside(&git_dir).len(), notes.len()), (1, 0, 1), "{notes:?}");
+    assert!(notes[0].contains(left[0].to_str().unwrap()) && left[0].join("o.txt").exists(), "{notes:?}");
+    assert_eq!(git_ok(&work, &["ls-files", "--stage"]), staged);
+    std::fs::remove_dir_all(&left[0]).unwrap();
+    assert_lines(&state(&work, &git_dir), &right, "after the folder that was left is deleted");
+}

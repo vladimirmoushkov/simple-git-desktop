@@ -355,7 +355,11 @@ pub(crate) fn push(
     }
     let work_commit = commit(work_tree, &parents, &stash_message)?;
     step("stash:ref")?;
-    let expected = repo.refname_to_id("refs/stash").ok();
+    let expected = match repo.refname_to_id("refs/stash") {
+        Ok(id) => Some(id),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+        Err(e) => return Err(nothing_changed(format!("cannot read refs/stash: {}", e.message()))),
+    };
     crate::ref_store::stash_log::push_entry(
         &location.common_directory,
         expected,

@@ -11,6 +11,7 @@
 //! Refused by name, before any file changes: a `refs/stash` that is in `packed-refs`, the reftable format, an active
 //! `reference-transaction` hook (Git announces the update; this does not).
 
+use super::refs::read_if_there;
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::native_write::hooks::HookSet;
@@ -116,6 +117,12 @@ fn read_log(log: &Path) -> Result<Vec<(String, String, String)>> {
     Ok(lines)
 }
 
+/// What the file of `refs/stash` holds, `None` when there is none. One that cannot be read stops the write.
+fn read_reference(reference: &Path) -> Result<Option<String>> {
+    let bytes = read_if_there(reference, "refs/stash", "stash:read-ref")?;
+    Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string()))
+}
+
 /// Makes `new` the newest stash: the reference moves to it and the reflog gets a line `<old> <new> <who>\t<message>`
 /// (`old` is the value the reference had, zeros when there was none; `expected` is what the caller saw, and a
 /// reference that holds another value is a "no" with nothing changed). Both files go through their lock files, as
@@ -136,7 +143,7 @@ pub(crate) fn push_entry(
     let mut ref_lock = Held::take(&reference, "refs/stash")?;
     let mut log_lock = Held::take(&log, "logs/refs/stash")?;
     let lines = read_log(&log)?;
-    let loose = std::fs::read_to_string(&reference).ok().map(|t| t.trim().to_string());
+    let loose = read_reference(&reference)?;
     // the value the reference has now: its file, or (after a `git gc`) the packed one, which the caller read
     let current = loose.clone().or_else(|| expected.map(|id| id.to_string()));
     if loose.is_some() && loose.as_deref() != expected.map(|id| id.to_string()).as_deref() {
@@ -166,9 +173,8 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
     if super::has_tables(common) {
         return Err(unsupported_error(OP, "the repository uses the reftable format"));
     }
-    if std::fs::read_to_string(common.join("packed-refs"))
-        .is_ok_and(|text| text.lines().any(|l| l.ends_with(" refs/stash")))
-    {
+    let packed = read_if_there(&common.join("packed-refs"), "packed-refs", "stash:read-packed")?.unwrap_or_default();
+    if packed.split(|byte| *byte == b'\n').any(|line| line.trim_ascii_end().ends_with(b" refs/stash")) {
         return Err(unsupported_error(OP, "refs/stash is in packed-refs, which is not rewritten yet"));
     }
     if let Err(reason) = git.config_context().activate() {
@@ -187,7 +193,7 @@ pub(crate) fn drop_entry(git: &Git, location: &RepositoryLocation, index: usize,
     let mut ref_lock = Held::take(&reference, "refs/stash")?;
     let mut log_lock = Held::take(&log, "logs/refs/stash")?;
     let lines = read_log(&log)?;
-    let current = std::fs::read_to_string(&reference).ok().map(|t| t.trim().to_string());
+    let current = read_reference(&reference)?;
     if current.as_deref() != lines.last().map(|(_, new, _)| new.as_str()) {
         // the reference and its reflog disagree: Git would answer by its own rules
         return Err(unsupported_error(OP, "refs/stash and its reflog do not agree"));

@@ -8,13 +8,10 @@ use std::path::{Path, PathBuf};
 
 /// Files whose places are not moved behind `Format` yet. A file without any is taken off the list, or the test fails.
 const NOT_MOVED_YET: &[&str] = &[
-    "native.rs",
     "native_stash_apply.rs",
     "native_write/integrate.rs",
     "native_write/merge_compute.rs",
     "native_write/pick.rs",
-    "native_write/worktree_guard.rs",
-    "native_write/worktree_writer.rs",
 ];
 
 /// Calls that pick SHA-1 silently or name a format of git2's, and what to use.

@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in eleven files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what. It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twelve files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -1511,6 +1511,39 @@ after the engine's status, a working-folder diff and a refresh, on a checkout wh
  
  	/*
  	 * A best-effort update must not write an in-memory index, nor
+```
+
+### 8. repository.c (the longest repository folder on Windows, as in 1.9)
+
+Before it opens a repository on Windows, libgit2 checks that the folder leaves room for its longest file name below it
+(`objects/pack/pack-<id>.pack.lock`) within `MAX_PATH`. libgit2 2.0 reserves room for a SHA-256 id (64 characters) for
+every repository, 1.9 for a SHA-1 id (40), so a repository whose folder is within 24 characters of 1.9's limit no
+longer opened, SHA-1 or not (`native_conflict_attrs` makes such a folder). The patch reserves the SHA-1 length again; a
+SHA-256 repository near the limit fails at the file that is too long, with libgit2's "path too long".
+
+Test: `cargo test -p sgd_core --test native_conflict_attrs`.
+
+```diff
+--- a/libgit2/src/libgit2/repository.c
++++ b/libgit2/src/libgit2/repository.c
+@@ -257,9 +257,16 @@
+ 	 * include the reference name, but will be validated when the
+ 	 * path is constructed.)
+ 	 */
++	/*
++	 * Simple Git Desktop: the SHA-1 length, as in libgit2 1.9. With the
++	 * SHA-256 length (2.0), a repository whose folder is within 24
++	 * characters of 1.9's limit no longer opens on Windows, SHA-1 or not;
++	 * a SHA-256 repository near the limit fails at the file that is too
++	 * long instead. See third_party/libgit2-sys/README.md.
++	 */
+ 	static size_t suffix_len =
+ 		CONST_STRLEN("objects/pack/pack-.pack.lock") +
+-		GIT_OID_MAX_HEXSIZE;
++		GIT_OID_SHA1_HEXSIZE;
+ 
+ 	return git_fs_path_validate_str_length_with_suffix(
+ 		path, suffix_len);
 ```
 
 ## Licence

@@ -257,9 +257,16 @@ GIT_INLINE(int) validate_repo_path(git_str *path)
 	 * include the reference name, but will be validated when the
 	 * path is constructed.)
 	 */
+	/*
+	 * Simple Git Desktop: the SHA-1 length, as in libgit2 1.9. With the
+	 * SHA-256 length (2.0), a repository whose folder is within 24
+	 * characters of 1.9's limit no longer opens on Windows, SHA-1 or not;
+	 * a SHA-256 repository near the limit fails at the file that is too
+	 * long instead. See third_party/libgit2-sys/README.md.
+	 */
 	static size_t suffix_len =
 		CONST_STRLEN("objects/pack/pack-.pack.lock") +
-		GIT_OID_MAX_HEXSIZE;
+		GIT_OID_SHA1_HEXSIZE;
 
 	return git_fs_path_validate_str_length_with_suffix(
 		path, suffix_len);

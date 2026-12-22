@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirteen files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what. It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in fourteen files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`) and one declaration in the crate's `lib.rs`; the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -1610,6 +1610,35 @@ Tests: `cargo test -p sgd_core --test native_write_safety index_features` (each 
  	} else {
  		/* we cannot handle non-ignorable extensions */
  		git_error_set(GIT_ERROR_INDEX, "unsupported mandatory extension: '%.4s'", dest.signature);
+```
+
+### 14. transports/httpclient.c (libgit2's own HTTP client, macOS and Linux)
+
+A server that put `WWW-Authenticate` or `Proxy-Authenticate` in an answer that refused nothing (beside a 200, in a redirect)
+ended the app: the next request went to answer the challenge, had no sign-in, and read through the null pointer
+(`apply_credentials`). With a scheme libgit2 does not know the operation failed instead. Git ignores such a header, and so
+does the client now: without a sign-in, and none begun, there is nothing to do.
+
+Test: `cargo test -p sgd_core --test native_challenges` (24 of its 27 cases failed before, 21 of them with signal 11).
+
+```diff
+--- a/libgit2/src/libgit2/transports/httpclient.c
++++ b/libgit2/src/libgit2/transports/httpclient.c
+@@ -570,6 +570,14 @@ static int apply_credentials(
+ 	if (!auth && !git_vector_length(challenges))
+ 		return 0;
+ 
++	/*
++	 * Simple Git Desktop: a challenge in an answer that refused nothing (beside
++	 * a 200, in a redirect) comes here without credentials: nothing to do.
++	 * Upstream read through the null pointer. See third_party/libgit2-sys/README.md.
++	 */
++	if (!credentials)
++		return 0;
++
+ 	if (!auth) {
+ 		challenge = init_auth_context(server, challenges, credentials);
+ 		auth = server->auth_context;
 ```
 
 ## Licence

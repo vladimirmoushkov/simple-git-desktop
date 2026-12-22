@@ -17,13 +17,14 @@ Part 1: components that are not crates, and source code
 * libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the
   libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,
   under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the
-  published libgit2-sys release with small changes to thirteen files of libgit2 (sysdir.c: no look-up of a
+  published libgit2-sys release with small changes to fourteen files of libgit2 (sysdir.c: no look-up of a
   Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and
   timeouts;
   config.c and config_file.c: no crash on a setting without a value; transports/credential.c, ssh_libssh2.c and
   include/git2/credential.h: the SSH agent's key that a public key file names; attr.c: no path resolution for every
   attribute lookup; diff_generate.c: a status or diff does not write the index; repository.c: the longest
-  repository folder on Windows as in 1.9; index.c: an extension libgit2 does not know is not written back);
+  repository folder on Windows as in 1.9; index.c: an extension libgit2 does not know is not written back;
+  transports/httpclient.c: no crash on a challenge that refuses nothing);
   the changed source is
   that folder, and its README has the diffs.
 * git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.22.0 with changes to five source

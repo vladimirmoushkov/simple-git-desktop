@@ -570,6 +570,14 @@ static int apply_credentials(
 	if (!auth && !git_vector_length(challenges))
 		return 0;
 
+	/*
+	 * Simple Git Desktop: a challenge in an answer that refused nothing (beside
+	 * a 200, in a redirect) comes here without credentials: nothing to do.
+	 * Upstream read through the null pointer. See third_party/libgit2-sys/README.md.
+	 */
+	if (!credentials)
+		return 0;
+
 	if (!auth) {
 		challenge = init_auth_context(server, challenges, credentials);
 		auth = server->auth_context;

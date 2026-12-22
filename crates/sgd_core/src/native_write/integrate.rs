@@ -29,6 +29,7 @@ use crate::progress::Progress;
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
+use std::collections::BTreeSet;
 
 pub(super) const MERGE_WORDING: Wording = Wording {
     verb: "merge",
@@ -97,10 +98,15 @@ pub(super) fn worked_tree(
 ) -> Result<Worked> {
     let mut entries: Vec<(Vec<u8>, u32, Oid)> = Vec::new();
     let mut conflicted: Vec<String> = Vec::new();
-    let mut report: Vec<(Vec<u8>, String)> = Vec::new();
+    // a file's lines in Git's order: that it cannot be merged, `Auto-merging`, the conflict
+    const NOT_MERGED: u8 = 0;
+    const AUTO_MERGING: u8 = 1;
+    const CONFLICT: u8 = 2;
+    let mut report: Vec<(Vec<u8>, u8, String)> = Vec::new();
+    let mut rules: Option<super::merge_compute::ContentRules<'_>> = None;
     let refuse = |what: String| unsupported_error(operation.to_string(), format!("{what}; nothing was changed"));
     for path in &computed.auto_merged {
-        report.push((path.clone(), format!("Auto-merging {}", String::from_utf8_lossy(path))));
+        report.push((path.clone(), AUTO_MERGING, format!("Auto-merging {}", String::from_utf8_lossy(path))));
     }
     let mut marker_size_asked = false;
     let mut at = 0;
@@ -125,12 +131,6 @@ pub(super) fn worked_tree(
         }
         let find = |stage: u16| stages.iter().find(|e| e.stage == stage);
         let (base, ours, theirs) = (find(1), find(2), find(3));
-        // Git takes a file with a NUL in its first 8,000 bytes as binary (xdiff-interface.c, `buffer_is_binary`)
-        let nul = |entry: &MergedEntry| {
-            repo.find_blob(entry.id).ok().map(|blob| blob.content().iter().position(|byte| *byte == 0))
-        };
-        let binary = |entry: &MergedEntry| nul(entry).is_none_or(|at| at.is_some_and(|at| at < 8000));
-        let late_nul = |entry: &MergedEntry| nul(entry).flatten().is_some_and(|at| at >= 8000);
         let is_link = |entry: &MergedEntry| entry.mode & 0o170000 == 0o120000;
         let text = match (base, ours, theirs) {
             (_, Some(o), Some(t)) => {
@@ -144,21 +144,31 @@ pub(super) fn worked_tree(
                 let content = if base.is_some() { "content" } else { "add/add" };
                 let conflict = format!("CONFLICT ({content}): Merge conflict in {name}");
                 // a file Git does not merge by content: our side stays as it is, and the three versions are staged
-                let not_merged = super::merge_compute::is_not_merged(repo, &first.path)?.map_err(|why| {
-                    refuse(format!("{name} conflicts, and how it is to be merged is not known: {why}"))
-                })?;
-                if not_merged || binary(o) || binary(t) || base.is_some_and(binary) {
+                let not_merged = match computed.is_not_merged(&first.path) {
+                    Some(known) => known,
+                    None => {
+                        if rules.is_none() {
+                            rules = Some(super::merge_compute::ContentRules::read(repo)?);
+                        }
+                        rules.as_ref().map_or(Ok(false), |rules| rules.is_not_merged(&first.path)).map_err(|why| {
+                            refuse(format!("{name} conflicts, and how it is to be merged is not known: {why}"))
+                        })?
+                    }
+                };
+                let base_text = base.map(|base| computed.text(repo, base.id)).transpose()?;
+                let texts = [base_text.unwrap_or_default(), computed.text(repo, o.id)?, computed.text(repo, t.id)?];
+                // Git takes a file with a NUL in its first 8,000 bytes as binary (xdiff-interface.c, `buffer_is_binary`)
+                let nuls = texts.each_ref().map(|text| text.iter().position(|byte| *byte == 0));
+                if not_merged || nuls.iter().flatten().any(|at| *at < 8000) {
                     let warning =
                         format!("warning: Cannot merge binary files: {name} ({} vs. {})", labels.ours, labels.theirs);
-                    // (Git says it before the file's `Auto-merging` line)
-                    let at = report.iter().position(|(path, _)| *path == first.path).unwrap_or(report.len());
-                    report.insert(at, (first.path.clone(), warning));
+                    report.push((first.path.clone(), NOT_MERGED, warning));
                     entries.push((first.path.clone(), o.mode, o.id));
                     conflicted.push(name);
-                    report.push((first.path.clone(), conflict));
+                    report.push((first.path.clone(), CONFLICT, conflict));
                     continue;
                 }
-                if late_nul(o) || late_nul(t) || base.is_some_and(late_nul) {
+                if nuls.iter().any(Option::is_some) {
                     return Err(refuse(format!("{name} has binary content far into a text, and it conflicts")));
                 }
                 if !marker_size_asked {
@@ -167,19 +177,8 @@ pub(super) fn worked_tree(
                         return Err(refuse(format!("{name} conflicts, and {file} sets conflict-marker-size")));
                     }
                 }
-                // the stage's path, mode and blob: what the conflict's rendering reads
-                let entry = |m: &MergedEntry| Some(stage_entry(m));
-                let (b, o_entry, t_entry) = (base.and_then(entry), entry(o), entry(t));
-                let rendered = merge_state::render_conflict(
-                    repo,
-                    b.as_ref(),
-                    o_entry.as_ref(),
-                    t_entry.as_ref(),
-                    labels,
-                    style,
-                    computed.algorithm,
-                )?
-                .ok_or_else(|| refuse(format!("the conflict at {name} cannot be written")))?;
+                let texts = texts.each_ref().map(|text| text.as_ref());
+                let rendered = merge_state::render_texts(texts, labels, style, computed.algorithm)?;
                 let blob = repo.blob(&rendered).map_err(|e| super::fatal(&e))?;
                 entries.push((first.path.clone(), o.mode, blob));
                 conflict
@@ -201,14 +200,13 @@ pub(super) fn worked_tree(
             _ => return Err(refuse(format!("the conflict at {name} is of a kind that is not worded here"))),
         };
         conflicted.push(name);
-        report.push((first.path.clone(), text));
+        report.push((first.path.clone(), CONFLICT, text));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let list: Vec<(&[u8], u32, Oid)> = entries.iter().map(|(p, m, i)| (p.as_slice(), *m, *i)).collect();
     let tree = computed.write_entries(repo, &list)?;
-    // stable: a path's `Auto-merging` line stays before its `CONFLICT` line
-    report.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Worked { tree, conflicted, report: report.into_iter().map(|(_, line)| line).collect() })
+    report.sort();
+    Ok(Worked { tree, conflicted, report: report.into_iter().map(|(_, _, line)| line).collect() })
 }
 
 /// What a move did.
@@ -412,9 +410,9 @@ pub(super) fn land_changes(
 
 /// The conflicted paths hold stages 1 to 3 and no stage 0.
 fn set_stages(index: &mut Index, stages: &[&MergedEntry]) -> Result<()> {
-    let mut done: Vec<&[u8]> = Vec::new();
+    let mut done: BTreeSet<&[u8]> = BTreeSet::new();
     for entry in stages {
-        if !done.contains(&entry.path.as_slice()) {
+        if done.insert(&entry.path) {
             let path = crate::paths::from_bytes(&entry.path).ok_or_else(|| {
                 git_error(
                     format!("fatal: {} is not a name a file can have here", String::from_utf8_lossy(&entry.path)),
@@ -423,7 +421,6 @@ fn set_stages(index: &mut Index, stages: &[&MergedEntry]) -> Result<()> {
             })?;
             let _ = index.conflict_remove(&path);
             let _ = index.remove(&path, 0);
-            done.push(&entry.path);
         }
         index.add(&stage_entry(entry)).map_err(|e| super::fatal(&e))?;
     }

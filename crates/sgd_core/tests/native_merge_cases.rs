@@ -895,6 +895,127 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>, ignoreca
     }
 }
 
+/// A merge with 1,000 conflicts in 100 folders, the whole of it against `git merge` (the medians in ms). Each folder has its
+/// own `.gitattributes`, so attributes that are read again for every file show.
+fn measure_conflicts(ignorecase: &str, reps: usize) -> (f64, f64) {
+    let sandbox = Sandbox::new("merge_conflicts_speed");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", ignorecase]);
+    git_ok(&dir, &["config", "gc.auto", "0"]);
+    let body = |i: usize, five: &str| -> String {
+        (0..12).map(|n| format!("file {i} line {n}: {}\n", if n == 5 { five } else { "the quick fox" })).collect()
+    };
+    let files = |five: &str| {
+        for i in 0..1_000 {
+            write(&dir, &format!("d{:03}/f{i}.txt", i / 10), &body(i, five));
+        }
+    };
+    files("base");
+    for folder in 0..100 {
+        write(&dir, &format!("d{folder:03}/.gitattributes"), "*.dat -merge\n*.bin binary\n");
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    git_ok(&dir, &["branch", "-q", "side"]);
+    for branch in ["side", "main"] {
+        git_ok(&dir, &["switch", "-q", branch]);
+        files(branch);
+        git_ok(&dir, &["add", "-A"]);
+        git_dated_ok(&dir, T0 + 100, &["commit", "-q", "-m", branch]);
+    }
+    let (main, side) = (head_id(&dir), git_ok(&dir, &["rev-parse", "side"]).trim().to_string());
+    let mut times = [Vec::new(), Vec::new()];
+    for turn in 0..2 * reps {
+        let engine = (turn + turn / 2) % 2 == 1;
+        git_ok(&dir, &["reset", "-q", "--hard", &main]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        git_ok(&dir, &["update-index", "-q", "--refresh"]);
+        let start = std::time::Instant::now();
+        if engine {
+            merge_or_pick(&dir, &main, &side, false).unwrap_err();
+        } else {
+            assert_eq!(git_dated_try(&dir, T0 + 5_000, &["merge", "-q", "--no-edit", "side"]).code, 1);
+        }
+        times[usize::from(engine)].push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(git_ok(&dir, &["diff", "--name-only", "--diff-filter=U"]).lines().count(), 1_000);
+    }
+    let [git, engine] = times.map(|mut v| {
+        v.sort_by(f64::total_cmp);
+        println!(
+            "SPEED|1,000 conflicts|ignorecase {ignorecase}|least {:.1} most {:.1} of {reps}",
+            v[0],
+            v[v.len() - 1]
+        );
+        v[v.len() / 2]
+    });
+    println!(
+        "SPEED|1,000 conflicts|ignorecase {ignorecase}|git merge {git:.1} ms|engine {engine:.1} ms|{:.2}",
+        engine / git
+    );
+    (git, engine)
+}
+
+/// `SGD_SPEED_REPS`: the turns.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn conflicts_speed_against_git_merge() {
+    let reps: usize = std::env::var("SGD_SPEED_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+    for ignorecase in ["false", "true"] {
+        measure_conflicts(ignorecase, reps);
+    }
+}
+
+/// A path whose kind changes (file, link, submodule) while its id does not: the bytes of the file are the link's target,
+/// and the submodule's commit has the blob's id. The other side changes the content. It is never "one side's content".
+#[test]
+fn a_change_of_kind_with_the_same_id_is_no_content_of_one_side() {
+    let (_sandbox, dir) = {
+        let sandbox = Sandbox::new("same_id_kinds");
+        let dir = sandbox.path("r");
+        std::fs::create_dir_all(&dir).unwrap();
+        (sandbox, dir)
+    };
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    let repo = git2::Repository::open(&dir).unwrap();
+    let (same, edited) = (repo.blob(b"target").unwrap(), repo.blob(b"other target").unwrap());
+    let kinds = [0o100644, 0o100755, 0o120000, 0o160000];
+    let (mut answered, mut refused) = (0, 0);
+    for base in kinds {
+        for changed in kinds {
+            for other in kinds {
+                for flip in [false, true] {
+                    // one side has the base's id in another kind, the other side has another content
+                    let side = |mode: u32, id| {
+                        [("k.txt".to_string(), (0o100644, edited)), ("p".to_string(), (mode, id))].into()
+                    };
+                    let base_id = commit(&repo, &side(base, same), None, 0);
+                    let one = commit(&repo, &side(changed, same), Some(base_id), 100);
+                    let two = commit(&repo, &side(other, edited), Some(base_id), 200);
+                    let (o, t) = if flip { (two, one) } else { (one, two) };
+                    let case = format!("{base:o}, {changed:o} with the same id, {other:o} edited, flipped {flip}");
+                    for route in [Route::Changed, Route::Whole] {
+                        match compute_by(&repo, None, o, t, route).unwrap() {
+                            Err(_) => refused += 1,
+                            Ok(computed) => {
+                                answered += 1;
+                                let oracle = run_oracle(&dir, &o.to_string(), &t.to_string());
+                                if let Err(difference) = judge(&oracle, &dir, &repo, computed) {
+                                    panic!("{case}, {route:?}: {difference}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("EVIDENCE|same id, another kind|{answered} answered as Git, {refused} refused by name");
+    assert!(answered >= 32, "at least the changes of mode are merged: {answered}");
+}
+
 /// The whole merge (the computation, the guard, the checkout, the index and the commit) against `git merge`, in turns, with
 /// `core.ignorecase` off and on: 10,000 files, 1,000 changed on each side, loose objects. `SGD_SPEED_REPS`: the turns.
 #[test]

@@ -143,8 +143,7 @@ fn a_merge_attribute_is_followed_wherever_git_reads_it() {
                         Ok(false) => {}
                         Ok(true) => {
                             refusals += 1;
-                            // the index has rules the working folder has not: libgit2 would follow them
-                            if followed && !renormalize && place != "deleted" {
+                            if followed && !renormalize {
                                 wrong.push(format!("{name}: refused"));
                             }
                         }

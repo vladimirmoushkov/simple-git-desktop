@@ -321,7 +321,13 @@ pub(crate) fn push(
     if include_untracked {
         txn.check_paths(git, OP, &untracked, cancel).map_err(|e| with_note(e, "Cannot save the untracked files"))?;
     }
-    txn.stage_paths_with(git, OP, &changed, cancel).map_err(|e| with_note(e, "Cannot save the current worktree state"))?;
+    // Git refreshes the index first, while the files and the attributes are still the ones that go into the stash: see
+    // `native_write::refresh`. The changed files are staged or removed below.
+    let replaced = tracked.iter().map(|change| change.path.as_str());
+    native_write::refresh::refresh_index(&mut txn, git, OP, replaced)
+        .map_err(|e| nothing_changed(format!("the index could not be compared with the files ({})", e.message())))?;
+    txn.stage_paths_with(git, OP, &changed, cancel)
+        .map_err(|e| with_note(e, "Cannot save the current worktree state"))?;
     let mut kept_missing: Vec<String> = Vec::new();
     for change in tracked.iter().filter(|c| c.worktree_code == 'D') {
         if head_has(&change.path) {
@@ -337,7 +343,8 @@ pub(crate) fn push(
     let mut untracked_tree: Option<Oid> = None;
     // with --include-untracked the commit of the untracked files is made even when there are none (an empty tree)
     if include_untracked {
-        txn.stage_paths_with(git, OP, &untracked, cancel).map_err(|e| with_note(e, "Cannot save the untracked files"))?;
+        txn.stage_paths_with(git, OP, &untracked, cancel)
+            .map_err(|e| with_note(e, "Cannot save the untracked files"))?;
         let mut only = Index::new().map_err(|e| native_write::fatal(&e))?;
         for path in &untracked {
             let Some(entry) = txn.index.get_path(Path::new(path), 0) else {
@@ -426,6 +433,8 @@ pub(crate) fn push(
             return Err(taken_back(nothing_changed(stopped.cause)));
         }
     };
+    // (the refresh knew nothing of the files the reset writes)
+    txn.mark_fresh(applied.written.iter().cloned());
     // `reset --hard` leaves the index with its cache tree primed (HEAD's tree), which Git's own next read uses
     if include_untracked && applied.notices.is_empty() {
         remove_empty_untracked_folders(&txn.repo, &workdir);

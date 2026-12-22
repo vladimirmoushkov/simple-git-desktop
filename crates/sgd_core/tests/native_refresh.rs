@@ -300,6 +300,37 @@ fn a_refused_switch_leaves_the_index_file_as_it_was() {
     assert!(native == bytes(&pair.native), "this engine leaves the index file");
 }
 
+/// `git stash push` refreshes the index first, then `reset --hard` puts HEAD's files back: here the rules the files were
+/// written by are an uncommitted change, so the stash takes them away.
+#[test]
+fn a_stash_that_takes_a_rule_away_leaves_the_files_clean_as_git_does() {
+    for racy in [false, true] {
+        let what = format!("stash push, racy {racy}");
+        let sb = Sandbox::new("refresh_stash");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            fill(d);
+            // HEAD has no rules; the working folder and its files do
+            git_ok(d, &["rm", "-q", "--cached", ".gitattributes"]);
+            git_dated_ok(d, T0 + 60, &["commit", "-q", "-m", "no rules"]);
+            git_ok(d, &["add", ".gitattributes"]);
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        pair.both(|d| {
+            disturb(d, false);
+            write(d, "a.txt", "a.txt\r\nmine\r\n");
+            index_time(d, racy);
+        });
+        std::thread::sleep(Duration::from_millis(1100));
+        git_dated_ok(&pair.git, T0 + 600, &["stash", "push", "-q"]);
+        let git = native_dated(T0 + 600);
+        let done = git.stash(&git.open(&pair.native).unwrap(), None, false, &Cancel::new()).unwrap();
+        assert!(done.created, "{what}");
+        compare(&what, &pair.git, &pair.native);
+        assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]), "", "{what}: everything is HEAD's");
+    }
+}
+
 /// The same for a pull that moves the branch forward, and for one that Git refuses.
 #[test]
 fn a_pull_refreshes_the_index_as_git_does() {

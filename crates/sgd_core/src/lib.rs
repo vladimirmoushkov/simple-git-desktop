@@ -12,6 +12,7 @@
 mod branch_details;
 mod cancel;
 mod cherry_pick;
+mod commit_graph;
 mod comparison;
 mod config_context;
 mod conflicts;
@@ -103,6 +104,12 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
+
+/// How many whole-history reads were answered through a commit-graph file in this process (for tests).
+#[doc(hidden)]
+pub fn commit_graph_uses_for_tests() -> usize {
+    commit_graph::USES.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub use native_ignore::IgnoreAnswer;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,

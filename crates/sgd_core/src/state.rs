@@ -117,6 +117,16 @@ impl Git {
         })
     }
 
+    /// As [`Git::format_at`], for a write: not known is an error.
+    pub(crate) fn format_for(&self, location: &RepositoryLocation) -> Result<Format> {
+        self.format_at(&location.git_directory).ok_or_else(|| {
+            crate::process::git_error(
+                "fatal: the repository's object format could not be read; nothing was changed",
+                128,
+            )
+        })
+    }
+
     /// Runs `action` while holding the repository's write lock (C#: `InWriteLockAsync`). One write at a time per
     /// repository (keyed by its common directory); writers wait in turn.
     ///

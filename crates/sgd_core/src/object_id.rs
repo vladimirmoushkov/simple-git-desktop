@@ -75,6 +75,15 @@ impl Format {
         Oid::from_str_ext(text, self.to_git2())
     }
 
+    /// The two ids at the start of a reflog line (`<old> <new> ...`) and what follows the second. None when the line has
+    /// another form or ids of another length.
+    pub fn reflog_ids(self, line: &str) -> Option<(&str, &str, &str)> {
+        let is_id = |text: &str| text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let (old, rest) = line.split_at_checked(self.hex_len())?;
+        let (new, rest) = rest.strip_prefix(' ')?.split_at_checked(self.hex_len())?;
+        (is_id(old) && is_id(new)).then_some((old, new, rest))
+    }
+
     /// The id stored as `bytes`: exactly [`Format::raw_len`] of them.
     pub fn id_of(self, bytes: &[u8]) -> Result<Oid, git2::Error> {
         if bytes.len() != self.raw_len() {
@@ -234,6 +243,20 @@ mod tests {
             assert!(!format.is_written_id(&id[1..]) && !format.is_written_id(&long));
         }
         assert!(Format::Sha1.parse(HELLO[1]).is_err() && Format::Sha256.parse(HELLO[0]).is_err());
+    }
+
+    #[test]
+    fn a_reflog_line_is_split_at_the_ids_of_its_format() {
+        for (at, format) in FORMATS.into_iter().enumerate() {
+            let (id, zero) = (HELLO[at], format.zero_hex());
+            let line = format!("{zero} {id} A U Thor <a@example.com> 1 +0000\tone");
+            let rest = " A U Thor <a@example.com> 1 +0000\tone";
+            assert_eq!(format.reflog_ids(&line), Some((zero, id, rest)));
+            assert_eq!(FORMATS[1 - at].reflog_ids(&line), None, "the ids of the other format");
+            for wrong in ["", id, &line[1..], &line.replacen(' ', "\t", 1), &line.replacen('0', "g", 1), "é"] {
+                assert_eq!(format.reflog_ids(wrong), None, "{wrong}");
+            }
+        }
     }
 
     #[test]

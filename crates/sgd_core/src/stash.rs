@@ -6,6 +6,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
 use crate::native::{ReadRoute, file_stamp};
+use crate::object_id::Format;
 use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{GitResult, git_error};
 use crate::repository::require_worktree;
@@ -90,15 +91,15 @@ impl Git {
         let entries: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
         let lease = self.engine().open(self, location.command_directory(), location)?;
         let repo = lease.repository();
+        let ids = Format::of(repo).ok()?;
         let mut output = String::new();
         for line in entries.iter().rev() {
             // "<old> <new> <committer> <time> <zone>\t<message>"
-            let id = (line.len() >= 82 && line.as_bytes()[40] == b' ' && line.as_bytes()[81] == b' ')
-                .then(|| &line[41..81])?;
-            if !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) || id.bytes().all(|b| b == b'0') {
+            let (_, id, _) = ids.reflog_ids(line).filter(|(_, _, rest)| rest.starts_with(' '))?;
+            if !ids.is_written_id(id) || id == ids.zero_hex() {
                 return None;
             }
-            let commit = repo.find_commit(git2::Oid::from_str(id).ok()?).ok()?;
+            let commit = repo.find_commit(ids.parse(id).ok()?).ok()?;
             let subject = line.find('\t').map_or("", |tab| &line[tab + 1..]);
             if !output.is_empty() {
                 output.push('\0');

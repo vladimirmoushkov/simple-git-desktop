@@ -57,6 +57,7 @@ rustix = { version = "1.1", features = ["process"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+sgd_core = { workspace = true, features = ["command-git"] }
 tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 sgd_workspace = { workspace = true, features = ["test-support"] }

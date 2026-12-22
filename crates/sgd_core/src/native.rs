@@ -311,6 +311,7 @@ impl Git {
         let mut files = vec![system];
         files.extend(locations.attributes_global.clone());
         // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
+        #[cfg(feature = "command-git")]
         if let Some(client) = self.local_client_path()
             && let Some(mingw) = client.parent().and_then(|bin| bin.parent())
         {
@@ -2204,7 +2205,7 @@ fn reach(graph: &CommitGraph, repo: &Repository, starts: &[Oid], hidden: Option<
     let mut reached = Reached::new(graph);
     let mut stack: Vec<Node> = Vec::new();
     let mut parents: Vec<u32> = Vec::new();
-    let mut push = |reached: &mut Reached, stack: &mut Vec<Node>, node: Node| match node {
+    let push = |reached: &mut Reached, stack: &mut Vec<Node>, node: Node| match node {
         Node::Position(position) => {
             if hidden.is_some_and(|h| h.has_position(position)) || !reached.mark_position(position) {
                 return;

@@ -142,7 +142,9 @@ pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;
 use process::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "command-git", test))]
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// What reads repositories in this app, for Settings and the diagnostics: "built-in (libgit2 1.9.8)".
@@ -201,6 +203,7 @@ impl Git {
     /// Finds Git like `GitRepository.FindGit` (PATH, then the usual install folders). On Windows Git for Windows'
     /// `cmd\git.exe` wrapper is found first like in C#; local commands then start the real
     /// `mingw64\bin\git.exe` with the wrapper's environment (`GitProcess.Start`), so no wrapper process runs.
+    #[cfg(feature = "command-git")]
     pub fn find() -> Result<Git> {
         let executable = existing_executables()
             .into_iter()
@@ -210,6 +213,7 @@ impl Git {
     }
 
     /// Git at a known path (C#: `new GitRepository(executable)`).
+    #[cfg(feature = "command-git")]
     pub fn with_executable(executable: PathBuf) -> Git {
         Git::with_environment(executable, [])
     }
@@ -218,6 +222,7 @@ impl Git {
     /// the process's (C#: `new GitRepository(executable, environment)`). The in-process routes honour them like the
     /// command line does: a variable that changes what Git reads (`GIT_CONFIG_GLOBAL`, `HOME`, ...) is looked up here
     /// first, and the routes that cannot follow it are left to Git.
+    #[cfg(feature = "command-git")]
     pub fn with_environment(executable: PathBuf, variables: impl IntoIterator<Item = (String, String)>) -> Git {
         Git::build(GitProcess::new(executable, variables.into_iter().collect()))
     }
@@ -362,21 +367,23 @@ impl Git {
     /// background confirmation on the first `current()` or `confirmed()` call.
     pub fn locations(&self) -> &locations::GitLocationResolver {
         self.inner.locations.get_or_init(|| {
-            let environment = self.inner.process.environment().to_vec();
-            let Some(executable) = self.inner.process.executable().map(Path::to_path_buf) else {
-                // The built-in engine: the answer comes from the configuration context, with no process and no
-                // cache file.
-                return locations::GitLocationResolver::fixed(self.config_context().locations());
-            };
-            let process = GitProcess::new(executable.clone(), environment.clone());
-            locations::GitLocationResolver::new(
-                executable,
-                environment.into_iter().collect(),
-                move |directory, args| {
-                    let result = process.run(directory, args, &RunOptions::default()).ok()?;
-                    (result.exit_code == 0).then_some(result.output)
-                },
-            )
+            // The built-in engine: the answer comes from the configuration context, with no process and no cache file.
+            #[cfg(feature = "command-git")]
+            {
+                let environment = self.inner.process.environment().to_vec();
+                if let Some(executable) = self.inner.process.executable().map(Path::to_path_buf) {
+                    let process = GitProcess::new(executable.clone(), environment.clone());
+                    return locations::GitLocationResolver::new(
+                        executable,
+                        environment.into_iter().collect(),
+                        move |directory, args| {
+                            let result = process.run(directory, args, &RunOptions::default()).ok()?;
+                            (result.exit_code == 0).then_some(result.output)
+                        },
+                    );
+                }
+            }
+            locations::GitLocationResolver::fixed(self.config_context().locations())
         })
     }
 
@@ -407,6 +414,7 @@ impl Git {
         self.inner.process.run_owned(directory, args, options)
     }
 
+    #[cfg(feature = "command-git")]
     pub(crate) fn local_client_path(&self) -> Option<PathBuf> {
         self.inner.process.local_client().map(|c| c.executable.clone())
     }

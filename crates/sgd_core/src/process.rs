@@ -5,12 +5,18 @@ use crate::parse::{SHORTENED_LINE_MARKER, limit_field};
 use crate::process_tree::{self, Latch, Stopping};
 use crate::progress::{Progress, ProgressTracker, TrackedOperation};
 use anyhow::Result;
-use std::ffi::{OsStr, OsString};
+#[cfg(feature = "command-git")]
+use std::ffi::OsStr;
+#[cfg(feature = "command-git")]
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "command-git")]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "command-git")]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub use crate::errors::{Busy, GitError, Unsupported, busy, unsupported};
@@ -92,6 +98,7 @@ pub mod observer {
         *STARTED.write().unwrap() = observer;
     }
 
+    #[cfg(feature = "command-git")]
     pub(crate) fn started(args: &[String]) {
         if let Some(observer) = STARTED.read().unwrap().as_ref() {
             observer(args);
@@ -138,6 +145,7 @@ pub(crate) struct StreamOptions {
 }
 
 /// The real Git binary behind Git for Windows' `cmd\git.exe` wrapper and its Unix tools directory.
+#[cfg(feature = "command-git")]
 #[derive(Debug, Clone)]
 pub(crate) struct LocalClient {
     pub executable: PathBuf,
@@ -151,6 +159,7 @@ pub(crate) struct GitProcess {
     executable: Option<PathBuf>,
     /// Variables every command of this instance gets (C#: the `environment` constructor parameter).
     environment: Vec<(String, String)>,
+    #[cfg(feature = "command-git")]
     local: OnceLock<Option<LocalClient>>,
     started: AtomicUsize,
     /// The commands a native instance was asked to run (bounded; the total is `CLI_ATTEMPTS`).
@@ -164,6 +173,7 @@ const ERROR_LIMIT: usize = 16 * 1024;
 const PIPE_WAIT: Duration = Duration::from_secs(30);
 
 impl GitProcess {
+    #[cfg(feature = "command-git")]
     pub fn new(executable: PathBuf, environment: Vec<(String, String)>) -> Self {
         GitProcess::build(Some(executable), environment)
     }
@@ -177,6 +187,7 @@ impl GitProcess {
         GitProcess {
             executable,
             environment,
+            #[cfg(feature = "command-git")]
             local: OnceLock::new(),
             started: AtomicUsize::new(0),
             attempts: Mutex::new(Vec::new()),
@@ -193,6 +204,7 @@ impl GitProcess {
     }
 
     /// C#: `FindLocalReadClient`. None without a Git program, and without touching the file system.
+    #[cfg(feature = "command-git")]
     pub fn local_client(&self) -> Option<&LocalClient> {
         let executable = self.executable.as_ref()?;
         self.local.get_or_init(|| find_local_client(executable)).as_ref()
@@ -554,25 +566,41 @@ impl GitProcess {
 
     /// C#: `Start`.
     fn start(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<std::process::Child> {
-        // The one place every Git program of this library starts (run, stream, tracked runs): without a Git
-        // program it records the attempt and refuses, before anything on disk is looked at.
-        let Some(executable) = &self.executable else {
-            let operation = operation_name(args);
-            if std::env::var_os("SGD_CORE_TRACE").is_some() {
-                eprintln!("  [refused] {operation}: {args:?}");
+        // The one place every Git program of this library starts (run, stream, tracked runs). Without the `command-git`
+        // feature (every shipped build) no program is ever started: the attempt is recorded and refused, before anything on
+        // disk is looked at. With it, an instance that has a Git program starts it.
+        #[cfg(feature = "command-git")]
+        if let Some(executable) = &self.executable {
+            return self.spawn(executable, directory, args, options);
+        }
+        #[cfg(not(feature = "command-git"))]
+        let _ = (directory, options);
+        let operation = operation_name(args);
+        if std::env::var_os("SGD_CORE_TRACE").is_some() {
+            eprintln!("  [refused] {operation}: {args:?}");
+        }
+        CLI_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut attempts = self.attempts.lock().unwrap();
+            if attempts.len() < ATTEMPT_LIST_LIMIT {
+                attempts.push(operation.clone());
             }
-            CLI_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-            {
-                let mut attempts = self.attempts.lock().unwrap();
-                if attempts.len() < ATTEMPT_LIST_LIMIT {
-                    attempts.push(operation.clone());
-                }
-            }
-            return Err(unsupported_error(
-                format!("do \"{operation}\""),
-                "that part of Git is not built into Simple Git Desktop",
-            ));
-        };
+        }
+        Err(unsupported_error(
+            format!("do \"{operation}\""),
+            "that part of Git is not built into Simple Git Desktop",
+        ))
+    }
+
+    /// Starts the selected Git program (tests and tooling only: the `command-git` feature).
+    #[cfg(feature = "command-git")]
+    fn spawn(
+        &self,
+        executable: &PathBuf,
+        directory: &Path,
+        args: &[String],
+        options: &RunOptions,
+    ) -> Result<std::process::Child> {
         // Local commands (reads and writes, including hooks) start the real binary with the wrapper's environment
         // (Git for Windows' cmd\git.exe only prepares it), saving one process each. Network operations, credential
         // helpers and the version check keep the selected executable.
@@ -654,6 +682,7 @@ impl GitProcess {
     }
 }
 
+#[cfg(feature = "command-git")]
 /// Starts the command, trying again a few times when Linux answers "Text file busy" (`ETXTBSY`): a program file that
 /// was just written (a credential helper or a test's stand-in for Git) can still be open for writing in a child that
 /// another thread of this process forked in the moment before it closed the file. The child closes it at its own exec,
@@ -676,6 +705,7 @@ fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<Child> {
 /// part-way (which the caller must not show as the whole answer).
 type TrackedOutput = Arc<Mutex<Option<(Vec<u8>, bool)>>>;
 
+#[cfg(feature = "command-git")]
 /// A variable of `overrides` (the last one wins; names compare ignoring case on Windows), else of the process.
 fn variable_in(overrides: &[(String, String)], key: &str) -> Option<String> {
     let same = |name: &str| if cfg!(windows) { name.eq_ignore_ascii_case(key) } else { name == key };
@@ -794,6 +824,7 @@ impl Splitter {
     }
 }
 
+#[cfg(feature = "command-git")]
 /// C#: `UsesLocalClient`: everything but the network commands, credential helpers and the version check.
 fn uses_local_client(args: &[String], interactive: bool) -> bool {
     if interactive {
@@ -821,6 +852,7 @@ fn uses_local_client(args: &[String], interactive: bool) -> bool {
     false
 }
 
+#[cfg(feature = "command-git")]
 /// What Git for Windows' git-wrapper sets before starting the real binary: MSYSTEM, MSYS=disable_pcon and PATH
 /// starting with `<mingw>\bin`, `usr\bin` and `%HOME%\bin` (C#: `ApplyWrapperEnvironment`).
 fn apply_wrapper_environment(command: &mut Command, client: &LocalClient, overrides: &[(String, String)]) {
@@ -859,6 +891,7 @@ fn apply_wrapper_environment(command: &mut Command, client: &LocalClient, overri
     }
 }
 
+#[cfg(feature = "command-git")]
 fn find_local_client(path: &Path) -> Option<LocalClient> {
     if !cfg!(windows) {
         return None;
@@ -896,6 +929,7 @@ pub(crate) fn windows_root(executable: &Path) -> Option<PathBuf> {
     root.filter(|r| r.join("git-bash.exe").exists() && r.join("etc").is_dir())
 }
 
+#[cfg(feature = "command-git")]
 /// Executable candidates in the order of `GitProcess.ExistingExecutables`.
 pub(crate) fn existing_executables() -> Vec<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();

@@ -66,6 +66,27 @@ jobs:
           python3 tools/gpui/licences.py audit
           python3 tools/gpui/licences.py check
 
+  # The shipped app starts no Git program: sgd_core's `command-git` feature (the command route, for tests that compare the
+  # engine with Git) must not be on in any build that is shipped. See tools/nogit/check-command-git-off.sh.
+  command-git-off:
+    name: No command-git in the shipped build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: The feature is off
+        run: bash tools/nogit/check-command-git-off.sh
+
   build-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

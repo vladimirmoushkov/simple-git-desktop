@@ -674,6 +674,12 @@ struct reftable_addition {
 	 */
 	unsigned int locked : 1;
 
+	/*
+	 * Simple Git Desktop: the new list of tables is in place. See
+	 * third_party/libgit2-sys/README.md, patch 9.
+	 */
+	unsigned int committed : 1;
+
 	char **new_tables;
 	size_t new_tables_len, new_tables_cap;
 	uint64_t next_update_index;
@@ -799,6 +805,11 @@ void reftable_addition_destroy(struct reftable_addition *add)
 	reftable_free(add);
 }
 
+int reftable_addition_is_committed(const struct reftable_addition *add)
+{
+	return add->committed;
+}
+
 int reftable_addition_commit(struct reftable_addition *add)
 {
 	struct reftable_buf table_list = REFTABLE_BUF_INIT;
@@ -839,6 +850,7 @@ int reftable_addition_commit(struct reftable_addition *add)
 		goto done;
 	}
 	add->locked = 0;
+	add->committed = 1;
 
 	/* success, no more state to clean up. */
 	for (i = 0; i < add->new_tables_len; i++)

@@ -127,6 +127,10 @@ pub use crate::rebase::{Rebase, RebaseOperation, RebaseOperationType, RebaseOpti
 pub use crate::refdb::{RefFormat, Refdb};
 pub use crate::reference::{Reference, ReferenceNames, References};
 pub use crate::reflog::{Reflog, ReflogEntry, ReflogIter};
+pub use crate::reftable::{
+    reftable_read, reftable_read_log, RefChange, RefEdit, RefExpect, RefValue, ReftableApplied, ReftableLogLine,
+    ReftableOptions, ReftableRefused,
+};
 pub use crate::refspec::Refspec;
 pub use crate::remote::{
     FetchOptions, PushOptions, Refspecs, Remote, RemoteConnection, RemoteHead, RemoteRedirect,
@@ -749,6 +753,7 @@ mod rebase;
 mod refdb;
 mod reference;
 mod reflog;
+mod reftable;
 mod refspec;
 mod remote;
 mod remote_callbacks;

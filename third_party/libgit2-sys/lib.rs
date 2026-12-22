@@ -1966,6 +1966,58 @@ pub struct git_odb_writepack {
     pub free: Option<unsafe extern "C" fn(*mut git_odb_writepack)>,
 }
 
+// Simple Git Desktop: reftable batches (README.md, patch 9; include/git2/sys/refdb_backend.h)
+pub const GIT_REFTABLE_EXPECT_ANY: c_int = 0;
+pub const GIT_REFTABLE_EXPECT_ABSENT: c_int = 1;
+pub const GIT_REFTABLE_EXPECT_ID: c_int = 2;
+pub const GIT_REFTABLE_EXPECT_SYMBOLIC: c_int = 3;
+pub const GIT_REFTABLE_KEEP: c_int = 0;
+pub const GIT_REFTABLE_SET_ID: c_int = 1;
+pub const GIT_REFTABLE_SET_SYMBOLIC: c_int = 2;
+pub const GIT_REFTABLE_DELETE: c_int = 3;
+pub const GIT_REFTABLE_PARTLY: c_int = 1;
+
+#[repr(C)]
+pub struct git_reftable_log_line {
+    pub key: u64,
+    pub old_id: git_oid,
+    pub new_id: git_oid,
+    pub name: *const c_char,
+    pub email: *const c_char,
+    pub message: *const c_char,
+    pub time: i64,
+    pub offset: c_int,
+}
+
+#[repr(C)]
+pub struct git_reftable_edit {
+    pub refname: *const c_char,
+    pub expect: c_int,
+    pub change: c_int,
+    pub expect_id: git_oid,
+    pub id: git_oid,
+    pub expect_target: *const c_char,
+    pub target: *const c_char,
+    pub log_from: *const c_char,
+    pub drop_log: c_int,
+    pub lines: *const git_reftable_log_line,
+    pub lines_len: size_t,
+    pub drop_keys: *const u64,
+    pub drop_keys_len: size_t,
+}
+
+#[repr(C)]
+pub struct git_reftable_options {
+    pub lock_timeout_ms: libc::c_long,
+    pub permissions: c_uint,
+    pub block_size: u32,
+    pub restart_interval: u16,
+    pub compaction_factor: u8,
+    pub skip_index_objects: u8,
+}
+
+pub type git_reftable_log_cb = Option<extern "C" fn(*const git_reftable_log_line, *mut c_void) -> c_int>;
+
 // `mode_t` in the `init` callback; on Windows libgit2 defines it itself as
 // `unsigned short`.
 #[cfg(unix)]
@@ -4794,6 +4846,28 @@ extern "C" {
     pub fn git_refdb_set_backend(refdb: *mut git_refdb, backend: *mut git_refdb_backend) -> c_int;
     pub fn git_refdb_compress(refdb: *mut git_refdb) -> c_int;
     pub fn git_refdb_free(refdb: *mut git_refdb);
+    // Simple Git Desktop: README.md, patch 9
+    pub fn git_reftable_apply(
+        failed: *mut size_t,
+        repo: *mut git_repository,
+        edits: *const git_reftable_edit,
+        edits_len: size_t,
+        options: *const git_reftable_options,
+    ) -> c_int;
+    pub fn git_reftable_read(
+        id: *mut git_oid,
+        target: *mut git_buf,
+        folder: *const c_char,
+        oid_type: git_oid_t,
+        refname: *const c_char,
+    ) -> c_int;
+    pub fn git_reftable_read_log(
+        folder: *const c_char,
+        oid_type: git_oid_t,
+        refname: *const c_char,
+        callback: git_reftable_log_cb,
+        payload: *mut c_void,
+    ) -> c_int;
 
     // rebase
     #[deprecated(since = "0.19.0", note = "use `git_rebase_options_init`")]

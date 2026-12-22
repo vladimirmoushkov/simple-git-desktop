@@ -77,6 +77,13 @@ int reftable_addition_add(struct reftable_addition *add,
  */
 int reftable_addition_commit(struct reftable_addition *add);
 
+/*
+ * Simple Git Desktop: whether the new tables are in the list. An error of
+ * reftable_addition_commit can come after that, from the reload or from the
+ * merging of tables. See third_party/libgit2-sys/README.md, patch 9.
+ */
+int reftable_addition_is_committed(const struct reftable_addition *add);
+
 /* Release all non-committed data from the transaction, and deallocate the
  * transaction. Releases the lock if held. */
 void reftable_addition_destroy(struct reftable_addition *add);

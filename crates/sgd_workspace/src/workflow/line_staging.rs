@@ -20,7 +20,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
-use sgd_core::{DiffKind, LinePick, PickedLine};
+use sgd_core::{DiffKind, LinePick, PickedLine, WriteKind};
 use sgd_model::{Document, FILLER, Layout, RowKind, Status};
 
 use crate::operations::OperationError;
@@ -507,7 +507,10 @@ impl LineStaging {
         self.target_line = None;
         self.check = None;
         self.action = match &self.shown {
-            Some(shown) => action_for(shown),
+            Some(shown) => match self.workspace.read(cx).write_blocked(WriteKind::StageLines) {
+                Some(reason) => Err(reason),
+                None => action_for(shown),
+            },
             None => Err(String::new()),
         };
         // A filter found for the same file stays known across its re-reads.

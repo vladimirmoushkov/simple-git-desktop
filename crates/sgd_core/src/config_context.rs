@@ -299,6 +299,12 @@ impl ConfigContext {
         }
     }
 
+    /// The same context, with which nothing is read, for `reason`.
+    pub(crate) fn refusing(mut self, reason: String) -> ConfigContext {
+        self.blocked = Some(Decline::new(reason));
+        self
+    }
+
     /// What `GitLocationResolver::fixed` answers in native mode: the files configuration and attributes come from.
     pub(crate) fn locations(&self) -> crate::locations::GitLocations {
         crate::locations::GitLocations {
@@ -339,7 +345,11 @@ impl ConfigContext {
             return Err(blocked.clone());
         }
         let wanted = self.search.clone()?;
-        set_search_paths(wanted, Owner::Native)
+        set_search_paths(wanted, Owner::Native)?;
+        let system = self.attribute_system.iter().map(|file| (file.clone(), false));
+        let own = self.attribute_global.iter().map(|file| (file.clone(), true));
+        *ATTRIBUTES.lock().unwrap() = system.chain(own).collect();
+        Ok(())
     }
 }
 
@@ -391,6 +401,14 @@ fn plan(active: Option<&(SearchPaths, Owner)>, wanted: &SearchPaths, owner: Owne
             "libgit2 was already set up for another configuration in this process (search paths are process-wide)",
         ),
     }
+}
+
+/// The attributes files outside the repositories, of the context last activated, each with whether it is the person's own
+/// (which `core.attributesFile` replaces): for code that has a libgit2 handle and no [`Git`](crate::Git).
+static ATTRIBUTES: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+pub(crate) fn active_attribute_files() -> Vec<(PathBuf, bool)> {
+    ATTRIBUTES.lock().unwrap().clone()
 }
 
 /// Sets the paths for the process; Ok when they are in place (now or before), refused when they cannot be (see

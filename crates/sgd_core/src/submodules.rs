@@ -146,7 +146,7 @@ impl Git {
     /// C#: `CanLeaveSubmoduleContent`.
     pub fn can_leave_submodule_content(&self, checkout: &RepositoryLocation) -> bool {
         let Some(worktree) = &checkout.worktree_path else { return true };
-        let set = |key: &str| self.variable(key).is_some_and(|value| !value.is_empty());
+        let set = |key: &str| self.variable_os(key).is_some_and(|value| !value.is_empty());
         if set("GIT_CONFIG_PARAMETERS") || set("GIT_CONFIG_COUNT") || set("GIT_CONFIG") {
             return false;
         }

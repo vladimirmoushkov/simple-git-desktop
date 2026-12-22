@@ -78,7 +78,7 @@ pub fn disk_ignores_case(folder: &Path) -> bool {
 }
 
 /// Removes its file when dropped.
-pub(super) struct RemoveOnDrop(PathBuf);
+pub(crate) struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
@@ -110,38 +110,37 @@ pub(super) fn read_if_there(path: &Path, shown: &str, step: &str) -> Result<Opti
     }
 }
 
-/// The line `<id> <name>` of a `packed-refs` file and the byte range it covers (with the peeled `^` line that may
-/// follow), if the ref is there. The names are bytes: one that is not UTF-8 is nothing special to Git. A line whose id has
-/// another length is passed over: Git ignores such a broken ref.
-fn packed_entry(ids: Format, packed: &[u8], full: &str) -> Option<(Oid, std::ops::Range<usize>)> {
-    let mut offset = 0;
-    let mut hit: Option<(Oid, usize, usize)> = None;
-    for line in packed.split_inclusive(|byte| *byte == b'\n') {
-        let start = offset;
-        offset += line.len();
-        if let Some((id, from, to)) = hit {
-            return Some((id, from..if line.starts_with(b"^") { offset } else { to }));
-        }
-        let end = line.iter().rposition(|byte| !matches!(byte, b'\r' | b'\n')).map_or(0, |last| last + 1);
-        if let Some(space) = line[..end].iter().position(|byte| *byte == b' ')
-            && line[space + 1..end] == *full.as_bytes()
-            && let Ok(id) = std::str::from_utf8(&line[..space])
-            && let Ok(id) = ids.parse(id)
-        {
-            hit = Some((id, start, offset));
-        }
-    }
-    hit.map(|(id, from, to)| (id, from..to))
+/// The id `packed-refs` holds for `full`. The names are bytes: one that is not UTF-8 is nothing special to Git. A line whose
+/// id has another length is passed over: Git ignores such a broken ref.
+fn packed_entry(ids: Format, packed: &[u8], full: &str) -> Option<Oid> {
+    packed.split(|byte| *byte == b'\n').find_map(|line| {
+        let line = line.trim_ascii_end();
+        let space = line.iter().position(|byte| *byte == b' ')?;
+        let id = std::str::from_utf8(&line[..space]).ok()?;
+        (line[space + 1..] == *full.as_bytes()).then(|| ids.parse(id).ok())?
+    })
 }
 
-/// `packed-refs.lock`, held until it is dropped. Like Git, it waits up to a second for another writer: every deletion takes
-/// this lock, so two that meet are ordinary.
-pub(super) fn lock_packed(common: &Path, operation: &str) -> Result<RemoveOnDrop> {
+/// How long to wait for `packed-refs.lock`: `core.packedRefsTimeout` in milliseconds, 0 for not at all, a second when it is
+/// not set. Git waits without end for -1; here a write must end, so that is a minute.
+fn packed_timeout(common: &Path) -> Duration {
+    let set = Repository::open_bare(common)
+        .and_then(|repo| repo.config())
+        .and_then(|config| config.get_i32("core.packedRefsTimeout"))
+        .unwrap_or(1000);
+    u64::try_from(set).map_or(Duration::from_secs(60), Duration::from_millis)
+}
+
+/// `packed-refs.lock`, held until it is dropped. Every deletion takes this lock, so two that meet are ordinary: like Git, it
+/// waits for another writer.
+pub(crate) fn lock_packed(common: &Path, operation: &str) -> Result<RemoveOnDrop> {
     let started = std::time::Instant::now();
+    let mut limit = None;
     loop {
         match create_lock(&common.join("packed-refs.lock"), operation, "packed-refs.lock") {
             Err(error)
-                if crate::native_write::lock_held(&error).is_some() && started.elapsed() < Duration::from_secs(1) =>
+                if crate::native_write::lock_held(&error).is_some()
+                    && started.elapsed() < *limit.get_or_insert_with(|| packed_timeout(common)) =>
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -150,34 +149,145 @@ pub(super) fn lock_packed(common: &Path, operation: &str) -> Result<RemoveOnDrop
     }
 }
 
-/// Replaces `packed-refs` while its lock stays held: the text goes to `packed-refs.new`, as Git's does, because renaming
-/// the lock file itself would let the next writer in before the loose file is gone.
-fn rewrite_packed(common: &Path, text: &[u8], _held: &RemoveOnDrop) -> Result<()> {
+/// The new text of `packed-refs` in `packed-refs.new`, for [`put_packed`]. The lock file itself stays what it is: renaming
+/// that one would let the next writer in before the loose files are gone.
+fn stage_packed(common: &Path, text: &[u8]) -> Result<RemoveOnDrop> {
     let failed = |e: std::io::Error| git_error(format!("fatal: cannot write packed-refs.new: {e}"), 128);
+    super::failpoint("packed-refs:write").map_err(failed)?;
     let path = common.join("packed-refs.new");
     let mut file = super::lock_file::create_exclusive(&path).map_err(failed)?;
     let new = RemoveOnDrop(path);
     std::io::Write::write_all(&mut file, text).and_then(|()| file.sync_all()).map_err(failed)?;
-    drop(file);
+    Ok(new)
+}
+
+fn put_packed(common: &Path, new: RemoveOnDrop) -> Result<()> {
     super::index_txn::rename_with_retry(&new.0, &common.join("packed-refs"), Duration::from_millis(300))
         .map_err(|e| super::fatal(&e))
 }
 
-/// Deletes the direct reference `full` (for example `refs/heads/x`) when it still has the value `expected`.
+/// Replaces `packed-refs` while the caller holds its lock.
+pub(crate) fn rewrite_packed(common: &Path, text: &[u8], _held: &RemoveOnDrop) -> Result<()> {
+    put_packed(common, stage_packed(common, text)?)
+}
+
+/// `packed-refs` without the lines of `names`; `None` when it has none of them.
+fn without(packed: &[u8], names: &[String]) -> Option<Vec<u8>> {
+    let names: std::collections::HashSet<&[u8]> = names.iter().map(|name| name.as_bytes()).collect();
+    let mut kept = Vec::with_capacity(packed.len());
+    let mut dropping = false;
+    for line in packed.split_inclusive(|byte| *byte == b'\n') {
+        // (a peeled `^` line goes with the one before it)
+        if !line.starts_with(b"^") {
+            let end = line.iter().rposition(|byte| !matches!(byte, b'\r' | b'\n')).map_or(0, |last| last + 1);
+            let space = line[..end].iter().position(|byte| *byte == b' ');
+            dropping = !line.starts_with(b"#") && space.is_some_and(|at| names.contains(&line[at + 1..end]));
+        }
+        if !dropping {
+            kept.extend_from_slice(line);
+        }
+    }
+    (kept.len() < packed.len()).then_some(kept)
+}
+
+/// References that are deleted together, locked and ready: everything that can be refused has been, and nothing is changed
+/// until [`finish`](Deletion::finish). Dropped before that, it changes nothing.
+///
+/// In Git's order (`files_transaction_prepare`): the lock of each reference, `packed-refs.lock`, `packed-refs` read under it and
+/// its new text written beside it, once for all names; then the packed lines go, the loose files, the locks, the empty
+/// folders. `packed-refs.lock` is held to the end also when no name is packed: a `git gc` could pack one before its loose
+/// file is gone, and it would be back.
+pub(crate) struct Deletion {
+    common: PathBuf,
+    /// The names that have a file of their own.
+    pub loose: Vec<String>,
+    new: Option<RemoveOnDrop>,
+    packed_lock: RemoveOnDrop,
+    locks: Vec<RemoveOnDrop>,
+}
+
+impl Deletion {
+    /// `loose` and `packed_only` (names that are never files here, see `network_packed`), whatever their values are.
+    pub fn lock(common: &Path, loose: &[String], packed_only: &[String], operation: &str) -> Result<Deletion> {
+        let mut locks = Vec::with_capacity(loose.len());
+        for name in loose {
+            locks.push(lock_ref(common, name, operation)?);
+        }
+        let (packed_lock, packed) = take_packed(common, operation)?;
+        Self::ready(common, loose, packed_only, locks, packed_lock, &packed)
+    }
+
+    fn ready(
+        common: &Path,
+        loose: &[String],
+        packed_only: &[String],
+        locks: Vec<RemoveOnDrop>,
+        packed_lock: RemoveOnDrop,
+        packed: &[u8],
+    ) -> Result<Deletion> {
+        let edited = without(packed, &[loose, packed_only].concat());
+        let new = edited.map(|text| stage_packed(common, &text)).transpose()?;
+        Ok(Deletion { common: common.to_path_buf(), loose: loose.to_vec(), new, packed_lock, locks })
+    }
+
+    pub fn finish(self) -> Result<()> {
+        let Deletion { common, loose, new, packed_lock, locks } = self;
+        if let Some(new) = new {
+            put_packed(&common, new)?;
+        }
+        super::failpoint("delete-ref:loose").map_err(|e| git_error(format!("fatal: cannot remove a ref: {e}"), 128))?;
+        for name in &loose {
+            let file = common.join(name);
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // an empty folder in the place of a name that is only packed
+                Err(_) if file.is_dir() => {}
+                Err(e) => return Err(git_error(format!("fatal: cannot remove {name}: {e}"), 128)),
+            }
+        }
+        drop(packed_lock);
+        drop(locks);
+        for name in &loose {
+            remove_empty_folders(&common, name);
+        }
+        Ok(())
+    }
+}
+
+/// The empty folders a name such as `refs/heads/feature/x` leaves, up to `refs/heads`.
+pub(super) fn remove_empty_folders(common: &Path, name: &str) {
+    let mut parts: Vec<&str> = name.split('/').collect();
+    parts.pop();
+    while parts.len() > 2 && std::fs::remove_dir(common.join(parts.join("/"))).is_ok() {
+        parts.pop();
+    }
+}
+
+fn lock_ref(common: &Path, full: &str, operation: &str) -> Result<RemoveOnDrop> {
+    create_lock(&common.join(format!("{full}.lock")), operation, &format!("{full}.lock"))
+}
+
+/// `packed-refs.lock`, and what the file holds under it.
+fn take_packed(common: &Path, operation: &str) -> Result<(RemoveOnDrop, Vec<u8>)> {
+    super::failpoint("delete-ref:packed-lock").map_err(|e| git_error(format!("fatal: packed-refs.lock: {e}"), 128))?;
+    let lock = lock_packed(common, operation)?;
+    let packed = read_if_there(&common.join("packed-refs"), "packed-refs", "delete-ref:read-packed")?;
+    Ok((lock, packed.unwrap_or_default()))
+}
+
+/// Deletes the direct reference `full` (for example `refs/heads/x`) when it still has the value `expected`, as
+/// [`Deletion`] does.
 ///
 /// What `libgit2`'s delete does not do: it removes the reflog before it knows the delete worked, and reads
-/// `packed-refs` before it locks it, so a `git gc` running at the same moment could have its work undone. Here, in
-/// Git's order: the ref's own lock, the value checked under it, `packed-refs.lock` taken and `packed-refs` read under it,
-/// the packed entry removed, then the loose file, then both locks released, then the empty folders. `packed-refs.lock` is
-/// taken when the name is not packed too: a `git gc` could pack it before the loose file is gone, and the branch would be
-/// back. A lock somebody else holds is [`LockHeld`](crate::native_write::LockHeld) and nothing has changed (the reflog
-/// included: the caller removes it afterwards).
+/// `packed-refs` before it locks it, so a `git gc` running at the same moment could have its work undone. A lock somebody
+/// else holds is [`LockHeld`](crate::native_write::LockHeld) and nothing has changed (the reflog included: the caller
+/// removes it afterwards).
 pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str) -> Result<()> {
     let ids = crate::native_write::format_of(repo)?;
-    let common = repo.commondir().to_path_buf();
+    let common = repo.commondir();
     let loose = common.join(full);
-    let ref_lock =
-        create_lock(&PathBuf::from(format!("{}.lock", loose.display())), operation, &format!("{full}.lock"))?;
+    let ref_lock = lock_ref(common, full, operation)?;
     // `None`: there is no loose file, so the packed line is the value
     let current = match std::fs::read_to_string(&loose) {
         Ok(text) => {
@@ -191,39 +301,18 @@ pub fn delete_ref(repo: &Repository, full: &str, expected: Oid, operation: &str)
             Some(ids.parse(text).ok())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // an empty folder that another name left there
+        Err(_) if loose.is_dir() => None,
         Err(e) => return Err(git_error(format!("fatal: cannot read {full}: {e}"), 128)),
     };
     if current.is_some_and(|id| id != Some(expected)) {
         return Err(moved(full));
     }
-    super::failpoint("delete-ref:packed-lock").map_err(|e| git_error(format!("fatal: packed-refs.lock: {e}"), 128))?;
-    let packed_lock = lock_packed(&common, operation)?;
-    let packed =
-        read_if_there(&common.join("packed-refs"), "packed-refs", "delete-ref:read-packed")?.unwrap_or_default();
-    let entry = packed_entry(ids, &packed, full);
-    if current.is_none() && entry.as_ref().map(|(id, _)| *id) != Some(expected) {
+    let (packed_lock, packed) = take_packed(common, operation)?;
+    if current.is_none() && packed_entry(ids, &packed, full) != Some(expected) {
         return Err(moved(full));
     }
-    if let Some((_, range)) = entry {
-        rewrite_packed(&common, &[&packed[..range.start], &packed[range.end..]].concat(), &packed_lock)?;
-    }
-    match super::failpoint("delete-ref:loose").and_then(|()| std::fs::remove_file(&loose)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(git_error(format!("fatal: cannot remove {full}: {e}"), 128)),
-    }
-    drop(packed_lock);
-    drop(ref_lock);
-    // empty folders left by a name such as `feature/x`, up to `refs/heads`
-    let stop = common.join("refs").join("heads");
-    let mut at = loose.parent().map(Path::to_path_buf);
-    while let Some(folder) = at {
-        if folder == stop || !folder.starts_with(&stop) || std::fs::remove_dir(&folder).is_err() {
-            break;
-        }
-        at = folder.parent().map(Path::to_path_buf);
-    }
-    Ok(())
+    Deletion::ready(common, &[full.to_string()], &[], vec![ref_lock], packed_lock, &packed)?.finish()
 }
 
 /// A ref update lost to a competing writer, in Git's words.

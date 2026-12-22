@@ -17,8 +17,9 @@
 
 use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
+use crate::config_value::{self, Choose, Read, Setting, Unusable, Why};
 use crate::model::{RemoteRewrite, RepositoryLocation};
-use crate::native_write::guards::{UseKind, UsesOf, branch_uses, folder_of};
+use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_conn::Link;
 use crate::network_policy::{check_local_push_target, local_path};
@@ -93,85 +94,107 @@ fn is_missing_remote(name: &str) -> anyhow::Error {
     )
 }
 
-/// The `url.<base>.<suffix>` rules: each base with its values, the bases in the order they were first named.
-fn url_rules(config: &Config, suffix: &str) -> Vec<(String, Vec<String>)> {
-    let mut rules: Vec<(String, Vec<String>)> = Vec::new();
-    let Ok(mut entries) = config.entries(Some(&format!(r"url\..*\.{suffix}"))) else { return rules };
-    let dotted = format!(".{suffix}");
-    while let Some(Ok(entry)) = entries.next() {
-        // a setting without a value has none to compare (and `value()` panics for it)
-        if !entry.has_value() {
-            continue;
-        }
-        let (Ok(name), Ok(value)) = (entry.name(), entry.value()) else { continue };
-        let Some(base) = name.strip_prefix("url.").and_then(|rest| rest.strip_suffix(&dotted)) else { continue };
-        match rules.iter_mut().find(|(known, _)| known == base) {
-            Some((_, values)) => values.push(value.to_string()),
-            None => rules.push((base.to_string(), vec![value.to_string()])),
+/// The `url.<base>.<suffix>` rules: each base with its values, the bases in the order they were first named. All of it is
+/// bytes, as in Git: a rule that is not text and does not fit an address does not matter to it.
+fn url_rules(config: &Config, suffix: &str) -> Read<Vec<(Vec<u8>, Vec<Setting>)>> {
+    let mut rules: Vec<(Vec<u8>, Vec<Setting>)> = Vec::new();
+    for setting in config_value::settings(config, "url", suffix)? {
+        // (Git and libgit2 end at a rule without a value)
+        setting.bytes()?;
+        let Some(base) = setting.middle.clone() else { continue };
+        match rules.iter_mut().find(|(known, _)| *known == base) {
+            Some((_, values)) => values.push(setting),
+            None => rules.push((base, vec![setting])),
         }
     }
-    rules
+    Ok(rules)
 }
 
-/// The replacement of the longest `url.<base>.<suffix>` prefix that `url` starts with, as Git's `alias_url` does it: of
-/// two equally long prefixes the one whose base was named first wins, and an empty value starts every address.
-fn replace_prefix(config: &Config, url: &str, suffix: &str) -> Option<String> {
-    let rules = url_rules(config, suffix);
-    let mut best: Option<(usize, &str)> = None;
+/// The replacement of the longest `url.<base>.<suffix>` prefix that `address` starts with, as Git's `alias_url` does it: of
+/// two equally long prefixes the one whose base was named first wins, and an empty value starts every address. Git goes on
+/// with the bytes this gives; when they are not text, the setting they come from is refused by name (`from` is the
+/// address's own).
+fn replace_prefix(config: &Config, address: &[u8], from: &str, suffix: &str) -> Read<Option<String>> {
+    let rules = url_rules(config, suffix)?;
+    let mut best: Option<(&[u8], &[u8], &Setting)> = None;
     for (base, values) in &rules {
-        for value in values {
-            if url.starts_with(value.as_str()) && best.is_none_or(|(length, _)| value.len() > length) {
-                best = Some((value.len(), base));
+        for setting in values {
+            if let Some(rest) = address.strip_prefix(setting.bytes()?)
+                && best.is_none_or(|(_, longest, _)| rest.len() < longest.len())
+            {
+                best = Some((base, rest, setting));
             }
         }
     }
-    best.map(|(length, base)| format!("{base}{}", &url[length..]))
+    let Some((base, rest, rule)) = best else { return Ok(None) };
+    match String::from_utf8([base, rest].concat()) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) if std::str::from_utf8(address).is_err() && std::str::from_utf8(base).is_ok() => {
+            Err(Unusable { setting: from.to_string(), why: Why::NotText })
+        }
+        Err(_) => Err(rule.unusable(Why::NotText)),
+    }
 }
 
 /// `url.<base>.insteadOf` applied to an address (the longest matching prefix wins).
-pub(crate) fn instead_of(config: &Config, url: &str) -> String {
-    replace_prefix(config, url, "insteadof").unwrap_or_else(|| url.to_string())
-}
-
-fn config_values(config: &Config, key: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    if let Ok(mut entries) = config.multivar(key, None) {
-        while let Some(Ok(entry)) = entries.next() {
-            if entry.has_value()
-                && let Ok(value) = entry.value()
-            {
-                found.push(value.to_string());
-            }
-        }
-    }
-    found
+pub(crate) fn instead_of(config: &Config, url: &str) -> Read<String> {
+    Ok(replace_prefix(config, url.as_bytes(), url, "insteadof")?.unwrap_or_else(|| url.to_string()))
 }
 
 /// `remote.<name>.url` or `.pushurl` as Git lists them: an empty value empties the list before it.
-fn address_list(config: &Config, key: &str) -> Vec<String> {
-    let mut values = config_values(config, key);
-    if let Some(last_empty) = values.iter().rposition(String::is_empty) {
+fn address_list(config: &Config, key: &str) -> Read<Vec<Setting>> {
+    let mut values = config_value::all(config, key)?;
+    for value in &values {
+        value.bytes()?;
+    }
+    if let Some(last_empty) = values.iter().rposition(|value| value.value.as_deref() == Some(b"")) {
         values.drain(..=last_empty);
     }
-    values
+    Ok(values)
 }
 
-/// The addresses of a remote the way Git works them out (`remote.c`, `alias_all_urls`). A fetch uses the `url`s after
-/// `insteadOf`. A push uses the `pushurl`s after `insteadOf` (`pushInsteadOf` never touches them); without one, the
-/// `url`s a `pushInsteadOf` rule matches as they are written, those only; without such a rule, the fetch addresses.
-pub(crate) fn remote_addresses(config: &Config, name: &str, push: bool) -> Vec<String> {
-    let urls = address_list(config, &format!("remote.{name}.url"));
-    if push {
-        let own = address_list(config, &format!("remote.{name}.pushurl"));
-        if !own.is_empty() {
-            return own.iter().map(|url| instead_of(config, url)).collect();
-        }
-        let matched: Vec<String> = urls.iter().filter_map(|url| replace_prefix(config, url, "pushinsteadof")).collect();
-        if !matched.is_empty() {
-            return matched;
-        }
+/// The address Git makes of a setting with `insteadOf`.
+fn rewritten(config: &Config, setting: &Setting) -> Read<String> {
+    match replace_prefix(config, setting.bytes()?, &setting.name, "insteadof")? {
+        Some(address) => Ok(address),
+        None => setting.text().map(String::from),
     }
-    urls.iter().map(|url| instead_of(config, url)).collect()
+}
+
+/// The address Git fetches from: the first of `remote.<name>.url`, after `insteadOf` (`remote.c`, `alias_all_urls`). The
+/// others, and the ones to push to, do not matter to a fetch. (libgit2 reports the last one.)
+pub(crate) fn fetch_address(config: &Config, name: &str) -> Read<Option<String>> {
+    let urls = address_list(config, &format!("remote.{name}.url"))?;
+    urls.first().map(|url| rewritten(config, url)).transpose()
+}
+
+/// The addresses Git pushes to, all of them: the `pushurl`s after `insteadOf` (`pushInsteadOf` never touches them);
+/// without one, the `url`s a `pushInsteadOf` rule matches as they are written, those only; without such a rule, the `url`s
+/// after `insteadOf`. One that cannot be read is an error, never left out: the push would go somewhere else.
+pub(crate) fn push_addresses(config: &Config, name: &str) -> Read<Vec<String>> {
+    let own = address_list(config, &format!("remote.{name}.pushurl"))?;
+    if !own.is_empty() {
+        return own.iter().map(|url| rewritten(config, url)).collect();
+    }
+    let urls = address_list(config, &format!("remote.{name}.url"))?;
+    let mut matched = Vec::new();
+    for url in &urls {
+        matched.extend(replace_prefix(config, url.bytes()?, &url.name, "pushinsteadof")?);
+    }
+    if !matched.is_empty() {
+        return Ok(matched);
+    }
+    urls.iter().map(|url| rewritten(config, url)).collect()
+}
+
+/// `remote.<name>.fetch`, every one of them.
+fn fetch_refspecs(remote: &git2::Remote<'_>, name: &str) -> Result<Vec<String>> {
+    let specs = remote.fetch_refspecs().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+    let not_text =
+        || Unusable { setting: config_value::shown(format!("remote.{name}.fetch").as_bytes()), why: Why::NotText };
+    let texts: Read<Vec<String>> =
+        specs.iter_bytes().map(|spec| String::from_utf8(spec.to_vec()).map_err(|_| not_text())).collect();
+    texts.refused()
 }
 
 /// A name that is no configured remote but names a place: `.`, a path or an address.
@@ -179,53 +202,68 @@ fn is_anonymous_remote(name: &str) -> bool {
     name == "." || name.contains(['/', '\\', ':']) || Path::new(name).exists()
 }
 
+/// The settings `branch.<name>.<key>` of a branch, whose name may be any bytes.
+fn branch_settings(config: &Config, branch: &[u8], key: &str) -> Read<Vec<Setting>> {
+    let mut found = config_value::settings(config, "branch", key)?;
+    found.retain(|setting| setting.middle.as_deref() == Some(branch));
+    Ok(found)
+}
+
+/// `branch.<name>.remote`, when it is set and not empty.
+fn remote_of(config: &Config, branch: &[u8]) -> Read<Option<Setting>> {
+    let last = branch_settings(config, branch, "remote")?.pop();
+    Ok(match last {
+        Some(setting) if !setting.bytes()?.is_empty() => Some(setting),
+        _ => None,
+    })
+}
+
 /// What `branch.<name>.remote` and `.merge` say about a branch: the remote and the branch it follows there.
-fn upstream_of(config: &Config, branch: &str) -> Option<(String, String)> {
-    let remote = config.get_string(&format!("branch.{branch}.remote")).ok()?;
+fn upstream_of(config: &Config, branch: &str) -> Read<Option<(String, String)>> {
+    let Some(remote) = remote_of(config, branch.as_bytes())? else { return Ok(None) };
     // Git tracks the first `branch.<name>.merge` value it reads; libgit2's `get_string` gives the last.
-    let merge = crate::native_picks::first_merge(config, branch)?;
-    (!remote.is_empty() && remote != "." && merge.starts_with("refs/heads/")).then_some((remote, merge))
+    let merges = branch_settings(config, branch.as_bytes(), "merge")?;
+    let Some(merge) = merges.first() else { return Ok(None) };
+    let (remote, merge) = (remote.text()?, merge.text()?);
+    Ok((remote != "." && merge.starts_with("refs/heads/")).then(|| (remote.to_string(), merge.to_string())))
 }
 
 /// Every `branch.<name>.merge` value in the order the files give them. Git follows all of them (`git fetch` marks each
 /// one for merge); a value-less `merge` is Git's own fatal error, never a guess.
-fn merge_values(config: &Config, branch: &str) -> Result<Vec<String>> {
-    let key = format!("branch.{branch}.merge");
-    let Ok(entries) = config.multivar(&key, None) else { return Ok(Vec::new()) };
-    let mut values = Vec::new();
-    let mut entries = entries;
-    while let Some(entry) = entries.next() {
-        let Ok(entry) = entry else { continue };
-        if !entry.has_value() {
-            return Err(git_error(
-                format!("error: missing value for '{key}'\nfatal: bad config variable '{key}'"),
-                128,
-            ));
-        }
-        values.push(String::from_utf8_lossy(entry.value_bytes()).into_owned());
+fn merge_values(config: &Config, branch: &[u8]) -> Read<Vec<Setting>> {
+    let values = branch_settings(config, branch, "merge")?;
+    for value in &values {
+        value.bytes()?;
     }
     Ok(values)
 }
 
-fn current_branch(repo: &Repository) -> Option<String> {
+/// The name of the current branch, in the bytes Git has: they decide which `branch.<name>` settings are its own.
+fn current_branch(repo: &Repository) -> Option<Vec<u8>> {
     let head = repo.find_reference("HEAD").ok()?;
-    head.symbolic_target().ok().flatten()?.strip_prefix("refs/heads/").map(str::to_string)
+    head.symbolic_target_bytes()?.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec)
 }
 
 /// The remote a fetch uses when none is named: the current branch's, else the only one, else `origin`.
-fn default_remote(repo: &Repository, config: &Config) -> Option<String> {
+fn default_remote(repo: &Repository, config: &Config) -> Result<Option<String>> {
     if let Some(branch) = current_branch(repo)
-        && let Ok(remote) = config.get_string(&format!("branch.{branch}.remote"))
-        && !remote.is_empty()
+        && let Some(remote) = remote_of(config, &branch).refused()?
     {
-        return Some(remote);
+        return Ok(Some(remote.text().refused()?.to_string()));
     }
-    let names: Vec<String> = repo.remotes().ok()?.iter().flatten().map(String::from).collect();
-    match names.len() {
-        1 => names.into_iter().next(),
-        _ if names.iter().any(|name| name == "origin") => Some("origin".to_string()),
+    let names = repo.remotes().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+    let names: Vec<&[u8]> = names.iter_bytes().collect();
+    Ok(match names.as_slice() {
+        [only] => match std::str::from_utf8(only) {
+            Ok(name) => Some(name.to_string()),
+            Err(_) => {
+                let setting = config_value::shown(&[b"remote.", *only, b".url"].concat());
+                return Err(Unusable { setting, why: Why::NotText }.refused());
+            }
+        },
+        _ if names.contains(&&b"origin"[..]) => Some("origin".to_string()),
         _ => None,
-    }
+    })
 }
 
 impl<'a> Engine<'a> {
@@ -323,32 +361,28 @@ impl<'a> Engine<'a> {
 
     /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
     fn decide_pull(&self, tip_before: Option<Oid>) -> Result<Vec<String>> {
-        let branch = current_branch(&self.repo);
+        let name = current_branch(&self.repo);
         let heads = self.merge_heads()?;
+        let branch = name.as_ref().map(|name| String::from_utf8_lossy(name).into_owned());
         if heads.is_empty() {
-            let Some(branch) = branch else {
+            let (Some(name), Some(branch)) = (name, branch) else {
                 return Err(git_error(
                     "You are not currently on a branch.\nPlease specify which branch you want to merge with.\nSee git-pull(1) \
                      for details.\n\n    git pull <remote> <branch>\n",
                     1,
                 ));
             };
-            if let Some(merge) = merge_values(&self.config, &branch)?.into_iter().next() {
+            if let Some(merge) = merge_values(&self.config, &name).refused()?.first() {
                 return Err(git_error(
                     format!(
-                        "Your configuration specifies to merge with the ref '{merge}'\nfrom the remote, but no such ref was \
-                         fetched."
+                        "Your configuration specifies to merge with the ref '{}'\nfrom the remote, but no such ref was \
+                         fetched.",
+                        String::from_utf8_lossy(merge.value.as_deref().unwrap_or_default())
                     ),
                     1,
                 ));
             }
-            let remote = self
-                .config
-                .get_string(&format!("branch.{branch}.remote"))
-                .ok()
-                .filter(|remote| !remote.is_empty())
-                .or_else(|| default_remote(&self.repo, &self.config))
-                .unwrap_or_else(|| "<remote>".to_string());
+            let remote = default_remote(&self.repo, &self.config)?.unwrap_or_else(|| "<remote>".to_string());
             return Err(git_error(
                 format!(
                     "There is no tracking information for the current branch.\nPlease specify which branch you want to merge \
@@ -429,7 +463,7 @@ impl<'a> Engine<'a> {
     fn fetch(&self, remote: Option<&str>, profiles: Option<&AuthenticationProfiles>) -> Result<()> {
         let name = match remote {
             Some(name) => name.to_string(),
-            None => default_remote(&self.repo, &self.config).ok_or_else(|| {
+            None => default_remote(&self.repo, &self.config)?.ok_or_else(|| {
                 git_error(
                     "fatal: No remote repository specified.  Please, specify either a URL or a remote name from \
                      which new revisions should be fetched.",
@@ -445,8 +479,19 @@ impl<'a> Engine<'a> {
     fn fetch_named(&self, name: String, profile: Option<&GitAuthentication>) -> Result<()> {
         // The merge references of the current branch, when it follows this remote: Git marks every one for merge. A
         // value-less setting stops here, before anything is sent.
-        let merges_of = self.merges_of(&name)?;
-        let typed_address = self.repo.find_remote(&name).is_err() && is_anonymous_remote(&name);
+        let followed = self.merges_of(&name)?;
+        let saved = self.repo.find_remote(&name).is_ok();
+        let typed_address = !saved && is_anonymous_remote(&name);
+        // A reference whose name is not text is left out of the fetch of a saved remote and named in a warning. From an
+        // address nothing else would be fetched.
+        let mut merges_of = Vec::new();
+        for merge in &followed {
+            match merge.text() {
+                Ok(merge) => merges_of.push(merge.to_string()),
+                Err(_) if saved => {}
+                Err(odd) => return Err(odd.refused()),
+            }
+        }
         // A `reference-transaction` hook sees every reference the fetch writes, as Git runs it (a clone's engine is the
         // person's own new repository, which has none yet: no hook runs for it).
         let mut hooks = (!self.all_tags.get())
@@ -458,14 +503,8 @@ impl<'a> Engine<'a> {
         }
         let (url, specs): (String, Vec<String>) = match self.repo.find_remote(&name) {
             Ok(remote) => {
-                // Git fetches from the first address of the remote (libgit2 reports the last one).
-                let url = remote_addresses(&self.config, &name, false)
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| is_missing_remote(&name))?;
-                let specs: Vec<String> =
-                    remote.fetch_refspecs().iter().flat_map(|all| all.iter().flatten().map(String::from)).collect();
-                (url, specs)
+                let url = fetch_address(&self.config, &name).refused()?.ok_or_else(|| is_missing_remote(&name))?;
+                (url, fetch_refspecs(&remote, &name)?)
             }
             // `branch.<name>.remote` may be `.` (this repository) or an address: an anonymous remote that fetches the
             // branch's merge reference (else HEAD) into FETCH_HEAD only
@@ -473,7 +512,7 @@ impl<'a> Engine<'a> {
                 let url = if name == "." {
                     self.repo.commondir().to_string_lossy().into_owned()
                 } else {
-                    instead_of(&self.config, &name)
+                    instead_of(&self.config, &name).refused()?
                 };
                 let merges = merges_of.clone();
                 (url, if merges.is_empty() { vec!["HEAD".to_string()] } else { merges })
@@ -483,24 +522,22 @@ impl<'a> Engine<'a> {
         // FETCH_HEAD shows the address as it is written in the configuration
         let written = url.clone();
         let url = self.relative_to_worktree(url);
-        let tags = match self.config.get_string(&format!("remote.{name}.tagopt")).ok().as_deref() {
+        let tags = match config_value::bytes(&self.config, &format!("remote.{name}.tagopt")).refused()?.as_deref() {
             _ if self.all_tags.get() => TagMode::All,
-            Some("--tags") => TagMode::All,
-            Some("--no-tags") => TagMode::No,
+            Some(b"--tags") => TagMode::All,
+            Some(b"--no-tags") => TagMode::No,
             _ => TagMode::Auto,
         };
-        let prune = self
-            .config
-            .get_bool(&format!("remote.{name}.prune"))
-            .or_else(|_| self.config.get_bool("fetch.prune"))
-            .unwrap_or(false);
-        let prune_tags = self
-            .config
-            .get_bool(&format!("remote.{name}.pruneTags"))
-            .or_else(|_| self.config.get_bool("fetch.pruneTags"))
-            .unwrap_or(false);
+        // (both are read, so a word Git does not know is an error in either)
+        let flag = |own: &str, general: &str| -> Read<bool> {
+            let own = config_value::flag(&self.config, &format!("remote.{name}.{own}"))?;
+            Ok(own.or(config_value::flag(&self.config, general)?).unwrap_or(false))
+        };
+        let (prune, prune_tags) =
+            (flag("prune", "fetch.prune").refused()?, flag("pruneTags", "fetch.pruneTags").refused()?);
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
+        network_refs::check_committer(self.git, &self.config)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.choose_proxy(&self.config, &name)?;
         let anonymous_merges = self.repo.find_remote(&name).is_err() && !merges_of.is_empty();
@@ -734,12 +771,12 @@ impl<'a> Engine<'a> {
     fn check_heads(&self, name: &str, profile: Option<&GitAuthentication>) -> Result<Vec<RemoteRef>> {
         let saved = self.repo.find_remote(name).is_ok();
         let url = if saved {
-            remote_addresses(&self.config, name, false).into_iter().next().ok_or_else(|| is_missing_remote(name))?
+            fetch_address(&self.config, name).refused()?.ok_or_else(|| is_missing_remote(name))?
         } else if is_anonymous_remote(name) {
             if name == "." {
                 self.repo.commondir().to_string_lossy().into_owned()
             } else {
-                instead_of(&self.config, name)
+                instead_of(&self.config, name).refused()?
             }
         } else {
             return Err(is_missing_remote(name));
@@ -789,9 +826,12 @@ impl<'a> Engine<'a> {
 
     /// Git refuses to fetch into a branch any worktree of the repository uses: checked out, in a rebase or a bisect.
     fn guard_current_branch(&self, plan: &Plan) -> Result<()> {
+        // (read once, and only for a fetch that updates branches: a mirror can have thousands)
+        let mut used = None;
         for update in &plan.updates {
             let Some(branch) = update.local.strip_prefix("refs/heads/") else { continue };
-            let mut uses = branch_uses(&self.repo, branch, true, UsesOf::Branch);
+            let used = used.get_or_insert_with(|| used_branches(&self.repo, true, UsesOf::Branch));
+            let Some(mut uses) = used.remove(branch.as_bytes()) else { continue };
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
                 uses.retain(|found| found.kind == UseKind::CheckedOut);
@@ -844,14 +884,19 @@ impl<'a> Engine<'a> {
         options.follow_redirects(link.redirects());
         options.download_tags(tags);
         options.custom_headers(&link.headers()).map_err(|error| link.map_error(error))?;
-        remote.download(specs, Some(&mut options)).map_err(|error| link.map_error(error))
+        remote.download(specs, Some(&mut options)).map_err(|error| {
+            crate::other_repository::transfer_between_formats(&error, self.cancel)
+                .unwrap_or_else(|| link.map_error(error))
+        })
     }
 
     /// The `branch.<name>.merge` values of the current branch when it follows `remote` (`branch.<name>.remote`).
-    fn merges_of(&self, remote: &str) -> Result<Vec<String>> {
+    fn merges_of(&self, remote: &str) -> Result<Vec<Setting>> {
         let Some(branch) = current_branch(&self.repo) else { return Ok(Vec::new()) };
-        match self.config.get_string(&format!("branch.{branch}.remote")) {
-            Ok(remote_of) if remote_of == remote => merge_values(&self.config, &branch),
+        match remote_of(&self.config, &branch).refused()? {
+            Some(followed) if followed.value.as_deref() == Some(remote.as_bytes()) => {
+                merge_values(&self.config, &branch).refused()
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -867,6 +912,47 @@ impl<'a> Engine<'a> {
 
     // ---- push ---------------------------------------------------------------------------------------------------
 
+    /// A submodule for which a commit records another state, among the commits of `pushed` that no branch of the remote is
+    /// known to have (`find_unpushed_submodules`). Git then looks into the submodule; the engine stops there.
+    fn submodule_changed_by(&self, remote_name: &str, pushed: &[Oid]) -> Result<Option<String>> {
+        let failed = |error: git2::Error| git_error(format!("fatal: {}", error.message()), 128);
+        let mut walk = self.repo.revwalk().map_err(failed)?;
+        for id in pushed.iter().filter(|id| !id.is_zero()) {
+            // (a tag of a tree or a file brings no commit)
+            let object = self.repo.find_object(*id, None).map_err(failed)?;
+            if let Ok(commit) = object.peel_to_commit() {
+                walk.push(commit.id()).map_err(failed)?;
+            }
+        }
+        walk.hide_glob(&format!("refs/remotes/{remote_name}/*")).map_err(failed)?;
+        for id in walk {
+            self.cancel.check()?;
+            let commit = self.repo.find_commit(id.map_err(failed)?).map_err(failed)?;
+            let tree = commit.tree().map_err(failed)?;
+            let parents = commit
+                .parents()
+                .map(|parent| parent.tree())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(failed)?;
+            let mut options = git2::DiffOptions::new();
+            options.ignore_submodules(false);
+            let diff = self.repo.diff_tree_to_tree(parents.first(), Some(&tree), Some(&mut options)).map_err(failed)?;
+            for delta in diff.deltas().filter(|delta| delta.new_file().mode() == git2::FileMode::Commit) {
+                let file = delta.new_file();
+                let Some(bytes) = file.path_bytes() else { continue };
+                // a merge that takes the state of one of its parents changes nothing
+                let path = crate::paths::from_bytes(bytes);
+                let same = |parent: &git2::Tree<'_>| {
+                    path.as_deref().is_some_and(|path| parent.get_path(path).is_ok_and(|entry| entry.id() == file.id()))
+                };
+                if !parents.iter().skip(1).any(same) {
+                    return Ok(Some(String::from_utf8_lossy(bytes).into_owned()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Pushes `refspec` (`[+]src:dst`, one branch) to `remote_name`. `lease` is the value the remote's reference must
     /// still have. Returns when the remote has answered.
     fn push(
@@ -879,7 +965,7 @@ impl<'a> Engine<'a> {
     ) -> Result<()> {
         let remote = self.repo.find_remote(remote_name).map_err(|_| is_missing_remote(remote_name))?;
         // Git pushes to every address of a remote; the engine pushes to one, so several are refused.
-        let mut addresses = remote_addresses(&self.config, remote_name, true);
+        let mut addresses = push_addresses(&self.config, remote_name).refused()?;
         if addresses.len() > 1 {
             return Err(crate::network_error::refused(
                 format!("remote.{remote_name}.pushurl"),
@@ -892,21 +978,27 @@ impl<'a> Engine<'a> {
         }
         let url = addresses.pop().ok_or_else(|| is_missing_remote(remote_name))?;
         let fetch_specs: Vec<Spec> =
-            remote.fetch_refspecs().iter().flat_map(|all| all.iter().flatten().filter_map(Spec::parse)).collect();
+            fetch_refspecs(&remote, remote_name)?.iter().filter_map(|text| Spec::parse(text)).collect();
         drop(remote);
         let spec = Spec::parse(refspec).ok_or_else(|| invalid_argument("The refspec is not valid."))?;
         let url = self.relative_to_worktree(url);
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, true, false)?;
+        let with_submodules = crate::network_policy::submodule_recurse_counts(&self.config)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.choose_proxy(&self.config, remote_name)?;
+        let mut local_target = None;
         if let Some(path) = local_path(&url) {
             let absolute = if path.is_absolute() {
                 path
             } else {
                 full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path))
             };
-            check_local_push_target(&absolute)?;
+            let target = check_local_push_target(self.git, &absolute)?;
+            if let Some(instead) = &target.instead {
+                link.connect_url = instead.clone();
+            }
+            local_target = Some(target);
         }
         let mut hooks = HookSet::locate(self.git, &self.repo, "push")?;
         hooks.ensure_runnable("push", &["pre-push"])?;
@@ -958,6 +1050,24 @@ impl<'a> Engine<'a> {
                     if !force && !old.is_zero() && old != new && !self.is_fast_forward(old, new) {
                         *rejection.borrow_mut() = Some(push_rejected(&display, &src, &name, "non-fast-forward"));
                         return Err(git2::Error::from_str("non-fast-forward"));
+                    }
+                }
+                for update in updates.iter().filter(|update| update.src() != update.dst()) {
+                    let name = update.dst_refname().unwrap_or("");
+                    if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name)) {
+                        *rejection.borrow_mut() = Some(remote_rejected(&display, &src, name, why));
+                        return Err(git2::Error::from_str("denied by the remote's worktrees"));
+                    }
+                }
+                if with_submodules {
+                    let pushed: Vec<Oid> = updates.iter().map(|update| update.dst()).collect();
+                    let error = match self.submodule_changed_by(remote_name, &pushed) {
+                        Ok(changed) => changed.map(with_a_submodule),
+                        Err(error) => Some(error),
+                    };
+                    if error.is_some() {
+                        *rejection.borrow_mut() = error;
+                        return Err(git2::Error::from_str("the submodules would have to be pushed"));
                     }
                 }
                 // Git's pre-push hook: arguments the remote's name and address; a line per reference on its input.
@@ -1017,6 +1127,11 @@ impl<'a> Engine<'a> {
             if let Err(error) = sent {
                 if let Some(reason) = rejection.borrow_mut().take() {
                     return Err(reason);
+                }
+                if !link.is_pack_sent()
+                    && let Some(refusal) = crate::other_repository::push_between_formats(&error, self.cancel)
+                {
+                    return Err(refusal);
                 }
                 let failure = link.map_error(error);
                 if link.is_pack_sent() {
@@ -1096,6 +1211,25 @@ fn remote_heads(remote: &git2::Remote<'_>) -> Result<Vec<RemoteRef>> {
             valid_text: std::str::from_utf8(head.name_bytes()).is_ok(),
         })
         .collect())
+}
+
+/// Git's words for a branch the repository on the other side does not take.
+fn remote_rejected(url: &str, src: &str, dst: &str, why: &str) -> anyhow::Error {
+    let short = |name: &str| name.strip_prefix("refs/heads/").unwrap_or(name).to_string();
+    let what = if src.is_empty() { short(dst) } else { format!("{} -> {}", short(src), short(dst)) };
+    git_error(format!("To {url}\n ! [remote rejected] {what} ({why})\nerror: failed to push some refs to '{url}'"), 1)
+}
+
+/// The refusal of a push for which Git would push the submodule at `path` first.
+fn with_a_submodule(path: String) -> anyhow::Error {
+    crate::network_error::refused(
+        "submodule.recurse",
+        format!(
+            "This repository sets submodule.recurse, so Git pushes the submodules first, and the commits to push change \
+             the submodule '{path}'. Simple Git Desktop does not do that yet. Push the submodule yourself, and then this \
+             repository with push.recurseSubmodules set to no (after submodule.recurse, as the later one counts)."
+        ),
+    )
 }
 
 fn push_rejected(url: &str, source: &str, destination: &str, why: &str) -> anyhow::Error {
@@ -1191,7 +1325,7 @@ impl Git {
                 1,
             ));
         }
-        if let Some((remote, merge)) = upstream_of(&engine.config, branch) {
+        if let Some((remote, merge)) = upstream_of(&engine.config, branch).refused()? {
             let profile = authentication_for(profiles, Some(&remote));
             return engine.push(&remote, &format!("{reference}:{merge}"), None, None, profile);
         }
@@ -1248,14 +1382,14 @@ impl Git {
             return Err(changed_head());
         }
         let upstream_changed = || git_error("The upstream changed. Review the current target before rewriting it.", 1);
-        let Some((remote, merge)) = upstream_of(&engine.config, &rewrite.branch) else {
+        let Some((remote, merge)) = upstream_of(&engine.config, &rewrite.branch).refused()? else {
             return Err(upstream_changed());
         };
         if remote != rewrite.remote || merge != rewrite.remote_ref {
             return Err(upstream_changed());
         }
         engine.repo.find_remote(&remote).map_err(|_| upstream_changed())?;
-        let mut addresses = remote_addresses(&engine.config, &remote, true);
+        let mut addresses = push_addresses(&engine.config, &remote).refused()?;
         if addresses.len() != 1 {
             return Err(git_error("Remote rewrite requires a single push URL.", 1));
         }
@@ -1286,6 +1420,16 @@ impl Git {
     ) -> Result<(RepositoryLocation, Vec<String>)> {
         cancel.check()?;
         self.config_context().activate().map_err(|reason| unsupported_error("clone", reason.reason().to_string()))?;
+        // a source of the other object format is refused before anything is made, where it is a folder
+        // (so is an address rule that cannot be read)
+        if let Ok(global) = Config::open_default() {
+            let source = instead_of(&global, &clone_address(remote, parent)).refused()?;
+            if let Some(refusal) =
+                local_path(&source).and_then(|source| crate::other_repository::refused_source(&source))
+            {
+                return Err(refusal);
+            }
+        }
         let existed = path.try_exists()?;
         let root = if existed { path } else { parent };
         // the staging folder is made by the resolved folder (see `open_repository`)
@@ -1468,10 +1612,13 @@ impl Git {
                 Some(name) => seen.branches.iter().find(|(branch, _)| branch == name).cloned(),
                 // a server that does not say where HEAD points: the branch at the same commit, `init.defaultBranch` first
                 None => {
-                    let preferred = engine.config.get_string("init.defaultBranch").unwrap_or_else(|_| "master".into());
+                    let preferred = config_value::bytes(&engine.config, "init.defaultBranch").refused()?;
+                    let preferred = preferred.unwrap_or_else(|| b"master".to_vec());
                     let mut same: Vec<&(String, Oid)> =
                         seen.branches.iter().filter(|(_, oid)| *oid == head.oid).collect();
-                    same.sort_by(|a, b| (a.0 != preferred).cmp(&(b.0 != preferred)).then_with(|| a.0.cmp(&b.0)));
+                    same.sort_by(|a, b| {
+                        (a.0.as_bytes() != preferred).cmp(&(b.0.as_bytes() != preferred)).then_with(|| a.0.cmp(&b.0))
+                    });
                     same.first().map(|entry| (*entry).clone())
                 }
             };
@@ -1601,9 +1748,10 @@ impl Git {
         let global = Config::open_default().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         let address = clone_address(remote, parent);
         // `url.<base>.insteadOf` decides where the engine connects; the repository keeps the address as typed.
-        let connect = instead_of(&global, &address);
+        let connect = instead_of(&global, &address).refused()?;
         crate::network_policy::check_protocol_allowed_as(self, &global, &connect, from_user)?;
         crate::network_policy::check_transfer_settings(&global, false, true)?;
+        network_refs::check_committer(self, &global)?;
         let mut link = Link::new(self, &global, &connect, profile, cancel)?;
         link.choose_proxy(&global, "origin")?;
         let report = |progress_value: Progress| {
@@ -1712,7 +1860,7 @@ impl Git {
         // libgit2 loads the remote below, and ends the process on an address rule without a value
         crate::network_policy::check_values_present(&config)?;
         repo.find_remote(remote).map_err(|_| git_error(format!("error: No such remote '{remote}'"), 2))?;
-        Ok(remote_addresses(&config, remote, false).into_iter().next().unwrap_or_default())
+        Ok(fetch_address(&config, remote).refused()?.unwrap_or_default())
     }
 
     /// The web page of a branch's remote (see `get_remote_page`).
@@ -1725,7 +1873,8 @@ impl Git {
         let config = repo.config().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         let mut remote: Option<String> = None;
         if let Some(branch) = branch {
-            remote = config.get_string(&format!("branch.{branch}.remote")).ok().map(|name| name.trim().to_string());
+            let followed = remote_of(&config, branch.as_bytes()).refused()?;
+            remote = followed.map(|name| name.text().map(|name| name.trim().to_string())).transpose().refused()?;
         }
         if remote.as_deref().is_none_or(|name| name.is_empty() || name == ".") {
             let remotes = self.native_list_remotes(location)?;

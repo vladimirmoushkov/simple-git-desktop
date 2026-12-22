@@ -15,6 +15,7 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::config_value::{self, Choose as _, Unusable};
 use crate::model::RepositoryLocation;
 use crate::native_write::config::{ConfigScope, set_config};
 use crate::other_repository::{self, NotOpened};
@@ -233,14 +234,7 @@ impl Git {
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
         let selected = Self::select(links, &all, std::slice::from_ref(&path))?;
-        Self::refuse_what_is_not_text(
-            "check out the latest commit",
-            &repo,
-            &selected,
-            &modules,
-            &config,
-            (false, false),
-        )?;
+        Self::refuse_unusable("check out the latest commit", &repo, &selected, &modules, &config, (false, false))?;
         for link in selected {
             let Some(entry) = modules.by_path(&link.raw_path) else { continue };
             if !Self::is_active(&config, &entry.name) {
@@ -271,7 +265,8 @@ impl Git {
             self.fetch_into_submodule(&folder, call.progress, call.cancel)?;
             let nested_repo = self.open_for_submodules(&nested)?;
             let nested_config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
-            let remote = Self::default_remote_of(&nested_repo, &nested_config);
+            let remote = Self::default_remote_of(&nested_repo, &nested_config)
+                .map_err(|unusable| unsupported("read the remote of a submodule", unusable.to_string()))?;
             let branch = match config.get_string(&format!("submodule.{}.branch", entry.name)).ok().or_else(|| entry.branch.clone()) {
                 None => "HEAD".to_string(),
                 Some(name) if name == "." => repo
@@ -371,22 +366,21 @@ impl Git {
     }
 
     /// The engine makes folders and settings from text. A submodule whose path, name or address is not UTF-8 would get
-    /// others than Git gives it, so it is refused by name when this call would touch it; one that is not in use is left
-    /// alone, as Git leaves it, and is in nobody's way. `init`: the call takes the ones in use that are not yet.
-    /// `sync`: the update setting does not matter.
-    fn refuse_what_is_not_text<'a>(
-        operation: &str,
+    /// others than Git gives it, and a setting that cannot be read must not count as one that is not set (it would be
+    /// replaced by the one of `.gitmodules`, and an update that runs a command would be a plain checkout). So it is
+    /// refused by name when this call would touch it; one that is not in use is left alone, as Git leaves it, and is in
+    /// nobody's way. `init`: the call takes the ones in use that are not yet. `sync`: the update setting does not matter.
+    /// The error is the reason, for the caller to say what has been changed.
+    fn unusable_for<'a>(
         repo: &Repository,
         links: impl IntoIterator<Item = &'a Link>,
         modules: &Modules,
         config: &Config,
         (init, sync): (bool, bool),
-    ) -> Result<()> {
-        let refused = |link: &Link, what: &str| {
-            let reason = format!("the {what} of the submodule '{}' is not UTF-8 text", link.path);
-            Err(unsupported(operation, reason))
-        };
-        let odd = |key: &str| config.get_bytes(key).is_ok_and(|value| std::str::from_utf8(value).is_err());
+    ) -> std::result::Result<(), String> {
+        let refused =
+            |link: &Link, what: &str| Err(format!("the {what} of the submodule '{}' is not UTF-8 text", link.path));
+        let said = |unusable: Unusable| unusable.to_string();
         for link in links {
             let odd_path = std::str::from_utf8(&link.raw_path).is_err();
             let Some(entry) = modules.by_path(&link.raw_path) else {
@@ -400,19 +394,25 @@ impl Git {
                 return refused(link, "name");
             }
             let key = |suffix: &str| format!("submodule.{}.{suffix}", entry.name);
-            // (read as "not set", the setting would be replaced by the one of `.gitmodules`, and an update that runs a
-            // command would be a plain checkout)
-            if odd(&key("active")) {
-                return refused(link, "active setting");
-            }
-            if !init && !Self::is_active(config, &entry.name) && !odd(&key("url")) {
+            let active = config_value::flag(config, &key("active")).map_err(said)?;
+            let address = config_value::setting(config, &key("url")).map_err(said)?;
+            if !init && !active.unwrap_or(address.is_some()) {
                 continue;
             }
-            if !sync && odd(&key("update")) {
-                return refused(link, "update setting");
-            }
-            if !sync && matches!(Self::strategy_of(config, entry), Ok(Some(Strategy::None))) {
-                continue;
+            if !sync {
+                config_value::text(config, &key("update")).map_err(said)?;
+                if matches!(Self::strategy_of(config, entry), Ok(Some(Strategy::None))) {
+                    // it is not updated, but `init` still registers it: with the address of `.gitmodules` when it has none
+                    if init && address.is_none() {
+                        if let Some(what) = entry.not_text {
+                            return refused(link, what);
+                        }
+                        if entry.url.as_deref().is_some_and(is_relative_url) {
+                            Self::default_address(repo, config).map_err(said)?;
+                        }
+                    }
+                    continue;
+                }
             }
             if odd_path {
                 return refused(link, "path");
@@ -420,28 +420,34 @@ impl Git {
             if let Some(what) = entry.not_text {
                 return refused(link, what);
             }
-            if odd(&key("url")) {
-                return refused(link, "address");
-            }
-            if odd(&key("branch")) {
-                return refused(link, "branch");
-            }
+            address.map(|address| address.text().map(drop)).transpose().map_err(said)?;
+            config_value::text(config, &key("branch")).map_err(said)?;
             if entry.url.as_deref().is_some_and(is_relative_url) {
-                Self::default_address(repo, config, operation)?;
+                Self::default_address(repo, config).map_err(said)?;
             }
         }
         Ok(())
     }
 
-    /// The address of the default remote and its key; one that is not UTF-8 is refused, since what is resolved against
-    /// it would be another address.
-    fn default_address(repo: &Repository, config: &Config, operation: &str) -> Result<(String, Option<String>)> {
-        let key = format!("remote.{}.url", Self::default_remote_of(repo, config));
-        match config.get_bytes(&key).map(std::str::from_utf8) {
-            Ok(Ok(value)) => Ok((key, Some(value.to_string()))),
-            Ok(Err(_)) => Err(unsupported(operation, format!("the address in {key} is not UTF-8 text"))),
-            Err(_) => Ok((key, None)),
-        }
+    /// `unusable_for`, asked before the call has changed anything.
+    fn refuse_unusable<'a>(
+        operation: &str,
+        repo: &Repository,
+        links: impl IntoIterator<Item = &'a Link>,
+        modules: &Modules,
+        config: &Config,
+        uses: (bool, bool),
+    ) -> Result<()> {
+        Self::unusable_for(repo, links, modules, config, uses)
+            .map_err(|why| unsupported(operation, format!("{why}; nothing was changed")))
+    }
+
+    /// The key of the default remote's address, and the address: what cannot be read is not "none", since what is
+    /// resolved against it would be another address.
+    fn default_address(repo: &Repository, config: &Config) -> config_value::Read<(String, Option<String>)> {
+        let key = format!("remote.{}.url", Self::default_remote_of(repo, config)?);
+        let address = config_value::text(config, &key)?;
+        Ok((key, address))
     }
 
     fn modules_of(location: &RepositoryLocation) -> Result<Modules> {
@@ -465,19 +471,22 @@ impl Git {
     pub(crate) fn is_active(config: &Config, name: &str) -> bool {
         match config.get_bool(&format!("submodule.{name}.active")) {
             Ok(value) => value,
-            Err(_) => config.get_string(&format!("submodule.{name}.url")).is_ok(),
+            // (an address that is not text is an address)
+            Err(_) => config.get_entry(&format!("submodule.{name}.url")).is_ok(),
         }
     }
 
     /// `branch.<HEAD>.remote` of the repository, else `origin` (Git's `get_default_remote`).
-    fn default_remote_of(repo: &Repository, config: &Config) -> String {
-        repo.find_reference("HEAD")
-            .ok()
-            .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
-            .and_then(|target| target.strip_prefix("refs/heads/").map(str::to_string))
-            .and_then(|branch| config.get_string(&format!("branch.{branch}.remote")).ok())
-            .filter(|remote| !remote.is_empty())
-            .unwrap_or_else(|| "origin".to_string())
+    fn default_remote_of(repo: &Repository, config: &Config) -> config_value::Read<String> {
+        let Ok(head) = repo.find_reference("HEAD") else { return Ok("origin".to_string()) };
+        let Some(branch) = head.symbolic_target_bytes().and_then(|target| target.strip_prefix(b"refs/heads/")) else {
+            return Ok("origin".to_string());
+        };
+        let Ok(branch) = std::str::from_utf8(branch) else {
+            return Err(Unusable { setting: "HEAD".to_string(), why: config_value::Why::NotText });
+        };
+        let remote = config_value::text(config, &format!("branch.{branch}.remote"))?;
+        Ok(remote.filter(|remote| !remote.is_empty()).unwrap_or_else(|| "origin".to_string()))
     }
 
     /// Git's `resolve_relative_url(rel, up_path)`: against the address of the default remote, or, without one, against
@@ -490,7 +499,8 @@ impl Git {
         up: Option<&str>,
         notes: &mut Vec<String>,
     ) -> Result<String> {
-        let (key, address) = Self::default_address(repo, config, "update submodules")?;
+        let (key, address) = Self::default_address(repo, config)
+            .map_err(|unusable| unsupported("update submodules", unusable.to_string()))?;
         let base = match address {
             Some(value) => value,
             None => {
@@ -578,7 +588,7 @@ impl Git {
                 })
                 .collect()
         });
-        Self::refuse_what_is_not_text(
+        Self::refuse_unusable(
             "update submodules",
             &repo,
             of_target.as_ref().unwrap_or(&selected),
@@ -664,7 +674,8 @@ impl Git {
             // (again: a repository that was cloned or moved by this call shows its submodules only now)
             let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
             let uses = (call.init, false);
-            Self::refuse_what_is_not_text("update submodules", &repo, &selected, &modules, &config, uses)?;
+            Self::unusable_for(&repo, &selected, &modules, &config, uses)
+                .map_err(|why| unsupported("update submodules", why))?;
         }
         // 1. register (`update --init`): every selected path, in order, before any clone
         if call.init {
@@ -804,10 +815,18 @@ impl Git {
         let key = |suffix: &str| format!("submodule.{}.{suffix}", entry.name);
         let write =
             |name: &str, value: &str| set_config(self, Some(location), ConfigScope::Local, &key(name), Some(value));
+        // one that is there stays as it is, whatever it says: only what is not set is taken from `.gitmodules`
+        let is_set = |name: &str| {
+            config_value::setting(&config, &key(name))
+                .map(|found| found.is_some())
+                .map_err(|unusable| unsupported("update submodules", unusable.to_string()))
+        };
+        // (both are asked before the first write)
+        let (has_url, has_update) = (is_set("url")?, is_set("update")?);
         if !Self::is_active(&config, &entry.name) {
             write("active", "true")?;
         }
-        if config.get_string(&key("url")).is_err() {
+        if !has_url {
             let Some(declared) = &entry.url else { return Err(missing(modules)) };
             let url = if is_relative_url(declared) {
                 Self::resolve_relative(location, repo, &config, declared, None, &mut Vec::new())?
@@ -816,9 +835,7 @@ impl Git {
             };
             write("url", &url)?;
         }
-        if config.get_string(&key("update")).is_err()
-            && let Some(update) = &entry.update
-        {
+        if !has_update && let Some(update) = &entry.update {
             write("update", update)?;
         }
         Ok(())
@@ -835,7 +852,7 @@ impl Git {
         let (links, all) = Self::index_links(&repo)?;
         let worktree = location.worktree_path.clone().unwrap_or_default();
         let selected = Self::select(links, &all, paths)?;
-        Self::refuse_what_is_not_text("sync submodules", &repo, &selected, &modules, &config, (false, true))?;
+        Self::refuse_unusable("sync submodules", &repo, &selected, &modules, &config, (false, true))?;
         for link in selected {
             let folder = worktree.join(&link.path);
             let synced = modules
@@ -845,7 +862,12 @@ impl Git {
                 continue;
             }
             match self.open_submodule(&folder) {
-                Ok(nested) => self.refuse_unread_before_sync(&nested, &[])?,
+                Ok(nested) => {
+                    let nested_repo = self.open_for_submodules(&nested)?;
+                    let config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+                    Self::default_remote_of(&nested_repo, &config).unsupported("sync submodules")?;
+                    self.refuse_unread_before_sync(&nested, &[])?
+                }
                 Err(error) if crate::process::unsupported(&error).is_some() => return Err(error),
                 // any other fault is the sync's own to report, when it gets there
                 Err(_) => {}
@@ -890,7 +912,8 @@ impl Git {
             let nested = self.open_submodule(&folder)?;
             let nested_repo = self.open_for_submodules(&nested)?;
             let nested_config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
-            let remote = Self::default_remote_of(&nested_repo, &nested_config);
+            let remote = Self::default_remote_of(&nested_repo, &nested_config)
+                .map_err(|unusable| unsupported("read the remote of a submodule", unusable.to_string()))?;
             set_config(self, Some(&nested), ConfigScope::Local, &format!("remote.{remote}.url"), Some(&origin))?;
             drop(nested_repo);
             self.sync_in(&nested, &[])?;

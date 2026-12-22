@@ -54,6 +54,21 @@ pub(crate) fn real_text(path: &Path) -> String {
     text.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
+/// [`real_text`] for what goes into a file (`gitdir`, a worktree's `.git`): a resolved folder that is not UTF-8 is
+/// refused. `real_text` spells it with replacement characters, which in a file names another folder, and a `git worktree
+/// prune` then drops the registration with its index. Every reader of those files here takes them as UTF-8, so the
+/// bytes are not written either. Asked before the first change.
+fn written_path(path: &Path, operation: &str) -> Result<String> {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| resolve_existing_prefix(path));
+    if resolved.to_str().is_none() {
+        return Err(unsupported_error(
+            operation,
+            format!("the folder {resolved:?} has a name that is not UTF-8 text; nothing was changed"),
+        ));
+    }
+    Ok(real_text(path))
+}
+
 /// A path that does not exist (any more) as the system would spell it: its nearest existing parent resolved (long
 /// names, links), the rest as written.
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
@@ -229,6 +244,7 @@ pub(crate) fn relocate(
     if found.main {
         return Err(git_error(format!("fatal: '{arg}' is a main working tree"), 128));
     }
+    written_path(destination, MOVE)?;
     let mut target = destination.to_string_lossy().into_owned();
     if destination.is_dir() {
         let name = arg.trim_end_matches(['/', '\\']);
@@ -279,11 +295,12 @@ pub(crate) fn relocate(
             ));
         }
     }
+    let moved_to = written_path(Path::new(&target), MOVE)?;
     std::fs::rename(&source, &target)
         .map_err(|e| git_error(format!("fatal: failed to move '{arg}' to '{target}': {}", clean_os(&e)), 128))?;
     let gitdir = found.admin.join("gitdir");
     let before = std::fs::read(&gitdir).ok();
-    let written = std::fs::write(&gitdir, format!("{}/.git\n", real_text(Path::new(&target))));
+    let written = std::fs::write(&gitdir, format!("{moved_to}/.git\n"));
     if let Err(error) = written {
         // put everything back: a half-moved worktree would be found by neither name
         let _ = std::fs::rename(&target, &source);
@@ -612,6 +629,8 @@ pub(crate) fn add(
 ) -> Result<()> {
     cancel.check()?;
     let ctx = context(git, location, ADD)?;
+    written_path(path, ADD)?;
+    written_path(&ctx.common, ADD)?;
     let hooks = refuse_unreproduced(git, &ctx, HookSet::locate(git, &ctx.repo, ADD)?)?;
     let mut hooks = hooks;
     let path_text = path.to_string_lossy().into_owned();
@@ -930,8 +949,8 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         std::fs::create_dir(path).map_err(|e| io_fatal(&e))?;
         journal.made = Some(path.to_path_buf());
     }
-    let work_text = real_text(path);
-    let admin_text = real_text(&admin);
+    let work_text = written_path(path, ADD)?;
+    let admin_text = written_path(&admin, ADD)?;
     write(&path.join(".git"), &format!("gitdir: {admin_text}\n"))?;
     write(&admin.join("gitdir"), &format!("{work_text}/.git\n"))?;
     write(&admin.join("commondir"), "../..\n")?;

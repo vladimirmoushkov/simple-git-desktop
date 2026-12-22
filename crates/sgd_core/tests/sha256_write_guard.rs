@@ -379,7 +379,7 @@ fn writes() -> Vec<Row> {
             let address = slashed(&on.fixture.sandbox.path(&["library"]));
             git.add_submodule(&on.repo, &address, "second", None, None, &Cancel::new())
         }),
-        after(Scene::with_submodule, "remove_submodule", |git, on| git.remove_submodule(&on.repo, "library")),
+        after(Scene::with_submodule, "remove_submodule", |git, on| done(git.remove_submodule(&on.repo, "library", 0))),
         row("apply_speed_up", |git, on| done(git.apply_speed_up(&on.repo, &Cancel::new()))),
         row("remove_speed_up", |git, on| git.remove_speed_up(&on.repo, &Cancel::new())),
         row("turn_off_git_speed_ups", |git, on| git.turn_off_git_speed_ups(&on.repo, &Cancel::new())),
@@ -387,7 +387,7 @@ fn writes() -> Vec<Row> {
 }
 
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
-const NOT_IN_THE_ENGINE: &[&str] = &["remove_submodule", "apply_speed_up", "remove_speed_up"];
+const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];
 
 /// These say that before they come to the write lock.
 const REFUSED_FOR_EVERY_REPOSITORY: &[&str] = &["apply_speed_up", "remove_speed_up"];
@@ -428,6 +428,10 @@ fn reads() -> Vec<Row> {
         row("line_staging_blocker", |git, on| done(git.line_staging_blocker(&on.repo, "src/code.txt"))),
         row("paths_ignored", |git, on| {
             let _ = git.paths_ignored(&on.repo, &["new file ü.txt"]);
+            Ok(())
+        }),
+        row("write_blocked", |git, on| {
+            let _ = git.write_blocked(&on.repo, sgd_core::WriteKind::Stage);
             Ok(())
         }),
         row("list_remotes", |git, on| done(git.list_remotes(&on.repo))),
@@ -500,7 +504,7 @@ fn reads() -> Vec<Row> {
 
 /// The reads of submodules, in a repository that has one.
 fn submodule_reads() -> Vec<Row> {
-    let calls: [(&'static str, Call); 10] = [
+    let calls: [(&'static str, Call); 11] = [
         ("list_submodules", |git, on| {
             let _ = git.list_submodules(&on.repo);
             Ok(())
@@ -510,6 +514,7 @@ fn submodule_reads() -> Vec<Row> {
             Ok(())
         }),
         ("read_submodule_declarations", |git, on| done(git.read_submodule_declarations(&on.repo, &Cancel::new()))),
+        ("count_lost_with_submodule", |git, on| done(git.count_lost_with_submodule(&on.repo, "library"))),
         ("count_changes_inside", |git, on| done(git.count_changes_inside(&submodule(on), 10, &Cancel::new()))),
         ("has_changes_inside", |git, on| done(git.has_changes_inside(&submodule(on), &Cancel::new()))),
         ("compare_submodule_commits", |git, on| {
@@ -713,6 +718,7 @@ fn no_read_changes_a_repository() {
         "open",
         "get_remote",
         "count_changes_inside",
+        "count_lost_with_submodule",
         "has_changes_inside",
         "compare_submodule_commits",
         "count_submodule_distance",
@@ -755,4 +761,16 @@ fn a_sha256_repository_is_not_added_as_a_submodule() {
     assert_eq!(config, std::fs::read(scene.repo.common_directory.join("config")).unwrap());
     assert!(!scene.fixture.repo.join("library").exists() && !scene.fixture.repo.join(".gitmodules").exists());
     assert!(!scene.repo.common_directory.join("modules").join("library").exists());
+}
+
+/// What the app disables is what the guard refuses, by the same list.
+#[test]
+fn a_blocked_write_is_one_the_guard_refuses() {
+    for (kind, blocked) in [(Kind::FilesSha1, None), (Kind::FilesSha256, Some(sgd_core::READ_ONLY))] {
+        let scene = Scene::new(kind, "blocked");
+        let git = common::native([]);
+        let stage = || git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]);
+        assert_eq!(stage().is_err(), blocked.is_some());
+        assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::Stage), blocked);
+    }
 }

@@ -914,7 +914,7 @@ static int refdb_reftable_write_table(struct reftable_writer *writer, void *cb_d
 	struct reftable_ref_record ref_record = { 0 };
 	const char *new_target = NULL;
 	const git_oid *new_id = NULL;
-	int error, write_reflog;
+	int error, write_reflog, write_head_reflog;
 	uint64_t update_index;
 	size_t logs_nr = 0, i;
 	git_refdb *refdb;
@@ -1012,8 +1012,13 @@ static int refdb_reftable_write_table(struct reftable_writer *writer, void *cb_d
 		goto out;
 	}
 
-	if (write_reflog) {
-		int write_head_reflog = 0;
+	/* Simple Git Desktop: HEAD's line does not depend on the branch's (README.md, patch 19) */
+	if ((error = git_refdb_should_write_head_reflog(&write_head_reflog, refdb, data->ref)) < 0) {
+		data->error = error;
+		goto out;
+	}
+
+	if (write_reflog || write_head_reflog) {
 		git_oid old_id, new_id;
 
 		git_oid_clear(&old_id, data->backend->repo->oid_type);
@@ -1041,12 +1046,6 @@ static int refdb_reftable_write_table(struct reftable_writer *writer, void *cb_d
 				write_reflog = 0;
 		} else {
 			git_oid_cpy(&new_id, git_reference_target(data->ref));
-		}
-
-		if (write_reflog &&
-		    (error = git_refdb_should_write_head_reflog(&write_head_reflog, refdb, data->ref)) < 0) {
-			data->error = error;
-			goto out;
 		}
 
 		if (write_reflog &&

@@ -1750,12 +1750,14 @@ static int refdb_fs_backend__write_tail(
 		    (error = git_refdb_should_write_reflog(&should_write, refdb, ref)) < 0)
 			goto on_error;
 
-		if (should_write) {
-			if ((error = reflog_append(backend, ref, NULL, NULL, who, message)) < 0)
-				goto on_error;
-			if ((error = maybe_append_head(backend, ref, who, message)) < 0)
-				goto on_error;
-		}
+		if (should_write &&
+		    (error = reflog_append(backend, ref, NULL, NULL, who, message)) < 0)
+			goto on_error;
+
+		/* Simple Git Desktop: also when the branch has no log (README.md, patch 19) */
+		if (update_reflog != GIT_REFDB_REFLOG_NOT_HEAD &&
+		    (error = maybe_append_head(backend, ref, who, message)) < 0)
+			goto on_error;
 	}
 
 	return loose_commit(file, ref);

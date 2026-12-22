@@ -23,6 +23,7 @@ use super::guards;
 use super::head::LogEntry;
 use super::hooks::{HookSet, Strength};
 use super::identity::{self, Ident, Role};
+use super::index_txn::Settings;
 use super::integrate::{
     MERGE_WORDING, land, land_changes, move_branch, refuse_unreproduced_hooks, said_with, staged_paths, worked_tree,
     write_state_file,
@@ -31,6 +32,7 @@ use super::merge_compute::{MergedEntry, compute_with_base};
 use super::merge_state::{self, Labels};
 use super::refs::{HeadState, subject};
 use super::worktree_guard;
+use super::worktree_writer::GITLINK;
 use crate::cherry_pick::read_sequencer_files;
 use crate::model::{CherryPickOptions, CherryPickResult, CherryPickStop, RepositoryLocation};
 use crate::process::{git_error, unsupported_error};
@@ -159,7 +161,7 @@ impl<'a> Run<'a> {
             }
             (_, Some(number)) => commit.parent_id(number as usize - 1).map_err(|e| super::fatal(&e))?,
         };
-        let original = super::rewrite::plain_message(&commit, "the picked commit")?;
+        let original = super::commit::picked_message(&commit, OP)?;
         let head_tree = self.head_tree()?;
         let staged = staged_paths(&self.repo, head_tree)?;
         if !staged.is_empty() {
@@ -259,7 +261,7 @@ impl<'a> Run<'a> {
             );
             return Ok(Step::Stopped { kind: CherryPickStop::Empty, paths: Vec::new(), message: text });
         }
-        let author = commit.author().to_owned();
+        let author = super::commit::picked_author(&commit, OP)?;
         drop(commit);
         // while it is committed the pick shows as in progress, to the hooks too; a hook that refuses leaves it so
         write_state_file(&git_dir, "CHERRY_PICK_HEAD", format!("{picked}\n").as_bytes())?;
@@ -310,13 +312,7 @@ impl<'a> Run<'a> {
             )?;
             let raw = std::fs::read(git_dir.join("COMMIT_EDITMSG"))
                 .map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
-            let Ok(raw) = String::from_utf8(raw) else {
-                return Err(unsupported_error(
-                    OP.to_string(),
-                    "a hook wrote a commit message that is not UTF-8, which cannot be committed here".to_string(),
-                ));
-            };
-            cleaned(&self.repo, &complete_line(&raw), Cleanup::Whitespace)?
+            cleaned(&self.repo, &complete_line(&super::commit::text_as_recorded(&raw)), Cleanup::Whitespace)?
         } else {
             message.to_string()
         };
@@ -432,7 +428,7 @@ impl<'a> Run<'a> {
 }
 
 fn summary_of(commit: &git2::Commit<'_>) -> String {
-    commit.summary().ok().flatten().unwrap_or("").to_string()
+    merge_state::picked_subject(commit)
 }
 
 fn short_id(repo: &Repository, id: Oid) -> String {
@@ -751,9 +747,22 @@ pub fn abort_cherry_pick(
                 "sequencer/head does not name a commit, which is not handled here; nothing was changed".to_string(),
             ));
         };
-        let safe = std::fs::read_to_string(git_dir.join("sequencer").join("abort-safety"))
-            .ok()
-            .and_then(|text| Oid::from_str(text.trim()).ok());
+        // Git stops, with the sequence kept, when the file is there and says nothing it can use
+        let safety = git_dir.join("sequencer").join("abort-safety");
+        let shown = safety.display().to_string().replace('\\', "/");
+        let safe = match std::fs::read(&safety) {
+            Ok(bytes) => {
+                let id = std::str::from_utf8(&bytes).ok().and_then(|text| Oid::from_str(text.trim()).ok());
+                Some(id.ok_or_else(|| git_error(format!("fatal: could not parse {shown}"), 128))?)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(git_error(
+                    format!("fatal: could not read '{shown}': {}", super::path_removal::reason(&error)),
+                    128,
+                ));
+            }
+        };
         if safe != Some(run.head) {
             // Git warns ("You seem to have moved HEAD. Not rewinding, check your HEAD!"), leaves the files and HEAD
             // alone, removes the sequencer folder and succeeds: the pick is over, whatever the person committed stays
@@ -797,10 +806,41 @@ fn blockers(error: &anyhow::Error) -> Vec<(String, String)> {
     lines
 }
 
+/// Whether what is at `path` in the working folder is of the kind `mode` says: a file, executable or not, or a link.
+/// What the folder cannot hold (`core.fileMode` or `core.symlinks` is off) is not asked.
+fn is_of_mode(repo: &Repository, workdir: &Path, path: &str, mode: u32) -> bool {
+    let settings = Settings::read(repo);
+    let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else { return false };
+    if mode == 0o120000 && settings.symlinks {
+        return meta.file_type().is_symlink();
+    }
+    #[cfg(unix)]
+    if meta.is_file() && mode != 0o120000 && settings.filemode {
+        use std::os::unix::fs::PermissionsExt;
+        return (mode & 0o100 != 0) == (meta.permissions().mode() & 0o100 != 0);
+    }
+    meta.is_file()
+}
+
+/// The submodules that `changes` takes away while their folder holds something. Git takes the entry out of the index,
+/// cannot remove the folder, warns, and goes on; the folder with its work stays.
+fn submodules_left(workdir: &Path, changes: &[Change]) -> Vec<String> {
+    let is_left = |change: &&Change| {
+        let folder = workdir.join(&change.path);
+        change.old.is_some_and(|(_, mode)| mode == GITLINK)
+            && change.new.is_none()
+            && std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
+            && std::fs::read_dir(&folder).map_or(true, |mut entries| entries.next().is_some())
+    };
+    changes.iter().filter(is_left).map(|change| change.path.clone()).collect()
+}
+
 /// `git reset --merge <target>`: HEAD's branch moves to `target`, the index is `target`'s, and the files of the paths the
 /// index differed on go back to `target`'s: an unmerged path whatever its working file holds, a staged one only if the
 /// working file is still what the index has (otherwise Git refuses before it writes anything, and so does this).
-/// Unstaged changes stay. The reflog names `target` as Git's `reset --merge <id>` does, and ORIG_HEAD is the old HEAD.
+/// A file that an earlier try, stopped before it saved the index, already brought to `target` is done (Git refuses there).
+/// Unstaged changes stay, and so does what a submodule's folder holds. The reflog names `target` as Git's
+/// `reset --merge <id>` does, and ORIG_HEAD is the old HEAD.
 fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
     let repo = &run.repo;
     let label = target.to_string();
@@ -824,8 +864,14 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
     super::integrate::adopt_working_files(&mut settled, &workdir, &unmerged);
     let settled_tree = settled.write_tree_to(repo).map_err(|e| super::fatal(&e))?;
     let from = repo.find_tree(settled_tree).map_err(|e| super::fatal(&e))?;
-    let all: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &target_tree, OP)?;
+    let mut all: Vec<Change> = checkout_guards::changes_for(repo, Some(&from), &target_tree, OP)?;
     drop(from);
+    // such a submodule is only taken out of the index: a path that is settled and has no file there is just that
+    let left = submodules_left(&workdir, &all);
+    if !left.is_empty() {
+        all.retain(|change| !left.contains(&change.path));
+        super::integrate::adopt_working_files(&mut settled, &workdir, &left);
+    }
     // what Git refuses first: a staged path whose working file is not what the index has (a file that is not there
     // is accepted, as Git's `verify_uptodate` does, so an Abort that stopped halfway can be run again)
     let ordinary: Vec<&str> =
@@ -837,14 +883,13 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
             options.pathspec(path).map_err(|e| super::fatal(&e))?;
         }
         let diff = repo.diff_index_to_workdir(Some(&index), Some(&mut options)).map_err(|e| super::fatal(&e))?;
-        let dirty = diff
+        // (a submodule may be at any commit: Git does not look)
+        let dirty: Vec<String> = diff
             .deltas()
-            .filter(|d| d.status() != git2::Delta::Deleted)
-            .find_map(|d| d.new_file().path().map(|p| p.to_string_lossy().into_owned()));
-        if let Some(path) = dirty {
-            // Git stops at the first path in path order that blocks, whatever the reason: an untracked file in the way
-            // can sort before the changed one (the proof is read-only)
-            let mut first = (path.clone(), format!("error: Entry '{path}' not uptodate. Cannot merge."));
+            .filter(|d| d.status() != git2::Delta::Deleted && d.old_file().mode() != git2::FileMode::Commit)
+            .filter_map(|d| d.new_file().path().map(|p| p.to_string_lossy().into_owned()))
+            .collect();
+        if !dirty.is_empty() {
             let request = worktree_guard::MoveRequest {
                 git: run.git,
                 location: run.location,
@@ -852,24 +897,50 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
                 wording: MERGE_WORDING,
                 changes: &all,
             };
-            if let Err(error) = worktree_guard::prove_move(&request, repo, &settled)
-                && let Some(other) = blockers(&error).into_iter().min()
-                && other.0 < first.0
-            {
-                first = other;
+            // The proof takes a changed file as done when an earlier try recorded that it wrote it and it holds the
+            // target's bytes. It does not look at what kind of file it is, so that is asked here. A proof that ends
+            // before it judged the files says nothing about them.
+            let (judged, mut blocking) = match worktree_guard::prove_move(&request, repo, &settled) {
+                Ok(_) => (true, Vec::new()),
+                Err(error) => {
+                    let blocking = blockers(&error);
+                    (!blocking.is_empty(), blocking)
+                }
+            };
+            let is_done = |path: &String| {
+                judged
+                    && !blocking.iter().any(|(blocked, _)| blocked == path)
+                    && all
+                        .iter()
+                        .find(|change| change.path == *path)
+                        .and_then(|change| change.new)
+                        .is_some_and(|(_, mode)| is_of_mode(repo, &workdir, path, mode))
+            };
+            let changed: Vec<&String> = dirty.iter().filter(|path| !is_done(path)).collect();
+            if !changed.is_empty() {
+                // Git stops at the first path in path order that blocks, whatever the reason: an untracked file in the
+                // way can sort before the changed one (the proof is read-only)
+                let lines = changed
+                    .iter()
+                    .map(|path| (path.to_string(), format!("error: Entry '{path}' not uptodate. Cannot merge.")));
+                let lines: Vec<(String, String)> = lines.collect();
+                blocking.extend(lines);
+                let said = blocking.into_iter().min().map(|(_, said)| said).unwrap_or_default();
+                return Err(git_error(
+                    format!("{said}\nfatal: Could not reset index file to revision '{label}'."),
+                    128,
+                ));
             }
-            return Err(git_error(
-                format!("{}\nfatal: Could not reset index file to revision '{label}'.", first.1),
-                128,
-            ));
         }
     }
+    let mut adopted = unmerged.clone();
+    adopted.extend(left.iter().cloned());
     let landed = land_changes(
         run.git,
         run.location,
         repo,
         &all,
-        &unmerged,
+        &adopted,
         &[],
         None,
         OP,
@@ -893,6 +964,8 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         }
     })?;
     run.notices.extend(landed.notices);
+    run.notices
+        .extend(left.iter().map(|path| format!("{path} was left in place: it is a submodule, and it holds files")));
     if landed.rewritten || !unmerged.is_empty() {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);
     }

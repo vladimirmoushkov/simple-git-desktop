@@ -909,9 +909,9 @@ fn a_folder_that_cannot_be_listed_at_the_end_keeps_its_git_file() {
             } else {
                 vec![folder.clone(), "/remove:d".into(), "*S-1-1-0".into()]
             };
-            let status =
-                std::process::Command::new("icacls").args(args).stdout(std::process::Stdio::null()).status().unwrap();
-            assert!(status.success());
+            let done = std::process::Command::new("icacls").args(&args).output().unwrap();
+            let said = [done.stdout, done.stderr].map(|text| String::from_utf8_lossy(&text).trim().to_string());
+            assert!(done.status.success(), "icacls {args:?}: {}, {said:?}", done.status);
         }
     };
     let on = deny.clone();
@@ -923,6 +923,13 @@ fn a_folder_that_cannot_be_listed_at_the_end_keeps_its_git_file() {
     })));
     let outcome = native_side(&s, "wts/one", 0);
     sgd_core::native_write::set_failpoint(None);
+    // (before the denial is taken back: should that fail, this tells whether the folder was kept at all)
+    println!(
+        "{outcome:?}; the folder is there: {:?}, its .git: {:?}, its registration: {}",
+        std::fs::symlink_metadata(&wt).map(|_| ()),
+        std::fs::symlink_metadata(wt.join(".git")).map(|_| ()),
+        s.native.join(".git/worktrees/one").exists()
+    );
     deny(false);
     let Outcome::Partial(text) = &outcome else { panic!("{outcome:?}") };
     assert!(text.contains("could not be listed"), "{text}");

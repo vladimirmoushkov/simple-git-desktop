@@ -229,7 +229,8 @@ struct NativeWorktree {
 
 /// `git worktree list --porcelain -z` (builtin/worktree.c, worktree.c): the main worktree first, then the linked
 /// ones with a readable gitdir file, sorted by path with core.ignorecase's rule; prunable when the recorded location
-/// no longer exists (unless locked). None for anything unusual. C#: `ReadWorktrees`.
+/// no longer exists (unless locked). None for anything unusual of the repository itself; a linked worktree that cannot be
+/// read is listed as far as it can be (see [`linked_worktree`]). C#: `ReadWorktrees`.
 fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Config) -> Option<Vec<NativeWorktree>> {
     let common = real_path(Path::new(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/'])));
     let bare = config.get_bool("core.bare").ok() == Some(true);
@@ -294,51 +295,83 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
             if !gitdir.is_file() {
                 continue; // Git skips entries without a readable gitdir file.
             }
-            let recorded = std::fs::read_to_string(&gitdir).ok()?;
-            let recorded = recorded.trim_end();
-            if recorded.is_empty() || !Path::new(recorded).is_absolute() {
-                // A relative path (extensions.relativeWorktrees) is not followed: that worktree only is left out.
-                continue;
-            }
-            let path = recorded.strip_suffix("/.git").unwrap_or(recorded);
-            let state = head(repo, &entry)?;
-            let lock_file = entry.join("locked");
-            let locked = lock_file.is_file();
-            let mut lock_reason = None;
-            if locked {
-                let reason = std::fs::read_to_string(&lock_file).ok()?;
-                if reason.contains('\n') && reason.trim_end_matches('\n').contains('\n') {
-                    return None;
-                }
-                lock_reason = Some(reason.trim_end_matches('\n').to_string());
-            }
-            let prunable = !locked && !Path::new(recorded).exists();
-            linked.push(NativeWorktree {
-                worktree: Worktree {
-                    path: full_path(path),
-                    head: Some(state.id.clone()),
-                    branch: short(&state.reference),
-                    is_main: false,
-                    is_bare: false,
-                    is_detached: state.reference.is_none(),
-                    is_locked: locked,
-                    lock_reason: if locked { lock_reason } else { None },
-                    is_prunable: prunable,
-                    prune_reason: prunable.then(|| "gitdir file points to non-existent location".to_string()),
-                    // a removal of ours that stopped after it deleted the folder (this runs on the worker that lists)
-                    removal_pending: prunable
-                        && Format::of(repo).is_ok_and(|ids| {
-                            crate::native_worktree_remove::marker_matches_gone(&entry, &state.id, ids)
-                        }),
-                },
-                head_ref: state.reference,
-            });
+            linked.extend(linked_worktree(repo, &entry, &gitdir));
         }
     }
     let ignore_case = config.get_bool("core.ignorecase").ok() == Some(true);
     linked.sort_by(|left, right| compare_paths(&left.worktree.path, &right.worktree.path, ignore_case));
     items.extend(linked);
     Some(items)
+}
+
+/// The linked worktree of the registration `entry`; None for one that is left out of the list.
+///
+/// One whose folder has a name that is not text, or a file of whose registration cannot be read, is listed with what is
+/// known of it and the reason as its lock: a locked worktree is offered neither for removal nor as missing, and the
+/// engine could not find or prove this one. (Git lists the first as it is, and leaves out one whose `gitdir` it cannot
+/// read.)
+fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<NativeWorktree> {
+    let mut unknown: Option<String> = None;
+    let mut path = entry.to_path_buf();
+    let mut there = true;
+    match std::fs::read(gitdir) {
+        Ok(recorded) => {
+            let recorded = recorded.trim_ascii_end();
+            let folder = recorded.strip_suffix(b"/.git").unwrap_or(recorded);
+            match (crate::paths::from_bytes(recorded), crate::paths::from_bytes(folder)) {
+                // A relative path (extensions.relativeWorktrees) is not followed: that worktree only is left out.
+                (Some(recorded), _) if !recorded.is_absolute() => return None,
+                (Some(recorded), Some(folder)) => {
+                    there = recorded.exists();
+                    path = full_path(folder);
+                }
+                _ => {}
+            }
+            if std::str::from_utf8(recorded).is_err() {
+                unknown = Some("the path of its folder is not UTF-8 text, which this app cannot work with yet".into());
+            }
+        }
+        Err(error) => unknown = Some(format!("its registration cannot be read ({error})")),
+    }
+    let state = head(repo, entry);
+    if state.is_none() {
+        unknown.get_or_insert_with(|| "its HEAD cannot be read".into());
+    }
+    // (a locked worktree is not offered as missing, so the reason says it)
+    if let Some(why) = unknown.as_mut().filter(|_| !there) {
+        why.push_str("; its folder is missing");
+    }
+    let mut lock_reason = None;
+    let lock_file = entry.join("locked");
+    if lock_file.is_file() {
+        lock_reason = Some(match std::fs::read(&lock_file) {
+            Ok(reason) => String::from_utf8_lossy(&reason).trim_end_matches('\n').to_string(),
+            Err(error) => format!("the reason cannot be read ({error})"),
+        });
+    }
+    let lock_reason = lock_reason.filter(|reason| !reason.is_empty() || unknown.is_none()).or(unknown);
+    let prunable = lock_reason.is_none() && !there;
+    let (id, reference) = state.map_or((None, None), |state| (Some(state.id), state.reference));
+    Some(NativeWorktree {
+        worktree: Worktree {
+            path,
+            branch: reference.as_deref().map(|name| name.strip_prefix("refs/heads/").unwrap_or(name).to_string()),
+            is_main: false,
+            is_bare: false,
+            is_detached: id.is_some() && reference.is_none(),
+            is_locked: lock_reason.is_some(),
+            lock_reason,
+            is_prunable: prunable,
+            prune_reason: prunable.then(|| "gitdir file points to non-existent location".to_string()),
+            // a removal of ours that stopped after it deleted the folder (this runs on the worker that lists)
+            removal_pending: prunable
+                && id.as_deref().is_some_and(|id| {
+                    Format::of(repo).is_ok_and(|ids| crate::native_worktree_remove::marker_matches_gone(entry, id, ids))
+                }),
+            head: id,
+        },
+        head_ref: reference,
+    })
 }
 
 /// `fspathcmp`: strcmp, or strcasecmp (ASCII case folding) with core.ignorecase. C#: `ComparePaths`.

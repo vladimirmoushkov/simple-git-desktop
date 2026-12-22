@@ -3,10 +3,11 @@
 //! [`Unusable`] that names the setting. (`config.get_string(..).ok()` says "not set" for all of them, and the operation
 //! then does something else than Git, which works with bytes.)
 //!
-//! `?` turns an [`Unusable`] into the network engine's refusal; a write uses [`Unusable::unsupported`]. Names are shown
-//! without the password an address in them may have.
+//! The caller chooses what an [`Unusable`] becomes ([`Choose`]): `.refused()?` in the network engine ("Nothing was sent"),
+//! `.unsupported(operation)?` in a write ("nothing was changed"). It is no `std::error::Error`, so that a `?` alone does not
+//! compile. Names are shown without the password an address in them may have.
 //!
-//! One setting: [`text`], [`bytes`], [`flag`]. All values of one: [`texts`]. `<section>.<anything>.<key>`, whatever bytes
+//! One setting: [`text`], [`bytes`], [`flag`]. All values of one: [`all`]. `<section>.<anything>.<key>`, whatever bytes
 //! the part in the middle has: [`settings`]. The caller decides which of those matter; an odd one of another remote does
 //! not.
 
@@ -46,18 +47,33 @@ impl std::fmt::Display for Unusable {
 }
 
 impl Unusable {
+    /// The refusal of a network operation, which has sent nothing yet.
+    pub(crate) fn refused(self) -> anyhow::Error {
+        let message = format!("{self}. Nothing was sent. Correct it, or remove it.");
+        crate::network_error::refused(self.setting, message)
+    }
+
     /// The refusal of a write, which has changed nothing yet.
-    #[allow(dead_code)] // for the submodule and local writes, which move to this reader next
     pub(crate) fn unsupported(&self, operation: &str) -> anyhow::Error {
         crate::process::unsupported_error(operation, format!("{self}; nothing was changed"))
     }
 }
 
-/// The refusal of a network operation, which has sent nothing yet.
-impl From<Unusable> for anyhow::Error {
-    fn from(unusable: Unusable) -> anyhow::Error {
-        let message = format!("{unusable}. Nothing was sent. Correct it, or remove it.");
-        crate::network_error::refused(unusable.setting, message)
+/// What a value that cannot be used means to the operation.
+pub(crate) trait Choose<T> {
+    /// [`Unusable::refused`]
+    fn refused(self) -> anyhow::Result<T>;
+    /// [`Unusable::unsupported`]
+    fn unsupported(self, operation: &str) -> anyhow::Result<T>;
+}
+
+impl<T> Choose<T> for Read<T> {
+    fn refused(self) -> anyhow::Result<T> {
+        self.map_err(Unusable::refused)
+    }
+
+    fn unsupported(self, operation: &str) -> anyhow::Result<T> {
+        self.map_err(|unusable| unusable.unsupported(operation))
     }
 }
 
@@ -113,19 +129,31 @@ fn parts(name: &[u8]) -> (&[u8], Option<&[u8]>, &[u8]) {
     }
 }
 
-/// The name of a setting for a message. An address in it (`url.<base>.insteadOf`, `http.<url>.proxy`) loses its password.
+/// The name of a setting for a message. An address in it (`url.<base>.insteadOf`, `http.<url>.proxy`) loses its password,
+/// one with a `/` in it too (which ends the host for every reader of addresses).
 pub(crate) fn shown(name: &[u8]) -> String {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    match parts(name) {
-        (section, Some(middle), key) => {
-            format!("{}.{}.{}", text(section), crate::network_conn::anonymize_url(&text(middle)), text(key))
-        }
-        _ => text(name),
+    let (section, Some(middle), key) = parts(name) else { return text(name) };
+    let mut middle = crate::network_conn::anonymize_url(&text(middle));
+    if let Some((_, rest)) = middle.split_once("://")
+        && rest.rsplit_once('@').is_some_and(|(sign_in, _)| sign_in.contains(':'))
+    {
+        middle = without_sign_in(&middle);
+    }
+    format!("{}.{middle}.{}", text(section), text(key))
+}
+
+/// `text` without anything between the first `://` and the last `@` after it.
+fn without_sign_in(text: &str) -> String {
+    match text.split_once("://").map(|(before, rest)| (before, rest.rsplit_once('@'))) {
+        Some((before, Some((_, after)))) => format!("{before}://{after}"),
+        _ => text.to_string(),
     }
 }
 
+/// libgit2's reason can have the name of a setting in it, as it is written.
 fn unreadable(name: &str, error: git2::Error) -> Unusable {
-    Unusable { setting: shown(name.as_bytes()), why: Why::Unreadable(error.message().to_string()) }
+    Unusable { setting: shown(name.as_bytes()), why: Why::Unreadable(without_sign_in(error.message())) }
 }
 
 /// The setting `name` that counts (the last one), or None when it is not set. The name is reported as the caller wrote it.
@@ -142,7 +170,6 @@ pub(crate) fn text(config: &Config, name: &str) -> Read<Option<String>> {
 }
 
 /// For a value Git compares with a few words, or uses as bytes: one that is not text is then no error.
-#[allow(dead_code)] // used by the next change
 pub(crate) fn bytes(config: &Config, name: &str) -> Read<Option<Vec<u8>>> {
     setting(config, name)?.map(|found| found.bytes().map(<[u8]>::to_vec)).transpose()
 }
@@ -153,12 +180,6 @@ pub(crate) fn flag(config: &Config, name: &str) -> Read<Option<bool>> {
 }
 
 /// Every value of `name`, in the order Git reads them (the system's file first, the repository's last).
-#[allow(dead_code)] // for the submodules, which move to this reader next
-pub(crate) fn texts(config: &Config, name: &str) -> Read<Vec<String>> {
-    all(config, name)?.iter().map(|found| found.text().map(String::from)).collect()
-}
-
-/// `texts` before they are looked at, for a caller to which only some of them matter.
 pub(crate) fn all(config: &Config, name: &str) -> Read<Vec<Setting>> {
     let mut entries = match config.multivar(name, None) {
         Ok(entries) => entries,
@@ -169,6 +190,20 @@ pub(crate) fn all(config: &Config, name: &str) -> Read<Vec<Setting>> {
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|error| unreadable(name, error))?;
         found.push(Setting { name: shown(name.as_bytes()), ..Setting::of(entry) });
+    }
+    Ok(found)
+}
+
+/// Every value of the settings `names` (without a part in the middle), in the one order Git reads them, for settings of
+/// which the later one counts.
+pub(crate) fn any_of(config: &Config, names: &[&str]) -> Read<Vec<Setting>> {
+    let mut found = Vec::new();
+    let mut entries = config.entries(None).map_err(|error| unreadable(names[0], error))?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|error| unreadable(names[0], error))?;
+        if let Some(name) = names.iter().find(|name| name.as_bytes().eq_ignore_ascii_case(entry.name_bytes())) {
+            found.push(Setting { name: name.to_string(), ..Setting::of(entry) });
+        }
     }
     Ok(found)
 }
@@ -293,15 +328,34 @@ mod tests {
             assert_eq!(found[0].text(), Ok("a:"));
             assert_eq!(found[1].bytes(), Ok(&b"\xe9"[..]));
             assert_eq!(found[2].middle, None);
-            let error: anyhow::Error = found[1].text().unwrap_err().into();
+            let error = found[1].text().refused().unwrap_err();
             assert_eq!(crate::network_refused(&error).unwrap().setting, "url.https://host/caf\u{fffd}.insteadOf");
             assert!(!format!("{error:?}").contains("secret"), "{error:?}");
 
             assert_eq!(all(config, "remote.Two.Parts.url").unwrap().len(), 3);
-            assert_eq!(texts(config, "remote.Two.Parts.url").unwrap_err().why, Why::NotText);
-            assert_eq!(texts(config, "remote.two.parts.url"), Ok(vec!["other".to_string()]));
-            assert_eq!(texts(config, "remote.none.url"), Ok(Vec::new()));
+            assert_eq!(all(config, "remote.two.parts.url").unwrap()[0].text(), Ok("other"));
+            assert!(all(config, "remote.none.url").unwrap().is_empty());
         });
+    }
+
+    #[test]
+    fn no_message_shows_a_password() {
+        with_config("password", b"", |config| {
+            // libgit2 repeats a name it does not take
+            for address in ["https://me:secret@host/a", "https://me:sec/secret@host/a", "ssh://me:secret@host/a"] {
+                let name = format!("url.{address}.not a key");
+                let raw = config.get_entry(&name).err().unwrap();
+                assert!(raw.message().contains("secret"), "the case shows nothing: {}", raw.message());
+                let unusable = text(config, &name).unwrap_err();
+                assert!(matches!(unusable.why, Why::Unreadable(_)) && !format!("{unusable:?}").contains("secret"));
+                assert!(unusable.setting.contains("host/a"), "{unusable:?}");
+                for error in [unusable.unsupported("commit"), unusable.refused()] {
+                    assert!(!format!("{error:?} {error:#}").contains("secret"), "{error:?}");
+                }
+            }
+        });
+        assert_eq!(shown(b"url.ssh://git@host:22/a.insteadOf"), "url.ssh://git@host:22/a.insteadOf");
+        assert_eq!(shown(b"url.a.insteadOf"), "url.a.insteadOf");
     }
 
     #[test]

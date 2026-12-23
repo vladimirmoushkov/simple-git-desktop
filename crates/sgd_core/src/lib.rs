@@ -49,6 +49,7 @@ mod network;
 mod network_auth;
 mod network_clone_files;
 mod network_conn;
+mod network_current;
 mod network_error;
 mod network_native;
 mod network_packed;

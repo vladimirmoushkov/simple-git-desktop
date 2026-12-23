@@ -296,3 +296,104 @@ fn another_cherry_pick_than_the_one_seen_is_not_continued_skipped_or_aborted() {
         }
     }
 }
+
+// ----------------------------------------------------------------- a merge that is stopped when its files are staged
+
+/// `main` and `side` went on without a conflict (or with one).
+fn to_merge(name: &str, conflict: bool) -> (Sandbox, Pair) {
+    let sb = Sandbox::new(name);
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        let commit = |file: &str, text: &str, time: i64| {
+            write(d, file, text);
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, time, &["commit", "-q", "-m", text.trim()]);
+        };
+        commit("a.txt", "base\n", T0);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        commit("new.txt", "side\n", T0 + 10);
+        if conflict {
+            commit("a.txt", "theirs\n", T0 + 15);
+        }
+        git_ok(d, &["switch", "-q", "main"]);
+        commit("a.txt", "main\n", T0 + 20);
+    });
+    (sb, pair)
+}
+
+fn merge_files(d: &Path) -> Vec<(&'static str, Option<String>)> {
+    ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "AUTO_MERGE"]
+        .into_iter()
+        .map(|name| (name, std::fs::read_to_string(git_dir(d).join(name)).ok()))
+        .collect()
+}
+
+/// The merged files are staged by then: without `MERGE_HEAD` the next commit would be an ordinary one, and the side would
+/// be lost. Git, interrupted at the same place, keeps the merge in progress once `pre-merge-commit` is through.
+#[test]
+fn a_merge_cancelled_in_a_hook_stays_in_progress() {
+    for name in ["pre-merge-commit", "prepare-commit-msg", "commit-msg"] {
+        let (sb, pair) = to_merge(&format!("seen_cancel_{name}"), false);
+        let started = sb.path("started");
+        // (it ends by itself when nobody stops it)
+        let body = format!(": > '{}'\nsleep 20", started.to_string_lossy().replace('\\', "/"));
+        hook(&pair.native, name, &body);
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !started.exists() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            stop.cancel();
+        });
+        let d = &pair.native;
+        let tip = head_id(d);
+        let error = native_dated(T0 + 100)
+            .merge_branch(&pair.location(), "main", &tip, "side", None, &cancel)
+            .expect_err("the merge went on")
+            .to_string();
+        canceller.join().unwrap();
+        assert_eq!(head_id(d), tip, "{name}");
+        assert!(git_ok(d, &["status", "--porcelain"]).contains("new.txt"), "{name}: the files are not staged");
+        let side = git_ok(d, &["rev-parse", "side"]);
+        assert_eq!(merge_files(d)[0].1.as_ref(), Some(&side), "{name}: the merge is not in progress: {error}");
+        assert!(error.contains("the merge is in progress. Commit it, or abort it"), "{name}: {error}");
+        assert!(lock_files(d).is_empty(), "{name}: {:?}", lock_files(d));
+
+        // Git, interrupted by the hook itself
+        #[cfg(unix)]
+        if matches!(name, "prepare-commit-msg" | "commit-msg") {
+            hook(&pair.git, name, "kill -TERM $PPID\nsleep 1");
+            assert!(!git_dated_try(&pair.git, T0 + 100, &["merge", "-q", "--no-edit", "refs/heads/side"]).ok());
+            assert_eq!(merge_files(d), merge_files(&pair.git), "{name}");
+            assert_same(name, &pair);
+        }
+
+        std::fs::remove_file(git_dir(d).join("hooks").join(name)).unwrap();
+        let git = native_dated(T0 + 200);
+        let seen = git.status(&pair.location()).unwrap();
+        git.commit_as_seen(&pair.location(), "joined", None, &seen, None, &Cancel::new()).unwrap();
+        assert_eq!(git_ok(d, &["rev-parse", "HEAD^2"]), side, "{name}: the side is lost");
+    }
+}
+
+/// What the merge has to write down when its files are written already cannot be written.
+#[test]
+fn a_merge_that_cannot_be_recorded_does_not_say_that_nothing_changed() {
+    for (lock, recorded) in [("ORIG_HEAD.lock", true), ("AUTO_MERGE.lock", true), ("MERGE_HEAD.lock", false)] {
+        let (_sb, pair) = to_merge(&format!("seen_record_{lock}"), true);
+        let d = &pair.native;
+        std::fs::write(git_dir(d).join(lock), "").unwrap();
+        let error = native_dated(T0 + 100)
+            .merge_branch(&pair.location(), "main", &head_id(d), "side", None, &Cancel::new())
+            .expect_err("a conflict")
+            .to_string();
+        assert!(git_ok(d, &["status", "--porcelain"]).contains("UU a.txt"), "{lock}: the files are not written");
+        assert!(!error.to_lowercase().contains("nothing was changed"), "{lock}: {error}");
+        assert!(error.contains(lock), "{lock}: {error}");
+        assert_eq!(git_dir(d).join("MERGE_HEAD").exists(), recorded, "{lock}");
+        assert_eq!(error.contains("the merge is in progress"), recorded, "{lock}: {error}");
+        assert_eq!(error.contains("would not join"), !recorded, "{lock}: {error}");
+    }
+}

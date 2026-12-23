@@ -642,7 +642,11 @@ fn merge_branch_run(
         merge_state::write_merge_stop(
             &repo,
             &MergeStop { head: head_id, merge_heads: vec![theirs], message: with_hint, auto_merge: Some(worked.tree) },
-        )?;
+        )
+        .map_err(|error| {
+            let error = staged_only(repo.path(), &error, "Resolve the conflicts and commit it, or abort it");
+            with_notices(error, &landed.notices)
+        })?;
         let mut lines = worked.report.clone();
         lines.push("Automatic merge failed; fix conflicts and then commit the result.".to_string());
         return Err(with_notices(git_error(lines.join("\n"), 1), &landed.notices));
@@ -735,6 +739,24 @@ fn not_moved(error: anyhow::Error, state: &str) -> anyhow::Error {
     super::partial_error("merge", detail)
 }
 
+/// A merge that stops when its files are written and staged already: is it in progress (`MERGE_HEAD`), so that the commit
+/// the person makes joins both branches? `next` says what to do then.
+fn staged_only(git_dir: &std::path::Path, error: &anyhow::Error, next: &str) -> anyhow::Error {
+    let (why, advice) = match super::lock_held(error) {
+        Some(held) => (format!("Another program is using this repository ({})", held.what()), held.advice()),
+        None if crate::is_cancelled(error) => ("It was cancelled".to_string(), String::new()),
+        None => (error.to_string().trim_end_matches('.').to_string(), String::new()),
+    };
+    let state = if std::fs::metadata(git_dir.join("MERGE_HEAD")).is_ok_and(|meta| meta.len() > 0) {
+        format!("The merged files are in place and the merge is in progress. {next}.")
+    } else {
+        "The merged files are in place, but the merge could not be recorded as in progress: a commit made now would not \
+         join the two branches. Discard the changes and merge again."
+            .to_string()
+    };
+    super::partial_error("merge", format!("{why}. {state} {advice}").trim_end())
+}
+
 fn clear_merge_files(git_dir: &std::path::Path) {
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE"] {
         let _ = std::fs::remove_file(git_dir.join(name));
@@ -778,7 +800,6 @@ fn finish_merge(
     cancel: &Cancel,
 ) -> Result<()> {
     let git_dir = repo.path().to_path_buf();
-    let drop_state = |git_dir: &std::path::Path| clear_merge_files(git_dir);
     let environment = super::commit::commit_environment(repo);
     let shown = git_path(repo, "MERGE_MSG");
     // Git's `abort_commit`: a merge that a hook or an empty message stops stays a merge in progress, so the commit
@@ -823,8 +844,12 @@ fn finish_merge(
             if super::hooks::hook_failed(&error).is_some() {
                 return Err(keep_merge(None, error));
             }
-            drop_state(&git_dir);
-            return Err(error);
+            // cancelled, or a file that could not be written or read. (Git, interrupted in `pre-merge-commit`, leaves the
+            // files staged and no `MERGE_HEAD`)
+            if !git_dir.join("MERGE_HEAD").exists() {
+                let _ = keep_merge(None, anyhow::anyhow!("the merge is written down"));
+            }
+            return Err(staged_only(&git_dir, &error, "Commit it, or abort it"));
         }
     };
     if text.trim().is_empty() {
@@ -849,6 +874,6 @@ fn finish_merge(
     }
     let _ = subject(&text);
     let _ = hooks.run("post-merge", &["0".into()], None, &[], Strength::Reports, &Cancel::new());
-    drop_state(&git_dir);
+    clear_merge_files(&git_dir);
     Ok(())
 }

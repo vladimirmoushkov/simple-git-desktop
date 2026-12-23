@@ -4775,6 +4775,107 @@ Test: `cargo test -p sgd_core --test native_transport` (`a_connection_sends_smal
  				st->parent.connect_timeout);
 ```
 
+### 25. streams/openssl.c (the certificates are read by the first connection that needs them)
+
+libgit2 made OpenSSL's context when the library started, and with it read the file with all authorities of the system
+(`SSL_CTX_set_default_verify_paths`: `SSL_CERT_FILE`, which the git2 crate sets to the system's file when it is not set). The
+first repository a process opened paid about 40 ms for that, without any network. Upstream puts this off when it loads OpenSSL
+dynamically: `openssl_ensure_initialized` does it once, under a mutex, and everything that uses the context calls it first (a
+new TLS connection, one over an existing stream such as a proxy's, the options that add authorities). That holds for the linked
+OpenSSL now, too.
+
+What is checked does not change: the same places are read, and a connection is only made with a complete context. When it cannot
+be made the connection fails with "could not initialize openssl", and the next one tries again. A file that is missing or damaged
+makes nothing trusted, as before. A shut-down library makes a new context when it is started again. Linux and macOS (there the
+system judges a certificate, and only OpenSSL's own start moves); Windows has WinHTTP and does not compile this file.
+
+Test: `cargo test -p sgd_core --test native_first_https`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: the first connection of a
+process, alone and six at once. What it saves: `the_first_repository_a_process_opens` in the same file (ignored, Linux).
+
+```diff
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -51,6 +51,15 @@ SSL_CTX *git__ssl_ctx;
+ static BIO_METHOD *git_stream_bio_method;
+ static int init_bio_method(void);
+ 
++/*
++ * OpenSSL is initialized when it's first used, as that reads the
++ * certificates of the system. `openssl_ensure_initialized` does the
++ * work under a mutex. (Simple Git Desktop: upstream does so only when
++ * it loads OpenSSL dynamically.)
++ */
++git_mutex openssl_mutex;
++bool openssl_initialized;
++
+ #ifdef GIT_HTTPS_APPLE_SECTRUST
+ /* Whether the application chose where to find certificates */
+ static bool custom_cert_locations;
+@@ -71,6 +80,9 @@ static void shutdown_ssl(void)
+ 		SSL_CTX_free(git__ssl_ctx);
+ 		git__ssl_ctx = NULL;
+ 	}
++
++	/* Simple Git Desktop: a library started again makes a new context */
++	openssl_initialized = false;
+ }
+ 
+ #ifdef VALGRIND
+@@ -185,36 +197,27 @@ error:
+ 	return -1;
+ }
+ 
+-/*
+- * When we use dynamic loading, we defer OpenSSL initialization until
+- * it's first used.  `openssl_ensure_initialized` will do the work
+- * under a mutex.
+- */
+-git_mutex openssl_mutex;
+-bool openssl_initialized;
+-
+ int git_openssl_stream_global_init(void)
+ {
+-#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+-	return openssl_init();
+-#else
+ 	if (git_mutex_init(&openssl_mutex) != 0)
+ 		return -1;
+ 
+ 	return 0;
+-#endif
+ }
+ 
+ static int openssl_ensure_initialized(void)
+ {
+-#ifdef GIT_HTTPS_OPENSSL_DYNAMIC
+ 	int error = 0;
+ 
+-	if (git_mutex_lock(&openssl_mutex) != 0)
++	if (git_mutex_lock(&openssl_mutex) != 0) {
++		git_error_set(GIT_ERROR_THREAD, "could not lock the start of openssl");
+ 		return -1;
++	}
+ 
+ 	if (!openssl_initialized) {
++#ifdef GIT_HTTPS_OPENSSL_DYNAMIC
+ 		if ((error = git_openssl_stream_dynamic_init()) == 0)
++#endif
+ 			error = openssl_init();
+ 
+ 		openssl_initialized = !error;
+@@ -222,10 +225,6 @@ static int openssl_ensure_initialized(void)
+ 
+ 	error |= git_mutex_unlock(&openssl_mutex);
+ 	return error;
+-
+-#else
+-	return 0;
+-#endif
+ }
+ 
+ #if !defined(GIT_HTTPS_OPENSSL_LEGACY) && !defined(GIT_HTTPS_OPENSSL_DYNAMIC)
+```
+
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from

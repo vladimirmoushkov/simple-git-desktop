@@ -1560,3 +1560,32 @@ fn a_title_popup_returns_the_focus_to_its_chip(cx: &mut TestAppContext) {
     assert_eq!(flyout(&mut view), None, "Enter chooses and closes");
     assert!(view.bounds("chip:branch:ring").is_some(), "a choice: the chip");
 }
+
+/// What a flyout covers is not reached through it: a right press there opened the diff's menu (with "Stage hunk").
+#[sgd_selfcheck_macros::view_test]
+fn a_right_press_on_a_flyout_does_not_reach_the_diff_under_it(cx: &mut TestAppContext) {
+    let header = Header::new("header_flyout_cover");
+    std::fs::write(header.main.join("README.md"), "# orchard\n".to_string() + &"more\n".repeat(40)).unwrap();
+    let mut view = header.open(cx, &header.main);
+    let shown = |workspace: &crate::workspace::Workspace, cx: &gpui::App| {
+        workspace.changes_comparison().is_some_and(|pane| pane.read(cx).document_rows(cx).is_some())
+    };
+    assert!(view.wait_until(shown), "no comparison is shown");
+    view.settle();
+    let right = |view: &mut ViewHarness, at| {
+        view.cx.simulate_mouse_move(at, None, Modifiers::none());
+        view.cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+        view.cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+        view.settle();
+        view.cx.update(|_, cx| crate::kit::popup_open(cx))
+    };
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    let rows = probe_ids(&mut view, "selector:branch:row:");
+    let row = view.bounds(rows.last().expect("a branch row")).unwrap();
+    let at = point(row.right() - px(20.), row.center().y);
+    assert!(!right(&mut view, at), "the diff's menu opened through the flyout");
+    assert_eq!(flyout(&mut view), Some(FlyoutKind::Branch));
+    view.press("escape");
+    view.settle();
+    assert!(right(&mut view, at), "the diff is not under the point, so this test says nothing");
+}

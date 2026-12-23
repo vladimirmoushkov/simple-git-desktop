@@ -328,6 +328,7 @@ pub(super) fn land_changes(
         if let (Err(error), Some(tree)) = (&result, auto_merge)
             && operation == "merge"
             && error.to_string().starts_with("error: Your local changes to the following files would be overwritten")
+            && git_brings_back_its_stash(git, repo, operation)
         {
             let _ = write_state_file(&git_dir, "AUTO_MERGE", format!("{tree}\n").as_bytes());
         }
@@ -406,6 +407,47 @@ pub(super) fn land_changes(
     };
     worktree_writer::forget_record(&git_dir);
     Ok(Landed { rewritten, notices: applied.notices })
+}
+
+/// The `AUTO_MERGE` a refused merge leaves is of Git's own `stash apply`, which brings back what it put aside before it
+/// tried (builtin/merge.c, `restore_state`). Where the branch's version of a changed file is not what `git add` makes of
+/// it (CRLF committed under a `text` rule), the file counts as changed again after Git's `reset --hard`, the stash cannot be
+/// applied over it, and there is no `AUTO_MERGE`. The same where the index makes another tree than HEAD's without a staged
+/// change, which is so for the modes of an early Git (100664; the index holds 100644): `stash apply --index` gives up on the
+/// empty patch, and Git has lost the person's change. What cannot be read here counts as brought back.
+fn git_brings_back_its_stash(git: &Git, repo: &Repository, operation: &str) -> bool {
+    use crate::native_patch::convert::{Converter, Crlf};
+    let stuck = || -> Result<bool> {
+        let mut index = repo.index()?;
+        // (Git writes the index as a tree for its stash too; the folders the index remembers are taken as they are)
+        let head = repo.head()?.peel_to_tree()?;
+        if let Ok(staged) = index.write_tree()
+            && staged != head.id()
+            && staged_paths(repo, head.id())?.is_empty()
+        {
+            return Ok(true);
+        }
+        let diff = repo.diff_index_to_workdir(Some(&index), None)?;
+        let converter = Converter::from_config(&repo.config()?.snapshot()?).map_err(anyhow::Error::msg)?;
+        let rules =
+            guards::FilterCheck::new(git, repo, operation, crate::native_patch::attributes::ReadOrder::FileThenIndex)?;
+        let view = guards::IndexView::new(repo, &index);
+        for delta in diff.deltas() {
+            let old = delta.old_file();
+            let Some(path) = old.path_bytes().and_then(|path| std::str::from_utf8(path).ok()) else { continue };
+            let Ok(blob) = repo.find_blob(old.id()) else { continue };
+            // (an automatic conversion leaves a text alone that has CRLF in the index already)
+            if blob.content().windows(2).any(|pair| pair == b"\r\n")
+                && let Ok(resolved) = rules.resolve(path, &view)
+                && let Ok(plan) = converter.plan(&resolved)
+                && matches!(plan.crlf, Crlf::TextInput | Crlf::TextToWindows)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    !stuck().unwrap_or(false)
 }
 
 /// The conflicted paths hold stages 1 to 3 and no stage 0.
@@ -571,7 +613,9 @@ fn merge_branch_run(
     if !staged.is_empty() {
         // Git has written AUTO_MERGE (the tree the merge made) by the time it finds the staged changes in the way; its
         // tree there is not the engine's (see `land_changes`), only that the file is there is the same
-        if let Ok(Ok(computed)) = compute(&repo, head_id, theirs) {
+        if git_brings_back_its_stash(git, &repo, OP)
+            && let Ok(Ok(computed)) = compute(&repo, head_id, theirs)
+        {
             let labels = Labels::for_merge(&their_ref, computed.bases.first().copied(), computed.bases.len() > 1, 7);
             if (computed.bases.len() <= 1 || computed.is_clean())
                 && let Ok(worked) = worked_tree(&repo, &computed, &labels, merge_state::conflict_style(&repo), OP)

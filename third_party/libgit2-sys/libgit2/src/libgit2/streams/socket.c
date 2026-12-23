@@ -221,6 +221,20 @@ static int socket_connect(git_stream *stream)
 		if (s == INVALID_SOCKET)
 			continue;
 
+		/*
+		 * Simple Git Desktop: a request goes out in several small
+		 * writes (its head, then its body). Without this the second
+		 * one waits until the server has acknowledged the first,
+		 * which a server may put off for 40 ms and more. (curl sets
+		 * it for Git, too. A failure only costs time.)
+		 * See third_party/libgit2-sys/README.md, patch 23.
+		 */
+		{
+			int nodelay = 1;
+			(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
+			                 (const char *)&nodelay, sizeof(nodelay));
+		}
+
 		error = connect_with_timeout(s, p->ai_addr,
 				(socklen_t)p->ai_addrlen,
 				st->parent.connect_timeout);

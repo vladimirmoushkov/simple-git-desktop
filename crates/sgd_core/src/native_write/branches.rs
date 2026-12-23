@@ -45,8 +45,10 @@ use super::identity::{self, Ident};
 use super::index_txn::IndexTxn;
 use super::lock_owner::SwitchOwner;
 use super::refs::{self, HeadState};
+use super::remote_rules::{self, Mapped};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
+use crate::config_value::{self, Choose};
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use crate::ref_store::{
@@ -241,8 +243,10 @@ fn tracking_from_head(repo: &Repository, head: &HeadState) -> Result<Option<(Str
     let upstream = match mode.as_str() {
         "always" => (".".to_string(), branch_ref(current)),
         "inherit" => {
-            let remote = config.get_string(&format!("branch.{current}.remote")).ok();
-            let merge = config.get_string(&format!("branch.{current}.merge")).ok();
+            let value = |key: &str| {
+                config_value::text(&config, &format!("branch.{current}.{key}")).unsupported("create a branch")
+            };
+            let (remote, merge) = (value("remote")?, value("merge")?);
             match (remote, merge) {
                 (Some(remote), Some(merge)) => (remote, merge),
                 // Git warns "asked to inherit tracking from '<branch>', but no remote is set" and sets nothing
@@ -862,6 +866,21 @@ impl Target {
     }
 }
 
+/// The commit the reference `name` is at, also when its name is not UTF-8 (libgit2 finds such a one only in the list).
+fn commit_at(repo: &Repository, name: &[u8]) -> Result<Option<Oid>> {
+    let id = |reference: git2::Reference<'_>| reference.resolve().ok().and_then(|direct| direct.target());
+    if let Ok(name) = std::str::from_utf8(name) {
+        return Ok(repo.find_reference(name).ok().and_then(id));
+    }
+    for reference in repo.references().map_err(|e| super::fatal(&e))? {
+        let reference = reference.map_err(|e| super::fatal(&e))?;
+        if reference.name_bytes() == name {
+            return Ok(id(reference));
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
     const OP: &str = "switch branches";
     if let Some(id) = repo.find_reference(&branch_ref(name)).ok().and_then(|r| r.target()) {
@@ -872,20 +891,21 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
     if config.get_bool("checkout.guess") == Ok(false) {
         return Err(invalid());
     }
-    let remotes = repo.remotes().map_err(|e| super::fatal(&e))?;
-    let mut candidates: Vec<(String, Oid)> = Vec::new();
-    for remote in (0..remotes.len()).filter_map(|at| remotes.get(at).ok().flatten()) {
-        let tracking = format!("refs/remotes/{remote}/{name}");
-        if let Some(id) = repo.find_reference(&tracking).ok().and_then(|r| r.target()) {
-            candidates.push((remote.to_string(), id));
+    // whatever bytes a remote's name has, and wherever its rule writes the branch, it counts
+    let mut candidates = Vec::new();
+    for mapped in remote_rules::tracking_refs_of(&config, &branch_ref(name), OP)? {
+        if let Some(id) = commit_at(repo, &mapped.reference)? {
+            candidates.push((mapped, id));
         }
     }
-    let (remote, id) = match candidates.len() {
+    let (found, id) = match candidates.len() {
         0 => return Err(invalid()),
         1 => candidates.remove(0),
         n => {
             let preferred = config.get_string("checkout.defaultremote").ok();
-            match candidates.iter().find(|(remote, _)| Some(remote) == preferred.as_ref()) {
+            let is_preferred =
+                |mapped: &Mapped| preferred.as_ref().is_some_and(|name| mapped.remote == name.as_bytes());
+            match candidates.iter().find(|(mapped, _)| is_preferred(mapped)) {
                 Some(found) => found.clone(),
                 None => {
                     return Err(git_error(
@@ -896,26 +916,18 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
             }
         }
     };
-    let tracking_ref = format!("refs/remotes/{remote}/{name}");
-    // which branch of the remote it follows: the remote's own fetch rule says
-    let mut merge = None;
-    if let Ok(found) = repo.find_remote(&remote) {
-        for spec in found.refspecs() {
-            let (Ok(src), Ok(dst)) = (spec.src(), spec.dst()) else { continue };
-            if let (Some(src_prefix), Some(dst_prefix)) = (src.strip_suffix('*'), dst.strip_suffix('*'))
-                && let Some(rest) = tracking_ref.strip_prefix(dst_prefix)
-            {
-                merge = Some(format!("{src_prefix}{rest}"));
-                break;
-            }
-        }
-    }
-    let Some(merge) = merge else {
+    let remote = found.remote_name(OP)?;
+    let tracking_ref = found.reference_name(OP)?;
+    if remote_rules::sources_of(&config, &tracking_ref, OP)?.len() > 1 {
         return Err(unsupported_error(
             OP,
-            format!("the fetch rules of the remote '{remote}' do not say which of its branches '{name}' follows"),
+            format!(
+                "more than one remote's fetch rules map {tracking_ref}, so what the new branch follows is not clear; \
+                 nothing was changed"
+            ),
         ));
-    };
+    }
+    let merge = branch_ref(name);
     refuse_auto_rebase(&config, OP)?;
     Ok(Target::Remote { id, tracking_ref, remote, merge })
 }

@@ -729,7 +729,9 @@ impl<'a> Engine<'a> {
         if write_head {
             self.write_fetch_head_entries(&entries, entries.len())?;
         }
-        if let Some(error) = applied.rejected {
+        if applied.refused
+            && let Some(error) = applied.rejected
+        {
             return Err(error);
         }
         // `refs/remotes/<name>/HEAD` follows the remote's HEAD branch (a saved remote's fetch of its own branches)
@@ -758,7 +760,8 @@ impl<'a> Engine<'a> {
                 self.notices.borrow_mut().push(text);
             }
         }
-        Ok(())
+        // (what could not be written: Git fails for it after all the rest is done)
+        applied.rejected.map_or(Ok(()), Err)
     }
 
     /// "Test connection": connects to a saved remote, or to an address that is not saved as a remote yet, and reads

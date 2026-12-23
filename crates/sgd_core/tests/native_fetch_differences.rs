@@ -396,22 +396,29 @@ fn follow_remote_head_warn_and_the_fetch_wide_setting_are_git_s() {
             text.replace("\r\n", "\n")
                 .lines()
                 .filter(|line| {
-                    line.starts_with("hint:") || line.starts_with("'HEAD' at") || line.starts_with("warning: unrecognized")
+                    line.starts_with("hint:")
+                        || line.starts_with("'HEAD' at")
+                        || line.starts_with("warning: unrecognized")
                 })
                 .map(str::to_string)
                 .collect()
         };
         // the hints and the unrecognized-value warning go to standard error, the sentence to standard output
-        let theirs = words(&format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stderr),
-            String::from_utf8_lossy(&output.stdout)
-        ));
+        let theirs =
+            words(&format!("{}\n{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout)));
         let location = git.open(&work).unwrap();
         let notices = git.fetch_noticing(&location, None, &Cancel::new(), None).unwrap();
         let ours = words(&notices.join("\n"));
         let head = |copy: &Path| {
-            run(copy, &["for-each-ref", "--format=%(refname) %(symref) %(objectname)", "refs/remotes/origin/HEAD"])
+            let link = ["for-each-ref", "--format=%(refname) %(symref) %(objectname)", "refs/remotes/origin/HEAD"];
+            // (what the fetches wrote in the reflog, without the times)
+            let log = std::fs::read_to_string(copy.join(".git/logs/refs/remotes/origin/HEAD")).unwrap_or_default();
+            let lines: Vec<String> = log
+                .lines()
+                .filter_map(|line| line.strip_suffix("\tfetch"))
+                .map(|who| who.rsplitn(3, ' ').last().unwrap().to_string())
+                .collect();
+            (run(copy, &link), lines)
         };
         assert_eq!(theirs, ours, "case {index} ({remote:?}, {wide:?}, {advice:?}, {before:?}): the words");
         assert_eq!(head(&twin), head(&work), "case {index} ({remote:?}, {wide:?}, {advice:?}, {before:?}): the link");

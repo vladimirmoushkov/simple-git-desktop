@@ -3050,12 +3050,16 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_lis
   the machine (`netsh winhttp set proxy`). Git does not read that one, and with no proxy chosen the requests, and the sign-in of
   an http address, could go to it. The session has none now; a chosen proxy is set on each request, as before. Test:
   `native_machine_proxy` (Windows only).
+- **WinHTTP: headers of one name** (`winhttp_stream_connect`, `is_first_of_its_name`). Each custom header (`http.extraHeader`)
+  replaced the one of its name before it, so a server got the last one only. Git sends all of them. Now only the first one
+  replaces what is there, and the others are added. The last diff below. Test: `native_http_settings`
+  (`a_server_receives_the_extra_headers_git_sends`); not run on Windows before it was committed.
 
-  The two for WinHTTP were **not compiled and not run** here: reasoned from the source and from the documentation of `WinHttpSetOption`,
+  The first two for WinHTTP were **not compiled and not run** here: reasoned from the source and from the documentation of `WinHttpSetOption`,
   `WinHttpAddRequestHeaders` and `MultiByteToWideChar`. The Windows CI has to check: it compiles without a warning; the proxy
   tests of `native_transport.rs` and `native_proxy.rs` pass; a proxy WinHTTP refuses (host `a b`, given to libgit2 directly, as
   the engine refuses it first) ends in "failed to set proxy" with no connection to the server; an `http.extraHeader` with a
-  line break ends in "failed to add a header" with no request sent.
+  line break (the engine refuses that one first, too) ends in "failed to add a header" with no request sent.
 
 Tests: `cargo test -p sgd_core --test native_challenges --test native_proxy`, and with
 `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` `--test native_http_proxy --test native_transport`.
@@ -3782,6 +3786,51 @@ Tests: `cargo test -p sgd_core --test native_challenges --test native_proxy`, an
  				goto on_error;
  			}
  
+```
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -426,6 +426,22 @@ static int apply_credentials(
+ 	return error;
+ }
+ 
++/* Simple Git Desktop: whether no custom header before this one has its name */
++static bool is_first_of_its_name(const git_strarray *headers, size_t which)
++{
++	const char *header = headers->strings[which];
++	size_t i, len = strcspn(header, ":");
++
++	for (i = 0; i < which; i++) {
++		if (headers->strings[i] &&
++		    strcspn(headers->strings[i], ":") == len &&
++		    !git__strncasecmp(headers->strings[i], header, len))
++			return false;
++	}
++
++	return true;
++}
++
+ static int winhttp_stream_connect(winhttp_stream *s)
+ {
+ 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+@@ -648,8 +664,15 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 			if ((error = git_utf8_to_16_alloc(&custom_header_wide, git_str_cstr(&buf))) < 0)
+ 				goto on_error;
+ 
++			/*
++			 * Simple Git Desktop: the first one of its name replaces what
++			 * is there, the others are added. Upstream replaced the ones
++			 * before it, and only the last one of a name was sent.
++			 */
+ 			if (!WinHttpAddRequestHeaders(s->request, custom_header_wide, (ULONG)-1L,
+-				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
++				WINHTTP_ADDREQ_FLAG_ADD |
++				(is_first_of_its_name(&t->owner->connect_opts.custom_headers, i) ?
++					WINHTTP_ADDREQ_FLAG_REPLACE : 0))) {
+ 				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
+ 				git__free(custom_header_wide);
+ 				/* Simple Git Desktop: it holds the header's length (see the proxy above) */
 ```
 
 ### 15. index.c (an index extension that libgit2 does not know is not written back)
@@ -4665,7 +4714,8 @@ Now libgit2 allows it for the files it opens without creating or emptying them, 
 Not changed: `p_rename` calls `MoveFileExW`, where Git asks for a rename with POSIX semantics. So a write of libgit2 can still
 fail while a Git reads the file. That one is refused with an error and changes nothing.
 
-Test, on Windows: `cargo test -p sgd_core --test native_reftable_safety` (`a_file_that_is_being_read_can_be_replaced`).
+Tests, on Windows: `cargo test -p sgd_core --test native_reftable_safety` (`a_file_that_is_being_read_can_be_replaced`; for the
+append `a_log_that_is_appended_to_can_be_replaced`, which has not run on Windows yet: until it has, the append is not proven).
 
 ```diff
 --- a/libgit2/src/util/win32/posix_w32.c
@@ -4724,6 +4774,107 @@ Test: `cargo test -p sgd_core --test native_transport` (`a_connection_sends_smal
  		error = connect_with_timeout(s, p->ai_addr,
  				(socklen_t)p->ai_addrlen,
  				st->parent.connect_timeout);
+```
+
+### 25. streams/openssl.c (the certificates are read by the first connection that needs them)
+
+libgit2 made OpenSSL's context when the library started, and with it read the file with all authorities of the system
+(`SSL_CTX_set_default_verify_paths`: `SSL_CERT_FILE`, which the git2 crate sets to the system's file when it is not set). The
+first repository a process opened paid about 40 ms for that, without any network. Upstream puts this off when it loads OpenSSL
+dynamically: `openssl_ensure_initialized` does it once, under a mutex, and everything that uses the context calls it first (a
+new TLS connection, one over an existing stream such as a proxy's, the options that add authorities). That holds for the linked
+OpenSSL now, too.
+
+What is checked does not change: the same places are read, and a connection is only made with a complete context. When it cannot
+be made the connection fails with "could not initialize openssl", and the next one tries again. A file that is missing or damaged
+makes nothing trusted, as before. A shut-down library makes a new context when it is started again. Linux and macOS (there the
+system judges a certificate, and only OpenSSL's own start moves); Windows has WinHTTP and does not compile this file.
+
+Test: `cargo test -p sgd_core --test native_first_https`, with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: the first connection of a
+process, alone and six at once. What it saves: `the_first_repository_a_process_opens` in the same file (ignored, Linux).
+
+```diff
+--- a/libgit2/src/libgit2/streams/openssl.c
++++ b/libgit2/src/libgit2/streams/openssl.c
+@@ -51,6 +51,15 @@ SSL_CTX *git__ssl_ctx;
+ static BIO_METHOD *git_stream_bio_method;
+ static int init_bio_method(void);
+ 
++/*
++ * OpenSSL is initialized when it's first used, as that reads the
++ * certificates of the system. `openssl_ensure_initialized` does the
++ * work under a mutex. (Simple Git Desktop: upstream does so only when
++ * it loads OpenSSL dynamically.)
++ */
++git_mutex openssl_mutex;
++bool openssl_initialized;
++
+ #ifdef GIT_HTTPS_APPLE_SECTRUST
+ /* Whether the application chose where to find certificates */
+ static bool custom_cert_locations;
+@@ -71,6 +80,9 @@ static void shutdown_ssl(void)
+ 		SSL_CTX_free(git__ssl_ctx);
+ 		git__ssl_ctx = NULL;
+ 	}
++
++	/* Simple Git Desktop: a library started again makes a new context */
++	openssl_initialized = false;
+ }
+ 
+ #ifdef VALGRIND
+@@ -185,36 +197,27 @@ error:
+ 	return -1;
+ }
+ 
+-/*
+- * When we use dynamic loading, we defer OpenSSL initialization until
+- * it's first used.  `openssl_ensure_initialized` will do the work
+- * under a mutex.
+- */
+-git_mutex openssl_mutex;
+-bool openssl_initialized;
+-
+ int git_openssl_stream_global_init(void)
+ {
+-#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
+-	return openssl_init();
+-#else
+ 	if (git_mutex_init(&openssl_mutex) != 0)
+ 		return -1;
+ 
+ 	return 0;
+-#endif
+ }
+ 
+ static int openssl_ensure_initialized(void)
+ {
+-#ifdef GIT_HTTPS_OPENSSL_DYNAMIC
+ 	int error = 0;
+ 
+-	if (git_mutex_lock(&openssl_mutex) != 0)
++	if (git_mutex_lock(&openssl_mutex) != 0) {
++		git_error_set(GIT_ERROR_THREAD, "could not lock the start of openssl");
+ 		return -1;
++	}
+ 
+ 	if (!openssl_initialized) {
++#ifdef GIT_HTTPS_OPENSSL_DYNAMIC
+ 		if ((error = git_openssl_stream_dynamic_init()) == 0)
++#endif
+ 			error = openssl_init();
+ 
+ 		openssl_initialized = !error;
+@@ -222,10 +225,6 @@ static int openssl_ensure_initialized(void)
+ 
+ 	error |= git_mutex_unlock(&openssl_mutex);
+ 	return error;
+-
+-#else
+-	return 0;
+-#endif
+ }
+ 
+ #if !defined(GIT_HTTPS_OPENSSL_LEGACY) && !defined(GIT_HTTPS_OPENSSL_DYNAMIC)
 ```
 
 ## Licence

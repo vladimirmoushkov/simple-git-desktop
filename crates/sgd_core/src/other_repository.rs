@@ -1,38 +1,38 @@
-//! Which kinds of repository the engine works in: `Git::open` asks [`unread_format`] for the repository of the call.
+//! Which kinds of repository the engine works in: `Git::open` asks [`formats_of`] for the repository of the call.
 //! A repository that is not the one the call is for (a submodule, a repository inside the working folder, the target of a
 //! push into a folder) is met later, under the write lock of another one, so [`open`] asks the same before the first write.
 //!
 //! libgit2 1.9 refused a repository with SHA-256 object names or a reftable at every open. libgit2 2.0 opens both, while
-//! the engine's own code still takes every id for SHA-1 and every reference for a file: it would then write an id of the
+//! most of the engine's own writes are proven for SHA-1 names and references in files only: they could write an id of the
 //! wrong kind into an index, or `HEAD` and a log as files into a reftable repository. [`open`] gives the same refusal
 //! with either libgit2.
 //!
 //! `write_guard` asks the same question of the repository a write is for.
 //!
-//! The two answers are apart, because `Git::open` may take a format for reading while a write still meets such a
+//! The two answers are apart, because `Git::open` takes both formats for reading while a write still meets such a
 //! repository under another one's lock, where `write_guard` does not see it.
 
 use crate::Cancel;
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
+use crate::state::Formats;
 use git2::Repository;
 use std::path::{Path, PathBuf};
 
-/// What the engine does not read or write yet, of what Git makes.
+/// What the engine does not write yet in another repository, of what Git makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnreadFormat {
+pub(crate) enum UnwrittenFormat {
     Sha256,
     References,
 }
 
-impl UnreadFormat {
+impl UnwrittenFormat {
     /// The end of a sentence that starts with the repository's name.
     pub(crate) fn reason(self) -> &'static str {
         match self {
-            UnreadFormat::Sha256 => "uses SHA-256 object names, which the built-in engine does not write yet",
-            UnreadFormat::References => {
-                "does not keep its references as files but in a reftable (extensions.refStorage), which the built-in \
-                 engine does not read yet"
+            UnwrittenFormat::Sha256 => "uses SHA-256 object names, which the built-in engine does not write yet",
+            UnwrittenFormat::References => {
+                "keeps its references in a reftable (extensions.refStorage), which the built-in engine does not write yet"
             }
         }
     }
@@ -41,7 +41,7 @@ impl UnreadFormat {
 /// Why [`open`] gave no repository.
 #[derive(Debug)]
 pub(crate) enum NotOpened {
-    Format(UnreadFormat),
+    Format(UnwrittenFormat),
     Git(git2::Error),
 }
 
@@ -68,23 +68,18 @@ pub(crate) fn open(folder: &Path) -> Result<Repository, NotOpened> {
 }
 
 /// The repository at `folder` for a pointer in a repository with the names `ids`: None when its names are of the other
-/// format.
+/// format. Only its HEAD is read, so it may be in a reftable.
 pub(crate) fn open_for_pointer(folder: &Path, ids: Format) -> Result<Option<Repository>, NotOpened> {
     let repository = match Repository::open(folder) {
         Ok(repository) => repository,
         Err(error) => match refused_format(&error) {
-            Some(UnreadFormat::Sha256) => return Ok(None),
+            Some(UnwrittenFormat::Sha256) => return Ok(None),
             Some(format) => return Err(NotOpened::Format(format)),
             None => return Err(NotOpened::Git(error)),
         },
     };
-    if Format::of(&repository).map_err(NotOpened::Git)? != ids {
-        return Ok(None);
-    }
-    match references_not_in_files(&repository).map_err(NotOpened::Git)? {
-        Some(format) => Err(NotOpened::Format(format)),
-        None => Ok(Some(repository)),
-    }
+    let same = Format::of(&repository).map_err(NotOpened::Git)? == ids;
+    Ok(same.then_some(repository))
 }
 
 /// Whether there is a repository at `folder`, of whatever kind.
@@ -95,24 +90,26 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
     }
 }
 
-/// The format of an open repository when the engine does not read it (libgit2 2.0 opens them all). SHA-256 object names
-/// are read; which writes run with them is for `write_guard` to say.
-pub(crate) fn unread_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
-    Format::of(repository)?; // a kind that is not known is an error
-    references_not_in_files(repository)
+/// How an open repository is kept; one that is not known is an error. All of them are read; which writes run in them is for
+/// `write_guard` to say.
+pub(crate) fn formats_of(repository: &Repository) -> Result<Formats, git2::Error> {
+    let own = repository.config()?.open_level(git2::ConfigLevel::Local);
+    let ids = Format::of(repository)?;
+    if Format::named_in(&own)? != ids {
+        // (the engine asks the configuration again later, without libgit2)
+        return Err(git2::Error::from_str("the object format is not the one the configuration names"));
+    }
+    Ok(Formats { ids, tables: crate::ref_store::tables_named_in(&own)? })
 }
 
 /// What is not SHA-1 with references in files. Git takes the two extensions from the repository's own `config` only.
-fn special_format(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
-    if Format::of(repository)? != Format::Sha1 {
-        return Ok(Some(UnreadFormat::Sha256));
-    }
-    references_not_in_files(repository)
-}
-
-fn references_not_in_files(repository: &Repository) -> Result<Option<UnreadFormat>, git2::Error> {
-    let own = repository.config()?.open_level(git2::ConfigLevel::Local);
-    Ok(crate::ref_store::tables_named_in(&own)?.then_some(UnreadFormat::References))
+fn special_format(repository: &Repository) -> Result<Option<UnwrittenFormat>, git2::Error> {
+    let kept = formats_of(repository)?;
+    Ok(match (kept.ids, kept.tables) {
+        (Format::Sha256, _) => Some(UnwrittenFormat::Sha256),
+        (Format::Sha1, true) => Some(UnwrittenFormat::References),
+        (Format::Sha1, false) => None,
+    })
 }
 
 /// The refusal of a clone, a fetch or a pull whose source has names of the other format. `source` is the format there.
@@ -201,9 +198,10 @@ fn format_of_source(source: &Path) -> Option<Format> {
     let config = git2::Config::open(&config).ok()?;
     match config.get_entry("extensions.objectformat") {
         // Git takes an extension from this file only, not from one it includes
-        Ok(entry) if entry.include_depth() == 0 => match entry.value_bytes() {
-            b"sha1" => Some(Format::Sha1),
-            b"sha256" => Some(Format::Sha256),
+        // Without a value Git stops ("missing value for 'extensions.objectformat'"): not a format that can be read.
+        Ok(entry) if entry.include_depth() == 0 => match entry.has_value().then(|| entry.value_bytes()) {
+            Some(b"sha1") => Some(Format::Sha1),
+            Some(b"sha256") => Some(Format::Sha256),
             _ => None,
         },
         Ok(_) => None,
@@ -213,12 +211,12 @@ fn format_of_source(source: &Path) -> Option<Format> {
 }
 
 /// The format that made libgit2 1.9 refuse the open. It has no error code of its own for it.
-fn refused_format(error: &git2::Error) -> Option<UnreadFormat> {
+fn refused_format(error: &git2::Error) -> Option<UnwrittenFormat> {
     let message = error.message();
     if message.contains("unknown object format 'sha256'") {
-        Some(UnreadFormat::Sha256)
+        Some(UnwrittenFormat::Sha256)
     } else if message.contains("unsupported extension name extensions.refstorage") {
-        Some(UnreadFormat::References)
+        Some(UnwrittenFormat::References)
     } else {
         None
     }

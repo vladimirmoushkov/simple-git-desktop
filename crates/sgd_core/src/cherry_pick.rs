@@ -8,6 +8,7 @@
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled, invalid_argument};
 use crate::model::*;
+use crate::native_write::declined;
 use crate::parse::{ensure_object_id, is_object_id, lines, operation};
 use crate::process::{GitResult, RunOptions, StreamOptions, git_error, safe_error};
 use crate::progress::{Progress, TrackedOperation};
@@ -56,7 +57,9 @@ impl Git {
                 return Err(git_error(format!("{operation}. Finish it first."), -1));
             }
             if self.is_native() {
-                return crate::native_write::pick::cherry_pick(self, location, commits, options, progress, cancel);
+                let words = if commits.len() == 1 { declined::PICK_ONE } else { declined::PICK_SEVERAL };
+                return crate::native_write::pick::cherry_pick(self, location, commits, options, progress, cancel)
+                    .map_err(|error| declined::in_words(error, words));
             }
             let head = self.resolve_tip(location)?;
             let mut args: Vec<String> = vec!["cherry-pick".into()];
@@ -150,11 +153,12 @@ impl Git {
         self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
             let directory = require_worktree(location)?;
             if self.is_native() {
-                return if step == "--skip" {
+                let result = if step == "--skip" {
                     crate::native_write::pick::skip_cherry_pick(self, location, progress, cancel)
                 } else {
                     crate::native_write::pick::continue_cherry_pick(self, location, progress, cancel)
                 };
+                return result.map_err(|error| declined::in_words(error, declined::PICK_ON));
             }
             let Some(before) = sequencer_files(&location.git_directory)? else {
                 return Err(git_error("No cherry-pick is in progress.", -1));

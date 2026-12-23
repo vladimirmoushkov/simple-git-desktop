@@ -8,10 +8,12 @@ pub(crate) mod files;
 pub mod head;
 mod logs;
 pub mod refs;
+mod replaced;
 pub(crate) mod stash_log;
 
 pub(crate) use batch::{Batch, ref_error, update, update_ref};
 pub(crate) use logs::{StagedLog, log_file, log_identity, logs_head, record_reset_to_head, remove_log};
+pub(crate) use replaced::has_replaced;
 
 // what the modules below reach as `super::..`
 use crate::native_write::{failpoint, fatal, identity, index_txn, lock_error, lock_file, merge_state};
@@ -27,15 +29,8 @@ pub(crate) fn has_tables(common: &Path) -> bool {
 /// Whether the repository with this Git folder keeps its references in something else than files, by its configuration
 /// (`extensions.refStorage` in its [`own_config`](crate::object_id::own_config)), as Git decides it.
 pub(crate) fn tables_named_in(own: &Result<git2::Config, git2::Error>) -> Result<bool, git2::Error> {
-    let storage = match own {
-        Ok(config) => config.get_string("extensions.refstorage"),
-        Err(error) => Err(git2::Error::new(error.code(), error.class(), error.message())),
-    };
-    match storage {
-        Ok(storage) => Ok(!storage.eq_ignore_ascii_case("files")),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
+    let storage = crate::object_id::extension_in(own, "refstorage")?;
+    Ok(storage.is_some_and(|storage| !storage.eq_ignore_ascii_case("files")))
 }
 
 /// What HEAD holds in the Git folder `git_dir`: a worktree's own folder, the common one for the main worktree, or a

@@ -443,9 +443,10 @@ fn a_mode_change_that_meets_a_move_is_refused() {
     }
 }
 
-/// A merge attribute only matters for a file that both sides changed.
+/// A merge attribute only matters for a file that both sides changed, and only the rule for that file: a rule for others in
+/// the same `.gitattributes` refuses nothing. (`native_merge_attributes.rs` has the rules that are followed.)
 #[test]
-fn a_merge_attribute_refuses_only_when_a_file_must_be_merged_by_content() {
+fn a_merge_attribute_for_other_files_refuses_nothing() {
     let edited = LINES.replace("zeta six", "zeta SIX");
     let other = LINES.replace("alpha one", "alpha ONE");
     let base = [("a.txt", LINES), ("b.txt", "bee\n"), (".gitattributes", "*.dat merge=union\n")];
@@ -453,10 +454,10 @@ fn a_merge_attribute_refuses_only_when_a_file_must_be_merged_by_content() {
     let (_s, dir, o, t) =
         history("attr_apart", &base, &[("a.txt", Some(edited.as_str()))], &[("b.txt", Some("bee 2\n"))]);
     assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
-    // the same file edited on both sides: the attribute may choose the driver
+    // the same file edited on both sides, a rule for other files
     let (_s, dir, o, t) =
         history("attr_same", &base, &[("a.txt", Some(edited.as_str()))], &[("a.txt", Some(other.as_str()))]);
-    assert_eq!(answer(&dir, &o, &t), Err("attributes".to_string()));
+    assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
 }
 
 /// A rename that is close to the threshold, an edit on the other side, is refused (the two measures may differ there).
@@ -785,7 +786,9 @@ fn merge_speed_against_git_merge_tree() {
         .ok()
         .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
         .unwrap_or_else(|| vec![10, 1_000, 5_000]);
-    measure_merge_speed("merge_speed", &sizes, None);
+    // SGD_SPEED_IGNORECASE=true: the cell of Windows' and macOS' default (S6: the case check read every folder then)
+    let ignorecase = std::env::var("SGD_SPEED_IGNORECASE").unwrap_or_else(|_| "false".to_string());
+    measure_merge_speed("merge_speed", &sizes, None, &ignorecase);
 }
 
 /// The limit of the plan: the engine's merge, with the objects loose, takes at most 1.5 times what `git merge-tree
@@ -798,18 +801,19 @@ fn a_merge_with_loose_objects_timing_is_at_most_one_and_a_half_times_merge_tree(
         eprintln!("not measured: this build is not optimised");
         return;
     }
-    measure_merge_speed("merge_speed_limit", &[1_000], Some(1.5));
+    // core.ignorecase on is the default of Windows and macOS
+    for ignorecase in ["false", "true"] {
+        measure_merge_speed("merge_speed_limit", &[1_000], Some(1.5), ignorecase);
+    }
 }
 
-fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
+fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>, ignorecase: &str) {
     use std::time::Instant;
     let sandbox = Sandbox::new(name);
     let dir = sandbox.path("r");
     std::fs::create_dir_all(&dir).unwrap();
     git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
-    // SGD_SPEED_IGNORECASE=true: the cell of Windows' and macOS' default (S6: the case check read every folder then)
-    let ignorecase = std::env::var("SGD_SPEED_IGNORECASE").unwrap_or_else(|_| "false".to_string());
-    git_ok(&dir, &["config", "core.ignorecase", &ignorecase]);
+    git_ok(&dir, &["config", "core.ignorecase", ignorecase]);
     git_ok(&dir, &["config", "gc.auto", "0"]);
     let body = |i: usize| -> String { (0..12).map(|n| format!("file {i} line {n}: the quick brown fox\n")).collect() };
     for i in 0..10_000 {
@@ -889,6 +893,191 @@ fn measure_merge_speed(name: &str, sizes: &[usize], limit: Option<f64>) {
             );
         }
     }
+}
+
+/// A merge with 1,000 conflicts in 100 folders, the whole of it against `git merge` (the medians in ms). Each folder has its
+/// own `.gitattributes`, so attributes that are read again for every file show.
+fn measure_conflicts(ignorecase: &str, reps: usize) -> (f64, f64) {
+    let sandbox = Sandbox::new("merge_conflicts_speed");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", ignorecase]);
+    git_ok(&dir, &["config", "gc.auto", "0"]);
+    let body = |i: usize, five: &str| -> String {
+        (0..12).map(|n| format!("file {i} line {n}: {}\n", if n == 5 { five } else { "the quick fox" })).collect()
+    };
+    let files = |five: &str| {
+        for i in 0..1_000 {
+            write(&dir, &format!("d{:03}/f{i}.txt", i / 10), &body(i, five));
+        }
+    };
+    files("base");
+    for folder in 0..100 {
+        write(&dir, &format!("d{folder:03}/.gitattributes"), "*.dat -merge\n*.bin binary\n");
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    git_ok(&dir, &["branch", "-q", "side"]);
+    for branch in ["side", "main"] {
+        git_ok(&dir, &["switch", "-q", branch]);
+        files(branch);
+        git_ok(&dir, &["add", "-A"]);
+        git_dated_ok(&dir, T0 + 100, &["commit", "-q", "-m", branch]);
+    }
+    let (main, side) = (head_id(&dir), git_ok(&dir, &["rev-parse", "side"]).trim().to_string());
+    let mut times = [Vec::new(), Vec::new()];
+    for turn in 0..2 * reps {
+        let engine = (turn + turn / 2) % 2 == 1;
+        git_ok(&dir, &["reset", "-q", "--hard", &main]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        git_ok(&dir, &["update-index", "-q", "--refresh"]);
+        let start = std::time::Instant::now();
+        if engine {
+            merge_or_pick(&dir, &main, &side, false).unwrap_err();
+        } else {
+            assert_eq!(git_dated_try(&dir, T0 + 5_000, &["merge", "-q", "--no-edit", "side"]).code, 1);
+        }
+        times[usize::from(engine)].push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(git_ok(&dir, &["diff", "--name-only", "--diff-filter=U"]).lines().count(), 1_000);
+    }
+    let [git, engine] = times.map(|mut v| {
+        v.sort_by(f64::total_cmp);
+        println!(
+            "SPEED|1,000 conflicts|ignorecase {ignorecase}|least {:.1} most {:.1} of {reps}",
+            v[0],
+            v[v.len() - 1]
+        );
+        v[v.len() / 2]
+    });
+    println!(
+        "SPEED|1,000 conflicts|ignorecase {ignorecase}|git merge {git:.1} ms|engine {engine:.1} ms|{:.2}",
+        engine / git
+    );
+    (git, engine)
+}
+
+/// `SGD_SPEED_REPS`: the turns.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn conflicts_speed_against_git_merge() {
+    let reps: usize = std::env::var("SGD_SPEED_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+    for ignorecase in ["false", "true"] {
+        measure_conflicts(ignorecase, reps);
+    }
+}
+
+/// A path whose kind changes (file, link, submodule) while its id does not: the bytes of the file are the link's target,
+/// and the submodule's commit has the blob's id. The other side changes the content. It is never "one side's content".
+#[test]
+fn a_change_of_kind_with_the_same_id_is_no_content_of_one_side() {
+    let (_sandbox, dir) = {
+        let sandbox = Sandbox::new("same_id_kinds");
+        let dir = sandbox.path("r");
+        std::fs::create_dir_all(&dir).unwrap();
+        (sandbox, dir)
+    };
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", "false"]);
+    let repo = git2::Repository::open(&dir).unwrap();
+    let (same, edited) = (repo.blob(b"target").unwrap(), repo.blob(b"other target").unwrap());
+    let kinds = [0o100644, 0o100755, 0o120000, 0o160000];
+    let (mut answered, mut refused) = (0, 0);
+    for base in kinds {
+        for changed in kinds {
+            for other in kinds {
+                for flip in [false, true] {
+                    // one side has the base's id in another kind, the other side has another content
+                    let side = |mode: u32, id| {
+                        [("k.txt".to_string(), (0o100644, edited)), ("p".to_string(), (mode, id))].into()
+                    };
+                    let base_id = commit(&repo, &side(base, same), None, 0);
+                    let one = commit(&repo, &side(changed, same), Some(base_id), 100);
+                    let two = commit(&repo, &side(other, edited), Some(base_id), 200);
+                    let (o, t) = if flip { (two, one) } else { (one, two) };
+                    let case = format!("{base:o}, {changed:o} with the same id, {other:o} edited, flipped {flip}");
+                    for route in [Route::Changed, Route::Whole] {
+                        match compute_by(&repo, None, o, t, route).unwrap() {
+                            Err(_) => refused += 1,
+                            Ok(computed) => {
+                                answered += 1;
+                                let oracle = run_oracle(&dir, &o.to_string(), &t.to_string());
+                                if let Err(difference) = judge(&oracle, &dir, &repo, computed) {
+                                    panic!("{case}, {route:?}: {difference}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("EVIDENCE|same id, another kind|{answered} answered as Git, {refused} refused by name");
+    assert!(answered >= 32, "at least the changes of mode are merged: {answered}");
+}
+
+/// The whole merge (the computation, the guard, the checkout, the index and the commit) against `git merge`, in turns, with
+/// `core.ignorecase` off and on: 10,000 files, loose objects; 1,000 files changed on each side and no conflict, then 20 on
+/// each side and 0, 1, 10 and 50 conflicts. `SGD_SPEED_REPS`: the turns.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn whole_merge_speed_against_git_merge() {
+    let reps: usize = std::env::var("SGD_SPEED_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(31);
+    for (changed, conflicts) in [(1_000, 0), (20, 0), (20, 1), (20, 10), (20, 50)] {
+        for ignorecase in ["false", "true"] {
+            measure_whole_merge(ignorecase, changed, conflicts, reps);
+        }
+    }
+}
+
+fn measure_whole_merge(ignorecase: &str, changed: usize, conflicts: usize, reps: usize) {
+    let sandbox = Sandbox::new("whole_merge_speed");
+    let dir = sandbox.path("r");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(&dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&dir, &["config", "core.ignorecase", ignorecase]);
+    git_ok(&dir, &["config", "gc.auto", "0"]);
+    let body = |i: usize| (0..12).map(|n| format!("file {i} line {n}: the quick brown fox\n")).collect::<String>();
+    let put = |i: usize, text: &str| write(&dir, &format!("d{:03}/f{i}.txt", i / 100), text);
+    for i in 0..10_000 {
+        put(i, &body(i));
+    }
+    git_ok(&dir, &["add", "-A"]);
+    git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
+    git_ok(&dir, &["branch", "-q", "side"]);
+    for (branch, first) in [("side", 5_000), ("main", 0)] {
+        git_ok(&dir, &["switch", "-q", branch]);
+        for i in (first..first + changed).chain((0..conflicts).map(|n| 9_000 + n * 20)) {
+            put(i, &format!("{}extra {branch}\n", body(i)));
+        }
+        git_ok(&dir, &["add", "-A"]);
+        git_dated_ok(&dir, T0 + 100, &["commit", "-q", "-m", branch]);
+    }
+    let (main, side) = (head_id(&dir), git_ok(&dir, &["rev-parse", "side"]).trim().to_string());
+    let mut times = [Vec::new(), Vec::new()];
+    for turn in 0..2 * reps {
+        let engine = (turn + turn / 2) % 2 == 1;
+        git_ok(&dir, &["reset", "-q", "--hard", &main]);
+        // (the index is older than the next change: no entry is racily clean in either)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        git_ok(&dir, &["update-index", "-q", "--refresh"]);
+        let start = std::time::Instant::now();
+        let clean = if engine {
+            merge_or_pick(&dir, &main, &side, false).is_ok()
+        } else {
+            git_dated_try(&dir, T0 + 5_000, &["merge", "-q", "--no-edit", "side"]).ok()
+        };
+        times[usize::from(engine)].push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(clean, conflicts == 0);
+        assert_eq!(git_ok(&dir, &["diff", "--name-only", "--diff-filter=U"]).lines().count(), conflicts);
+    }
+    let [git, engine] = times.map(|mut v| {
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[v.len() / 4], v[0])
+    });
+    let ratio = engine.0 / git.0;
+    println!("SPEED|changed {changed}, conflicts {conflicts}, ignorecase {ignorecase}|git merge {git:.1?} ms");
+    println!("SPEED|  engine {engine:.1?} ms (median, quarter, least of {reps})|{ratio:.2} times");
 }
 
 /// A cherry-pick (a stash apply) merges with a base that is not the merge base: the picked commit's parent.
@@ -1007,48 +1196,280 @@ fn history_of_trees(
     (sandbox, dir, o, t)
 }
 
-/// S6, decision 2: with core.ignorecase on, a case clash refuses the merge only when a changed path is part of it; a
-/// clash the checkout already has, between paths neither side touched, is merged as Git merges it. With it off nothing
-/// is refused for capitals. Both orders of the sides.
+/// With core.ignorecase on, a name that differs only in capitals from another one refuses a merge that would write it, or
+/// something in a folder of that name; a clash HEAD has already is merged as Git merges it. With it off nothing is refused
+/// for capitals. The merge as computed is Git's in every case: the refusal is the move's, before anything is changed.
 #[test]
-fn a_case_clash_refuses_only_when_a_changed_path_is_part_of_it() {
+fn a_case_clash_refuses_only_when_the_merge_would_write_a_path_of_it() {
     // (path, text, or none for a deletion)
     type Edits<'a> = Vec<(&'a str, Option<&'a str>)>;
-    let base: &[(&str, &str)] =
-        &[("foo/y.txt", "y\n"), ("k.txt", "keep\n"), ("A.txt", "upper\n"), ("a.txt", "lower\n")];
-    // (name, ours, theirs, refused with ignorecase on)
-    let cases: [(&str, Edits, Edits, bool); 5] = [
-        ("new folder spelling", vec![("Foo/x.txt", Some("x\n"))], vec![("k.txt", Some("kept\n"))], true),
-        ("new file spelling", vec![("K.TXT", Some("other\n"))], vec![("n.txt", Some("n\n"))], true),
-        ("old clash, change elsewhere", vec![("k.txt", Some("kept\n"))], vec![("n.txt", Some("n\n"))], false),
-        ("old clash, one of it changed", vec![("A.txt", Some("upper changed\n"))], vec![("n.txt", Some("n\n"))], true),
-        ("both sides new spellings", vec![("Foo/x.txt", Some("x\n"))], vec![("FOO/z.txt", Some("z\n"))], true),
+    let plain: &[(&str, &str)] = &[("foo/y.txt", "y\n"), ("k.txt", "keep\n"), ("p/q/a.txt", "a\n")];
+    let clashing: &[(&str, &str)] = &[("k.txt", "keep\n"), ("A.txt", "upper\n"), ("a.txt", "lower\n")];
+    // (name, base, ours, theirs, refused when `theirs` is merged into `ours`, and the other way round)
+    #[allow(clippy::type_complexity)]
+    let cases: [(&str, &[(&str, &str)], Edits, Edits, [bool; 2]); 7] = [
+        ("new folder", plain, vec![("k.txt", Some("kept\n"))], vec![("Foo/x.txt", Some("x\n"))], [true, false]),
+        ("new file", plain, vec![("n.txt", Some("n\n"))], vec![("K.TXT", Some("other\n"))], [true, false]),
+        // in a folder only one side changed, which the merge does not read
+        ("deep", plain, vec![("n.txt", Some("n\n"))], vec![("p/q/A.txt", Some("other\n"))], [true, false]),
+        ("both new", plain, vec![("Foo/x.txt", Some("x\n"))], vec![("FOO/z.txt", Some("z\n"))], [true, true]),
+        ("old, elsewhere", clashing, vec![("k.txt", Some("kept\n"))], vec![("n.txt", Some("n\n"))], [false, false]),
+        ("old, one of it", clashing, vec![("n.txt", Some("n\n"))], vec![("A.txt", Some("changed\n"))], [true, false]),
+        ("old, one goes", clashing, vec![("n.txt", Some("n\n"))], vec![("A.txt", None)], [false, false]),
     ];
-    let mut answered = 0;
     for ignorecase in [true, false] {
-        for (name, ours, theirs, refused) in &cases {
+        for (name, base, ours, theirs, refused) in &cases {
             for flip in [false, true] {
-                let (o, t) = if flip { (theirs, ours) } else { (ours, theirs) };
-                let (_sandbox, dir, o_id, t_id) =
-                    history_of_trees(&format!("case_{}", name.replace(' ', "_")), ignorecase, base, o, t);
-                match answer(&dir, &o_id, &t_id) {
-                    Err(reason) => {
-                        assert!(
-                            ignorecase && *refused,
-                            "{name} (ignorecase {ignorecase}, flipped {flip}) refused: {reason}"
-                        );
-                        assert_eq!(reason, "case", "{name}");
+                for pick in [false, true] {
+                    let case = format!("{name}, ignorecase {ignorecase}, flipped {flip}, pick {pick}");
+                    let (o, t) = if flip { (theirs, ours) } else { (ours, theirs) };
+                    let (_sandbox, dir, o_id, t_id) = history_of_trees("case_clash", ignorecase, base, o, t);
+                    assert_eq!(answer(&dir, &o_id, &t_id), Ok("both merge cleanly to the same tree"), "{case}");
+                    // a checkout that has both names needs a disk that tells them apart
+                    if cfg!(not(target_os = "linux")) && (*base == clashing || flip || *name == "both new") {
+                        continue;
                     }
-                    Ok(_) => {
-                        assert!(!(ignorecase && *refused), "{name} (flipped {flip}) was answered, not refused");
-                        answered += 1;
+                    let Oracle::Clean(tree) = run_oracle(&dir, &o_id, &t_id) else { panic!("{case}: Git merges it") };
+                    git_ok(&dir, &["checkout", "-q", "-f", "-B", "main", &o_id]);
+                    git_ok(&dir, &["branch", "-q", "side", &t_id]);
+                    let before = (snapshot(&dir), git_folder_files(&dir));
+                    match (merge_or_pick(&dir, &o_id, &t_id, pick), ignorecase && refused[usize::from(flip)]) {
+                        (Err(error), true) => {
+                            assert!(sgd_core::unsupported(&error).is_some(), "{case}: {error:#}");
+                            let said = format!("{error:#}");
+                            assert_eq!(support::merges::plain_words(&said), Ok(()), "{case}");
+                            assert!(said.contains("only in capitals"), "{case}: {said}");
+                            assert_eq!(before.1, git_folder_files(&dir), "{case}: a state file changed");
+                            assert_eq!(before.0, snapshot(&dir), "{case}");
+                        }
+                        (Ok(()), false) => {
+                            assert_eq!(git_ok(&dir, &["rev-parse", "HEAD^{tree}"]).trim(), tree, "{case}");
+                            assert_eq!(git_ok(&dir, &["status", "--porcelain"]), "", "{case}");
+                        }
+                        (result, _) => panic!("{case}: {result:?}"),
                     }
                 }
             }
         }
     }
-    // ignorecase on: one case of five is answered, both orders; off: all five, both orders
-    assert_eq!(answered, 2 + 2 * 5, "the cases answered like Git");
+}
+
+/// A stash that brings such a name is refused the same way.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stash_with_a_case_clash_is_not_applied() {
+    for (ignorecase, stashed) in [(true, "Foo/x.txt"), (true, "K.TXT"), (true, "n.txt"), (false, "Foo/x.txt")] {
+        let base = [("foo/y.txt", "y\n"), ("k.txt", "keep\n")];
+        let (_sandbox, dir, o, _) = history_of_trees("case_stash", false, &base, &[("k.txt", Some("kept\n"))], &[]);
+        git_ok(&dir, &["checkout", "-q", "-f", "-B", "main", &format!("{o}~1")]);
+        write(&dir, stashed, "stashed\n");
+        git_ok(&dir, &["add", "-A"]);
+        git_dated_ok(&dir, T0 + 300, &["stash", "push", "-q"]);
+        git_ok(&dir, &["reset", "-q", "--hard", &o]);
+        git_ok(&dir, &["config", "core.ignorecase", if ignorecase { "true" } else { "false" }]);
+        let before = snapshot(&dir);
+        let (git, at) = (native_dated(T0 + 5_000), location(&dir));
+        let stash = git.stashes(&at).unwrap().remove(0);
+        let result = git.apply_stash(&at, &stash, false, &sgd_core::Cancel::new());
+        if ignorecase && stashed != "n.txt" {
+            let error = result.expect_err(stashed);
+            assert!(sgd_core::unsupported(&error).is_some(), "{stashed}: {error:#}");
+            assert!(format!("{error:#}").contains("only in capitals"), "{stashed}: {error:#}");
+            assert_eq!(before, snapshot(&dir), "{stashed}");
+        } else {
+            result.unwrap_or_else(|error| panic!("{stashed}, ignorecase {ignorecase}: {error:#}"));
+            assert_eq!(read(&dir, stashed), "stashed\n");
+        }
+    }
+}
+
+/// The files right in the Git folder with their bytes (HEAD, index, the state files).
+fn git_folder_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(git_dir(dir))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| (entry.file_name().into_string().unwrap(), std::fs::read(entry.path()).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// The engine's whole merge of `side`, or the cherry-pick of its commit, onto `main`.
+fn merge_or_pick(dir: &Path, main: &str, side: &str, pick: bool) -> anyhow::Result<()> {
+    let (git, place, cancel) = (native_dated(T0 + 5_000), location(dir), sgd_core::Cancel::new());
+    if pick {
+        git.cherry_pick(&place, &[side.to_string()], &Default::default(), None, &cancel).map(|_| ())
+    } else {
+        git.merge_branch(&place, "main", main, "side", None, &cancel)
+    }
+}
+
+/// The loose object of `id` in the repository at `dir`.
+fn loose(dir: &Path, id: &str) -> std::path::PathBuf {
+    git_dir(dir).join("objects").join(&id[..2]).join(&id[2..])
+}
+
+/// A folder only one side changed is taken by its id, as Git takes it: its trees are not read. They are taken away here,
+/// and the merge is Git's all the same; a folder both sides changed is read, and without its tree there is no merge.
+#[test]
+fn a_folder_only_one_side_changed_is_not_read() {
+    let base: Vec<(String, String)> = ["mine", "theirs", "both", "still"]
+        .iter()
+        .flat_map(|folder| {
+            ["a.txt", "deep/b.txt"].map(|name| (format!("{folder}/{name}"), format!("{folder} {name}\n")))
+        })
+        .collect();
+    let base: Vec<(&str, &str)> = base.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    // an edit, a deletion with an addition (a move, to Git), and one file each in the folder both changed
+    let ours = [
+        ("mine/a.txt", Some("ours\n")),
+        ("mine/deep/b.txt", None),
+        ("mine/deep/moved.txt", Some("mine deep/b.txt\n")),
+        ("both/a.txt", Some("ours\n")),
+    ];
+    let theirs =
+        [("theirs/deep/b.txt", Some("theirs\n")), ("theirs/new.txt", Some("n\n")), ("both/deep/b.txt", Some("t\n"))];
+    let (_sandbox, dir, o, t) = history_of_trees("one_sided_unread", false, &base, &ours, &theirs);
+    let Oracle::Clean(expected) = run_oracle(&dir, &o, &t) else { panic!("Git merges it") };
+    let merged = || -> Result<String, String> {
+        let repo = git2::Repository::open(&dir).unwrap();
+        let id = |text: &str| git2::Oid::from_str(text).unwrap();
+        match compute(&repo, id(&o), id(&t)) {
+            Ok(Ok(computed)) => Ok(computed.write_tree(&repo).unwrap().to_string()),
+            Ok(Err(refusal)) => Err(refusal.to_string()),
+            Err(error) => Err(format!("{error:#}")),
+        }
+    };
+    let base_id = git_ok(&dir, &["merge-base", &o, &t]).trim().to_string();
+    let mut trees: BTreeSet<String> = BTreeSet::new();
+    for commit in [&o, &t, &base_id] {
+        for folder in ["mine", "mine/deep", "theirs", "theirs/deep", "still", "still/deep"] {
+            trees.insert(git_ok(&dir, &["rev-parse", &format!("{commit}:{folder}")]).trim().to_string());
+        }
+    }
+    assert_eq!(trees.len(), 6 + 4, "two versions of the four changed folders, one of the others");
+    let kept = git_ok(&dir, &["rev-parse", &format!("{o}:both")]).trim().to_string();
+    for tree in &trees {
+        std::fs::remove_file(loose(&dir, tree)).unwrap();
+    }
+    assert_eq!(merged(), Ok(expected), "merged without those folders");
+    std::fs::remove_file(loose(&dir, &kept)).unwrap();
+    assert!(merged().is_err(), "the folder both sides changed is needed");
+}
+
+/// A folder of the other side whose tree is missing or damaged: the merge does not read it, so the move to the result
+/// has to stop, before it changes a file, the index, a reference or a state file.
+#[test]
+fn a_folder_that_cannot_be_read_stops_the_merge_and_the_pick_with_nothing_changed() {
+    let base = [("mine/a.txt", "a\n"), ("theirs/a.txt", "a\n"), ("theirs/deep/b.txt", "b\n"), ("k.txt", "k\n")];
+    let ours = [("mine/a.txt", Some("ours\n")), ("mine/new.txt", Some("n\n"))];
+    let theirs = [("theirs/deep/b.txt", Some("theirs\n")), ("k.txt", Some("kept\n"))];
+    for ignorecase in [false, true] {
+        for damaged in [false, true] {
+            for folder in ["theirs", "theirs/deep"] {
+                for pick in [false, true] {
+                    let case = format!("ignorecase {ignorecase}, damaged {damaged}, {folder}, pick {pick}");
+                    let (_sandbox, dir, o, t) = history_of_trees("unread_folder", ignorecase, &base, &ours, &theirs);
+                    git_ok(&dir, &["checkout", "-q", "-f", "-B", "main", &o]);
+                    git_ok(&dir, &["branch", "-q", "side", &t]);
+                    let before = (snapshot(&dir), git_folder_files(&dir));
+                    let object = loose(&dir, git_ok(&dir, &["rev-parse", &format!("{t}:{folder}")]).trim());
+                    let bytes = std::fs::read(&object).unwrap();
+                    std::fs::remove_file(&object).unwrap();
+                    if damaged {
+                        std::fs::write(&object, &bytes[..bytes.len() / 2]).unwrap();
+                    }
+                    let result = merge_or_pick(&dir, &o, &t, pick);
+                    let error = result.expect_err(&case);
+                    if damaged {
+                        std::fs::remove_file(&object).unwrap();
+                    }
+                    let said = format!("{error:#}");
+                    assert!(said.to_lowercase().contains("nothing was changed"), "{case}: {said}");
+                    // (the snapshot asks Git, so it needs the object again; the state files are looked at first)
+                    let state = git_folder_files(&dir);
+                    std::fs::write(&object, &bytes).unwrap();
+                    let after = (snapshot(&dir), state);
+                    assert_eq!(before, after, "{case}: {said}");
+                }
+            }
+        }
+    }
+}
+
+/// The same for a stash apply.
+#[test]
+fn a_folder_that_cannot_be_read_stops_a_stash_apply_with_nothing_changed() {
+    let base = [("mine/a.txt", "a\n"), ("theirs/a.txt", "a\n"), ("theirs/deep/b.txt", "b\n")];
+    for ignorecase in [false, true] {
+        for damaged in [false, true] {
+            for folder in ["theirs", "theirs/deep"] {
+                let case = format!("ignorecase {ignorecase}, damaged {damaged}, {folder}");
+                let ours = [("mine/a.txt", Some("ours\n"))];
+                let (_sandbox, dir, o, _) = history_of_trees("unread_stash", ignorecase, &base, &ours, &[]);
+                git_ok(&dir, &["checkout", "-q", "-f", "-B", "main", &format!("{o}~1")]);
+                write(&dir, "theirs/deep/b.txt", "stashed\n");
+                git_dated_ok(&dir, T0 + 300, &["stash", "push", "-q"]);
+                git_ok(&dir, &["reset", "-q", "--hard", &o]);
+                let before = (snapshot(&dir), git_folder_files(&dir));
+                let (git, at) = (native_dated(T0 + 5_000), location(&dir));
+                let stash = git.stashes(&at).unwrap().remove(0);
+                let object = loose(&dir, git_ok(&dir, &["rev-parse", &format!("stash@{{0}}:{folder}")]).trim());
+                let bytes = std::fs::read(&object).unwrap();
+                std::fs::remove_file(&object).unwrap();
+                if damaged {
+                    std::fs::write(&object, &bytes[..bytes.len() / 2]).unwrap();
+                }
+                let error = git.apply_stash(&at, &stash, false, &sgd_core::Cancel::new()).expect_err(&case);
+                let state = git_folder_files(&dir);
+                let _ = std::fs::remove_file(&object);
+                std::fs::write(&object, &bytes).unwrap();
+                assert_eq!(before, (snapshot(&dir), state), "{case}: {error:#}");
+            }
+        }
+    }
+}
+
+/// What only one side did in a folder of its own refuses no merge (Git does not look there): files that could each be the
+/// rename of another, and more moves than the rename limit. Where the other side touched one of the files a move could
+/// end at, the merge is refused as before.
+#[test]
+fn moves_inside_a_folder_only_one_side_changed_refuse_nothing() {
+    let other = LINES.replace("zeta six", "zeta other");
+    let base = [("p/s.txt", LINES), ("p/t.txt", other.as_str()), ("p/keep.txt", "keep\n"), ("k.txt", "k\n")];
+    let similar = vec![("p/s.txt", None), ("p/one.txt", Some(LINES)), ("p/two.txt", Some(LINES))];
+    let many = vec![
+        ("p/s.txt", None),
+        ("p/t.txt", None),
+        ("p/one.txt", Some("quite another text\n")),
+        ("p/two.txt", Some("and one more\n")),
+    ];
+    let elsewhere = vec![("k.txt", Some("kept\n"))];
+    for (name, limit, ours, theirs, refused) in [
+        ("similar files", None, similar.clone(), elsewhere.clone(), None),
+        ("more moves than the limit", Some("1"), many, elsewhere, None),
+        (
+            "similar files, one end met",
+            None,
+            [similar, vec![("top.txt", Some(LINES))]].concat(),
+            vec![("top.txt", Some("theirs\n"))],
+            Some("similar files"),
+        ),
+    ] {
+        for flip in [false, true] {
+            let (o, t) = if flip { (&theirs, &ours) } else { (&ours, &theirs) };
+            let (_sandbox, dir, o_id, t_id) = history_of_trees("one_sided_moves", false, &base, o, t);
+            if let Some(limit) = limit {
+                git_ok(&dir, &["config", "merge.renameLimit", limit]);
+            }
+            let said = answer(&dir, &o_id, &t_id);
+            match refused {
+                None => assert_eq!(said, Ok("both merge cleanly to the same tree"), "{name} (flipped {flip})"),
+                Some(reason) => assert_eq!(said, Err(reason.to_string()), "{name} (flipped {flip})"),
+            }
+        }
+    }
 }
 
 /// The submodule rule from the sides (S6 phase 1): a submodule changed on one side merges as Git merges it, also with
@@ -1147,19 +1568,33 @@ fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
                 c.is_clean().then(|| c.write_tree(&repo).unwrap())
             ),
         };
-        assert_eq!(
+        // The whole route reads every folder, so it refuses for moves in a folder only one side changed; the other does not
+        // look there, as Git does not. Its answer is then held against Git's below, alone.
+        let only_changed = match (&on, &off) {
+            (Ok(on), Err(refusal)) => on.from_changes && refusal.reason == "similar files",
+            // (both refuse; the other finds its own reason first)
+            (Err(_), Err(refusal)) => refusal.reason == "similar files",
+            _ => false,
+        };
+        assert!(
+            only_changed || shown(&on) == shown(&off),
+            "the routes differ: {}\nand {}\ncase {case} (merge.renames {}): base {base:?}\nours {:?}\ntheirs {:?}",
             shown(&on),
             shown(&off),
-            "case {case} (merge.renames {}): base {base:?}\nours {:?}\ntheirs {:?}",
             !renames_off,
             sides[0],
             sides[1]
         );
-        let (Ok(on), Ok(off)) = (on, off) else {
+        let (Ok(on), off) = (on, off.ok()) else {
             *counts.entry("refused by both routes").or_default() += 1;
             continue;
         };
-        assert!(!off.from_changes && off.index.is_some(), "case {case}: the whole route is libgit2's");
+        match &off {
+            Some(off) => {
+                assert!(!off.from_changes && off.index.is_some(), "case {case}: the whole route is libgit2's");
+            }
+            None => *counts.entry("refused by the whole route alone").or_default() += 1,
+        }
         if on.from_changes {
             *counts.entry("built from the changed folders").or_default() += 1;
             if !on.is_clean() {
@@ -1206,6 +1641,12 @@ fn the_merge_built_from_the_changed_folders_is_libgit2s_and_gits() {
             let ours = on.auto_merged.iter().map(|path| std::str::from_utf8(path).unwrap()).collect::<BTreeSet<_>>();
             assert_eq!(ours, said, "case {case}: the files Git says it merges by content");
         }
+        let Some(off) = off else {
+            if let Err(difference) = judge(&oracle, &dir, &repo, on) {
+                panic!("case {case}: the changed folders alone answered, and differ from Git: {difference}");
+            }
+            continue;
+        };
         match (judge(&oracle, &dir, &repo, on), judge(&oracle, &dir, &repo, off)) {
             (Ok(_), Ok(_)) => {}
             (Err(on), Err(_)) => both_differ.push(format!("case {case} (from changes {from_changes}): {on}")),
@@ -1547,19 +1988,22 @@ fn old_modes_and_empty_folders_are_kept_or_cleaned_as_git_does() {
                     };
                     let mut count = |what: &str| *counts.entry(format!("{odd}: {what}")).or_default() += 1;
                     let (changed, whole) = (answer(Route::Changed), answer(Route::Whole));
-                    let (Some((changed, taken)), Some((whole, _))) = (&changed, &whole) else {
-                        assert_eq!(changed.is_none(), whole.is_none(), "{case}: refused on one route only");
+                    // (libgit2's merge refuses an old mode by name: it cannot tell which folders Git leaves alone)
+                    let Some((changed, taken)) = &changed else {
+                        assert!(whole.is_none(), "{case}: refused on the new route only");
                         count("refused by both routes");
                         continue;
                     };
+                    assert!(whole.is_some() || odd == "old mode", "{case}: refused by libgit2's route");
+                    let whole = whole.map(|(id, _)| id);
                     if changed != &git {
                         if *taken {
-                            wrong.push(format!("{case} (libgit2's right: {})", whole == &git));
+                            wrong.push(format!("{case} (libgit2's right: {})", whole.as_ref() == Some(&git)));
                         } else {
                             left_wrong.push(case);
                         }
                     }
-                    count(match (taken, whole == &git) {
+                    count(match (taken, whole.as_ref() == Some(&git)) {
                         (true, true) => "the new route, libgit2's the same",
                         (true, false) => "the new route, where libgit2's differs from Git",
                         (false, _) => "left to libgit2's merge",
@@ -1574,13 +2018,8 @@ fn old_modes_and_empty_folders_are_kept_or_cleaned_as_git_does() {
     assert!(wrong.is_empty(), "{} folders of the new route differ from Git's: {wrong:#?}", wrong.len());
     // A file that became a folder is a deleted path and added ones: with renames looked for, libgit2 merges it, and
     // still cleans a folder Git keeps. A known difference, not a pass: a new one, or one that goes, shows here.
-    let known: Vec<String> = ["old mode", "empty folder"]
-        .iter()
-        .flat_map(|odd| {
-            ["nothing", "delete/edit"]
-                .map(|cause| format!("{odd}, was a file, {cause}, renames true, folders conflict"))
-        })
-        .collect();
+    let known = ["nothing", "delete/edit"]
+        .map(|cause| format!("empty folder, was a file, {cause}, renames true, folders conflict"));
     assert_eq!(left_wrong, known, "the cases left to libgit2's merge that differ from Git");
     for odd in ["old mode", "empty folder"] {
         let what = "the new route, where libgit2's differs from Git";

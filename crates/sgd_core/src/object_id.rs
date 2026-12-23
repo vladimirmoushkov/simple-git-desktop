@@ -32,6 +32,38 @@ pub(crate) fn own_config(git_directory: &Path) -> Result<git2::Config, git2::Err
     git2::Config::open(&common.join("config"))
 }
 
+/// The value of `extensions.<name>` in a repository's [`own_config`], as Git takes it: such an extension counts from
+/// `core.repositoryformatversion` 1 on, stops Git with 0, and is not looked at without a version.
+pub(crate) fn extension_in(own: &Result<git2::Config, git2::Error>, name: &str) -> Result<Option<String>, git2::Error> {
+    let own = match own {
+        Ok(own) => own,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None), // no such file
+        Err(error) => return Err(git2::Error::new(error.code(), error.class(), error.message())),
+    };
+    fn known<T>(value: Result<T, git2::Error>) -> Result<Option<T>, git2::Error> {
+        match value {
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            value => value.map(Some),
+        }
+    }
+    let version = known(own.get_i32("core.repositoryformatversion"))?;
+    let value = match known(own.get_entry(&format!("extensions.{name}")))? {
+        Some(entry) if !entry.has_value() => {
+            // (with every version, also with none)
+            return Err(git2::Error::from_str(&format!("missing value for 'extensions.{name}'")));
+        }
+        Some(entry) => Some(entry.value()?.to_string()),
+        None => None,
+    };
+    match (version, value) {
+        (None, _) | (_, None) => Ok(None),
+        (Some(0), Some(_)) => {
+            Err(git2::Error::from_str(&format!("repo version is 0, but v1-only extension found: {name}")))
+        }
+        (Some(_), value) => Ok(value),
+    }
+}
+
 impl Format {
     /// The repository's format. A kind that is not known here is an error, not SHA-1.
     pub fn of(repo: &Repository) -> Result<Format, git2::Error> {
@@ -128,16 +160,10 @@ impl Format {
 
     /// The format of a repository without opening it: `extensions.objectFormat` in its [`own_config`].
     pub(crate) fn named_in(own: &Result<git2::Config, git2::Error>) -> Result<Format, git2::Error> {
-        let value = match own {
-            Ok(config) => config.get_string("extensions.objectformat"),
-            Err(error) => Err(git2::Error::new(error.code(), error.class(), error.message())),
-        };
-        match value.as_deref() {
-            Ok("sha1") => Ok(Format::Sha1),
-            Ok("sha256") => Ok(Format::Sha256),
-            Ok(other) => Err(git2::Error::from_str(&format!("the object format '{other}' is not known"))),
-            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(Format::Sha1),
-            Err(error) => Err(git2::Error::from_str(error.message())),
+        match extension_in(own, "objectformat")?.as_deref() {
+            Some("sha1") | None => Ok(Format::Sha1),
+            Some("sha256") => Ok(Format::Sha256),
+            Some(other) => Err(git2::Error::from_str(&format!("the object format '{other}' is not known"))),
         }
     }
 

@@ -183,11 +183,8 @@ fn request_paths(files: &[Change], indexed: bool) -> Result<Vec<String>> {
 fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<(PathBuf, HookSet)> {
     let repo = super::open_for_write(git, location, operation)?;
     super::guards::refuse_sparse_checkout(&repo, operation)?;
-    super::guards::refuse_valueless(
-        &repo.config()?,
-        operation,
-        &["core.autocrlf", "core.safecrlf", "core.filemode", "core.symlinks", "core.ignorecase", "core.eol"],
-    )?;
+    // Git stops for `core.eol` without a value. The others it reads here are yes or no, where no value means yes.
+    super::guards::refuse_valueless(&repo.config()?, operation, &["core.eol"])?;
     let mut hooks = HookSet::locate(git, &repo, operation)?;
     hooks.ensure_runnable(operation, &["post-index-change"])?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
@@ -715,12 +712,15 @@ fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<St
 }
 
 /// The repositories a pointer is staged for, opened before anything is written: one with other object names than this
-/// repository is refused as Git refuses it, one the engine cannot read by name.
+/// repository is refused as Git refuses it.
 fn open_embedded<'a>(workdir: &Path, ids: Format, paths: &'a [String]) -> Result<Vec<(&'a str, Repository)>> {
     let mut opened = Vec::with_capacity(paths.len());
     for path in paths {
         match other_repository::open_for_pointer(&workdir.join(path), ids) {
-            Ok(Some(repository)) => opened.push((path.as_str(), repository)),
+            Ok(Some(repository)) => {
+                refuse_unreadable_head(path, &repository)?;
+                opened.push((path.as_str(), repository));
+            }
             Ok(None) => {
                 return Err(git_error(
                     format!(
@@ -740,6 +740,20 @@ fn open_embedded<'a>(workdir: &Path, ids: Format, paths: &'a [String]) -> Result
         }
     }
     Ok(opened)
+}
+
+/// A HEAD in a table that cannot be read is said by name; Git says the same of it as of a branch without a commit.
+fn refuse_unreadable_head(path: &str, inner: &Repository) -> Result<()> {
+    if !crate::ref_store::has_tables(inner.commondir()) {
+        return Ok(());
+    }
+    match inner.head() {
+        Err(error) if !matches!(error.code(), git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound) => {
+            let reason = format!("the HEAD of the repository in {path} cannot be read ({})", error.message());
+            Err(unsupported_error(STAGE, format!("{reason}; nothing was changed")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Git's `add_to_index` of a folder that is a repository: a pointer at its HEAD commit.

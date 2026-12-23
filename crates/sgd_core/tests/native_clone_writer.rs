@@ -210,17 +210,22 @@ fn disk(root: &Path) -> Vec<String> {
     out
 }
 
-/// The index's entries with their sizes and flags. Left out: the times, the inode, and (on Windows, where the writer
-/// records 0 for it) the size of a link.
+/// The index's entries with their sizes and flags. Left out: the times, the inode, (on Windows, where the writer records 0
+/// for it) the size of a link, and the size of a submodule whose folder went to another name or was shared with one on a
+/// disk that ignores capitals. Git records the size the empty folder had when it was made, and never looks at it again: of a
+/// submodule it only compares whether a folder is there and its commit (`ce_match_stat_basic`).
 fn index(clone: &Path) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    let mut is_link = false;
+    let mut left_out = false;
     for line in run(clone, &["ls-files", "--stage", "--debug"]).lines() {
         if !line.starts_with(' ') {
-            is_link = line.starts_with("120000");
+            let is_empty_folder =
+                |path: &str| std::fs::read_dir(clone.join(path)).is_ok_and(|mut entries| entries.next().is_none());
+            left_out = cfg!(windows) && line.starts_with("120000")
+                || line.starts_with("160000") && !line.split('\t').nth(1).is_some_and(is_empty_folder);
             lines.push(line.to_string());
         } else if let Some(at) = line.find("size:")
-            && !(cfg!(windows) && is_link)
+            && !left_out
         {
             lines.push(line[at..].to_string());
         }
@@ -519,7 +524,9 @@ fn the_default_clone_keeps_every_name_that_differs_only_in_capitals() {
     };
     assert_eq!(route(&plain, "route-plain"), Vec::<String>::new());
     let two = sandbox.path(&["two.git"]);
-    assert_eq!(route(&two, "route-two").len(), 22);
+    // (a disk that ignores capitals has one file for the two names, and the writer makes it once)
+    let ignores_capitals = sandbox.path(&["ROUTE-PLAIN"]).exists();
+    assert_eq!(route(&two, "route-two").len(), if ignores_capitals { 21 } else { 22 });
     if cfg!(not(any(windows, target_os = "macos"))) {
         turn.global("");
         assert_eq!(route(&two, "route-capitals"), Vec::<String>::new());

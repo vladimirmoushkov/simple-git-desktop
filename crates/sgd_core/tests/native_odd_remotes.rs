@@ -127,6 +127,50 @@ fn a_new_worktree_counts_a_remote_whose_name_is_not_utf8() {
     compare("the odd one writes elsewhere", &[ORIGIN_SIDE], &apart, false, Same);
 }
 
+/// A negative rule (`^refs/heads/side`) beside a tracking reference that is still there from before. Git leaves the branch out
+/// when it asks by the tracking reference; asked by the branch's own name, only beside a rule that names it without a `*`.
+#[test]
+fn a_negative_rule_leaves_out_what_git_leaves_out() {
+    for pattern in [b"^refs/heads/side".as_slice(), b"^refs/heads/s*"] {
+        let refs: [&[u8]; 2] = [ORIGIN_SIDE, b"refs/remotes/two/side"];
+        let two = [remote(b"two", b"two"), two_rule(pattern)].concat();
+        let both = [remote(b"origin", b"origin"), two.clone()].concat();
+        compare("a switch, both have it", &refs, &both, true, Refused("'side' matched multiple (2)"));
+        compare("a switch, only that one has it", &refs[1..], &both, true, Same);
+        let named =
+            [remote(b"origin", b"origin"), two_rule(b"refs/heads/side:refs/remotes/two/side"), two_rule(pattern)];
+        compare("a switch, a rule names the branch", &refs, &named.concat(), true, Same);
+        compare("only a rule that names it", &refs[1..], &named.concat(), true, Refused("invalid reference: side"));
+        for shared in [
+            [remote(b"origin", b"origin"), remote(b"two", b"origin"), two_rule(pattern)],
+            [remote(b"origin", b"origin"), two_rule(pattern), remote(b"two", b"origin")],
+        ] {
+            compare("a new worktree", &[ORIGIN_SIDE], &shared.concat(), false, Same);
+        }
+    }
+}
+
+/// `branch.autoSetupMerge` decides what a branch follows that a switch makes from a remote's.
+#[test]
+fn a_switch_that_makes_a_branch_honours_auto_setup_merge() {
+    let two: &[u8] = b"refs/remotes/two/side";
+    for mode in ["", " = true", " = false", " = 0", " =", " = always", " = simple", " = inherit"] {
+        let setting = format!("[branch]\n\tautoSetupMerge{mode}\n");
+        compare(mode, &[two], &[&remote(b"two", b"two"), setting.as_bytes()].concat(), true, Same);
+    }
+    // (with a word it does not know no Git command runs)
+    let sandbox = Sandbox::new("odd_remotes_mode");
+    let bad = b"[branch]\n\tautoSetupMerge = perhaps\n";
+    let folder = repository(&sandbox, "native", &[two], &[&remote(b"two", b"two"), bad.as_slice()].concat());
+    let error = switch_branch(&native(), &location(&folder), "side", &Cancel::new()).unwrap_err();
+    assert!(format!("{error:#}").contains("bad boolean config value 'perhaps'"), "{error:#}");
+    assert!(!folder.join(".git/refs/heads/side").exists());
+}
+
+fn two_rule(pattern: &[u8]) -> Vec<u8> {
+    [b"[remote \"two\"]\n\tfetch = ", pattern, b"\n"].concat()
+}
+
 /// `branch.autoSetupMerge=inherit` with a branch that follows such a remote: Git copies the name. It was taken for "follows
 /// nothing", and the new branch silently followed nothing.
 #[test]

@@ -142,6 +142,7 @@ fn refuse_unread_left_behind(location: &RepositoryLocation, name: &str) -> Resul
     if !gitdir.join("HEAD").is_file() {
         return Ok(());
     }
+    crate::write_guard::refuse_replaced(&gitdir, "update submodules", &named(&gitdir))?;
     match other_repository::open(&gitdir) {
         Err(error @ NotOpened::Format(_)) => Err(error.into_error("update submodules", &named(&gitdir))),
         _ => Ok(()),
@@ -181,6 +182,8 @@ impl Git {
             .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
         let repo = other_repository::open(&crate::native_write::resolved_folder(folder))
             .map_err(|error| error.into_error("update submodules", &named(folder)))?;
+        // what is done in it moves its files and HEAD by the commits it has
+        crate::write_guard::refuse_replaced(repo.commondir(), "update submodules", &named(folder))?;
         let workdir = repo.workdir().map(Path::to_path_buf);
         let same = workdir.as_ref().is_some_and(|workdir| {
             matches!((std::fs::canonicalize(workdir), std::fs::canonicalize(folder)), (Ok(a), Ok(b)) if a == b)

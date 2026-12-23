@@ -509,7 +509,7 @@ fn s9_a_pop_whose_drop_fails_says_the_stash_was_applied_and_kept() {
     let result = ours.apply_stash(&location(&s.native), &entry, true, &Cancel::new());
     sgd_core::native_write::set_failpoint(None);
     let text = format!("{:#}", result.as_ref().unwrap_err());
-    assert!(!text.contains("nothing was changed"), "{text}");
+    assert!(!text.to_lowercase().contains("nothing was changed"), "{text}");
     assert!(text.contains("applied") && text.contains("kept"), "{text}");
     assert_eq!(std::fs::read_to_string(s.native.join("a.txt")).unwrap(), "one\nTWO\nthree\n");
     assert_eq!(git_try(&s.native, &["stash", "list"]).stdout.lines().count(), 1);

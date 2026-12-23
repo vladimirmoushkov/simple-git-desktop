@@ -490,3 +490,80 @@ pub fn hook_view(log: &str) -> String {
     }
     text
 }
+
+/// Merges and cherry-picks made by both, compared.
+pub mod merges {
+    use super::*;
+
+    /// The state files a merge or a pick leaves, but for the times and what only one of the two engines keeps.
+    pub fn state(dir: &Path) -> String {
+        let mut out = snapshot(dir);
+        for name in ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "CHERRY_PICK_HEAD", "AUTO_MERGE", "ORIG_HEAD"] {
+            let text = std::fs::read(git_dir(dir).join(name)).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            out.push_str(&format!("-- {name}: {text:?}\n"));
+        }
+        out
+    }
+
+    /// Whether a refusal says to a person what is not done, why, that nothing was changed and what to do.
+    pub fn plain_words(said: &str) -> Result<(), String> {
+        let (what, rest) = said.split_once(" yet: ").ok_or(format!("no reason: {said}"))?;
+        let (why, way_out) = rest.split_once(". Nothing was changed. ").ok_or(format!("no way out: {said}"))?;
+        let own_words = ["criss-cross", "merge base", "not done here", "nothing was changed", " yet", "rename meets"];
+        if !what.starts_with("Simple Git Desktop can't ")
+            || why.is_empty()
+            || own_words.iter().any(|word| rest.contains(word))
+            || !way_out.ends_with('.')
+            || way_out.ends_with("..")
+        {
+            return Err(format!("not in plain words: {said}"));
+        }
+        Ok(())
+    }
+
+    /// Merges (or picks) `side` in both copies. `Ok(true)`: refused by name, nothing changed; `Ok(false)`: as Git.
+    pub fn act(pair: &Pair, pick: bool) -> Result<bool, String> {
+        let before = state(&pair.native);
+        let head = head_id(&pair.native);
+        let side = git_ok(&pair.native, &["rev-parse", "side"]).trim().to_string();
+        let args: &[&str] = if pick { &["cherry-pick", "side"] } else { &["merge", "--no-edit", "refs/heads/side"] };
+        let by_git = git_dated_try(&pair.git, T0 + 9, args);
+        let (engine, at, cancel) = (native_dated(T0 + 9), pair.location(), sgd_core::Cancel::new());
+        let ours: anyhow::Result<String> = if pick {
+            engine
+                .cherry_pick(
+                    &at,
+                    &[side],
+                    &sgd_core::CherryPickOptions { record_origin: false, ..Default::default() },
+                    None,
+                    &cancel,
+                )
+                .map(|result| format!("{result:?}"))
+        } else {
+            sgd_core::native_write::merge_branch(&engine, &at, "main", &head, "side", None, &cancel)
+                .map(|()| String::new())
+        };
+        let (git, native) = (state(&pair.git), state(&pair.native));
+        if let Err(error) = &ours
+            && sgd_core::unsupported(error).is_some()
+        {
+            return if native == before {
+                println!("refused: {error:#}");
+                plain_words(&error.to_string()).map(|()| true)
+            } else {
+                Err(format!("refused ({error:#}) and changed\n{before}\nto\n{native}"))
+            };
+        }
+        if git != native {
+            return Err(format!("Git ({}):\n{git}\nwe ({ours:?}):\n{native}", by_git.text()));
+        }
+        // what a stopped merge says is Git's standard output, word for word
+        if !pick && by_git.code == 1 {
+            let said = ours.err().map(|error| format!("{error:#}")).unwrap_or_default();
+            if said.trim() != by_git.stdout.trim() {
+                return Err(format!("Git said:\n{}\nwe said:\n{said}", by_git.stdout));
+            }
+        }
+        Ok(false)
+    }
+}

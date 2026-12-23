@@ -353,8 +353,9 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
                 _ => headers.push(found),
             }
         }
-        settings.extra_headers =
-            headers.iter().map(|found| found.text().map(String::from)).collect::<config_value::Read<_>>().refused()?;
+        for found in &headers {
+            settings.extra_headers.extend(extra_header(found.text().refused()?)?.map(String::from));
+        }
     }
     if is_ssh(url) {
         if let Some(command) = config_value::text(config, "core.sshCommand").refused()?
@@ -379,6 +380,36 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         }
     }
     Ok(settings)
+}
+
+/// A line of `http.extraHeader` as it is sent; `None` for a name without a value, which curl leaves out. Refused is what is
+/// no header, and a header the connection makes itself, which would be there twice (Git's would be replaced). The message
+/// never says what is in the line: it may be a token.
+fn extra_header(line: &str) -> Result<Option<&str>> {
+    const SETTING: &str = "http.extraHeader";
+    const OWN: [&str; 6] = ["User-Agent", "Host", "Accept", "Content-Type", "Transfer-Encoding", "Content-Length"];
+    let (name, value) = line.split_once(':').unwrap_or_default();
+    if name.is_empty()
+        || name.contains(|c: char| c.is_whitespace() || c.is_control())
+        || value.contains(['\r', '\n', '\0'])
+    {
+        return Err(refused(
+            SETTING,
+            "A line of http.extraHeader is not a header (a name, a colon and a value). Nothing was sent. The line is not shown \
+             here, because it may hold a password or a token. Correct it, or remove it.",
+        ));
+    }
+    // (libgit2 refuses the beginning of such a name as well, `Content` for one, and its message shows the line)
+    if let Some(own) = OWN.iter().find(|own| own.eq_ignore_ascii_case(name) || own.starts_with(name)) {
+        return Err(refused(
+            SETTING,
+            format!(
+                "http.extraHeader sets the header {own} (or one whose name is the beginning of that), which Simple Git \
+                 Desktop's connection makes itself. Nothing was sent. Remove that line to continue."
+            ),
+        ));
+    }
+    Ok((!value.trim_matches([' ', '\t']).is_empty()).then_some(line))
 }
 
 /// The folder a local address (a path or `file://`) names; None for a network address.

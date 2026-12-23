@@ -453,9 +453,16 @@ fn merge_attributes(places: &[&str]) {
             let ours = sgd_core::native_write::merge_branch(&engine, &at, "main", &head, "side", None, &Cancel::new());
             let declined = matches!(&ours, Err(error) if sgd_core::unsupported(error).is_some());
             let (theirs_text, our_text) = (read(&pair.git, "a.txt"), read(&pair.native, "a.txt"));
-            let right = if declined { our_text == "1\nmain\n3\n" } else { theirs_text == our_text };
-            // (declined where no attribute asks for it would be as wrong)
-            let asked = place == "another user's" || (rule != "*.txt text" && place != "standard, replaced");
+            let status = |d: &Path| git_ok(d, &["status", "--porcelain"]) + &git_ok(d, &["ls-files", "-s"]);
+            let right = if declined {
+                our_text == "1\nmain\n3\n"
+            } else {
+                // (another user's folder is where nobody can look: the merge is then declined)
+                theirs_text == our_text && status(&pair.git) == status(&pair.native)
+            };
+            // (declined where no attribute asks for it would be as wrong; the merge attributes are followed)
+            let asked =
+                place == "another user's" || (rule == "*.txt conflict-marker-size=20" && place != "standard, replaced");
             if !right || declined != asked {
                 wrong.push(format!(
                     "{place}, {rule}: Git {} {theirs_text:?}, the engine {ours:?} {our_text:?}",

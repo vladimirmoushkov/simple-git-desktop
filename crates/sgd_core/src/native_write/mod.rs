@@ -27,6 +27,7 @@ pub(crate) mod abort;
 pub mod branches;
 pub mod checkout_guards;
 pub mod commit;
+pub(crate) mod declined;
 pub mod config;
 pub mod config_text;
 pub mod guards;

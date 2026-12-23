@@ -872,7 +872,8 @@ pub(crate) fn whole_status(git: &Git, location: &RepositoryLocation) -> Result<R
     read_status_with(git, location, Rows::Whole, &|| false)
 }
 
-/// [`whole_status`] without the untracked files of the checkout, and without entering a folder that holds only such.
+/// Whether a tracked file of the checkout changed: the rows of [`whole_status`] for tracked files, or only the first of
+/// them when it is certain. What is not tracked is not looked at, however much it is.
 pub(crate) fn tracked_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
     read_status_with(git, location, Rows::Tracked, &|| false)
 }
@@ -884,7 +885,7 @@ enum Rows {
     Workspace,
     /// Everything in a submodule, without renames (`--no-renames`).
     Whole,
-    /// As `Whole`, without untracked files.
+    /// As `Whole`, without untracked files; one row is enough ([`tracked_status`]).
     Tracked,
 }
 
@@ -934,6 +935,7 @@ fn read_status_from(
     keep: bool,
 ) -> Result<StatusRead, Decline> {
     use crate::native_incremental as incremental;
+    use crate::native_stale::Looked;
     checkpoint(stop)?;
     git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
@@ -1068,8 +1070,35 @@ fn read_status_from(
     };
     let unread_before = exceptions.unread.len();
     let mut facts = ScanFacts::default();
-    let scoped = match &area {
-        Some((area, _)) => {
+    let looked = match index.as_deref() {
+        Some(index) if rows == Rows::Tracked => {
+            crate::native_stale::look(repo, directory, index, tip, &stat_rules(&config, Some(index)), stop)?
+        }
+        _ => None,
+    };
+    let scoped = match (looked, &area) {
+        (Some(Looked::Changed(path)), _) => {
+            Some(vec![workspace_change(&path, git2::Status::WT_MODIFIED).or_decline("a change is not described")?])
+        }
+        (Some(Looked::Paths { ask, stale }), _) => {
+            let scope = incremental::Scope::new([], fold).with(&ask).with_exact(&ask, &[]);
+            collect_changes(
+                repo,
+                directory,
+                index.as_deref(),
+                &config,
+                tip,
+                rows,
+                leave_content,
+                &mut exceptions,
+                &rules,
+                &ignore,
+                Some(&scope),
+                Some(stale),
+                &mut facts,
+            )?
+        }
+        (None, Some((area, _))) => {
             let before = exceptions.clone();
             let changes = collect_changes(
                 repo,
@@ -1083,6 +1112,7 @@ fn read_status_from(
                 &rules,
                 &ignore,
                 Some(area),
+                None,
                 &mut facts,
             )?;
             if changes.is_none() {
@@ -1091,9 +1121,9 @@ fn read_status_from(
             }
             changes
         }
-        None => None,
+        (None, None) => None,
     };
-    let incremental = scoped.is_some();
+    let incremental = scoped.is_some() && area.is_some();
     let mut changes = match scoped {
         Some(changes) => changes,
         None => collect_changes(
@@ -1107,6 +1137,7 @@ fn read_status_from(
             &mut exceptions,
             &rules,
             &ignore,
+            None,
             None,
             &mut facts,
         )?
@@ -1266,6 +1297,15 @@ fn short_reference(full: &str) -> String {
     full.strip_prefix("refs/remotes/").or_else(|| full.strip_prefix("refs/heads/")).unwrap_or(full).to_string()
 }
 
+/// How the stat data of the index entries are compared (`native_stale`).
+fn stat_rules(config: &git2::Config, index: Option<&IndexFile>) -> crate::native_stale::StatRules {
+    crate::native_stale::StatRules {
+        trust_ctime: config_bool(config, "core.trustctime").unwrap_or(true),
+        minimal: config.get_string("core.checkstat").is_ok_and(|value| value.eq_ignore_ascii_case("minimal")),
+        index_time: index.map_or(0, |index| index.timestamp),
+    }
+}
+
 /// The records of `git status --porcelain=v2` for the checkout, from libgit2's status and the index.
 #[allow(clippy::too_many_arguments)]
 fn collect_changes(
@@ -1280,6 +1320,8 @@ fn collect_changes(
     rules: &ConversionRules<'_>,
     ignore: &crate::native_ignore::Ignore,
     area: Option<&crate::native_incremental::Scope>,
+    // the files of the working folder to read again, when they are known (`native_stale::look`): it is not walked then
+    looked_at: Option<Vec<crate::native_stale::Stale>>,
     facts: &mut ScanFacts,
 ) -> Result<Option<Vec<Change>>, Decline> {
     // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies, which are shown as
@@ -1321,12 +1363,11 @@ fn collect_changes(
     let fold = config_bool(config, "core.ignorecase").unwrap_or(false);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
     // The walk also names the tracked files that no longer look as their entry says: Git reads those again.
-    let stat = crate::native_stale::StatRules {
-        trust_ctime: config_bool(config, "core.trustctime").unwrap_or(true),
-        minimal: config.get_string("core.checkstat").is_ok_and(|value| value.eq_ignore_ascii_case("minimal")),
-        index_time: index.map_or(0, |index| index.timestamp),
-    };
-    let (statuses, walked) = if nothing {
+    let stat = stat_rules(config, index);
+    let (statuses, walked) = if let Some(stale) = looked_at {
+        let walked = crate::native_ignore::Walked { stale, ..Default::default() };
+        ((!nothing).then(|| repo.statuses(Some(&mut options))), Ok(Some(walked)))
+    } else if nothing {
         (None, Ok(Some(crate::native_ignore::Walked::default())))
     } else {
         std::thread::scope(|scope| {
@@ -1357,7 +1398,8 @@ fn collect_changes(
     checkpoint(rules.stop)?;
     let verdicts = match index {
         Some(index) => {
-            stale_verdicts(repo, directory, index, config, rules, std::mem::take(&mut walked.stale), exceptions)?
+            let stale = std::mem::take(&mut walked.stale);
+            stale_verdicts(repo, directory, index, config, rules, stale, exceptions, rows == Rows::Tracked)?
         }
         None => HashMap::new(),
     };
@@ -1641,6 +1683,9 @@ fn collect_changes(
 /// size is modified without being read; any other is read, converted as `convert_to_git` does and hashed, and is modified
 /// when the id is not the entry's. Not given: an LFS file (compared with its pointer by its own rule), an entry Git does
 /// not look at, a file that vanished (libgit2's answer). Named, not guessed: what the shared converter does not do.
+///
+/// With `one_is_enough` the files after the first modified one are left out.
+#[allow(clippy::too_many_arguments)]
 fn stale_verdicts(
     repo: &Repository,
     directory: &Path,
@@ -1649,6 +1694,7 @@ fn stale_verdicts(
     rules: &ConversionRules<'_>,
     stale: Vec<crate::native_stale::Stale>,
     exceptions: &IndexExceptions,
+    one_is_enough: bool,
 ) -> Result<HashMap<String, Verdict>, Decline> {
     use crate::native_patch::convert::{Converter, Crlf, SafeCrlf};
     if stale.is_empty() {
@@ -1728,6 +1774,9 @@ fn stale_verdicts(
         match hashed {
             Ok(hash) => {
                 verdicts.insert(item.path, if hash == id { Verdict::Clean } else { Verdict::Modified });
+                if one_is_enough && hash != id {
+                    break;
+                }
             }
             // A file that went away or could not be opened: libgit2's answer stands (a deleted file is its row).
             Err(reason) if std::fs::symlink_metadata(&file).is_err() => {

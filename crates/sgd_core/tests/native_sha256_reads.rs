@@ -617,6 +617,177 @@ fn what_changed_in_a_submodule_is_gits() {
 }
 
 /// The lists of submodules come from files: Git's index, configuration and `rev-parse` are the twins.
+/// What is done to the submodule, and whether Git calls it dirty then.
+type State<'a> = (&'a str, bool, Box<dyn Fn() + 'a>);
+
+/// Whether a tracked file changed is told from the entries of the index: each way a file can differ from its entry, and
+/// each that is no change to Git.
+#[test]
+fn a_submodule_is_dirty_when_git_calls_it_so() {
+    for kind in KINDS {
+        let fixture = formats::make(kind, "reads_dirty");
+        let sandbox = &fixture.sandbox;
+        let library = with_submodule(&fixture, kind).directory;
+        let at = place(&fixture.repo);
+        let many: Vec<String> = (0..1200).map(|n| format!("many/{}/{n}.txt", n % 7)).collect();
+        for path in &many {
+            sandbox.write(&library, path, "one\n");
+        }
+        sandbox.write(&library, "folder/in/it.txt", "one\n");
+        run(&library, &["add", "many", "folder"]);
+        run(&library, &["commit", "--quiet", "-m", "many"]);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5000);
+        let age = |path: &str| {
+            std::fs::OpenOptions::new().write(true).open(library.join(path)).unwrap().set_modified(old).unwrap()
+        };
+        let unlink = |path: &str| std::fs::remove_file(library.join(path)).unwrap();
+        #[cfg(unix)]
+        let mode = |bits| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(library.join("many/3/3.txt"), std::fs::Permissions::from_mode(bits)).unwrap()
+        };
+        let mut states: Vec<State<'_>> = vec![
+            ("nothing, all written in the second of the index", false, Box::new(|| ())),
+            ("another size", true, Box::new(|| drop(sandbox.write(&library, "many/3/3.txt", "longer\n")))),
+            ("the same size", true, Box::new(|| drop(sandbox.write(&library, "many/3/3.txt", "two\n")))),
+            (
+                "the same size, an old time",
+                true,
+                Box::new(|| {
+                    sandbox.write(&library, "many/3/3.txt", "two\n");
+                    age("many/3/3.txt");
+                }),
+            ),
+            ("only the time", false, Box::new(|| age("many/3/3.txt"))),
+            ("a file is gone", true, Box::new(|| unlink("many/3/3.txt"))),
+            ("a folder is gone", true, Box::new(|| std::fs::remove_dir_all(library.join("many/3")).unwrap())),
+            (
+                "a folder in the place of a file",
+                true,
+                Box::new(|| {
+                    unlink("folder/in/it.txt");
+                    sandbox.write(&library, "folder/in/it.txt/a.txt", "one\n");
+                }),
+            ),
+            (
+                "a file in the place of a folder",
+                true,
+                Box::new(|| {
+                    std::fs::remove_dir_all(library.join("folder")).unwrap();
+                    sandbox.write(&library, "folder", "one\n");
+                }),
+            ),
+            (
+                "changed, but assumed unchanged",
+                false,
+                Box::new(|| {
+                    run(&library, &["update-index", "--assume-unchanged", "many/3/3.txt"]);
+                    sandbox.write(&library, "many/3/3.txt", "longer\n");
+                }),
+            ),
+            (
+                "gone, but not wanted in the checkout",
+                false,
+                Box::new(|| {
+                    run(&library, &["update-index", "--skip-worktree", "many/3/3.txt"]);
+                    unlink("many/3/3.txt");
+                }),
+            ),
+            (
+                "a file is to be added",
+                true,
+                Box::new(|| {
+                    sandbox.write(&library, "later.txt", "later\n");
+                    run(&library, &["add", "--intent-to-add", "later.txt"]);
+                }),
+            ),
+            (
+                "a staged deletion, the file is there",
+                true,
+                Box::new(|| {
+                    run(&library, &["rm", "--quiet", "--cached", "many/3/3.txt"]);
+                }),
+            ),
+            (
+                "a staged change that was taken back in the file",
+                true,
+                Box::new(|| {
+                    sandbox.write(&library, "many/3/3.txt", "longer\n");
+                    run(&library, &["add", "many"]);
+                    sandbox.write(&library, "many/3/3.txt", "one\n");
+                }),
+            ),
+            (
+                "another mode in the index",
+                true,
+                Box::new(|| {
+                    run(&library, &["update-index", "--chmod=+x", "many/3/3.txt"]);
+                }),
+            ),
+            (
+                "more staged than is asked about one by one",
+                true,
+                Box::new(|| {
+                    run(&library, &["rm", "--quiet", "--cached", "-r", "many"]);
+                }),
+            ),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            states.push(("another mode", true, Box::new(|| mode(0o755))));
+            states.push((
+                "another mode, which does not count",
+                false,
+                Box::new(|| {
+                    run(&library, &["config", "core.fileMode", "false"]);
+                    mode(0o755);
+                }),
+            ));
+            states.push((
+                "a link in the place of a file",
+                true,
+                Box::new(|| {
+                    unlink("many/3/3.txt");
+                    symlink("10.txt", library.join("many/3/3.txt")).unwrap();
+                }),
+            ));
+            states.push((
+                "a link in the place of a folder",
+                true,
+                Box::new(|| {
+                    std::fs::rename(library.join("folder"), library.join("moved")).unwrap();
+                    symlink("moved", library.join("folder")).unwrap();
+                }),
+            ));
+            states.push((
+                "a tracked link",
+                false,
+                Box::new(|| {
+                    symlink("many", library.join("link")).unwrap();
+                    run(&library, &["add", "link"]);
+                    run(&library, &["commit", "--quiet", "-m", "link"]);
+                }),
+            ));
+        }
+        let mut twins = Twins::new(format!("{kind:?}"));
+        for (state, dirty, change) in &states {
+            change();
+            let pointer = request(&at, DiffKind::Worktree, "library");
+            twins.ask(*state, |git| git.patch(&at, &pointer));
+            let said = format!("{:?}", twins.ours.patch(&at, &pointer).unwrap());
+            assert_eq!(said.contains("-dirty"), *dirty, "{kind:?}, {state}: {said}");
+            run(&library, &["config", "core.fileMode", if cfg!(unix) { "true" } else { "false" }]);
+            // (without the flags of its entries)
+            std::fs::remove_file(library.join(".git").join("index")).unwrap();
+            run(&library, &["read-tree", "HEAD"]);
+            run(&library, &["clean", "--quiet", "--force", "-d"]);
+            run(&library, &["reset", "--quiet", "--hard"]);
+        }
+        twins.finish(if cfg!(unix) { 21 } else { 16 });
+    }
+}
+
 #[test]
 fn the_lists_of_submodules_are_gits() {
     for kind in KINDS {

@@ -1056,14 +1056,14 @@ fn pointer_patch(
 fn checked_out(git: &Git, folder: &Path) -> Route<(Option<Oid>, bool)> {
     let refuse = |why: String| Stop::Unsupported(format!("what changed inside the submodule cannot be told ({why})"));
     let inside = git.open(folder).map_err(|error| refuse(format!("{error:#}")))?;
-    let status = whole_status(git, &inside).map_err(|decline| refuse(decline.reason().to_string()))?;
+    let status = tracked_status(git, &inside).map_err(|decline| refuse(decline.reason().to_string()))?;
     if let Some(unread) = status.unread.first() {
         return Err(refuse(format!("{} cannot be read", unread.path)));
     }
     let Some(head) = status.head else { return Ok((None, false)) };
     let ids = git.format_for(&inside).map_err(|error| refuse(format!("{error:#}")))?;
     let head = ids.parse(&head).map_err(|error| refuse(error.message().to_string()))?;
-    for change in status.changes.iter().filter(|change| !change.is_untracked) {
+    for change in &status.changes {
         let only_inside =
             change.is_submodule && change.index_code == '.' && !change.commit_moved && change.changed_inside;
         if !only_inside || checked_out(git, &folder.join(&change.path))?.1 {

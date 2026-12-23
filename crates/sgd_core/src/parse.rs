@@ -3,8 +3,9 @@
 
 use crate::model::*;
 use crate::process::{full_path, git_error};
-use crate::ref_store::{Pseudo, has_pseudo};
+use crate::ref_store::{Pseudo, pseudo_is_set};
 use anyhow::Result;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Appended to a field or line longer than the caller's limit (C#: `GitProcess.ShortenedLineMarker`).
@@ -192,36 +193,48 @@ fn object_or_none(id: &str) -> Option<String> {
 /// What `RepositoryStatus::operation` says while a merge is in progress.
 pub const MERGE_IN_PROGRESS: &str = "Merge in progress";
 
-/// C#: `Operation`: a merge, rebase, cherry-pick or revert in progress.
-pub(crate) fn operation(git_directory: &Path) -> Option<String> {
+/// C#: `Operation`: a merge, rebase, cherry-pick or revert in progress. What cannot be read is an error, never "none":
+/// the caller would go on over an operation it did not see.
+pub(crate) fn operation(git_directory: &Path) -> Result<Option<String>> {
     if git_directory.join("rebase-merge").is_dir() || git_directory.join("rebase-apply").is_dir() {
-        return Some("Rebase or patch application in progress".into());
+        return Ok(Some("Rebase or patch application in progress".into()));
     }
     if git_directory.join("MERGE_HEAD").is_file() {
-        return Some(MERGE_IN_PROGRESS.into());
+        return Ok(Some(MERGE_IN_PROGRESS.into()));
     }
-    if has_pseudo(git_directory, Pseudo::CherryPickHead) {
-        return Some("Cherry-pick in progress".into());
-    }
-    if has_pseudo(git_directory, Pseudo::RevertHead) {
-        return Some("Revert in progress".into());
+    let unread = |what: &str, error: std::io::Error| {
+        crate::process::git_error(
+            format!("fatal: {what} cannot be read ({error}), so whether an operation is in progress is not known"),
+            128,
+        )
+    };
+    for (which, doing) in
+        [(Pseudo::CherryPickHead, "Cherry-pick in progress"), (Pseudo::RevertHead, "Revert in progress")]
+    {
+        if pseudo_is_set(git_directory, which).map_err(|error| unread(which.name(), error))? {
+            return Ok(Some(doing.into()));
+        }
     }
     // A sequence that stopped without CHERRY_PICK_HEAD is still in progress (C#: `SequencerCommand`).
     // (bytes: the subjects in it are the commits' own, in whatever encoding)
-    let todo = std::fs::read(git_directory.join("sequencer").join("todo")).ok()?;
+    let todo = match std::fs::read(git_directory.join("sequencer").join("todo")) {
+        Ok(todo) => todo,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
+        Err(error) => return Err(unread("sequencer/todo", error)),
+    };
     for line in todo.split(|byte| *byte == b'\n') {
         let line = line.trim_ascii();
         if line.is_empty() || line.starts_with(b"#") {
             continue;
         }
         let command = line.split(|byte| *byte == b' ').next().unwrap_or(b"");
-        return Some(if matches!(command, b"revert" | b"r") {
+        return Ok(Some(if matches!(command, b"revert" | b"r") {
             "Revert in progress".into()
         } else {
             "Cherry-pick in progress".into()
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 /// The log format of History: `%H%x00%P%x00%an%x00%aI%x00%s`, NUL separated by `-z`.

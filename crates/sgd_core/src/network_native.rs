@@ -1378,7 +1378,7 @@ impl Git {
         let on_branch =
             head.symbolic_target().ok().flatten() == Some(format!("refs/heads/{}", rewrite.branch).as_str());
         let tip = engine.repo.refname_to_id("HEAD").ok();
-        if !on_branch || tip != Some(local) || operation(&location.git_directory).is_some() {
+        if !on_branch || tip != Some(local) || operation(&location.git_directory)?.is_some() {
             return Err(changed_head());
         }
         let upstream_changed = || git_error("The upstream changed. Review the current target before rewriting it.", 1);

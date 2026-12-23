@@ -211,21 +211,21 @@ pub(super) struct WentBack {
 /// that an earlier try, stopped before it saved the index, already brought to the target is done (Git refuses there).
 /// Unstaged changes stay, and so does what a submodule's folder holds.
 ///
-/// `allowed` is asked under the index lock, with the index as it is, before anything changes.
-pub(super) fn go_back(
-    how: &GoBack<'_>,
-    repo: &Repository,
-    allowed: &dyn Fn(&IndexTxn) -> Result<()>,
-) -> Result<WentBack> {
+/// `allowed` is asked under the index lock before anything changes. The index file is still the one with the conflicts.
+pub(super) fn go_back(how: &GoBack<'_>, repo: &Repository, allowed: &dyn Fn() -> Result<()>) -> Result<WentBack> {
     let refused = |said: String| {
         git_error(format!("{said}\nfatal: Could not reset index file to revision '{}'.", how.label), 128)
     };
     let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), how.operation)?;
-    allowed(&txn)?;
+    failpoint("abort:locked").map_err(|e| fatal_io("nothing was changed", &e))?;
     let workdir = txn.repo.workdir().map(Path::to_path_buf).unwrap_or_default();
     let unmerged = unmerged_paths(&txn.index, how.operation)?;
     let target = txn.repo.find_commit(how.target).and_then(|commit| commit.tree()).map_err(|e| super::fatal(&e))?;
     settle(&mut txn.index, &workdir, &unmerged, &target)?;
+    failpoint("abort:between").map_err(|e| fatal_io("nothing was changed", &e))?;
+    // Only now, with the files taken over: one that is saved before this is looked at as it is, and one that is saved later
+    // is not what was taken over, which the proof below refuses.
+    allowed()?;
     let settled = txn.index.write_tree_to(&txn.repo).map_err(|e| super::fatal(&e))?;
     let from = txn.repo.find_tree(settled).map_err(|e| super::fatal(&e))?;
     let mut changes = checkout_guards::changes_for(&txn.repo, Some(&from), &target, how.operation)?;
@@ -236,6 +236,8 @@ pub(super) fn go_back(
         changes.retain(|change| !left.contains(&change.path));
         adopt_working_files(&mut txn.index, &workdir, &left);
     }
+
+    failpoint("abort:settled").map_err(|e| fatal_io("nothing was changed", &e))?;
 
     // What Git refuses first: a staged path whose working file is not what the index has. A file that is not there is
     // accepted, as Git's `verify_uptodate` does, and a submodule may be at any commit: Git does not look.
@@ -355,6 +357,24 @@ fn must_be_merging(git_dir: &Path) -> Result<()> {
     }
 }
 
+/// The commit an abort goes back to.
+fn commit_of(state: &HeadState) -> Result<Oid> {
+    match state {
+        HeadState::Branch { target: Some(id), .. } | HeadState::Detached(id) => Ok(*id),
+        HeadState::Branch { target: None, .. } => {
+            Err(unsupported_error(MERGE.to_string(), "the branch has no commit yet; nothing was changed"))
+        }
+    }
+}
+
+/// The Git edition has no abort: `git merge --abort` does not look at what was confirmed.
+fn only_built_in(git: &Git) -> Result<()> {
+    if git.is_native() {
+        return Ok(());
+    }
+    Err(unsupported_error(MERGE.to_string(), "only the built-in engine does it; nothing was changed"))
+}
+
 /// The tree of what this merge left in the working folder (`AUTO_MERGE`, conflict markers included). `None` when it cannot
 /// be read or is not from this merge: written at another time, or without a file that is in conflict.
 fn left_by_merge<'a>(repo: &'a Repository, index: &Index) -> Option<git2::Tree<'a>> {
@@ -429,7 +449,10 @@ impl Files<'_> {
 /// be told what the merge left ([`left_by_merge`]), every file that is not HEAD's counts.
 fn lost_with_merge(git: &Git, repo: &Repository, index: &Index) -> Result<Vec<String>> {
     let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
-    let head = repo.head().and_then(|head| head.peel_to_tree()).map_err(|e| super::fatal(&e))?;
+    let head = repo
+        .find_commit(commit_of(&HeadState::read(repo)?)?)
+        .and_then(|commit| commit.tree())
+        .map_err(|e| super::fatal(&e))?;
     let left = left_by_merge(repo, index);
     let version_left = |path: &str| left.as_ref().and_then(|tree| version_in(tree, path));
     let files = Files {
@@ -547,13 +570,7 @@ fn abort_merge(
     must_be_merging(repo.path())?;
     guards::refuse_sparse_checkout(&repo, MERGE)?;
     let state = HeadState::read(&repo)?;
-    let (head, on_branch) = match &state {
-        HeadState::Branch { target: Some(tip), .. } => (*tip, true),
-        HeadState::Detached(id) => (*id, false),
-        HeadState::Branch { target: None, .. } => {
-            return Err(unsupported_error(MERGE.to_string(), "the branch has no commit yet; nothing was changed"));
-        }
-    };
+    let (head, on_branch) = (commit_of(&state)?, matches!(state, HeadState::Branch { .. }));
     let mut hooks = HookSet::locate(git, &repo, MERGE)?;
     refuse_unreproduced_hooks(&mut hooks, MERGE)?;
     let stash = autostash(&repo)?;
@@ -562,8 +579,10 @@ fn abort_merge(
     head_lock.verify(&state)?;
 
     let how = GoBack { git, location, operation: MERGE, label: "HEAD", target: head, progress, cancel };
-    let went = go_back(&how, &repo, &|txn| {
-        let mut more = lost_with_merge(git, &txn.repo, &txn.index)?;
+    let went = go_back(&how, &repo, &|| {
+        let mut index = repo.index().map_err(|e| super::fatal(&e))?;
+        index.read(true).map_err(|e| super::fatal(&e))?;
+        let mut more = lost_with_merge(git, &repo, &index)?;
         more.retain(|path| !confirmed.contains(path));
         if more.is_empty() {
             return Ok(());
@@ -630,8 +649,9 @@ fn abort_merge(
 impl Git {
     /// What aborting the merge in progress would lose for good: the paths of the files whose resolution, or whose staged
     /// change, is neither what the merge made nor what HEAD has. To be shown before [`Git::abort_merge`], and handed to it.
-    /// An error when no merge is in progress, or when it cannot be told.
+    /// An error when no merge is in progress, when it cannot be told, and in the Git edition.
     pub fn count_lost_with_merge(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        only_built_in(self)?;
         let repo = super::open_for_write(self, location, MERGE)?;
         must_be_merging(repo.path())?;
         let mut index = repo.index().map_err(|e| super::fatal(&e))?;
@@ -641,8 +661,8 @@ impl Git {
 
     /// `git merge --abort`: the files and the index go back to HEAD, and the changes that `--autostash` put aside come back.
     /// Changes that are not staged and that the merge did not touch stay. `confirmed` are the paths the person agreed to
-    /// lose ([`Git::count_lost_with_merge`]): the built-in engine refuses, with nothing changed, when there are others by
-    /// now. The answer is what the person should know afterwards.
+    /// lose ([`Git::count_lost_with_merge`]): it refuses, with nothing changed, when there are others by
+    /// now. The answer is what the person should know afterwards. The Git edition refuses by name.
     pub fn abort_merge(
         &self,
         location: &RepositoryLocation,
@@ -650,13 +670,10 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
+        only_built_in(self)?;
         self.in_write_lock_with_progress(location, WriteKind::AbortMerge, cancel, progress, None, || {
-            let worktree = require_worktree(location)?;
-            if self.is_native() {
-                return abort_merge(self, location, confirmed, progress, cancel).map_err(with_advice);
-            }
-            self.run_mutation(&worktree, &["merge".to_string(), "--abort".to_string()], true, None)?;
-            Ok(Vec::new())
+            require_worktree(location)?;
+            abort_merge(self, location, confirmed, progress, cancel).map_err(with_advice)
         })
     }
 }

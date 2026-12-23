@@ -143,10 +143,11 @@ fn pull_matrix() {
                     (run_git(&git_clone, &["ls-files", "--stage"]), run_git(&our_clone, &["ls-files", "--stage"]));
                 assert_eq!(x, y, "the clones differ after the pulls");
                 println!(
-                    "PULL-SUMMARY files={files} attrs={label} change={change}: median engine {:.2}s, git {:.2}s, ratio {:.2}",
+                    "PULL-SUMMARY files={files} attrs={label} change={change}: median engine {:.2}s, git {:.2}s, pairs={rounds} ratio {:.2}{}",
                     median(&ours),
                     median(&theirs),
-                    median(&ours) / median(&theirs)
+                    median(&ours) / median(&theirs),
+                    if rounds < 9 { " (functional run, not a measurement)" } else { "" }
                 );
             }
         }

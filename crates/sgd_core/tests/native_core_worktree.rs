@@ -468,6 +468,7 @@ fn a_core_worktree_written_in_another_way_gives_the_working_folder_git_reports()
     let file = git_directory_of(&module).join("config");
     let absolute = module.to_str().unwrap().replace('\\', "/");
     let around = format!("{}/../../libs/./lib/", absolute);
+    #[cfg_attr(not(unix), allow(unused_mut))] // (one more is added on Unix)
     let mut values = vec![absolute, around, "../../../../libs/../libs/lib".to_string()];
     #[cfg(unix)]
     {

@@ -111,12 +111,13 @@ fn removing_a_worktree_is_not_much_slower_than_git() {
         let ratio = o.as_secs_f64() / g.as_secs_f64();
         worst = worst.max(ratio);
         println!(
-            "EVIDENCE|speed worktree-remove {label} files={files} ignored={} workers={} git_ms={} ours_ms={} \
-             ratio={ratio:.2}",
+            "EVIDENCE|speed worktree-remove {label} files={files} ignored={} workers={} pairs={reps} git_ms={} \
+             ours_ms={} ratio={ratio:.2}{}",
             env_usize("SGD_SPEED_IGNORED", files / 10),
             workers.map_or("default".to_string(), |n| n.to_string()),
             g.as_millis(),
-            o.as_millis()
+            o.as_millis(),
+            if reps < 9 { " (functional run, not a measurement)" } else { "" }
         );
     }
     sgd_core::native_write::worktree_writer::set_workers(None);

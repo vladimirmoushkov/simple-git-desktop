@@ -16,7 +16,8 @@
 //!    then the branch (or a detached HEAD) is moved to it *with the value it had as the expected one*: a competing
 //!    writer that moved it first makes this fail with nothing changed but an unreachable commit object. The reflog
 //!    message is Git's (`commit:`, `commit (initial):`, `commit (merge):`).
-//!    `reference-transaction` runs around that update.
+//!    `reference-transaction` runs around that update. The merge in progress must still be the one the commit began
+//!    with; its heads are reduced as Git reduces them.
 //! 6. The merge state files are removed and `post-commit` runs.
 //!
 //! Cancelling is honoured up to the ref update; afterwards the commit exists and is reported as made. There is no
@@ -28,8 +29,9 @@ use super::hooks::{HookRun, HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
-use crate::model::{Identity, RepositoryLocation};
+use crate::model::{Identity, RepositoryLocation, RepositoryStatus};
 use crate::object_id::Format;
+use crate::parse::{look_again, refuse_other_operation};
 use crate::process::git_error;
 pub(crate) use crate::ref_store::ref_error;
 use crate::ref_store::{self, Batch, Pseudo, pseudo_bytes, pseudo_is_set, remove_pseudo};
@@ -189,6 +191,18 @@ pub fn commit(
     request: &CommitRequest,
     cancel: &Cancel,
 ) -> Result<CommitOutcome> {
+    commit_as_seen(git, location, request, None, cancel)
+}
+
+/// As `commit`. With `seen`, the status the person looked at, it is refused when another merge (or none, or another
+/// operation) is in progress now, or when the checkout is on another branch.
+pub fn commit_as_seen(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &CommitRequest,
+    seen: Option<&RepositoryStatus>,
+    cancel: &Cancel,
+) -> Result<CommitOutcome> {
     cancel.check()?;
     // 1. everything that can refuse, before a file is touched
     let repo = super::open_for_write(git, location, "commit")?;
@@ -197,7 +211,11 @@ pub fn commit(
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
     let pick = pick_in_progress(&repo)?;
     let ids = super::format_of(&repo)?;
-    merge_heads(&repo)?;
+    let merge_heads = merge_heads(&repo)?;
+    if let Some(seen) = seen {
+        refuse_other_operation(repo.path(), seen)?;
+        refuse_other_branch(&HeadState::read(&repo)?, seen)?;
+    }
     let from_merge_msg = request.message.trim().is_empty();
     if from_merge_msg && !(pick.is_some() && repo.path().join("MERGE_MSG").is_file()) {
         anyhow::bail!("A commit message is required.");
@@ -264,14 +282,16 @@ pub fn commit(
         reported.push(run);
     }
 
-    // 3. HEAD and the merge heads as they are now (Git has them before `pre-commit` runs; a hook that moves the
-    //    branch makes the update below fail instead of being built on), then pre-commit, then the index as it is now
+    // 3. HEAD as it is now (Git has it before `pre-commit` runs; a hook that moves the branch makes the update below fail
+    //    instead of being built on), then pre-commit, then the index as it is now
     let head = HeadState::read(&repo)?;
+    if let Some(seen) = seen {
+        refuse_other_branch(&head, seen)?;
+    }
     let head_commit = match head.commit() {
         Some(id) => Some(repo.find_commit(id).map_err(|e| super::fatal(&e))?),
         None => None,
     };
-    let merge_heads = merge_heads(&repo)?;
     for (key, value) in &persistent {
         hooks.set_environment(key, value);
     }
@@ -335,22 +355,26 @@ pub fn commit(
         return Err(git_error("Aborting commit due to empty commit message.", 1));
     }
     cancel.check()?;
+    // a hook may have ended the merge, or begun one (Git, too, reads the heads after them)
+    refuse_other_merge(&repo, &merge_heads)?;
 
     // 5. the commit object and the ref
     step("commit:object")?;
     let tree = repo.find_tree(tree_id).map_err(|e| super::fatal(&e))?;
-    let mut parents: Vec<git2::Commit> = Vec::new();
-    parents.extend(head_commit);
-    for id in &merge_heads {
-        parents.push(repo.find_commit(*id).map_err(|e| super::fatal(&e))?);
+    let mut parent_ids: Vec<Oid> = head_commit.iter().map(git2::Commit::id).collect();
+    parent_ids.extend(&merge_heads);
+    if !merge_heads.is_empty() && !is_no_ff(&repo)? {
+        parent_ids = reduced(&repo, &parent_ids)?;
     }
+    let parents: Vec<git2::Commit> =
+        parent_ids.iter().map(|id| repo.find_commit(*id)).collect::<Result<_, _>>().map_err(|e| super::fatal(&e))?;
     let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
     let new_id = repo.commit(None, &author, &committer, &message, &tree, &parent_refs).map_err(|e| super::fatal(&e))?;
     let label = if parents.is_empty() {
         "commit (initial)"
     } else if pick.is_some() {
         "commit (cherry-pick)"
-    } else if parents.len() > 1 {
+    } else if !merge_heads.is_empty() {
         "commit (merge)"
     } else {
         "commit"
@@ -369,7 +393,8 @@ pub fn commit(
     // On a branch, HEAD must still be what it was when the commit started: its lock is held for the update, so
     // nobody can point it elsewhere between the check and the write.
     let batch = Batch::new("commit", &committer_id, &reflog).set(&ref_name, new_id, old);
-    let updated = step("commit:reference").and_then(|()| match (&head, old) {
+    let still = step("commit:reference").and_then(|()| refuse_other_merge(&repo, &merge_heads));
+    let updated = still.and_then(|()| match (&head, old) {
         (HeadState::Branch { .. }, _) => HeadLock::take(&repo, "commit").and_then(|lock| {
             lock.verify(&head)?;
             lock.update(&repo, &batch)
@@ -525,6 +550,65 @@ fn other_character_set(commit: &git2::Commit<'_>, operation: &str, what: &str) -
     )
 }
 
+/// The button names the branch the commit goes to: a checkout that is on another one now is not committed to. (A name that
+/// is not text is not in a status.)
+fn refuse_other_branch(head: &HeadState, seen: &RepositoryStatus) -> Result<()> {
+    let now = match head {
+        HeadState::Branch { name, .. } if name.contains(char::REPLACEMENT_CHARACTER) => return Ok(()),
+        HeadState::Branch { name, .. } => Some(name),
+        HeadState::Detached(_) => None,
+    };
+    if now == seen.branch.as_ref() {
+        return Ok(());
+    }
+    let shown = |branch: Option<&String>| branch.map_or("no branch".to_string(), |name| format!("'{name}'"));
+    Err(look_again(&format!(
+        "The checkout is on {} now, and was on {} when the changes were shown.",
+        shown(now),
+        shown(seen.branch.as_ref())
+    )))
+}
+
+/// Refuses when `MERGE_HEAD` is not what it was when the commit began. Git stops when a hook has removed it; it takes
+/// another merge's heads, and passes over a merge that has begun: both would record what nobody looked at.
+fn refuse_other_merge(repo: &Repository, before: &[Oid]) -> Result<()> {
+    let now = merge_heads(repo)?;
+    if now == before {
+        return Ok(());
+    }
+    Err(look_again(if now.is_empty() {
+        "The merge in progress has ended while the commit was made."
+    } else if before.is_empty() {
+        "A merge has begun while the commit was made."
+    } else {
+        "The merge in progress has changed while the commit was made."
+    }))
+}
+
+/// `MERGE_MODE` says that the merge was asked for with `--no-ff`: the commit then keeps every parent.
+fn is_no_ff(repo: &Repository) -> Result<bool> {
+    match std::fs::read(repo.path().join("MERGE_MODE")) {
+        Ok(mode) => Ok(mode == b"no-ff"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(git_error(format!("fatal: could not read MERGE_MODE: {e}"), 128)),
+    }
+}
+
+/// `parents` without those that another one already contains, and each once, in their order (Git's `reduce_heads`).
+fn reduced(repo: &Repository, parents: &[Oid]) -> Result<Vec<Oid>> {
+    let mut kept = Vec::new();
+    for (at, id) in parents.iter().enumerate() {
+        let mut needed = !parents[..at].contains(id);
+        for other in parents.iter().filter(|other| *other != id) {
+            needed = needed && !repo.graph_descendant_of(*other, *id).map_err(|e| super::fatal(&e))?;
+        }
+        if needed {
+            kept.push(*id);
+        }
+    }
+    Ok(kept)
+}
+
 /// The commits a merge in progress brings in (none when there is no `MERGE_HEAD`). Each line becomes a parent, so one that
 /// is not understood stops the commit: a merge committed without it would lose that side for good. Git also takes what
 /// it can resolve to a commit (a shortened id, a name), which no Git writes there: refused by name.
@@ -534,6 +618,14 @@ fn merge_heads(repo: &Repository) -> Result<Vec<Oid>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(git_error(format!("fatal: could not open MERGE_HEAD for reading: {e}"), 128)),
     };
+    // (Git makes an ordinary commit of it)
+    if text.trim().is_empty() {
+        return Err(git_error(
+            "fatal: MERGE_HEAD is empty, so what the merge in progress merges is not known. Nothing was committed. Abort \
+             the merge and start it again.",
+            128,
+        ));
+    }
     let ids = super::format_of(repo)?;
     text.lines()
         .map(|line| {

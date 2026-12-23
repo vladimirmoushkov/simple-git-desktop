@@ -1,0 +1,298 @@
+//! What a commit, a Continue, a Skip and an Abort do when the merge or the cherry-pick is not the one the person looked at,
+//! or not the one they began with; and the parents Git keeps of a merge.
+
+use super::support::*;
+use sgd_core::{Cancel, Git};
+use std::path::Path;
+
+/// `main` and `side` both changed a.txt; `git merge side` stopped, and a.txt is resolved and staged.
+fn merging(name: &str) -> (Sandbox, Pair) {
+    let sb = Sandbox::new(name);
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        let commit = |text: &str, time: i64, message: &str| {
+            write(d, "a.txt", text);
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, time, &["commit", "-q", "-m", message]);
+        };
+        commit("base\n", T0, "base");
+        git_ok(d, &["tag", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        write(d, "new.txt", "new\n");
+        commit("side\n", T0 + 10, "side");
+        git_ok(d, &["switch", "-q", "main"]);
+        commit("main\n", T0 + 20, "main");
+        assert!(!git_dated_try(d, T0 + 30, &["merge", "-q", "side"]).ok());
+        write(d, "a.txt", "both\n");
+        git_ok(d, &["add", "a.txt"]);
+    });
+    (sb, pair)
+}
+
+fn hook(d: &Path, name: &str, body: &str) {
+    let folder = git_dir(d).join("hooks");
+    std::fs::create_dir_all(&folder).unwrap();
+    crate::common::write_hook(folder.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+}
+
+#[test]
+fn a_hook_that_ends_the_merge_stops_its_commit_as_in_git() {
+    for (name, hook_name, body) in [
+        ("abort", "pre-commit", "git merge --abort"),
+        ("quit", "pre-commit", "git merge --quit"),
+        ("late", "commit-msg", "git merge --quit"),
+    ] {
+        let (_sb, pair) = merging(&format!("seen_hook_{name}"));
+        pair.both(|d| hook(d, hook_name, body));
+        let before = head_id(&pair.native);
+        let (git, native) = commit_pair(&pair, "joined", T0 + 100);
+        assert!(!git.ok(), "{name}: Git went on: {}", git.text());
+        assert!(native.is_err(), "{name}: a commit was made: {native:?}");
+        assert_eq!(head_id(&pair.native), before, "{name}: the branch moved");
+        assert_same(name, &pair);
+        assert!(lock_files(&pair.native).is_empty(), "{name}: {:?}", lock_files(&pair.native));
+    }
+}
+
+/// `MERGE_HEAD` with a head twice, with one that another contains, and with one that HEAD has already.
+#[test]
+fn the_parents_of_a_merge_are_reduced_as_git_reduces_them() {
+    let mut wrong = Vec::new();
+    for mode in ["", "no-ff"] {
+        for (name, heads) in [
+            ("one", vec!["side"]),
+            ("twice", vec!["side", "side"]),
+            ("ancestor_last", vec!["side", "base"]),
+            ("ancestor_first", vec!["base", "side"]),
+            ("had", vec!["base"]),
+            ("head_itself", vec!["main"]),
+        ] {
+            let (_sb, pair) = merging(&format!("seen_parents_{name}_{mode}"));
+            pair.both(|d| {
+                let ids: String =
+                    heads.iter().map(|head| git_ok(d, &["rev-parse", head]).trim().to_string() + "\n").collect();
+                std::fs::write(git_dir(d).join("MERGE_HEAD"), ids).unwrap();
+                std::fs::write(git_dir(d).join("MERGE_MODE"), mode).unwrap();
+            });
+            let (git, native) = commit_pair(&pair, "joined", T0 + 100);
+            assert!(git.ok(), "{name}: {}", git.text());
+            native.unwrap_or_else(|error| panic!("{name}: {error}"));
+            let shown =
+                |d: &Path| (git_ok(d, &["cat-file", "-p", "HEAD"]), git_ok(d, &["log", "-g", "-1", "--format=%gs"]));
+            if shown(&pair.git) != shown(&pair.native) {
+                wrong.push(format!("{name} {mode}:\n{:?}\n{:?}", shown(&pair.git), shown(&pair.native)));
+            }
+        }
+    }
+    // the branch that is merged is ahead of HEAD (`--no-commit`, with the mode a fast-forward has)
+    for mode in ["", "no-ff"] {
+        let (_sb, pair) = merging(&format!("seen_parents_ahead_{mode}"));
+        pair.both(|d| {
+            git_ok(d, &["merge", "--abort"]);
+            git_ok(d, &["reset", "-q", "--hard", "base"]);
+            git_ok(d, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+            std::fs::write(git_dir(d).join("MERGE_MODE"), mode).unwrap();
+        });
+        let (git, native) = commit_pair(&pair, "joined", T0 + 100);
+        assert!(git.ok() && native.is_ok(), "{} {native:?}", git.text());
+        if head_id(&pair.git) != head_id(&pair.native) {
+            wrong.push(format!("ahead {mode}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Git makes an ordinary commit of it, and the side is not recorded: refused here.
+#[test]
+fn an_empty_merge_head_is_refused() {
+    let (_sb, pair) = merging("seen_empty_head");
+    std::fs::write(git_dir(&pair.native).join("MERGE_HEAD"), "").unwrap();
+    let before = snapshot(&pair.native);
+    let (_, native) = commit_pair(&pair, "joined", T0 + 100);
+    let error = native.expect_err("an ordinary commit was made of a merge").to_string();
+    assert!(error.contains("MERGE_HEAD is empty") && error.contains("Nothing was committed"), "{error}");
+    assert_eq!(snapshot(&pair.native), before);
+}
+
+/// The engine and the Git edition, both on the same copy in turn.
+fn editions() -> [(&'static str, Git); 2] {
+    let mut variables = base_variables();
+    variables.extend(dated(T0 + 100));
+    let git = Git::with_environment(crate::common::git_executable(), variables);
+    git.locations().confirmed();
+    [("built-in", native_dated(T0 + 100)), ("Git", git)]
+}
+
+fn stage(d: &Path, text: &str) {
+    write(d, "b.txt", text);
+    git_ok(d, &["add", "b.txt"]);
+}
+
+fn nothing_in_progress(d: &Path) {
+    git_ok(d, &["merge", "--abort"]);
+    stage(d, "b\n");
+}
+
+fn conflicting_branch(d: &Path) {
+    git_ok(d, &["switch", "-q", "-c", "other", "base"]);
+    write(d, "a.txt", "other\n");
+    git_dated_ok(d, T0 + 40, &["commit", "-q", "-am", "other"]);
+    git_ok(d, &["switch", "-q", "main"]);
+}
+
+fn resolve(d: &Path) {
+    write(d, "a.txt", "resolved\n");
+    git_ok(d, &["add", "a.txt"]);
+}
+
+#[test]
+fn a_commit_is_refused_when_the_operation_is_not_the_one_that_was_seen() {
+    type Step = fn(&Path);
+    let quit: Step = |d| {
+        git_ok(d, &["merge", "--quit"]);
+    };
+    let aborted: Step = nothing_in_progress;
+    let finished: Step = |d| {
+        git_dated_ok(d, T0 + 50, &["commit", "-q", "-m", "in a terminal"]);
+        stage(d, "b\n");
+    };
+    let another: Step = |d| {
+        git_ok(d, &["merge", "--abort"]);
+        conflicting_branch(d);
+        assert!(!git_dated_try(d, T0 + 60, &["merge", "-q", "other"]).ok());
+        resolve(d);
+    };
+    let begun: Step = |d| {
+        git_ok(d, &["reset", "-q", "--hard"]);
+        git_dated_try(d, T0 + 60, &["merge", "-q", "side"]);
+        resolve(d);
+    };
+    let picked: Step = |d| {
+        git_ok(d, &["reset", "-q", "--hard"]);
+        assert!(!git_dated_try(d, T0 + 60, &["cherry-pick", "side"]).ok());
+        resolve(d);
+    };
+    let switched: Step = |d| {
+        git_ok(d, &["switch", "-q", "-c", "elsewhere"]);
+    };
+    let detached: Step = |d| {
+        git_ok(d, &["switch", "-q", "--detach"]);
+    };
+    let same: Step = |_| {};
+    let cases: [(&str, bool, Step, Option<&str>); 10] = [
+        ("quit", true, quit, Some("The merge in progress has ended")),
+        ("aborted", true, aborted, Some("The merge in progress has ended")),
+        ("finished", true, finished, Some("The merge in progress has ended")),
+        ("another", true, another, Some("is not the one that was shown")),
+        ("begun", false, begun, Some("A merge has begun")),
+        ("picked", false, picked, Some("before this began: Cherry-pick in progress")),
+        ("switched", false, switched, Some("is on 'elsewhere' now, and was on 'main'")),
+        ("detached", false, detached, Some("is on no branch now, and was on 'main'")),
+        ("the merge", true, same, None),
+        ("an ordinary commit", false, same, None),
+    ];
+    for (at, (name, merging_first, step, refusal)) in cases.into_iter().enumerate() {
+        for (edition, git) in editions() {
+            if edition == "Git" && matches!(name, "switched" | "detached") {
+                continue;
+            }
+            let (_sb, pair) = merging(&format!("seen_commit_{at}_{edition}"));
+            let d = &pair.native;
+            if !merging_first {
+                nothing_in_progress(d);
+            }
+            let place = pair.location();
+            let seen = git.status(&place).unwrap();
+            let side = git_ok(d, &["rev-parse", "side"]).trim().to_string();
+            assert_eq!(seen.merge_heads, if merging_first { vec![side] } else { Vec::new() }, "{name}, {edition}");
+            step(d);
+            let before = snapshot(d);
+            let tip = head_id(d);
+            let made = git.commit_as_seen(&place, "joined", None, &seen, None, &Cancel::new());
+            let Some(words) = refusal else {
+                made.unwrap_or_else(|error| panic!("{name}, {edition}: {error}"));
+                let parents = git_ok(d, &["log", "-1", "--format=%P"]);
+                assert_eq!(parents.split_whitespace().count(), 1 + usize::from(merging_first), "{name}, {edition}");
+                continue;
+            };
+            let error = made.expect_err(&format!("{name}, {edition}: a commit was made")).to_string();
+            assert!(error.contains(words) && error.contains("Nothing was committed. Refresh"), "{name}: {error}");
+            assert_eq!(head_id(d), tip, "{name}, {edition}");
+            assert_eq!(snapshot(d), before, "{name}, {edition}");
+        }
+    }
+}
+
+#[test]
+fn a_hook_that_begins_a_merge_stops_an_ordinary_commit() {
+    let (_sb, pair) = merging("seen_hook_begins");
+    let d = &pair.native;
+    nothing_in_progress(d);
+    hook(d, "commit-msg", "git rev-parse side > .git/MERGE_HEAD");
+    let tip = head_id(d);
+    let error = native_dated(T0 + 100)
+        .commit(&pair.location(), "ordinary", None, None, &Cancel::new())
+        .expect_err("the merge that began was dropped")
+        .to_string();
+    assert!(error.contains("A merge has begun while the commit was made"), "{error}");
+    assert_eq!(head_id(d), tip);
+    assert!(git_dir(d).join("MERGE_HEAD").is_file());
+}
+
+/// Continue would commit another pick's resolution, Skip and Abort would throw it away.
+#[test]
+fn another_cherry_pick_than_the_one_seen_is_not_continued_skipped_or_aborted() {
+    let single = ["cherry-pick", "side"];
+    let several = ["cherry-pick", "side", "side2"];
+    for (at, (first, then)) in [
+        (&single[..], Some(&["cherry-pick", "other"][..])),
+        (&single[..], Some(&several[..])),
+        (&several[..], Some(&["cherry-pick", "side", "other"][..])),
+        (&several[..], Some(&single[..])),
+        (&single[..], None),
+        (&several[..], None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for what in ["continue", "skip", "abort"] {
+            for (edition, git) in editions() {
+                let label = format!("{first:?} then {then:?}, {what}, {edition}");
+                let (_sb, pair) = merging(&format!("seen_pick_{at}_{what}_{edition}"));
+                let d = &pair.native;
+                git_ok(d, &["merge", "--abort"]);
+                conflicting_branch(d);
+                git_ok(d, &["switch", "-q", "-c", "side2", "base"]);
+                write(d, "later.txt", "later\n");
+                git_ok(d, &["add", "later.txt"]);
+                git_dated_ok(d, T0 + 45, &["commit", "-q", "-m", "later"]);
+                git_ok(d, &["switch", "-q", "main"]);
+                assert!(!git_dated_try(d, T0 + 60, first).ok());
+                let place = pair.location();
+                let seen = git.read_cherry_pick_state(&place).unwrap().expect("no cherry-pick is in progress");
+                if let Some(then) = then {
+                    git_ok(d, &["cherry-pick", "--abort"]);
+                    assert!(!git_dated_try(d, T0 + 70, then).ok());
+                }
+                if what != "abort" {
+                    resolve(d);
+                }
+                let before = snapshot(d);
+                let cancel = Cancel::new();
+                let done = match what {
+                    "continue" => git.continue_cherry_pick_as_seen(&place, &seen, None, &cancel).map(drop),
+                    "skip" => git.skip_cherry_pick_as_seen(&place, &seen, None, &cancel).map(drop),
+                    _ => git.abort_cherry_pick_as_seen(&place, &seen, None, &cancel).map(drop),
+                };
+                if then.is_none() {
+                    done.unwrap_or_else(|error| panic!("{label}: {error}"));
+                    assert!(git.read_cherry_pick_state(&place).unwrap().is_none(), "{label}: still in progress");
+                    continue;
+                }
+                let error = done.expect_err(&label).to_string();
+                assert!(error.contains("not where it was when it was shown. Nothing was changed"), "{label}: {error}");
+                assert_eq!(snapshot(d), before, "{label}");
+            }
+        }
+    }
+}

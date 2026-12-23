@@ -8,7 +8,7 @@ use crate::commit_graph::CommitGraph;
 use crate::model::*;
 use crate::native_renames::{Candidate, pair_renames};
 use crate::object_id::{Format, IdSet};
-use crate::parse::operation;
+use crate::parse::{InProgress, in_progress};
 use crate::paths::trim_separators;
 use crate::process::{Decline, OrDecline, full_path};
 use git2::{Delta, Oid, Repository, StatusOptions};
@@ -942,7 +942,7 @@ fn read_status_from(
     checkpoint(stop)?;
     git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
-    let operation_before = operation(git_directory).map_err(|error| Decline::new(error.to_string()))?;
+    let before = in_progress(git_directory).map_err(|error| Decline::new(error.to_string()))?;
     let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
     let index_path = git_directory.join("index");
     let unborn_ok = git.is_native();
@@ -1042,7 +1042,7 @@ fn read_status_from(
             index: if index_missing { None } else { incremental::index_identity(&index_path) },
             tip,
             branch: branch.clone(),
-            operation: operation_before.clone(),
+            operation: before.operation.clone(),
             config: incremental::config_digest(&config),
             ignore: ignore.inputs(),
             files: incremental::files_digest(
@@ -1160,7 +1160,7 @@ fn read_status_from(
     }
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
-        || !operation(git_directory).is_ok_and(|now| now == operation_before)
+        || !in_progress(git_directory).is_ok_and(|now| now == before)
     {
         return Err(Decline::transient("the checkout changed while it was read"));
     }
@@ -1177,7 +1177,8 @@ fn read_status_from(
         ahead,
         behind,
         changes,
-        operation: operation_before,
+        operation: before.operation,
+        merge_heads: before.merge_heads,
         // `git status --ignore-submodules=dirty` (a submodule is listed when its recorded commit moved) unless a
         // configuration sets a rule; the whole status, as `git status` without the option, otherwise.
         submodule_content: !leave_content,
@@ -1279,6 +1280,9 @@ pub(crate) fn read_status_basics(
     let repo = lease.repository();
     let config = repo.config().or_decline("the configuration cannot be read")?;
     let BranchState { tip, branch, upstream, ahead, behind } = branch_state(repo, &config, true)?;
+    // (an operation that is not known keeps the actions off, as one in progress does)
+    let InProgress { operation, merge_heads } = in_progress(&location.git_directory)
+        .unwrap_or_else(|error| InProgress { operation: Some(error.to_string()), merge_heads: Vec::new() });
     Ok(RepositoryStatus {
         head: tip.map(|tip| tip.to_string()),
         branch,
@@ -1286,8 +1290,8 @@ pub(crate) fn read_status_basics(
         ahead,
         behind,
         changes: Vec::new(),
-        // (an operation that is not known keeps the actions off, as one in progress does)
-        operation: operation(&location.git_directory).unwrap_or_else(|error| Some(error.to_string())),
+        operation,
+        merge_heads,
         submodule_content: true,
         unread: Vec::new(),
         refused: Some(refusal),

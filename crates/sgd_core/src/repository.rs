@@ -7,7 +7,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
-use crate::parse::ensure_object_id;
+use crate::parse::{ensure_object_id, refuse_other_operation};
 use crate::process::{GitError, GitResult, RunOptions, full_path, git_error, unsupported_error};
 use crate::progress::{Progress, TrackedOperation};
 use crate::write_guard::WriteKind;
@@ -198,6 +198,34 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        self.commit_checked(location, message, default_identity, None, progress, cancel)
+    }
+
+    /// As `commit`, for what a person asks for while looking at `seen`: refused, with nothing changed, when the merge or
+    /// other operation in progress is not the one `seen` has any more (ended, begun or another), or when the checkout is
+    /// on another branch (the built-in engine). A merge committed as an ordinary commit would lose its side, and the
+    /// other way round.
+    pub fn commit_as_seen(
+        &self,
+        location: &RepositoryLocation,
+        message: &str,
+        default_identity: Option<&Identity>,
+        seen: &RepositoryStatus,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        self.commit_checked(location, message, default_identity, Some(seen), progress, cancel)
+    }
+
+    fn commit_checked(
+        &self,
+        location: &RepositoryLocation,
+        message: &str,
+        default_identity: Option<&Identity>,
+        seen: Option<&RepositoryStatus>,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         if message.trim().is_empty() {
             anyhow::bail!("A commit message is required.");
         }
@@ -223,11 +251,12 @@ impl Git {
                 default_identity: default_identity.cloned(),
             };
             return self.in_write_lock_with_progress(location, WriteKind::Commit, cancel, progress, None, || {
-                crate::native_write::commit(self, location, &request, cancel).map(drop)
+                crate::native_write::commit_as_seen(self, location, &request, seen, cancel).map(drop)
             });
         }
         let args: Vec<String> = ["commit".to_string(), "--message".to_string(), message.to_string()].into();
         self.in_write_lock_with_progress(location, WriteKind::Commit, cancel, progress, None, || {
+            seen.map_or(Ok(()), |seen| refuse_other_operation(&location.git_directory, seen))?;
             self.run_local_write(location, &require_worktree(location)?, &args, progress, &identity_environment)
         })
     }

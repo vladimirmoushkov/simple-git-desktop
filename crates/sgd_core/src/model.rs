@@ -95,6 +95,10 @@ pub struct RepositoryStatus {
     pub changes: Vec<Change>,
     /// Merge, rebase, cherry-pick … in progress.
     pub operation: Option<String>,
+    /// The commits the merge in progress brings in, a line of `MERGE_HEAD` each, from the same read as `operation`:
+    /// what `Git::commit_as_seen` compares. Empty when `operation` is not a merge, and when the file could not be read
+    /// (a commit then says what is wrong with it).
+    pub merge_heads: Vec<String>,
     /// The read looked inside the submodules' checkouts, so a submodule with modified or untracked files is in
     /// `changes`. False for the workspace status on the command route, which leaves that to
     /// `Git::has_changes_inside`: a submodule is then listed only when its recorded commit moved. True by default
@@ -131,6 +135,7 @@ impl Default for RepositoryStatus {
             behind: 0,
             changes: Vec::new(),
             operation: None,
+            merge_heads: Vec::new(),
             submodule_content: true,
             unread: Vec::new(),
             refused: None,

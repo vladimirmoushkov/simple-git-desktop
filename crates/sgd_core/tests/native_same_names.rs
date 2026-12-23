@@ -240,8 +240,28 @@ fn every_action_in_a_clone_of_gits_keeps_every_name() {
             }
             at
         });
+        let mut pop_refused = false;
         for command in commands {
-            git_dated_ok(&theirs, T0 + 100, command);
+            let done = git_dated_try(&theirs, T0 + 100, command);
+            // Where the two names are one file, Git's own pop can find the other one changed and refuse.
+            pop_refused = !done.ok()
+                && cfg!(any(windows, target_os = "macos"))
+                && command[..2] == ["stash", "pop"]
+                && done.stderr.contains("would be overwritten by merge");
+            assert!(done.ok() || pop_refused, "{name}: git {command:?}: {}", done.text());
+        }
+        if pop_refused {
+            // The engine's pop of a stash Git made has to refuse as well and leave what Git leaves.
+            let at = cloned(&sandbox, &format!("pop{number}"));
+            for path in changed {
+                write(&at, path, "changed by hand\n");
+            }
+            git_dated_ok(&at, T0 + 100, &["stash", "push", "-q"]);
+            let error = pop(&native_dated(T0 + 100), &at).expect_err(name);
+            println!("{name}: Git refuses the pop, and so does the engine: {error:#}");
+            assert_eq!(state(&at), state(&theirs), "{name} (right: Git's)");
+            assert_eq!(git_ok(&at, &["stash", "list"]).lines().count(), 1, "{name}");
+            assert_eq!(git_ok(&theirs, &["stash", "list"]).lines().count(), 1, "{name}");
         }
         let before = state(&ours);
         let answer = call(&native_dated(T0 + 100), &ours);

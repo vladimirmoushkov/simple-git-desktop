@@ -1596,9 +1596,13 @@ fn a_pick_that_cannot_be_aborted_ends_by_hand_as_the_message_says() {
         let engine = native_dated(T0 + 400);
         let error = engine.abort_cherry_pick(&pair.location(), None, &Cancel::new()).expect_err(name).to_string();
         let folder = git_dir(&pair.native);
+        // Compared as folders, not as text: a temporary folder can be named in a short or a linked form.
+        let resolved = std::fs::canonicalize(&folder).unwrap();
         for part in ["CHERRY_PICK_HEAD", "sequencer"] {
-            let shown = folder.join(part).display().to_string().replace('\\', "/");
-            assert!(error.contains(&shown), "{error}");
+            let end = format!("/.git/{part}");
+            let shown = error.split(' ').map(|word| word.trim_end_matches(',')).find(|word| word.ends_with(&end));
+            let parent = Path::new(shown.expect(&error)).parent().unwrap();
+            assert_eq!(std::fs::canonicalize(parent).unwrap(), resolved, "{error}");
         }
         std::fs::remove_file(folder.join("CHERRY_PICK_HEAD")).unwrap();
         let _ = std::fs::remove_dir_all(folder.join("sequencer"));

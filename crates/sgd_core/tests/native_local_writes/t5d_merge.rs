@@ -448,6 +448,116 @@ fn a_merge_refused_for_local_changes_leaves_auto_merge_like_git_and_an_untracked
 // ---------------------------------------------------------------------------------------- the recheck of T5d (N5)
 
 #[test]
+fn a_file_committed_with_crlf_under_a_text_rule_leaves_no_auto_merge_when_it_stops_the_merge() {
+    let mut left = 0;
+    for rule in ["f text", "* text", "f eol=crlf", "f text=auto", "g text"] {
+        for (own, staged) in [("nothing", false), ("f", false), ("k", false), ("o", false), ("o", true)] {
+            let sb = Sandbox::new("t5d_merge_crlf_text");
+            let pair = Pair::empty(&sb);
+            pair.both(|d| {
+                for (name, text) in [("f", "1\r\n2\r\n"), ("k", "1\r\n2\r\n"), ("o", "o\n"), ("m", "m\n")] {
+                    write(d, name, text);
+                }
+                commit_all(d, T0, "base");
+                write(d, ".gitattributes", &format!("{rule}\n"));
+                git_ok(d, &["add", ".gitattributes"]);
+                git_dated_ok(d, T0 + 10, &["commit", "-q", "-m", "rule"]);
+                git_ok(d, &["switch", "-q", "-c", "side"]);
+                write(d, "o", "side\n");
+                write(&git_dir(d), "new-f", "1\r\n2\r\nside\r\n");
+                let id = git_ok(d, &["hash-object", "-w", "--no-filters", ".git/new-f"]);
+                git_ok(d, &["update-index", "--cacheinfo", &format!("100644,{},f", id.trim())]);
+                git_ok(d, &["add", "o"]);
+                git_dated_ok(d, T0 + 20, &["commit", "-q", "-m", "side"]);
+                git_ok(d, &["switch", "-q", "-f", "main"]);
+                write(d, "m", "main\n");
+                git_ok(d, &["add", "m"]);
+                git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "main"]);
+                // (written again, so that the index cannot take them as unchanged by their times)
+                for name in ["f", "k"] {
+                    let text = std::fs::read(d.join(name)).unwrap();
+                    std::fs::remove_file(d.join(name)).unwrap();
+                    std::fs::write(d.join(name), text).unwrap();
+                }
+                if own != "nothing" {
+                    write(d, own, "1\r\n2\r\nmine\r\n");
+                    if staged {
+                        git_ok(d, &["add", own]);
+                    }
+                }
+            });
+            let what = format!("{rule}, changed {own}, staged {staged}");
+            let (oracle, native) = merge_both(&pair, "side", T0 + 100);
+            let merged = [&oracle, &native].map(|answer| answer.is_ok());
+            assert_eq!(merged[0], merged[1], "{what}: {oracle:?} {native:?}");
+            let there = [&pair.git, &pair.native].map(|d| git_dir(d).join("AUTO_MERGE").exists());
+            assert_eq!(there[0], there[1], "{what}: AUTO_MERGE");
+            left += usize::from(there[0]);
+        }
+    }
+    assert!(left > 4, "some of them leave it: {left}");
+}
+
+/// A known difference: `git merge` puts the person's change aside before it tries, and here cannot bring it back.
+#[test]
+fn a_refused_merge_keeps_an_unstaged_change_that_git_loses_over_the_modes_of_an_early_git() {
+    // the mode of a file in HEAD's tree, and whether the index remembers the trees it was read from
+    for (mode, remembered, git_loses) in
+        [("100664", false, true), ("100664", true, false), ("100644", false, false), ("100644", true, false)]
+    {
+        let what = format!("mode {mode}, trees remembered: {remembered}");
+        let sb = Sandbox::new("t5d_merge_early_modes");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            let repo = git2::Repository::open(d).unwrap();
+            // (written as it is given: neither Git nor libgit2 would make a tree with the mode of an early Git)
+            let commit = |files: &[(&str, &str, &str)], parent: Option<git2::Oid>, when: i64| {
+                let mut tree = Vec::new();
+                for (mode, name, text) in files {
+                    tree.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+                    tree.extend_from_slice(repo.blob(text.as_bytes()).unwrap().as_bytes());
+                }
+                let tree = repo.odb().unwrap().write(git2::ObjectType::Tree, &tree).unwrap();
+                let who = git2::Signature::new("Robin Example", "robin@example.com", &git2::Time::new(T0 + when, 0));
+                let (who, tree) = (who.unwrap(), repo.find_tree(tree).unwrap());
+                let parents: Vec<_> = parent.map(|id| repo.find_commit(id).unwrap()).into_iter().collect();
+                repo.commit(None, &who, &who, "change", &tree, &parents.iter().collect::<Vec<_>>()).unwrap()
+            };
+            let base = commit(&[("100644", "f", "f\n"), (mode, "old", "old\n")], None, 0);
+            let main = [("100644", "f", "f\n"), ("100644", "m", "m\n"), (mode, "old", "old\n")];
+            let main = commit(&main, Some(base), 10);
+            let side = commit(&[("100644", "f", "side\n"), (mode, "old", "old\n")], Some(base), 20);
+            git_ok(d, &["update-ref", "refs/heads/main", &main.to_string()]);
+            git_ok(d, &["update-ref", "refs/heads/side", &side.to_string()]);
+            git_ok(d, &["reset", "-q", "--hard"]);
+            if !remembered {
+                for name in ["f", "m", "old"] {
+                    git_ok(d, &["update-index", "--force-remove", name]);
+                }
+                git_ok(d, &["update-index", "--add", "f", "m", "old"]);
+            }
+            assert_eq!(git_ok(d, &["status", "--porcelain"]), "", "{what}: nothing is staged");
+            write(d, "f", "f\nmine\n");
+        });
+        let (oracle, native) = merge_both(&pair, "side", T0 + 100);
+        for (who, answer) in [("git", &oracle), ("native", &native)] {
+            let text = answer.as_ref().expect_err(&what).to_string();
+            assert!(
+                text.contains("Your local changes to the following files would be overwritten"),
+                "{what}, {who}: {text}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(pair.native.join("f")).unwrap(), "f\nmine\n", "{what}: kept");
+        assert_eq!(git_ok(&pair.native, &["status", "--porcelain"]), " M f\n", "{what}: kept, and not staged");
+        let gits = std::fs::read_to_string(pair.git.join("f")).unwrap();
+        assert_eq!(gits, if git_loses { "f\n" } else { "f\nmine\n" }, "{what}: Git's file");
+        assert_eq!(git_ok(&pair.git, &["stash", "list"]), "", "{what}: and Git lists no stash");
+        let there = [&pair.git, &pair.native].map(|d| git_dir(d).join("AUTO_MERGE").exists());
+        assert_eq!(there, [!git_loses; 2], "{what}: AUTO_MERGE");
+    }
+}
+
+#[test]
 fn the_cleanup_refusal_applies_only_where_a_message_is_cleaned() {
     // a fast-forward and an up-to-date branch make no message: any commit.cleanup is Git's answer
     for value in ["strip", "scissors", "verbatim", "default", "whitespace"] {

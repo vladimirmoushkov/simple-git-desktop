@@ -43,6 +43,7 @@
 
 ### Fixed
 
+- A merge with the built-in engine that is refused for your local changes no longer leaves `.git/AUTO_MERGE` where Git leaves none: with a changed file committed with CRLF under a `text` or `eol` rule, and with changes over folders that have file modes of an early Git (100664).
 - Applying a stash with the built-in engine, where an untracked file of the stash comes back at the place of a tracked file or folder that you had deleted without staging that: the deletion stays unstaged, as with Git. It was staged without a word.
 - Applying a stash with the built-in engine, where an untracked file of the stash has the name of a tracked file that is missing from the disk: the file comes back, as with Git. It was left out when it was the same as the tracked one, and the stash was refused otherwise.
 - A stash with staged changes of a file that you have changed since, which the stash itself does not write, is refused by name with nothing changed. Git stops halfway there; the built-in engine staged the change under your edit.

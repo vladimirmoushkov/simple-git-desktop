@@ -22,3 +22,23 @@ closes it. `docs/RUST.md` has the porting rules.
 | The C# self-checks' timed budgets (a dialog visible within 150 ms of its command while `SlowGit` slows the read) are not in `--selfcheck`: the test platform's clock is virtual. `dialogs::host` checks that a dialog is in the window in the update that opens it. | `selfcheck/` | bench |
 | `--selfcheck --repo` and `--large` (a checkout or a large read-only checkout you supply) are refused. | `selfcheck/mod.rs` | bench |
 | The Windows smoke test (release-smoke.yml, smoke-windows.ps1) starts the app on a private desktop with `src/SimpleGit.Desktop/Bench/Run-PrivateDesktop.ps1`: move that script out of the C# tree (for example to `tools/` or `packaging/`) before the C# projects are removed. | `packaging`, `.github/workflows/release-smoke.yml` | C# removal |
+
+## For the rename command: a rename that a crash left half-way
+
+The app cannot rename a branch yet. The engine can (`native_write::rename_branch`), and `x` to `x/y` goes through a temporary
+name (`refs/heads/sgd-renaming-<process>-<n>`), which a crash leaves. `interrupted_rename` finds it and
+`finish_interrupted_rename` finishes it or takes it back; nothing in the app calls them. They come in together with the command:
+
+- **It asks, and never starts by itself.** Finishing runs the repository's `reference-transaction` hook, moves references and
+  removes lock files, so opening somebody else's repository must not do it.
+- **Where.** The background read of `WorkspaceController::open` looks, after its first read is there (so that the read at
+  start-up is covered), and `OpenRead` carries the answer. `apply_opened` shows the sentence with its button. The button runs a
+  normal write: a new `WriteKind::FinishRename`, `in_write_lock`, then a refresh.
+- **Locks.** It looks again under the write lock, and does not begin while a `HEAD.lock`, `config.lock`, `packed-refs.lock` or
+  lock of one of the references is there that is not proven to be the dead rename's (`stale_locks`).
+- **Cost at an open.** One listing of `<common folder>/logs/refs/heads`, not of the folders in it, for a name that begins with
+  `sgd-renaming-`. Only when there is one, `interrupted_rename` runs, which goes through the references. To be measured.
+- **Texts.** "Renaming the branch x to x/y was interrupted. The branch is safe under a temporary name." [Finish]; when the old
+  name is still there, "Renaming the branch x to x/y was interrupted before x was changed." [Clean up]. Afterwards "Finished
+  renaming the branch x to x/y." or "Removed what the interrupted rename of x left; x is as it was.", and the notes that
+  `finish_interrupted_rename` returns. A failure shows its reason, which names the temporary name.

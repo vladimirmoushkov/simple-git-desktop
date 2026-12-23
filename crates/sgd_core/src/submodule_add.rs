@@ -15,9 +15,10 @@
 //! `.gitmodules` as it was (or no file), and the two settings it wrote.
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::config_value::shown_address;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
-use crate::native_write::config::{ConfigScope, set_config};
+use crate::native_write::config_text::{ConfigEdit, changed_in_sections, restore_sections, section_value};
 use crate::native_write::index_txn::IndexTxn;
 use crate::process::git_error;
 use crate::progress::Progress;
@@ -25,12 +26,84 @@ use crate::submodule_clone::{Created, Place, checked_git_dir};
 use crate::submodule_config::{check_submodule_name, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported};
 use anyhow::Result;
 use git2::Config;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+const OP: &str = "add a submodule";
 const GITLINK: u32 = 0o160000;
 
 fn fatal(error: &git2::Error) -> anyhow::Error {
     git_error(format!("fatal: {}", error.message()), 128)
+}
+
+/// A configuration file this call changed: what one edit, under one lock, found and left.
+struct Written {
+    file: PathBuf,
+    /// None: there was no file.
+    before: Option<String>,
+    after: String,
+}
+
+impl Written {
+    /// Sets what `settings` answers; it is asked with the lock held.
+    fn write<'a>(file: &Path, settings: impl FnOnce(&str) -> Result<Vec<(&'a str, &'a str)>>) -> Result<Written> {
+        let held = ConfigEdit::begin_file(file, OP)?;
+        let before = held.exists().then(|| held.text().to_string());
+        let after = held.with(&settings(held.text())?)?;
+        held.commit(&after)?;
+        Ok(Written { file: file.to_path_buf(), before, after })
+    }
+
+    /// The file as it was, when it still is what this call left. Otherwise somebody else has written it: it stays, and is
+    /// named.
+    fn take_back_whole(&self) -> Option<String> {
+        let shown = self.file.file_name().unwrap_or_default().display().to_string();
+        let held = match ConfigEdit::begin_file(&self.file, OP) {
+            Ok(held) => held,
+            Err(error) => return Some(format!("{shown} still has the new submodule: {error:#}")),
+        };
+        if held.text() != self.after {
+            return held.exists().then(|| {
+                format!(
+                    "{shown} was changed by another program meanwhile and was left as it is, with the new submodule"
+                )
+            });
+        }
+        let done = match &self.before {
+            Some(before) => held.commit(before),
+            None => held.remove(),
+        };
+        done.err().map(|error| format!("{shown} could not be put back as it was: {error:#}"))
+    }
+
+    /// The file as it was, when it still is what this call left. Otherwise only the settings of `submodule.<name>` that
+    /// still have the values of this call go, or become again what they were; what is left is named.
+    fn take_back_settings(&self, name: &str) -> Vec<String> {
+        let of = ("submodule", name);
+        let mut left = Vec::new();
+        let mut ours = Vec::new();
+        for key in ["active", "url"] {
+            let value = section_value(&self.after, of, key);
+            if value != self.before.as_deref().and_then(|before| section_value(before, of, key)) {
+                ours.extend(value.map(|value| (key, value)));
+            }
+        }
+        let ours: Vec<(&str, &str)> = ours.iter().map(|(key, value)| (*key, value.as_str())).collect();
+        let edited = ConfigEdit::begin_file(&self.file, OP).and_then(|held| {
+            left.extend(changed_in_sections(held.text(), of, &ours).into_iter().map(|now| {
+                format!("{now} in the repository's configuration was set by another program meanwhile and stays")
+            }));
+            match restore_sections(held.text(), &self.before, &Some(self.after.clone()), of, &ours) {
+                Some(text) => held.commit(&text),
+                None => Ok(()),
+            }
+        });
+        if let Err(error) = edited {
+            for (key, _) in &ours {
+                left.push(format!("submodule.{name}.{key} is still in the repository's configuration: {error:#}"));
+            }
+        }
+        left
+    }
 }
 
 impl Git {
@@ -121,9 +194,10 @@ impl Git {
                     if let Ok(entries) = config.entries(Some(r"^remote\..*\.url$")) {
                         let mut entries = entries;
                         while let Some(Ok(entry)) = entries.next() {
-                            let key = entry.name().unwrap_or_default().to_string();
+                            let key = String::from_utf8_lossy(entry.name_bytes()).into_owned();
                             let remote = key.trim_start_matches("remote.").trim_end_matches(".url").to_string();
-                            lines.push(format!("  {remote}\t{}", entry.value().unwrap_or_default()));
+                            let address = if entry.has_value() { entry.value_bytes() } else { b"" };
+                            lines.push(format!("  {remote}\t{}", shown_address(&String::from_utf8_lossy(address))));
                         }
                     }
                     lines
@@ -132,61 +206,58 @@ impl Git {
             return Err(git_error(
                 format!(
                     "fatal: A git directory for '{name}' is found locally with remote(s):\n{}\nIf you want to reuse this \
-                     local git directory instead of cloning again from\n  {realrepo}\nuse the '--force' option. If the \
+                     local git directory instead of cloning again from\n  {}\nuse the '--force' option. If the \
                      local git directory is not the correct repo\nor you are unsure what this means choose another name \
                      with the '--name' option.",
-                    remotes.join("\n")
+                    remotes.join("\n"),
+                    shown_address(&realrepo)
                 ),
                 128,
             ));
         }
-        // what is written from here on can be taken back
         let modules_file = worktree.join(".gitmodules");
-        let previous_modules = match std::fs::read(&modules_file) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(git_error(format!("fatal: could not read .gitmodules: {error}"), 128)),
-        };
-        let url_key = format!("submodule.{name}.url");
-        let active_key = format!("submodule.{name}.active");
-        // (`get_entry`: a value that is not UTF-8 is there too)
-        let had_url = config.get_entry(&url_key).is_ok();
-        let had_active = config.get_entry(&active_key).is_ok();
+        // Git clones, writes through the link and then cannot stage it: an index never holds that link
+        if modules_file.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(git_error(
+                "error: invalid path '.gitmodules' (it is a symbolic link); nothing was changed",
+                128,
+            ));
+        }
+        if let Err(error) = std::fs::read(&modules_file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(git_error(format!("fatal: could not read .gitmodules: {error}"), 128));
+        }
         cancel.check()?;
+        let own_config = checkout.common_directory.join("config");
         // 3. the repository and its files
         let mut created = Created::default();
         let place = Place { name, path: relative, url: &realrepo, recorded: None, branch };
         if let Err(error) = self.place_submodule(checkout, &place, progress, cancel, None, &mut created) {
             return Err(created.undo_after(error));
         }
+        // a test's chance to be the other program that writes while the clone runs
+        let _ = crate::native_write::failpoint("submodule-add:placed");
         // 4 and 5
-        let mut wrote_url = false;
-        let mut wrote_active = false;
+        let mut modules_written = None;
+        let mut settings_written = None;
         let outcome = (|| -> Result<()> {
             cancel.check()?;
-            let existed = modules_file.exists();
-            if !existed {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&modules_file)
-                    .map_err(|error| git_error(format!("fatal: could not create .gitmodules: {error}"), 128))?;
-            }
-            {
-                let mut modules = Config::open(&modules_file).map_err(|error| fatal(&error))?;
-                let section = |key: &str| format!("submodule.{name}.{key}");
-                modules.set_str(&section("path"), relative).map_err(|error| fatal(&error))?;
-                modules.set_str(&section("url"), url).map_err(|error| fatal(&error))?;
-                if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
-                    modules.set_str(&section("branch"), branch).map_err(|error| fatal(&error))?;
+            // (each file is read, changed and replaced under one lock: what another program saved during the clone is in it)
+            let section = |key: &str| format!("submodule.{name}.{key}");
+            let (path_key, url_key, branch_key) = (section("path"), section("url"), section("branch"));
+            let mut declared = vec![(path_key.as_str(), relative), (url_key.as_str(), url)];
+            declared.extend(branch.filter(|branch| !branch.is_empty()).map(|branch| (branch_key.as_str(), branch)));
+            modules_written = Some(Written::write(&modules_file, |_| Ok(declared))?);
+            let active_key = section("active");
+            settings_written = Some(Written::write(&own_config, |_| {
+                let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
+                let mut settings = vec![(url_key.as_str(), realrepo.as_str())];
+                if !Self::is_active(&config, name) {
+                    settings.push((active_key.as_str(), "true"));
                 }
-            }
-            set_config(self, Some(checkout), ConfigScope::Local, &url_key, Some(&realrepo))?;
-            wrote_url = !had_url;
-            if !Self::is_active(&config, name) {
-                set_config(self, Some(checkout), ConfigScope::Local, &active_key, Some("true"))?;
-                wrote_active = !had_active;
-            }
+                Ok(settings)
+            })?);
             cancel.check()?;
             let mut txn = IndexTxn::begin(&worktree, "add a submodule")?;
             txn.stage(".gitmodules").map_err(|error| fatal(&error))?;
@@ -203,19 +274,11 @@ impl Git {
                 let mut left = Vec::new();
                 // a test's chance to take `config.lock` before the undo
                 let _ = crate::native_write::failpoint("submodule-add:undo");
-                for (wrote, key) in [(wrote_active, &active_key), (wrote_url, &url_key)] {
-                    if wrote && let Err(error) = set_config(self, Some(checkout), ConfigScope::Local, key, None) {
-                        left.push(format!("{key} is still in the repository's configuration: {error:#}"));
-                    }
+                if let Some(written) = &settings_written {
+                    left.extend(written.take_back_settings(name));
                 }
-                let restored = match &previous_modules {
-                    Some(bytes) => std::fs::write(&modules_file, bytes),
-                    None => std::fs::remove_file(&modules_file),
-                };
-                if let Err(error) = restored
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    left.push(format!(".gitmodules could not be put back as it was: {error}"));
+                if let Some(written) = &modules_written {
+                    left.extend(written.take_back_whole());
                 }
                 let error = created.undo_after(error);
                 if left.is_empty() {

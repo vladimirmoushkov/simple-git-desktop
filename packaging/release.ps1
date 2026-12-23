@@ -224,8 +224,8 @@ function Save-BenchmarkRecord([string] $Folder) {
         foreach ($line in Get-Content -LiteralPath $log.FullName) {
             # the engine benches print "EVIDENCE|<topic> ...", the clone and pull benches a summary line each
             if ($line -cmatch '(MATRIX|PULL)-SUMMARY (?<what>.+?): median engine .*\bratio (?<ratio>[0-9]+\.[0-9]+)') {
-                $text = $Matches[0]
                 $cell = "$(if ($Matches[1] -ceq 'MATRIX') { 'clone' } else { 'pull' }) $($Matches['what'])"
+                $text = $line
             } elseif ($line -cmatch 'EVIDENCE\|(?<text>(speed|reopen|largefile) .*ratio.*)$') {
                 $text = $Matches['text']
                 if (-not ($text -match '^(?<cell>.+?)[ |]+(?:pairs=\d+ )?git[_ ](?:ms=)?.*?\bratio[= ](?<ratio>[0-9]+\.[0-9]+)')) {
@@ -237,7 +237,8 @@ function Save-BenchmarkRecord([string] $Folder) {
             } else { continue }
             $ratio = [double]::Parse($Matches['ratio'], [cultureinfo]::InvariantCulture)
             if ($text -match 'functional run') { $problems += "$($log.Name): a functional run, not a measurement: $text"; continue }
-            if ($text -match '\bpairs=(\d+)' -and [int]$Matches[1] -lt 9) { $problems += "$($log.Name): fewer than 9 pairs: $cell" }
+            if ($text -notmatch '\bpairs=(\d+)') { $problems += "$($log.Name): a line without a pair count: $text"; continue }
+            if ([int]$Matches[1] -lt 9) { $problems += "$($log.Name): fewer than 9 pairs: $cell" }
             if (-not $cells.Contains($cell) -or $ratio -gt $cells[$cell]) { $cells[$cell] = $ratio }   # the worst counts
         }
     }
@@ -821,7 +822,8 @@ $stages = @(
            if ((Get-RemoteCommit "refs/tags/$tag") -ne $script:state.commit) { Fail "the tag $tag is not at the released commit" }
            $release = Get-Release
            if ($release) {
-               # a pre-release with exactly these files is adopted; a full one only after this run's own smoke stage
+               # A pre-release with exactly these files is adopted. A full release is refused: this run makes one only in its
+               # latest stage, which comes after this one, so one that is there now is somebody else's.
                if (-not $release.IsPrerelease -and -not (Test-Done 'smoke')) { Fail "a full release of $tag exists that this run did not make" 'A person looks at it on GitHub. The script never edits or deletes a release.' }
            } else {
                $arguments = @{ Tag = $tag; NotesFile = $notesPath; OutputDirectory = $assets; RunId = (Get-Evidence 'packages' 'run'); GhPath = $GhPath; Reuse = $true; Create = $true }
@@ -952,7 +954,9 @@ try {
         $outward = @('push', 'tag', 'prerelease', 'latest', 'install' | Where-Object { Test-Done $_ })
         if ($outward) { Fail "-Restart is refused: $($outward -join ', ') already happened" 'A new version is needed.' }
         if (-not $Run) { Fail '-Restart needs -Run' }
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        $stamp = $first = Get-Date -Format 'yyyyMMdd-HHmmss'
+        # a second -Restart within the same second: the earlier one keeps its name
+        for ($i = 2; (Test-Path -LiteralPath "$statePath.$stamp") -or (Test-Path -LiteralPath "$assets.$stamp"); $i++) { $stamp = "$first-$i" }
         foreach ($path in $statePath, $assets) { if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination "$path.$stamp" } }
         Read-State
     }

@@ -26,6 +26,11 @@ fn reps() -> usize {
     std::env::var("SGD_SPEED_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(9)
 }
 
+/// What a line of fewer than 9 pairs ends with: `release.ps1 -RecordBenchmarks` takes no record from it.
+fn short(pairs: usize) -> &'static str {
+    if pairs < 9 { " (functional run, not a measurement)" } else { "" }
+}
+
 fn baseline_git(dir: &Path, args: &[&str]) -> Duration {
     let exe = std::env::var("SGD_GIT_EXE").unwrap_or_else(|_| "git".into());
     let started = Instant::now();
@@ -140,7 +145,11 @@ fn reads_after_a_count_are_not_slower_than_git() {
     }
     for (i, name) in names.iter().enumerate() {
         let (o, g) = (median(ours[i].clone()), median(theirs[i].clone()));
-        println!("EVIDENCE|reopen {label} {name} git_ms={g:.1} ours_ms={o:.1} ratio={:.2}", o / g);
+        println!(
+            "EVIDENCE|reopen {label} {name} pairs={n} git_ms={g:.1} ours_ms={o:.1} ratio={:.2}{}",
+            o / g,
+            short(n)
+        );
     }
 }
 
@@ -224,8 +233,16 @@ fn large_text_file_diffs_are_not_slower_than_git() {
             eg.push(d);
         }
         let (mo, mg) = (median(go), median(gg));
-        println!("EVIDENCE|largefile {mb}MiB display git_ms={mg:.1} ours_ms={mo:.1} ratio={:.2}", mo / mg);
+        println!(
+            "EVIDENCE|largefile {mb}MiB display pairs={n} git_ms={mg:.1} ours_ms={mo:.1} ratio={:.2}{}",
+            mo / mg,
+            short(n)
+        );
         let (mo, mg) = (median(eo), median(eg));
-        println!("EVIDENCE|largefile {mb}MiB export git_ms={mg:.1} ours_ms={mo:.1} ratio={:.2}", mo / mg);
+        println!(
+            "EVIDENCE|largefile {mb}MiB export pairs={n} git_ms={mg:.1} ours_ms={mo:.1} ratio={:.2}{}",
+            mo / mg,
+            short(n)
+        );
     }
 }

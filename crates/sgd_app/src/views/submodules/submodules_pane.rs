@@ -12,18 +12,20 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
-    Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    AnyElement, App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Render, Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
 use sgd_workspace::commands::submodule_commands;
 use sgd_workspace::workflow::{SubmoduleActions, SubmoduleItem, SubmoduleStateKind, SubmodulesWorkflow};
 
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
-use crate::controls::{ButtonKind, MenuEntry};
+use crate::controls::{ButtonKind, MenuEntry, focus_stop};
 use crate::kit::{self, badge, hline, ic, icon_button_named, path_text, tip};
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
+use crate::views::rows::keyboard_in;
 use crate::views::sidebar_pane::{MenuHandle, back_button, command_button, list_row, probed};
 
 /// An entity embedded uncached in `ChangesTab` (its probes belong to that area, see `views::probe`).
@@ -33,11 +35,20 @@ pub struct SubmodulesPane {
     actions: Entity<SubmoduleActions>,
     scroll: UniformListScrollHandle,
     more: MenuHandle,
+    /// The window's focus handle of the lists (the sidebar column's).
+    focus: FocusHandle,
+    /// The header's buttons, each a tab stop: Back, Update all, More.
+    stops: [FocusHandle; 3],
     _subscriptions: Vec<Subscription>,
 }
 
 impl SubmodulesPane {
-    pub fn new(list: Entity<SubmodulesWorkflow>, actions: Entity<SubmoduleActions>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        list: Entity<SubmodulesWorkflow>,
+        actions: Entity<SubmoduleActions>,
+        focus: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut subscriptions = vec![redraw_on(&list, cx)];
         // The buttons read the commands' state ("Update all" while another write runs).
         if let Some(registry) = command::registry(cx) {
@@ -46,12 +57,37 @@ impl SubmodulesPane {
         subscriptions.push(redraw_on(&actions, cx));
         let (more, subscription) = MenuHandle::new("More submodule actions", cx);
         subscriptions.push(subscription);
-        SubmodulesPane { list, actions, scroll: UniformListScrollHandle::new(), more, _subscriptions: subscriptions }
+        SubmodulesPane {
+            list,
+            actions,
+            scroll: UniformListScrollHandle::new(),
+            more,
+            focus,
+            stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            _subscriptions: subscriptions,
+        }
     }
 
     /// The pane replaces the Changes lists (C#: `SubmodulesWorkflow.IsOpen`).
     pub fn is_shown(&self, cx: &App) -> bool {
         self.list.read(cx).is_open()
+    }
+
+    /// The list stands after this button in the Tab order: the header's last one.
+    pub fn list_anchor(&self) -> FocusHandle {
+        self.stops[2].clone()
+    }
+
+    /// The "More" button's menu, opened or closed.
+    fn toggle_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = [
+            MenuEntry::Command(submodule_commands::ADD),
+            MenuEntry::Command(submodule_commands::INITIALIZE_ALL),
+            MenuEntry::Separator,
+            MenuEntry::Command(submodule_commands::SYNC_URL),
+            MenuEntry::Command(submodule_commands::REMOVE),
+        ];
+        self.more.toggle("submodules:more", true, &entries, window, cx)
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -135,12 +171,19 @@ impl SubmodulesPane {
     // ---------------------------------------------------------------------------------------------------------
     // Drawing
 
-    fn header(&mut self, palette: &Palette, count: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn header(
+        &mut self,
+        palette: &Palette,
+        count: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let palette = *palette;
         let list = self.list.clone();
-        let back = back_button("submodules-back", "Back to Changes", &palette, move |_, cx| {
-            list.update(cx, |list, cx| list.close(cx))
-        });
+        let go = move |cx: &mut App| list.update(cx, |list, cx| list.close(cx));
+        let by_key = go.clone();
+        let back = back_button("submodules-back", "Back to Changes", &palette, move |_, cx| go(cx));
+        let back = focus_stop(back, &self.stops[0], true, move |_, cx| by_key(cx), window, cx);
         let menu = self.more.menu.clone();
         let more = icon_button_named(
             "submodules-more",
@@ -153,17 +196,11 @@ impl SubmodulesPane {
             palette.text,
             6.,
         )
-        .on_click(cx.listener(|this, _, window, cx| {
-            let entries = [
-                MenuEntry::Command(submodule_commands::ADD),
-                MenuEntry::Command(submodule_commands::INITIALIZE_ALL),
-                MenuEntry::Separator,
-                MenuEntry::Command(submodule_commands::SYNC_URL),
-                MenuEntry::Command(submodule_commands::REMOVE),
-            ];
-            this.more.toggle("submodules:more", true, &entries, window, cx)
-        }))
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_more(window, cx)))
         .child(kit::probe("submodules:more"));
+        let pane = cx.entity();
+        let by_key = move |window: &mut Window, cx: &mut App| pane.update(cx, |this, cx| this.toggle_more(window, cx));
+        let more = focus_stop(more, &self.stops[2], true, by_key, window, cx);
         let more = div().relative().child(more).child(menu);
         div()
             .flex_none()
@@ -181,34 +218,38 @@ impl SubmodulesPane {
             )
             .child(div().ml(px(6.)).child(badge(count.to_string(), &palette)))
             .child(div().flex_1())
-            .child(div().mr(px(2.)).child(probed(
-                "submodules:update-all",
-                command_button(
-                    "submodules-update-all",
-                    submodule_commands::UPDATE_ALL,
-                    "Update all",
-                    ButtonKind::Secondary,
-                    cx,
-                ),
-            )))
+            .child(
+                div().mr(px(2.)).child(probed(
+                    "submodules:update-all",
+                    command_button(
+                        "submodules-update-all",
+                        submodule_commands::UPDATE_ALL,
+                        "Update all",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .focus(&self.stops[1]),
+                )),
+            )
             .child(more)
     }
 }
 
 impl Render for SubmodulesPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
         let list = self.list.read(cx);
         if !list.is_open() {
             return div().into_any_element();
         }
         let count = list.count();
-        let header = self.header(&palette, count, cx);
+        let header = self.header(&palette, count, window, cx);
         let rows = uniform_list(
             "submodule-rows",
             count,
-            cx.processor(move |this: &mut SubmodulesPane, range: Range<usize>, _window, cx| {
+            cx.processor(move |this: &mut SubmodulesPane, range: Range<usize>, window, cx| {
                 let palette = *Palette::get(cx);
+                let framed = keyboard_in(&this.focus, window);
                 let list = this.list.read(cx);
                 let (items, selection) = (list.items().to_vec(), list.list_selection().cloned());
                 let actions = this.actions.clone();
@@ -216,7 +257,7 @@ impl Render for SubmodulesPane {
                     .filter_map(|ix| {
                         let item = items.get(ix)?;
                         let selected = selection.as_ref().is_some_and(|s| Arc::ptr_eq(s, item));
-                        Some(submodule_row(ix, items.len(), item, selected, &actions, &palette, cx))
+                        Some(submodule_row(ix, items.len(), item, (selected, framed), &actions, &palette, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -251,7 +292,7 @@ fn submodule_row(
     ix: usize,
     count: usize,
     item: &Arc<SubmoduleItem>,
-    selected: bool,
+    (selected, framed): (bool, bool),
     actions: &Entity<SubmoduleActions>,
     palette: &Palette,
     cx: &mut Context<SubmodulesPane>,
@@ -309,7 +350,7 @@ fn submodule_row(
                 .child(div().min_w(px(0.)).truncate().whitespace_nowrap().child(item.detail_text.clone()))
                 .when_some(initialize, |d, link| d.child(div().flex_none().child("  ·  ")).child(link)),
         );
-    list_row(("submodule-item", ix), format!("submodule:{ix}"), 46., 6., selected, &palette, content)
+    list_row(("submodule-item", ix), format!("submodule:{ix}"), 46., 6., (selected, framed), &palette, content)
         .a11y(A11y::option(item.accessible_name(), ix, count, selected))
         .when(selected, |d| d.aria_active_descendant())
         .tooltip(tip(item.tooltip.clone()))

@@ -7,8 +7,8 @@
 //!
 //! Differences from Git: a SOCKS proxy is refused (Git's libcurl speaks SOCKS), so is an address without a host
 //! (`http://`, which Git takes for "no proxy"), a host name with characters outside `A-Z a-z 0-9 . _ -` (WinHTTP reads
-//! some of them as a list of proxies and then uses none),
-//! and the program of `core.gitProxy` / `GIT_PROXY_COMMAND`.
+//! some of them as a list of proxies and then uses none), and the program of `core.gitProxy` / `GIT_PROXY_COMMAND`. On
+//! Windows, so is any proxy for a server on this computer (see `is_this_computer`).
 
 use crate::Git;
 use crate::config_value::{self, Choose, Read, Setting};
@@ -79,6 +79,18 @@ pub(crate) fn proxy_for(git: &Git, config: &Config, url: &str, remote: &str) -> 
         return Ok(ProxyChoice::Direct);
     }
     let address = usable(&parts).map_err(refuse)?;
+    let host = crate::transport::Url::parse(url).map(|parsed| parsed.host).unwrap_or_default();
+    if cfg!(windows) && is_this_computer(&host) {
+        return Err(refused(
+            setting.clone(),
+            format!(
+                "The proxy {} (set by {setting}) can't be used for {host}: Windows contacts a server on this computer \
+                 directly, without the proxy. Nothing was sent. To connect without a proxy, name the host in the \
+                 variable no_proxy.",
+                shown(&value)
+            ),
+        ));
+    }
     Ok(ProxyChoice::Url(address))
 }
 
@@ -275,6 +287,42 @@ fn decode(text: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Whether `host` names this computer, so that WinHTTP may pass a proxy by. A fetch from `127.0.0.1` with a proxy set went
+/// to the server directly. Microsoft documents that for WinINet, for `localhost`, `loopback`, `127.0.0.1` and `[::1]`; its
+/// page on WinHTTP's proxies says nothing about it. So everything that is written as an address of this computer counts:
+/// a refusal too many is seen, a direct connection is not.
+fn is_this_computer(host: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let host = String::from_utf8_lossy(&decode(host)).to_ascii_lowercase();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let bare = bare.split('%').next().unwrap_or(bare);
+    let name = bare.trim_end_matches('.');
+    if matches!(name, "localhost" | "loopback") || name.ends_with(".localhost") {
+        return true;
+    }
+    let address = name.parse::<IpAddr>().ok().or_else(|| short_address(name).map(|n| Ipv4Addr::from(n).into()));
+    address.is_some_and(|address| {
+        let address = address.to_canonical();
+        address.is_loopback() || address.is_unspecified()
+    })
+}
+
+/// An IPv4 address in the forms of `inet_aton` (`127.1`, `0x7f000001`, `0177.0.0.1`), which Windows reads too.
+fn short_address(name: &str) -> Option<u32> {
+    let number = |part: &str| match part.strip_prefix("0x") {
+        Some("") => Some(0),
+        Some(digits) => u32::from_str_radix(digits, 16).ok(),
+        None if part.len() > 1 && part.starts_with('0') => u32::from_str_radix(part, 8).ok(),
+        None => part.parse().ok(),
+    };
+    let parts = name.split('.').map(number).collect::<Option<Vec<u32>>>()?;
+    let (last, first) = parts.split_last()?;
+    if first.len() > 3 || first.iter().any(|part| *part > 255) || u64::from(*last) >> (32 - 8 * first.len()) != 0 {
+        return None;
+    }
+    Some(first.iter().enumerate().fold(*last, |sum, (at, part)| sum | part << (24 - 8 * at)))
 }
 
 /// Whether `no_proxy` (before `NO_PROXY`) names `host`.
@@ -563,6 +611,34 @@ mod tests {
         assert_eq!(shown("http://p\n:1"), "http://p\\n:1");
         assert_eq!(shown("a@b://c"), "a@b://c", "an @ before the scheme is not a sign-in");
         assert_eq!(shown(""), "");
+    }
+
+    #[test]
+    fn an_address_of_this_computer_is_known_however_it_is_written() {
+        #[rustfmt::skip]
+        let own = [
+            "localhost", "LocalHost.", "loopback", "a.localhost", "127.0.0.1", "127.0.0.1.", "127.9.8.7", "[::1]", "::1", "[::]",
+            "0.0.0.0", "[::ffff:127.0.0.1]", "127.1", "2130706433", "0x7f000001", "0x7F.1", "0177.0.0.1", "0", "%3127.0.0.1",
+        ];
+        for host in own {
+            assert!(is_this_computer(host), "{host}");
+        }
+        for host in [
+            "git.example.com",
+            "localhost.example.com",
+            "mylocalhost",
+            "10.0.0.1",
+            "128.0.0.1",
+            "[2001:db8::1]",
+            "127.0.0.1.example.com",
+            "1.127",
+            "127.256.0.1",
+            "1.2.3.4.5",
+            "",
+            ".",
+        ] {
+            assert!(!is_this_computer(host), "{host}");
+        }
     }
 
     #[test]

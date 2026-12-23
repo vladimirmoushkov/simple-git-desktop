@@ -12,8 +12,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::*, px,
 };
 use sgd_workspace::dialogs::MessageDialog;
 use sgd_workspace::workflow::UndoCommitDialog;
@@ -83,7 +84,7 @@ pub fn undo_commit(dialog: &UndoCommitDialog, palette: &Palette) -> AnyElement {
 }
 
 /// The body of a `MessageDialog`: the message with the error icon, and an expandable details section.
-pub fn message_body(dialog: &Entity<MessageDialog>, window: &Window, cx: &App) -> AnyElement {
+pub fn message_body(dialog: &Entity<MessageDialog>, copy_focus: &FocusHandle, window: &Window, cx: &App) -> AnyElement {
     let palette = *Palette::get(cx);
     let (message, details, is_error, show_details) = {
         let dialog = dialog.read(cx);
@@ -142,7 +143,7 @@ pub fn message_body(dialog: &Entity<MessageDialog>, window: &Window, cx: &App) -
                     "Copy the message and its details",
                     true,
                     true,
-                    None,
+                    Some(copy_focus),
                     move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())),
                     window,
                     cx,

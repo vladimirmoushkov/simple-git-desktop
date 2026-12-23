@@ -38,6 +38,9 @@ struct Twins {
 
 const PATH: &str = "libs/one";
 
+/// (without Git's maintenance in the background, whose lock file would be in one listing of the files and not in the next)
+const SETTINGS: &str = "[protocol \"file\"]\n\tallow = always\n[maintenance]\n\tauto = false\n";
+
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
@@ -52,7 +55,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 fn twins(name: &str, before: impl Fn(&Path)) -> Twins {
-    std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    std::fs::write(&environment().global, SETTINGS).unwrap();
     let sb = Sandbox::new(name);
     let (inner, one, seed) = (sb.path("inner"), sb.path("one"), sb.path("seed"));
     repository(&inner);
@@ -399,7 +402,7 @@ fn a_folder_that_cannot_be_deleted_is_named_and_the_removal_is_done() {
     let notes = native().remove_submodule(&location(&t.ours), PATH, 0);
     set_failpoint(None);
     let notes = notes.unwrap();
-    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes.len() == 1 && !notes[0].contains("shows as untracked"), "{notes:?}");
     assert_eq!(git_ok(&t.ours, &["ls-files", "--stage"]), git_ok(&t.git, &["ls-files", "--stage"]));
     let left = std::fs::read_dir(t.ours.join(".git")).unwrap().map(|entry| entry.unwrap().path());
     let left: Vec<_> = left.filter(|path| path.to_string_lossy().contains("sgd-removed-")).collect();
@@ -424,7 +427,7 @@ fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    std::fs::write(&environment().global, SETTINGS).unwrap();
     let sb = Sandbox::new("sub_remove_volume");
     let place = std::env::var_os("SGD_OTHER_VOLUME").map(PathBuf::from);
     let place = place.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
@@ -511,6 +514,8 @@ fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
     let left = aside(&work.join("libs"));
     assert_eq!((left.len(), aside(&git_dir).len(), notes.len()), (1, 0, 1), "{notes:?}");
     assert!(notes[0].contains(left[0].to_str().unwrap()) && left[0].join("o.txt").exists(), "{notes:?}");
+    assert!(notes[0].contains("shows as untracked until you delete it"), "{notes:?}");
+    assert!(git_ok(&work, &["status", "--porcelain"]).contains("?? libs/sgd-removed-"));
     assert_eq!(git_ok(&work, &["ls-files", "--stage"]), staged);
     std::fs::remove_dir_all(&left[0]).unwrap();
     assert_lines(&state(&work, &git_dir), &right, "after the folder that was left is deleted");

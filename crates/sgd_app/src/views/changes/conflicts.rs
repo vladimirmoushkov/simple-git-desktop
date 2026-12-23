@@ -7,7 +7,7 @@
 //! "Mark resolved and stage" (primary), bound to their commands. Accessibility: each button is named by its text, with
 //! the command's description as help text.
 
-use gpui::{AnyElement, App, Entity, IntoElement, ParentElement as _, Styled as _, div, prelude::*, px};
+use gpui::{AnyElement, App, Entity, FocusHandle, IntoElement, ParentElement as _, Styled as _, div, prelude::*, px};
 use sgd_workspace::commands::{cherry_pick_commands, history_commands};
 use sgd_workspace::workflow::{ChangesWorkflow, CherryPickBanner};
 
@@ -21,6 +21,7 @@ fn tool(
     command_id: &'static str,
     text: String,
     kind: ButtonKind,
+    focus: &FocusHandle,
     cx: &App,
 ) -> impl IntoElement + use<> {
     div()
@@ -29,6 +30,7 @@ fn tool(
         .child(
             command_button(id, command_id, &text, cx)
                 .kind(kind)
+                .focus(focus)
                 .accessible_name(text.clone())
                 .content(div().w_full().min_w(px(0.)).truncate().child(text)),
         )
@@ -39,6 +41,7 @@ fn tool(
 pub(super) fn conflict_tools(
     changes: &Entity<ChangesWorkflow>,
     cherry_pick: &Entity<CherryPickBanner>,
+    stops: &[FocusHandle; 4],
     palette: &Palette,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -59,13 +62,14 @@ pub(super) fn conflict_tools(
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(tool("use-ours", cherry_pick_commands::USE_OURS, ours, ButtonKind::Secondary, cx))
-            .child(tool("use-theirs", cherry_pick_commands::USE_THEIRS, theirs, ButtonKind::Secondary, cx))
+            .child(tool("use-ours", cherry_pick_commands::USE_OURS, ours, ButtonKind::Secondary, &stops[0], cx))
+            .child(tool("use-theirs", cherry_pick_commands::USE_THEIRS, theirs, ButtonKind::Secondary, &stops[1], cx))
             .child(tool(
                 "open-in-editor",
                 history_commands::OPEN_IN_EDITOR,
                 "Open in editor".into(),
                 ButtonKind::Secondary,
+                &stops[2],
                 cx,
             ))
             .child(tool(
@@ -73,6 +77,7 @@ pub(super) fn conflict_tools(
                 cherry_pick_commands::MARK_RESOLVED,
                 "Mark resolved and stage".into(),
                 ButtonKind::Primary,
+                &stops[3],
                 cx,
             ))
             .into_any_element(),

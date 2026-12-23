@@ -61,8 +61,8 @@ mod object_id;
 pub mod operations;
 mod other_repository;
 mod parse;
-mod paths;
 mod patchformat;
+mod paths;
 mod process;
 mod process_tree;
 mod progress;
@@ -119,8 +119,8 @@ pub use native::{ReadOptions, ReadRoute};
 pub fn commit_graph_uses_for_tests() -> usize {
     commit_graph::USES.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub use native_incremental::WatchJournal;
 pub use native_ignore::IgnoreAnswer;
+pub use native_incremental::WatchJournal;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
     SystemCredentialStore, normalize_origin, origin_of,
@@ -149,7 +149,7 @@ pub use transport::{
     AuthenticationProfiles, GitAuthentication, GitAuthenticationKind, address_has_no_host, url_scheme_and_host,
 };
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
-pub use write_guard::{READ_ONLY, WriteKind};
+pub use write_guard::{READ_ONLY, READ_ONLY_REFTABLE, WriteKind};
 
 use anyhow::Result;
 use process::*;

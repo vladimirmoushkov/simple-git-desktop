@@ -3,6 +3,7 @@
 //! them. libgit2 only downloads the objects; this is the part that decides what the references become.
 
 use crate::cancel::Cancel;
+use crate::config_value::{self, Choose};
 use crate::native_write::hooks::{HookSet, Strength};
 use crate::object_id::{Format, zero_beside};
 use crate::ref_store::refs::Deletion;
@@ -290,18 +291,33 @@ pub(crate) fn reflog_message(label: &str, local: &str, change: Change) -> String
 }
 
 /// Who a reflog entry is written by, as Git chooses it when it writes one (not strictly: no name is not an error):
-/// `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, then `user.name` and `user.email`, then `EMAIL` for the address, then
-/// the account the program runs as.
+/// `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, then `committer.name` and `committer.email`, then `user.name` and
+/// `user.email`, then `EMAIL` for the address, then the account the program runs as. (One that cannot be recorded was
+/// refused by [`check_committer`] before anything was sent.)
 pub(crate) fn committer(repo: &Repository) -> std::result::Result<Signature<'static>, git2::Error> {
     let config = repo.config().ok();
-    let from_config = |key: &str| config.as_ref().and_then(|config| config.get_string(key).ok());
-    let (name, email) = choose_ident(
-        &|name| std::env::var(name).ok(),
-        from_config("user.name"),
-        from_config("user.email"),
-        account_ident,
-    );
+    let text = |key: &str| config.as_ref().and_then(|config| config.get_string(key).ok());
+    let from_config = |part: &str| {
+        text(&format!("committer.{part}")).filter(|own| !own.is_empty()).or_else(|| text(&format!("user.{part}")))
+    };
+    let (name, email) =
+        choose_ident(&|name| std::env::var(name).ok(), from_config("name"), from_config("email"), account_ident);
     Signature::now(&name, &email)
+}
+
+/// A fetch writes who made it into the reflogs. A name or address that is there and that this engine cannot record is
+/// refused by its name, as for a commit, never replaced by the next one.
+pub(crate) fn check_committer(git: &crate::Git, config: &git2::Config) -> Result<()> {
+    use crate::native_write::identity::{Role, part};
+    let name = part(git, config, Role::Committer, "name")?;
+    let email = part(git, config, Role::Committer, "email")?;
+    if name.is_none() || email.is_none() {
+        // the account is asked then (`account_ident`)
+        for names in [ACCOUNT_NAMES, HOST_NAMES] {
+            config_value::first_variable(git, names).refused()?;
+        }
+    }
+    Ok(())
 }
 
 /// The rule of `committer`, with its inputs given: `env` reads a variable, `account` gives the name and address of the
@@ -324,20 +340,15 @@ fn choose_ident(
     }
 }
 
+const ACCOUNT_NAMES: &[&str] = &["USERNAME", "USER", "LOGNAME"];
+const HOST_NAMES: &[&str] = &["COMPUTERNAME", "HOSTNAME"];
+
 /// What Git for Windows uses with nothing configured: the display name of the account and its user principal name, and
 /// otherwise the user name and `user@host`. (Elsewhere: the login name, and `user@host`; not compiled or run here.)
 fn account_ident() -> (String, String) {
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .or_else(|_| std::env::var("LOGNAME"))
-        .ok()
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "localhost".to_string());
+    let first = |names: &[&str]| names.iter().find_map(|name| std::env::var(name).ok().filter(|text| !text.is_empty()));
+    let user = first(ACCOUNT_NAMES).unwrap_or_else(|| "unknown".to_string());
+    let host = first(HOST_NAMES).unwrap_or_else(|| "localhost".to_string());
     let host = if host.contains('.') { host } else { format!("{host}.(none)") };
     #[cfg(windows)]
     {

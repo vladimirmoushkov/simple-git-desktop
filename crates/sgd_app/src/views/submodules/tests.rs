@@ -171,6 +171,8 @@ fn the_list_shows_rows_by_attention_and_the_detail_follows_the_selection(cx: &mu
     // Down shows the next row's detail without opening anything: web, with its three commits.
     view.press("down");
     assert_eq!(selected(&mut view, &list).as_deref(), Some("libs/web"));
+    let row = view.bounds("list:selected-row").expect("a submodule is highlighted");
+    assert_eq!(view.bounds("list:focus-ring"), Some(row), "the keyboard frame of the submodule list");
     wait_detail(&mut view, &list, "the web commits", |list| {
         list.detail().has_commits() && list.detail().pull_latest_text == "Pull latest from main"
     });
@@ -368,4 +370,42 @@ fn f6_reaches_a_submodules_detail_on_its_primary_action(cx: &mut TestAppContext)
     assert_eq!(role, "Button", "F6 lands on an action of the detail ({name})");
     view.press("f6");
     assert!(view.cx.update(|window, cx| workspace.read(cx).focus_in(FocusPlace::Title, window, cx)));
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_detail_body_shows_a_ring_when_tab_reaches_it(cx: &mut TestAppContext) {
+    let (_fixture, mut view, list) = open(cx, "sm_body_ring");
+    open_list(&mut view, &list);
+    assert_eq!(view.bounds("submodule-body-ring"), None);
+    let seen = (0..8).any(|_| {
+        view.press("tab");
+        view.bounds("submodule-body-ring").is_some()
+    });
+    assert!(seen, "Tab reached the body without a ring");
+}
+
+/// Back, Update all and More of the Submodules list are tab stops before the list, each with a ring.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_the_header_buttons_of_the_submodules_list(cx: &mut TestAppContext) {
+    let (_fixture, mut view, list) = open(cx, "submodules_tab_buttons");
+    open_list(&mut view, &list);
+    let buttons = ["submodules-back", "submodules:update-all", "submodules:more"];
+    for wanted in buttons.iter().rev() {
+        view.press("shift-tab");
+        assert_eq!(view.ringed(&buttons), Some(*wanted), "backwards");
+    }
+    for wanted in &buttons[1..] {
+        view.press("tab");
+        assert_eq!(view.ringed(&buttons), Some(*wanted), "forwards");
+    }
+    view.press("enter");
+    assert!(!view.probes("menu:").is_empty(), "Enter opens the menu");
+    view.press("escape");
+    view.press("tab");
+    assert_eq!(view.ringed(&buttons), None);
+    assert!(view.bounds("list:focus-ring").is_some(), "the list follows the header");
+    view.press("shift-tab shift-tab shift-tab");
+    assert_eq!(view.ringed(&buttons), Some("submodules-back"));
+    view.press("enter");
+    assert!(view.wait_until(|_, cx| !list.read(cx).is_open()), "Enter on Back closes the list");
 }

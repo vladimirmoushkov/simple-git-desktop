@@ -300,7 +300,7 @@ impl Git {
         };
         let result = self.run(worktree, status_arguments(submodule_content))?;
         result.ensure_success(&[])?;
-        let status = parse_status(&result.output, operation(&location.git_directory))?;
+        let status = parse_status(&result.output, operation(&location.git_directory)?)?;
         Ok(RepositoryStatus { submodule_content, ..status })
     }
 

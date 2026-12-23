@@ -21,9 +21,11 @@ use super::icons::icon_path;
 use super::layout::{sync_group_width, text_width};
 use super::sync_card::sync_card;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::controls::button::ring_visible;
 use crate::kit::{ic, icon, probe, tip};
 use crate::palette::Palette;
 use crate::views::command;
+use crate::views::rows::chrome_ring;
 
 actions!(sg_sync_button, [OpenSyncMenu]);
 
@@ -113,6 +115,10 @@ impl TitleBar {
                 div().id("sync-primary-area").flex().child(
                     div()
                         .id("sync-primary")
+                        .relative()
+                        .when(ring_visible(&focus_primary, window, cx), |d| {
+                            d.child(chrome_ring("sync:primary:ring", 2., palette))
+                        })
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .key_context("SgSyncButton")
                         .track_focus(&focus_primary)
@@ -159,6 +165,10 @@ impl TitleBar {
             .child(
                 div()
                     .id("sync-menu-button")
+                    .relative()
+                    .when(ring_visible(&focus_menu, window, cx), |d| {
+                        d.child(chrome_ring("sync:menu-button:ring", 2., palette))
+                    })
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .key_context("SgSyncButton")
                     .track_focus(&focus_menu)

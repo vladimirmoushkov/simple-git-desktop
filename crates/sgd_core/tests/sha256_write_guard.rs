@@ -1,8 +1,10 @@
-//! No write of the engine reaches a repository with SHA-256 object names, unless `write_guard` lists it as proven.
+//! No write of the engine reaches a repository with SHA-256 object names, or one with its references in a reftable, unless
+//! `write_guard` lists it as proven.
 //!
 //! 1. Every public method of `Git` is in one of the lists below, so a new one has to be put into one.
-//! 2. Every write is called in a SHA-256 repository, with arguments that work in the same SHA-1 repository, and is
-//!    refused by name with nothing changed.
+//! 2. Every write is called in a repository of each kind, with arguments that work in the same SHA-1 repository, and is
+//!    refused by name with nothing changed. `Git::open` refuses a reftable repository too, so its location is made by
+//!    hand: the guard is there without that refusal.
 //! 3. Every read is called in both and changes nothing, so a write among the reads is found.
 
 mod common;
@@ -85,7 +87,18 @@ fn slashed(path: &Path) -> String {
 }
 
 fn location(checkout: &Path) -> RepositoryLocation {
-    common::native([]).open(checkout).unwrap()
+    let ask = |what: &str| PathBuf::from(run(checkout, &["rev-parse", "--path-format=absolute", what]).trim());
+    let common_directory = ask("--git-common-dir");
+    if !common_directory.join("reftable").is_dir() {
+        return common::native([]).open(checkout).unwrap();
+    }
+    // `Git::open` refuses this one for now
+    RepositoryLocation {
+        common_directory,
+        git_directory: ask("--git-dir"),
+        worktree_path: Some(ask("--show-toplevel")),
+        is_bare: false,
+    }
 }
 
 impl Scene {
@@ -220,6 +233,12 @@ fn resolved(scene: &Scene) {
     run(&scene.fixture.stopped, &["add", "shared.txt"]);
 }
 
+/// A merge in `side` that stopped on a conflict.
+fn merging(scene: &Scene) {
+    let output = formats::git_output(&scene.fixture.side, 9, None, &["merge", "--quiet", "main"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
 fn locked_side(scene: &Scene) {
     run(&scene.fixture.repo, &["worktree", "lock", &slashed(&scene.fixture.side)]);
 }
@@ -319,6 +338,7 @@ fn writes() -> Vec<Row> {
         row("abort_cherry_pick_noticing", |git, on| {
             done(git.abort_cherry_pick_noticing(&on.stopped, None, &Cancel::new()))
         }),
+        after(merging, "abort_merge", |git, on| done(git.abort_merge(&on.side, &[], None, &Cancel::new()))),
         row("stash", |git, on| done(git.stash(&on.repo, Some("a stash"), true, &Cancel::new()))),
         row("apply_stash", |git, on| done(git.apply_stash(&on.side, &on.stash(0), false, &Cancel::new()))),
         row("drop_stash", |git, on| git.drop_stash(&on.repo, &on.stash(1), &Cancel::new())),
@@ -394,6 +414,7 @@ fn reads() -> Vec<Row> {
         }),
         row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
         row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
+        row("count_lost_with_merge", |git, on| done(git.count_lost_with_merge(&on.side))),
         row("list_missing_commits", |git, on| {
             done(git.list_missing_commits(&on.repo, Some(&on.id("main")), &on.id("side"), &Cancel::new()))
         }),
@@ -428,6 +449,7 @@ fn reads() -> Vec<Row> {
             Ok(())
         }),
         row("list_remotes", |git, on| done(git.list_remotes(&on.repo))),
+        row("unusable_remotes", |git, on| done(git.unusable_remotes(&on.repo))),
         row("get_remote_page", |git, on| done(git.get_remote_page(&on.repo, Some("main")))),
         row("get_remote_page_for", |git, on| done(git.get_remote_page_for(&on.repo, "origin"))),
         row("status", |git, on| done(git.status(&on.repo))),
@@ -641,28 +663,8 @@ type Kept = (std::time::SystemTime, Option<Vec<u8>>);
 
 #[test]
 fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one() {
-    let mut wrong = Vec::new();
+    let mut wrong = refused_with(Kind::FilesSha256, "SHA-256");
     for Row { name, before, call } in writes() {
-        let scene = Scene::new(Kind::FilesSha256, "guard");
-        before(&scene);
-        let taken = formats::snapshot(&scene.fixture.sandbox.root);
-        match call(&common::native([]), &scene) {
-            Ok(()) => wrong.push(format!("{name}: not refused with SHA-256")),
-            Err(error) => {
-                let named = unsupported(&error).is_some_and(|refusal| {
-                    REFUSED_FOR_EVERY_REPOSITORY.contains(&name)
-                        || refusal.requirement.contains("SHA-256") && refusal.requirement.contains("does not write yet")
-                });
-                if !named {
-                    wrong.push(format!("{name}: refused for another reason with SHA-256: {error:#}"));
-                }
-            }
-        }
-        let changed = differences(&scene, &taken);
-        if !changed.is_empty() {
-            wrong.push(format!("{name}: refused with SHA-256 after it changed {changed:?}"));
-        }
-
         let scene = Scene::new(Kind::FilesSha1, "guard");
         before(&scene);
         match call(&common::native([]), &scene) {
@@ -674,6 +676,42 @@ fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (The same calls work with files: the test above.)
+#[test]
+fn every_write_is_refused_by_name_in_a_repository_with_a_reftable() {
+    let mut wrong = refused_with(Kind::ReftableSha1, "reftable");
+    // of two things it does not write it names the first
+    wrong.extend(refused_with(Kind::ReftableSha256, "SHA-256"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What is wrong with the refusals of a repository of this kind; `word` is in each.
+fn refused_with(kind: Kind, word: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for Row { name, before, call } in writes() {
+        let scene = Scene::new(kind, "guard");
+        before(&scene);
+        let taken = formats::snapshot(&scene.fixture.sandbox.root);
+        match call(&common::native([]), &scene) {
+            Ok(()) => wrong.push(format!("{name}: not refused, {kind:?}")),
+            Err(error) => {
+                let named = unsupported(&error).is_some_and(|refusal| {
+                    REFUSED_FOR_EVERY_REPOSITORY.contains(&name)
+                        || refusal.requirement.contains(word) && refusal.requirement.contains("does not write yet")
+                });
+                if !named {
+                    wrong.push(format!("{name}: refused for another reason, {kind:?}: {error:#}"));
+                }
+            }
+        }
+        let changed = differences(&scene, &taken);
+        if !changed.is_empty() {
+            wrong.push(format!("{name}: refused after it changed {changed:?}, {kind:?}"));
+        }
+    }
+    wrong
 }
 
 #[test]
@@ -689,6 +727,7 @@ fn no_read_changes_a_repository() {
                 moved_submodule(&scene);
             } else {
                 absolute_remote(&scene);
+                merging(&scene);
             }
             let git = common::native([]);
             for Row { name, call, .. } in rows {
@@ -713,16 +752,18 @@ fn no_read_changes_a_repository() {
 /// Another repository can be put into the folder after it was opened: the format is read again under the lock.
 #[test]
 fn a_repository_that_was_replaced_since_it_was_opened_is_refused() {
-    let old = Scene::new(Kind::FilesSha1, "replaced_old");
-    let new = Scene::new(Kind::FilesSha256, "replaced_new");
-    let git = common::native([]);
-    let opened = git.open(&old.fixture.repo).unwrap();
-    std::fs::rename(&old.fixture.repo, old.fixture.sandbox.path(&["away"])).unwrap();
-    std::fs::rename(&new.fixture.repo, &old.fixture.repo).unwrap();
-    let taken = formats::snapshot(&old.fixture.sandbox.root);
-    let error = git.stage(&opened, &[change("src/code.txt", '.', 'M')]).expect_err("the repository is another one");
-    assert!(unsupported(&error).is_some_and(|refusal| refusal.requirement.contains("SHA-256")), "{error}");
-    assert_eq!(differences(&old, &taken), Vec::<PathBuf>::new());
+    for (kind, word) in [(Kind::FilesSha256, "SHA-256"), (Kind::ReftableSha1, "reftable")] {
+        let old = Scene::new(Kind::FilesSha1, "replaced_old");
+        let new = Scene::new(kind, "replaced_new");
+        let git = common::native([]);
+        let opened = git.open(&old.fixture.repo).unwrap();
+        std::fs::rename(&old.fixture.repo, old.fixture.sandbox.path(&["away"])).unwrap();
+        std::fs::rename(&new.fixture.repo, &old.fixture.repo).unwrap();
+        let taken = formats::snapshot(&old.fixture.sandbox.root);
+        let error = git.stage(&opened, &[change("src/code.txt", '.', 'M')]).expect_err("the repository is another one");
+        assert!(unsupported(&error).is_some_and(|refusal| refusal.requirement.contains(word)), "{error}");
+        assert_eq!(differences(&old, &taken), Vec::<PathBuf>::new());
+    }
 }
 
 /// A submodule takes the format of its source; one the engine does not write is not put into the superproject.
@@ -749,7 +790,11 @@ fn a_sha256_repository_is_not_added_as_a_submodule() {
 /// What the app disables is what the guard refuses, by the same list.
 #[test]
 fn a_blocked_write_is_one_the_guard_refuses() {
-    for (kind, blocked) in [(Kind::FilesSha1, None), (Kind::FilesSha256, Some(sgd_core::READ_ONLY))] {
+    for (kind, blocked) in [
+        (Kind::FilesSha1, None),
+        (Kind::FilesSha256, Some(sgd_core::READ_ONLY)),
+        (Kind::ReftableSha1, Some(sgd_core::READ_ONLY_REFTABLE)),
+    ] {
         let scene = Scene::new(kind, "blocked");
         let git = common::native([]);
         let stage = || git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]);

@@ -261,7 +261,7 @@ fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Con
                 prune_reason: None,
                 removal_pending: false,
             },
-            head_ref: read_head_ref(&common),
+            head_ref: read_head_ref(&common)?,
         });
     } else {
         let main = head(repo, &common)?;
@@ -337,6 +337,10 @@ fn linked_worktree(repo: &Repository, entry: &Path, gitdir: &Path) -> Option<Nat
     if state.is_none() {
         unknown.get_or_insert_with(|| "its HEAD cannot be read".into());
     }
+    // (a locked worktree is not offered as missing, so the reason says it)
+    if let Some(why) = unknown.as_mut().filter(|_| !there) {
+        why.push_str("; its folder is missing");
+    }
     let mut lock_reason = None;
     let lock_file = entry.join("locked");
     if lock_file.is_file() {
@@ -407,9 +411,10 @@ fn head(repo: &Repository, git_dir: &Path) -> Option<HeadState> {
     ids.is_written_id(text).then(|| HeadState { id: text.to_string(), reference: None })
 }
 
-fn read_head_ref(git_dir: &Path) -> Option<String> {
+/// The name HEAD points at, if it does. None when it cannot be read.
+fn read_head_ref(git_dir: &Path) -> Option<Option<String>> {
     let text = crate::ref_store::head_text(git_dir).ok()?;
-    text.trim_end_matches(['\n', '\r']).strip_prefix("ref: ").map(str::to_string)
+    Some(text.trim_end_matches(['\n', '\r']).strip_prefix("ref: ").map(str::to_string))
 }
 
 fn has_entries(directory: &Path) -> bool {

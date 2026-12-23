@@ -473,6 +473,34 @@ async fn the_remote_is_read_behind_the_dialog_and_its_website_opens_through_the_
     assert!(!shown.await);
 }
 
+/// The built-in engine works with names as text: a remote with another name is not in the list, and the dialog says so.
+#[gpui::test]
+async fn a_remote_whose_name_is_not_text_is_named_beside_the_list(cx: &mut TestAppContext) {
+    let host = TestHost::new(cx);
+    let Some((_, _, directory)) = host.open_checkout("orchard") else { return };
+    host.git_cli(&directory, &["remote", "add", "origin", "https://github.com/example/orchard.git"]);
+    let file = directory.join(".git").join("config");
+    let mut settings = std::fs::read(&file).unwrap();
+    settings.extend_from_slice(b"[remote \"r\xe9mote\"]\n\turl = https://github.com/example/other.git\n");
+    std::fs::write(&file, settings).unwrap();
+    // (no variables of its own: libgit2 takes the first configuration of the process for every test in it)
+    let native = sgd_core::Git::native(Vec::new());
+    let location = native.open(&directory).unwrap();
+    if let Some(checkout) = host.shell.checkout.borrow_mut().as_mut() {
+        checkout.git = native;
+        checkout.location = location;
+    }
+    let (dialog, shown) = show_repository(&host, &directory, cx);
+    dialog.read_with(cx, |dialog, _| {
+        let names: Vec<_> = dialog.remotes().iter().map(|remote| remote.caption().to_string()).collect();
+        assert_eq!(names, ["origin", "New remote…"], "{:?}", dialog.status());
+        let note = dialog.remotes_note().expect("a note");
+        assert!(note.contains("r\u{fffd}mote") && note.contains("not UTF-8"), "{note}");
+    });
+    cx.update(|cx| dialog.cancel(cx));
+    assert!(!shown.await);
+}
+
 #[gpui::test]
 async fn a_connection_check_reports_what_ls_remote_found(cx: &mut TestAppContext) {
     let host = TestHost::new(cx);

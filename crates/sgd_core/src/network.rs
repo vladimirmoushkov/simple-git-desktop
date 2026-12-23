@@ -19,6 +19,22 @@ use anyhow::Result;
 use std::fs;
 use std::path::Path;
 
+/// The engine opens no repository whose real path is not text (`native_open`), so it makes none there: the clone would be
+/// complete, and of no use. `path` need not exist; the closest folder above it that does says where it will be.
+fn refuse_a_place_that_is_not_text(path: &Path) -> Result<()> {
+    let real = path.ancestors().find_map(|folder| fs::canonicalize(folder).ok());
+    if path.to_str().is_some() && real.as_deref().is_none_or(|real| real.to_str().is_some()) {
+        return Ok(());
+    }
+    Err(crate::process::unsupported_error(
+        "clone",
+        format!(
+            "the path of the new repository, {}, is not UTF-8 text; nothing was sent and nothing was made",
+            real.as_deref().unwrap_or(path).display()
+        ),
+    ))
+}
+
 /// Plain or with progress: the two C# overload families share their steps.
 #[derive(Clone, Copy)]
 enum Flavour<'a> {
@@ -499,6 +515,9 @@ impl Git {
         {
             profile.validate(remote)?;
         }
+        if self.is_native() {
+            refuse_a_place_that_is_not_text(&path)?;
+        }
         Ok((path, parent))
     }
 
@@ -510,6 +529,12 @@ impl Git {
         let result = self.run(location.command_directory(), &["remote"])?;
         result.ensure_success(&[])?;
         Ok(lines(&result.output).into_iter().map(String::from).collect())
+    }
+
+    /// The remotes the built-in engine cannot name, because their names are not UTF-8 text, as they can be shown. They are
+    /// not in [`Git::list_remotes`]: a name with a replaced byte is another remote's.
+    pub fn unusable_remotes(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        if self.is_native() { self.native_unusable_remotes(location) } else { Ok(Vec::new()) }
     }
 
     /// The web page of a branch's remote: the tracked remote's, else `origin`, else the first remote (C#:

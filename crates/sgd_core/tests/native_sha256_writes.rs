@@ -3,7 +3,7 @@
 //! references, reflogs, objects and the files of the Git folder. Each scene runs with SHA-1 names too, and the two
 //! formats must say the same (`Fixture::neutral`).
 //!
-//! The writes are called below the write guard, which refuses them until they are on its list.
+//! The writes are called as the app calls them, through the write guard and the lock of the process.
 
 mod common;
 #[path = "common/formats.rs"]
@@ -12,7 +12,7 @@ mod formats;
 use common::{run, run_input};
 use formats::{Fixture, Kind, git_at};
 use sgd_core::native_write::index_txn::set_before_lock_hook;
-use sgd_core::native_write::{CommitRequest, commit, lock_held, set_failpoint, staging};
+use sgd_core::native_write::{lock_held, set_failpoint};
 use sgd_core::*;
 use std::path::{Path, PathBuf};
 
@@ -154,8 +154,7 @@ fn dated(step: u64) -> Vec<(String, String)> {
 }
 
 fn engine_commit(git: &Git, checkout: &Path, message: &str) -> anyhow::Result<()> {
-    let request = CommitRequest { message: message.to_string(), default_identity: None };
-    commit(git, &git.open(checkout)?, &request, &Cancel::new()).map(drop)
+    git.commit(&git.open(checkout)?, message, None, None, &Cancel::new())
 }
 
 /// One scene of a kind, made twice: the engine writes in `ours`, Git in `theirs`.
@@ -277,7 +276,7 @@ impl Pair {
     fn stage(&mut self, what: &str, paths: &[&str]) -> Outcome {
         let files = to_stage(paths);
         let ours = self.engine.open(&self.at(&self.ours)).unwrap();
-        let ours = told(staging::stage(&self.engine, &ours, &files, &Cancel::new()));
+        let ours = told(self.engine.stage_cancellable(&ours, &files, &Cancel::new()));
         let theirs = told(self.git.stage(&self.git.open(&self.at(&self.theirs)).unwrap(), &files));
         self.compare(&format!("stage {what}"), ours.clone(), theirs);
         ours
@@ -286,7 +285,7 @@ impl Pair {
     fn unstage(&mut self, what: &str, paths: &[&str]) -> Outcome {
         let files = to_unstage(paths);
         let ours = self.engine.open(&self.at(&self.ours)).unwrap();
-        let ours = told(staging::unstage(&self.engine, &ours, &files, &Cancel::new()));
+        let ours = told(self.engine.unstage_cancellable(&ours, &files, &Cancel::new()));
         let theirs = told(self.git.unstage(&self.git.open(&self.at(&self.theirs)).unwrap(), &files));
         self.compare(&format!("unstage {what}"), ours.clone(), theirs);
         ours
@@ -494,7 +493,7 @@ fn a_submodule_is_staged_as_git_does() {
         let before = formats::snapshot(&pair.ours.repo.join(".git"));
         let files = to_stage(&["src/code.txt", "other"]);
         let place = pair.engine.open(&pair.ours.repo).unwrap();
-        let ours = told(staging::stage(&pair.engine, &place, &files, &Cancel::new())).unwrap_err();
+        let ours = told(pair.engine.stage_cancellable(&place, &files, &Cancel::new())).unwrap_err();
         let theirs =
             told(pair.git.stage(&pair.git.open(&pair.theirs.repo).unwrap(), &files)).expect_err("Git staged it");
         assert_eq!(ours, theirs, "{kind:?}: a submodule of the other format");
@@ -545,7 +544,7 @@ fn a_change_by_git_in_between_is_kept_and_noticed() {
         set_before_lock_hook(Some(Box::new(move || {
             run_input(&hooked, "new file ü.txt\n", &["update-index", "--add", "--stdin"]);
         })));
-        let staged = staging::stage(&git, &place, &to_stage(&["src/code.txt"]), &Cancel::new());
+        let staged = git.stage_cancellable(&place, &to_stage(&["src/code.txt"]), &Cancel::new());
         set_before_lock_hook(None);
         staged.unwrap();
         let listed = run(&repo, &["-c", "core.quotepath=false", "diff", "--cached", "--name-only"]);
@@ -562,7 +561,7 @@ fn a_change_by_git_in_between_is_kept_and_noticed() {
         let before = formats::snapshot(&repo);
         let mut said = String::new();
         for unstage in [false, true] {
-            let write = if unstage { staging::unstage } else { staging::stage };
+            let write = if unstage { Git::unstage_cancellable } else { Git::stage_cancellable };
             let error = write(&git, &place, &to_stage(&["src/code.txt"]), &Cancel::new()).unwrap_err();
             assert!(lock_held(&error).is_some(), "{kind:?}: {error:#}");
             assert_eq!(formats::snapshot(&repo), before, "{kind:?}: the refused write changed something");
@@ -584,9 +583,9 @@ fn a_write_that_stops_at_a_step_leaves_a_whole_index() {
                     let git = common::native([]);
                     let place = git.open(&fixture.repo).unwrap();
                     let (write, path) = if unstage {
-                        (staging::unstage as Write, "notes.txt")
+                        (Git::unstage_cancellable as Write, "notes.txt")
                     } else {
-                        (staging::stage as Write, "src/code.txt")
+                        (Git::stage_cancellable as Write, "src/code.txt")
                     };
                     let before = std::fs::read(place.git_directory.join("index")).unwrap();
                     let reached = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -638,7 +637,7 @@ fn a_cancelled_write_changes_nothing() {
         let git = common::native([]);
         let place = git.open(&fixture.repo).unwrap();
         let before = formats::snapshot(&fixture.repo);
-        for write in [staging::stage as Write, staging::unstage as Write] {
+        for write in [Git::stage_cancellable as Write, Git::unstage_cancellable as Write] {
             let cancel = Cancel::new();
             cancel.cancel();
             assert!(write(&git, &place, &to_stage(&["src/code.txt"]), &cancel).is_err());

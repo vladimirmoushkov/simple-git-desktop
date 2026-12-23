@@ -206,8 +206,8 @@ fn a_repository_with_sha256_object_names_opens() {
     assert!(native().open(&repo).is_err());
 }
 
-/// A repository with a reftable is opened as Git opens it; a store nobody knows and one in another place are refused, as
-/// Git refuses them.
+/// A repository with a reftable is opened as Git opens it; a store nobody knows, one in another place, and a version that
+/// has no extensions are refused, as Git refuses them.
 #[test]
 fn a_reftable_repository_is_opened_and_another_store_is_not_guessed() {
     let sandbox = Sandbox::new("open_reftable");
@@ -225,6 +225,7 @@ fn a_reftable_repository_is_opened_and_another_store_is_not_guessed() {
     for (from, to) in [
         ("refstorage = reftable", "refstorage = nothing-known"),
         ("refstorage = reftable", elsewhere.as_str()),
+        ("repositoryformatversion = 1", "repositoryformatversion = 0"),
     ] {
         let changed = good.to_lowercase().replace(from, to);
         assert_ne!(changed, good.to_lowercase(), "{good}");
@@ -234,6 +235,14 @@ fn a_reftable_repository_is_opened_and_another_store_is_not_guessed() {
         let error = native().open(&repo).expect_err(to);
         println!("{to}: {error:#}");
     }
+    // the same for the object format, which is written too
+    let repo = sandbox.path(&["sha256"]);
+    std::fs::create_dir_all(&repo).unwrap();
+    run(&repo, &["init", "--quiet", "--object-format=sha256"]);
+    native().open(&repo).unwrap();
+    run(&repo, &["config", "core.repositoryformatversion", "0"]);
+    let error = native().open(&repo).expect_err("version 0").to_string();
+    assert!(error.contains("v1-only extension found: objectformat"), "{error}");
 }
 
 #[test]

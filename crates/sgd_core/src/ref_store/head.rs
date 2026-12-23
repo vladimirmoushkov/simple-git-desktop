@@ -42,11 +42,13 @@ pub(crate) struct HeadLock {
     admin: PathBuf,
     log_all: bool,
     done: bool,
+    /// A test's "the process died here" (`set_failpoint`): the lock stays, as it would.
+    died: std::cell::Cell<bool>,
 }
 
 impl Drop for HeadLock {
     fn drop(&mut self) {
-        if !self.done {
+        if !self.done && !self.died.get() {
             let _ = std::fs::remove_file(&self.lock);
         }
     }
@@ -70,7 +72,7 @@ impl HeadLock {
             }
             Err(e) => return Err(git_error(format!("fatal: unable to create HEAD.lock: {e}"), 128)),
         }
-        Ok(HeadLock { lock, head, admin: admin.to_path_buf(), log_all, done: false })
+        Ok(HeadLock { lock, head, admin: admin.to_path_buf(), log_all, done: false, died: Default::default() })
     }
 
     /// The raw content of HEAD (trimmed), read under the lock.
@@ -153,6 +155,10 @@ impl HeadLock {
 
     /// Carries out `batch` while HEAD is locked: what the caller verified of HEAD holds until it is written.
     pub fn update(&self, repo: &Repository, batch: &super::Batch<'_>) -> Result<()> {
+        self.died.set(true);
+        let step = super::failpoint("head:locked");
+        self.died.set(false);
+        step.map_err(|e| git_error(format!("fatal: {e}"), 128))?;
         super::update(repo, batch)
     }
 

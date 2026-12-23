@@ -364,6 +364,9 @@ pub struct CherryPickState {
     pub record_origin: bool,
     pub mainline: Option<u32>,
     pub no_commit: bool,
+    /// Why the details cannot be read ("sequencer/todo cannot be read (...)"): a cherry-pick is in progress, and
+    /// nothing else here says anything. Only `read_cherry_pick_for_show` sets it.
+    pub unread: Option<String>,
 }
 
 impl CherryPickState {

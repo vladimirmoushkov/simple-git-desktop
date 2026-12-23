@@ -718,6 +718,29 @@ fn is_not_there(error: &std::io::Error) -> bool {
     matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
 }
 
+/// What Continue could not read or understand of a stopped cherry-pick, naming the file; `None` when it can read all
+/// of it.
+pub(crate) fn unreadable(git_dir: &Path) -> Option<String> {
+    let check = || -> Result<()> {
+        let todo = list_of_picks(git_dir)?;
+        todo.as_deref().map(picks_in).transpose()?;
+        stopped_on_pick(git_dir)?;
+        let _ = state_bytes(git_dir, "MERGE_MSG")?;
+        started_with(git_dir)?;
+        if todo.is_some() {
+            const FILE: &str = "sequencer/head";
+            let head = state_bytes(git_dir, FILE)?;
+            if !head.is_some_and(|bytes| std::str::from_utf8(&bytes).is_ok_and(|text| is_object_id(text.trim()))) {
+                return Err(damaged(FILE, "names no commit"));
+            }
+        }
+        Ok(())
+    };
+    let said = without_way_out(&check().err()?);
+    let said = said.strip_prefix("fatal: the cherry-pick in progress: ").unwrap_or(&said);
+    Some(said.split(". Nothing was changed").next().unwrap_or(said).trim_end_matches('.').to_string())
+}
+
 /// Abort asks for less than Continue and Skip, so it is the way out.
 fn damaged(name: &str, what: &str) -> anyhow::Error {
     let text = format!(

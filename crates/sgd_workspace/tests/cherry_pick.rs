@@ -1023,3 +1023,77 @@ fn a_pick_refused_after_the_changes_are_stashed_says_where_they_are(cx: &mut Tes
     assert!(text.contains("commit.cleanup"), "{text}");
     assert_eq!(run(&checkout, &["stash", "list"]).trim(), format!("stash@{{0}}: On feature: {stash}"));
 }
+
+/// A folder, or junk, in the place of one of the files of a cherry-pick of two commits stopped on the first. The band
+/// shows all the same, says that the details cannot be read, and offers only Abort, which works where the engine can
+/// (it needs `sequencer/head`).
+fn damaged_state_still_shows_the_band(cx: &mut TestAppContext, while_open: bool) {
+    let files = ["CHERRY_PICK_HEAD", "sequencer/todo", "sequencer/opts", "sequencer/head", "MERGE_MSG"];
+    for (file, folder) in files.into_iter().flat_map(|file| [(file, true), (file, false)]) {
+        // (any text is a message)
+        if file == "MERGE_MSG" && !folder {
+            continue;
+        }
+        let case = format!("{file}, {}, while open: {while_open}", if folder { "a folder" } else { "junk" });
+        let sandbox = Sandbox::new("cp_damaged");
+        let checkout = repository(&sandbox, "damaged");
+        let original = id(&checkout, "HEAD");
+        assert!(!try_run(&checkout, &["cherry-pick", &id(&checkout, "main~1"), &id(&checkout, "main")]));
+        let damage = || {
+            let path = checkout.join(".git").join(file);
+            let _ = std::fs::remove_file(&path);
+            match folder {
+                true => std::fs::create_dir_all(&path).unwrap(),
+                false => std::fs::write(&path, "junk\n").unwrap(),
+            }
+        };
+        if !while_open {
+            damage();
+        }
+        let (h, _git) = Harness::open_native(cx, &checkout);
+        let banner = banner(&h, cx);
+        if while_open {
+            assert!(pump(cx, |cx| banner_visible(&h, cx)), "{case}: no band before the damage");
+            damage();
+            refresh_and_wait(&h, cx);
+        }
+        let unread = |banner: &CherryPickBanner| banner.state().is_some_and(|state| state.unread.is_some());
+        assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| unread(banner))), "{case}: no band");
+        banner.read_with(cx, |banner, _| {
+            assert_eq!(banner.headline(), "Cherry-pick stopped", "{case}");
+            let said = banner.explanation().unwrap();
+            assert!(said.starts_with("This cherry-pick's details cannot be read: "), "{case}: {said}");
+            assert!(said.contains(file) && said.ends_with(". It can be aborted."), "{case}: {said}");
+            assert!(!banner.can_continue() && !banner.skip_is_default(), "{case}");
+        });
+        for command in [ids::CONTINUE, ids::SKIP] {
+            let (_, tooltip, enabled, _) = command_text(&h, cx, command);
+            assert!(!enabled && tooltip.contains("details cannot be read"), "{case}: {command} {enabled} {tooltip}");
+        }
+        wait_idle(&h, cx);
+        assert!(execute(&h, cx, ids::ABORT), "{case}: Abort is off");
+        h.wait_dialog::<ConfirmationDialog>(cx);
+        accept_open(&h, cx);
+        if file == "sequencer/head" {
+            assert!(pump(cx, |cx| h.operations.read_with(cx, |operations, _| operations.error().is_some())), "{case}");
+            assert_ne!(id(&checkout, "HEAD"), "", "{case}");
+        } else {
+            wait_notice(&h, cx, "Cherry-pick aborted · feature is back where it was");
+            let gone = pump(cx, |cx| !banner_visible(&h, cx));
+            let left: Vec<_> = std::fs::read_dir(checkout.join(".git")).unwrap().map(|e| e.unwrap().file_name()).collect();
+            let shown = banner.read_with(cx, |banner, _| banner.state().cloned());
+            assert!(gone, "{case}: {left:?} {shown:?}");
+            assert_eq!(id(&checkout, "HEAD"), original, "{case}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_cherry_pick_with_unreadable_details_is_shown_and_can_be_aborted(cx: &mut TestAppContext) {
+    damaged_state_still_shows_the_band(cx, false);
+}
+
+#[gpui::test]
+fn the_band_stays_when_the_details_become_unreadable_while_open(cx: &mut TestAppContext) {
+    damaged_state_still_shows_the_band(cx, true);
+}

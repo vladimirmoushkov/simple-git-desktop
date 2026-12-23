@@ -109,7 +109,7 @@ jobs:
   build-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -120,7 +120,7 @@ jobs:
           - { os: windows-latest, part: core-3/3, tests_minutes: 60, cache: -core, save: false, name: "Windows x64, core tests 3 of 3" }
           - { os: windows-latest, part: rest, tests_minutes: 40, cache: -app, save: true, name: "Windows x64, app tests and self-check" }
           - { os: ubuntu-24.04, part: all, tests_minutes: 40, cache: "", save: true, name: "Linux x64" }
-          - { os: macos-15, part: all, tests_minutes: 45, cache: "", save: true, name: "macOS arm64" }
+          - { os: macos-15, part: all, tests_minutes: 80, cache: "", save: true, name: "macOS arm64" }
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

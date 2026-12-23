@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-nine files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirty files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `util/win32/posix_w32.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -4548,6 +4548,40 @@ Test: `cargo test -p sgd_core --test native_reftable_batch` (`a_list_that_cannot
  
  out:
  	libgit2_flock_release(l);
+```
+
+### 21. util/win32/posix_w32.c (a file that is being read can be replaced)
+
+On Windows a file can only be renamed over or deleted if everybody who has it open allows it. libgit2 opened files without
+allowing it (`git_win32__createfile_sharemode`: reading and writing). Git allows it for every existing file it opens
+(`mingw_open_existing` in `compat/mingw.c`), and its own renames count on that: while libgit2 read `tables.list`, `HEAD`,
+`packed-refs` or a branch, a Git that put its lock in the place of that file failed, after five short waits (71 ms together).
+Now libgit2 allows it for the files it opens without creating or emptying them, as Git does.
+
+Not changed: `p_rename` calls `MoveFileExW`, where Git asks for a rename with POSIX semantics. So a write of libgit2 can still
+fail while a Git reads the file. That one is refused with an error and changes nothing.
+
+Test, on Windows: `cargo test -p sgd_core --test native_reftable_safety` (`a_file_that_is_being_read_can_be_replaced`).
+
+```diff
+--- a/libgit2/src/util/win32/posix_w32.c
++++ b/libgit2/src/util/win32/posix_w32.c
+@@ -484,6 +484,15 @@ GIT_INLINE(void) open_opts_from_posix(struct open_opts *opts, int flags, mode_t
+ 
+ 	opts->sharing = (DWORD)git_win32__createfile_sharemode;
+ 
++	/*
++	 * Simple Git Desktop: as Git does, let others replace or delete an
++	 * existing file while it is open here. Without it a Git that renames
++	 * its lock over a file that is just being read fails.
++	 * See third_party/libgit2-sys/README.md, patch 21.
++	 */
++	if (!(flags & (O_CREAT | O_TRUNC)))
++		opts->sharing |= FILE_SHARE_DELETE;
++
+ 	switch (flags & (O_CREAT | O_TRUNC | O_EXCL)) {
+ 	case O_CREAT | O_EXCL:
+ 	case O_CREAT | O_TRUNC | O_EXCL:
 ```
 
 ## Licence

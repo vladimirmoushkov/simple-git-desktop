@@ -484,6 +484,15 @@ GIT_INLINE(void) open_opts_from_posix(struct open_opts *opts, int flags, mode_t 
 
 	opts->sharing = (DWORD)git_win32__createfile_sharemode;
 
+	/*
+	 * Simple Git Desktop: as Git does, let others replace or delete an
+	 * existing file while it is open here. Without it a Git that renames
+	 * its lock over a file that is just being read fails.
+	 * See third_party/libgit2-sys/README.md, patch 21.
+	 */
+	if (!(flags & (O_CREAT | O_TRUNC)))
+		opts->sharing |= FILE_SHARE_DELETE;
+
 	switch (flags & (O_CREAT | O_TRUNC | O_EXCL)) {
 	case O_CREAT | O_EXCL:
 	case O_CREAT | O_TRUNC | O_EXCL:

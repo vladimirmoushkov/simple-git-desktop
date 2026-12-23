@@ -39,6 +39,7 @@
 
 ### Fixed
 
+- With the built-in engine, in a repository where `git replace` replaced an object: merge, cherry-pick, switch, undo, squash, stash, staging lines and other changes worked with the object that was replaced, could give another result than Git and reported success. They are refused by name now, with nothing changed, and their buttons say why. Creating a branch, saving a remote and moving or locking a worktree still work. Dropping a stash is refused where `info/grafts` gives commits other parents.
 - On Windows, Git in a terminal could fail while the app was reading the same repository: the app did not let Git replace a file it was just reading, such as the list of branches. It lets it now, as Git does itself. This applied to ordinary repositories too.
 - A fetch, and the fetch inside a pull, with the built-in engine takes no part in references that already are what the server has, as Git does. It locked every one of them: thousands of references took longer than with Git, and a lock file somebody left beside an unchanged branch stopped the fetch.
 - A fetch with the built-in engine leaves a symbolic reference below `refs/remotes` as it is, as Git does. A server with a branch called `HEAD` turned `refs/remotes/origin/HEAD` into an ordinary reference.

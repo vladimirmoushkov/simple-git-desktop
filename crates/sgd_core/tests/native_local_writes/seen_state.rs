@@ -2,7 +2,7 @@
 //! or not the one they began with; and the parents Git keeps of a merge.
 
 use super::support::*;
-use sgd_core::{Cancel, Git};
+use sgd_core::{Cancel, CherryPickOptions, Git};
 use std::path::Path;
 
 /// `main` and `side` both changed a.txt; `git merge side` stopped, and a.txt is resolved and staged.
@@ -321,6 +321,23 @@ fn to_merge(name: &str, conflict: bool) -> (Sandbox, Pair) {
     (sb, pair)
 }
 
+/// `cancel` is asked for when the hook `name` runs in `d`.
+fn cancel_in_hook(sb: &Sandbox, d: &Path, name: &str) -> (Cancel, std::thread::JoinHandle<()>) {
+    let started = sb.path("started");
+    // (it ends by itself when nobody stops it)
+    hook(d, name, &format!(": > '{}'\nsleep 20", started.to_string_lossy().replace('\\', "/")));
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !started.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        stop.cancel();
+    });
+    (cancel, canceller)
+}
+
 fn merge_files(d: &Path) -> Vec<(&'static str, Option<String>)> {
     ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "AUTO_MERGE"]
         .into_iter()
@@ -334,19 +351,7 @@ fn merge_files(d: &Path) -> Vec<(&'static str, Option<String>)> {
 fn a_merge_cancelled_in_a_hook_stays_in_progress() {
     for name in ["pre-merge-commit", "prepare-commit-msg", "commit-msg"] {
         let (sb, pair) = to_merge(&format!("seen_cancel_{name}"), false);
-        let started = sb.path("started");
-        // (it ends by itself when nobody stops it)
-        let body = format!(": > '{}'\nsleep 20", started.to_string_lossy().replace('\\', "/"));
-        hook(&pair.native, name, &body);
-        let cancel = Cancel::new();
-        let stop = cancel.clone();
-        let canceller = std::thread::spawn(move || {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !started.exists() && std::time::Instant::now() < until {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            stop.cancel();
-        });
+        let (cancel, canceller) = cancel_in_hook(&sb, &pair.native, name);
         let d = &pair.native;
         let tip = head_id(d);
         let error = native_dated(T0 + 100)
@@ -395,5 +400,54 @@ fn a_merge_that_cannot_be_recorded_does_not_say_that_nothing_changed() {
         assert_eq!(git_dir(d).join("MERGE_HEAD").exists(), recorded, "{lock}");
         assert_eq!(error.contains("the merge is in progress"), recorded, "{lock}: {error}");
         assert_eq!(error.contains("would not join"), !recorded, "{lock}: {error}");
+    }
+}
+
+/// The picked changes are staged by then, and the person is told that the pick waits for them.
+#[test]
+fn a_cherry_pick_cancelled_in_a_hook_says_that_it_is_in_progress() {
+    for several in [false, true] {
+        let (sb, pair) = to_merge(&format!("seen_cancel_pick_{several}"), false);
+        pair.both(|d| {
+            git_ok(d, &["switch", "-q", "side"]);
+            write(d, "last.txt", "last\n");
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "last"]);
+            git_ok(d, &["switch", "-q", "main"]);
+        });
+        let d = &pair.native;
+        let commits: Vec<String> = ["side~1", "side"][..1 + usize::from(several)]
+            .iter()
+            .map(|name| git_ok(d, &["rev-parse", name]).trim().to_string())
+            .collect();
+        let tip = head_id(d);
+        let (cancel, canceller) = cancel_in_hook(&sb, d, "prepare-commit-msg");
+        let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
+        let stopped = native_dated(T0 + 100)
+            .cherry_pick(&pair.location(), &commits, &options, None, &cancel)
+            .unwrap_or_else(|error| panic!("{several}: it does not say that the cherry-pick stopped: {error:#}"));
+        canceller.join().unwrap();
+        assert!(stopped.message.contains("It was cancelled"), "{several}: {}", stopped.message);
+        assert!(stopped.message.contains("The cherry-pick is in progress: Continue"), "{several}: {}", stopped.message);
+        assert_eq!(head_id(d), tip, "{several}");
+
+        // Git, terminated by the hook itself
+        #[cfg(unix)]
+        {
+            hook(&pair.git, "prepare-commit-msg", "kill -TERM $PPID\nsleep 1");
+            let pick = [&["cherry-pick"][..], &["side~1", "side"][..1 + usize::from(several)]].concat();
+            assert!(!git_dated_try(&pair.git, T0 + 100, &pick).ok());
+            let head = |d: &Path| std::fs::read_to_string(git_dir(d).join("CHERRY_PICK_HEAD")).ok();
+            assert_eq!(head(d), head(&pair.git), "{several}");
+            assert_eq!(snapshot(d), snapshot(&pair.git), "{several}");
+        }
+
+        let git = native_dated(T0 + 200);
+        let seen = git.read_cherry_pick_state(&pair.location()).unwrap().expect("no cherry-pick is in progress");
+        assert_eq!(seen.remaining.len(), usize::from(several));
+        std::fs::remove_file(git_dir(d).join("hooks").join("prepare-commit-msg")).unwrap();
+        assert!(git.continue_cherry_pick_as_seen(&pair.location(), &seen, None, &Cancel::new()).unwrap().completed());
+        let made = git_ok(d, &["rev-list", "--count", &format!("{tip}..HEAD")]);
+        assert_eq!(made.trim(), commits.len().to_string());
     }
 }

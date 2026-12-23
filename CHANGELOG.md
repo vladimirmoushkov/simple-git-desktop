@@ -43,7 +43,7 @@
 
 ### Fixed
 
-- A merge with the built-in engine that is cancelled while a hook runs, or that cannot write one of its files at the end, stays in progress, and the message says so. The merged files were staged without a word and the merge was forgotten, so the next commit left out the other branch's history. Git itself forgets it when it is interrupted in `pre-merge-commit`.
+- A merge with the built-in engine that is cancelled while a hook runs, or that cannot write one of its files at the end, stays in progress, and the message says so. The merged files were staged without a word and the merge was forgotten, so the next commit left out the other branch's history. Git itself forgets it when it is interrupted in `pre-merge-commit`. A cherry-pick cancelled in a hook says that it is in progress.
 - A commit made with the built-in engine while a merge is in progress: a hook that ends the merge stops the commit, as in Git (the branch that was merged counted as merged without its changes); an empty `MERGE_HEAD` stops it too, where Git makes an ordinary commit; and a parent that another one already contains is left out, as in Git.
 - Applying a stash with the built-in engine, where an untracked file of the stash comes back at the place of a tracked file or folder that you had deleted without staging that: the deletion stays unstaged, as with Git. It was staged without a word.
 - Applying a stash with the built-in engine, where an untracked file of the stash has the name of a tracked file that is missing from the disk: the file comes back, as with Git. It was left out when it was the same as the tracked one, and the stash was refused otherwise.

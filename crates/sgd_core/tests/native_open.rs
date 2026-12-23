@@ -206,22 +206,34 @@ fn a_repository_with_sha256_object_names_opens() {
     assert!(native().open(&repo).is_err());
 }
 
-/// libgit2 1.9 refused the `refStorage` extension; libgit2 2.0 reads reftables, but the engine's writers keep references
-/// as files, so a reftable repository stays unsupported until the formats work reads and writes it.
+/// A repository with a reftable is opened as Git opens it; a store nobody knows and one in another place are refused, as
+/// Git refuses them.
 #[test]
-fn a_reftable_repository_is_unsupported_not_guessed() {
+fn a_reftable_repository_is_opened_and_another_store_is_not_guessed() {
     let sandbox = Sandbox::new("open_reftable");
     let repo = sandbox.path(&["repo"]);
     std::fs::create_dir_all(&repo).unwrap();
-    let made = common::command()
-        .current_dir(&repo)
-        .args(["init", "--quiet", "--ref-format=reftable"])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    assert!(made, "this Git cannot make a reftable repository (git init --ref-format=reftable needs Git 2.45+)");
-    let error = native().open(&repo).unwrap_err();
-    assert!(unsupported(&error).is_some(), "{error:#}");
+    run(&repo, &["init", "--quiet", "--ref-format=reftable"]); // (needs Git 2.45)
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    let location = native().open(&repo).unwrap();
+    assert_eq!(location, crate::common::git().open(&repo).unwrap());
+    let config = repo.join(".git").join("config");
+    let good = std::fs::read_to_string(&config).unwrap();
+    let elsewhere =
+        format!("refstorage = reftable://{}", sandbox.path(&["store"]).to_string_lossy().replace('\\', "/"));
+    for (from, to) in [
+        ("refstorage = reftable", "refstorage = nothing-known"),
+        ("refstorage = reftable", elsewhere.as_str()),
+    ] {
+        let changed = good.to_lowercase().replace(from, to);
+        assert_ne!(changed, good.to_lowercase(), "{good}");
+        std::fs::write(&config, changed).unwrap();
+        let theirs = common::command().current_dir(&repo).args(["rev-parse", "HEAD^{commit}"]).output().unwrap();
+        assert!(!theirs.status.success(), "{to}: Git reads it");
+        let error = native().open(&repo).expect_err(to);
+        println!("{to}: {error:#}");
+    }
 }
 
 #[test]

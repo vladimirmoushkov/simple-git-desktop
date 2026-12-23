@@ -14,9 +14,6 @@ use std::path::{Path, PathBuf};
 
 const KINDS: [Kind; 4] = Kind::ALL;
 
-/// What `Git::open` takes: the reads that open another repository, or this one again, are compared for these only.
-const OPENED: [Kind; 2] = [Kind::FilesSha1, Kind::FilesSha256];
-
 /// The two engines and what they did not agree on.
 struct Twins {
     ours: Git,
@@ -84,17 +81,7 @@ impl Twins {
 }
 
 fn place(checkout: &Path) -> RepositoryLocation {
-    let ask = |what: &str| run(checkout, &["rev-parse", "--path-format=absolute", what]).trim().to_string();
-    if ask("--show-ref-format") == "files" {
-        return common::native([]).open(checkout).unwrap();
-    }
-    // `Git::open` still refuses a reftable: the location is made by hand
-    RepositoryLocation {
-        common_directory: ask("--git-common-dir").into(),
-        git_directory: ask("--git-dir").into(),
-        worktree_path: Some(ask("--show-toplevel").into()),
-        is_bare: false,
-    }
+    common::native([]).open(checkout).unwrap()
 }
 
 fn id(checkout: &Path, revision: &str) -> String {
@@ -445,7 +432,7 @@ fn with_submodule(fixture: &Fixture, inner: Kind) -> SubmoduleEntry {
     run(repo, &["-c", "protocol.file.allow=always", "clone", "--quiet", library.to_str().unwrap(), "library"]);
     sandbox.write(&checkout, "library.txt", "two\n");
     let recorded = sandbox.commit(&checkout, "two");
-    if inner == fixture.kind {
+    if inner.is_sha256() == fixture.kind.is_sha256() {
         run(repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{recorded},library")]);
         // (with `/`: a `\` in a configuration value starts an escape)
         let from = library.display().to_string().replace('\\', "/");
@@ -472,12 +459,7 @@ fn with_submodule(fixture: &Fixture, inner: Kind) -> SubmoduleEntry {
 
 #[test]
 fn submodules_and_repositories_of_another_format_are_read_as_git_does() {
-    for (outer, inner) in [
-        (Kind::FilesSha1, Kind::FilesSha1),
-        (Kind::FilesSha256, Kind::FilesSha256),
-        (Kind::FilesSha1, Kind::FilesSha256),
-        (Kind::FilesSha256, Kind::FilesSha1),
-    ] {
+    for (outer, inner) in KINDS.into_iter().flat_map(|outer| KINDS.map(|inner| (outer, inner))) {
         let fixture = formats::make(outer, "reads_submodules");
         let entry = with_submodule(&fixture, inner);
         let at = place(&fixture.repo);
@@ -499,7 +481,7 @@ fn submodules_and_repositories_of_another_format_are_read_as_git_does() {
             git.compare_submodule_commits(&entry.directory, &other, &head, 10, &cancel)
         });
         twins.ask("the distance from it", |git| git.count_submodule_distance(&entry.directory, &other, &head, &cancel));
-        if inner == outer {
+        if inner.is_sha256() == outer.is_sha256() {
             patches(&mut twins, &at, &request(&at, DiffKind::Worktree, "library"));
             let listed = twins.ours.list_submodules(&at).expect("the submodules");
             assert_eq!(listed.len(), 1);
@@ -536,7 +518,7 @@ fn git_lines(directory: &Path, args: &[&str]) -> Vec<String> {
 /// The unstaged change of a submodule in each state of its checkout, and what the app counts as lost with it.
 #[test]
 fn what_changed_in_a_submodule_is_gits() {
-    for kind in OPENED {
+    for kind in KINDS {
         let fixture = formats::make(kind, "reads_pointer");
         let sandbox = &fixture.sandbox;
         let entry = with_submodule(&fixture, kind);
@@ -825,7 +807,7 @@ fn ignored_paths_filters_remotes_and_the_identity_are_gits() {
 /// A checkout whose status is refused still opens with what Git says about HEAD, the branch and its upstream.
 #[test]
 fn a_refused_status_and_the_other_ways_to_ask_are_gits() {
-    for kind in OPENED {
+    for kind in KINDS {
         let fixture = formats::make(kind, "reads_refused");
         let repo = &fixture.repo;
         let at = place(repo);
@@ -928,17 +910,5 @@ fn the_stamps_follow_gits_changes() {
             }
         }
         assert!(wrong.is_empty(), "{kind:?}:\n{}", wrong.join("\n"));
-    }
-}
-
-/// SHA-256 names with references in a reftable stay refused, by the reftable's name.
-#[test]
-fn a_reftable_repository_is_refused_with_either_format() {
-    for kind in [Kind::ReftableSha1, Kind::ReftableSha256] {
-        let sandbox = common::Sandbox::new("reads_reftable");
-        let repo = sandbox.path(&["repo"]);
-        formats::init(kind, &repo, &[]);
-        let refused = common::native([]).open(&repo).expect_err("a reftable");
-        assert!(unsupported(&refused).is_some_and(|r| r.requirement.contains("reftable")), "{refused:#}");
     }
 }

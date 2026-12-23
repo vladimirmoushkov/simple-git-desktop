@@ -4665,7 +4665,8 @@ Now libgit2 allows it for the files it opens without creating or emptying them, 
 Not changed: `p_rename` calls `MoveFileExW`, where Git asks for a rename with POSIX semantics. So a write of libgit2 can still
 fail while a Git reads the file. That one is refused with an error and changes nothing.
 
-Test, on Windows: `cargo test -p sgd_core --test native_reftable_safety` (`a_file_that_is_being_read_can_be_replaced`).
+Tests, on Windows: `cargo test -p sgd_core --test native_reftable_safety` (`a_file_that_is_being_read_can_be_replaced`; for the
+append `a_log_that_is_appended_to_can_be_replaced`, which has not run on Windows yet: until it has, the append is not proven).
 
 ```diff
 --- a/libgit2/src/util/win32/posix_w32.c

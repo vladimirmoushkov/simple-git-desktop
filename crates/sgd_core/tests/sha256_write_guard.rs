@@ -306,6 +306,9 @@ fn writes() -> Vec<Row> {
             git.take_conflict_side(&on.stopped, "shared.txt", ConflictSide::Ours, &Cancel::new())
         }),
         row("commit", |git, on| git.commit(&on.repo, "a commit", None, None, &Cancel::new())),
+        row("commit_as_seen", |git, on| {
+            git.commit_as_seen(&on.repo, "a commit", None, &git.status(&on.repo)?, None, &Cancel::new())
+        }),
         row("switch", |git, on| git.switch(&on.side, "feature/größe", None, &Cancel::new())),
         row("switch_noticing", |git, on| done(git.switch_noticing(&on.side, "feature/größe", None, &Cancel::new()))),
         row("create_branch", |git, on| git.create_branch(&on.repo, "new")),
@@ -331,7 +334,19 @@ fn writes() -> Vec<Row> {
         after(resolved, "continue_cherry_pick", |git, on| {
             done(git.continue_cherry_pick(&on.stopped, None, &Cancel::new()))
         }),
+        after(resolved, "continue_cherry_pick_as_seen", |git, on| {
+            let seen = git.read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            done(git.continue_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
+        }),
         row("skip_cherry_pick", |git, on| done(git.skip_cherry_pick(&on.stopped, None, &Cancel::new()))),
+        row("skip_cherry_pick_as_seen", |git, on| {
+            let seen = git.read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            done(git.skip_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
+        }),
+        row("abort_cherry_pick_as_seen", |git, on| {
+            let seen = git.read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            done(git.abort_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
+        }),
         row("abort_cherry_pick", |git, on| git.abort_cherry_pick(&on.stopped, None, &Cancel::new())),
         row("abort_cherry_pick_noticing", |git, on| {
             done(git.abort_cherry_pick_noticing(&on.stopped, None, &Cancel::new()))
@@ -399,7 +414,7 @@ fn writes() -> Vec<Row> {
 
 /// These work with SHA-256 names; that they do as Git does is shown in `native_sha256_writes`.
 const PROVEN_WITH_SHA256: &[&str] =
-    &["stage", "stage_cancellable", "unstage", "unstage_cancellable", "apply_lines", "commit"];
+    &["stage", "stage_cancellable", "unstage", "unstage_cancellable", "apply_lines", "commit", "commit_as_seen"];
 
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
 const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];

@@ -3050,12 +3050,16 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`tables_whose_lis
   the machine (`netsh winhttp set proxy`). Git does not read that one, and with no proxy chosen the requests, and the sign-in of
   an http address, could go to it. The session has none now; a chosen proxy is set on each request, as before. Test:
   `native_machine_proxy` (Windows only).
+- **WinHTTP: headers of one name** (`winhttp_stream_connect`, `is_first_of_its_name`). Each custom header (`http.extraHeader`)
+  replaced the one of its name before it, so a server got the last one only. Git sends all of them. Now only the first one
+  replaces what is there, and the others are added. The last diff below. Test: `native_http_settings`
+  (`a_server_receives_the_extra_headers_git_sends`); not run on Windows before it was committed.
 
-  The two for WinHTTP were **not compiled and not run** here: reasoned from the source and from the documentation of `WinHttpSetOption`,
+  The first two for WinHTTP were **not compiled and not run** here: reasoned from the source and from the documentation of `WinHttpSetOption`,
   `WinHttpAddRequestHeaders` and `MultiByteToWideChar`. The Windows CI has to check: it compiles without a warning; the proxy
   tests of `native_transport.rs` and `native_proxy.rs` pass; a proxy WinHTTP refuses (host `a b`, given to libgit2 directly, as
   the engine refuses it first) ends in "failed to set proxy" with no connection to the server; an `http.extraHeader` with a
-  line break ends in "failed to add a header" with no request sent.
+  line break (the engine refuses that one first, too) ends in "failed to add a header" with no request sent.
 
 Tests: `cargo test -p sgd_core --test native_challenges --test native_proxy`, and with
 `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` `--test native_http_proxy --test native_transport`.
@@ -3782,6 +3786,51 @@ Tests: `cargo test -p sgd_core --test native_challenges --test native_proxy`, an
  				goto on_error;
  			}
  
+```
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -426,6 +426,22 @@ static int apply_credentials(
+ 	return error;
+ }
+ 
++/* Simple Git Desktop: whether no custom header before this one has its name */
++static bool is_first_of_its_name(const git_strarray *headers, size_t which)
++{
++	const char *header = headers->strings[which];
++	size_t i, len = strcspn(header, ":");
++
++	for (i = 0; i < which; i++) {
++		if (headers->strings[i] &&
++		    strcspn(headers->strings[i], ":") == len &&
++		    !git__strncasecmp(headers->strings[i], header, len))
++			return false;
++	}
++
++	return true;
++}
++
+ static int winhttp_stream_connect(winhttp_stream *s)
+ {
+ 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+@@ -648,8 +664,15 @@ static int winhttp_stream_connect(winhttp_stream *s)
+ 			if ((error = git_utf8_to_16_alloc(&custom_header_wide, git_str_cstr(&buf))) < 0)
+ 				goto on_error;
+ 
++			/*
++			 * Simple Git Desktop: the first one of its name replaces what
++			 * is there, the others are added. Upstream replaced the ones
++			 * before it, and only the last one of a name was sent.
++			 */
+ 			if (!WinHttpAddRequestHeaders(s->request, custom_header_wide, (ULONG)-1L,
+-				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
++				WINHTTP_ADDREQ_FLAG_ADD |
++				(is_first_of_its_name(&t->owner->connect_opts.custom_headers, i) ?
++					WINHTTP_ADDREQ_FLAG_REPLACE : 0))) {
+ 				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
+ 				git__free(custom_header_wide);
+ 				/* Simple Git Desktop: it holds the header's length (see the proxy above) */
 ```
 
 ### 15. index.c (an index extension that libgit2 does not know is not written back)

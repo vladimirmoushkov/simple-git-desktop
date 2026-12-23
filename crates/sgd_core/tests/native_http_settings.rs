@@ -8,7 +8,7 @@
 mod harness;
 
 use harness::{Scratch, Server, run_git, serial};
-use sgd_core::{Cancel, Git, network_refused, untrusted_certificate};
+use sgd_core::{Cancel, CredentialStore, Git, StoredCredential, network_refused, untrusted_certificate};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -26,6 +26,11 @@ macro_rules! gated {
 
 /// A server that has nothing (404) and keeps the `X-` headers of every request.
 fn listener() -> (u16, Arc<Mutex<Vec<Vec<String>>>>) {
+    listener_with("404 Not Found", "x-")
+}
+
+/// A server that gives every request the answer `status`, and keeps the headers that start with `kept` (small letters).
+fn listener_with(status: &'static str, wanted: &'static str) -> (u16, Arc<Mutex<Vec<Vec<String>>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
@@ -38,8 +43,11 @@ fn listener() -> (u16, Arc<Mutex<Vec<Vec<String>>>>) {
             if head.is_empty() {
                 continue;
             }
-            kept.lock().unwrap().push(head.into_iter().filter(|line| line.to_lowercase().starts_with("x-")).collect());
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            kept.lock()
+                .unwrap()
+                .push(head.into_iter().filter(|line| line.to_lowercase().starts_with(wanted)).collect());
+            let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(answer.as_bytes());
         }
     });
     (port, seen)
@@ -139,6 +147,18 @@ fn a_server_receives_the_extra_headers_git_sends() {
             &[],
         ),
         (
+            "one name more than once, and one line twice",
+            "http://127.0.0.1:{port}/a.git",
+            "[http]\nextraHeader = X-Same: 1\nextraHeader = X-Same: 2\nextraHeader = X-Same: 1\nextraHeader = X-Other: 1\n",
+            &["X-Same: 1", "X-Same: 2", "X-Same: 1", "X-Other: 1"],
+        ),
+        (
+            "a name without a value is not sent",
+            "http://127.0.0.1:{port}/a.git",
+            "[http]\nextraHeader = \"X-None: \"\nextraHeader = X-One: 1\n",
+            &["X-One: 1"],
+        ),
+        (
             "capitals of the host, another port",
             "http://localhost:{port}/a.git",
             "[http \"HTTP://LocalHost:{port}\"]\nextraHeader = X-Host: 1\n[http \"http://localhost\"]\nextraHeader = X-Port: 1\n",
@@ -168,6 +188,109 @@ fn a_server_receives_the_extra_headers_git_sends() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A store with one sign-in, for every server.
+#[derive(Debug)]
+struct Saved;
+
+impl CredentialStore for Saved {
+    fn find(&self, _: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(Some(StoredCredential { username: "alice".to_string(), secret: "saved".to_string() }))
+    }
+
+    fn list(&self, _: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// An `Authorization` header the person set is what the server gets, also after it refused it: Git sends no saved sign-in in
+/// its place or beside it. Failures say which header it was, never what is in it.
+#[test]
+fn an_authorization_header_of_the_settings_is_sent_alone() {
+    gated!();
+    let scratch = Scratch::new("http_authorization");
+    let (first, second) = ("Authorization: Bearer made-up-one", "Authorization: Bearer made-up-two");
+    let shown = |line: &String| match line.as_str() {
+        line if line == first => "the first",
+        line if line == second => "the second",
+        line if line.to_lowercase().starts_with("authorization: basic ") => "a sign-in",
+        _ => "another",
+    };
+    let one = format!("[http]\nextraHeader = {first}\n");
+    let two = format!("{one}extraHeader = {second}\n");
+    let refusal = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"";
+    let mut failures = Vec::new();
+    for (index, (status, user, settings, expected)) in [
+        ("404 Not Found", "", &one, &["the first"][..]),
+        ("404 Not Found", "", &two, &["the first", "the second"]),
+        (refusal, "", &one, &["the first"]),
+        (refusal, "alice:in-the-address@", &one, &["the first"]),
+        (refusal, "alice:in-the-address@", &two, &["the first", "the second"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for side in ["git", "ours"] {
+            let (port, seen) = listener_with(status, "authorization:");
+            let address = format!("http://{user}127.0.0.1:{port}/a.git");
+            let work = repository(&scratch, &format!("{side}-{index}"), &address, settings);
+            let mut said = String::new();
+            if side == "git" {
+                let helper = "credential.helper=!f() { echo username=alice; echo password=saved; }; f";
+                let (reached, _) = harness::try_git(&work, &["-c", helper, "fetch"]);
+                assert!(!reached);
+            } else {
+                let git = engine(&[]);
+                git.set_credential_store(Arc::new(Saved));
+                said = format!("{:#}", git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err());
+            }
+            let requests = seen.lock().unwrap().clone();
+            assert!(!requests.is_empty(), "case {index}: nothing reached the server ({side})");
+            let got: Vec<Vec<&str>> = requests.iter().map(|request| request.iter().map(shown).collect()).collect();
+            if got.iter().any(|request| request != expected) {
+                failures.push(format!("case {index}, {side}: {got:?} in place of {expected:?} each time"));
+            }
+            assert!(!["made-up", "saved", "in-the-address"].iter().any(|secret| said.contains(secret)), "case {index}");
+            if side == "ours" && status == refusal && !said.contains("http.extraHeader") {
+                failures.push(format!("case {index}: the message does not name the setting: {said}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A line that is no header, or one that names a header the engine makes itself, is refused by the setting's name before
+/// anything is sent. What is in it is not shown: it may be a token with a typing error before it.
+#[test]
+fn an_extra_header_that_cannot_be_sent_is_refused_without_showing_it() {
+    gated!();
+    let scratch = Scratch::new("http_header_refused");
+    for (index, line) in [
+        "Authorization Bearer made-up",
+        ": made-up",
+        "user-agent: made-up",
+        "Host: made-up",
+        "Content: made-up",
+        "X-Semicolon;",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (port, seen) = listener();
+        let address = format!("http://127.0.0.1:{port}/a.git");
+        let work =
+            repository(&scratch, &format!("ours-{index}"), &address, &format!("[http]\nextraHeader = \"{line}\"\n"));
+        let git = engine(&[]);
+        let error = git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err();
+        assert!(!format!("{error:#} {error:?}").contains("made-up"), "case {index} shows what is in the header");
+        assert_eq!(
+            network_refused(&error).map(|refused| refused.setting.as_str()),
+            Some("http.extraHeader"),
+            "case {index}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "case {index}: something was sent");
+    }
 }
 
 /// Git asks a server whose certificate is not trusted only when `http.sslVerify` is off for its address: the engine

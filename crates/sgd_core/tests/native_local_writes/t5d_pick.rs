@@ -1321,3 +1321,111 @@ fn an_abort_after_the_branch_moved_says_so() {
     assert_eq!(o, n);
     assert_same("moved", &pair);
 }
+
+/// A state file of a stopped cherry-pick that is damaged stops Continue, Skip and Abort: nothing changes, and the refusal
+/// names the file. With the file put right, the same action does what Git does. (Git refuses most of these too; it goes
+/// on where the file does not matter to it, as Abort with a damaged list.)
+#[test]
+fn a_damaged_state_file_stops_continue_skip_and_abort_by_name() {
+    const FOLDER: &str = "a folder";
+    let damages = [
+        ("CHERRY_PICK_HEAD", "zz\n"),
+        ("CHERRY_PICK_HEAD", ""),
+        ("CHERRY_PICK_HEAD", FOLDER),
+        ("MERGE_MSG", FOLDER),
+        ("sequencer/todo", "zz\n"),
+        ("sequencer/todo", "pick\n"),
+        ("sequencer/todo", ""),
+        ("sequencer/todo", FOLDER),
+        ("sequencer/todo", "pick 1234567 no such commit\n"),
+        ("sequencer/head", "zz\n"),
+        ("sequencer/opts", FOLDER),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    for (kind, ids) in [("one", vec!["side~2"]), ("several", vec!["side~2", "side~1", "side"])] {
+        for what in ["continue", "skip", "abort"] {
+            let sb = Sandbox::new(&format!("t5dp_damaged_{kind}_{what}"));
+            let pair = history(&sb, true);
+            let (o, n) = pick_both(&pair, &ids, &options(true), T0 + 300);
+            same("start", &pair, &o, &n, true);
+            resolve(&pair);
+            let folder = git_dir(&pair.native);
+            let state = || {
+                let index = std::fs::read(folder.join("index")).unwrap();
+                (state_files(&pair.native), index, head_id(&pair.native), read(&pair.native, "a.txt"))
+            };
+            let native_step = |time: i64| match what {
+                "abort" => {
+                    native_dated(time).abort_cherry_pick(&pair.location(), None, &Cancel::new()).map(|()| ok_result())
+                }
+                "skip" => native_dated(time).skip_cherry_pick(&pair.location(), None, &Cancel::new()),
+                _ => native_dated(time).continue_cherry_pick(&pair.location(), None, &Cancel::new()),
+            };
+            for (name, damage) in damages {
+                if kind == "one" && name.starts_with("sequencer") {
+                    continue;
+                }
+                if what == "abort" && damage.contains("1234567") {
+                    continue; // an abort needs none of the commits in the list
+                }
+                let case = format!("{kind} {what}, {name} is {damage:?}");
+                let file = folder.join(name);
+                let kept = std::fs::read(&file).unwrap();
+                std::fs::remove_file(&file).unwrap();
+                if damage == FOLDER {
+                    std::fs::create_dir(&file).unwrap();
+                } else {
+                    std::fs::write(&file, damage).unwrap();
+                }
+                let before = state();
+                let answer = native_step(T0 + 400);
+                if state() != before {
+                    wrong.push(format!("{case}: something changed ({})", describe(&answer, true)));
+                    break; // nothing left to try on
+                }
+                match &answer {
+                    Err(error) if error.to_string().contains(name) => {}
+                    other => wrong.push(format!("{case}: {}", describe(other, true))),
+                }
+                if damage == FOLDER {
+                    std::fs::remove_dir(&file).unwrap();
+                } else {
+                    std::fs::remove_file(&file).unwrap();
+                }
+                std::fs::write(&file, kept).unwrap();
+            }
+            if wrong.is_empty() {
+                let (o, n) = if what == "abort" {
+                    let (o, n) = abort_both(&pair, T0 + 500);
+                    (o.map(|()| ok_result()), n.map(|()| ok_result()))
+                } else {
+                    step_both(&pair, what, T0 + 500)
+                };
+                assert!(o.is_ok(), "{kind} {what}: {o:?}");
+                same(&format!("{kind} {what} after the file was put right"), &pair, &o, &n, false);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A single pick made while a revert of several waits: Continue refuses as Git does, and commits nothing.
+#[test]
+fn a_continue_during_a_revert_of_several_is_refused_like_git() {
+    let sb = Sandbox::new("t5dp_revert_waits");
+    let pair = history(&sb, true);
+    let (o, n) = pick_both(&pair, &["side~2"], &options(true), T0 + 300);
+    same("start", &pair, &o, &n, true);
+    resolve(&pair);
+    pair.both(|d| {
+        let folder = git_dir(d).join("sequencer");
+        std::fs::create_dir(&folder).unwrap();
+        let head = git_ok(d, &["rev-parse", "HEAD"]);
+        write(&folder, "todo", &format!("revert {} main work\n", head.trim()));
+        write(&folder, "head", &head);
+        write(&folder, "abort-safety", &head);
+    });
+    let (o, n) = step_both(&pair, "continue", T0 + 400);
+    assert!(o.is_err(), "{o:?}");
+    same("continue", &pair, &o, &n, false);
+}

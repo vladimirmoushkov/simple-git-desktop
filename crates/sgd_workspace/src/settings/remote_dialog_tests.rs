@@ -483,11 +483,8 @@ async fn a_remote_whose_name_is_not_text_is_named_beside_the_list(cx: &mut TestA
     let mut settings = std::fs::read(&file).unwrap();
     settings.extend_from_slice(b"[remote \"r\xe9mote\"]\n\turl = https://github.com/example/other.git\n");
     std::fs::write(&file, settings).unwrap();
-    let variables = [
-        ("GIT_CONFIG_GLOBAL".to_string(), host.root.join("gitconfig").to_string_lossy().into_owned()),
-        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-    ];
-    let native = sgd_core::Git::native(variables);
+    // (no variables of its own: libgit2 takes the first configuration of the process for every test in it)
+    let native = sgd_core::Git::native(Vec::new());
     let location = native.open(&directory).unwrap();
     if let Some(checkout) = host.shell.checkout.borrow_mut().as_mut() {
         checkout.git = native;

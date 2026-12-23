@@ -183,6 +183,40 @@ pub(crate) fn transaction_line(ids: Format, old: Option<Oid>, new: Option<Oid>, 
     format!("{} {} {}\n", show(old), show(new), name).into_bytes()
 }
 
+impl Git {
+    /// The message Git prepared for the commit of the merge in progress (`MERGE_MSG`), as `git commit` offers it in
+    /// the editor: without its comment lines and without what follows a scissors line. `None` with no merge in
+    /// progress, or with nothing left to offer.
+    pub fn read_merge_message(&self, location: &RepositoryLocation) -> Result<Option<String>> {
+        let git_dir = &location.git_directory;
+        if location.worktree_path.is_none() || !git_dir.join("MERGE_HEAD").is_file() {
+            return Ok(None);
+        }
+        let bytes = match std::fs::read(git_dir.join("MERGE_MSG")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(git_error(format!("fatal: could not read MERGE_MSG: {e}"), 128)),
+        };
+        let repo = Repository::open(super::resolved_folder(git_dir)).map_err(|e| super::fatal(&e))?;
+        let config = repo.config()?;
+        // (Git 2.45 takes a comment string of several characters; with `auto` the merge itself wrote `#`)
+        let comment = ["core.commentstring", "core.commentchar"]
+            .iter()
+            .find_map(|key| config.get_string(key).ok())
+            .filter(|value| !value.is_empty() && value != "auto")
+            .unwrap_or_else(|| "#".to_string());
+        let scissors = format!("{comment} ------------------------ >8 ------------------------");
+        let kept: String = text_as_recorded(&bytes)
+            .split_inclusive('\n')
+            .take_while(|line| line.trim_end() != scissors)
+            .filter(|line| !line.starts_with(&comment))
+            .collect();
+        let message = git2::message_prettify(&kept, None).map_err(|e| super::fatal(&e))?;
+        let message = message.trim_end();
+        Ok((!message.is_empty()).then(|| message.to_string()))
+    }
+}
+
 pub fn commit(
     git: &Git,
     location: &RepositoryLocation,

@@ -4659,7 +4659,8 @@ On Windows a file can only be renamed over or deleted if everybody who has it op
 allowing it (`git_win32__createfile_sharemode`: reading and writing). Git allows it for every existing file it opens
 (`mingw_open_existing` in `compat/mingw.c`), and its own renames count on that: while libgit2 read `tables.list`, `HEAD`,
 `packed-refs` or a branch, a Git that put its lock in the place of that file failed, after five short waits (71 ms together).
-Now libgit2 allows it for the files it opens without creating or emptying them, as Git does.
+Now libgit2 allows it for the files it opens without creating or emptying them, and for a file it appends to (a reflog; Git:
+`mingw_open_append`). New files, a lock among them, stay as they were, in Git too.
 
 Not changed: `p_rename` calls `MoveFileExW`, where Git asks for a rename with POSIX semantics. So a write of libgit2 can still
 fail while a Git reads the file. That one is refused with an error and changes nothing.
@@ -4669,17 +4670,18 @@ Test, on Windows: `cargo test -p sgd_core --test native_reftable_safety` (`a_fil
 ```diff
 --- a/libgit2/src/util/win32/posix_w32.c
 +++ b/libgit2/src/util/win32/posix_w32.c
-@@ -484,6 +484,15 @@ GIT_INLINE(void) open_opts_from_posix(struct open_opts *opts, int flags, mode_t
+@@ -484,6 +484,16 @@ GIT_INLINE(void) open_opts_from_posix(struct open_opts *opts, int flags, mode_t
  
  	opts->sharing = (DWORD)git_win32__createfile_sharemode;
  
 +	/*
 +	 * Simple Git Desktop: as Git does, let others replace or delete an
-+	 * existing file while it is open here. Without it a Git that renames
-+	 * its lock over a file that is just being read fails.
++	 * existing file, or one that is appended to (a reflog), while it is
++	 * open here. Without it a Git that renames its lock over a file that
++	 * is just being read fails.
 +	 * See third_party/libgit2-sys/README.md, patch 22.
 +	 */
-+	if (!(flags & (O_CREAT | O_TRUNC)))
++	if (!(flags & (O_CREAT | O_TRUNC)) || (flags & O_APPEND))
 +		opts->sharing |= FILE_SHARE_DELETE;
 +
  	switch (flags & (O_CREAT | O_TRUNC | O_EXCL)) {

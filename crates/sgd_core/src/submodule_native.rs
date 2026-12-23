@@ -104,6 +104,20 @@ fn recursing_from(error: anyhow::Error, path: &str) -> anyhow::Error {
     git_error(out, code)
 }
 
+/// The failed checkout of `commit` in the submodule at `path`, with the line `git submodule update` adds.
+pub(crate) fn unable_to_check_out(error: anyhow::Error, commit: Oid, path: &str) -> anyhow::Error {
+    if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
+        return error;
+    }
+    let said = format!("fatal: Unable to checkout '{commit}' in submodule path '{path}'");
+    // Git's checkout dies (128) when a hook refuses the move of HEAD, and the update stops there; the error stays what it
+    // was underneath, so a caller can still tell it is the hook
+    if crate::native_write::hook_failed(&error).is_some() {
+        return error.context(crate::process::GitError { message: said, exit_code: 128 });
+    }
+    git_error(format!("{error:#}\n{said}"), 1)
+}
+
 /// A gitlink of the index.
 struct Link {
     /// As shown: exact only when `raw_path` is UTF-8 (see `refuse_what_is_not_text`).
@@ -787,20 +801,9 @@ impl Git {
                 return Err(crate::submodule_clone::missing_commit(path, commit));
             }
         }
-        crate::submodule_checkout::check_out_detached(self, nested, commit, call.cancel)
+        crate::submodule_checkout::check_out_detached(self, nested, commit, None, call.cancel)
             .map(|notices| call.note(notices))
-            .map_err(|error| {
-                if crate::process::unsupported(&error).is_some() || crate::cancel::is_cancelled(&error) {
-                    return error;
-                }
-                let said = format!("fatal: Unable to checkout '{commit}' in submodule path '{path}'");
-                // Git's checkout dies (128) when a hook refuses the move of HEAD, and the update stops there; the error
-                // stays what it was underneath, so a caller can still tell it is the hook
-                if crate::native_write::hook_failed(&error).is_some() {
-                    return error.context(crate::process::GitError { message: said, exit_code: 128 });
-                }
-                git_error(format!("{error:#}\n{said}"), 1)
-            })
+            .map_err(|error| unable_to_check_out(error, commit, path))
     }
 
     /// Git's `init_submodule` for one path.

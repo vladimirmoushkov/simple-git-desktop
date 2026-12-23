@@ -269,9 +269,9 @@ fn a_fetch_that_cannot_fast_forward_changes_no_reference_at_all() {
 
     let before = references(&engine);
     assert!(
-        std::process::Command::new(common::git_executable())
+        common::command()
             .current_dir(&oracle)
-            .args(["fetch", "--quiet", "--atomic"])
+            .args(["-c", "credential.helper=", "fetch", "--quiet", "--atomic"])
             .output()
             .map(|output| !output.status.success())
             .unwrap()

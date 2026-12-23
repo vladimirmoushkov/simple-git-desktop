@@ -242,9 +242,9 @@ pub fn state(dir: &Path) -> String {
 /// copies that hold the same index.
 fn forget_stat(dir: &Path) {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let listing = git_ok(dir, &["ls-files", "-s", "-z"]);
-    let mut command = Command::new(crate::common::git_executable());
+    let mut command = crate::common::command();
     command.current_dir(dir).args(["update-index", "-z", "--index-info"]).env("LC_ALL", "C");
     for (name, value) in base_variables() {
         command.env(name, value);

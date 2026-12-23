@@ -287,7 +287,7 @@ fn a_name_that_is_not_text_is_listed_as_git_lists_it() {
         }
         out
     };
-    let mut command = std::process::Command::new(common::git_executable());
+    let mut command = common::command();
     command
         .current_dir(&dir)
         .args(["fast-import", "--quiet"])
@@ -323,7 +323,7 @@ fn remove_object(object: &Path) {
 
 /// Git with `input` on its standard input (`fast-import`, `mktree`).
 fn git_input(dir: &Path, args: &[&str], input: &[u8]) -> String {
-    let mut command = std::process::Command::new(common::git_executable());
+    let mut command = common::command();
     command
         .current_dir(dir)
         .args(args)
@@ -388,7 +388,7 @@ fn a_tree_as_deep_as_git_reads_is_compared_on_a_small_stack() {
     let sb = Sandbox::new("cft_too_deep");
     let (dir, head) = deep_repository(&sb, 2_049);
     // Git itself refuses this one
-    let refused = std::process::Command::new(common::git_executable())
+    let refused = common::command()
         .current_dir(&dir)
         .args(["diff-tree", "-r", "--name-status", "HEAD~1", "HEAD"])
         .env("LC_ALL", "C")
@@ -520,7 +520,9 @@ fn a_missing_blob_of_a_rename_candidate_is_named() {
 
 /// A body of `lines` lines that is alike across files (the rename score depends on it): `seed` changes a few of them.
 fn body(lines: usize, seed: usize) -> String {
-    (0..lines).map(|n| if n % 7 == seed % 7 { format!("changed {seed} {n}\n") } else { format!("common line {n}\n") }).collect()
+    (0..lines)
+        .map(|n| if n % 7 == seed % 7 { format!("changed {seed} {n}\n") } else { format!("common line {n}\n") })
+        .collect()
 }
 
 /// Renames the way `git diff -M -l500` pairs them: equal similarity (the tie goes to the same file name, then to the order),
@@ -546,7 +548,9 @@ fn renames_and_ties_are_paired_as_git_pairs_them() {
     git_ok(&dir, &["add", "-A"]);
     git_dated_ok(&dir, T0, &["commit", "-q", "-m", "base"]);
     let base = git_ok(&dir, &["rev-parse", "HEAD"]).trim().to_string();
-    for gone in ["old/a.txt", "old/b.txt", "dir1/same.txt", "dir2/same.txt", "dir3/other.txt", "copy/one.txt", "copy/two.txt"] {
+    for gone in
+        ["old/a.txt", "old/b.txt", "dir1/same.txt", "dir2/same.txt", "dir3/other.txt", "copy/one.txt", "copy/two.txt"]
+    {
         std::fs::remove_file(dir.join(gone)).unwrap();
     }
     write(&dir, "new/x.txt", &body(40, 1).replace("common line 3\n", "common line three\n"));

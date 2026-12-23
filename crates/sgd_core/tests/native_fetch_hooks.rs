@@ -42,7 +42,7 @@ fn git_fetch(clone: &Path) -> (bool, String) {
 
 fn git_fetch_with(clone: &Path, extra: &[&str]) -> (bool, String) {
     let temp = std::env::temp_dir();
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .arg("-C")
         .arg(clone)
         .current_dir(clone)
@@ -411,7 +411,9 @@ fn follow_remote_head_warn_announces_what_git_announces() {
                     |clone| {
                         match before {
                             None => without_remote_head(clone),
-                            Some(target) => { run(clone, &["symbolic-ref", "refs/remotes/origin/HEAD", target]); }
+                            Some(target) => {
+                                run(clone, &["symbolic-ref", "refs/remotes/origin/HEAD", target]);
+                            }
                         }
                         run(clone, &["config", "remote.origin.followRemoteHEAD", "warn"]);
                     },

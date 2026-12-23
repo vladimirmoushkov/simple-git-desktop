@@ -76,13 +76,8 @@ fn small_repository(sb: &Sandbox) -> std::path::PathBuf {
         stream.push_str(&format!("M 100644 inline f{}.txt\ndata {}\n{text}\n", n % 50, text.len()));
     }
     use std::io::Write;
-    let mut child = Command::new(std::env::var("SGD_GIT_EXE").unwrap_or_else(|_| "git".into()))
-        .arg("-C")
-        .arg(&dir)
-        .args(["fast-import", "--quiet"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child =
+        common::command().arg("-C").arg(&dir).args(["fast-import", "--quiet"]).stdin(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(stream.as_bytes()).unwrap();
     assert!(child.wait().unwrap().success());
     git_ok(&dir, &["reset", "-q", "--hard", "main"]);

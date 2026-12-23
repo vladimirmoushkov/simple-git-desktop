@@ -47,11 +47,23 @@ pub(crate) fn head_text(git_dir: &Path) -> std::io::Result<String> {
 
 /// [`head_text`] as bytes, for the readers that go on when it is not UTF-8.
 pub(crate) fn head_bytes(git_dir: &Path) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::read(git_dir.join("HEAD"))?;
+    let path = git_dir.join("HEAD");
+    if let Some(name) = named_by_link(&path) {
+        return Ok([b"ref: ", name.as_slice(), b"\n"].concat());
+    }
+    let file = std::fs::read(path)?;
     if file.trim_ascii_end() == HEAD_BESIDE_TABLES || uses_tables(git_dir)? {
         return record(git_dir, "HEAD")?.ok_or_else(|| std::io::Error::other("the reference table has no HEAD"));
     }
     Ok(file)
+}
+
+/// The reference that HEAD names as a symbolic link (`core.preferSymlinkRefs`, old repositories). Git takes the link's
+/// text for the name and does not follow it: in a linked worktree it leads nowhere. Any other link is followed.
+fn named_by_link(head: &Path) -> Option<Vec<u8>> {
+    let target = crate::paths::name_bytes(std::fs::read_link(head).ok()?.as_os_str())?;
+    let valid = std::str::from_utf8(&target).map_or(true, git2::Reference::is_valid_name);
+    (target.starts_with(b"refs/") && valid).then_some(target)
 }
 
 /// Whether the worktree with this Git folder has its own references in a table: the folder is there, and the

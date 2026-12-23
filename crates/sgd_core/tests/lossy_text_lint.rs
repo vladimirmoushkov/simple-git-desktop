@@ -174,7 +174,7 @@ const LOSSY: &[Place] = &[
         "compared with ASCII words; any other value is refused, and shown",
     ),
     ("native_write/guards.rs", "unknown_branch_of", 1, SHOWN),
-    ("native_write/guards.rs", "used_branches", 1, SHOWN),
+    ("native_write/guards.rs", "used_branches", 2, SHOWN),
     ("native_write/hooks.rs", "configured_folder", 1, SHOWN),
     ("native_write/hooks.rs", "index_environment", 1, OPENED),
     ("native_write/hooks.rs", "spawn_and_wait", 1, SHOWN),

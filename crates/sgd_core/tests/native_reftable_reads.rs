@@ -164,12 +164,13 @@ fn no_branch_is_touched_while_the_head_of_a_worktree_cannot_be_read() {
     ];
     // a file no one can read (on every system), and one that says nothing
     type Damage = fn(&Path);
-    let damages: [(&str, Damage); 2] = [
+    let damages: [(&str, Damage); 3] = [
         ("unreadable", |head| {
             std::fs::remove_file(head).unwrap();
             std::fs::create_dir(head).unwrap();
         }),
         ("nonsense", |head| std::fs::write(head, "junk\n").unwrap()),
+        ("empty", |head| std::fs::write(head, "").unwrap()),
     ];
     for (what, damage) in damages {
         for (name, act) in acts {
@@ -207,6 +208,74 @@ fn no_branch_is_touched_while_the_head_of_a_worktree_cannot_be_read() {
             act(&git, &location, &fixture).unwrap_or_else(|error| panic!("{what}, {name}, after the prune: {error:#}"));
         }
     }
+}
+
+/// HEAD as a symbolic link (`core.preferSymlinkRefs`): Git reads the link's text as the name and does not follow it. In a
+/// linked worktree the link leads nowhere, in the main one only if the branch is packed.
+#[cfg(unix)]
+#[test]
+fn a_head_that_is_a_link_names_its_branch() {
+    use sgd_core::native_write::branches::{delete_branch, rename_branch};
+    let git = common::native([]);
+    let cancel = Cancel::new();
+    for (branch, packed) in [("main", false), ("main", true), ("side", false), ("side", true)] {
+        let what = format!("{branch}, packed: {packed}");
+        let make = |name: &str| {
+            let fixture = formats::make(Kind::FilesSha1, name);
+            let folder = fixture.repo.join(".git");
+            run(&fixture.repo, &["pack-refs", "--all"]);
+            if !packed {
+                let tip = run(&fixture.repo, &["rev-parse", branch]);
+                std::fs::write(folder.join("refs").join("heads").join(branch), tip).unwrap();
+            }
+            let head = if branch == "main" { folder } else { admin(&fixture, &fixture.side) }.join("HEAD");
+            std::fs::remove_file(&head).unwrap();
+            std::os::unix::fs::symlink(format!("refs/heads/{branch}"), &head).unwrap();
+            (fixture, head)
+        };
+        let ((ours, our_head), (theirs, their_head)) = (make("link_ours"), make("link_theirs"));
+        let state = |fixture: &Fixture, head: &Path| {
+            let head = match std::fs::read_link(head) {
+                Ok(target) => format!("link to {}", target.display()),
+                Err(_) => std::fs::read_to_string(head).unwrap(),
+            };
+            // (from a checkout that has an ordinary HEAD)
+            (head, run(&fixture.stopped, &["for-each-ref"]))
+        };
+        let at = location(&ours.stopped);
+        // libgit2 finds no repository in a main folder whose HEAD leads nowhere: the list is refused, not wrong
+        if branch == "main" && packed {
+            assert!(git.worktrees(&at).is_err(), "{what}");
+        } else {
+            assert_eq!(by_us(&git, &ours.stopped), by_git(&ours.stopped), "{what}");
+        }
+        let before = state(&ours, &our_head);
+        let error = delete_branch(&git, &at, branch, true, &cancel).expect_err("in use").to_string();
+        let output = common::command().current_dir(&theirs.stopped).args(["branch", "-D", branch]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "Git refuses it");
+        assert!(error.contains("used by worktree"), "{what}: {error}");
+        assert_eq!(state(&ours, &our_head), before, "{what}");
+        rename_branch(&git, &at, branch, "renamed", &cancel).unwrap();
+        run(&theirs.stopped, &["branch", "-m", branch, "renamed"]);
+        assert_eq!(state(&ours, &our_head), state(&theirs, &their_head), "{what}");
+    }
+}
+
+/// A folder of worktrees that cannot be listed is not "no worktrees".
+#[test]
+fn a_worktrees_folder_that_cannot_be_read_is_never_none() {
+    let fixture = formats::make(Kind::FilesSha1, "unread_worktrees");
+    let folder = fixture.repo.join(".git").join("worktrees");
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::write(&folder, "").unwrap();
+    let git = common::native([]);
+    let at = git.open(&fixture.repo).unwrap();
+    let refs = run(&fixture.repo, &["for-each-ref"]);
+    let error = sgd_core::native_write::branches::delete_branch(&git, &at, "side", true, &Cancel::new())
+        .expect_err("not known")
+        .to_string();
+    assert!(error.contains("the branches in use are not known"), "{error}");
+    assert_eq!(run(&fixture.repo, &["for-each-ref"]), refs);
 }
 
 /// A branch whose name is not UTF-8 counts as in use. (Not on Windows and macOS: no file there has such a name.)

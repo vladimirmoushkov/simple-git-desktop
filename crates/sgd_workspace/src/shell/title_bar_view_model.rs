@@ -24,7 +24,9 @@ use sgd_core::{BranchReference, RepositoryStamp, SubmoduleEntry, Worktree};
 use super::{SyncCardViewModel, SyncViewModel};
 use crate::commands::{CommandRegistry, repository_commands};
 use crate::dialogs::DialogService;
-use crate::header::{HeaderActions, HeaderCache, HeaderDeps, HeaderHooks, RowTarget, SyncState, WorktreeRules};
+use crate::header::{
+    HeaderActions, HeaderCache, HeaderDeps, HeaderHooks, RowTarget, SyncState, WorktreeRules, operation_line,
+};
 use crate::operations::OperationTracker;
 use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, Job, RepositoryItem, SelectorSource, SelectorViewModel, WorktreeItem};
@@ -865,7 +867,7 @@ impl TitleBarViewModel {
         };
         let branches = gesture(repository_commands::SHOW_BRANCHES);
         let branch_tooltip = match (&session.status.operation, &session.status.upstream) {
-            (Some(operation), _) => format!("{operation}. Continue in a terminal.\n{}", session.branch_name),
+            (Some(operation), _) => format!("{}.\n{}", operation_line(operation), session.branch_name),
             (None, Some(upstream)) => {
                 format!("Choose or manage a branch ({branches})\n{} → {upstream}", session.branch_name)
             }

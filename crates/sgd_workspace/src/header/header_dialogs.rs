@@ -103,7 +103,7 @@ impl CloneDialog {
         );
         let destination = form.add(
             FormField::from(PathField::new("Destination folder", PathPickMode::Folder).required())
-                .with_hint("Git creates the folder. It must not exist yet, or be empty."),
+                .with_hint("The folder is created. It must not exist yet, or be empty."),
         );
         let mut authentication = authentication;
         if let Some(choice) = authentication.as_mut() {
@@ -554,7 +554,7 @@ impl LockWorktreeDialog {
         let mut form = Form::new();
         let reason = form.add(
             FormField::from(TextField::new("Reason (optional)").placeholder("On a removable drive"))
-                .with_hint("Git will not prune, move or delete a locked worktree."),
+                .with_hint("A locked worktree is not pruned, moved or deleted."),
         );
         Self { state, form, reason }
     }
@@ -634,7 +634,7 @@ impl DeleteWorktreeDialog {
         state.destructive = true;
         state.width = 480.0;
         let message = format!(
-            "Git removes this folder and its files. {}",
+            "This folder and its files are removed. {}",
             match &tree.branch {
                 Some(name) => format!("Commits on {name} stay in the repository."),
                 None => "Its commits stay in the repository.".to_string(),
@@ -892,7 +892,7 @@ impl RewriteRemoteDialog {
         state.primary_text = "Rewrite remote branch".into();
         state.destructive = true;
         let mut form = Form::new();
-        let tail = "Git refuses the push if the remote branch moved after your last fetch.";
+        let tail = "The push is refused if the remote branch moved after your last fetch.";
         let replaces = |pronoun: &str| {
             if ahead > 0 { format!(" and the {} here replace {pronoun}", plural_commits(ahead)) } else { String::new() }
         };

@@ -455,6 +455,8 @@ impl Render for CommandMenu {
             .unwrap_or_default();
         // A menu with radio items keeps the room of the check on every row, so the labels line up.
         let gutter = open.rows.iter().any(|row| matches!(row, Row::Item { checked: Some(_), .. }));
+        // Likewise the icon's: a row without one starts its label where the others do.
+        let icons = open.rows.iter().any(|row| matches!(row, Row::Item { icon: Some(_), .. }));
         let rows = open.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(palette.line).into_any_element(),
             Row::Item { id, label, description, tooltip, gesture, icon, enabled, detail, checked, access, .. } => {
@@ -522,7 +524,7 @@ impl Render for CommandMenu {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .when(icon.is_some(), |d| {
+                            .when(icons, |d| {
                                 d.child(div().flex_none().size(px(15.)).children(
                                     icon.as_deref().and_then(menu_icon).map(|glyph| {
                                         glyph.draw(if enabled { palette.text_muted } else { palette.text_disabled })
@@ -622,6 +624,7 @@ fn menu_icon(key: &str) -> Option<MenuIcon> {
         "IconMinus" => MenuIcon::File("icons/minus.svg"),
         "IconUser" => MenuIcon::File("icons/user.svg"),
         "IconArchive" => MenuIcon::File("icons/archive.svg"),
+        "IconDelete" => MenuIcon::File("icons/trash-2.svg"),
         "IconFetch" => MenuIcon::Path(
             "M3 12 a9 9 0 0 1 9 -9 a9.75 9.75 0 0 1 6.74 2.74 L21 8 M21 3 v5 h-5 M21 12 a9 9 0 0 1 -9 9 a9.75 9.75 0 0 1 -6.74 -2.74 L3 16 M8 16 H3 v5",
         ),
@@ -693,5 +696,10 @@ mod tests {
         drop(menu);
         cx.update(|_| {}); // the release runs when an update ends
         assert!(!cx.update(|cx| popup_hides_tooltip(outside, cx)));
+    }
+
+    #[test]
+    fn the_icon_of_remove_is_one_the_menu_can_draw() {
+        assert!(menu_icon("IconDelete").is_some());
     }
 }

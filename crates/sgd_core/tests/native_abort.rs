@@ -642,21 +642,28 @@ fn what_is_not_done_is_refused_by_name_with_nothing_changed() {
         ("a held HEAD.lock", "HEAD.lock", |d| write(&git_dir(d), "HEAD.lock", "")),
     ];
     #[cfg(unix)]
-    cases.extend([
-        (
-            "a reference-transaction hook",
-            "reference-transaction",
-            (|d| {
-                let hook = git_dir(d).join("hooks").join("reference-transaction");
-                common::write_hook(hook, "#!/bin/sh\nexit 0\n").unwrap();
-            }) as Edit,
-        ),
-        ("a name that is no text", "UTF-8", |d| {
-            use std::os::unix::ffi::OsStrExt;
-            std::fs::write(d.join(std::ffi::OsStr::from_bytes(b"\xe9.txt")), "mine\n").unwrap();
-            git_ok(d, &["add", "-A"]);
-        }),
-    ]);
+    cases.push(("a reference-transaction hook", "reference-transaction", |d| {
+        let hook = git_dir(d).join("hooks").join("reference-transaction");
+        common::write_hook(hook, "#!/bin/sh\nexit 0\n").unwrap();
+    }));
+    // macOS disks refuse a name that is not UTF-8 (error 92), so that case cannot be made there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let probe = Sandbox::new("abort_name_probe");
+        match std::fs::write(probe.root.join(std::ffi::OsStr::from_bytes(b"\xe9.txt")), "") {
+            Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(92) => {
+                eprintln!("not run: \"a name that is no text\", this disk does not hold such a name");
+            }
+            made => {
+                made.unwrap();
+                cases.push(("a name that is no text", "UTF-8", |d| {
+                    std::fs::write(d.join(std::ffi::OsStr::from_bytes(b"\xe9.txt")), "mine\n").unwrap();
+                    git_ok(d, &["add", "-A"]);
+                }));
+            }
+        }
+    }
     for (what, named, after) in cases {
         let sb = Sandbox::new("abort_merge_by_name");
         let pair = stopped_merge(&sb, &[], |_| {});

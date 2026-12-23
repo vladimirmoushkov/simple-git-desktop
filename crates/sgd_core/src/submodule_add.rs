@@ -18,7 +18,7 @@ use crate::cancel::Cancel;
 use crate::config_value::shown_address;
 use crate::model::RepositoryLocation;
 use crate::native_ignore::IgnoreAnswer;
-use crate::native_write::config_text::{ConfigEdit, changed_in_sections, restore_sections, section_value};
+use crate::native_write::config_text::Written;
 use crate::native_write::index_txn::IndexTxn;
 use crate::process::git_error;
 use crate::progress::Progress;
@@ -26,84 +26,13 @@ use crate::submodule_clone::{Created, Place, checked_git_dir};
 use crate::submodule_config::{check_submodule_name, starts_with_dot_dot_slash, starts_with_dot_slash, unsupported};
 use anyhow::Result;
 use git2::Config;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const OP: &str = "add a submodule";
 const GITLINK: u32 = 0o160000;
 
 fn fatal(error: &git2::Error) -> anyhow::Error {
     git_error(format!("fatal: {}", error.message()), 128)
-}
-
-/// A configuration file this call changed: what one edit, under one lock, found and left.
-struct Written {
-    file: PathBuf,
-    /// None: there was no file.
-    before: Option<String>,
-    after: String,
-}
-
-impl Written {
-    /// Sets what `settings` answers; it is asked with the lock held.
-    fn write<'a>(file: &Path, settings: impl FnOnce(&str) -> Result<Vec<(&'a str, &'a str)>>) -> Result<Written> {
-        let held = ConfigEdit::begin_file(file, OP)?;
-        let before = held.exists().then(|| held.text().to_string());
-        let after = held.with(&settings(held.text())?)?;
-        held.commit(&after)?;
-        Ok(Written { file: file.to_path_buf(), before, after })
-    }
-
-    /// The file as it was, when it still is what this call left. Otherwise somebody else has written it: it stays, and is
-    /// named.
-    fn take_back_whole(&self) -> Option<String> {
-        let shown = self.file.file_name().unwrap_or_default().display().to_string();
-        let held = match ConfigEdit::begin_file(&self.file, OP) {
-            Ok(held) => held,
-            Err(error) => return Some(format!("{shown} still has the new submodule: {error:#}")),
-        };
-        if held.text() != self.after {
-            return held.exists().then(|| {
-                format!(
-                    "{shown} was changed by another program meanwhile and was left as it is, with the new submodule"
-                )
-            });
-        }
-        let done = match &self.before {
-            Some(before) => held.commit(before),
-            None => held.remove(),
-        };
-        done.err().map(|error| format!("{shown} could not be put back as it was: {error:#}"))
-    }
-
-    /// The file as it was, when it still is what this call left. Otherwise only the settings of `submodule.<name>` that
-    /// still have the values of this call go, or become again what they were; what is left is named.
-    fn take_back_settings(&self, name: &str) -> Vec<String> {
-        let of = ("submodule", name);
-        let mut left = Vec::new();
-        let mut ours = Vec::new();
-        for key in ["active", "url"] {
-            let value = section_value(&self.after, of, key);
-            if value != self.before.as_deref().and_then(|before| section_value(before, of, key)) {
-                ours.extend(value.map(|value| (key, value)));
-            }
-        }
-        let ours: Vec<(&str, &str)> = ours.iter().map(|(key, value)| (*key, value.as_str())).collect();
-        let edited = ConfigEdit::begin_file(&self.file, OP).and_then(|held| {
-            left.extend(changed_in_sections(held.text(), of, &ours).into_iter().map(|now| {
-                format!("{now} in the repository's configuration was set by another program meanwhile and stays")
-            }));
-            match restore_sections(held.text(), &self.before, &Some(self.after.clone()), of, &ours) {
-                Some(text) => held.commit(&text),
-                None => Ok(()),
-            }
-        });
-        if let Err(error) = edited {
-            for (key, _) in &ours {
-                left.push(format!("submodule.{name}.{key} is still in the repository's configuration: {error:#}"));
-            }
-        }
-        left
-    }
 }
 
 impl Git {
@@ -248,9 +177,9 @@ impl Git {
             let (path_key, url_key, branch_key) = (section("path"), section("url"), section("branch"));
             let mut declared = vec![(path_key.as_str(), relative), (url_key.as_str(), url)];
             declared.extend(branch.filter(|branch| !branch.is_empty()).map(|branch| (branch_key.as_str(), branch)));
-            modules_written = Some(Written::write(&modules_file, |_| Ok(declared))?);
+            modules_written = Some(Written::write(&modules_file, OP, |_| Ok(declared))?);
             let active_key = section("active");
-            settings_written = Some(Written::write(&own_config, |_| {
+            settings_written = Some(Written::write(&own_config, OP, |_| {
                 let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
                 let mut settings = vec![(url_key.as_str(), realrepo.as_str())];
                 if !Self::is_active(&config, name) {
@@ -275,10 +204,10 @@ impl Git {
                 // a test's chance to take `config.lock` before the undo
                 let _ = crate::native_write::failpoint("submodule-add:undo");
                 if let Some(written) = &settings_written {
-                    left.extend(written.take_back_settings(name));
+                    left.extend(written.take_back_settings(OP, ("submodule", name), &["active", "url"]));
                 }
                 if let Some(written) = &modules_written {
-                    left.extend(written.take_back_whole());
+                    left.extend(written.take_back_whole(OP, "the new submodule"));
                 }
                 let error = created.undo_after(error);
                 if left.is_empty() {

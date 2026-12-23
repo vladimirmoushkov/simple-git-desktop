@@ -158,6 +158,36 @@ fn a_setting_written_keeps_the_mode_of_the_file_and_a_link() {
     }
 }
 
+/// A setting that an included file has too is written into the file itself, as Git does it, wherever that file is.
+#[test]
+fn a_setting_that_an_included_file_has_too_is_written_as_git_writes_it() {
+    let built_in = native();
+    let sandbox = Sandbox::new("config_set_include");
+    let repository = sandbox.init("repository");
+    let location = built_in.open(&repository).unwrap();
+    let file = repository.join(".git/config");
+    let start = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(repository.join(".git/other"), "[one]\n\tkey = included\n").unwrap();
+    let absolute = repository.join(".git/other").to_str().unwrap().replace('\\', "/");
+    let mut shapes = Vec::new();
+    for path in ["other", &absolute] {
+        for header in ["[include]", "[Include]", "[includeIf \"gitdir:**\"]"] {
+            shapes.push(format!("{header}\n\tpath = {path}\n"));
+            shapes.push(format!("[one]\n\tkey = own\n{header}\n\tpath = {path}\n"));
+            shapes.push(format!("{header}\n\tpath = {path}\n[one]\n\tother = own\n"));
+        }
+    }
+    for shape in shapes {
+        std::fs::write(&file, format!("{start}{shape}")).unwrap();
+        run(&repository, &["config", "--file", file.to_str().unwrap(), "one.key", "new"]);
+        let expected = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{start}{shape}")).unwrap();
+        set_config(&built_in, Some(&location), ConfigScope::Local, "one.key", Some("new"))
+            .unwrap_or_else(|error| panic!("{shape}: {error:#}"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected, "{shape}");
+    }
+}
+
 /// Sections of a branch `topic` as people and tools leave them.
 const BRANCHES: &[&str] = &[
     "[branch \"topic\"]\n\tremote = origin\n\tmerge = refs/heads/topic\n",

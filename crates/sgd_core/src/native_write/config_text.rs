@@ -386,13 +386,21 @@ impl ConfigEdit {
         let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot copy the config: {e}"), 128);
         let folder = PrivateFolder::new().map_err(io)?;
         let copy = folder.0.join("config");
-        std::fs::write(&copy, encode(self.text())).map_err(io)?;
-        let mut config = git2::Config::open(&copy).map_err(|e| super::fatal(&e))?;
+        // (what libgit2 says about the file names the copy)
+        let fatal = |error: git2::Error| {
+            let (at, own) = (copy.display().to_string(), self.path.display().to_string());
+            let message = error.message().replace(&at, &own).replace(&at.replace('\\', "/"), &own);
+            crate::process::git_error(format!("fatal: {message}"), 128)
+        };
+        // Git writes the key into this file whatever a file it includes says; libgit2 refuses, so it does not see them
+        let hidden = hide_includes(self.text());
+        std::fs::write(&copy, encode(&hidden)).map_err(io)?;
+        let mut config = git2::Config::open(&copy).map_err(fatal)?;
         for (key, value) in settings {
-            config.set_str(key, value).map_err(|e| super::fatal(&e))?;
+            config.set_str(key, value).map_err(fatal)?;
         }
         drop(config);
-        std::fs::read(&copy).map(|bytes| decode(&bytes)).map_err(io)
+        std::fs::read(&copy).map(|bytes| decode(&bytes).replace(HIDDEN, "[")).map_err(io)
     }
 
     /// Whether the file is there.
@@ -424,6 +432,117 @@ impl ConfigEdit {
         self.done = true;
         Ok(())
     }
+}
+
+/// A configuration file that one edit, under one lock, changed: what it found and what it left. For an operation that can
+/// still fail later and then takes its settings back beside whatever other programs have written since.
+pub struct Written {
+    file: std::path::PathBuf,
+    /// None: there was no file.
+    before: Option<String>,
+    after: String,
+}
+
+impl Written {
+    /// Sets what `settings` answers (whole names, values); it is asked with the lock held.
+    pub fn write<'a>(
+        file: &Path,
+        operation: &str,
+        settings: impl FnOnce(&str) -> Result<Vec<(&'a str, &'a str)>>,
+    ) -> Result<Written> {
+        let held = ConfigEdit::begin_file(file, operation)?;
+        let before = held.exists().then(|| held.text().to_string());
+        let after = held.with(&settings(held.text())?)?;
+        held.commit(&after)?;
+        Ok(Written { file: file.to_path_buf(), before, after })
+    }
+
+    /// The remote and the branch that `branch.<name>` follows, set in `<common>/config`.
+    pub fn upstream(common: &Path, operation: &str, name: &str, remote: &str, merge: &str) -> Result<Written> {
+        let [remote_key, merge_key] = ["remote", "merge"].map(|key| format!("branch.{name}.{key}"));
+        Written::write(&common.join("config"), operation, |_| Ok(vec![(&remote_key, remote), (&merge_key, merge)]))
+    }
+
+    /// The file as it was, when it still is what this edit left. Otherwise somebody else has written it: it stays, with
+    /// `what` in it, and is named.
+    pub fn take_back_whole(&self, operation: &str, what: &str) -> Option<String> {
+        let shown = self.file.file_name().unwrap_or_default().display().to_string();
+        let held = match ConfigEdit::begin_file(&self.file, operation) {
+            Ok(held) => held,
+            Err(error) => return Some(format!("{shown} still has {what}: {error:#}")),
+        };
+        if held.text() != self.after {
+            return held.exists().then(|| {
+                format!("{shown} was changed by another program meanwhile and was left as it is, with {what}")
+            });
+        }
+        let done = match &self.before {
+            Some(before) => held.commit(before),
+            None => held.remove(),
+        };
+        done.err().map(|error| format!("{shown} could not be put back as it was: {error:#}"))
+    }
+
+    /// The file as it was, when it still is what this edit left. Otherwise only the settings `keys` of the section `of`
+    /// that this edit changed and that still have its values go, or become again what they were. What stays is named.
+    pub fn take_back_settings(&self, operation: &str, of: (&str, &str), keys: &[&str]) -> Vec<String> {
+        let mut ours = Vec::new();
+        for key in keys {
+            let value = section_value(&self.after, of, key);
+            if value != self.before.as_deref().and_then(|before| section_value(before, of, key)) {
+                ours.extend(value.map(|value| (*key, value)));
+            }
+        }
+        let ours: Vec<(&str, &str)> = ours.iter().map(|(key, value)| (*key, value.as_str())).collect();
+        let mut left = Vec::new();
+        let edited = ConfigEdit::begin_file(&self.file, operation).and_then(|held| {
+            left.extend(changed_in_sections(held.text(), of, &ours).into_iter().map(|now| {
+                format!("{now} in the repository's configuration was set by another program meanwhile and stays")
+            }));
+            match restore_sections(held.text(), &self.before, &Some(self.after.clone()), of, &ours) {
+                Some(text) => held.commit(&text),
+                None => Ok(()),
+            }
+        });
+        if let Err(error) = edited {
+            for (key, _) in &ours {
+                left.push(format!("{}.{}.{key} is still in the repository's configuration: {error:#}", of.0, of.1));
+            }
+        }
+        left
+    }
+}
+
+/// `error` with what an undo had to leave, when that is anything (a Git-worded error keeps its exit code).
+pub(crate) fn with_left(error: anyhow::Error, left: &[String]) -> anyhow::Error {
+    if left.is_empty() {
+        return error;
+    }
+    let note = format!("Left behind: {}.", left.join("; "));
+    match error.downcast_ref::<crate::GitError>() {
+        Some(git) => crate::process::git_error(format!("{}\n\n{note}", git.message), git.exit_code),
+        None => {
+            let note = format!("{error}\n\n{note}");
+            error.context(note)
+        }
+    }
+}
+
+/// What stands for the `[` of a hidden header: the start of a section name that nobody else uses.
+const HIDDEN: &str = "[simplegit-hidden-";
+
+/// `text` with every `[include]` and `[includeIf "..."]` header renamed (`HIDDEN`), so that a reader opens no other file.
+fn hide_includes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let name = line.trim_start().strip_prefix('[').unwrap_or("");
+        let name = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.')).next().unwrap_or("");
+        match name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeif") {
+            true => out.push_str(&line.replacen('[', HIDDEN, 1)),
+            false => out.push_str(line),
+        }
+    }
+    out
 }
 
 /// A new folder for temporary files that only this user can open; it goes with its content.
@@ -839,6 +958,18 @@ mod tests {
         let text = std::fs::read_to_string(&config).unwrap();
         assert_eq!(text.matches("[extra ").count(), 200);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_error_about_the_copy_names_the_file_itself() {
+        let folder = PrivateFolder::new().unwrap();
+        let path = folder.0.join("own-config");
+        let lock = folder.0.join("own-config.lock");
+        let held = ConfigEdit { path: path.clone(), lock, text: Some("[a]\n\tb = 1\n[bad\n".into()), done: false };
+        let error = format!("{:#}", held.with(&[("a.b", "2")]).unwrap_err());
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        let shown = error.replace(&folder.0.display().to_string(), "");
+        assert!(!shown.contains("simplegit-config-"), "{error}");
     }
 
     #[test]

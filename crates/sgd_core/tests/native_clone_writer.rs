@@ -480,6 +480,70 @@ fn names_that_differ_only_in_capitals_are_gits() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "a file was written through a link");
 }
 
+/// Without the switch, too, a tree with names that are one name under `core.ignorecase` is written by the engine's own
+/// writer: libgit2's index keeps one entry for them, and the others are then staged deletions.
+#[test]
+fn the_default_clone_keeps_every_name_that_differs_only_in_capitals() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_default");
+    set_clone_own_writer_for_tests(Some(false));
+    turn.global("[core]\n\tignorecase = true\n");
+    let cases: Vec<(&str, Vec<Entry>)> = vec![
+        ("two", vec![file("C.TXT", "five"), file("c.txt", "sixx-longer")]),
+        ("equal", vec![file("SAME.txt", "s"), file("same.txt", "s")]),
+        ("three", vec![file("T.TXT", "1"), file("T.txt", "22"), file("t.txt", "333")]),
+        ("folders", vec![file("E/x", "1"), file("e/y", "22")]),
+        ("deep", vec![file("k/L/m.txt", "1"), file("k/l/M.txt", "22"), file("k/l/m.txt", "333")]),
+        ("file-folder", vec![file("A", "one"), file("a/b.txt", "two")]),
+        ("folder-file", vec![file("B/x", "three"), file("b", "four-longer")]),
+        ("submodule-file", vec![submodule("S"), file("s", "1")]),
+        ("submodule-folder", vec![submodule("S"), file("s/x", "1")]),
+        ("letters", vec![file("\u{c9}.txt", "upper"), file("\u{e9}.txt", "in lower case")]),
+        ("converted", vec![file(".gitattributes", "*.txt eol=crlf\n"), file("W.txt", "a\n"), file("w.txt", "b\n")]),
+    ];
+    for (name, mut entries) in cases {
+        entries.extend(others(20));
+        let source = remote(&sandbox, name, &entries);
+        twin(&sandbox, name, &source);
+        // the branch HEAD names is another one
+        run(&source, &["branch", "-m", "main", "trunk"]);
+        run(&source, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        twin(&sandbox, &format!("{name}-trunk"), &source);
+    }
+    // any other tree, and the same tree where capitals count, is libgit2's as before
+    let plain = remote(&sandbox, "plain", &[file("a.txt", "a\n"), file("b/A.txt", "c\n")]);
+    let route = |source: &Path, name: &str| {
+        created_by_the_writer(|| {
+            clone(source, &sandbox.path(&[name])).unwrap();
+        })
+    };
+    assert_eq!(route(&plain, "route-plain"), Vec::<String>::new());
+    let two = sandbox.path(&["two.git"]);
+    assert_eq!(route(&two, "route-two").len(), 22);
+    if cfg!(not(any(windows, target_os = "macos"))) {
+        turn.global("");
+        assert_eq!(route(&two, "route-capitals"), Vec::<String>::new());
+    }
+}
+
+/// Such a tree with a name the writer cannot take either is refused by name: libgit2 would write it and lose a file.
+#[test]
+fn a_clone_that_nobody_can_write_whole_is_refused_by_name() {
+    let turn = Turn::take();
+    let sandbox = Sandbox::new("clone_writer_neither");
+    set_clone_own_writer_for_tests(Some(false));
+    turn.global("[core]\n\tignorecase = true\n");
+    let odd = Entry { mode: "100644", path: b"caf\xe9.txt".to_vec(), content: b"x\n".to_vec() };
+    let source = remote(&sandbox, "r", &[file("C.TXT", "1"), file("c.txt", "22"), odd]);
+    let to = sandbox.path(&["to"]);
+    let error = format!("{:#}", clone(&source, &to).unwrap_err());
+    for part in ["'C.TXT' and 'c.txt'", "caf\u{fffd}.txt", "no file was written"] {
+        assert!(error.contains(part), "{error}");
+    }
+    let files: Vec<String> = if to.exists() { disk(&to) } else { Vec::new() };
+    assert_eq!(files, Vec::<String>::new(), "{error}");
+}
+
 /// What a clone records for a name lost to capitals: its blob, the size of what was written first, and no other stat.
 /// Git's status of the file that stands there is right for such an entry, whatever that file holds.
 #[test]

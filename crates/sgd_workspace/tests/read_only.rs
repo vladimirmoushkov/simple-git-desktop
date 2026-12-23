@@ -638,6 +638,18 @@ fn files_are_staged_and_committed_in_a_sha256_repository(cx: &mut TestAppContext
         app.settle(cx);
         assert_eq!(status(&path), [], "{format}");
         assert_eq!(app.harness.message(cx), "");
+        // the commit just made: the button beside it and its command say that it can't be undone here
+        let (enabled, reason) = app.states(cx)[changes::UNDO_LAST_COMMIT].clone();
+        assert_eq!(enabled, format == "sha1", "{reason}");
+        let shown = app.harness.composer.read_with(cx, |composer, cx| {
+            assert!(composer.has_pending_commit());
+            composer.undo_tooltip(cx)
+        });
+        if enabled {
+            assert!(shown.starts_with("Undo “From the app”."), "{shown}");
+        } else {
+            assert_eq!((reason.as_str(), shown.as_str()), (NOT_YET_WITH_SHA256, NOT_YET_WITH_SHA256));
+        }
         run(&path, &["fsck", "--strict"]);
         assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "From the app");
         assert_eq!(run(&path, &["rev-parse", "HEAD"]).trim().len(), if format == "sha1" { 40 } else { 64 });

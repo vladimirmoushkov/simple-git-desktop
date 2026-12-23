@@ -166,6 +166,35 @@ fn conflicts_stop_the_merge_like_gits() {
     }
 }
 
+/// The list of conflicts in `MERGE_MSG` is written with the comment setting Git reads last.
+#[test]
+fn a_stopped_merge_uses_the_comment_setting_that_was_set_last() {
+    for (name, first, second) in [
+        ("string_then_char", ("core.commentString", ";"), ("core.commentChar", "%")),
+        ("char_then_string", ("core.commentChar", ";"), ("core.commentString", "%")),
+    ] {
+        let sb = Sandbox::new(&format!("t5dm_comment_{name}"));
+        let pair = history(
+            &sb,
+            |d| {
+                replace_line(d, "a.txt", "line 2", "side two");
+                commit_all(d, T0 + 100, "side work");
+            },
+            |d| {
+                replace_line(d, "a.txt", "line 2", "main two");
+                commit_all(d, T0 + 200, "main work");
+            },
+        );
+        pair.both(|d| {
+            git_ok(d, &["config", first.0, first.1]);
+            git_ok(d, &["config", second.0, second.1]);
+        });
+        let (o, n) = merge_both(&pair, "side", T0 + 300);
+        assert!(o.is_err(), "{name}: git must stop on the conflicts");
+        same_text(name, &pair, &o, &n);
+    }
+}
+
 #[test]
 fn modify_delete_and_add_add_conflicts_are_git_s() {
     for (name, side_deletes) in [("main_deletes", false), ("side_deletes", true)] {

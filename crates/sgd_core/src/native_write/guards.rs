@@ -4,6 +4,7 @@
 
 use super::checkout_guards::Change;
 use crate::Git;
+use crate::config_value;
 use crate::native::SMALL_WORKING_FILE_LIMIT;
 use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, ReadOrder, Setting, Sources};
 use crate::process::{Decline, git_error, unsupported_error};
@@ -56,22 +57,19 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
     if cleanup.as_deref() == Some("scissors") {
         return Some(("commit.cleanup".into(), "commit.cleanup is scissors, which is not available yet".into()));
     }
-    if cleanup.as_deref() == Some("strip") {
-        let setting = config
-            .get_string("core.commentstring")
-            .map(|v| ("core.commentString", v))
-            .or_else(|_| config.get_string("core.commentchar").map(|v| ("core.commentChar", v)));
-        if let Ok((key, value)) = setting
-            && comment_char_of(&value).is_none()
-        {
-            return Some((
-                key.into(),
-                format!(
-                    "{key} is {value:?}; with commit.cleanup=strip only a single ASCII character can be used for the \
-                     commit message"
-                ),
-            ));
-        }
+    if cleanup.as_deref() == Some("strip")
+        && let Ok(Some(setting)) = comment_setting(config)
+        && setting.text().ok().and_then(comment_char_of).is_none()
+    {
+        let value = setting.text().map_or_else(|_| "not UTF-8 text".to_string(), |value| format!("{value:?}"));
+        return Some((
+            setting.name.clone(),
+            format!(
+                "{} is {value}; with commit.cleanup=strip only a single ASCII character can be used for the commit \
+                 message",
+                setting.name
+            ),
+        ));
     }
     None
 }
@@ -84,11 +82,18 @@ pub(crate) fn comment_char_of(setting: &str) -> Option<u8> {
     }
 }
 
+/// `core.commentString` or `core.commentChar`: the two names are one setting, and the one Git reads last wins,
+/// whatever file it is in.
+pub(crate) fn comment_setting(config: &Config) -> config_value::Read<Option<config_value::Setting>> {
+    Ok(config_value::any_of(config, &["core.commentString", "core.commentChar"])?.pop())
+}
+
 /// The comment character of `config` (`#` unless set); `None` when the setting cannot be reproduced.
 pub(crate) fn comment_char(config: &Config) -> Option<u8> {
-    match config.get_string("core.commentstring").or_else(|_| config.get_string("core.commentchar")) {
-        Ok(value) => comment_char_of(&value),
-        Err(_) => Some(b'#'),
+    match comment_setting(config) {
+        Ok(Some(setting)) => setting.text().ok().and_then(comment_char_of),
+        Ok(None) => Some(b'#'),
+        Err(_) => None,
     }
 }
 

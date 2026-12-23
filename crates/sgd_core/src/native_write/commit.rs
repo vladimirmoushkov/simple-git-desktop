@@ -212,8 +212,7 @@ impl Git {
         // Git 2.45 takes a comment string of several characters. The two names are one setting: the last one wins.
         let mut comment = "#".to_string();
         let config = repo.config()?;
-        let both = ["core.commentString", "core.commentChar"];
-        if let Some(setting) = crate::config_value::any_of(&config, &both).unsupported("Commit")?.pop()
+        if let Some(setting) = guards::comment_setting(&config).unsupported("Commit")?
             && let Ok(value) = setting.text()
             && !value.is_empty()
         {

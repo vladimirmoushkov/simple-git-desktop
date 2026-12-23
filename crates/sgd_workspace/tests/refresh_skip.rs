@@ -26,6 +26,8 @@ struct FakeWatcher {
     /// The watches drain (their events are raised as they are made, so nothing is ever queued): the status reads only
     /// the journal's paths. Without, every status is a full read.
     drains: bool,
+    /// While set, no watch is in place yet: `watch` waits (the watches start on a thread of their own).
+    held: std::sync::atomic::AtomicBool,
 }
 
 struct Stop {
@@ -50,6 +52,10 @@ impl FileWatcher for FakeWatcher {
     fn watch(&self, folder: &Path, changed: ChangedCallback) -> anyhow::Result<WatchHandle> {
         if self.fails {
             anyhow::bail!("The folder cannot be watched.");
+        }
+        let waited = Instant::now();
+        while self.held.load(std::sync::atomic::Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
         }
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.watches.lock().unwrap().push((id, folder.to_path_buf(), Arc::new(changed)));
@@ -229,7 +235,12 @@ impl Fixture {
         let watcher = Arc::new(watcher);
         // the watches that drain are the built-in engine's speed-up: it reads the journal
         let harness = if watcher.drains {
-            Harness::open_native_with(cx, &repo, watcher.clone()).0
+            // The watches start once the checkout is open. Were they running during the open read, the journal would
+            // be complete from it on, and the first activation could read only what changed.
+            watcher.held.store(true, std::sync::atomic::Ordering::SeqCst);
+            let harness = Harness::open_native_with(cx, &repo, watcher.clone()).0;
+            watcher.held.store(false, std::sync::atomic::Ordering::SeqCst);
+            harness
         } else {
             Harness::open_with(cx, &repo, Some(watcher.clone()))
         };
@@ -348,7 +359,7 @@ fn f5_always_reads(cx: &mut TestAppContext) {
 #[gpui::test]
 fn an_edit_the_watcher_reports_is_all_that_is_read_again(cx: &mut TestAppContext) {
     let fixture = Fixture::draining(cx, "edit_alone");
-    assert_ne!(fixture.route(cx), Some("incremental"), "the first reads are full");
+    assert_eq!(fixture.route(cx), Some("native"), "the first reads are full");
     fixture.sandbox.write(&fixture.repo, "b.txt", "two edited\n");
     fixture.watcher.raise(Some(&fixture.worktree(cx).join("b.txt")));
     assert!(fixture.activate(cx));

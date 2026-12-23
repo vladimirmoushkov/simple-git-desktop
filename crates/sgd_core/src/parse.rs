@@ -189,13 +189,16 @@ fn object_or_none(id: &str) -> Option<String> {
     (matches!(id.len(), 40 | 64) && id.chars().any(|c| c != '0')).then(|| id.to_string())
 }
 
+/// What `RepositoryStatus::operation` says while a merge is in progress.
+pub const MERGE_IN_PROGRESS: &str = "Merge in progress";
+
 /// C#: `Operation`: a merge, rebase, cherry-pick or revert in progress.
 pub(crate) fn operation(git_directory: &Path) -> Option<String> {
     if git_directory.join("rebase-merge").is_dir() || git_directory.join("rebase-apply").is_dir() {
         return Some("Rebase or patch application in progress".into());
     }
     if git_directory.join("MERGE_HEAD").is_file() {
-        return Some("Merge in progress".into());
+        return Some(MERGE_IN_PROGRESS.into());
     }
     if has_pseudo(git_directory, Pseudo::CherryPickHead) {
         return Some("Cherry-pick in progress".into());

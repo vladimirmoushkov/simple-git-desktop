@@ -521,6 +521,12 @@ const SETTINGS: &[Place] = &[
     ),
     ("object_id.rs", "named_in", 1, ERROR),
     ("other_repository.rs", "format_of_source", 1, "only \"not found\" is not set; any other error gives no answer"),
+    (
+        "other_repository.rs",
+        "refuse_extensions_without_a_version",
+        2,
+        "the version is compared with 0 (libgit2 opens nothing with one that is no number); an extension is only asked to be there",
+    ),
     ("process.rs", "variable_in", 1, COMMAND),
     ("ref_store.rs", "tables_named_in", 1, ERROR),
     ("ref_store/head.rs", "take", 1, KEYWORD),

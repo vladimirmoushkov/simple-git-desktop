@@ -12,6 +12,7 @@
 - Everything the mouse reaches, Tab now reaches too, with a visible focus ring: a commit's changed files (then the arrows), the History search box and page buttons, the + and ... of the Unstaged and Staged lists, Refresh, the message box's Expand, Undo, the buttons of the stash and submodule lists and of a stash, the buttons above a comparison and in the Find bar, the cherry-pick band and the conflict tools, and the Copy and Remove buttons of dialogs. Closing a title-bar list returns the focus to the button that opened it.
 - Submodules can be removed with the built-in engine. Nothing is deleted before the removal is staged: if a step fails, the folder and every setting are as they were. The question now counts each changed file, those of submodules inside it too, says that ignored files are deleted as well, and the removal stops when there are more changes by then. A submodule that has its repository in its own folder, or another repository inside, is refused by name.
 - The built-in engine opens repositories with SHA-256 object names (`git init --object-format=sha256`) and shows their history, changes, branches and stashes. Files are staged, unstaged and committed there as Git does it; every other write is refused by name, and nothing is changed.
+- The built-in engine opens repositories that keep their references in a reftable (`git init --ref-format=reftable`, Git 2.45 and later) and shows their history, changes, branches, worktrees and stashes. It writes nothing there yet: every write is refused by name, and nothing is changed.
 
 ### Changed
 
@@ -40,6 +41,7 @@
 ### Fixed
 
 - With the built-in engine, a repository opens when its Git configuration (the repository's, the global one or an included file) has a setting written without a value, which Git reads as "yes". It showed "An internal error stopped this read" instead.
+- A repository that names an object format or a reference store but says it is of version 0 is refused when it is opened, as Git refuses it. It was opened, and could be written to.
 - On Windows, Git in a terminal could fail while the app was reading the same repository: the app did not let Git replace a file it was just reading, such as the list of branches. It lets it now, as Git does itself. This applied to ordinary repositories too.
 - A fetch, and the fetch inside a pull, with the built-in engine takes no part in references that already are what the server has, as Git does. It locked every one of them: thousands of references took longer than with Git, and a lock file somebody left beside an unchanged branch stopped the fetch.
 - A fetch with the built-in engine leaves a symbolic reference below `refs/remotes` as it is, as Git does. A server with a branch called `HEAD` turned `refs/remotes/origin/HEAD` into an ordinary reference.
@@ -188,7 +190,7 @@
 - A file or link that becomes a submodule in the commit you switch to, pull, merge or cherry-pick is replaced by the submodule's empty folder, as Git does. Before, the old file stayed. One you edited meanwhile stays and is named.
 - With the built-in engine and `core.checkstat=minimal` or `core.trustctime=false`, staging or committing one file could hide an edit of another that kept its size and time from later statuses.
 - Concluding a merge whose `MERGE_HEAD` has a line that is not a commit's id is refused with Git's words (`Corrupt MERGE_HEAD file`), and one that has a shortened id by name, before anything changes. Before, such a line was left out, and the merge could be committed without that parent.
-- Staging a folder that holds another repository with SHA-256 object names is refused with Git's words (`cannot add a submodule of a different hash algorithm`), and one that keeps its references as reftable is refused by name. Before, staging such a folder reported success, and a file inside it was staged as if the folder were an ordinary one. Submodule commands and a push into a local folder also name the format, and say so before anything is written.
+- Staging a folder that holds another repository with SHA-256 object names is refused with Git's words (`cannot add a submodule of a different hash algorithm`). One that keeps its references in a reftable is staged as Git stages it. Before, staging such a folder reported success, and a file inside it was staged as if the folder were an ordinary one. Submodule commands and a push into a local folder also name the format, and say so before anything is written.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

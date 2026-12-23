@@ -1,5 +1,5 @@
-//! What the engine reads in a repository that keeps its references in a reftable, against Git's answer. `Git::open` still
-//! refuses such a repository, so the locations are made by hand; every write is refused (`sha256_write_guard`).
+//! What the engine reads in a repository that keeps its references in a reftable, against Git's answer. (The reads that
+//! are the same for every format are in `native_sha256_reads`; every write is refused, `sha256_write_guard`.)
 
 mod common;
 #[path = "common/formats.rs"]
@@ -16,13 +16,7 @@ use std::path::{Path, PathBuf};
 const KINDS: [Kind; 3] = [Kind::FilesSha1, Kind::ReftableSha1, Kind::ReftableSha256];
 
 fn location(checkout: &Path) -> RepositoryLocation {
-    let ask = |what: &str| PathBuf::from(run(checkout, &["rev-parse", "--path-format=absolute", what]).trim());
-    RepositoryLocation {
-        common_directory: ask("--git-common-dir"),
-        git_directory: ask("--git-dir"),
-        worktree_path: Some(ask("--show-toplevel")),
-        is_bare: false,
-    }
+    common::native([]).open(checkout).unwrap()
 }
 
 fn admin(fixture: &Fixture, worktree: &Path) -> PathBuf {
@@ -589,4 +583,75 @@ fn a_stash_list_that_cannot_be_read_is_never_empty() {
         let error = git.stashes(&at).expect_err("damaged tables").to_string();
         assert!(error.contains("the stash list cannot be read"), "{error}");
     }
+}
+
+// --------------------------------------------------------------------------------------------- while Git writes
+
+/// Git merges tables after a write and deletes the old ones, also between our reading of the list and our opening of the
+/// tables it names. Then the list is read again: no read fails, and none misses a branch.
+#[test]
+fn reads_are_right_while_git_replaces_the_tables() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let fixture = formats::make(Kind::ReftableSha1, "while_writing");
+    let at = location(&fixture.repo);
+    let id = |name: &str| run(&fixture.repo, &["rev-parse", name]).trim().to_string();
+    let (main, ids) = (id("main"), [id("main~1"), id("main~2")]);
+    run(&fixture.repo, &["update-ref", "refs/heads/moving", &ids[0]]);
+    let names = |found: &sgd_core::RepositoryInventory| -> Vec<String> {
+        found.branches.iter().map(|branch| branch.name.clone()).collect()
+    };
+    let expected = names(&common::native([]).read_inventory(&at, None).unwrap());
+    let (stop, rounds) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let reader = |fresh: bool| {
+        let kept = common::native([]);
+        for round in 0..150 {
+            let new = common::native([]);
+            let git = if fresh { &new } else { &kept };
+            let opened = git.open(&fixture.repo).unwrap_or_else(|error| panic!("open, {round}: {error:#}"));
+            assert_eq!(opened, at);
+            let found = git.read_inventory(&at, None).unwrap_or_else(|e| panic!("branches, {round}: {e:#}"));
+            assert_eq!(names(&found), expected, "round {round}");
+            let status = git.status(&at).unwrap_or_else(|error| panic!("status, {round}: {error:#}"));
+            assert_eq!((status.head.as_deref(), status.branch.as_deref()), (Some(main.as_str()), Some("main")));
+            let page = git.history_page(&at, "moving", 0, 2).unwrap_or_else(|e| panic!("history, {round}: {e:#}"));
+            assert!(ids.contains(&page.items[0].id), "round {round}");
+            assert_eq!(git.stashes(&at).unwrap_or_else(|e| panic!("stashes, {round}: {e:#}")).len(), 2);
+            rounds.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let lists = std::thread::scope(|scope| {
+        // one Git, a transaction (and mostly a merging of tables) for each move
+        let writer = scope.spawn(|| {
+            let mut child = common::command()
+                .current_dir(&fixture.repo)
+                .args(["update-ref", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut turn = 0;
+            while !stop.load(Ordering::Relaxed) {
+                turn += 1;
+                writeln!(input, "start\nupdate refs/heads/moving {}\nprepare\ncommit", ids[turn % 2]).unwrap();
+                seen.insert(std::fs::read(at.git_directory.join("reftable").join("tables.list")).unwrap());
+            }
+            drop(input);
+            assert!(child.wait().unwrap().success());
+            seen.len()
+        });
+        let reader = &reader;
+        let readers = [true, false].map(|fresh| scope.spawn(move || reader(fresh)));
+        let results = readers.map(|reader| reader.join());
+        stop.store(true, Ordering::Relaxed);
+        let lists = writer.join().unwrap();
+        for result in results {
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+        lists
+    });
+    println!("{} rounds, at least {lists} lists of tables", rounds.load(Ordering::Relaxed));
+    assert!(lists > 50, "Git did not write beside the reads: {lists}");
 }

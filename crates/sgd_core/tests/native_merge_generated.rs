@@ -411,6 +411,10 @@ fn bases_history(rng: &mut Rng, specs: &mut Vec<Spec>, log: &mut Vec<String>, ti
     }
     let change = |rng: &mut Rng, tree: &mut Tree, log: &mut Vec<String>, shared: &Tree| {
         let keys: Vec<String> = tree.keys().cloned().collect();
+        if keys.is_empty() {
+            log.push("nothing left to change".to_string());
+            return;
+        }
         let (key, target) = (rng.pick(&keys).clone(), rng.pick(BASES_POOL).to_string());
         let node = tree.get(&key).cloned().unwrap();
         // about half of the lines of a file replaced
@@ -1180,14 +1184,25 @@ fn end_to_end(
     }
     let (g, n) = (snapshot(&git_copy), as_gits(snapshot(&native_copy)));
     // when `git merge` cannot bring back what it had put aside for itself, it has reset the checkout before: the person's
-    // staged change is gone there. The engine puts nothing aside: its refusal has changed nothing but the reflog, which has
+    // change, staged or not, is gone there. The engine puts nothing aside: its refusal has changed nothing but the reflog, which has
     // the line Git's has
-    let git_lost_changes = matches!(&git_result, Err(e) if e.to_string().contains("Index was not unstashed."));
+    let git_lost_changes = matches!(&git_result, Err(e) if stash_not_back(&e.to_string()));
     let split = |text: &str| text.split_once("-- reflogs\n").map(|(state, logs)| (state.to_string(), logs.to_string()));
     let only_logged = split(&n).zip(split(&before)).is_some_and(|(now, then)| now.0 == then.0)
         && split(&n).zip(split(&g)).is_some_and(|(ours, gits)| ours.1 == gits.1);
     if g != n && git_lost_changes && only_logged {
-        keys.push(format!("{kind}: Git lost the staged change it had put aside, the engine changed nothing"));
+        keys.push(format!("{kind}: Git lost the change it had put aside, the engine changed nothing"));
+    } else if g != n && {
+        // A file that a rule would store in another way (CRLF under `text`) reads as changed only when its content is looked
+        // at, which Git does when the index was written in the same second as the file. With the times of both indexes
+        // moved back every content is looked at, and the two have to say the same
+        for copy in [&git_copy, &native_copy] {
+            let index = std::fs::File::options().write(true).open(git_dir(copy).join("index")).unwrap();
+            index.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        }
+        snapshot(&git_copy) == as_gits(snapshot(&native_copy))
+    } {
+        keys.push(format!("{kind}: a file read as changed on one side only, by the second the index was written in"));
     } else if g != n {
         failures.push("refs, index or files");
         let diff: Vec<String> = g
@@ -1220,7 +1235,7 @@ fn end_to_end(
     let refused_for_changes = refused_for_changes || stash_left_one;
     // Git takes its AUTO_MERGE away again (its own `reset --hard`) when it cannot bring back what it had put aside for
     // itself, and says so; the engine puts nothing aside and leaves the file, which nothing reads
-    let git_took_it_away = matches!(&git_result, Err(e) if e.to_string().contains("Index was not unstashed."))
+    let git_took_it_away = matches!(&git_result, Err(e) if stash_not_back(&e.to_string()))
         && !git_dir(&git_copy).join("AUTO_MERGE").exists();
     if refused_for_changes && git_took_it_away && !native_has_none {
         keys.push(format!("{kind}: AUTO_MERGE left, where Git could not bring back its own stash"));
@@ -1270,11 +1285,21 @@ fn end_to_end(
     (keys, violations)
 }
 
-/// Git's text without two things it says that are not so, which the engine does not repeat:
+/// `git merge` says that it could not bring back the changes it had put aside for itself before its `reset --hard`.
+fn stash_not_back(text: &str) -> bool {
+    text.contains("Index was not unstashed.") || text.contains(EMPTY_STASH_PATCH)
+}
+
+const EMPTY_STASH_PATCH: &str = "\nerror: No valid patches in input (allow with \"--allow-empty\")\nerror: conflicts in index. Try without --index.";
+
+/// Git's text without three things that are not about the merge, which the engine does not repeat:
 /// - `directory in the way of <file> from <side>; moving it to <name> instead`, for a file only one side turned into a
 ///   folder, while no `<name>` is made (`ort` says it when it has opened the folders, also in a merge that is clean);
 /// - a second refusal for local changes with `Index was not unstashed.`, when `git merge` cannot bring back the changes it
-///   had put aside for itself (a file whose line endings always read as changed).
+///   had put aside for itself (a file whose line endings always read as changed);
+/// - what its own `git stash apply --index` says when the only staged difference it had put aside is the mode an early Git
+///   wrote (100664, which the index holds as 100644): an empty patch. It then brings nothing back: the person's unstaged
+///   change is gone from the checkout there, which `stash_not_back` is for.
 fn beside_the_point(text: &str, dir: &Path) -> String {
     let listed = git_ok(dir, &["ls-files"]);
     let moved_nowhere = |line: &str| {
@@ -1286,6 +1311,7 @@ fn beside_the_point(text: &str, dir: &Path) -> String {
             })
     };
     let text = text.split('\n').filter(|line| !moved_nowhere(line)).collect::<Vec<_>>().join("\n");
+    let text = text.replace(EMPTY_STASH_PATCH, "");
     const NOT_BACK: &str = "\nIndex was not unstashed.";
     const AGAIN: &str = "\nerror: Your local changes to the following files would be overwritten by merge:\n\t";
     if let Some(at) = text.find(NOT_BACK) {

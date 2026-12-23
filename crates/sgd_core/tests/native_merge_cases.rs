@@ -1018,7 +1018,7 @@ fn a_change_of_kind_with_the_same_id_is_no_content_of_one_side() {
 
 /// The whole merge (the computation, the guard, the checkout, the index and the commit) against `git merge`, in turns, with
 /// `core.ignorecase` off and on: 10,000 files, loose objects; 1,000 files changed on each side and no conflict, then 20 on
-/// each side and 0, 1, 10 and 50 conflicts. `SGD_SPEED_REPS`: the turns.
+/// each side and 0, 1, 10 and 50 conflicts. `SGD_SPEED_REPS`: the turns; `SGD_SPEED_PACK=1`: with the objects packed.
 #[test]
 #[ignore = "a measurement, not a check"]
 fn whole_merge_speed_against_git_merge() {
@@ -1054,6 +1054,10 @@ fn measure_whole_merge(ignorecase: &str, changed: usize, conflicts: usize, reps:
         git_dated_ok(&dir, T0 + 100, &["commit", "-q", "-m", branch]);
     }
     let (main, side) = (head_id(&dir), git_ok(&dir, &["rev-parse", "side"]).trim().to_string());
+    let packed = std::env::var("SGD_SPEED_PACK").is_ok();
+    if packed {
+        git_ok(&dir, &["gc", "-q", "--prune=now"]);
+    }
     let mut times = [Vec::new(), Vec::new()];
     for turn in 0..2 * reps {
         let engine = (turn + turn / 2) % 2 == 1;
@@ -1076,7 +1080,9 @@ fn measure_whole_merge(ignorecase: &str, changed: usize, conflicts: usize, reps:
         (v[v.len() / 2], v[v.len() / 4], v[0])
     });
     let ratio = engine.0 / git.0;
-    println!("SPEED|changed {changed}, conflicts {conflicts}, ignorecase {ignorecase}|git merge {git:.1?} ms");
+    println!(
+        "SPEED|changed {changed}, conflicts {conflicts}, ignorecase {ignorecase}, packed {packed}|git merge {git:.1?} ms"
+    );
     println!("SPEED|  engine {engine:.1?} ms (median, quarter, least of {reps})|{ratio:.2} times");
 }
 

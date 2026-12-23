@@ -42,6 +42,7 @@
 - A fetch with the built-in engine leaves a symbolic reference below `refs/remotes` as it is, as Git does. A server with a branch called `HEAD` turned `refs/remotes/origin/HEAD` into an ordinary reference.
 - A fetch with a `reference-transaction` hook stops, as Git does, when a branch moved after the hook was told about it. The other change was overwritten.
 - Fetching something new with the built-in engine from a repository with thousands of branches and tags took longer than with Git: most of the time went into preparing the first question to the server.
+- Publishing a branch with the built-in engine keeps a repository configuration that only you can read private, as Git does. Others in your group, or everybody, could read it afterwards.
 - One linked worktree whose folder has a name that is not UTF-8 text, or whose registration cannot be read, hid the lists of branches, worktrees and remotes. It is listed now, as locked with the reason, which also says when its folder is missing.
 - Deleting a worktree that holds files whose names are not UTF-8 text works as with Git. It stopped halfway, and could not be finished.
 - A repository in a folder whose name is not UTF-8 text is refused by name when it is opened. Opened through a link, it seemed to work, and then reads and hooks went to a folder that is not there.

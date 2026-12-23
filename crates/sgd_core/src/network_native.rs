@@ -19,8 +19,10 @@ use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::config_value::{self, Choose, Read, Setting, Unusable, Why};
 use crate::model::{RemoteRewrite, RepositoryLocation};
+use crate::native_write::config_text::ConfigEdit;
 use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, Strength};
+use crate::native_write::lock_held;
 use crate::network_conn::Link;
 use crate::network_current::Current;
 use crate::network_policy::{check_local_push_target, local_path};
@@ -1337,17 +1339,23 @@ impl Git {
         };
         let profile = authentication_for(profiles, Some(remote));
         engine.push(remote, &format!("{reference}:{reference}"), None, None, profile)?;
-        // --set-upstream
-        let mut local = engine
-            .repo
-            .config()
-            .and_then(|config| config.open_level(git2::ConfigLevel::Local))
-            .map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
-        let mut set = |key: String, value: &str| {
-            local.set_str(&key, value).map_err(|error| git_error(format!("error: {}", error.message()), 1))
-        };
-        set(format!("branch.{branch}.remote"), remote)?;
-        set(format!("branch.{branch}.merge"), &reference)?;
+        // --set-upstream: both settings or none, and the file keeps its mode, as Git's does
+        let settings = [
+            (format!("branch.{branch}.remote"), remote.to_string()),
+            (format!("branch.{branch}.merge"), reference.clone()),
+        ];
+        let settings: Vec<(&str, &str)> = settings.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        let saved = ConfigEdit::begin(engine.repo.commondir(), "push").and_then(|edit| {
+            let text = edit.with(&settings)?;
+            edit.commit(&text)
+        });
+        saved.map_err(|error| {
+            let why = match lock_held(&error) {
+                Some(held) => format!("{} exists. If no Git program is running, remove that file", held.lock),
+                None => format!("{error:#}"),
+            };
+            git_error(format!("error: {branch} was pushed, but its upstream was not saved: {why}."), 1)
+        })?;
         Ok(())
     }
 

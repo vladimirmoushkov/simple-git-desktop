@@ -616,7 +616,7 @@ fn skip_and_abort_refused_for_a_held_file_keep_the_half_done_resolution() {
         };
         drop(held);
         let error = n.expect_err("the held file must stop it");
-        assert!(error.to_string().contains("nothing was changed"), "{what}: {error}");
+        assert!(error.to_string().to_lowercase().contains("nothing was changed"), "{what}: {error}");
         assert_eq!(read(&pair.native, "a.txt"), "half of my own resolution\n", "{what}: the resolution is gone");
         assert_eq!(git_ok(&pair.native, &["ls-files", "-u"]).lines().count(), 3, "{what}: the stages are gone");
         assert_eq!(before, snapshot(&pair.native), "{what}: something changed although it said nothing was");
@@ -857,7 +857,7 @@ fn a_root_commit_among_several_is_declined_before_anything_is_picked() {
     let error = native_dated(T0 + 300)
         .cherry_pick(&pair.location(), &ids, &options(true), None, &Cancel::new())
         .expect_err("a root commit among several is not picked here");
-    assert!(error.to_string().contains("nothing was changed"), "{error}");
+    assert!(error.to_string().to_lowercase().contains("nothing was changed"), "{error}");
     assert_eq!(before, snapshot(&pair.native), "the branch must not have moved");
     assert_eq!(state, state_files(&pair.native), "no state file may be written");
     assert!(!git_dir(&pair.native).join("sequencer").exists());
@@ -885,8 +885,16 @@ fn a_later_pick_declined_by_name_after_a_commit_is_a_stop_with_the_rest_to_do() 
         .expect("the branch moved, so this is a stop, not an error");
     assert_eq!(result.stop, Some(sgd_core::CherryPickStop::Other), "{result:?}");
     assert!(!result.message.to_lowercase().contains("nothing was changed"), "{}", result.message);
-    assert!(result.message.contains("yet: this merge is not done here yet (kind change)"), "{}", result.message);
-    assert!(result.message.contains("in progress") && result.message.contains("kind"), "{}", result.message);
+    assert!(
+        result.message.contains("cherry-pick yet: ") && !result.message.contains("not done here"),
+        "{}",
+        result.message
+    );
+    assert!(
+        result.message.contains("in progress") && result.message.contains("different things"),
+        "{}",
+        result.message
+    );
     // the first pick is exactly what `git cherry-pick` makes of it, the rest is in the todo, Abort is possible
     git_dated_ok(&pair.git, T0 + 300, &["cherry-pick", "-x", "side~1"]);
     assert_eq!(head_id(&pair.git), head_id(&pair.native), "the first pick differs");

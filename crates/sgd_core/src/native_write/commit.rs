@@ -32,7 +32,7 @@ use crate::model::{Identity, RepositoryLocation};
 use crate::object_id::Format;
 use crate::process::git_error;
 pub(crate) use crate::ref_store::ref_error;
-use crate::ref_store::{self, Batch, Pseudo, has_pseudo, pseudo_bytes, remove_pseudo};
+use crate::ref_store::{self, Batch, Pseudo, pseudo_bytes, pseudo_is_set, remove_pseudo};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -392,7 +392,7 @@ pub fn commit(
     // `sequencer_post_commit_cleanup` does: the folder goes with the pick head. Git's test is on the bytes of the todo
     // list: no line feed, or only one that ends the file (a blank line after it, or a todo that cannot be read, keeps
     // the folder)
-    if has_pseudo(repo.path(), Pseudo::CherryPickHead) && repo.path().join("sequencer").is_dir() {
+    if pseudo_is_set(repo.path(), Pseudo::CherryPickHead).unwrap_or(false) && repo.path().join("sequencer").is_dir() {
         let finished = std::fs::read(repo.path().join("sequencer").join("todo"))
             .is_ok_and(|todo| todo.iter().position(|byte| *byte == b'\n').is_none_or(|eol| eol + 1 == todo.len()));
         if finished {

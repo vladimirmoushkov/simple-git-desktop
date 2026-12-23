@@ -2,7 +2,7 @@
 //! fixtures' http server (`git http-backend` on 127.0.0.1). A measurement, not a check: `#[ignore]`, run through the build
 //! slot with `SGD_MEASURE=1 SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` and `--ignored --nocapture`.
 //!
-//! `SGD_COST_REFS` (20,000; the second measurement: 200 and 20,000) references, half branches and half tags, packed on both sides; `SGD_COST_ROUNDS` (15) rounds, in
+//! `SGD_COST_REFS` (20,000; the second measurement: 200 and 20,000; the third: 200) references, half branches and half tags, packed on both sides; `SGD_COST_ROUNDS` (15) rounds, in
 //! which every variant runs once, in a rotated order. Git runs as it is and once more without the `git maintenance` it
 //! starts after a fetch. Each result is an `EVIDENCE|` line with the median and the quartiles in milliseconds; the load of
 //! the machine is written before and after.
@@ -11,7 +11,7 @@
 mod harness;
 
 use harness::{Scratch, engine_variables, init, oracle_command, run_git, serial};
-use sgd_core::{Cancel, Git};
+use sgd_core::{Cancel, Git, GitAuthentication, GitAuthenticationKind, untrusted_certificate};
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
@@ -273,5 +273,136 @@ fn a_fetch_of_changed_references_and_a_pull_with_nothing_new() {
                 ),
             ],
         );
+    }
+}
+
+/// A clone, a fetch of 0 and 1 changed branches and a push of one commit over HTTPS and SSH. The servers are the fixtures'
+/// own (Python's TLS and paramiko), the same for both; Git's SSH is OpenSSH with the test's key and hosts only.
+#[test]
+#[ignore = "a measurement"]
+fn a_clone_a_fetch_and_a_push_over_https_and_ssh() {
+    assert!(harness::enabled(), "set {} = 1", harness::GATE);
+    let _serial = serial();
+    let (references, rounds) = (number("SGD_COST_REFS", 200), number("SGD_COST_ROUNDS", 31));
+    let init = init();
+    let (certificate, key, _) = harness::certificate("costs-tls");
+    let https = harness::backend(
+        "costs-tls",
+        &["--tls-cert", certificate.to_str().unwrap(), "--tls-key", key.to_str().unwrap()],
+    );
+    let ssh = &init.servers.ssh_ed25519;
+    let host = init.servers.host_public_key(false);
+    let line = format!("[127.0.0.1]:{} {}\n", ssh.port, host.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+    let known = init.root.join("home").join(".ssh");
+    std::fs::create_dir_all(&known).unwrap();
+    let known = known.join("known_hosts");
+    std::fs::write(&known, line).unwrap();
+    let user_key = &init.servers.keys.ed25519;
+    let command = format!(
+        "\"{}\" -F none -o BatchMode=yes -o IdentityAgent=none -o IdentitiesOnly=yes -o UserKnownHostsFile=\"{}\" \
+         -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -i \"{}\"",
+        init.ssh.as_ref().expect("ssh").display(),
+        known.display(),
+        user_key.display()
+    );
+    let authority = certificate.with_file_name("ca.pem");
+    let by_key = GitAuthentication {
+        kind: GitAuthenticationKind::OpenSshKey,
+        client_path: None,
+        key_path: Some(user_key.to_string_lossy().into_owned()),
+    };
+    for (what, server, address) in [
+        ("HTTPS", &https, format!("https://localhost:{}/costs.git", https.port)),
+        ("SSH", &**ssh, format!("ssh://git@127.0.0.1:{}/costs.git", ssh.port)),
+    ] {
+        let scratch = Scratch::new(&format!("network_costs_{what}"));
+        let bare = server.bare("costs");
+        fill(&bare, references);
+        let theirs_does = |folder: &Path, arguments: &[&str]| {
+            let output = oracle_command(folder)
+                .args(arguments)
+                .env("GIT_SSH_COMMAND", &command)
+                .env("GIT_SSL_CAINFO", &authority)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        let engine = Git::native(engine_variables());
+        let profile = (what == "SSH").then_some(&by_key);
+        let profiles = profile.map(|own| std::collections::HashMap::from([("origin".to_string(), own.clone())]));
+        let (theirs, ours) = (scratch.path("theirs"), scratch.path("ours"));
+        if what == "HTTPS" {
+            let error = engine.clone_repository(&address, &ours, &Cancel::new(), None).unwrap_err();
+            let untrusted = untrusted_certificate(&error).unwrap_or_else(|| panic!("{error:#}"));
+            engine.trust_certificate(&untrusted.host, untrusted.port, &untrusted.der);
+        }
+        turns(
+            &format!("{what}: clone, {references} references"),
+            rounds,
+            &mut || {
+                for folder in [&theirs, &ours] {
+                    let _ = std::fs::remove_dir_all(folder);
+                }
+            },
+            &mut [
+                (
+                    "Git",
+                    Box::new(|| {
+                        timed(|| theirs_does(&scratch.dir, &["clone", "--quiet", &address, theirs.to_str().unwrap()]))
+                    }),
+                ),
+                (
+                    "the engine",
+                    Box::new(|| {
+                        timed(|| _ = engine.clone_repository(&address, &ours, &Cancel::new(), profile).unwrap())
+                    }),
+                ),
+            ],
+        );
+        let location = engine.open(&ours).unwrap();
+        for changed in [0, 1] {
+            turns(
+                &format!("{what}: fetch, {changed} of {references} references changed"),
+                rounds,
+                &mut || {
+                    if changed == 1 {
+                        let tip = "refs/heads/topic/000000";
+                        let next =
+                            run_git(&bare, &["commit-tree", "-p", tip, "-m", "next", &format!("{tip}^{{tree}}")]);
+                        run_git(&bare, &["update-ref", tip, next.trim()]);
+                    }
+                },
+                &mut [
+                    ("Git", Box::new(|| timed(|| theirs_does(&theirs, &["fetch", "--quiet", "--atomic", "origin"])))),
+                    (
+                        "the engine",
+                        Box::new(|| timed(|| engine.fetch(&location, &Cancel::new(), profiles.as_ref()).unwrap())),
+                    ),
+                ],
+            );
+            for folder in [&theirs, &ours] {
+                let have = run_git(folder, &["rev-parse", "origin/topic/000000"]);
+                assert_eq!(have, run_git(&bare, &["rev-parse", "topic/000000"]));
+            }
+        }
+        for (folder, name) in [(&theirs, "theirs"), (&ours, "ours")] {
+            run_git(folder, &["switch", "--quiet", "-c", name]);
+        }
+        let commit = |folder: &Path| _ = run_git(folder, &["commit", "--quiet", "--allow-empty", "-m", "one more"]);
+        turns(
+            &format!("{what}: push of one commit, {references} references"),
+            rounds,
+            &mut || [&theirs, &ours].into_iter().for_each(|folder| commit(folder)),
+            &mut [
+                ("Git", Box::new(|| timed(|| theirs_does(&theirs, &["push", "--quiet", "origin", "theirs"])))),
+                (
+                    "the engine",
+                    Box::new(|| timed(|| engine.push(&location, "ours", Some("origin"), profiles.as_ref()).unwrap())),
+                ),
+            ],
+        );
+        for (folder, name) in [(&theirs, "theirs"), (&ours, "ours")] {
+            assert_eq!(run_git(folder, &["rev-parse", name]), run_git(&bare, &["rev-parse", name]), "{name} arrived");
+        }
     }
 }

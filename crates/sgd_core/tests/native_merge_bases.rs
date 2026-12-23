@@ -283,6 +283,49 @@ fn renormalize_with_ident_or_a_filter_outside_the_commits_is_as_git_or_refused()
     }
 }
 
+/// Our side deleted, added or changed the attributes file: with `merge.renormalize` Git still writes the merged file by the
+/// rule of a file that our side deleted.
+#[test]
+fn renormalize_with_our_own_attributes_file_deleted_added_or_changed_is_as_git_or_refused() {
+    let mut wrong = Vec::new();
+    for autocrlf in [false, true] {
+        for rule in ["f eol=crlf\n", "f -text\n", "f text\n"] {
+            for name in [".gitattributes", "d/.gitattributes"] {
+                for change in ["deleted", "added", "changed"] {
+                    for pick in [false, true] {
+                        let sb = Sandbox::new("merge_renormalize_ours");
+                        let pair = pair_of(&sb, |repo| {
+                            let path = if name == ".gitattributes" { "f" } else { "d/f" };
+                            let side = |rule: Option<&str>, edits: &[(usize, &'static str)]| {
+                                let mut all: Files<'static> = vec![(path, ten(edits))];
+                                all.extend(rule.map(|rule| (name, rule.to_string())));
+                                all
+                            };
+                            let (old, new) = match change {
+                                "deleted" => (Some(rule), None),
+                                "added" => (None, Some(rule)),
+                                _ => (Some(rule), Some("f eol=lf\n")),
+                            };
+                            plain(repo, &side(old, &[]), &side(new, &[(1, "ours")]), &side(old, &[(8, "theirs")]))
+                        });
+                        pair.both(|d| {
+                            git_ok(d, &["config", "merge.renormalize", "true"]);
+                            if autocrlf {
+                                git_ok(d, &["config", "core.autocrlf", "true"]);
+                            }
+                        });
+                        let answer = act(&pair, pick);
+                        if answer != Ok(change == "deleted") {
+                            wrong.push(format!("{autocrlf}, {rule:?}, {name} {change}, pick {pick}: {answer:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 72:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// One side changed only the line ends of a file, or the text of an `$Id$`, and the other deleted it: nothing is left of
 /// the change once both are converted, so Git deletes the file.
 #[test]

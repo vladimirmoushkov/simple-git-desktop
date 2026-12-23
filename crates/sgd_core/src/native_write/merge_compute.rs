@@ -1675,13 +1675,21 @@ fn refuse_renormalized_changes(
         );
     }
     // Git writes the files of the result by the attributes it read during the merge (measured with 2.56.1: a moved file that
-    // both sides edited is enough), so it does not follow an attributes file that the merge brings
+    // both sides edited is enough), so it does not follow an attributes file that the merge brings. One that our side
+    // deleted still counts for it, from the base or the other side
     let brought =
         theirs.added.keys().chain(theirs.modified.keys()).chain(theirs.deleted.keys()).chain(&theirs.typechanged);
     if let Some(path) = brought.into_iter().find(|path| path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes")) {
         return refuse(
             "settings: merge.renormalize",
             format!("the setting merge.renormalize is on, and the other side changed {}", path_text(path)),
+        );
+    }
+    let mut dropped = mine.deleted.keys().chain(&mine.typechanged);
+    if let Some(path) = dropped.find(|path| path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes")) {
+        return refuse(
+            "settings: merge.renormalize",
+            format!("the setting merge.renormalize is on, and your branch no longer has {}", path_text(path)),
         );
     }
     let mut paths: BTreeSet<Vec<u8>> =

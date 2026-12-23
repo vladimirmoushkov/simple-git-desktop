@@ -18,6 +18,8 @@ sgd_core = { path = ".", features = ["command-git"] }
 anyhow.workspace = true
 git2.workspace = true
 log.workspace = true
+# Which names macOS takes for one (an accent in one piece or in two). Already part of the app: the address parser uses it.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 serde_json.workspace = true
 # known_hosts (hashed host names) and host key fingerprints of the SSH side of the network engine.
 base64 = "0.23"

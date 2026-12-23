@@ -314,6 +314,7 @@ pub fn commit(
     }
 
     // 4. the message file and its hooks
+    step("commit:message")?;
     let message_path = repo.path().join("COMMIT_EDITMSG");
     std::fs::write(&message_path, editmsg_text(&start_text, mode))
         .map_err(|e| git_error(format!("fatal: could not write COMMIT_EDITMSG: {e}"), 128))?;
@@ -336,6 +337,7 @@ pub fn commit(
     cancel.check()?;
 
     // 5. the commit object and the ref
+    step("commit:object")?;
     let tree = repo.find_tree(tree_id).map_err(|e| super::fatal(&e))?;
     let mut parents: Vec<git2::Commit> = Vec::new();
     parents.extend(head_commit);
@@ -367,19 +369,20 @@ pub fn commit(
     // On a branch, HEAD must still be what it was when the commit started: its lock is held for the update, so
     // nobody can point it elsewhere between the check and the write.
     let batch = Batch::new("commit", &committer_id, &reflog).set(&ref_name, new_id, old);
-    let updated = match (&head, old) {
+    let updated = step("commit:reference").and_then(|()| match (&head, old) {
         (HeadState::Branch { .. }, _) => HeadLock::take(&repo, "commit").and_then(|lock| {
             lock.verify(&head)?;
             lock.update(&repo, &batch)
         }),
         (HeadState::Detached(_), Some(_)) => ref_store::update(&repo, &batch),
         (HeadState::Detached(_), None) => Err(moved("HEAD")),
-    };
+    });
     if let Err(error) = updated {
         transaction.aborted(&mut hooks);
         return Err(error);
     }
     // From here the commit exists: nothing below fails the call.
+    let _ = step("commit:state");
     if let Some(run) = transaction.committed(&mut hooks) {
         reported.push(run);
     }
@@ -402,6 +405,7 @@ pub fn commit(
     remove_pseudo(repo.path(), Pseudo::AutoMerge);
     let _ = std::fs::remove_file(repo.path().join("SQUASH_MSG"));
     remove_pseudo(repo.path(), Pseudo::CherryPickHead);
+    let _ = step("commit:end");
     if let Ok(Some(run)) = hooks.run("post-commit", &[], None, &hook_environment, Strength::Reports, cancel) {
         reported.push(run);
     }
@@ -413,6 +417,11 @@ pub fn commit(
         },
         hooks: reported,
     })
+}
+
+/// A named step of the commit, where a test can make it fail or die (`set_failpoint`).
+fn step(name: &str) -> Result<()> {
+    super::failpoint(name).map_err(|e| git_error(format!("fatal: {e}"), 128))
 }
 
 /// `@<seconds> <+|-><hhmm>`, how Git exports a date to a hook.

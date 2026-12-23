@@ -334,6 +334,8 @@ impl Git {
         let mut stage_dir: Option<PathBuf> = None;
         let outcome = (|| -> Result<()> {
             if reuse {
+                // (its `core.worktree` can name this folder, and it only opens when that is there)
+                created.create_dirs(&folder).map_err(|error| io("could not create the submodule folder", error))?;
                 self.refuse_staged_changes(&gitdir)?;
             } else {
                 let parent = gitdir.parent().expect("a folder below modules").to_path_buf();
@@ -411,6 +413,19 @@ impl Git {
                         return Err(missing_commit(place.path, recorded));
                     }
                 }
+                if reuse {
+                    return self
+                        .check_out_files(&folder, created, |git, location, written| {
+                            crate::submodule_checkout::check_out_detached(
+                                git,
+                                location,
+                                recorded,
+                                Some(written),
+                                cancel,
+                            )
+                        })
+                        .map_err(|error| crate::submodule_native::unable_to_check_out(error, recorded, place.path));
+                }
                 repo.set_head_detached(recorded)
                     .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             } else if let Some(branch) = place.branch {
@@ -450,22 +465,41 @@ impl Git {
         created: &mut Created,
     ) -> Result<()> {
         let Some(commit) = repo.head().ok().and_then(|head| head.target()) else { return Ok(()) };
+        self.check_out_files(folder, created, |git, location, written| {
+            crate::submodule_checkout::write_new_files(git, location, commit, written, cancel)
+        })
+    }
+
+    /// Runs `check_out`, which writes files into the empty `folder`, and puts what it wrote into `created`; nothing is left
+    /// in there when a checkout that failed later is to stay.
+    fn check_out_files(
+        &self,
+        folder: &Path,
+        created: &mut Created,
+        check_out: impl FnOnce(&Git, &RepositoryLocation, &mut crate::submodule_checkout::Written) -> Result<Vec<String>>,
+    ) -> Result<()> {
         let location = self.open_submodule(folder)?;
         let mut written = crate::submodule_checkout::Written::default();
         // A panic is an error here: the folder and the repository of this submodule are taken back like those of any
         // failure. Left alone it would unwind past the take-back, and the next initialize would find a submodule that
         // looks populated (its HEAD is at the recorded commit) and write nothing.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::submodule_checkout::write_new_files(self, &location, commit, &mut written, cancel)
-        }))
-        .unwrap_or_else(|payload| {
-            let said = payload
-                .downcast_ref::<&str>()
-                .map(|text| text.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
-            Err(git_error(format!("fatal: the checkout of the new submodule stopped unexpectedly ({said})"), 128))
-        });
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_out(self, &location, &mut written)))
+                .unwrap_or_else(|payload| {
+                    let said = payload
+                        .downcast_ref::<&str>()
+                        .map(|text| text.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    Err(git_error(
+                        format!("fatal: the checkout of the new submodule stopped unexpectedly ({said})"),
+                        128,
+                    ))
+                });
+        if written.kept {
+            *created = Created { notices: std::mem::take(&mut created.notices), ..Created::default() };
+            return result.map(|notices| created.notices.extend(notices));
+        }
         // recorded before the result is looked at: a move that stopped halfway has written some of them
         let note_dirs = |path: &Path, created: &mut Created| {
             let mut at = path.parent();

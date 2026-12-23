@@ -460,9 +460,59 @@ fn what_cannot_be_picked_is_refused_in_gits_words() {
     match (&o, &n) {
         (Ok(a), Err(b)) => {
             assert!(a.stop.is_some() || a.completed());
-            assert!(b.to_string().contains("root commit"), "{b}");
+            assert!(b.to_string().contains("first commit of its history"), "{b}");
         }
         _ => same("island", &pair, &o, &n, true),
+    }
+}
+
+/// A pick that is declined says why in ordinary words, that nothing was changed (which is so), and what can be done.
+#[test]
+fn a_declined_pick_changes_nothing_and_says_what_to_do() {
+    let sb = Sandbox::new("t5dp_declined");
+    let pair = history(&sb, false);
+    let d = pair.native.as_path();
+    git_ok(d, &["switch", "-q", "--orphan", "island"]);
+    write(d, "z.txt", "z\n");
+    git_ok(d, &["add", "z.txt"]);
+    git_dated_ok(d, T0 + 250, &["commit", "-q", "-m", "island"]);
+    git_ok(d, &["switch", "-q", "main"]);
+    // an author with a byte that the character set of the commit does not have
+    let object = git_ok(d, &["cat-file", "commit", "side"]);
+    let mut bytes = object.into_bytes();
+    let name = bytes.windows(7).position(|part| part == b"author ").unwrap() + 7;
+    bytes.insert(name, 0x81);
+    let end = bytes.windows(2).position(|part| part == b"\n\n").unwrap() + 1;
+    bytes.splice(end..end, b"encoding windows-1252\n".iter().copied());
+    let file = sb.root.join("commit");
+    std::fs::write(&file, &bytes).unwrap();
+    let odd = git_ok(d, &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()]).trim().to_string();
+    git_ok(d, &["tag", "odd", &odd]);
+    git_ok(d, &["switch", "-q", "-c", "joined", "side"]);
+    git_dated_ok(d, T0 + 260, &["merge", "-q", "--no-ff", "-s", "ours", "-m", "joined", "main"]);
+    git_ok(d, &["switch", "-q", "main"]);
+
+    let uncommitted = CherryPickOptions { no_commit: true, ..options(false) };
+    let cases: [(&[&str], CherryPickOptions, &str); 5] = [
+        (&["odd"], options(false), "an author that cannot be read as windows-1252"),
+        (&["side~1", "island"], options(true), "is the first commit of its history"),
+        (&["side~1", "joined"], options(true), "is a merge commit"),
+        (&["side~1", "side"], uncommitted, "without committing"),
+        (&["island"], options(true), "is the first commit of its history"),
+    ];
+    for (names, options, why) in cases {
+        let ids: Vec<String> =
+            names.iter().map(|n| git_ok(d, &["rev-parse", &format!("{n}^{{commit}}")]).trim().into()).collect();
+        let (before, state) = (snapshot(d), state_files(d));
+        let error = native_dated(T0 + 300)
+            .cherry_pick(&location(d), &ids, &options, None, &Cancel::new())
+            .expect_err(&format!("{names:?} is declined"));
+        assert_eq!((before, state), (snapshot(d), state_files(d)), "{names:?}: {error}");
+        let said = error.to_string();
+        assert!(said.contains(why), "{names:?}: {said}");
+        assert!(said.contains(". Nothing was changed. "), "{names:?}: {said}");
+        assert_eq!(said.matches(" yet").count(), 1, "{names:?}: {said}");
+        assert!(!said.contains("not done here") && !said.contains(".."), "{names:?}: {said}");
     }
 }
 
@@ -1330,9 +1380,9 @@ fn an_abort_after_the_branch_moved_says_so() {
     assert_same("moved", &pair);
 }
 
-/// A state file of a stopped cherry-pick that is damaged stops Continue, Skip and Abort: nothing changes, and the refusal
-/// names the file. With the file put right, the same action does what Git does. (Git refuses most of these too; it goes
-/// on where the file does not matter to it, as Abort with a damaged list.)
+/// A state file of a stopped cherry-pick that is damaged stops each action that needs it: nothing changes, and the refusal
+/// names the file and the way out. With the file put right, the same action does what Git does. Abort needs no more than
+/// Git's: see the next test.
 #[test]
 fn a_damaged_state_file_stops_continue_skip_and_abort_by_name() {
     const FOLDER: &str = "a folder";
@@ -1373,8 +1423,8 @@ fn a_damaged_state_file_stops_continue_skip_and_abort_by_name() {
                 if kind == "one" && name.starts_with("sequencer") {
                     continue;
                 }
-                if what == "abort" && damage.contains("1234567") {
-                    continue; // an abort needs none of the commits in the list
+                if goes_on(kind, what, name, damage == FOLDER) {
+                    continue;
                 }
                 let case = format!("{kind} {what}, {name} is {damage:?}");
                 let file = folder.join(name);
@@ -1392,7 +1442,14 @@ fn a_damaged_state_file_stops_continue_skip_and_abort_by_name() {
                     break; // nothing left to try on
                 }
                 match &answer {
-                    Err(error) if error.to_string().contains(name) => {}
+                    Err(error) if error.to_string().contains(name) => {
+                        let said = error.to_string();
+                        let way_out = said.contains("or abort the cherry-pick.") && what != "abort"
+                            || said.contains("To end the cherry-pick and keep the branch");
+                        if !way_out {
+                            wrong.push(format!("{case}: no way out in {said}"));
+                        }
+                    }
                     other => wrong.push(format!("{case}: {}", describe(other, true))),
                 }
                 if damage == FOLDER {
@@ -1417,6 +1474,261 @@ fn a_damaged_state_file_stops_continue_skip_and_abort_by_name() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Where an action does not need a damaged file: Abort never needs the message, the list and the options, nor
+/// `CHERRY_PICK_HEAD` when `sequencer/head` tells where the picking began. Skip drops the first pick of the list, but Git
+/// cannot make the next one over a broken `CHERRY_PICK_HEAD`: it goes on over a folder, or when it was the last.
+fn goes_on(kind: &str, what: &str, name: &str, is_folder: bool) -> bool {
+    match what {
+        "abort" => name != "sequencer/head" && (kind != "one" || name != "CHERRY_PICK_HEAD"),
+        "skip" => name == "CHERRY_PICK_HEAD" && (kind == "the last" || kind == "several" && is_folder),
+        _ => false,
+    }
+}
+
+/// Puts `damage` (or a folder) in the place of a state file.
+fn damage_file(d: &Path, name: &str, damage: Option<&str>) {
+    let file = git_dir(d).join(name);
+    std::fs::remove_file(&file).unwrap();
+    match damage {
+        Some(text) => std::fs::write(&file, text).unwrap(),
+        None => std::fs::create_dir(&file).unwrap(),
+    }
+}
+
+/// Branch `other` has one commit that conflicts with `main` in `a.txt`, as `side~2` does.
+fn add_other(pair: &Pair) {
+    pair.both(|d| {
+        git_ok(d, &["switch", "-q", "-c", "other", "main~1"]);
+        replace_line(d, "a.txt", "line 2", "other two");
+        commit_all(d, T0 + 210, "edit a on other");
+        git_ok(d, &["switch", "-q", "main"]);
+    });
+}
+
+/// Abort is the way out of a broken state, so it goes on where Git's does; and so does Skip over a damaged
+/// `CHERRY_PICK_HEAD`. The same damage in both copies, the same result. Git leaves a damaged `CHERRY_PICK_HEAD` behind;
+/// here it goes, or the app would say for ever that a pick is in progress.
+#[test]
+fn an_abort_goes_on_over_damaged_files_that_git_does_not_need() {
+    let damages = [
+        ("CHERRY_PICK_HEAD", Some("zz\n")),
+        ("CHERRY_PICK_HEAD", Some("")),
+        ("CHERRY_PICK_HEAD", None),
+        ("MERGE_MSG", None),
+        ("sequencer/todo", Some("zz\n")),
+        ("sequencer/todo", Some("")),
+        ("sequencer/todo", None),
+        ("sequencer/todo", Some("pick 1234567 no such commit\n")),
+        ("sequencer/opts", Some("[[\n")),
+        ("sequencer/opts", None),
+    ];
+    let mut run = 0;
+    let kinds = [
+        ("one", vec!["side~2"]),
+        ("several", vec!["side~1", "side~2", "side"]),
+        ("the last", vec!["side~1", "side~2"]),
+    ];
+    for (kind, ids) in kinds {
+        for what in ["abort", "skip"] {
+            for (at, (name, damage)) in damages.into_iter().enumerate() {
+                if kind == "one" && name.starts_with("sequencer") || !goes_on(kind, what, name, damage.is_none()) {
+                    continue;
+                }
+                let case = format!("{kind} {what}, {name} is {damage:?}");
+                let sb = Sandbox::new(&format!("t5dp_goes_on_{kind}_{what}_{at}"));
+                let pair = history(&sb, true);
+                let (o, n) = pick_both(&pair, &ids, &options(true), T0 + 300);
+                same("start", &pair, &o, &n, false);
+                pair.both(|d| damage_file(d, name, damage));
+                let git = git_dated_try(&pair.git, T0 + 400, &["cherry-pick", &format!("--{what}")]);
+                assert!(git.ok(), "{case}: {}", git.text());
+                let engine = native_dated(T0 + 400);
+                let ours = match what {
+                    "abort" => engine.abort_cherry_pick(&pair.location(), None, &Cancel::new()),
+                    _ => engine.skip_cherry_pick(&pair.location(), None, &Cancel::new()).map(|answer| {
+                        assert!(answer.completed(), "{case}: {answer:?}");
+                    }),
+                };
+                ours.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                assert_eq!(history_text(&pair.git), history_text(&pair.native), "{case}: the commits differ");
+                assert_same(&case, &pair);
+                let left = git_dir(&pair.native).join("CHERRY_PICK_HEAD");
+                assert!(!left.exists(), "{case}: CHERRY_PICK_HEAD is left");
+                let of_git = git_dir(&pair.git).join("CHERRY_PICK_HEAD");
+                let _ = std::fs::remove_file(&of_git).or_else(|_| std::fs::remove_dir(&of_git));
+                assert_eq!(state_files(&pair.git), state_files(&pair.native), "{case}: the state files differ");
+                assert!(!git_dir(&pair.native).join("sequencer").exists(), "{case}: the sequence is left");
+                run += 1;
+            }
+        }
+    }
+    evidence("damaged state", format!("{run} aborts and skips went on as Git's"));
+    assert_eq!(run, 25);
+}
+
+/// Skip over a folder in the place of `CHERRY_PICK_HEAD` that stops on the next pick leaves what Git leaves.
+#[test]
+fn a_skip_over_a_damaged_pick_head_stops_on_the_next_conflict_as_ever() {
+    let sb = Sandbox::new("t5dp_skip_damaged");
+    let pair = history(&sb, true);
+    add_other(&pair);
+    let (o, n) = pick_both(&pair, &["side~2", "other", "side"], &options(true), T0 + 300);
+    same("start", &pair, &o, &n, true);
+    pair.both(|d| damage_file(d, "CHERRY_PICK_HEAD", None));
+    let git = git_dated_try(&pair.git, T0 + 400, &["cherry-pick", "--skip"]);
+    assert_eq!(git.code, 1, "{}", git.text());
+    let ours = native_dated(T0 + 400).skip_cherry_pick(&pair.location(), None, &Cancel::new()).unwrap();
+    assert!(!ours.completed(), "{ours:?}");
+    assert_same("skipped", &pair);
+    assert_eq!(state_files(&pair.git), state_files(&pair.native), "the state files differ");
+}
+
+/// The way out that a refused Abort names: with the two deleted no pick is in progress, and nothing else changed.
+#[test]
+fn a_pick_that_cannot_be_aborted_ends_by_hand_as_the_message_says() {
+    for (ids, name) in [(vec!["side~2"], "CHERRY_PICK_HEAD"), (vec!["side~2", "side"], "sequencer/head")] {
+        let sb = Sandbox::new(&format!("t5dp_by_hand_{}", ids.len()));
+        let pair = history(&sb, true);
+        let (o, n) = pick_both(&pair, &ids, &options(true), T0 + 300);
+        same("start", &pair, &o, &n, true);
+        resolve(&pair);
+        damage_file(&pair.native, name, Some("zz\n"));
+        let engine = native_dated(T0 + 400);
+        let error = engine.abort_cherry_pick(&pair.location(), None, &Cancel::new()).expect_err(name).to_string();
+        let folder = git_dir(&pair.native);
+        for part in ["CHERRY_PICK_HEAD", "sequencer"] {
+            let shown = folder.join(part).display().to_string().replace('\\', "/");
+            assert!(error.contains(&shown), "{error}");
+        }
+        std::fs::remove_file(folder.join("CHERRY_PICK_HEAD")).unwrap();
+        let _ = std::fs::remove_dir_all(folder.join("sequencer"));
+        assert_eq!(engine.status(&pair.location()).unwrap().operation, None);
+        assert!(engine.read_cherry_pick_state(&pair.location()).unwrap().is_none());
+        assert_eq!(read(&pair.native, "a.txt"), "resolved a\n");
+    }
+}
+
+/// Starts `git cherry-pick <args>` in both copies; it must stop on a conflict.
+fn started_by_git(pair: &Pair, args: &[&str]) {
+    pair.both(|d| {
+        let all: Vec<&str> = std::iter::once("cherry-pick").chain(args.iter().copied()).collect();
+        let git = git_dated_try(d, T0 + 300, &all);
+        assert!(!git.ok() && git_dir(d).join("CHERRY_PICK_HEAD").exists(), "{args:?}: {}", git.text());
+    });
+}
+
+/// A sequence that the command line started, with options that are done here or change nothing: Continue and Skip go on as
+/// Git does, to the next conflict and to the end, and the options stay for the step after.
+#[test]
+fn options_of_a_started_sequence_are_followed_where_they_can_be() {
+    for (at, args) in [&["-x"][..], &["--no-edit"], &["-x", "--strategy=ort", "--no-edit"], &[]].iter().enumerate() {
+        for what in ["continue", "skip"] {
+            let sb = Sandbox::new(&format!("t5dp_opts_{what}_{at}"));
+            let pair = history(&sb, true);
+            add_other(&pair);
+            started_by_git(&pair, &[args, &["side~2", "side~1", "other", "side"][..]].concat());
+            for time in [T0 + 400, T0 + 500] {
+                resolve(&pair);
+                pair.both(|d| {
+                    write(d, "a.txt", &format!("resolved at {time}\n"));
+                    git_ok(d, &["add", "a.txt"]);
+                });
+                let (o, n) = step_both(&pair, what, time);
+                assert!(o.is_ok(), "{args:?} {what}: {o:?}");
+                same(&format!("{args:?} {what}"), &pair, &o, &n, false);
+            }
+            assert!(!git_dir(&pair.native).join("sequencer").exists(), "{args:?} {what}: not at the end");
+        }
+    }
+}
+
+/// `-m 1` for several merge commits, the first of which conflicts.
+#[test]
+fn the_mainline_of_a_started_sequence_is_followed() {
+    for what in ["continue", "skip"] {
+        let sb = Sandbox::new(&format!("t5dp_opts_mainline_{what}"));
+        let pair = history(&sb, true);
+        pair.both(|d| {
+            git_ok(d, &["switch", "-q", "-c", "merged", "main~1"]);
+            git_dated_ok(d, T0 + 220, &["merge", "-q", "--no-ff", "-m", "merge one", "side~2"]);
+            git_dated_ok(d, T0 + 230, &["merge", "-q", "--no-ff", "-m", "merge two", "side"]);
+            git_ok(d, &["switch", "-q", "main"]);
+        });
+        started_by_git(&pair, &["-m", "1", "merged~1", "merged"]);
+        resolve(&pair);
+        let (o, n) = step_both(&pair, what, T0 + 400);
+        assert!(matches!(&o, Ok(r) if r.completed()), "{what}: {o:?}");
+        same(what, &pair, &o, &n, false);
+    }
+}
+
+/// Any other option stops Continue and Skip by its name before anything changes; Abort does not need them.
+#[test]
+fn an_option_that_is_not_done_here_stops_continue_and_skip_by_name() {
+    let cases = [
+        ("-s", "--signoff"),
+        ("--edit", "--edit"),
+        ("-Xours", "--strategy-option=ours"),
+        ("--strategy=resolve", "--strategy=resolve"),
+        ("--allow-empty", "--allow-empty"),
+        ("--allow-empty-message", "--allow-empty-message"),
+        ("--empty=drop", "--empty=drop"),
+        ("--empty=keep", "--keep-redundant-commits"),
+        ("--ff", "--ff"),
+        ("--cleanup=verbatim", "--cleanup=verbatim"),
+        ("--rerere-autoupdate", "--rerere-autoupdate"),
+        ("--no-rerere-autoupdate", "--no-rerere-autoupdate"),
+        // (written into the file: Git would ask for a key, and commits nothing with `-n`)
+        ("gpg-sign = ABCD", "--gpg-sign"),
+        ("no-commit = true", "--no-commit"),
+        ("colour = red", "sequencer/opts"),
+        ("signoff", "sequencer/opts"),
+        ("signoff = perhaps", "sequencer/opts"),
+    ];
+    for (at, (arg, named)) in cases.into_iter().enumerate() {
+        let sb = Sandbox::new(&format!("t5dp_opts_refused_{at}"));
+        let pair = history(&sb, true);
+        let ids = ["side~2", "side~1", "side"];
+        if arg.starts_with('-') {
+            started_by_git(&pair, &[&[arg][..], &ids[..]].concat());
+        } else {
+            started_by_git(&pair, &ids);
+            pair.both(|d| {
+                std::fs::write(git_dir(d).join("sequencer/opts"), format!("[options]\n\t{arg}\n")).unwrap();
+            });
+        }
+        resolve(&pair);
+        let before = snapshot(&pair.native);
+        let engine = native_dated(T0 + 400);
+        for what in ["continue", "skip"] {
+            let answer = match what {
+                "continue" => engine.continue_cherry_pick(&pair.location(), None, &Cancel::new()),
+                _ => engine.skip_cherry_pick(&pair.location(), None, &Cancel::new()),
+            };
+            let error = answer.expect_err(arg).to_string();
+            assert!(error.contains(named), "{arg} {what}: {error}");
+            assert_eq!(snapshot(&pair.native), before, "{arg} {what}: something changed");
+        }
+        let (o, n) = abort_both(&pair, T0 + 500);
+        assert!(o.is_ok(), "{arg}: {o:?}");
+        same(arg, &pair, &o.map(|()| ok_result()), &n.map(|()| ok_result()), false);
+    }
+}
+
+/// On the last pick an option for the picks after it changes nothing: the person can finish.
+#[test]
+fn an_option_for_the_rest_does_not_stop_the_last_pick() {
+    for what in ["continue", "skip"] {
+        let sb = Sandbox::new(&format!("t5dp_opts_last_{what}"));
+        let pair = history(&sb, true);
+        started_by_git(&pair, &["-s", "side~1", "side~2"]);
+        resolve(&pair);
+        let (o, n) = step_both(&pair, what, T0 + 400);
+        assert!(matches!(&o, Ok(r) if r.completed()), "{what}: {o:?}");
+        same(what, &pair, &o, &n, false);
+    }
+}
+
 /// A single pick made while a revert of several waits: Continue refuses as Git does, and commits nothing.
 #[test]
 fn a_continue_during_a_revert_of_several_is_refused_like_git() {
@@ -1436,4 +1748,94 @@ fn a_continue_during_a_revert_of_several_is_refused_like_git() {
     let (o, n) = step_both(&pair, "continue", T0 + 400);
     assert!(o.is_err(), "{o:?}");
     same("continue", &pair, &o, &n, false);
+}
+
+/// A lock that another program holds on the branch or on HEAD is met after the files are written. Git leaves the files, the
+/// index and what is in progress; so does the engine, and it does not say that nothing was changed.
+#[test]
+fn a_lock_met_after_the_files_are_written_is_not_called_nothing_changed() {
+    let mut wrong = Vec::new();
+    for lock in ["HEAD.lock", "refs/heads/main.lock"] {
+        for what in ["fast-forward", "merge", "pick", "picks", "abort", "aborts"] {
+            if what == "abort" && lock != "HEAD.lock" {
+                // the branch is where it goes back to: Git locks it all the same, the engine has no need to
+                continue;
+            }
+            let label = format!("{what}, {lock}");
+            let sb = Sandbox::new(&format!("t5dp_late_{what}_{}", lock.len()));
+            let pair = history(&sb, what.starts_with("abort"));
+            if what == "fast-forward" {
+                pair.both(|d| drop(git_ok(d, &["reset", "-q", "--hard", "main~1"])));
+            }
+            let picks: &[&str] = if what.ends_with('s') { &["side~1", "side~2", "side"] } else { &["side~2"] };
+            if what.starts_with("abort") {
+                let (o, n) = pick_both(&pair, picks, &options(false), T0 + 300);
+                same(&label, &pair, &o, &n, false);
+            }
+            let tip = head_id(&pair.native);
+            let before = (snapshot(&pair.native), state_files(&pair.native));
+            pair.both(|d| write(&git_dir(d), lock, ""));
+            let run = |git: Git, place| match what {
+                "fast-forward" | "merge" => {
+                    git.merge_branch(&place, "main", &tip, "side", None, &Cancel::new()).map(|()| String::new())
+                }
+                "abort" | "aborts" => git.abort_cherry_pick(&place, None, &Cancel::new()).map(|()| String::new()),
+                _ => {
+                    let ids: Vec<String> =
+                        picks.iter().map(|name| git_ok(&pair.git, &["rev-parse", name]).trim().to_string()).collect();
+                    git.cherry_pick(&place, &ids, &options(false), None, &Cancel::new()).map(|done| {
+                        assert!(!done.completed(), "{label}");
+                        done.message
+                    })
+                }
+            };
+            let git = run(oracle(T0 + 400), location(&pair.git));
+            let ours = run(native_dated(T0 + 400), pair.location());
+            pair.both(|d| std::fs::remove_file(git_dir(d).join(lock)).unwrap());
+            let after = (snapshot(&pair.native), state_files(&pair.native));
+            let said = match &ours {
+                Ok(said) => said.clone(),
+                Err(error) => error.to_string(),
+            };
+            if after != before && said.to_lowercase().contains("nothing was changed") {
+                wrong.push(format!("{label}: not so: {said}"));
+            }
+            if !said.contains(lock) {
+                wrong.push(format!("{label}: the lock is not named: {said}"));
+            }
+            // (an abort that could not move the branch still shows as in progress here, so that it can be asked again)
+            if !what.starts_with("abort") {
+                let theirs = (snapshot(&pair.git), state_files(&pair.git));
+                if theirs != after {
+                    wrong.push(format!("{label}: Git ({git:?}) left {theirs:?}\nthe engine ({ours:?}) {after:?}"));
+                    continue;
+                }
+            }
+            // and it can be finished
+            let git = native_dated(T0 + 500);
+            let place = pair.location();
+            let finished = match what {
+                "fast-forward" => git.merge_branch(&place, "main", &tip, "side", None, &Cancel::new()),
+                "merge" => native_commit(
+                    &git,
+                    &place,
+                    &CommitRequest { message: "joined".into(), ..Default::default() },
+                    &Cancel::new(),
+                )
+                .map(|_| {
+                    let parents = git_ok(&pair.native, &["log", "-1", "--format=%P"]);
+                    assert_eq!(parents.split_whitespace().count(), 2, "{label}: the merge lost a side");
+                }),
+                "abort" | "aborts" => git.abort_cherry_pick(&place, None, &Cancel::new()),
+                _ => git.continue_cherry_pick(&place, None, &Cancel::new()).map(|done| assert!(done.completed())),
+            };
+            if let Err(error) = finished {
+                wrong.push(format!("{label}: it cannot be finished: {error}"));
+            }
+            if !git_ok(&pair.native, &["status", "--porcelain"]).is_empty() {
+                wrong.push(format!("{label}: changes are left"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }

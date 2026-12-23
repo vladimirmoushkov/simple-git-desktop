@@ -1,6 +1,6 @@
 //! A repository of a format the engine does not work in (SHA-256 object names, references in a reftable) that is not the
 //! one that was opened: inside the working folder, as a submodule, as the target of a push, as a source. Every call that
-//! would write is refused by name before the first write; the repository it was called for and the other one keep every
+//! would write into it is refused by name before the first write; the repository it was called for and the other one keep every
 //! byte. Where Git refuses too, the words are Git's.
 //!
 //! libgit2 1.9 refuses to open both formats, libgit2 2.0 opens both, so what these tests prove depends on the libgit2 the
@@ -154,24 +154,136 @@ fn a_sha256_repository_in_the_working_folder_is_refused_as_git_refuses_it() {
     }
 }
 
+/// A repository with a reftable in the working folder: only its HEAD is read, so its pointer is staged as Git stages it,
+/// from a branch, detached, in a linked worktree and as a submodule that moved; without a commit it is Git's error.
 #[test]
-fn a_reftable_repository_in_the_working_folder_is_refused_by_name() {
+fn the_pointer_of_a_reftable_repository_is_staged_as_git_stages_it() {
     let git = engine();
-    let sandbox = Sandbox::new("embedded_reftable");
-    let ours = with_embedded(&sandbox, "ours", Format::Reftable);
-    let location = git.open(&ours).unwrap();
-    let before = snapshot(&ours);
-    for paths in [vec!["folder/inner"], vec!["folder"], vec!["new.txt", "folder/inner"]] {
-        let files: Vec<Change> = paths.iter().map(|path| untracked(path)).collect();
-        let error = git.stage(&location, &files).expect_err("not read yet, so not staged");
-        assert!(unsupported(&error).is_some_and(|u| u.requirement.contains("reftable")), "{paths:?}: {error}");
-        assert_unchanged(&format!("{paths:?}"), &before, &ours);
+    type State = (&'static str, fn(&Path));
+    let states: [State; 5] = [
+        ("on a branch", |_| {}),
+        ("detached", |inner| drop(run(inner, &["checkout", "--quiet", "--detach", "HEAD~1"]))),
+        ("a branch without a commit", |inner| drop(run(inner, &["symbolic-ref", "HEAD", "refs/heads/unborn"]))),
+        ("a second table", |inner| drop(run(inner, &["update-ref", "refs/heads/main", "HEAD~1"]))),
+        ("compacted", |inner| drop(run(inner, &["pack-refs", "--all"]))),
+    ];
+    for ids in ["sha1", "sha256"] {
+        for (what, change) in states {
+            let sandbox = Sandbox::new("embedded_reftable");
+            let make = |name: &str| {
+                let checkout = sandbox.path(&[name]);
+                std::fs::create_dir_all(&checkout).unwrap();
+                run(&checkout, &["init", "--quiet", "--initial-branch=main", &format!("--object-format={ids}")]);
+                run(&checkout, &["config", "core.autocrlf", "false"]);
+                sandbox.write(&checkout, "tracked.txt", "tracked\n");
+                sandbox.commit(&checkout, "base");
+                sandbox.write(&checkout, "new.txt", "new\n");
+                let inner = checkout.join("folder").join("inner");
+                std::fs::create_dir_all(&inner).unwrap();
+                run(
+                    &inner,
+                    &[
+                        "init",
+                        "--quiet",
+                        "--initial-branch=main",
+                        "--ref-format=reftable",
+                        &format!("--object-format={ids}"),
+                    ],
+                );
+                for text in ["one\n", "two\n"] {
+                    sandbox.write(&inner, "inside.txt", text);
+                    sandbox.commit(&inner, text.trim());
+                }
+                change(&inner);
+                checkout
+            };
+            let (theirs, ours) = (make("theirs"), make("ours"));
+            let location = git.open(&ours).unwrap();
+            for paths in [vec!["new.txt", "folder/inner"], vec!["folder"]] {
+                let (code, said) = git_add(&theirs, &paths);
+                let files: Vec<Change> = paths.iter().map(|path| untracked(path)).collect();
+                let result = git.stage(&location, &files);
+                assert_eq!(code == 0, result.is_ok(), "{ids}, {what}, {paths:?}: Git: {said}\nours: {result:?}");
+                if let Err(error) = result {
+                    let said = said.replace("\r\n", "\n");
+                    let error = error.downcast_ref::<GitError>().unwrap_or_else(|| panic!("{what}: {error}"));
+                    assert!(said.trim_end().ends_with(&error.message), "{what}\nGit: {said}\nours: {error}");
+                }
+                assert_eq!(code == 0, what != "a branch without a commit", "{said}");
+                // (the commits of the two have the same time only by chance: each pointer is the HEAD beside it)
+                for checkout in [&theirs, &ours] {
+                    let inner = checkout.join("folder").join("inner");
+                    let staged = run(checkout, &["ls-files", "-s", "folder"]);
+                    let expected = match code {
+                        0 => format!("160000 {} 0\tfolder/inner\n", run(&inner, &["rev-parse", "HEAD"]).trim()),
+                        _ => String::new(),
+                    };
+                    assert_eq!(staged, expected, "{ids}, {what}");
+                }
+            }
+            if what == "on a branch" {
+                // it is tracked now: a pointer that moved
+                let inner = ours.join("folder").join("inner");
+                sandbox.write(&inner, "inside.txt", "three\n");
+                sandbox.commit(&inner, "three");
+                let moved = git.status(&location).unwrap().changes;
+                assert!(moved.iter().any(|one| one.path == "folder/inner" && one.commit_moved), "{moved:?}");
+                git.stage(&location, &moved).unwrap();
+                let head = run(&inner, &["rev-parse", "HEAD"]);
+                assert_eq!(
+                    run(&ours, &["ls-files", "-s", "folder"]),
+                    format!("160000 {} 0\tfolder/inner\n", head.trim())
+                );
+            }
+        }
     }
-    // Git stages the pointer: a known difference, until the engine reads reftables
-    let (code, said) = git_add(&ours, &["folder/inner"]);
-    assert_eq!(code, 0, "{said}");
-    let head = run(&ours.join("folder").join("inner"), &["rev-parse", "HEAD"]);
-    assert_eq!(run(&ours, &["ls-files", "-s", "folder"]), format!("160000 {} 0\tfolder/inner\n", head.trim()));
+}
+
+/// The other object format is Git's refusal also with a reftable, and a table that cannot be read is said by name.
+#[test]
+fn a_pointer_that_cannot_be_known_is_refused_and_nothing_is_changed() {
+    let git = engine();
+    for (what, options) in [
+        ("SHA-256", &["--ref-format=reftable", "--object-format=sha256"][..]),
+        ("damaged", &["--ref-format=reftable"]),
+        ("an empty list", &["--ref-format=reftable"]),
+    ] {
+        let sandbox = Sandbox::new("embedded_unknown");
+        let checkout = sandbox.init("checkout");
+        sandbox.write(&checkout, "tracked.txt", "tracked\n");
+        sandbox.commit(&checkout, "base");
+        sandbox.write(&checkout, "new.txt", "new\n");
+        let inner = checkout.join("folder").join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        run(&inner, &[&["init", "--quiet", "--initial-branch=main"], options].concat());
+        sandbox.write(&inner, "inside.txt", "one\n");
+        sandbox.commit(&inner, "one");
+        for entry in std::fs::read_dir(inner.join(".git").join("reftable")).unwrap() {
+            let path = entry.unwrap().path();
+            let is_list = path.ends_with("tables.list");
+            if what == "damaged" && !is_list {
+                std::fs::write(&path, "no table\n").unwrap();
+            } else if what == "an empty list" && is_list {
+                std::fs::write(&path, "").unwrap();
+            }
+        }
+        let location = git.open(&checkout).unwrap();
+        let before = snapshot(&checkout);
+        for paths in [vec!["folder/inner"], vec!["new.txt", "folder/inner"]] {
+            let files: Vec<Change> = paths.iter().map(|path| untracked(path)).collect();
+            let error = git.stage(&location, &files).expect_err("not known, so not staged");
+            if what == "SHA-256" {
+                assert!(error.to_string().contains("different hash algorithm"), "{error}");
+            } else {
+                let named =
+                    |u: &sgd_core::Unsupported| u.requirement.contains("HEAD of the repository in folder/inner");
+                assert!(unsupported(&error).is_some_and(named), "{what}: {error}");
+            }
+            assert_unchanged(&format!("{what}, {paths:?}"), &before, &checkout);
+        }
+        let (code, said) = git_add(&checkout, &["folder/inner"]);
+        assert_eq!(code, 128, "{what}: {said}");
+    }
 }
 
 /// Git stages nothing for a path inside another repository, whatever its format.
@@ -302,7 +414,7 @@ fn a_push_into_a_folder_of_another_format_is_refused_by_name() {
 }
 
 /// A SHA-256 repository as a source: nothing of it reaches a SHA-1 repository. (libgit2 itself refuses; the words are not
-/// checked, and a reftable source is left out: it could be read rightly one day without a change here.)
+/// checked. A reftable source is read: `what_is_taken_from_a_reftable_folder_is_gits`.)
 #[test]
 fn nothing_is_taken_from_a_sha256_folder() {
     let git = engine();
@@ -323,4 +435,67 @@ fn nothing_is_taken_from_a_sha256_folder() {
     let cloned = git.clone_repository(&source.to_string_lossy(), &clone, &Cancel::new(), None);
     assert!(cloned.is_err(), "a clone of a SHA-256 repository");
     assert!(!clone.exists(), "the folder of the failed clone is still there");
+}
+
+/// A repository with a reftable as a source: a clone and a fetch take from it what Git's take, for a branch, a detached
+/// HEAD, a HEAD without a commit and tags, and leave it as it was. A table that cannot be read is an error.
+#[test]
+fn what_is_taken_from_a_reftable_folder_is_gits() {
+    let git = engine();
+    type State = (&'static str, fn(&Path));
+    let states: [State; 3] = [
+        ("on a branch", |_| {}),
+        ("detached", |source| drop(run(source, &["checkout", "--quiet", "--detach", "HEAD~1"]))),
+        ("another branch", |source| drop(run(source, &["switch", "--quiet", "topic"]))),
+    ];
+    for (what, change) in states {
+        let sandbox = Sandbox::new("source_reftable");
+        let source = sandbox.path(&["source"]);
+        other(&sandbox, &source, Format::Reftable);
+        run(&source, &["branch", "topic"]);
+        sandbox.write(&source, "inside.txt", "two\n");
+        sandbox.commit(&source, "two");
+        run(&source, &["tag", "light"]);
+        run(&source, &["tag", "-a", "-m", "annotated", "v1"]);
+        change(&source);
+        let before = snapshot(&source);
+        let address = source.to_string_lossy().into_owned();
+        let (theirs, ours) = (sandbox.path(&["theirs"]), sandbox.path(&["ours"]));
+        run(&sandbox.root, &["clone", "--quiet", &address, &theirs.to_string_lossy()]);
+        git.clone_repository(&address, &ours, &Cancel::new(), None).unwrap();
+        let state = |checkout: &Path| {
+            [
+                run(checkout, &["for-each-ref", "--format=%(refname) %(objectname) %(symref)"]),
+                run(checkout, &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]),
+                run(checkout, &["status", "--porcelain=v2", "--branch"]),
+                run(checkout, &["rev-parse", "--show-ref-format"]),
+            ]
+        };
+        assert_eq!(state(&ours), state(&theirs), "{what}: the clone");
+        assert_unchanged(&format!("{what}: the source of a clone"), &before, &source);
+
+        sandbox.write(&source, "inside.txt", "three\n");
+        run(&source, &["checkout", "--quiet", "-B", "newer"]);
+        sandbox.commit(&source, "three");
+        run(&source, &["branch", "--force", "topic", "newer"]);
+        run(&source, &["tag", "later"]);
+        let before = snapshot(&source);
+        run(&theirs, &["fetch", "--quiet"]);
+        git.fetch(&git.open(&ours).unwrap(), &Cancel::new(), None).unwrap();
+        assert_eq!(state(&ours), state(&theirs), "{what}: the fetch");
+        assert_unchanged(&format!("{what}: the source of a fetch"), &before, &source);
+
+        for entry in std::fs::read_dir(source.join(".git").join("reftable")).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.ends_with("tables.list") {
+                std::fs::write(&path, "no table\n").unwrap();
+            }
+        }
+        let kept = state(&ours);
+        assert!(git.fetch(&git.open(&ours).unwrap(), &Cancel::new(), None).is_err(), "{what}: a damaged source");
+        assert_eq!(state(&ours), kept, "{what}: a damaged source");
+        let copy = sandbox.path(&["copy"]);
+        assert!(git.clone_repository(&address, &copy, &Cancel::new(), None).is_err(), "{what}: a damaged source");
+        assert!(!copy.exists());
+    }
 }

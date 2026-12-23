@@ -206,22 +206,108 @@ fn a_repository_with_sha256_object_names_opens() {
     assert!(native().open(&repo).is_err());
 }
 
-/// libgit2 1.9 refused the `refStorage` extension; libgit2 2.0 reads reftables, but the engine's writers keep references
-/// as files, so a reftable repository stays unsupported until the formats work reads and writes it.
+/// A repository with a reftable is opened as Git opens it; a store nobody knows, one in another place, and a version that
+/// has no extensions are refused, as Git refuses them.
 #[test]
-fn a_reftable_repository_is_unsupported_not_guessed() {
+fn a_reftable_repository_is_opened_and_another_store_is_not_guessed() {
     let sandbox = Sandbox::new("open_reftable");
     let repo = sandbox.path(&["repo"]);
     std::fs::create_dir_all(&repo).unwrap();
-    let made = common::command()
-        .current_dir(&repo)
-        .args(["init", "--quiet", "--ref-format=reftable"])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    assert!(made, "this Git cannot make a reftable repository (git init --ref-format=reftable needs Git 2.45+)");
-    let error = native().open(&repo).unwrap_err();
-    assert!(unsupported(&error).is_some(), "{error:#}");
+    run(&repo, &["init", "--quiet", "--ref-format=reftable"]); // (needs Git 2.45)
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    let location = native().open(&repo).unwrap();
+    assert_eq!(location, crate::common::git().open(&repo).unwrap());
+    let config = repo.join(".git").join("config");
+    let good = std::fs::read_to_string(&config).unwrap();
+    let elsewhere =
+        format!("refstorage = reftable://{}", sandbox.path(&["store"]).to_string_lossy().replace('\\', "/"));
+    for (from, to) in [
+        ("refstorage = reftable", "refstorage = nothing-known"),
+        ("refstorage = reftable", elsewhere.as_str()),
+        ("repositoryformatversion = 1", "repositoryformatversion = 0"),
+    ] {
+        let changed = good.to_lowercase().replace(from, to);
+        assert_ne!(changed, good.to_lowercase(), "{good}");
+        std::fs::write(&config, changed).unwrap();
+        let theirs = common::command().current_dir(&repo).args(["rev-parse", "HEAD^{commit}"]).output().unwrap();
+        assert!(!theirs.status.success(), "{to}: Git reads it");
+        let error = native().open(&repo).expect_err(to);
+        println!("{to}: {error:#}");
+    }
+    // the same for the object format, which is written too
+    let repo = sandbox.path(&["sha256"]);
+    std::fs::create_dir_all(&repo).unwrap();
+    run(&repo, &["init", "--quiet", "--object-format=sha256"]);
+    native().open(&repo).unwrap();
+    run(&repo, &["config", "core.repositoryformatversion", "0"]);
+    let error = native().open(&repo).expect_err("version 0").to_string();
+    assert!(error.contains("v1-only extension found: objectformat"), "{error}");
+}
+
+/// `core.repositoryformatversion` decides whether an extension counts: without a version Git ignores it, and goes on with
+/// SHA-1 names and files; 0, no value and a version that is not known stop it. A write reads the configuration again, so it
+/// has to come to the same answer.
+#[test]
+fn an_extension_counts_as_git_counts_it() {
+    let git = native();
+    let mut opened = Vec::new();
+    for extension in
+        ["", "\tobjectFormat = sha256\n", "\trefStorage = reftable\n", "\tobjectFormat\n", "\trefStorage\n"]
+    {
+        for version in [
+            "",
+            "\trepositoryformatversion\n",
+            "\trepositoryformatversion =\n",
+            "\trepositoryformatversion = 0\n",
+            "\trepositoryformatversion = 2\n",
+        ] {
+            let what = format!("{extension:?} with {version:?}");
+            let sandbox = Sandbox::new("open_versions");
+            let repo = sandbox.init("repo");
+            sandbox.write(&repo, "a.txt", "one\n");
+            sandbox.commit(&repo, "first");
+            let config = repo.join(".git").join("config");
+            let kept = std::fs::read_to_string(&config).unwrap();
+            let kept: String = kept
+                .lines()
+                .filter(|line| !line.contains("repositoryformatversion"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let extensions = if extension.is_empty() { String::new() } else { format!("[extensions]\n{extension}") };
+            std::fs::write(&config, format!("{kept}[core]\n{version}{extensions}")).unwrap();
+            let theirs = common::command().current_dir(&repo).args(["rev-parse", "HEAD^{commit}"]).output().unwrap();
+            let ours = git.open(&repo);
+            assert_eq!(
+                ours.is_ok(),
+                theirs.status.success(),
+                "{what}: {}\n{ours:?}",
+                String::from_utf8_lossy(&theirs.stderr)
+            );
+            let Ok(location) = ours else { continue };
+            opened.push(what.clone());
+            sandbox.write(&repo, "a.txt", "two\n");
+            // (what the open remembered is forgotten under the write lock)
+            let changes = git.status(&location).unwrap().changes;
+            git.stage(&location, &changes).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            assert_eq!(run(&repo, &["diff", "--cached", "--name-only"]), "a.txt\n", "{what}");
+            assert_eq!(run(&repo, &["ls-files", "-s"]).split(' ').nth(1).unwrap().len(), 40, "{what}");
+            git.create_branch(&location, "new").unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            run(&repo, &["fsck", "--strict"]);
+        }
+    }
+    assert_eq!(opened.len(), 4, "{opened:#?}"); // no version at all, three times, and 0 without an extension
+    // no configuration file at all
+    let sandbox = Sandbox::new("open_no_config");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    std::fs::remove_file(repo.join(".git").join("config")).unwrap();
+    let head = run(&repo, &["rev-parse", "HEAD"]);
+    let location = git.open(&repo).unwrap();
+    assert_eq!(git.status(&location).unwrap().head.as_deref(), Some(head.trim()));
+    git.create_branch(&location, "new").unwrap();
+    assert_eq!(run(&repo, &["rev-parse", "new"]), head);
 }
 
 #[test]

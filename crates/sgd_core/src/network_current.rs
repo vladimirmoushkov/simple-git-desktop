@@ -10,6 +10,7 @@
 use crate::object_id::Format;
 use crate::ref_store::has_tables;
 use git2::{Oid, ReferenceType, Repository};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -24,11 +25,17 @@ struct Listed {
     /// The names of the loose files, folded to small letters where the file system does not tell capitals apart.
     loose: HashSet<String>,
     packed: HashMap<String, Oid>,
+    /// Every folder the names above are in, folded as `loose` is; made when it is asked for.
+    folders: OnceCell<HashSet<String>>,
 }
 
 impl<'a> Current<'a> {
     pub fn read(repo: &'a Repository) -> Current<'a> {
         Current { repo, listed: list(repo) }
+    }
+
+    pub fn has_tables(&self) -> bool {
+        has_tables(self.repo.commondir())
     }
 
     /// The object the reference `name` leads to; `None` when there is no such reference, or none that can be read.
@@ -47,6 +54,31 @@ impl<'a> Current<'a> {
         }
     }
 
+    /// What keeps a reference `name` from being written: a reference with the name of one of its folders, or, for a new one,
+    /// references in a folder of its name. Git looks for them in `packed-refs` as well (`refs_verify_refnames_available`),
+    /// where no file is in the way. (Reftables: their own writer looks.)
+    pub fn in_the_way(&self, name: &str) -> Option<String> {
+        if self.has_tables() {
+            return None;
+        }
+        let above = name.match_indices('/').skip(1).map(|(at, _)| &name[..at]).find(|folder| self.has(folder));
+        if above.is_some() {
+            return above.map(str::to_string);
+        }
+        let below = self.id(name).is_none()
+            && match &self.listed {
+                Some(listed) => {
+                    let name = if listed.folds { name.to_lowercase() } else { name.to_string() };
+                    listed.folders.get_or_init(|| listed.folders()).contains(&name)
+                }
+                None => self
+                    .repo
+                    .references_glob(&format!("{name}/*"))
+                    .is_ok_and(|mut references| references.next().is_some()),
+            };
+        below.then(|| format!("{name}/"))
+    }
+
     /// Whether the reference `name` is a symbolic one, wherever it leads.
     pub fn is_symbolic(&self, name: &str) -> bool {
         match &self.listed {
@@ -58,6 +90,24 @@ impl<'a> Current<'a> {
 }
 
 impl Listed {
+    fn folders(&self) -> HashSet<String> {
+        let mut folders = HashSet::new();
+        let mut add = |name: &str| {
+            for (at, _) in name.rmatch_indices('/') {
+                // (what is above a folder that is there is there, too)
+                if folders.contains(&name[..at]) {
+                    break;
+                }
+                folders.insert(name[..at].to_string());
+            }
+        };
+        self.loose.iter().for_each(|name| add(name));
+        for name in self.packed.keys() {
+            if self.folds { add(&name.to_lowercase()) } else { add(name) }
+        }
+        folders
+    }
+
     fn has_no_file(&self, name: &str) -> bool {
         // (references each worktree has of its own are in another folder)
         let shared = name.starts_with("refs/")
@@ -83,7 +133,7 @@ fn list(repo: &Repository) -> Option<Listed> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
         Err(_) => return None,
     };
-    Some(Listed { folds, loose, packed })
+    Some(Listed { folds, loose, packed, folders: OnceCell::new() })
 }
 
 /// Adds the names of the files below `folder`. `None` when something is there that is neither a folder nor a file.

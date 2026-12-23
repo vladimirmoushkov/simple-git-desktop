@@ -274,7 +274,7 @@ impl SettingsDialog {
 
     /// The line under the Git engine row.
     pub fn git_engine_hint(&self) -> &'static str {
-        "Simple Git Desktop reads repositories itself. It does not need a Git installation."
+        "Simple Git Desktop works on repositories itself. It does not need a Git installation."
     }
 
     pub fn editor_placeholder(&self) -> &'static str {

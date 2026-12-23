@@ -47,7 +47,7 @@ impl UndoCommitDialog {
     }
 
     pub fn explanation(&self) -> String {
-        let general = "The changes stay in this checkout. Git keeps them staged when the index already contains staged changes; \
+        let general = "The changes stay in this checkout. They stay staged when the index already contains staged changes; \
                        otherwise they become unstaged changes.";
         format!("{} {}", self.explanation.as_deref().unwrap_or(general), Self::message_line(self.keeps_draft))
     }

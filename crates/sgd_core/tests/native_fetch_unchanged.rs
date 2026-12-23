@@ -116,6 +116,13 @@ impl Twins {
         run(&self.server, &["update-ref", &reference, next.trim()]);
     }
 
+    fn same_fetch_head(&self, what: &str, way: Way) {
+        let head = |clone: &Path| std::fs::read_to_string(clone.join(".git/FETCH_HEAD")).unwrap();
+        let (git, ours) = (head(&self.git), head(&self.ours));
+        let only: Vec<(&str, &str)> = git.lines().zip(ours.lines()).filter(|(git, ours)| git != ours).take(5).collect();
+        assert!(git == ours, "{what}, {way:?}: FETCH_HEAD, {} and {} bytes: {only:#?}", git.len(), ours.len());
+    }
+
     /// Both fetch: whether they worked, which must be the same, and then the two must look the same.
     fn fetch(&self, what: &str, way: Way) -> Result<(), (String, String)> {
         let before = state(&self.ours);
@@ -125,15 +132,18 @@ impl Twins {
         assert_eq!(differences(&state(&self.git), &after), Vec::<String>::new(), "{what}, {way:?}");
         match (git, ours) {
             (Err(git), Err(ours)) => {
-                assert_eq!(differences(&before, &after), Vec::<String>::new(), "{what}, {way:?}: nothing is written");
+                if !way.pull {
+                    assert_eq!(
+                        differences(&before, &after),
+                        Vec::<String>::new(),
+                        "{what}, {way:?}: nothing is written"
+                    );
+                }
+                self.same_fetch_head(what, way);
                 Err((git, ours))
             }
             _ => {
-                let head = |clone: &Path| std::fs::read_to_string(clone.join(".git/FETCH_HEAD")).unwrap();
-                let (git, ours) = (head(&self.git), head(&self.ours));
-                let only: Vec<(&str, &str)> =
-                    git.lines().zip(ours.lines()).filter(|(git, ours)| git != ours).take(5).collect();
-                assert!(git == ours, "{what}, {way:?}: FETCH_HEAD, {} and {} bytes: {only:#?}", git.len(), ours.len());
+                self.same_fetch_head(what, way);
                 Ok(())
             }
         }
@@ -152,6 +162,8 @@ fn state(clone: &Path) -> BTreeMap<String, String> {
             let shown = |line: &str| match line.split_once('\t') {
                 // (the command before the colon is `fetch --atomic` in one and `fetch origin` in the other)
                 Some((ids, message)) => format!("{} {}", &ids[..81], message.rsplit(": ").next().unwrap()),
+                // (a line without a message: up to the ids)
+                None if line.len() > 81 => line[..81].to_string(),
                 None => line.to_string(),
             };
             let text: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(shown).collect();
@@ -220,6 +232,46 @@ fn a_foreign_lock_stops_the_fetch_only_where_the_reference_changes() {
         twins.moves("topic/a");
         let (git, ours) = twins.fetch("the locked one changed", way).unwrap_err();
         assert!(git.contains("topic/a") && ours.contains("topic/a"), "{git}\n{ours}");
+        // the fetch of a pull writes the others and then fails; an atomic one writes nothing
+        twins.moves("topic/b");
+        twins.moves("main");
+        run(&twins.server, &["tag", "new"]);
+        for clone in [&twins.git, &twins.ours] {
+            // (the remote's HEAD is followed all the same)
+            run(clone, &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+        }
+        let (_, ours) = twins.fetch("the locked one and others changed", way).unwrap_err();
+        assert!(ours.contains("topic/a") && !ours.contains("topic/b"), "{ours}");
+        let id = |at: &Path, name: &str| run(at, &["rev-parse", name]);
+        assert_eq!(id(&twins.ours, "origin/topic/b") == id(&twins.server, "topic/b"), way.pull, "{way:?}");
+    }
+}
+
+/// A branch `old` that is gone on the server, and a new one `old/new`, or the other way round: without a prune the old
+/// one is in the way. Here it is only in `packed-refs`, where no file stops the new one.
+#[test]
+fn a_new_branch_does_not_go_beside_an_old_one_that_is_in_its_way() {
+    for way in WAYS {
+        for (old, new) in [("old", "old/new"), ("old/new", "old")] {
+            let twins = twins("way", way, 0, |_| {});
+            run(&twins.server, &["branch", old]);
+            for clone in [&twins.git, &twins.ours] {
+                run(clone, &["fetch", "--quiet"]);
+                run(clone, &["pack-refs", "--all"]);
+                run(clone, &["config", "fetch.prune", "false"]);
+            }
+            run(&twins.server, &["branch", "-D", old]);
+            run(&twins.server, &["branch", new]);
+            twins.moves("topic/b");
+            let (git, ours) = twins.fetch(&format!("{new} after {old}"), way).unwrap_err();
+            assert!(ours.contains(&format!("refs/remotes/origin/{new}")), "{git}\n{ours}");
+            for clone in [&twins.git, &twins.ours] {
+                run(clone, &["config", "fetch.prune", "true"]);
+            }
+            // (`--atomic` prunes in the same transaction, where Git still finds the old one in the way)
+            let pruned = twins.fetch(&format!("{new} after {old}, with a prune"), way);
+            assert_eq!(pruned.is_ok(), way.pull, "{way:?}: {pruned:?}");
+        }
     }
 }
 
@@ -239,7 +291,9 @@ fn names_in_each_others_way_do_not_matter_while_they_do_not_change() {
         twins.moves("main");
         twins.fetch("another one changed", way).unwrap();
         twins.moves("topic/a");
-        twins.fetch("the one in the way changed", way).unwrap_err();
+        twins.moves("topic/b");
+        twins.moves("main");
+        twins.fetch("those in the way and another one changed", way).unwrap_err();
     }
 }
 
@@ -295,6 +349,7 @@ fn a_reference_that_moves_between_the_plan_and_the_lock_is_noticed() {
         let way = Way { pull, hook: true };
         let twins = twins("moved", way, 0, |_| {});
         twins.moves("topic/a");
+        twins.moves("topic/b");
         for clone in [&twins.git, &twins.ours] {
             let other = run(clone, &["commit-tree", "-m", "other", "HEAD^{tree}"]);
             let hook = format!(
@@ -312,6 +367,12 @@ fn a_reference_that_moves_between_the_plan_and_the_lock_is_noticed() {
             assert!(clone.join(".git/moved").exists(), "the hook ran: {said}");
             assert!(said.contains("but expected"), "{said}");
             assert_eq!(run(clone, &["log", "-1", "--format=%s", "origin/topic/a"]).trim(), "other");
+            let others = run(clone, &["log", "-1", "--format=%s", "origin/topic/b"]);
+            assert_eq!(
+                others.trim(),
+                if pull { "next" } else { "one" },
+                "only an atomic fetch leaves the others alone"
+            );
         }
     }
 }

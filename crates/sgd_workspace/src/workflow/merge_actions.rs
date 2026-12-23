@@ -160,7 +160,8 @@ impl MergeActions {
             }
             let (git, location) = (session.git.clone(), session.location.clone());
             let _handled = dialog.load_behind(
-                COUNTING,
+                // (the message says it is counting; no second line of it in the footer)
+                "",
                 move |_| async move { git.count_lost_with_merge(&location) },
                 |dialog, paths, cx| {
                     let paths = paths.into_iter().map(SharedString::from).collect();
@@ -185,8 +186,11 @@ impl MergeActions {
             let next = this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
                 match outcome {
-                    Some(Outcome::Aborted(notes)) if !notes.is_empty() => {
-                        let notice = SharedString::from(noted("Merge aborted", &notes));
+                    Some(Outcome::Aborted(notes)) => {
+                        let notice = match notes.is_empty() {
+                            true => SharedString::from("Merge aborted"),
+                            false => SharedString::from(noted("Merge aborted", &notes)),
+                        };
                         this.operations.update(cx, |tracker, cx| tracker.show_notice(Some(notice), Vec::new(), cx));
                         None
                     }
@@ -226,7 +230,8 @@ impl MergeActions {
             &self.operations,
             text,
             OperationOptions::UNCANCELLABLE_WRITE,
-            Some(SharedString::from("Merge aborted")),
+            // (no success text of the tracker's: a refusal for more to lose also ends the operation well)
+            None,
             cx,
             move |handle| async move {
                 let progress =

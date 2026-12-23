@@ -325,8 +325,23 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
         let folder = if common.ends_with(".git") { common.parent() } else { Some(common.as_path()) };
         places.push((MAIN_PLACE.to_string(), common.clone(), folder.map(Path::to_path_buf)));
     }
-    if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
-        let mut ids: Vec<_> = entries.flatten().filter(|e| e.path().is_dir()).collect();
+    let folder = common.join("worktrees");
+    let unlisted = |error: std::io::Error| {
+        let folder = folder.display();
+        git_error(
+            format!(
+                "fatal: '{folder}' cannot be read ({error}), so the branches in use are not known; nothing was changed"
+            ),
+            128,
+        )
+    };
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => Some(entries.collect::<std::io::Result<Vec<_>>>().map_err(unlisted)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(unlisted(error)),
+    };
+    if let Some(mut ids) = entries {
+        ids.retain(|entry| entry.path().is_dir());
         ids.sort_by_key(|e| e.file_name());
         for entry in ids {
             let path = text(&entry.path().join("gitdir"))
@@ -343,14 +358,15 @@ pub fn used_branches(repo: &Repository, include_own: bool, asked: UsesOf) -> Res
             found.entry(branch).or_default().push(BranchUse { place: place.clone(), path: path.clone(), kind });
         };
         let head = match crate::ref_store::head_bytes(&admin) {
-            Ok(head) => head,
+            Ok(head) => Some(head),
             // (Git makes the folder of a new worktree before the file)
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(unknown_branch_of(&place, path.as_deref(), &error.to_string())),
         };
-        let content = head.trim_ascii();
+        let content = head.as_deref().unwrap_or_default().trim_ascii();
         let is_id = std::str::from_utf8(content).is_ok_and(crate::parse::is_object_id);
-        if !head.is_empty() && !is_id && !content.starts_with(b"ref: ") {
+        // (a file of 0 bytes, as a power cut leaves it, is damaged, not missing)
+        if head.is_some() && !is_id && !content.starts_with(b"ref: ") {
             return Err(unknown_branch_of(&place, path.as_deref(), "it holds neither a name nor an id"));
         }
         let symbolic = content.strip_prefix(b"ref: ");

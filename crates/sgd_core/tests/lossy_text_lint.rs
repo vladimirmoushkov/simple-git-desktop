@@ -114,6 +114,7 @@ const LOSSY: &[Place] = &[
     ("native_patch.rs", "working_side", 1, SHOWN),
     ("native_stash_apply.rs", "apply_commit", 1, SHOWN),
     ("native_stash_apply.rs", "flatten", 1, SHOWN),
+    ("native_stash_apply.rs", "refuse_changed_under_staged", 1, SHOWN),
     ("native_worktree_remove.rs", "finish_folder", 1, SHOWN),
     (
         "native_worktree_remove.rs",
@@ -150,7 +151,7 @@ const LOSSY: &[Place] = &[
     ("native_worktrees.rs", "refuse_unmakeable_name", 2, WINDOWS),
     ("native_worktrees.rs", "relocate", 2, "`written_path` refuses such a destination first"),
     ("native_worktrees.rs", "unlock", 1, TEXT),
-    ("native_write/branches.rs", "admin_folders", 1, "open LOW, writer: the path of a stale HEAD.lock"),
+    ("native_write/branches.rs", "finish_interrupted_rename", 1, SHOWN),
     ("native_write/branches.rs", "install", 1, SHOWN),
     ("native_write/branches.rs", "refuse_name_conflict", 1, SHOWN),
     ("native_write/branches.rs", "rename_branch", 1, SHOWN),
@@ -176,7 +177,7 @@ const LOSSY: &[Place] = &[
         "compared with ASCII words; any other value is refused, and shown",
     ),
     ("native_write/guards.rs", "unknown_branch_of", 1, SHOWN),
-    ("native_write/guards.rs", "used_branches", 1, SHOWN),
+    ("native_write/guards.rs", "used_branches", 2, SHOWN),
     ("native_write/hooks.rs", "configured_folder", 1, SHOWN),
     ("native_write/hooks.rs", "index_environment", 1, OPENED),
     ("native_write/hooks.rs", "spawn_and_wait", 1, SHOWN),
@@ -230,7 +231,8 @@ const LOSSY: &[Place] = &[
     ("native_write/path_removal.rs", "spelled_exactly", 2, SHOWN),
     ("native_write/path_removal.rs", "wide", 1, WINDOWS),
     ("native_write/pick.rs", "abort_cherry_pick", 1, SHOWN),
-    ("native_write/pick.rs", "stopped", 1, "looked through for commands, empty and comment lines"),
+    ("native_write/pick.rs", "no_way_back", 1, SHOWN),
+    ("native_write/pick.rs", "list_of_picks", 1, "looked through for commands, empty and comment lines"),
     (
         "native_write/staging.rs",
         "spelled_as_on_disk",
@@ -240,6 +242,7 @@ const LOSSY: &[Place] = &[
     ("native_write/staging.rs", "text", 1, SHOWN),
     ("native_write/worktree_guard.rs", "link_bytes", 1, WINDOWS),
     ("native_write/worktree_guard.rs", "prove_first_checkout", 1, SHOWN),
+    ("native_write/worktree_guard.rs", "prove_move_with", 1, SHOWN),
     ("native_write/worktree_guard.rs", "refusal", 1, SHOWN),
     ("native_write/worktree_guard.rs", "relative", 1, SHOWN),
     ("native_write/worktree_guard.rs", "too_long", 1, WINDOWS),
@@ -257,6 +260,7 @@ const LOSSY: &[Place] = &[
     ("network.rs", "clone_repository_with_progress", 2, COMMAND),
     ("network.rs", "refuse_a_place_that_is_not_text", 1, SHOWN),
     ("network_auth.rs", "from_wide", 1, WINDOWS),
+    ("network_clone_files.rs", "tree_changes", 1, SHOWN),
     ("network_clone_files.rs", "tree_paths", 1, SHOWN),
     ("network_conn.rs", "agent_key_of_public_file", 1, SHOWN),
     ("network_error.rs", "fmt", 2, SHOWN),
@@ -312,6 +316,7 @@ const LOSSY: &[Place] = &[
     ("ref_store/stash_log.rs", "read_reference", 1, ASCII),
     ("ref_store/stash_log.rs", "take", 1, OPENED),
     ("repository.rs", "text", 1, OPENED),
+    ("same_names.rs", "first_pair", 1, SHOWN),
     ("settings.rs", "configured_author", 1, OPENED),
     ("settings.rs", "unescape", 1, SHOWN),
     ("source_text.rs", "decode", 2, SHOWN),
@@ -388,7 +393,7 @@ const SETTINGS: &[Place] = &[
     ("locations.rs", "cache_path", 1, COMMAND),
     ("locations.rs", "predicted", 2, COMMAND),
     ("locations.rs", "variable", 1, COMMAND),
-    ("native.rs", "collect_changes", 2, KEYWORD),
+    ("native.rs", "collect_changes", 1, KEYWORD),
     (
         "native.rs",
         "command_attribute_files",
@@ -399,6 +404,7 @@ const SETTINGS: &[Place] = &[
     ("native.rs", "config_has", 1, PRESENCE),
     ("native.rs", "env", 1, WINDOWS),
     ("native.rs", "rename_setting", 2, BYTES),
+    ("native.rs", "stat_rules", 1, KEYWORD),
     ("native.rs", "usable_graph", 2, PRESENCE),
     ("native_attributes.rs", "foreign_files", 1, "the path keeps its bytes"),
     ("native_attributes.rs", "named_file", 1, BYTES),
@@ -441,12 +447,7 @@ const SETTINGS: &[Place] = &[
         2,
         "a preferred remote that is not text leaves the name ambiguous, which is refused",
     ),
-    (
-        "native_write/branches.rs",
-        "tracking_from_head",
-        3,
-        "open LOW, writer: an upstream that is not text is not inherited",
-    ),
+    ("native_write/branches.rs", "tracking_from_head", 1, KEYWORD),
     ("native_write/commit.rs", "check_cleanup_value", 1, KEYWORD),
     ("native_write/commit.rs", "cleanup_mode", 1, KEYWORD),
     ("native_write/commit.rs", "commit", 1, KEYWORD),
@@ -493,6 +494,7 @@ const SETTINGS: &[Place] = &[
     ("native_write/path_removal.rs", "relative_deletes", 1, OWN),
     ("native_write/path_rules.rs", "from_config", 2, KEYWORD),
     ("native_write/pick.rs", "open", 1, KEYWORD),
+    ("native_write/pick.rs", "started_with", 1, "a value that is not text is refused by the file's name"),
     ("native_write/pick.rs", "step", 1, KEYWORD),
     ("native_write/staging.rs", "advice_setting", 1, KEYWORD),
     (
@@ -520,10 +522,9 @@ const SETTINGS: &[Place] = &[
         2,
         "a host name is ASCII; without one a Match rule that asks for it does not apply",
     ),
-    ("object_id.rs", "named_in", 1, ERROR),
+    ("object_id.rs", "extension_in", 3, ERROR),
     ("other_repository.rs", "format_of_source", 1, "only \"not found\" is not set; any other error gives no answer"),
     ("process.rs", "variable_in", 1, COMMAND),
-    ("ref_store.rs", "tables_named_in", 1, ERROR),
     ("ref_store/head.rs", "take", 1, KEYWORD),
     ("ref_store/refs.rs", "packed_timeout", 1, KEYWORD),
     ("speed_up.rs", "read_native_refresh", 1, KEYWORD),
@@ -617,6 +618,10 @@ enum Shape {
     Lossy,
     Setting,
     File,
+    /// A setting's value is taken out of its entry.
+    Value,
+    /// The entry is asked whether it has one.
+    Asked,
 }
 
 #[test]
@@ -713,6 +718,15 @@ struct Open {
 fn is_place(shape: Shape, before: &str, word: &str, rest: &str) -> bool {
     let after = &rest[word.len()..];
     match shape {
+        // `value()` is a name other types use too: it counts in a file that reads configuration entries.
+        Shape::Value => {
+            let entries = ["ConfigEntry", "multivar(", "get_entry(", "entries(None)", "entries(Some("];
+            before.ends_with('.')
+                && after.starts_with("()")
+                && (word == "value_bytes"
+                    || word == "value" && entries.iter().any(|sign| before.contains(sign) || rest.contains(sign)))
+        }
+        Shape::Asked => word == "has_value",
         Shape::File => READERS.contains(&word) && after.starts_with('(') && !goes_to_the_caller(after),
         Shape::Lossy => CONVERSIONS.contains(&word) && (word != "display" || after.starts_with('(')),
         Shape::Setting => {
@@ -757,6 +771,37 @@ fn goes_to_the_caller(rest: &str) -> bool {
         }
     }
     false
+}
+
+/// git2's `ConfigEntry::value` and `value_bytes` panic for a setting written without a value, which Git allows for any
+/// name. A function that calls one of them asks `has_value` too, in every crate's sources.
+#[test]
+fn no_value_of_a_setting_is_read_before_it_is_known_to_be_there() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for member in std::fs::read_dir(crates).unwrap().map(|entry| entry.unwrap().path().join("src")) {
+        if member.is_dir() {
+            rust_files(&member, &mut files);
+        }
+    }
+    let mut read = 0;
+    let mut unasked = Vec::new();
+    for file in &files {
+        let name = file.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
+        if name.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(file).unwrap();
+        let asked: Vec<String> = places(&text, Shape::Asked).into_iter().map(|(_, function)| function).collect();
+        for (line, function) in places(&text, Shape::Value) {
+            read += 1;
+            if !asked.contains(&function) {
+                unasked.push(format!("{name}:{line}: `{function}` reads a value without has_value()"));
+            }
+        }
+    }
+    assert!(read > 10, "the reads of values were not found");
+    assert!(unasked.is_empty(), "{}", unasked.join("\n"));
 }
 
 /// The places of one file, as line and function; lossy conversions inside messages are left out. A small reader of
@@ -895,6 +940,10 @@ fn literal(rest: &str) -> Option<usize> {
 /// The lint itself: what it must find and what it must leave alone.
 #[test]
 fn the_lint_finds_each_kind_of_place() {
+    let value = "fn a(entry: &ConfigEntry) { let v = entry.value_bytes(); let t = entry.value(); }";
+    assert_eq!(places(value, Shape::Value).len(), 2);
+    assert_eq!(places("fn a(stamp: Stamp) { stamp.value(); }", Shape::Value), Vec::new());
+    assert_eq!(places("fn a(e: &ConfigEntry) { if e.has_value() { } }", Shape::Asked).len(), 1);
     for bad in [
         "fn a() { let name = String::from_utf8_lossy(&bytes); }",
         "fn a() { let name = path.to_string_lossy(); }",

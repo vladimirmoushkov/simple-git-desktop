@@ -119,6 +119,30 @@ fn a_fetch_with_nothing_new_and_a_push_of_one_commit_with_many_references() {
     let (theirs, ours) = (clone("theirs"), clone("ours"));
     let engine = Git::native(engine_variables());
     let location = engine.open(&ours).unwrap();
+    let (git_clone, engine_clone) = (scratch.path("git_clone"), scratch.path("engine_clone"));
+    turns(
+        &format!("clone, {references} references"),
+        rounds,
+        &mut || {
+            for folder in [&git_clone, &engine_clone] {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+        },
+        &mut [
+            (
+                "Git",
+                Box::new(|| timed(|| git(&scratch.dir, &["clone", "--quiet", &address, git_clone.to_str().unwrap()]))),
+            ),
+            (
+                "the engine",
+                Box::new(|| {
+                    timed(|| {
+                        engine.clone_repository(&address, &engine_clone, &Cancel::new(), None).map(|_| ()).unwrap()
+                    })
+                }),
+            ),
+        ],
+    );
     turns(
         &format!("fetch with nothing new, {references} references"),
         rounds,

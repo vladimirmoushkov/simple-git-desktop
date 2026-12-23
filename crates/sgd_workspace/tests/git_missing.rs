@@ -125,6 +125,23 @@ fn common_same(left: &Path, right: &Path) -> bool {
     key(left) == key(right)
 }
 
+/// A setting written without a value is Git's "yes". The shell opens such a checkout and lists its changes.
+#[gpui::test]
+fn a_checkout_with_settings_without_a_value_opens_and_lists_its_changes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("git_missing_valueless");
+    let checkout = sandbox.repository("valueless", &[("a.txt", "one\n")]);
+    let file = checkout.join(".git").join("config");
+    let mut config = std::fs::read_to_string(&file).unwrap();
+    config.push_str("[core]\n\tfilemode\n[fetch]\n\tprune\n[nobody]\n\tknows\n");
+    std::fs::write(&file, config).unwrap();
+    sandbox.write(&checkout, "a.txt", "changed\n");
+    let (harness, git) = start(cx, Some(&checkout));
+    assert_eq!(error_text(&harness, cx), None);
+    assert!(harness.controller.read_with(cx, |c, _| c.has_session()), "the checkout did not open");
+    assert_eq!(harness.unstaged_paths(cx), ["a.txt"]);
+    assert_only_allowed_attempts(&git);
+}
+
 #[gpui::test]
 fn a_refused_status_still_opens_the_checkout_and_says_why(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("git_missing_unsupported");

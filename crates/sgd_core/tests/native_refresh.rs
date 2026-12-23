@@ -109,6 +109,11 @@ fn disturb(d: &Path, trouble: bool) {
     set_time(&d.join("edited-restored.txt"), time);
     edit("edited.txt");
     edit("assumed.txt");
+    // The next command writes the index, and Git then empties the recorded size of an entry whose stat data match its
+    // file while the content differs, if the file is as new as the index. Whether `edited-restored.txt` was written in the
+    // same tick of the file system's clock as the index before it is chance (likely on Windows), and differed between the
+    // two copies. The index is made newer, so that both fixtures are the same; `index_time` sets the case under test.
+    index_time(d, false);
     git_ok(d, &["update-index", "--assume-unchanged", "assumed.txt"]);
     write(d, "grown.txt", "grown.txt\r\nsecond line\r\nthird\r\n");
     std::fs::remove_file(d.join("gone.txt")).unwrap();

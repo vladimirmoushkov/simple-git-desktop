@@ -1,10 +1,9 @@
-//! No write of the engine reaches a repository with SHA-256 object names, or one with its references in a reftable, unless
-//! `write_guard` lists it as proven.
+//! No write of the engine reaches a repository with SHA-256 object names, one with its references in a reftable, or one with
+//! objects that Git reads in the place of others, unless `write_guard` lists it as proven.
 //!
 //! 1. Every public method of `Git` is in one of the lists below, so a new one has to be put into one.
 //! 2. Every write is called in a repository of each kind, with arguments that work in the same SHA-1 repository, and is
-//!    refused by name with nothing changed. `Git::open` refuses a reftable repository too, so its location is made by
-//!    hand: the guard is there without that refusal.
+//!    refused by name with nothing changed, or is proven ([`PROVEN_WITH_SHA256`]) and works.
 //! 3. Every read is called in both and changes nothing, so a write among the reads is found.
 
 mod common;
@@ -82,23 +81,18 @@ struct Scene {
     stopped: RepositoryLocation,
 }
 
+/// Git's answer from the objects as they are recorded, whatever is read in their place.
+fn recorded(checkout: &Path, args: &[&str]) -> String {
+    let variables = [("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_GRAFT_FILE", "no-grafts")];
+    common::run_with(&variables, checkout, args)
+}
+
 fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
 fn location(checkout: &Path) -> RepositoryLocation {
-    let ask = |what: &str| PathBuf::from(run(checkout, &["rev-parse", "--path-format=absolute", what]).trim());
-    let common_directory = ask("--git-common-dir");
-    if !common_directory.join("reftable").is_dir() {
-        return common::native([]).open(checkout).unwrap();
-    }
-    // `Git::open` refuses this one for now
-    RepositoryLocation {
-        common_directory,
-        git_directory: ask("--git-dir"),
-        worktree_path: Some(ask("--show-toplevel")),
-        is_bare: false,
-    }
+    common::native([]).open(checkout).unwrap()
 }
 
 impl Scene {
@@ -124,7 +118,7 @@ impl Scene {
     }
 
     fn id(&self, revision: &str) -> String {
-        run(&self.fixture.repo, &["rev-parse", "--verify", revision]).trim().to_string()
+        recorded(&self.fixture.repo, &["rev-parse", "--verify", revision]).trim().to_string()
     }
 
     fn worktree(&self, path: &Path) -> Worktree {
@@ -145,7 +139,7 @@ impl Scene {
 
     fn stash(&self, index: usize) -> StashEntry {
         let name = format!("stash@{{{index}}}");
-        let parents = run(&self.fixture.repo, &["rev-parse", &format!("{name}^@")]);
+        let parents = recorded(&self.fixture.repo, &["rev-parse", &format!("{name}^@")]);
         StashEntry {
             index,
             id: self.id(&name),
@@ -160,17 +154,21 @@ impl Scene {
 
     /// The submodule `library` in `repo`, one commit behind its remote; `repo` has nothing else changed.
     fn with_submodule(&self) {
+        let commit = |folder: &Path, step: u64, message: &str| {
+            formats::git_at(step, folder, &["add", "--all"]);
+            formats::git_at(step, folder, &["commit", "--quiet", "-m", message]);
+        };
         let library = self.fixture.sandbox.path(&["library"]);
         formats::init(self.fixture.kind, &library, &[]);
         self.fixture.sandbox.write(&library, "library.txt", "one\n");
-        self.fixture.sandbox.commit(&library, "one");
+        commit(&library, 10, "one");
         let repo = &self.fixture.repo;
         run(repo, &["reset", "--quiet", "--hard"]);
         std::fs::remove_file(repo.join("new file ü.txt")).unwrap();
         run(repo, &["submodule", "add", "--quiet", &slashed(&library), "library"]);
-        self.fixture.sandbox.commit(repo, "a submodule");
+        commit(repo, 11, "a submodule");
         self.fixture.sandbox.write(&library, "library.txt", "two\n");
-        self.fixture.sandbox.commit(&library, "two");
+        commit(&library, 12, "two");
     }
 
     fn library(&self) -> Vec<String> {
@@ -399,6 +397,10 @@ fn writes() -> Vec<Row> {
     ]
 }
 
+/// These work with SHA-256 names; that they do as Git does is shown in `native_sha256_writes`.
+const PROVEN_WITH_SHA256: &[&str] =
+    &["stage", "stage_cancellable", "unstage", "unstage_cancellable", "apply_lines", "commit"];
+
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
 const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];
 
@@ -414,6 +416,7 @@ fn reads() -> Vec<Row> {
         }),
         row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
         row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
+        row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
         row("count_lost_with_merge", |git, on| done(git.count_lost_with_merge(&on.side))),
         row("list_missing_commits", |git, on| {
             done(git.list_missing_commits(&on.repo, Some(&on.id("main")), &on.id("side"), &Cancel::new()))
@@ -662,7 +665,7 @@ fn differences(before: &Scene, taken: &std::collections::BTreeMap<PathBuf, Kept>
 type Kept = (std::time::SystemTime, Option<Vec<u8>>);
 
 #[test]
-fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one() {
+fn every_write_works_or_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one() {
     let mut wrong = refused_with(Kind::FilesSha256, "SHA-256");
     for Row { name, before, call } in writes() {
         let scene = Scene::new(Kind::FilesSha1, "guard");
@@ -682,7 +685,7 @@ fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one
 #[test]
 fn every_write_is_refused_by_name_in_a_repository_with_a_reftable() {
     let mut wrong = refused_with(Kind::ReftableSha1, "reftable");
-    // of two things it does not write it names the first
+    // of two things a write is not proven for it names the first
     wrong.extend(refused_with(Kind::ReftableSha256, "SHA-256"));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -694,12 +697,24 @@ fn refused_with(kind: Kind, word: &str) -> Vec<String> {
         let scene = Scene::new(kind, "guard");
         before(&scene);
         let taken = formats::snapshot(&scene.fixture.sandbox.root);
+        let proven = PROVEN_WITH_SHA256.contains(&name);
+        if proven && kind == Kind::FilesSha256 {
+            if let Err(error) = call(&common::native([]), &scene) {
+                wrong.push(format!("{name}: {error:#}"));
+            }
+            if differences(&scene, &taken).is_empty() {
+                wrong.push(format!("{name}: nothing was written"));
+            }
+            continue;
+        }
+        let word = if proven && kind == Kind::ReftableSha256 { "reftable" } else { word };
         match call(&common::native([]), &scene) {
             Ok(()) => wrong.push(format!("{name}: not refused, {kind:?}")),
             Err(error) => {
                 let named = unsupported(&error).is_some_and(|refusal| {
                     REFUSED_FOR_EVERY_REPOSITORY.contains(&name)
-                        || refusal.requirement.contains(word) && refusal.requirement.contains("does not write yet")
+                        || refusal.requirement.contains(word)
+                            && refusal.requirement.contains("the built-in engine does not")
                 });
                 if !named {
                     wrong.push(format!("{name}: refused for another reason, {kind:?}: {error:#}"));
@@ -718,7 +733,7 @@ fn refused_with(kind: Kind, word: &str) -> Vec<String> {
 fn no_read_changes_a_repository() {
     let mut wrong = Vec::new();
     let mut errors = Vec::new();
-    for kind in [Kind::FilesSha256, Kind::FilesSha1] {
+    for kind in [Kind::FilesSha1, Kind::FilesSha256, Kind::ReftableSha1, Kind::ReftableSha256] {
         let mut failed = Vec::new();
         for with_submodule in [false, true] {
             let rows = if with_submodule { submodule_reads() } else { reads() };
@@ -746,7 +761,9 @@ fn no_read_changes_a_repository() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // what was not read was not tried either: only what the engine has for no repository may fail
-    assert_eq!(errors[0], errors[1], "reads that fail with SHA-256 (left) and with SHA-1 (right)");
+    for other in &errors[1..] {
+        assert_eq!(other, &errors[0], "reads that fail in another format (left) and with SHA-1 and files (right)");
+    }
 }
 
 /// Another repository can be put into the folder after it was opened: the format is read again under the lock.
@@ -760,9 +777,15 @@ fn a_repository_that_was_replaced_since_it_was_opened_is_refused() {
         std::fs::rename(&old.fixture.repo, old.fixture.sandbox.path(&["away"])).unwrap();
         std::fs::rename(&new.fixture.repo, &old.fixture.repo).unwrap();
         let taken = formats::snapshot(&old.fixture.sandbox.root);
-        let error = git.stage(&opened, &[change("src/code.txt", '.', 'M')]).expect_err("the repository is another one");
+        let error = git.create_branch(&opened, "new").expect_err("the repository is another one");
         assert!(unsupported(&error).is_some_and(|refusal| refusal.requirement.contains(word)), "{error}");
         assert_eq!(differences(&old, &taken), Vec::<PathBuf>::new());
+        if kind == Kind::FilesSha256 {
+            // what is proven works with the names of the repository that is there now
+            git.stage(&opened, &[change("src/code.txt", '.', 'M')]).unwrap();
+            assert_eq!(run(&old.fixture.repo, &["diff", "--name-only", "--", "src"]), "");
+            formats::verify(&old.fixture.repo);
+        }
     }
 }
 
@@ -792,14 +815,18 @@ fn a_sha256_repository_is_not_added_as_a_submodule() {
 fn a_blocked_write_is_one_the_guard_refuses() {
     for (kind, blocked) in [
         (Kind::FilesSha1, None),
-        (Kind::FilesSha256, Some(sgd_core::READ_ONLY)),
+        (Kind::FilesSha256, Some(sgd_core::NOT_YET_WITH_SHA256)),
         (Kind::ReftableSha1, Some(sgd_core::READ_ONLY_REFTABLE)),
     ] {
         let scene = Scene::new(kind, "blocked");
         let git = common::native([]);
-        let stage = || git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]);
-        assert_eq!(stage().is_err(), blocked.is_some());
-        assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::Stage), blocked);
+        assert_eq!(git.create_branch(&scene.repo, "new").is_err(), blocked.is_some());
+        assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::CreateBranch), blocked);
+        let blocked = blocked.filter(|_| kind != Kind::FilesSha256);
+        assert_eq!(git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]).is_err(), blocked.is_some());
+        for write in [sgd_core::WriteKind::Stage, sgd_core::WriteKind::Unstage, sgd_core::WriteKind::Commit] {
+            assert_eq!(git.write_blocked(&scene.repo, write), blocked);
+        }
     }
 }
 
@@ -828,8 +855,8 @@ fn leftovers(scene: &Scene, locks: bool) -> Vec<PathBuf> {
     made
 }
 
-/// Nothing is put in order in a repository that is not written: opening, reading and the refused writes leave the files
-/// of a dead write where they are. A write in a SHA-1 repository does remove them, so they are the real thing.
+/// Nothing is put in order by what does not write: opening, reading and the refused writes leave the files of a dead write
+/// where they are. A write does remove them, so they are the real thing, and it removes the same with both formats.
 #[test]
 fn what_a_dead_write_left_stays_in_a_sha256_repository() {
     let mut wrong = Vec::new();
@@ -854,17 +881,7 @@ fn what_a_dead_write_left_stays_in_a_sha256_repository() {
             }
         }
         // these need nothing but the scene
-        let ready = [
-            "stage",
-            "unstage",
-            "commit",
-            "switch",
-            "create_branch",
-            "delete_branch",
-            "merge_branch",
-            "stash",
-            "fetch",
-        ];
+        let ready = ["switch", "create_branch", "delete_branch", "merge_branch", "stash", "fetch"];
         let rows: Vec<Row> = writes().into_iter().filter(|row| ready.contains(&row.name)).collect();
         assert_eq!(rows.len(), ready.len());
         for Row { name, call, .. } in rows {
@@ -880,6 +897,17 @@ fn what_a_dead_write_left_stays_in_a_sha256_repository() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
+    let kept = [Kind::FilesSha1, Kind::FilesSha256].map(|kind| {
+        let scene = Scene::new(kind, "leftovers");
+        let made = leftovers(&scene, false);
+        common::native([]).stage(&scene.repo, &[change("src/code.txt", '.', 'M')]).unwrap();
+        assert!(!made[0].exists(), "{kind:?}: a write did not remove {}", made[0].display());
+        formats::verify(&scene.fixture.repo);
+        let files: Vec<bool> = made.iter().map(|path| path.exists()).collect();
+        (files, scene.fixture.neutral(&formats::refs(&scene.fixture.repo)))
+    });
+    assert_eq!(kept[0], kept[1], "what a write leaves with SHA-1 and with SHA-256 names");
+
     let scene = Scene::new(Kind::FilesSha1, "leftovers");
     let made = leftovers(&scene, false);
     let git = common::native([]);
@@ -888,4 +916,326 @@ fn what_a_dead_write_left_stays_in_a_sha256_repository() {
     let side = made.iter().filter(|path| path.starts_with(&scene.side.git_directory));
     let kept: Vec<_> = side.chain(&made[..1]).filter(|path| path.exists()).collect();
     assert!(kept.is_empty(), "a write with SHA-1 did not remove {kept:?}");
+}
+
+/// What `git replace` (or a graft) puts in the place of something the writes read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replaced {
+    Commits,
+    Trees,
+    Files,
+    Parents,
+    Ancestor,
+    Grafts,
+}
+
+/// The commits a write starts from: the branches, the stashes and the commit of the stopped cherry-pick.
+const TIPS: [&str; 7] = ["main", "side", "gone", "feature/größe", "refs/remotes/origin/main", "stash@{0}", "stash@{1}"];
+
+fn replace(scene: &Scene, what: Replaced) {
+    let repo = &scene.fixture.repo;
+    let ask = |args: &[&str]| formats::git_at(20, repo, args).trim().to_string();
+    let set = |old: &str, new: &str| {
+        if old != new {
+            run(repo, &["replace", "--force", old, new]);
+        }
+    };
+    let root = ask(&["rev-list", "--max-parents=0", "main"]).lines().next().unwrap().to_string();
+    let mut tips: Vec<String> = TIPS.iter().map(|tip| ask(&["rev-parse", tip])).collect();
+    tips.sort();
+    tips.dedup();
+    let other_file = common::run_input(repo, "the content that is read instead\n", &["hash-object", "-w", "--stdin"]);
+    let entry = format!("100644 blob {}\tinstead.txt\n", other_file.trim());
+    let other_tree = common::run_input(repo, &entry, &["mktree"]).trim().to_string();
+    let read: Vec<(String, String, String)> = tips
+        .iter()
+        .map(|tip| {
+            (tip.clone(), ask(&["rev-parse", &format!("{tip}^{{tree}}")]), ask(&["rev-parse", &format!("{tip}^@")]))
+        })
+        .collect();
+    let commit = |tree: &str, parents: &str| {
+        let mut args = vec!["commit-tree", tree, "-m", "another commit"];
+        parents.lines().for_each(|parent| args.extend(["-p", parent]));
+        ask(&args)
+    };
+    match what {
+        Replaced::Commits => read.iter().for_each(|(tip, _, parents)| set(tip, &commit(&other_tree, parents))),
+        Replaced::Trees => read.iter().for_each(|(_, tree, _)| set(tree, &other_tree)),
+        Replaced::Files => {
+            for line in ask(&["ls-files", "--stage"]).lines() {
+                let id = line.split(' ').nth(1).unwrap();
+                if line.starts_with("100") {
+                    set(id, other_file.trim());
+                }
+            }
+        }
+        Replaced::Parents => {
+            for (tip, tree, _) in read.iter().filter(|(tip, ..)| *tip != root) {
+                set(tip, &commit(tree, ""));
+            }
+        }
+        Replaced::Ancestor => {
+            for pair in [["main", "side"], ["side", "feature/größe"], ["main", "feature/größe"]] {
+                let base = ask(&["merge-base", pair[0], pair[1]]);
+                if !tips.contains(&base) {
+                    set(&base, &commit(&other_tree, ""));
+                }
+            }
+        }
+        Replaced::Grafts => {
+            let lines: Vec<String> = tips.iter().filter(|tip| **tip != root).map(|tip| format!("{tip}\n")).collect();
+            let folder = scene.repo.common_directory.join("info");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("grafts"), lines.concat()).unwrap();
+        }
+    }
+}
+
+/// Every file of the sandbox that Git's own answers do not cover, and those answers.
+fn left_behind(scene: &Scene, outcome: &anyhow::Result<()>) -> Vec<String> {
+    let root = &scene.fixture.sandbox.root;
+    let neutral = |text: String| text.replace(&slashed(root), "<root>");
+    let mut left = vec![if outcome.is_ok() { "done".to_string() } else { "an error".to_string() }];
+    for place in [&scene.fixture.repo, &scene.fixture.side, &scene.fixture.stopped] {
+        if !place.exists() {
+            left.push(format!("no {}", place.file_name().unwrap().to_string_lossy()));
+            continue;
+        }
+        let plain = |args: &[&str]| {
+            let output = formats::git_output(place, 50, None, &[&["--no-replace-objects"], args].concat());
+            neutral(String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned())
+        };
+        left.extend(plain(&["ls-files", "--stage"]).lines().map(|line| format!("index {line}")));
+        left.push(plain(&["log", "-1", "--format=HEAD %H tree %T parents %P %B"]));
+        left.push(plain(&["symbolic-ref", "HEAD"]));
+        left.extend(plain(&["reflog", "show", "--format=%H %gs"]).lines().map(|line| format!("log {line}")));
+    }
+    let repo = &scene.fixture.repo;
+    left.extend(run(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]).lines().map(String::from));
+    left.push(neutral(run(repo, &["worktree", "list", "--porcelain"])));
+    left.push(neutral(run(repo, &["config", "--local", "--list"])));
+    left.push(run(&root.join("origin.git"), &["for-each-ref"]));
+    for (path, (_, bytes)) in formats::snapshot(root) {
+        let name = slashed(path.strip_prefix(root).unwrap());
+        if !name.contains(".git/") && !name.starts_with("origin.git") && !name.ends_with(".git") {
+            left.push(format!("{name}: {:?}", bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())));
+        }
+    }
+    // the address in `.gitmodules` is that of this sandbox, and so are the ids of what holds it
+    if repo.join(".gitmodules").exists() {
+        let head = recorded(repo, &["rev-parse", "HEAD"]);
+        // (what replaces that commit holds its tree)
+        let instead = format!("refs/replace/{} ", head.trim());
+        for line in left.iter_mut().filter(|line| line.starts_with(&instead)) {
+            *line = format!(
+                "{instead}<{}>",
+                recorded(repo, &["log", "-1", "--format=%P %s", &line[instead.len()..]]).trim()
+            );
+        }
+        for revision in ["HEAD", "HEAD^{tree}", "HEAD:.gitmodules", ":.gitmodules"] {
+            let id = recorded(repo, &["rev-parse", revision]);
+            left.iter_mut().for_each(|line| *line = line.replace(id.trim(), &format!("<{revision}>")));
+        }
+    }
+    left.iter_mut().for_each(|line| *line = line.replace(&slashed(root), "<root>"));
+    left.sort();
+    left
+}
+
+fn dated() -> Vec<(String, String)> {
+    ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|name| (name.to_string(), "1600200000 +0000".to_string())).to_vec()
+}
+
+fn gits() -> Git {
+    let git = Git::with_environment(common::git_executable(), dated());
+    git.locations().confirmed();
+    git
+}
+
+/// Runs `check` for each item, a few at a time, and returns what they said.
+fn in_turns<T: Send>(items: Vec<T>, check: impl Fn(T) -> Option<String> + Sync) -> Vec<String> {
+    // one first: `common::prepare` changes the environment
+    drop(Scene::new(Kind::FilesSha1, "first"));
+    let items = std::sync::Mutex::new(items);
+    let said = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                loop {
+                    let Some(item) = items.lock().unwrap().pop() else { return };
+                    let answer = check(item);
+                    said.lock().unwrap().extend(answer);
+                }
+            });
+        }
+    });
+    let mut said = said.into_inner().unwrap();
+    said.sort();
+    said
+}
+
+/// These read no object whose replacement could change the result.
+const PROVEN_WITH_REPLACED: &[&str] = &[
+    "create_branch",
+    "move_worktree",
+    "lock_worktree",
+    "unlock_worktree",
+    "save_remote",
+    "sync_submodule_url",
+    "turn_off_git_speed_ups",
+];
+
+/// The command route of the tests has no Abort for a merge.
+const NOT_BY_COMMANDS: &[&str] = &["abort_merge"];
+
+/// What differs between the write by the engine and by Git with `what` replaced. A refusal by name that changed nothing is
+/// no difference when `may_refuse`.
+fn twins_differ(row: &Row, what: Replaced, may_refuse: bool) -> Option<String> {
+    let made = || {
+        let scene = Scene::new(Kind::FilesSha1, "replaced");
+        (row.before)(&scene);
+        replace(&scene, what);
+        scene
+    };
+    let ours = made();
+    let before = formats::snapshot(&ours.fixture.sandbox.root);
+    let outcome = (row.call)(&common::native(dated()), &ours);
+    if let Err(error) = &outcome
+        && may_refuse
+        && unsupported(error).is_some()
+    {
+        let changed = differences(&ours, &before);
+        return (!changed.is_empty()).then(|| format!("{} {what:?}: refused, but changed {changed:?}", row.name));
+    }
+    if NOT_BY_COMMANDS.contains(&row.name) {
+        return Some(format!("{} {what:?}: has no twin", row.name));
+    }
+    let theirs = made();
+    let answer = (row.call)(&gits(), &theirs);
+    let (left, right) = (left_behind(&ours, &outcome), left_behind(&theirs, &answer));
+    let only = |a: &[String], b: &[String]| a.iter().filter(|line| !b.contains(line)).cloned().collect::<Vec<_>>();
+    (left != right).then(|| {
+        format!(
+            "{} {what:?}: ours {outcome:?} {:#?}\nGit {answer:?} {:#?}",
+            row.name,
+            only(&left, &right),
+            only(&right, &left)
+        )
+    })
+}
+
+const REPLACED: [Replaced; 5] =
+    [Replaced::Commits, Replaced::Trees, Replaced::Files, Replaced::Parents, Replaced::Ancestor];
+
+/// libgit2 does not read what `git replace` put in the place of an object. Before the guard a merge, a cherry-pick, a
+/// switch, an undo, a squash, a stash, the staging of lines and others reported success with another result than Git's.
+#[test]
+fn with_replaced_objects_a_write_does_as_git_or_is_refused_by_name() {
+    let cases = writes().into_iter().flat_map(|row| REPLACED.map(|what| (row.name, what))).collect();
+    let wrong = in_turns(cases, |(name, what)| {
+        let row = writes().into_iter().find(|row| row.name == name).unwrap();
+        if PROVEN_WITH_REPLACED.contains(&name) {
+            return twins_differ(&row, what, false);
+        }
+        let scene = Scene::new(Kind::FilesSha1, "replaced");
+        (row.before)(&scene);
+        replace(&scene, what);
+        // packed or not
+        if what == Replaced::Trees {
+            run(&scene.fixture.repo, &["pack-refs", "--all"]);
+        }
+        let before = formats::snapshot(&scene.fixture.sandbox.root);
+        let error = (row.call)(&common::native(dated()), &scene).err();
+        let changed = differences(&scene, &before);
+        let named = error.as_ref().is_some_and(|error| {
+            unsupported(error).is_some()
+                && (format!("{error:#}").contains("git replace") || REFUSED_FOR_EVERY_REPOSITORY.contains(&name))
+        });
+        (!named || !changed.is_empty()).then(|| format!("{name} {what:?}: {error:?}, changed {changed:?}"))
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// libgit2 follows `info/grafts`. Dropping a stash whose commit was grafted succeeded where Git refuses it.
+#[test]
+fn with_grafted_commits_a_write_does_as_git_or_is_refused_by_name() {
+    let wrong = in_turns(writes(), |row| twins_differ(&row, Replaced::Grafts, true));
+    // (the engine aborts the merge; there is nothing to compare it with)
+    let wrong: Vec<_> = wrong.into_iter().filter(|said| !said.ends_with("has no twin")).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Other names for the replacements, or none of them, come from the environment. Nothing that reads objects goes on then.
+#[test]
+fn with_replacements_named_by_the_environment_a_write_is_refused() {
+    let variables = [("GIT_REPLACE_REF_BASE", "refs/other/"), ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_GRAFT_FILE", "x")];
+    let cases = writes().into_iter().flat_map(|row| variables.map(|variable| (row.name, variable))).collect();
+    let wrong = in_turns(cases, |(name, (variable, value))| {
+        if PROVEN_WITH_REPLACED.contains(&name) {
+            return None;
+        }
+        let row = writes().into_iter().find(|row| row.name == name).unwrap();
+        let scene = Scene::new(Kind::FilesSha1, "variable");
+        (row.before)(&scene);
+        let before = formats::snapshot(&scene.fixture.sandbox.root);
+        let error = (row.call)(&common::native([(variable.to_string(), value.to_string())]), &scene).err();
+        let changed = differences(&scene, &before);
+        let named = error.as_ref().is_some_and(|error| unsupported(error).is_some());
+        (!named || !changed.is_empty()).then(|| format!("{name} {variable}: {error:?}, changed {changed:?}"))
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The repository of a submodule has replacements of its own: its files are not moved by commits Git reads otherwise.
+#[test]
+fn a_submodule_with_replaced_objects_is_left_alone() {
+    let names = [
+        "initialize_submodules",
+        "check_out_recorded_submodules",
+        "check_out_latest_submodule",
+        "sync_submodule_url",
+        "remove_submodule",
+    ];
+    for name in names {
+        let scene = Scene::new(Kind::FilesSha1, "inside");
+        let row = writes().into_iter().find(|row| row.name == name).unwrap();
+        (row.before)(&scene);
+        let modules = scene.repo.common_directory.join("modules").join("library");
+        let other = common::run_input(&scene.fixture.repo, "", &["mktree"]);
+        let tree = recorded(&scene.fixture.sandbox.path(&["library"]), &["rev-parse", "HEAD^{tree}"]);
+        let folder = modules.join("refs").join("replace");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(tree.trim()), other).unwrap();
+        // (removing one takes its locks before it looks, which changes the time of a folder)
+        let kept = || {
+            let files = formats::snapshot(&scene.fixture.sandbox.root).into_iter();
+            files.map(|(path, (time, bytes))| (path, bytes.is_some().then_some(time), bytes)).collect::<Vec<_>>()
+        };
+        let before = kept();
+        let error = (row.call)(&common::native([]), &scene).expect_err(name);
+        assert!(format!("{error:#}").contains("replace"), "{name}: {error:#}");
+        assert!(kept() == before, "{name}: something changed");
+    }
+}
+
+/// What the app disables follows the repository: at its opening, and at the next status after `git replace`.
+#[test]
+fn a_write_is_blocked_once_an_object_is_replaced() {
+    for (what, write, reason) in [
+        (Replaced::Trees, WriteKind::Commit, NOT_YET_WITH_REPLACED),
+        (Replaced::Grafts, WriteKind::DropStash, NOT_YET_WITH_GRAFTS),
+    ] {
+        let scene = Scene::new(Kind::FilesSha1, "blocked");
+        let git = common::native([]);
+        let location = git.open(&scene.fixture.repo).unwrap();
+        assert_eq!(git.write_blocked(&location, write), None);
+        replace(&scene, what);
+        // the status itself does not follow them yet either
+        let _ = git.status(&location);
+        assert_eq!(git.write_blocked(&location, write), Some(reason));
+        assert_eq!(git.write_blocked(&location, WriteKind::CreateBranch), None);
+        let again = common::native([]);
+        let location = again.open(&scene.fixture.repo).unwrap();
+        assert_eq!(again.write_blocked(&location, write), Some(reason));
+    }
 }

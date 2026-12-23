@@ -869,7 +869,7 @@ fn removal_message(lost: &str, ignored: bool) -> String {
     let ignored = if ignored { " Files in it that Git ignores are deleted too." } else { "" };
     format!(
         "Its files are deleted from this checkout and the removal is staged with .gitmodules; commit to record it.{lost}\
-         {ignored} Git keeps its repository under .git/modules, so its commits stay."
+         {ignored} Its repository stays under .git/modules, so its commits stay."
     )
 }
 
@@ -1063,11 +1063,11 @@ impl Handles {
         };
         match self.inside_count(entry, cx) {
             Some(inside) if inside > 0 => risks.push(format!(
-                "{name} has {} inside: Git keeps them, or stops if the other commit changes the same files.",
+                "{name} has {} inside: they are kept, or nothing is changed if the other commit changes the same files.",
                 if inside == 1 { "1 change".to_string() } else { format!("{} changes", group(inside)) }
             )),
             _ if status_says_inside() => risks.push(format!(
-                "{name} has changes inside: Git keeps them, or stops if the other commit changes the same files."
+                "{name} has changes inside: they are kept, or nothing is changed if the other commit changes the same files."
             )),
             _ => {}
         }
@@ -1080,7 +1080,7 @@ impl Handles {
             )),
             // An unreadable count must not read as "none would be lost".
             Some(None) => risks.push(format!(
-                "{name} has commits checked out on no branch that Git could not count; moving away may leave some \
+                "{name} has commits checked out on no branch that could not be counted; moving away may leave some \
                  behind. Git's reflog keeps them for a while."
             )),
             _ => {}

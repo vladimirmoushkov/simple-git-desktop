@@ -1006,6 +1006,116 @@ fn a_panic_in_the_first_checkout_of_a_new_submodule_is_taken_back_and_the_next_i
     assert!(ours.join("libs/lib/deep/inner/inner.txt").is_file());
 }
 
+/// `git submodule deinit`, or somebody's hand, empties the folder of a submodule, and its repository stays, with its index.
+/// Initialize and Update write every file again, whether that repository is at the recorded commit or at another. Where
+/// the folder still has its `.git` file, Git leaves the deleted files deleted.
+#[test]
+fn a_submodule_whose_folder_was_emptied_gets_its_files_back_where_git_gives_them_back() {
+    for (how, init) in [
+        ("deinit", true),
+        ("contents", true),
+        ("contents", false),
+        ("folder", false),
+        ("files", true),
+        ("files", false),
+    ] {
+        for moved in [false, true] {
+            let fixture = fixture(&format!("sm_emptied_{how}_{init}_{moved}"));
+            let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+            let update = ["submodule", "--quiet", "update", "--recursive", "--", "libs/lib"];
+            let first = ["submodule", "--quiet", "update", "--init", "--recursive", "--", "libs/lib"];
+            for copy in [&oracle, &ours] {
+                run_with(&NO_SYSTEM, copy, &first);
+                let folder = copy.join("libs/lib");
+                if moved {
+                    run(&folder, &["checkout", "--quiet", "HEAD~1"]);
+                }
+                match how {
+                    "deinit" => drop(run(copy, &["submodule", "--quiet", "deinit", "--force", "libs/lib"])),
+                    "files" => std::fs::remove_file(folder.join("lib.txt")).unwrap(),
+                    _ => std::fs::remove_dir_all(&folder).unwrap(),
+                }
+                if how == "contents" {
+                    std::fs::create_dir(&folder).unwrap();
+                }
+                assert!(!folder.join("lib.txt").exists());
+            }
+            run_with(&NO_SYSTEM, &oracle, if init { &first } else { &update });
+            let git = native();
+            let (at, paths) = (location(&git, &ours), ["libs/lib".to_string()]);
+            let result = if init {
+                git.initialize_submodules(&at, &paths, None, &Cancel::new())
+            } else {
+                git.check_out_recorded_submodules(&at, &paths, None, &Cancel::new())
+            };
+            result.unwrap_or_else(|error| panic!("{how}, init {init}, moved {moved}: {error:#}"));
+            assert_eq!(oracle.join("libs/lib/lib.txt").is_file(), how != "files", "{how}, init {init}, moved {moved}");
+            println!("{how}, init {init}, moved {moved}");
+            assert_twins(&oracle, &ours);
+        }
+    }
+}
+
+/// Somebody put a file of their own into the emptied folder, with the name of a tracked one. Git's checkout replaces it. The
+/// engine refuses by the folder's name, and the file and the repository stay as they are.
+#[test]
+fn a_file_put_into_an_emptied_submodule_folder_is_never_replaced() {
+    for init in [true, false] {
+        let fixture = fixture(&format!("sm_emptied_own_{init}"));
+        let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+        let update = ["submodule", "--quiet", "update", "--init", "--", "libs/lib"];
+        for copy in [&oracle, &ours] {
+            run_with(&NO_SYSTEM, copy, &update);
+            std::fs::remove_dir_all(copy.join("libs/lib")).unwrap();
+            fixture.sandbox.write(copy, "libs/lib/lib.txt", "mine\n");
+        }
+        run_with(&NO_SYSTEM, &oracle, &update);
+        assert_ne!(std::fs::read(oracle.join("libs/lib/lib.txt")).unwrap(), b"mine\n", "Git kept it");
+        let modules = ours.join(".git/modules/libs/lib");
+        let before = (files_of(&ours), files_of(&modules));
+        let git = native();
+        let (at, paths) = (location(&git, &ours), ["libs/lib".to_string()]);
+        let result = if init {
+            git.initialize_submodules(&at, &paths, None, &Cancel::new())
+        } else {
+            git.check_out_recorded_submodules(&at, &paths, None, &Cancel::new())
+        };
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("libs/lib' already exists and is not an empty directory"), "{error}");
+        assert_eq!((files_of(&ours), files_of(&modules)), before, "init {init}");
+    }
+}
+
+/// The hooks of the repository that `deinit` kept run for that checkout as for Git's, and a `post-checkout` that fails is
+/// an error after which the files stay.
+#[test]
+fn the_files_of_an_emptied_submodule_come_back_with_the_hooks_git_runs() {
+    common::require_git_at_least(2, 56); // the hook calls are those of Git 2.56 (`preparing` first)
+    for fails in [false, true] {
+        let fixture = fixture(&format!("sm_emptied_hooks_{fails}"));
+        let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+        let modules = |copy: &Path| copy.join(".git/modules/libs/lib");
+        let update = ["submodule", "--quiet", "update", "--init", "--", "libs/lib"];
+        for copy in [&oracle, &ours] {
+            run_with(&NO_SYSTEM, copy, &update);
+            run(copy, &["submodule", "--quiet", "deinit", "--force", "libs/lib"]);
+            install_hook_log(&modules(copy));
+            if fails {
+                common::write_hook(modules(copy).join("hooks/post-checkout"), "#!/bin/sh\necho no >&2\nexit 1\n")
+                    .unwrap();
+            }
+        }
+        let (worked, said) = git_update(&oracle, &["--init", "--", "libs/lib"]);
+        let git = native_with_shell();
+        let result = git.initialize_submodules(&location(&git, &ours), &["libs/lib".to_string()], None, &Cancel::new());
+        assert_eq!((worked, result.is_ok()), (!fails, !fails), "{said}\n{result:?}");
+        assert_eq!(hook_events(&modules(&ours)), hook_events(&modules(&oracle)), "the hooks differ (right: Git's)");
+        for copy in [&oracle, &ours] {
+            assert!(copy.join("libs/lib/lib.txt").is_file() && copy.join("libs/lib/.git").is_file(), "fails {fails}");
+        }
+    }
+}
+
 /// S5: a move to a commit with the same tree changes no file, but Git writes its index and runs `post-index-change`.
 #[test]
 fn a_move_to_a_commit_with_the_same_tree_runs_the_index_hook_as_git_does() {

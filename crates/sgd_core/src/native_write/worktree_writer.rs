@@ -1001,12 +1001,12 @@ const ROOT_LOOK_EVERY: u32 = 32;
 
 /// A name as a file system that ignores capitals may compare it. It may fold more than the disk does (`ß` and `ss`): what
 /// it finds is only a suspicion, which [`Lost::is_real`] checks on the disk.
-fn fold_name(name: &str) -> String {
+pub(crate) fn fold_name(name: &str) -> String {
     if name.is_ascii() {
-        name.to_ascii_lowercase()
-    } else {
-        name.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
+        return name.to_ascii_lowercase();
     }
+    let name = if cfg!(target_os = "macos") { crate::same_names::composed(name) } else { name.into() };
+    name.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
 }
 
 /// What a disk that ignores capitals makes of the writes of one move (see [`find_clashes`]).

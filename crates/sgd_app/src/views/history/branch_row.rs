@@ -60,6 +60,10 @@ impl HistoryTab {
             .flex_none()
             .flex()
             .flex_row()
+            // (in a narrow sidebar the note goes under the picker instead of being cut)
+            .flex_wrap()
+            .gap_x(px(8.))
+            .gap_y(px(2.))
             .items_center()
             .ml(px(12.))
             .mt(px(8.))
@@ -67,7 +71,6 @@ impl HistoryTab {
             .child(
                 div()
                     .flex_none()
-                    .mr(px(8.))
                     .text_size(px(12.))
                     .text_color(palette.text_muted)
                     .child(crate::controls::a11y::text("history-of", "History of")),
@@ -75,10 +78,7 @@ impl HistoryTab {
             .child(picker_frame(&self.branch_picker, width, self.branch_picker.read(cx).is_open()))
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .ml(px(8.))
-                    .truncate()
+                    .flex_none()
                     .text_size(px(12.))
                     .text_color(palette.text_muted)
                     .relative()

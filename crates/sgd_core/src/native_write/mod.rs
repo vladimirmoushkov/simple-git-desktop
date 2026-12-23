@@ -27,9 +27,9 @@ pub(crate) mod abort;
 pub mod branches;
 pub mod checkout_guards;
 pub mod commit;
-pub(crate) mod declined;
 pub mod config;
 pub mod config_text;
+pub(crate) mod declined;
 pub mod guards;
 pub mod hooks;
 pub mod identity;
@@ -45,6 +45,7 @@ pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
 pub mod refresh;
+pub(crate) mod remote_rules;
 pub mod rewrite;
 pub mod staging;
 pub mod worktree_guard;
@@ -248,15 +249,28 @@ pub struct LockHeld {
     pub lock: String,
 }
 
+impl LockHeld {
+    /// "HEAD.lock exists"; two locks are named together ("HEAD.lock and index.lock exist").
+    pub(crate) fn what(&self) -> String {
+        format!("{} {}", self.lock, if self.lock.contains(" and ") { "exist" } else { "exists" })
+    }
+
+    /// What to do about a lock that nobody holds any more.
+    pub(crate) fn advice(&self) -> String {
+        let what = if self.lock.contains(" and ") { "those files" } else { "that file" };
+        format!("If no Git program is running, remove {what}.")
+    }
+}
+
 impl std::fmt::Display for LockHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // two locks are named together ("HEAD.lock and index.lock")
-        let (verb, what) = if self.lock.contains(" and ") { ("exist", "those files") } else { ("exists", "that file") };
         write!(
             f,
-            "Another program is using this repository, so the attempt to {} did not go ahead and nothing was changed ({} {verb}). \
-             Try again in a moment. If no Git program is running, remove {what}.",
-            self.operation, self.lock
+            "Another program is using this repository, so the attempt to {} did not go ahead and nothing was changed ({}). \
+             Try again in a moment. {}",
+            self.operation,
+            self.what(),
+            self.advice()
         )
     }
 }

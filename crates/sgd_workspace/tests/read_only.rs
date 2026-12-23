@@ -1,8 +1,10 @@
-//! A repository with SHA-256 object names in the app over the built-in engine: it opens and shows everything, and each
-//! command that would write to it is disabled with one sentence (`sgd_core::READ_ONLY`), before a dialog can be filled in.
+//! A repository with SHA-256 object names, and one with its references in a reftable, in the app over the built-in engine: it opens and shows everything, files
+//! are staged and committed, and each other command that would write to it is disabled with one sentence
+//! (`sgd_core::NOT_YET_WITH_SHA256`), before a dialog can be filled in. With a reftable nothing is written yet
+//! (`sgd_core::READ_ONLY_REFTABLE`).
 //!
 //! The same repository is made with SHA-1 names, and the command registry of both is compared in each state of the app: what
-//! only the SHA-1 repository offers has to be the writes, and each write has to be offered there at least once.
+//! only the SHA-1 repository offers has to be the writes that are not proven yet, and each write has to be offered there at least once.
 
 mod common;
 
@@ -11,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{Entity, TestAppContext};
-use sgd_core::{Git, READ_ONLY};
+use sgd_core::{Git, NOT_YET_WITH_SHA256, READ_ONLY_REFTABLE};
 use sgd_workspace::commands::{
     CommandRegistry, changes_commands as changes, cherry_pick_commands as pick, history_commands as history,
     repository_commands as repository, stash_commands as stash, submodule_commands as submodule,
@@ -22,7 +24,7 @@ use sgd_workspace::header::{CloneDialog, HeaderActions, NoHeaderHooks, RowTarget
 use sgd_workspace::selectors::{SelectorRow, SelectorViewModel};
 use sgd_workspace::workflow::{ChangesActions, WorkspaceView};
 
-use common::{Harness, Sandbox, drain, pump, run};
+use common::{Harness, Sandbox, drain, pump, run, status};
 
 const LINES: &str = "a\nb\nc\nd\ne\n";
 
@@ -78,6 +80,25 @@ const WRITES: &[&str] = &[
     submodule::SYNC_URL,
     submodule::ADD,
     submodule::REMOVE,
+];
+
+/// The writes that are offered with SHA-256 names too: staging and unstaging files and lines, and committing.
+const PROVEN: &[&str] = &[
+    changes::STAGE_ALL,
+    changes::UNSTAGE_ALL,
+    changes::STAGE_SELECTED,
+    changes::UNSTAGE_SELECTED,
+    changes::STAGE_FILE,
+    changes::UNSTAGE_FILE,
+    changes::STAGE_LINE,
+    changes::UNSTAGE_LINE,
+    changes::STAGE_LINES,
+    changes::UNSTAGE_LINES,
+    changes::STAGE_HUNK,
+    changes::UNSTAGE_HUNK,
+    changes::COMMIT,
+    pick::MARK_RESOLVED,
+    submodule::STAGE_POINTER,
 ];
 
 struct NoPicker;
@@ -308,7 +329,10 @@ impl App {
 
 fn init(path: &Path, format: &str, bare: bool) {
     std::fs::create_dir_all(path).unwrap();
-    let object_format = format!("--object-format={format}");
+    let object_format = match format {
+        "reftable" => "--ref-format=reftable".to_string(),
+        _ => format!("--object-format={format}"),
+    };
     let mut args = vec!["init", "--quiet", "--initial-branch=main", &object_format];
     args.extend(bare.then_some("--bare"));
     run(path, &args);
@@ -374,23 +398,36 @@ fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     found
 }
 
-/// Compares the commands of the same state in the SHA-1 and the SHA-256 repository; returns the writes SHA-1 offers.
-fn compare(state: &str, sha1: &States, sha256: &States, wrong: &mut Vec<String>) -> BTreeSet<String> {
+/// Another format than SHA-1 with files, for [`init`]: the writes that are offered with it, and what is said at the others.
+type Format = (&'static str, &'static [&'static str], &'static str);
+
+const SHA256: Format = ("sha256", PROVEN, NOT_YET_WITH_SHA256);
+const REFTABLE: Format = ("reftable", &[], READ_ONLY_REFTABLE);
+
+/// Compares the commands of the same state in the SHA-1 repository and one of the format; returns the writes SHA-1 offers.
+fn compare(state: &str, format: Format, sha1: &States, other: &States, wrong: &mut Vec<String>) -> BTreeSet<String> {
+    let (name, proven, said) = format;
     let mut offered = BTreeSet::new();
     for (id, (enabled, _)) in sha1 {
-        let (enabled_256, reason) = &sha256[id];
+        let (enabled_there, reason) = &other[id];
         if WRITES.contains(&id.as_str()) {
             if *enabled {
                 offered.insert(id.clone());
             }
-            if *enabled_256 {
-                wrong.push(format!("{state}: {id} is offered with SHA-256"));
-            } else if *enabled && reason != READ_ONLY {
+            if proven.contains(&id.as_str()) {
+                if enabled != enabled_there {
+                    wrong.push(format!(
+                        "{state}: {id} is {enabled} with SHA-1 and {enabled_there} with {name}: {reason}"
+                    ));
+                }
+            } else if *enabled_there {
+                wrong.push(format!("{state}: {id} is offered with {name}"));
+            } else if *enabled && reason != said {
                 wrong.push(format!("{state}: {id} is disabled with {reason:?}"));
             }
-        } else if enabled != enabled_256 && id != changes::CLEAR_LINES {
+        } else if enabled != enabled_there && id != changes::CLEAR_LINES {
             // (no line can be picked where none can be staged, so there is none to clear)
-            wrong.push(format!("{state}: {id} is {enabled} with SHA-1 and {enabled_256} with SHA-256, and no write"));
+            wrong.push(format!("{state}: {id} is {enabled} with SHA-1 and {enabled_there} with {name}, and no write"));
         }
     }
     offered
@@ -400,7 +437,16 @@ fn compare(state: &str, sha1: &States, sha256: &States, wrong: &mut Vec<String>)
 type Step = fn(&App, &mut TestAppContext);
 
 #[gpui::test]
-fn every_write_is_disabled_with_the_reason_in_a_sha256_repository(cx: &mut TestAppContext) {
+fn every_other_write_is_disabled_with_the_reason_in_a_sha256_repository(cx: &mut TestAppContext) {
+    every_other_write_is_disabled_with_the_reason(cx, SHA256);
+}
+
+#[gpui::test]
+fn every_write_is_disabled_with_the_reason_in_a_repository_with_a_reftable(cx: &mut TestAppContext) {
+    every_other_write_is_disabled_with_the_reason(cx, REFTABLE);
+}
+
+fn every_other_write_is_disabled_with_the_reason(cx: &mut TestAppContext, other: Format) {
     let steps: [(&str, Step); 8] = [
         ("just opened", |_, _| {}),
         ("a changed file", |app, cx| app.select_change(cx, "loose.txt", false)),
@@ -424,7 +470,7 @@ fn every_write_is_disabled_with_the_reason_in_a_sha256_repository(cx: &mut TestA
         }),
     ];
     let mut sides = Vec::new();
-    for format in ["sha1", "sha256"] {
+    for format in ["sha1", other.0] {
         let sandbox = Sandbox::new("read_only");
         let path = repository(&sandbox, format);
         let before = files(&sandbox.root);
@@ -433,15 +479,15 @@ fn every_write_is_disabled_with_the_reason_in_a_sha256_repository(cx: &mut TestA
         for (_, step) in steps {
             step(&app, cx);
             states.push(app.states(cx));
-            if format == "sha256" {
+            if format != "sha1" {
                 // the keyboard and the menus go through the same registry
-                for id in WRITES {
+                for id in WRITES.iter().filter(|id| !other.1.contains(id)) {
                     assert!(!app.execute(cx, id), "{id} ran");
                 }
             }
         }
         let menus = app.row_menus(cx);
-        if format == "sha256" {
+        if format != "sha1" {
             app.settle(cx);
             assert!(!app.harness.is_dialog_open(cx));
             let after = files(&sandbox.root);
@@ -454,11 +500,12 @@ fn every_write_is_disabled_with_the_reason_in_a_sha256_repository(cx: &mut TestA
                 .collect();
             assert!(changed.is_empty(), "{changed:?}");
             // the rows' own buttons, and Commit
+            let said = other.1.is_empty().then_some(other.2);
             let (loose, staged) = (app.harness.unstaged(cx, "loose.txt"), app.harness.staged(cx, "staged.txt"));
-            assert_eq!(ChangesActions::file_stage_reason(&loose).as_deref(), Some(READ_ONLY));
-            assert_eq!(ChangesActions::file_stage_reason(&staged).as_deref(), Some(READ_ONLY));
+            assert_eq!(ChangesActions::file_stage_reason(&loose).as_deref(), said);
+            assert_eq!(ChangesActions::file_stage_reason(&staged).as_deref(), said);
             let reason = app.harness.composer.read_with(cx, |composer, cx| composer.commit_blocked_reason(cx));
-            assert_eq!(reason.as_deref(), Some(READ_ONLY));
+            assert_eq!(reason.as_deref(), said);
             assert_eq!(app.harness.message(cx), "A message");
         }
         sides.push((states, menus));
@@ -466,7 +513,7 @@ fn every_write_is_disabled_with_the_reason_in_a_sha256_repository(cx: &mut TestA
     let mut wrong = Vec::new();
     let mut offered = BTreeSet::new();
     for (index, (name, _)) in steps.iter().enumerate() {
-        offered.extend(compare(name, &sides[0].0[index], &sides[1].0[index], &mut wrong));
+        offered.extend(compare(name, other, &sides[0].0[index], &sides[1].0[index], &mut wrong));
     }
     for id in WRITES {
         let elsewhere = [
@@ -498,9 +545,18 @@ fn every_write_is_disabled_with_the_reason_in_a_sha256_repository(cx: &mut TestA
 }
 
 #[gpui::test]
-fn a_stopped_cherry_pick_and_a_branch_behind_offer_nothing_with_sha256(cx: &mut TestAppContext) {
+fn a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing_with_sha256(cx: &mut TestAppContext) {
+    a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing(cx, SHA256);
+}
+
+#[gpui::test]
+fn a_stopped_cherry_pick_and_a_branch_behind_offer_nothing_with_a_reftable(cx: &mut TestAppContext) {
+    a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing(cx, REFTABLE);
+}
+
+fn a_stopped_cherry_pick_and_a_branch_behind_offer_the_same_or_nothing(cx: &mut TestAppContext, other: Format) {
     let mut sides = Vec::new();
-    for format in ["sha1", "sha256"] {
+    for format in ["sha1", other.0] {
         let sandbox = Sandbox::new("read_only_stopped");
         let origin = sandbox.path(&["origin.git"]);
         init(&origin, format, true);
@@ -539,7 +595,7 @@ fn a_stopped_cherry_pick_and_a_branch_behind_offer_nothing_with_sha256(cx: &mut 
     }
     let (mut wrong, mut offered) = (Vec::new(), BTreeSet::new());
     for (index, name) in ["behind", "different", "conflict", "resolved"].iter().enumerate() {
-        offered.extend(compare(name, &sides[0][index], &sides[1][index], &mut wrong));
+        offered.extend(compare(name, other, &sides[0][index], &sides[1][index], &mut wrong));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     for id in [
@@ -566,8 +622,69 @@ impl App {
     }
 }
 
-/// Opened from the submodule list, a SHA-256 submodule of a SHA-1 repository is only read, and the superproject keeps its
-/// commands; the other way round the superproject is only read and the submodule is written.
+/// Stage a part of a file and take it back, stage all, unstage all, stage again and commit, by the commands: the same in both formats.
+#[gpui::test]
+fn files_are_staged_and_committed_in_a_sha256_repository(cx: &mut TestAppContext) {
+    let mut sides = Vec::new();
+    for format in ["sha1", "sha256"] {
+        let sandbox = Sandbox::new("read_only_commit");
+        let path = repository(&sandbox, format);
+        let app = App::opened(cx, &path);
+        let mut seen = Vec::new();
+        let staged = || run(&path, &["diff", "--cached", "--no-color", "--", "loose.txt"]);
+        assert_eq!(staged(), "", "{format}");
+        app.select_change(cx, "loose.txt", false);
+        assert!(app.execute(cx, changes::STAGE_HUNK), "{format}: no part was staged");
+        app.settle(cx);
+        // (the first line has the ids)
+        let part: Vec<String> = staged().lines().filter(|line| !line.starts_with("index ")).map(String::from).collect();
+        assert!(part.len() > 4, "{format}: {part:?}");
+        seen.push((part, Vec::new()));
+        app.select_change(cx, "loose.txt", true);
+        assert!(app.execute(cx, changes::UNSTAGE_HUNK), "{format}: no part was unstaged");
+        app.settle(cx);
+        assert_eq!(staged(), "", "{format}");
+        for id in [changes::STAGE_ALL, changes::UNSTAGE_ALL, changes::STAGE_ALL] {
+            assert!(app.execute(cx, id), "{format}: {id} did not run");
+            app.settle(cx);
+            seen.push((app.harness.staged_paths(cx), app.harness.unstaged_paths(cx)));
+            seen.push((status(&path).into_iter().map(|(code, path)| format!("{code} {path}")).collect(), Vec::new()));
+        }
+        assert_eq!(seen[1].0.len(), 4, "{format}: {seen:?}");
+        assert!(seen[1].1.is_empty() && seen[3].0.is_empty(), "{format}: {seen:?}");
+        app.harness.type_message(cx, "From the app");
+        assert!(app.execute(cx, changes::COMMIT), "{format}: no commit");
+        app.settle(cx);
+        assert_eq!(status(&path), [], "{format}");
+        assert_eq!(app.harness.message(cx), "");
+        // the commit just made: the button beside it and its command say that it can't be undone here
+        let (enabled, reason) = app.states(cx)[changes::UNDO_LAST_COMMIT].clone();
+        assert_eq!(enabled, format == "sha1", "{reason}");
+        let shown = app.harness.composer.read_with(cx, |composer, cx| {
+            assert!(composer.has_pending_commit());
+            composer.undo_tooltip(cx)
+        });
+        if enabled {
+            assert!(shown.starts_with("Undo “From the app”."), "{shown}");
+        } else {
+            assert_eq!((reason.as_str(), shown.as_str()), (NOT_YET_WITH_SHA256, NOT_YET_WITH_SHA256));
+        }
+        run(&path, &["fsck", "--strict"]);
+        assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "From the app");
+        assert_eq!(run(&path, &["rev-parse", "HEAD"]).trim().len(), if format == "sha1" { 40 } else { 64 });
+        seen.push((
+            run(&path, &["show", "--format=", "--name-status", "HEAD"]).lines().map(String::from).collect(),
+            vec![],
+        ));
+        app.select_commits(cx, 1);
+        app.harness.history.read_with(cx, |history, _| assert_eq!(history.commits()[0].subject, "From the app"));
+        sides.push(seen);
+    }
+    assert_eq!(sides[0], sides[1]);
+}
+
+/// Opened from the submodule list, a SHA-256 submodule of a SHA-1 repository offers what is proven,
+/// and the superproject keeps its commands; the other way round the superproject offers less.
 #[gpui::test]
 fn a_superproject_and_its_submodule_follow_their_own_formats(cx: &mut TestAppContext) {
     for (outside, inside) in [("sha1", "sha256"), ("sha256", "sha1")] {
@@ -587,17 +704,17 @@ fn a_superproject_and_its_submodule_follow_their_own_formats(cx: &mut TestAppCon
         sandbox.write(&path.join("library"), "library.txt", "changed\n");
 
         let app = App::opened(cx, &path);
-        let only_read = |app: &App, cx: &mut TestAppContext| {
-            let (enabled, reason) = app.states(cx)[changes::STAGE_ALL].clone();
-            assert_eq!(enabled, reason != READ_ONLY, "{reason}");
+        let blocked = |app: &App, cx: &mut TestAppContext| {
+            let (enabled, reason) = app.states(cx)[repository::NEW_BRANCH].clone();
+            assert_eq!(enabled, reason != NOT_YET_WITH_SHA256, "{reason}");
             !enabled
         };
-        assert_eq!(only_read(&app, cx), outside == "sha256", "the superproject, {outside}");
+        assert_eq!(blocked(&app, cx), outside == "sha256", "the superproject, {outside}");
         app.open(cx, &path.join("library"));
-        assert_eq!(only_read(&app, cx), inside == "sha256", "the submodule, {inside}");
+        assert_eq!(blocked(&app, cx), inside == "sha256", "the submodule, {inside}");
         // and back: what one repository said does not stay for the other
         app.open(cx, &path);
-        assert_eq!(only_read(&app, cx), outside == "sha256", "the superproject again, {outside}");
+        assert_eq!(blocked(&app, cx), outside == "sha256", "the superproject again, {outside}");
     }
 }
 

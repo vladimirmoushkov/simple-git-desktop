@@ -12,9 +12,10 @@ use crate::kit::{ic, icon};
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
-use crate::views::sidebar_pane::{command_button, probed};
+use crate::views::sidebar_pane::{command_button, probed, text_node};
 
 const HEADLINE: &str = "Merge in progress";
+const STEPS: &str = "Resolve any conflicts, then commit.";
 
 /// An entity the window shows between the status row and the body, uncached.
 pub struct MergeBannerView {
@@ -62,8 +63,12 @@ impl Render for MergeBannerView {
                     .a11y(A11y::status(HEADLINE, LiveSetting::Polite))
                     .flex_1()
                     .min_w(px(0.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(HEADLINE),
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_x(px(8.))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(HEADLINE))
+                    .child(div().text_color(palette.text_muted).child(text_node("merge-steps", STEPS))),
             )
             .child(div().flex_none().ml(px(12.)).child(probed("merge:abort", abort)))
             .into_any_element()

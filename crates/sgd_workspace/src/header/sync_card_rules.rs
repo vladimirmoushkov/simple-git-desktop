@@ -1,7 +1,7 @@
 //! Port of `Header/SyncCardRules.cs`: the texts of the sync button's commits card and of its accessible summary, from
 //! the status and the sync verb (`SyncRules`), as pure functions. The card and the button agree: its headers count
 //! the commits the button counts (the status's ahead and behind), and a diverged branch is resolved in a terminal, as
-//! the Resolve verb and the disabled Pull ("Git cannot fast-forward it") say.
+//! the Resolve verb and the disabled Pull ("it cannot be fast-forwarded") say.
 
 use chrono::{DateTime, Utc};
 use sgd_core::{Commit, GitCommitRange, GitSyncTips, RepositoryStatus, SYNC_COMMIT_LIMIT};
@@ -313,7 +313,7 @@ impl SyncCardRules {
     }
 
     /// The one line for `SyncCardKind::Message`, in the words of the button's tooltip: its first line (the action:
-    /// "Add a remote to publish this repository", "Merge in progress. Continue in a terminal", "Reading remotes…"),
+    /// "Add a remote to publish this repository", "Merge in progress. Resolve, then commit", "Reading remotes…"),
     /// except where that line is only the fallback Fetch and the state says more: "Detached HEAD", "Bare repository",
     /// and for a branch without commits the reason Push gives ("This branch has no commits yet").
     pub fn message(verb: SyncVerb, status: &RepositoryStatus, tooltip: &str, is_worktree: bool) -> String {

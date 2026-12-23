@@ -206,15 +206,16 @@ pub(crate) fn submodule_git_directory(directory: &Path) -> Option<PathBuf> {
     candidate.join("HEAD").is_file().then_some(candidate)
 }
 
-/// Sizes and write times of the submodule's index, HEAD, HEAD's branch, packed references and exclude file.
+/// Sizes and write times of the submodule's index, HEAD, HEAD's branch, packed references and exclude file; with a
+/// reftable the list of its tables, which every reference is in.
 /// C#: `SubmoduleStamp`.
 pub(crate) fn submodule_stamp(git_directory: &Path) -> String {
     let mut files: Vec<PathBuf> = vec![
         git_directory.join("index"),
-        git_directory.join("HEAD"),
         git_directory.join("packed-refs"),
         git_directory.join("info").join("exclude"),
     ];
+    files.extend(crate::ref_store::files::head_stamp_files(git_directory));
     match crate::ref_store::head_bytes(git_directory) {
         Ok(bytes) => {
             let head = bytes.trim_ascii();

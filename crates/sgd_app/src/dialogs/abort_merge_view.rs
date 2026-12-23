@@ -12,11 +12,18 @@ use sgd_workspace::workflow::AbortMergeDialog;
 
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::button::ring_visible;
-use crate::kit::{self, path_text, tip};
+use crate::kit::{self, middle_text, tip};
 use crate::palette::Palette;
 
 const SHOWN: usize = 10;
+/// A row: the name, or with a folder the name and the folder on a line of its own.
 const ROW: f32 = 22.;
+const ROW_WITH_FOLDER: f32 = 36.;
+
+/// Rows are all as high as the list's tallest one (`uniform_list`).
+fn row_height(paths: &[SharedString]) -> f32 {
+    if paths.iter().any(|path| path.contains('/')) { ROW_WITH_FOLDER } else { ROW }
+}
 
 pub struct AbortMergeView {
     dialog: Entity<AbortMergeDialog>,
@@ -43,7 +50,8 @@ impl AbortMergeView {
             _ => return,
         };
         let base = self.scroll.0.borrow().base_handle.clone();
-        let y = (base.offset().y.as_f32() - rows * ROW).clamp(-base.max_offset().y.as_f32(), 0.);
+        let row = row_height(&self.dialog.read(cx).paths());
+        let y = (base.offset().y.as_f32() - rows * row).clamp(-base.max_offset().y.as_f32(), 0.);
         base.set_offset(point(base.offset().x, px(y)));
         cx.stop_propagation();
         cx.notify();
@@ -52,22 +60,26 @@ impl AbortMergeView {
     fn rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let palette = *Palette::get(cx);
         let paths = self.dialog.read(cx).paths();
+        let row = row_height(&paths);
         range
             .filter_map(|ix| {
                 let path = paths.get(ix)?.clone();
                 let (directory, name) = path.rsplit_once('/').unwrap_or(("", &path));
-                let (directory, name) =
-                    (SharedString::from(directory.to_string()), SharedString::from(name.to_string()));
+                let (directory, name) = (directory.to_string(), name.to_string());
                 Some(
                     div()
                         .id(("abort-merge-file", ix))
                         .a11y(A11y::new(Role::ListItem, path.clone()).position(ix + 1, paths.len()))
-                        .h(px(ROW))
+                        .h(px(row))
                         .w_full()
                         .px(px(10.))
                         .flex()
-                        .items_center()
-                        .child(path_text(name, directory, palette.text, palette.text_muted))
+                        .flex_col()
+                        .justify_center()
+                        .child(middle_text(name, palette.text))
+                        .children(
+                            (!directory.is_empty()).then(|| middle_text(directory, palette.text_muted).size(11.5)),
+                        )
                         .tooltip(tip(path))
                         .into_any_element(),
                 )
@@ -81,6 +93,7 @@ impl Render for AbortMergeView {
         let palette = *Palette::get(cx);
         let dialog = self.dialog.read(cx);
         let (message, count) = (dialog.message(), dialog.paths().len());
+        let row = row_height(&dialog.paths());
         let more = count.saturating_sub(SHOWN);
         self.focus.tab_stop = more > 0;
         let framed = ring_visible(&self.focus, window, cx);
@@ -104,7 +117,7 @@ impl Render for AbortMergeView {
                     .on_key_down(cx.listener(Self::on_key))
                     .relative()
                     .w_full()
-                    .h(px(count.min(SHOWN) as f32 * ROW + 2.))
+                    .h(px(count.min(SHOWN) as f32 * row + 2.))
                     .rounded(px(6.))
                     .bg(palette.panel_alt_bg)
                     .border_1()

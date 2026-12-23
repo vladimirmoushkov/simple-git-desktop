@@ -263,6 +263,32 @@ fn undo_stops_at_a_hook_that_refuses_and_changes_nothing_but_orig_head_like_git(
     no_residue(&pair.native);
 }
 
+/// `ORIG_HEAD` is there from the first undo when the second one writes it.
+#[test]
+fn the_reference_hook_is_told_of_a_second_undo_as_by_git() {
+    let sb = Sandbox::new("t5d_undo_hook_twice");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        more_commits(d, 3);
+        let folder = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        crate::common::write_hook(
+            folder.join("reference-transaction"),
+            "#!/bin/sh\n{ echo \"== $1\"; cat; } >> \"$(git rev-parse --git-dir)/told\"\n",
+        )
+        .unwrap();
+    });
+    for time in [T0 + 912, T0 + 913] {
+        let done = undo_pair(&pair, "main", time);
+        done.oracle.unwrap();
+        done.native.unwrap();
+        assert_same("an undo with a hook", &pair);
+    }
+    let told = |d: &Path| std::fs::read_to_string(git_dir(d).join("told")).unwrap();
+    assert_eq!(told(&pair.git).matches("ORIG_HEAD").count(), 6, "{}", told(&pair.git));
+    assert_eq!(told(&pair.git), told(&pair.native));
+}
+
 // ---------------------------------------------------------------------------------------------------------- squash
 
 fn squash_pair(

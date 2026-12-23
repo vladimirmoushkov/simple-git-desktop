@@ -604,7 +604,7 @@ async fn the_remotes_of_a_sha256_repository_are_only_read(cx: &mut TestAppContex
         dialog.update(cx, |dialog, cx| dialog.select_remote(new, cx));
         cx.run_until_parked();
         dialog.read_with(cx, |dialog, cx| {
-            assert_eq!(dialog.remote_error(cx).as_deref() == Some(sgd_core::READ_ONLY), only_read);
+            assert_eq!(dialog.remote_error(cx).as_deref() == Some(sgd_core::NOT_YET_WITH_SHA256), only_read);
             assert_eq!(dialog.can_accept(cx), !only_read);
         });
         cx.update(|cx| dialog.cancel(cx));

@@ -150,6 +150,19 @@ pub(crate) fn push(
         return Err(unsupported_error(OP, format!("the status could not be read ({reason}); nothing was changed")));
     }
     if let Some(first) = status.unread.first() {
+        let folded = first.path.to_lowercase();
+        if let Some(other) = status.unread.iter().skip(1).find(|other| other.path.to_lowercase() == folded) {
+            let (one, two) = if first.path < other.path { (first, other) } else { (other, first) };
+            return Err(unsupported_error(
+                OP,
+                format!(
+                    "the names '{}' and '{}' differ only in capitals, and this repository is set to ignore capitals \
+                     (core.ignorecase), so it is not certain which of the two a change belongs to. Nothing was changed. \
+                     You can commit your changes instead, or give one of the two files another name",
+                    one.path, two.path
+                ),
+            ));
+        }
         return Err(unsupported_error(
             OP,
             format!(

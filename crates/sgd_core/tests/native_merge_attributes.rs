@@ -483,6 +483,7 @@ fn a_stash_apply_follows_a_merge_attribute() {
                 Err(error) => {
                     assert!(!merges, "{name}: {error:#}");
                     assert!(sgd_core::unsupported(&error).is_some(), "{name}: {error:#}");
+                    assert_eq!(support::merges::plain_words(&error.to_string()), Ok(()), "{name}");
                     assert_eq!(before, native, "{name}: {error:#}");
                 }
             }

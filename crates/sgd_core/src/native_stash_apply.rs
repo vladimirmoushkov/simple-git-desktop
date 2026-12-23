@@ -243,7 +243,7 @@ pub(crate) fn apply_commit(
             return Err(unsupported_error(
                 OP,
                 format!(
-                    "{} is marked assume-unchanged, skip-worktree or intent-to-add, which Git treats in its own way; nothing was changed",
+                    "{} is marked assume-unchanged, skip-worktree or intent-to-add, which is not handled here; nothing was changed",
                     String::from_utf8_lossy(&entry.path)
                 ),
             ));
@@ -268,8 +268,8 @@ pub(crate) fn apply_commit(
                 return Err(unsupported_error(
                     OP,
                     format!(
-                        "{} of the untracked files of the stash are already there and the others are not; Git writes \
-                         the others, this engine does not; nothing was changed",
+                        "{} of the untracked files of the stash are already there and the others are not; Git would \
+                         write the others, which is not done here; nothing was changed",
                         present.len()
                     ),
                 ));
@@ -308,8 +308,8 @@ pub(crate) fn apply_commit(
                 return Err(unsupported_error(
                     OP,
                     format!(
-                        "{path} is staged differently from the stash's base, and Git may or may not apply the staged \
-                         change to it by its context; this engine does not guess; nothing was changed"
+                        "{path} is staged differently from the stash's base, and whether Git applies the \
+                         staged change to it is not certain; nothing was changed"
                     ),
                 ));
             }
@@ -359,7 +359,7 @@ pub(crate) fn apply_commit(
     let computed = match merge_compute::compute_with_base(&txn.repo, parents[0], ours, work_id) {
         Ok(Ok(computed)) => computed,
         Ok(Err(refusal)) => {
-            return Err(unsupported_error(OP, format!("{}: {}; nothing was changed", refusal.reason, refusal.detail)));
+            return Err(unsupported_error(OP, refusal.to_string()));
         }
         Err(error) => return Err(error),
     };
@@ -369,7 +369,7 @@ pub(crate) fn apply_commit(
         return Err(unsupported_error(
             OP,
             format!(
-                "the stash conflicts with the files in {}, and this engine does not write conflict markers yet; \
+                "the stash conflicts with the files in {}, and conflicts of a stash are not written into the files here; \
                  nothing was changed",
                 names.join(", ")
             ),
@@ -382,7 +382,7 @@ pub(crate) fn apply_commit(
     let to = txn.repo.find_tree(merged).map_err(|e| native_write::fatal(&e))?;
     let mut moves: Vec<Change> = checkout_guards::changes_for(&txn.repo, Some(&from), &to, OP)?;
     if let Some(refusal) = merge_compute::case_clash(&txn.repo, &to, &moves)? {
-        return Err(unsupported_error(OP, format!("{}: {}; nothing was changed", refusal.reason, refusal.detail)));
+        return Err(unsupported_error(OP, refusal.to_string()));
     }
     std::mem::drop((from, to));
     settle_submodules(&workdir, &mut moves)?;

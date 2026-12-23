@@ -505,6 +505,22 @@ pub mod merges {
         out
     }
 
+    /// Whether a refusal says to a person what is not done, why, that nothing was changed and what to do.
+    pub fn plain_words(said: &str) -> Result<(), String> {
+        let (what, rest) = said.split_once(" yet: ").ok_or(format!("no reason: {said}"))?;
+        let (why, way_out) = rest.split_once(". Nothing was changed. ").ok_or(format!("no way out: {said}"))?;
+        let own_words = ["criss-cross", "merge base", "not done here", "nothing was changed", " yet", "rename meets"];
+        if !what.starts_with("Simple Git Desktop can't ")
+            || why.is_empty()
+            || own_words.iter().any(|word| rest.contains(word))
+            || !way_out.ends_with('.')
+            || way_out.ends_with("..")
+        {
+            return Err(format!("not in plain words: {said}"));
+        }
+        Ok(())
+    }
+
     /// Merges (or picks) `side` in both copies. `Ok(true)`: refused by name, nothing changed; `Ok(false)`: as Git.
     pub fn act(pair: &Pair, pick: bool) -> Result<bool, String> {
         let before = state(&pair.native);
@@ -533,7 +549,7 @@ pub mod merges {
         {
             return if native == before {
                 println!("refused: {error:#}");
-                Ok(true)
+                plain_words(&error.to_string()).map(|()| true)
             } else {
                 Err(format!("refused ({error:#}) and changed\n{before}\nto\n{native}"))
             };

@@ -56,19 +56,34 @@ pub struct Refusal {
     pub reason: &'static str,
     /// What was found, for the person.
     pub detail: String,
+    /// What the person can do, when it is not to use Git.
+    pub advice: Option<&'static str>,
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "This merge is not done here yet ({}): {}. Nothing was changed.", self.reason, self.detail)
+        // (the operation, the last full stop and the way out are put around it: see `declined`)
+        write!(f, "{}. Nothing was changed", self.detail)?;
+        self.advice.map_or(Ok(()), |advice| write!(f, ". {advice}"))
     }
 }
 
 impl std::error::Error for Refusal {}
 
 fn refuse<T>(reason: &'static str, detail: impl Into<String>) -> std::result::Result<T, Refusal> {
-    Err(Refusal { reason, detail: detail.into() })
+    Err(Refusal { reason, detail: detail.into(), advice: None })
 }
+
+/// [`refuse`] where Git would stop too.
+fn refuse_as_git<T>(
+    reason: &'static str,
+    detail: impl Into<String>,
+    advice: &'static str,
+) -> std::result::Result<T, Refusal> {
+    Err(Refusal { reason, detail: detail.into(), advice: Some(advice) })
+}
+
+pub(super) const LOOK_FOR_DAMAGE: &str = "'git fsck' in a terminal shows whether the repository is damaged";
 
 /// Returns a refusal unless its rule is in `skip` (only the measurement of what a rule costs skips any).
 macro_rules! gate {
@@ -324,7 +339,11 @@ impl Algorithm {
             "minimal" => Ok(Algorithm::Minimal),
             "patience" => Ok(Algorithm::Patience),
             "histogram" => Ok(Algorithm::Histogram),
-            _ => refuse("settings: diff.algorithm", format!("diff.algorithm is {value:?}, which Git does not know")),
+            _ => refuse_as_git(
+                "settings: diff.algorithm",
+                format!("the setting diff.algorithm is {value:?}, which Git does not know"),
+                "Correct the setting and try again",
+            ),
         }
     }
 
@@ -387,7 +406,13 @@ fn git_bool(value: &str) -> Option<bool> {
 }
 
 fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settings, Refusal> {
-    let Ok(config) = repo.config() else { return refuse("settings: unreadable", "the configuration cannot be read") };
+    let Ok(config) = repo.config() else {
+        return refuse_as_git(
+            "settings: unreadable",
+            "the Git configuration cannot be read",
+            "Correct it and try again",
+        );
+    };
     let mut settings = Settings {
         renames: true,
         directory_renames: true,
@@ -401,14 +426,22 @@ fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settin
     if let Some(v) = read("merge.renormalize") {
         match git_bool(&v) {
             Some(on) => settings.renormalize = on,
-            None => gate!(skip, "settings: merge.renormalize", format!("merge.renormalize is {v}")),
+            None => gate!(
+                skip,
+                "settings: merge.renormalize",
+                format!("the setting merge.renormalize is {v}, which is not followed here")
+            ),
         }
     }
     if let Some(v) = read("merge.directoryrenames") {
         match v.as_str() {
             "conflict" | "true" | "yes" | "on" | "1" | "" => {}
             "false" | "no" | "off" | "0" => settings.directory_renames = false,
-            _ => gate!(skip, "settings: merge.directoryRenames", format!("merge.directoryRenames is {v}")),
+            _ => gate!(
+                skip,
+                "settings: merge.directoryRenames",
+                format!("the setting merge.directoryRenames is {v}, which is not followed here")
+            ),
         }
     }
     // Git 2.56 follows `merge.renames`, else `diff.renames`: false switches rename detection off (a rename met by an
@@ -419,7 +452,7 @@ fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settin
         if let Some(v) = read(key) {
             match git_bool(&v) {
                 Some(on) => settings.renames = on,
-                None => gate!(skip, reason, format!("{key} is {v}")),
+                None => gate!(skip, reason, format!("the setting {key} is {v}, which is not followed here")),
             }
         }
     }
@@ -429,7 +462,7 @@ fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settin
         if let Some(v) = config_flag(&config, key) {
             match v.parse::<i64>() {
                 Ok(limit) if limit > 0 => settings.rename_limit = Some((limit, reason)),
-                _ => gate!(skip, reason, format!("{key} is {v}")),
+                _ => gate!(skip, reason, format!("the setting {key} is {v}, which is not followed here")),
             }
         }
     }
@@ -561,7 +594,10 @@ fn refuse_merge_attributes(
         return Ok(());
     }
     let Some(what) = scan_attributes(repo, trees, mentions_merge) else { return Ok(()) };
-    refuse("attributes", format!("{what} sets a merge attribute"))
+    refuse(
+        "attributes",
+        format!("the attributes file {what} sets how files are merged, which is not followed for these files"),
+    )
 }
 
 /// The first of `paths` that has the attribute `name` where it is asked for as Git asks when it merges a file: in the
@@ -749,7 +785,10 @@ fn refuse_attribute_of(
         if !followed {
             return refuse(
                 "attributes",
-                format!("a merge attribute or merge.default is set for '{}'", path_text(path)),
+                format!(
+                    "a merge attribute (or merge.default) is set for '{}', which is not followed here for this file",
+                    path_text(path)
+                ),
             );
         }
     }
@@ -835,12 +874,19 @@ impl Drivers {
     fn refuse(&self, repo: &Repository, paths: &BTreeSet<Vec<u8>>) -> Result<std::result::Result<(), Refusal>> {
         for path in paths {
             if self.broken {
-                return Ok(refuse("merge driver", "merge.default has no value, which Git stops at"));
+                return Ok(refuse_as_git(
+                    "merge driver",
+                    "the setting merge.default has no value, which stops Git too",
+                    "Give it a value or remove it, and try again",
+                ));
             }
             if let Some(name) = self.of(repo, path)? {
                 return Ok(refuse(
                     "merge driver",
-                    format!("'{}' is to be merged by the merge driver '{name}', a program of its own", path_text(path)),
+                    format!(
+                        "'{}' is to be merged by a program of its own (the merge driver '{name}'), which is not run here",
+                        path_text(path)
+                    ),
                 ));
             }
         }
@@ -1624,7 +1670,7 @@ fn refuse_renormalized_changes(
     if let Some(name) = scan_attributes(repo, trees, mentions_conversion) {
         return refuse(
             "settings: merge.renormalize",
-            format!("merge.renormalize is on and {name} sets ident or a filter"),
+            format!("the setting merge.renormalize is on, and {name} sets ident or a filter"),
         );
     }
     // Git writes the files of the result by the attributes it read during the merge (measured with 2.56.1: a moved file that
@@ -1634,7 +1680,7 @@ fn refuse_renormalized_changes(
     if let Some(path) = brought.into_iter().find(|path| path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes")) {
         return refuse(
             "settings: merge.renormalize",
-            format!("merge.renormalize is on and the other side changed {}", path_text(path)),
+            format!("the setting merge.renormalize is on, and the other side changed {}", path_text(path)),
         );
     }
     let mut paths: BTreeSet<Vec<u8>> =
@@ -1652,13 +1698,16 @@ fn refuse_renormalized_changes(
     }
     for path in paths {
         let Ok(text) = std::str::from_utf8(&path) else {
-            return refuse("settings: merge.renormalize", "a name that is not text");
+            return refuse(
+                "settings: merge.renormalize",
+                "the setting merge.renormalize is on, and a file name is not readable text",
+            );
         };
         // (the trees' attributes were looked at above: this asks the working folder's and those outside)
         if !attributes.converts(&path).is_ok_and(|converts| !converts) {
             return refuse(
                 "settings: merge.renormalize",
-                format!("merge.renormalize is on and an attribute may convert '{text}'"),
+                format!("the setting merge.renormalize is on, and an attribute may convert '{text}'"),
             );
         }
         for tree in trees {
@@ -1669,7 +1718,7 @@ fn refuse_renormalized_changes(
             {
                 return refuse(
                     "settings: merge.renormalize",
-                    format!("merge.renormalize is on and '{text}' has carriage returns"),
+                    format!("the setting merge.renormalize is on, and '{text}' has carriage returns"),
                 );
             }
         }
@@ -1710,7 +1759,7 @@ fn refuse_known_differences(
         }
     }
     if mine.ambiguous || theirs.ambiguous {
-        gate!(skip, "similar files", "a file could be the rename of more than one other file");
+        gate!(skip, "similar files", "a moved file could come from more than one file");
     }
     for (a, b, who) in [(mine, theirs, "this branch"), (theirs, mine, "the other branch")] {
         // a rename (or a file that is a lot like the one it replaced) against anything done at either end of it
@@ -1729,7 +1778,7 @@ fn refuse_known_differences(
                             skip,
                             "mode change",
                             format!(
-                                "the mode of '{}' changed as it was moved and the other side changed the file",
+                                "'{}' was moved and made executable (or no longer), and the other side changed the file",
                                 path_text(src)
                             )
                         );
@@ -1745,7 +1794,7 @@ fn refuse_known_differences(
                     skip,
                     reason,
                     format!(
-                        "{who} moved '{}' to '{}' and the other side changed one of them",
+                        "{who} moved '{}' to '{}', and the other side changed one of them",
                         path_text(src),
                         path_text(dst)
                     )
@@ -1761,7 +1810,7 @@ fn refuse_known_differences(
                         skip,
                         "kind change",
                         format!(
-                            "'{}' and '{}' were added on both sides as different kinds",
+                            "'{}' and '{}' were added on the two sides as different things (a file, a folder, a link or a submodule)",
                             path_text(path),
                             path_text(other)
                         )
@@ -1788,7 +1837,10 @@ fn refuse_known_differences(
                 gate!(
                     skip,
                     "kind change",
-                    format!("'{}' changed from one kind to another and the other side changed it too", path_text(path))
+                    format!(
+                        "'{}' became something else (a file, a folder, a link or a submodule), and the other side changed it too",
+                        path_text(path)
+                    )
                 );
             }
         }
@@ -1804,7 +1856,10 @@ fn refuse_known_differences(
                 gate!(
                     skip,
                     "mode change",
-                    format!("the mode of '{}' changed and the other side moved the file", path_text(path))
+                    format!(
+                        "'{}' was made executable (or no longer), and the other side moved or changed the file",
+                        path_text(path)
+                    )
                 );
             }
         }
@@ -1876,7 +1931,7 @@ fn refuse_submodule_changes(base: &Tree<'_>, ours: &Tree<'_>, theirs: &Tree<'_>)
     for path in paths {
         let (vb, vo, vt) = (b.get(path), o.get(path), t.get(path));
         if vo != vb && vt != vb && vo != vt {
-            return refuse("submodule", format!("the submodule '{}' changed on both sides", path_text(path)));
+            return refuse("submodule", format!("both sides moved the submodule '{}'", path_text(path)));
         }
     }
     Ok(())
@@ -1907,7 +1962,7 @@ fn refuse_submodule_changes_in(
             }
         };
         if vo != vb && vt != vb && vo != vt {
-            return refuse("submodule", format!("the submodule '{}' changed on both sides", path_text(path)));
+            return refuse("submodule", format!("both sides moved the submodule '{}'", path_text(path)));
         }
     }
     Ok(())
@@ -2257,7 +2312,7 @@ fn merged_bases<'r>(
             [] => {
                 return Ok(refuse(
                     "criss-cross: bases conflict",
-                    "the merge bases are several and have no commit in common",
+                    "they were merged into each other before, and those merges have no commit in common",
                 ));
             }
             [one] => tree(*one)?,
@@ -2269,9 +2324,15 @@ fn merged_bases<'r>(
         let answer = compute_trees(repo, below, [&base, &merged, &tree(*next)?], skip, route)?;
         let computed = match answer {
             Ok(computed) if computed.is_clean() => computed,
-            Ok(_) => return Ok(refuse("criss-cross: bases conflict", "the merge bases conflict with each other")),
-            Err(Refusal { reason, detail }) => {
-                return Ok(refuse(reason, format!("the merge bases are several, and in the merge of them {detail}")));
+            Ok(_) => {
+                return Ok(refuse(
+                    "criss-cross: bases conflict",
+                    "they were merged into each other before, and those merges conflict",
+                ));
+            }
+            Err(Refusal { reason, detail, advice }) => {
+                let detail = format!("they were merged into each other before, and in those merges {detail}");
+                return Ok(Err(Refusal { reason, detail, advice }));
             }
         };
         merged = repo.find_tree(computed.write_tree(repo)?)?;
@@ -2318,7 +2379,7 @@ fn compute_reading(
     if bases.len() > 1 && settings.renormalize && !skip.contains(&"settings: merge.renormalize") {
         return Ok(Some(refuse(
             "settings: merge.renormalize",
-            "merge.renormalize is on and the merge bases are several",
+            "the setting merge.renormalize is on, and they were merged into each other before",
         )));
     }
     let drivers = Drivers::read(repo)?;
@@ -2339,7 +2400,11 @@ fn compute_reading(
                     return Ok(Some(Err(refusal)));
                 }
             }
-            return Ok(Some(refuse("many changes", error.to_string())));
+            return Ok(Some(refuse_as_git(
+                "many changes",
+                format!("a side cannot be read ({})", error.to_string().trim_start_matches("fatal: ")),
+                LOOK_FOR_DAMAGE,
+            )));
         }
     };
     for check in [
@@ -2393,7 +2458,10 @@ fn compute_reading(
         && !(within_rename_limit(&mine, limit) && within_rename_limit(&theirs_side, limit))
         && !skip.contains(&reason)
     {
-        return Ok(Some(refuse(reason, format!("more files changed than {limit}, the limit of rename detection"))));
+        return Ok(Some(refuse(
+            reason,
+            format!("more files were added and deleted than the rename limit in the settings ({limit}) allows"),
+        )));
     }
     if settings.renormalize
         && let Err(refusal) = refuse_renormalized_changes(repo, &attributes, &trees, &mine, &theirs_side)
@@ -2471,7 +2539,10 @@ fn compute_reading(
     {
         return Ok(Some(refuse(
             "mode change",
-            format!("the mode of '{}' changed on one side, and it is not to be merged by content", path_text(path)),
+            format!(
+                "'{}' was made executable (or no longer) on one side, and its attributes say not to merge its text",
+                path_text(path)
+            ),
         )));
     }
     if !skip.contains(&"attributes") {
@@ -2483,7 +2554,10 @@ fn compute_reading(
     }
     // (libgit2 cannot even put such an entry in conflict)
     if let Some(path) = old_mode(repo, &trees)? {
-        return Ok(Some(refuse("mode change", format!("'{}' has a file mode of an early Git", path_text(&path)))));
+        return Ok(Some(refuse(
+            "mode change",
+            format!("'{}' has a file mode that only early versions of Git wrote", path_text(&path)),
+        )));
     }
     let mut options = settings.algorithm.merge_options();
     options.find_renames(detect_renames).rename_threshold(50);
@@ -2495,7 +2569,7 @@ fn compute_reading(
     {
         return Ok(Some(refuse(
             "rename meets change: source edited, conflicting",
-            "a file was moved on one side and edited on the other, and the result is laid out in a way that is not reproduced",
+            "a file was moved on one side and edited on the other, and that conflict cannot be shown here",
         )));
     }
     let entries = entries_of(&index);

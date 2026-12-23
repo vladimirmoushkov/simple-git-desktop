@@ -1237,7 +1237,8 @@ fn a_case_clash_refuses_only_when_the_merge_would_write_a_path_of_it() {
                         (Err(error), true) => {
                             assert!(sgd_core::unsupported(&error).is_some(), "{case}: {error:#}");
                             let said = format!("{error:#}");
-                            assert!(said.contains("(case)") && said.contains("only in capitals"), "{case}: {said}");
+                            assert_eq!(support::merges::plain_words(&said), Ok(()), "{case}");
+                            assert!(said.contains("only in capitals"), "{case}: {said}");
                             assert_eq!(before.1, git_folder_files(&dir), "{case}: a state file changed");
                             assert_eq!(before.0, snapshot(&dir), "{case}");
                         }

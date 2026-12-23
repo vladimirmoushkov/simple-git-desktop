@@ -1087,11 +1087,12 @@ fn end_to_end(
         && sgd_core::unsupported(error).is_some()
     {
         let text = error.to_string();
-        let reason = text
-            .split_once("not done here yet (")
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .map(|(reason, _)| reason.to_string())
-            .unwrap_or_else(|| text.chars().take(70).collect());
+        // why, without the names of files (the rule's own name is counted where the merge is computed)
+        let why = text.split_once(" yet: ").map_or(text.as_str(), |(_, rest)| rest);
+        let reason: String = why.split('\'').step_by(2).collect::<Vec<_>>().join("..").chars().take(90).collect();
+        if !text.contains(" yet: ") || !text.contains(". Nothing was changed. ") || text.contains("not done here") {
+            violations.push(say(format!("a refusal that is not in plain words: {text}")));
+        }
         keys.push(format!("{kind}, engine refuses: {reason}"));
         // a refusal by name changes nothing: no file, no index entry, no state file (ORIG_HEAD included)
         if snapshot(&native_copy) != before || state_text(&native_copy) != before_state {

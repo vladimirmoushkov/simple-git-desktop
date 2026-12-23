@@ -521,7 +521,7 @@ fn applying_a_stash_matches_the_command_route() {
                 }
                 (Ok(_), Err(a), Ends::NotYet) => {
                     let text = format!("{a:#}");
-                    assert!(text.contains("can't apply a stash yet"), "{label}: {text}");
+                    assert!(text.contains("can't apply this stash yet"), "{label}: {text}");
                     assert_eq!(dump::dump(&s.native, &s.native_root), before, "{label}: the engine changed something");
                     return;
                 }
@@ -560,7 +560,7 @@ fn a_stash_that_conflicts_is_refused_by_name_and_changes_nothing() {
         let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
         let error = actual.expect_err("the built-in engine does not write conflicts yet");
         let text = format!("{error:#}");
-        assert!(text.contains("can't apply a stash yet"), "{text}");
+        assert!(text.contains("can't apply this stash yet"), "{text}");
         assert!(text.contains("a.txt"), "the conflict is named: {text}");
         assert_eq!(
             dump::dump(&s.native, &s.native_root),

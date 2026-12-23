@@ -53,8 +53,7 @@ pub(super) fn refuse_unreproduced_hooks(hooks: &mut HookSet, operation: &str) ->
     if hooks.is_active("reference-transaction") {
         return Err(unsupported_error(
             operation.to_string(),
-            "a reference-transaction hook is active, and Git also announces ORIG_HEAD, MERGE_HEAD, AUTO_MERGE and \
-             CHERRY_PICK_HEAD to it, which is not reproduced; nothing was changed"
+            "a reference-transaction hook is active, and it would not be told all that Git tells it; nothing was changed"
                 .to_string(),
         ));
     }
@@ -125,9 +124,7 @@ pub(super) fn worked_tree(
         at = end;
         let name = String::from_utf8_lossy(&first.path).into_owned();
         if computed.relocated {
-            return Err(refuse(format!(
-                "the conflict at {name} follows a moved file, and its laying out is not worded here"
-            )));
+            return Err(refuse(format!("'{name}' was moved and conflicts, and that conflict cannot be shown here")));
         }
         let find = |stage: u16| stages.iter().find(|e| e.stage == stage);
         let (base, ours, theirs) = (find(1), find(2), find(3));
@@ -135,13 +132,13 @@ pub(super) fn worked_tree(
         let text = match (base, ours, theirs) {
             (_, Some(o), Some(t)) => {
                 if is_link(o) || is_link(t) {
-                    return Err(refuse(format!("{name} is a link, and it conflicts")));
+                    return Err(refuse(format!("both sides changed the link '{name}'")));
                 }
                 // the mode of the one side that changed it; ours when both added the file, each with its own
                 let mode = if base.is_some_and(|base| base.mode == o.mode) { t.mode } else { o.mode };
                 // the name goes to the report and the state files as text
                 if std::str::from_utf8(&first.path).is_err() {
-                    return Err(refuse(format!("the conflict at {name} cannot be written")));
+                    return Err(refuse(format!("'{name}' conflicts, and its name is not readable text")));
                 }
                 let content = if base.is_some() { "content" } else { "add/add" };
                 let conflict = format!("CONFLICT ({content}): Merge conflict in {name}");
@@ -160,7 +157,7 @@ pub(super) fn worked_tree(
                             rules = Some(super::merge_compute::ContentRules::read(repo)?);
                         }
                         rules.as_ref().map_or(Ok(BuiltIn::Text), |rules| rules.way(&first.path)).map_err(|why| {
-                            refuse(format!("{name} conflicts, and how it is to be merged is not known: {why}"))
+                            refuse(format!("'{name}' conflicts, and its attributes cannot be read: {why}"))
                         })?
                     }
                 };
@@ -178,12 +175,14 @@ pub(super) fn worked_tree(
                     continue;
                 }
                 if nuls.iter().any(Option::is_some) {
-                    return Err(refuse(format!("{name} has binary content far into a text, and it conflicts")));
+                    return Err(refuse(format!("'{name}' conflicts and is partly binary")));
                 }
                 if !marker_size_asked {
                     marker_size_asked = true;
                     if let Some(file) = super::merge_compute::marker_size_attribute(repo, computed) {
-                        return Err(refuse(format!("{name} conflicts, and {file} sets conflict-marker-size")));
+                        return Err(refuse(format!(
+                            "'{name}' conflicts, and {file} sets conflict-marker-size, which is not followed here"
+                        )));
                     }
                 }
                 let texts = texts.each_ref().map(|text| text.as_ref());
@@ -207,7 +206,7 @@ pub(super) fn worked_tree(
                     labels.ours, labels.theirs, labels.theirs
                 )
             }
-            _ => return Err(refuse(format!("the conflict at {name} is of a kind that is not worded here"))),
+            _ => return Err(refuse(format!("'{name}' conflicts in a way that cannot be shown here"))),
         };
         conflicted.push(name);
         report.push((first.path.clone(), CONFLICT, text));
@@ -273,8 +272,9 @@ pub(super) fn land(
         unsupported_error(
             operation.to_string(),
             format!(
-                "a folder of the result cannot be read ({}); nothing was changed",
-                error.to_string().trim_start_matches("fatal: ")
+                "a folder of the result cannot be read ({}). Nothing was changed. {}",
+                error.to_string().trim_start_matches("fatal: "),
+                super::merge_compute::LOOK_FOR_DAMAGE
             ),
         )
     })?;
@@ -469,7 +469,8 @@ pub fn merge_branch_with_notices(
     // what `ORIG_HEAD` held before the merge wrote it: a merge this engine declines by name has changed nothing, so the
     // file goes back to it (Git's own refusals leave it written, as they do here)
     let mut saved: Option<Option<Vec<u8>>> = None;
-    let result = merge_branch_run(git, location, branch, expected_head, source, progress, cancel, &mut saved);
+    let result = merge_branch_run(git, location, branch, expected_head, source, progress, cancel, &mut saved)
+        .map_err(|error| super::declined::in_words(error, super::declined::MERGE));
     if let (Err(error), Some(old)) = (&result, saved)
         && error.downcast_ref::<crate::Unsupported>().is_some()
         && let Ok(repo) = Repository::open(&location.git_directory)
@@ -549,9 +550,7 @@ fn merge_branch_run(
     {
         return Err(unsupported_error(
             OP.to_string(),
-            format!(
-                "commit.cleanup is {value}, and only the default cleaning of a merge message is done here; nothing was changed"
-            ),
+            format!("the setting commit.cleanup is {value}, which is not followed here; nothing was changed"),
         ));
     }
     // ORIG_HEAD is there before anything else is checked, and stays when the merge is refused
@@ -613,8 +612,7 @@ fn merge_branch_run(
     if !computed.is_clean() && several {
         return Err(unsupported_error(
             OP.to_string(),
-            "the merge has several merge bases and conflicts, and its messages are not worded here; nothing was changed"
-                .to_string(),
+            "they were merged into each other before, and now they conflict; nothing was changed".to_string(),
         ));
     }
     let worked = worked_tree(&repo, &computed, &labels, style, OP)?;

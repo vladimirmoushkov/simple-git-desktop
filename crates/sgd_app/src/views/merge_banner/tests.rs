@@ -170,6 +170,11 @@ fn abort_shows_the_new_list_when_there_is_more_to_lose_by_then(cx: &mut TestAppC
         assert!(dialog.dialog().has_error());
     });
     assert!(merging(&checkout));
+    view.settle();
+    let (said, buttons) = (view.bounds("dialog:status").unwrap(), view.bounds("dialog:buttons").unwrap());
+    assert!(said.right() <= buttons.left(), "the sentence runs under the buttons: {said:?} {buttons:?}");
+    let status = view.shell.read_with(&view.cx, |shell, _| shell.status().clone());
+    assert_ne!(status.read_with(&view.cx, |status, _| status.idle_text().to_string()), "Merge aborted");
 }
 
 #[sgd_selfcheck_macros::view_test]

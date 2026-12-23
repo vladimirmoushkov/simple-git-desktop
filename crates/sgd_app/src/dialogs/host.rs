@@ -243,7 +243,7 @@ impl DialogHost {
             .flex()
             .items_center()
             .text_size(px(12.))
-            .children(text.map(|(text, is_error)| {
+            .children(text.filter(|(text, _)| !text.is_empty()).map(|(text, is_error)| {
                 // Separate ids: a new error is a new node, which a reader announces as it appears.
                 let spec = if is_error {
                     A11y::status(text.clone(), LiveSetting::Assertive)
@@ -253,8 +253,13 @@ impl DialogHost {
                 div()
                     .id(if is_error { "dialog-error" } else { "dialog-status" })
                     .a11y(spec)
+                    // (without this a long sentence keeps its own width and runs under the buttons)
+                    .min_w(px(0.))
+                    .flex_1()
+                    .relative()
                     .text_color(if is_error { palette.danger } else { palette.text_muted })
                     .child(text)
+                    .child(crate::kit::probe("dialog:status"))
             }))
             .into_any_element()
     }
@@ -406,6 +411,8 @@ impl Render for DialogHost {
                     .child(status)
                     .child(
                         div()
+                            .relative()
+                            .child(crate::kit::probe("dialog:buttons"))
                             .flex()
                             .flex_row()
                             .gap(px(8.))

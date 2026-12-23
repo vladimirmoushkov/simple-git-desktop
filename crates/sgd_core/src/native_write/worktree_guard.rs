@@ -63,6 +63,7 @@ const IGNORED: &str = "an ignored file would be overwritten (Git overwrites it, 
 const SWAP: &str = "the move turns a folder into a file (or the reverse) at a name that an ignore rule matches, and this engine and Git may decide differently there";
 const GONE_SWAP: &str = "a tracked file that is missing from the disk is replaced by a folder or by another kind of file, which this engine does not do";
 const STAGED_SWAP: &str = "a staged change lies where a folder becomes a file (or a file a folder), which this engine does not handle like Git";
+const IN_SUBMODULE: &str = "a folder becomes a submodule and holds files that are not tracked, which would stay in the submodule's folder, where no status shows them";
 const SHAPE: &str = "what is on the disk is not the kind of thing the repository has at that path";
 const UNREADABLE: &str = "a folder or file could not be read, so what it holds is unknown";
 const HELD: &str = "a file that will be replaced or removed is held open by another program";
@@ -147,6 +148,8 @@ struct Found {
     /// files in them"), not the files.
     folders_unknown: Vec<(String, Vec<String>)>,
     shape: Vec<String>,
+    /// What a folder holds that is not tracked, where the move brings a submodule.
+    in_submodule: Vec<String>,
     swap: Vec<String>,
     gone_swap: Vec<String>,
     staged_swap: Vec<String>,
@@ -173,6 +176,7 @@ impl Found {
             && self.unknown.is_empty()
             && self.folders_unknown.is_empty()
             && self.shape.is_empty()
+            && self.in_submodule.is_empty()
             && self.swap.is_empty()
             && self.gone_swap.is_empty()
             && self.staged_swap.is_empty()
@@ -192,6 +196,7 @@ impl Found {
             && self.bytes.is_empty()
             && self.ignored.is_empty()
             && self.shape.is_empty()
+            && self.in_submodule.is_empty()
             && self.swap.is_empty()
             && self.gone_swap.is_empty()
             && self.staged_swap.is_empty()
@@ -1088,7 +1093,11 @@ pub(crate) fn prove_move_with(
             }
         };
         let Some(seen) = seen else {
-            if change.old.is_some() && change.new.is_none() && folders_arriving.contains(path) {
+            // (a submodule's folder that is not there leaves nothing to remove)
+            if change.old.is_some_and(|(_, mode)| mode != GITLINK)
+                && change.new.is_none()
+                && folders_arriving.contains(path)
+            {
                 found.gone_swap.push(path.to_string());
             }
             // a file that is missing from the disk and changes kind (file, link): the old entry cannot be replaced
@@ -1160,17 +1169,18 @@ pub(crate) fn prove_move_with(
         let Some((new_id, new_mode)) = change.new else { continue };
         if is_dir {
             if new_mode == GITLINK {
-                // a folder where a submodule goes: empty, or the repository the entry names
+                // a folder where a submodule goes: the repository the entry names, or one that is empty once the move
+                // has removed its own files. Git goes on over anything else in it; what is not tracked would then be
+                // in the submodule's folder, where no status shows it
                 let inside = workdir.join(path);
-                let empty = std::fs::read_dir(&inside).map(|mut e| e.next().is_none()).unwrap_or(false);
-                if !empty && !names_commit(&inside, new_id) {
-                    let mut listed = Vec::new();
-                    uncovered_below(&inside, path, &removed, &mut listed, &mut found.unreadable, &stale);
-                    found.untracked.extend(if listed.is_empty() {
-                        vec![path.to_string()]
+                if !names_commit(&inside, new_id) {
+                    if std::fs::symlink_metadata(inside.join(".git")).is_ok() {
+                        found.in_submodule.push(format!("{path} (a repository)"));
                     } else {
-                        listed.into_iter().map(|(p, _)| p).collect()
-                    });
+                        let mut listed = Vec::new();
+                        uncovered_below(&inside, path, &removed, &mut listed, &mut found.unreadable, &stale);
+                        found.in_submodule.extend(listed.into_iter().map(|(p, _)| p));
+                    }
                 }
             } else if std::fs::symlink_metadata(workdir.join(path).join(".git")).is_ok() {
                 // an untracked folder that is a repository of its own: somebody's work, listed as the folder
@@ -1768,6 +1778,9 @@ fn refusal(operation: &str, wording: &Wording, workdir: &Path, found: Found) -> 
     }
     if !found.shape.is_empty() {
         reasons.push(list(SHAPE, &found.shape));
+    }
+    if !found.in_submodule.is_empty() {
+        reasons.push(list(IN_SUBMODULE, &found.in_submodule));
     }
     if !found.swap.is_empty() {
         reasons.push(list(SWAP, &found.swap));

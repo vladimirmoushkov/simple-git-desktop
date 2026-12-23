@@ -228,7 +228,7 @@ impl SyncRules {
         } else if status.operation.is_some() {
             Some(format!("{}. Finish it first", operation_text(status)))
         } else if diverged {
-            Some(format!("This branch and {upstream} have diverged, so Git cannot fast-forward it"))
+            Some(format!("This branch and {upstream} have diverged, so it cannot be fast-forwarded"))
         } else {
             None
         };

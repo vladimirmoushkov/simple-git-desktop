@@ -50,6 +50,7 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
     registry.register(
         CommandSpec::new(COPY_COMMIT_MESSAGE, "Copy commit message")
             .description("Copy the selected commit messages in history order")
+            .icon("IconCopy")
             .flags(needs)
             .access_key('g')
             .access_scope(MENU_SCOPE),

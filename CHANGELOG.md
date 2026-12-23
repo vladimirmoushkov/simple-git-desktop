@@ -40,6 +40,8 @@
 
 ### Fixed
 
+- Menus: every label starts in the same column, and "Remove submodule…" and "Copy commit message" have their icons. In a narrow window "not checked out here" and "remote" are no longer cut off in History.
+- Texts that spoke of Git doing what the app does itself.
 - A cherry-pick whose state files are damaged still shows its band, so that it can be aborted.
 - On Windows, Git in a terminal could fail while the app was reading the same repository: the app did not let Git replace a file it was just reading, such as the list of branches. It lets it now, as Git does itself. This applied to ordinary repositories too.
 - A fetch, and the fetch inside a pull, with the built-in engine takes no part in references that already are what the server has, as Git does. It locked every one of them: thousands of references took longer than with Git, and a lock file somebody left beside an unchanged branch stopped the fetch.

@@ -1316,7 +1316,7 @@ impl SubmodulesWorkflow {
             )),
             // An unreadable count must not read as "none would be lost".
             Some(None) => warnings.push(format!(
-                "Git could not count the commits checked out in {name} that are on no branch: moving away from them \
+                "The commits checked out in {name} that are on no branch could not be counted: moving away from them \
                  may leave some behind. Git's reflog keeps them for a while."
             )),
             _ => {}

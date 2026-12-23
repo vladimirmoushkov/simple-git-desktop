@@ -431,9 +431,10 @@ impl Render for Dropdown {
                     .children(
                         item.icon.map(|path| div().flex_none().mr(px(6.)).child(icon(path, 13., palette.text_muted))),
                     )
-                    .child(div().truncate().child(item.label.clone()))
+                    .child(div().min_w(px(0.)).truncate().child(item.label.clone()))
+                    // The name gives way; the short note after it stays whole.
                     .children(item.detail.clone().map(|detail| {
-                        div().ml(px(8.)).truncate().text_size(px(12.)).text_color(palette.text_muted).child(detail)
+                        div().flex_none().ml(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(detail)
                     }))
             });
             let nothing = (searching && self.shown.is_empty()).then(|| {

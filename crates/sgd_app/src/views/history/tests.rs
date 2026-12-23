@@ -561,7 +561,7 @@ fn the_branch_picker_finds_a_remote_branch_by_typing(cx: &mut TestAppContext) {
     wait_history_idle(&mut view);
 }
 
-// C#: the picker is as wide as its chosen item (auto width), so "not checked out here" keeps the rest of the row.
+// C#: the picker is as wide as its chosen item (auto width), so "not checked out here" has the rest of the row.
 // (The test window's fallback font is wider than Inter, so the widths are compared with the measured name.)
 #[sgd_selfcheck_macros::view_test]
 fn the_branch_chip_hugs_its_content_and_the_note_beside_it_is_whole(cx: &mut TestAppContext) {
@@ -592,11 +592,17 @@ fn the_branch_chip_hugs_its_content_and_the_note_beside_it_is_whole(cx: &mut Tes
             crate::views::title_bar::layout::text_width(window, name, 13., gpui::FontWeight::NORMAL)
         });
         assert!(chip.size.width.as_f32() <= 230.5, "{name}: {chip:?}");
+        // The note is never cut: beside the chip (8 px after it), or under it where the row has no room.
+        let said = view.cx.update(|window, _| {
+            let note = "not checked out here";
+            crate::views::title_bar::layout::text_width(window, note, 12., gpui::FontWeight::NORMAL)
+        });
+        assert!(note.size.width.as_f32() >= said - 0.5, "{name}: the note is cut: {note:?} for {said}");
+        let beside = (note.origin.x.as_f32() - chip.right().as_f32() - 8.).abs() <= 0.5;
+        assert!(beside || note.top() >= chip.bottom(), "{name}: {note:?} {chip:?}");
         if whole_note {
             // The chip is the name and what its padding, icon and chevron need (about 70 px), nothing more.
             assert!(chip.size.width.as_f32() <= name_px + 75., "{name}: {chip:?} for a name {name_px} wide");
-            // The note starts 8 px after the chip: no room is held back for the hidden "checked out here" caption.
-            assert!((note.origin.x.as_f32() - chip.right().as_f32() - 8.).abs() <= 0.5, "{note:?} {chip:?}");
         } else {
             assert!(chip.size.width.as_f32() >= 229.5, "{name}: a long name takes the whole 230: {chip:?}");
         }

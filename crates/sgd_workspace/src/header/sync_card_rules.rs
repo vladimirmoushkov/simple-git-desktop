@@ -1,7 +1,7 @@
 //! Port of `Header/SyncCardRules.cs`: the texts of the sync button's commits card and of its accessible summary, from
 //! the status and the sync verb (`SyncRules`), as pure functions. The card and the button agree: its headers count
 //! the commits the button counts (the status's ahead and behind), and a diverged branch is resolved in a terminal, as
-//! the Resolve verb and the disabled Pull ("Git cannot fast-forward it") say.
+//! the Resolve verb and the disabled Pull ("it cannot be fast-forwarded") say.
 
 use chrono::{DateTime, Utc};
 use sgd_core::{Commit, GitCommitRange, GitSyncTips, RepositoryStatus, SYNC_COMMIT_LIMIT};

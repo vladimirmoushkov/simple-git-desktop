@@ -1280,7 +1280,7 @@ fn delete_worktree_confirms_at_once_and_its_check_refuses_a_dirty_worktree_insid
     assert_eq!(
         dialog.read_with(cx, |d, _| d.dialog().error.clone()).as_deref(),
         Some(
-            "instant-dirty-linked has uncommitted changes. Git deletes only clean worktrees: commit, stash or discard \
+            "instant-dirty-linked has uncommitted changes. Only a clean worktree is deleted: commit, stash or discard \
              the 1 changed file first."
         )
     );

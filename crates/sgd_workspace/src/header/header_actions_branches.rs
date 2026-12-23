@@ -188,7 +188,7 @@ impl HeaderActions {
         let confirmed = self.dialogs.update(cx, |dialogs, cx| {
             dialogs.confirm(
                 format!("Delete branch {name}?"),
-                "Git deletes it only if its commits are merged into its upstream or the current branch; otherwise nothing changes.",
+                "It is deleted only if its commits are merged into its upstream or the current branch; otherwise nothing changes.",
                 Some(name.clone().into()),
                 "Delete branch",
                 true,

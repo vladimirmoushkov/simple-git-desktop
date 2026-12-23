@@ -291,7 +291,7 @@ impl CherryPickBanner {
             ))
         } else if self.is_paused() {
             Some(
-                "Git could not start this commit (a merge commit needs a parent, or local changes were in the way). Skip it, or abort."
+                "This commit could not be started (a merge commit needs a parent, or local changes were in the way). Skip it, or abort."
                     .to_string(),
             )
         } else {

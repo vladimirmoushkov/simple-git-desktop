@@ -37,7 +37,7 @@ pub(crate) fn top_level_of(directory: &Path, ceilings: &[&Path]) -> PathBuf {
 /// change in their own Git configuration.
 pub(crate) fn ownership_message(top_level: &Path) -> String {
     format!(
-        "The folder {} belongs to another user, so Git does not trust it. Add it to the safe.directory list in your \
+        "The folder {} belongs to another user, so it is not trusted. Add it to the safe.directory list in your \
          Git configuration, or open it while signed in as its owner.",
         top_level.display()
     )

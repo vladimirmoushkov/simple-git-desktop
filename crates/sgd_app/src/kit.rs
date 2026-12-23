@@ -288,6 +288,14 @@ pub enum Trim {
     Start,
     /// "C:\Users…\orchard": the first `n` characters and the end stay (Avalonia's `PrefixCharacterEllipsis`).
     Prefix(usize),
+    /// "/home/al…/orchard": cut in the middle, but the last folder stays whole as long as it fits at all.
+    Path,
+}
+
+/// The characters of the last folder of a path, with the separator before it.
+fn last_part(chars: &[char]) -> usize {
+    let end = chars.len() - chars.iter().rev().take_while(|c| matches!(c, '/' | '\\')).count();
+    chars[..end].iter().rposition(|c| matches!(c, '/' | '\\')).map_or(0, |start| chars.len() - start)
 }
 
 /// `text` cut so that it fits `width`.
@@ -314,6 +322,10 @@ fn middle_trim(
         }
         let (head, tail) = match trim {
             Trim::Prefix(prefix) if keep > prefix => (prefix, keep - prefix),
+            Trim::Path => {
+                let tail = keep.div_ceil(2).max(last_part(&chars)).min(keep);
+                (keep - tail, tail)
+            }
             _ => (keep / 2, keep.div_ceil(2)),
         };
         let mut s: String = chars[..head].iter().collect();
@@ -356,6 +368,11 @@ impl MiddleText {
     /// Keep the first `n` characters and the end ("C:\Users…\orchard"), for paths in a list.
     pub fn keep_head(mut self, n: usize) -> Self {
         self.trim = Trim::Prefix(n);
+        self
+    }
+    /// Cut in the middle, keeping the last folder.
+    pub fn path(mut self) -> Self {
+        self.trim = Trim::Path;
         self
     }
     pub fn size(mut self, px_size: f32) -> Self {
@@ -549,5 +566,19 @@ impl Element for PathText {
             window,
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod path_trim_tests {
+    use super::last_part;
+
+    #[test]
+    fn the_last_folder_of_a_path_is_measured_with_its_separator() {
+        let part = |text: &str| last_part(&text.chars().collect::<Vec<_>>());
+        assert_eq!(part("/home/alex/dev/orchard"), "/orchard".len());
+        assert_eq!(part("/home/alex/dev/orchard/"), "/orchard/".len());
+        assert_eq!(part(r"C:\dev\orchard"), r"\orchard".len());
+        assert_eq!(part("orchard"), 0);
     }
 }

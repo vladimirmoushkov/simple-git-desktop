@@ -588,6 +588,78 @@ impl FormModel for LockWorktreeDialog {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ folder by path
+
+/// "Add existing…" and "Initialize…" where the system has no folder dialog (on Linux: no desktop portal): the folder's
+/// path is typed. It takes what the dialog would have given, a folder that exists.
+pub struct FolderPathDialog {
+    state: DialogState,
+    form: Form,
+    pub path: FieldId,
+}
+
+dialog_events!(FolderPathDialog);
+
+impl FolderPathDialog {
+    pub fn new(title: &str, primary: &str) -> Self {
+        let mut state = DialogState::new(title);
+        state.subtitle = Some("File dialogs are not available here: type the folder's path.".into());
+        state.primary_text = primary.to_string().into();
+        let mut form = Form::new();
+        let path = form.add(TextField::new("Folder").required().monospace());
+        Self { state, form, path }
+    }
+
+    pub fn path_text(&self) -> String {
+        self.form.text(self.path).trim().to_string()
+    }
+
+    fn problem(path: &str) -> Option<&'static str> {
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            Some("Enter the folder's full path.")
+        } else if !path.is_dir() {
+            Some("There is no folder at this path.")
+        } else {
+            None
+        }
+    }
+}
+
+impl DialogModel for FolderPathDialog {
+    fn dialog(&self) -> &DialogState {
+        &self.state
+    }
+
+    fn dialog_mut(&mut self) -> &mut DialogState {
+        &mut self.state
+    }
+
+    fn can_accept(&self, cx: &App) -> bool {
+        self.form_can_accept(cx)
+    }
+
+    fn on_accepting(&mut self, _cancel: &Cancel, cx: &mut Context<Self>) -> Accepting {
+        let path = self.path_text();
+        Accepting::Wait(cx.spawn(
+            async move |_, cx| match cx.background_spawn(async move { Self::problem(&path) }).await {
+                Some(problem) => Err(anyhow!(problem)),
+                None => Ok(true),
+            },
+        ))
+    }
+}
+
+impl FormModel for FolderPathDialog {
+    fn form(&self) -> &Form {
+        &self.form
+    }
+
+    fn form_mut(&mut self) -> &mut Form {
+        &mut self.form
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ delete worktree
 
 /// A gate a dialog waits on until the check behind it ends (C#: a `TaskCompletionSource`).

@@ -42,6 +42,15 @@ impl HistoryTab {
                 .collect();
             (items, history.shown_branch().map(branch_key), history.other_branch_note())
         };
+        // A branch without a commit is in no list: the box names it all the same.
+        let unborn = items.is_empty().then(|| self.history.read(cx).unborn_branch().map(str::to_string)).flatten();
+        let (items, selected) = match unborn {
+            Some(name) => {
+                let item = DropItem::new(name.clone(), name.clone()).detail(Some("no commits yet"));
+                (vec![item], Some(name.into()))
+            }
+            None => (items, selected),
+        };
         // A combo box is as wide as the chosen item (C#: auto width, `MaxWidth` 230): the icon, the name and the muted
         // caption, with the box's padding and chevron. The text is measured, not guessed, so the chip hugs its content
         // and "not checked out here" keeps the room the chip does not need.
@@ -55,7 +64,8 @@ impl HistoryTab {
                 picker_width(name, caption)
             })
             .unwrap_or(120.);
-        self.branch_picker.update(cx, |picker, cx| picker.sync(&items, selected.as_ref(), !items.is_empty(), cx));
+        let listed = !items.is_empty() && self.history.read(cx).unborn_branch().is_none();
+        self.branch_picker.update(cx, |picker, cx| picker.sync(&items, selected.as_ref(), listed, cx));
         div()
             .flex_none()
             .flex()

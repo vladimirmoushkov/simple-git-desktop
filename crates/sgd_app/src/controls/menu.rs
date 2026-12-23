@@ -509,13 +509,6 @@ impl Render for CommandMenu {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate(index, window, cx);
                     }))
-                    .when(gutter, |d| {
-                        // The radio's dot (Avalonia's `MenuItemToggleType.Radio`), in the icon column.
-                        let color = if enabled { palette.text } else { palette.text_disabled };
-                        d.child(div().w(px(51.)).flex_none().flex().items_center().when(*checked == Some(true), |d| {
-                            d.child(div().ml(px(8.)).size(px(6.)).rounded_full().bg(color))
-                        }))
-                    })
                     .child(
                         div()
                             .flex_1()
@@ -524,7 +517,22 @@ impl Render for CommandMenu {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .when(icons, |d| {
+                            .when(gutter, |d| {
+                                // The radio's dot (Avalonia's `MenuItemToggleType.Radio`), in a column as wide as an icon's.
+                                let color = if enabled { palette.text } else { palette.text_disabled };
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(15.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(*checked == Some(true), |d| {
+                                            d.child(div().size(px(6.)).rounded_full().bg(color))
+                                        }),
+                                )
+                            })
+                            .when(icons && !gutter, |d| {
                                 d.child(div().flex_none().size(px(15.)).children(
                                     icon.as_deref().and_then(menu_icon).map(|glyph| {
                                         glyph.draw(if enabled { palette.text_muted } else { palette.text_disabled })

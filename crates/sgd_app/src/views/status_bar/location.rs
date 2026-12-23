@@ -2,15 +2,22 @@
 //! (or a notice; C#: `IdleText`) with the notice's buttons or the way back to the superproject right after it, and the
 //! open-folder and open-terminal buttons at the sidebar's edge.
 //!
-//! The text trims with an ellipsis when it is longer than the room; the buttons after it stay whole (C#: the `Idle`
+//! The text is cut in the middle (a path keeps its last folder) when it is longer than the room; the buttons after it stay whole (C#: the `Idle`
 //! grid is left-aligned, its text column shrinks, the button columns are `Auto`).
 
 use gpui::{AnyElement, IntoElement, ParentElement, Pixels, SharedString, Styled, div, prelude::*, px};
 
 use super::ChromeButton;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
-use crate::kit::{probe, tip};
+use crate::kit::{MiddleText, middle_text, probe, tip};
 use crate::palette::Palette;
+
+/// A path keeps its last folder when the room runs short; a notice keeps both of its ends.
+fn idle_text(text: SharedString, palette: &Palette) -> MiddleText {
+    let is_path = std::path::Path::new(text.as_ref()).is_absolute();
+    let line = middle_text(text, palette.chrome_muted).size(12.);
+    if is_path { line.path() } else { line }
+}
 
 /// What the left part shows. `width` is the sidebar's width: the column follows it.
 pub(super) struct Left {
@@ -48,11 +55,11 @@ impl Left {
                             .id("idle-text")
                             .a11y(A11y::text(self.path.clone()))
                             .min_w(px(0.))
-                            .truncate()
-                            .text_color(palette.chrome_muted)
+                            .flex()
+                            .relative()
                             .tooltip(tip(self.path.clone()))
                             .child(probe("status:path"))
-                            .child(self.path),
+                            .child(idle_text(self.path, palette)),
                     )
                     .children(self.notice.map(|notice| div().flex_none().ml(px(6.)).child(notice)))
                     .children(self.back.map(|back| div().flex_none().ml(px(6.)).child(back))),

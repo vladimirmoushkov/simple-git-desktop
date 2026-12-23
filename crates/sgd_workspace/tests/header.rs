@@ -23,8 +23,9 @@ use sgd_workspace::commands::{CommandRegistry, repository_commands as ids};
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel, DialogService, FieldId, FormModel};
 use sgd_workspace::header::{
-    CloneDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog, NoHeaderHooks,
-    PublishDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget, SwitchWithChangesDialog, SyncRules, SyncVerb,
+    CloneDialog, FolderPathDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
+    NoHeaderHooks, PublishDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget, SwitchWithChangesDialog,
+    SyncRules, SyncVerb,
 };
 use sgd_workspace::operations::OperationTracker;
 use sgd_workspace::platform::{FileFilter, FilePicker, OsInfo};
@@ -43,6 +44,8 @@ use common::{Sandbox, drain, head, pump, run};
 #[derive(Default)]
 struct TestFiles {
     folders: RefCell<VecDeque<Option<String>>>,
+    /// The system has no folder dialog (on Linux: no desktop portal).
+    unavailable: std::cell::Cell<bool>,
 }
 
 impl FilePicker for TestFiles {
@@ -52,6 +55,9 @@ impl FilePicker for TestFiles {
         _start_directory: Option<&str>,
         _cx: &mut gpui::App,
     ) -> Task<anyhow::Result<Option<String>>> {
+        if self.unavailable.get() {
+            return Task::ready(Err(anyhow::anyhow!("File dialogs are not available.")));
+        }
         Task::ready(Ok(self.folders.borrow_mut().pop_front().flatten()))
     }
 
@@ -1002,6 +1008,53 @@ fn initialize_creates_a_repository_or_opens_an_existing_one(cx: &mut TestAppCont
 #[gpui::test]
 fn initialize_creates_a_repository_in_process(cx: &mut TestAppContext) {
     initialize_creates_a_repository_or_opens_an_existing_one_on(cx, true);
+}
+
+/// Where the system cannot show a folder dialog, "Add existing…" and "Initialize…" ask for the path, take what the
+/// folder dialog could have given (a folder that exists) and then do what they do with a picked one.
+#[gpui::test]
+fn without_a_folder_dialog_the_path_is_typed(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("folder_path");
+    let folder = sandbox.path(&["fresh"]);
+    std::fs::create_dir_all(&folder).unwrap();
+    let (header, git) = Header::new_on(cx, true);
+    header.files.unavailable.set(true);
+
+    for (command, title, opened) in [
+        (ids::INITIALIZE, "Initialize a repository", "Repository initialized"),
+        (ids::ADD_EXISTING, "Add existing repository", ""),
+    ] {
+        assert!(header.execute(cx, command));
+        let dialog = header.dialog::<FolderPathDialog>(cx);
+        assert_eq!(dialog.read_with(cx, |dialog, _| dialog.dialog().title.to_string()), title);
+        let field = dialog.read_with(cx, |dialog, _| dialog.path);
+        let any = header.current_dialog(cx).unwrap();
+        for (path, refused) in [
+            ("fresh", "Enter the folder's full path."),
+            (&text_of(&sandbox.path(&["missing"])), "There is no folder at this path."),
+        ] {
+            dialog.update(cx, |dialog, cx| {
+                dialog.form_mut().set_text(field, path);
+                cx.notify();
+            });
+            cx.update(|cx| any.accept(cx));
+            let said =
+                pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.dialog().error.as_deref() == Some(refused)));
+            assert!(said, "{path}: {refused}");
+        }
+        dialog.update(cx, |dialog, _| {
+            dialog.form_mut().set_text(field, text_of(&folder));
+        });
+        cx.update(|cx| any.accept(cx));
+        header.wait_for_checkout(cx, &folder);
+        header.settle(cx);
+        if !opened.is_empty() {
+            assert_eq!(header.notice(cx).as_deref(), Some(opened));
+        }
+        assert!(folder.join(".git").is_dir());
+    }
+    let git = git.expect("the built-in engine");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
 }
 
 #[gpui::test]

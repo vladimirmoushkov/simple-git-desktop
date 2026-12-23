@@ -44,6 +44,8 @@
 
 ### Fixed
 
+- A long path in the status row keeps its last folder, a long branch name in the list keeps both ends, the message for a file too large to show wraps, History of an empty repository names the branch, the legend about marks shows only when there are marks, and menus with radio marks have no wide empty column.
+- Where the system has no folder dialog (Linux without a desktop portal), "Add existing…" and "Initialize…" ask for the folder's path instead of only saying that file dialogs are not available.
 - With the built-in engine, in a repository where `git replace` replaced an object: merge, cherry-pick, switch, undo, squash, stash, staging lines and other changes worked with the object that was replaced, could give another result than Git and reported success. They are refused by name now, with nothing changed, and their buttons say why. Creating a branch, saving a remote and moving or locking a worktree still work. Dropping a stash is refused where `info/grafts` gives commits other parents.
 - With the built-in engine, a repository opens when its Git configuration (the repository's, the global one or an included file) has a setting written without a value, which Git reads as "yes". It showed "An internal error stopped this read" instead.
 - A repository that names an object format or a reference store but says it is of version 0 is refused when it is opened, as Git refuses it. It was opened, and could be written to. One that says no version at all is read and written with SHA-1 names and references in files, as Git does it.

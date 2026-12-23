@@ -295,14 +295,15 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                             .items_center()
                             .gap(px(8.))
                             .min_w(px(0.))
+                            // A long name keeps both ends (the row's tooltip has it whole).
                             .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .max_w(px(260.))
-                                    .truncate()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if muted_title { palette.text_muted } else { palette.text })
-                                    .child(data.title.clone()),
+                                div().min_w(px(0.)).max_w(px(260.)).flex().child(
+                                    middle_text(
+                                        data.title.clone(),
+                                        if muted_title { palette.text_muted } else { palette.text },
+                                    )
+                                    .weight(gpui::FontWeight::SEMIBOLD),
+                                ),
                             )
                             .children(data.detail.clone().filter(|detail| !detail.is_empty()).map(|detail| {
                                 div()

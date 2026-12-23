@@ -119,6 +119,18 @@ impl HistoryWorkflow {
         }
     }
 
+    /// The checked-out branch while it has no commit: History has no branches to list then.
+    pub fn unborn_branch(&self) -> Option<&str> {
+        let session = self.session.as_ref()?;
+        session.status.head.is_none().then_some(session.status.branch.as_deref()).flatten()
+    }
+
+    /// Whether another branch is shown and it has commits that the checked-out one lacks, which the list marks.
+    pub fn has_marks(&self) -> bool {
+        let known = self.session.as_ref().and_then(|session| self.known_missing(session));
+        known.is_some_and(|known| !known.missing.is_empty())
+    }
+
     /// The line under the search while another branch is shown: "marks commits that feature/x does not have".
     pub fn marks_note(&self) -> String {
         match (&self.branches.shown, &self.session) {

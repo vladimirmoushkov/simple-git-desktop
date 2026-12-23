@@ -12,7 +12,7 @@ use gpui::{AppContext as _, Context, SharedString};
 use sgd_core::{Cancel, GitAuthenticationKind};
 
 use super::header_actions::{BLOCKED_BY_WRITE, HeaderActions, SpeedUpAfterOpen};
-use super::header_dialogs::CloneDialog;
+use super::header_dialogs::{CloneDialog, FolderPathDialog};
 use super::repository_registry::RepositoryRegistry;
 use crate::dialogs::DialogModel;
 use crate::operations::{GitOperationProgress, OperationError, OperationOptions, OperationTracker};
@@ -29,44 +29,59 @@ impl HeaderActions {
         self.close_flyouts(cx);
         let start = self.session(cx).map(|session| session.checkout_path());
         let picked = self.files.pick_folder("Open a repository or worktree", start.as_deref(), cx);
-        cx.spawn(async move |this, cx| {
-            let folder = match picked.await {
-                Ok(folder) => folder,
-                Err(error) => {
-                    this.update(cx, |this, cx| this.report_picker(&error, "Add existing…", cx)).ok();
-                    None
-                }
-            };
-            if let Some(folder) = folder {
-                this.update(cx, |this, cx| this.open_after_add(&folder, None, SpeedUpAfterOpen::Silent, cx)).ok();
-            }
-        })
-        .detach();
-    }
-
-    /// A folder dialog that could not be shown: said in the error line, the reason in the log.
-    fn report_picker(&mut self, error: &anyhow::Error, operation: &str, cx: &mut Context<Self>) {
-        log::warn!("the folder picker failed: {error:#}");
-        let shown = OperationError::from_text(&error.to_string(), Some(operation));
-        self.operations.update(cx, |tracker, cx| tracker.report_error(shown, cx));
+        self.with_folder(picked, ("Add existing repository", "Add"), Self::open_added, cx);
     }
 
     /// "Initialize…": a folder; one that already has `.git` is just opened (R32). Speed-ups as Add existing.
     pub fn initialize(&mut self, cx: &mut Context<Self>) {
         self.close_flyouts(cx);
         let picked = self.files.pick_folder("Choose a folder for the Git repository", None, cx);
+        self.with_folder(picked, ("Initialize a repository", "Initialize"), Self::initialize_folder, cx);
+    }
+
+    /// Runs `then` with the folder the person picks, or types where the system cannot show a folder dialog.
+    fn with_folder(
+        &mut self,
+        picked: gpui::Task<anyhow::Result<Option<String>>>,
+        (title, primary): (&'static str, &'static str),
+        then: fn(&mut Self, String, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let folder = match picked.await {
-                Ok(Some(folder)) => folder,
-                Ok(None) => return,
+                Ok(folder) => folder,
                 Err(error) => {
-                    this.update(cx, |this, cx| this.report_picker(&error, "Initialize…", cx)).ok();
-                    return;
+                    log::warn!("the folder picker failed: {error:#}");
+                    let Ok((dialog, shown)) = this.update(cx, |this, cx| {
+                        let dialog = cx.new(|_| FolderPathDialog::new(title, primary));
+                        let shown = this.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
+                        (dialog, shown)
+                    }) else {
+                        return;
+                    };
+                    if !shown.await {
+                        return;
+                    }
+                    Some(dialog.read_with(cx, |dialog, _| dialog.path_text()))
                 }
             };
-            let path = std::path::absolute(&folder).unwrap_or_else(|_| PathBuf::from(&folder));
-            let probe = path.join(".git");
-            let existing = cx.background_spawn(async move { probe.exists() }).await;
+            if let Some(folder) = folder {
+                this.update(cx, |this, cx| then(this, folder, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn open_added(&mut self, folder: String, cx: &mut Context<Self>) {
+        self.open_after_add(&folder, None, SpeedUpAfterOpen::Silent, cx);
+    }
+
+    fn initialize_folder(&mut self, folder: String, cx: &mut Context<Self>) {
+        let path = std::path::absolute(&folder).unwrap_or_else(|_| PathBuf::from(&folder));
+        let probe = path.join(".git");
+        let existing = cx.background_spawn(async move { probe.exists() });
+        cx.spawn(async move |this, cx| {
+            let existing = existing.await;
             let path_text = path.to_string_lossy().into_owned();
             if existing {
                 this.update(cx, |this, cx| this.open_after_add(&path_text, None, SpeedUpAfterOpen::Silent, cx)).ok();

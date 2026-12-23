@@ -44,9 +44,9 @@ pub(super) fn search_box(
     )
 }
 
-/// The legend while another branch is shown: "● marks commits that feature/x does not have" (margin 13, 0, 8, 6).
+/// The legend while another branch with marked commits is shown: "● marks commits that feature/x does not have" (margin 13, 0, 8, 6).
 pub(super) fn marks_legend(history: &HistoryWorkflow, palette: &Palette) -> Option<impl IntoElement + use<>> {
-    if !history.is_other_branch() {
+    if !history.has_marks() {
         return None;
     }
     let note = history.marks_note();

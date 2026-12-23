@@ -407,7 +407,12 @@ fn add_existing_says_when_no_folder_dialog_can_be_shown(cx: &mut TestAppContext)
     };
     assert_eq!(error(&mut view), None);
     view.press(&format!("{}-o", primary()));
-    assert_eq!(error(&mut view).as_deref(), Some("File dialogs are not available."));
+    view.settle();
+    // The path is typed instead: the dialog says why, and nothing is reported as failed.
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(gpui::Role::TextInput, "Folder");
+    assert!(tree.outline().contains("File dialogs are not available here"), "{}", tree.outline());
+    assert_eq!(error(&mut view), None);
 }
 
 #[sgd_selfcheck_macros::view_test]

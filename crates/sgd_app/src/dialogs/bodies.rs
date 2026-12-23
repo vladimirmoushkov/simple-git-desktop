@@ -15,9 +15,11 @@ use sgd_workspace::signin::{
     UnknownHostDialog, WindowsAccountDialog,
 };
 use sgd_workspace::workflow::{
-    AddSubmoduleDialog, CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog, UndoCommitDialog,
+    AbortMergeDialog, AddSubmoduleDialog, CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog,
+    UndoCommitDialog,
 };
 
+use super::abort_merge_view::AbortMergeView;
 use super::cherry_pick_view::CherryPickView;
 use super::commit_editor_view::CommitEditorView;
 use super::form_view::form_body;
@@ -71,6 +73,10 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
         )*};
     }
     confirmations!(ConfirmationDialog, DeleteWorktreeDialog, SwitchWithChangesDialog);
+    if let Some(model) = dialog.downcast::<AbortMergeDialog>() {
+        let view = cx.new(|cx| AbortMergeView::new(model, cx));
+        return Some(DialogBody::plain(view));
+    }
     if let Some(model) = dialog.downcast::<MessageDialog>() {
         let reader = model.clone();
         let view = cx.new(|cx| {

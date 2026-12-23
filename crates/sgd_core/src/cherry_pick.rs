@@ -149,9 +149,6 @@ impl Git {
     ) -> Result<CherryPickResult> {
         self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
             let directory = require_worktree(location)?;
-            let Some(before) = sequencer_files(&location.git_directory)? else {
-                return Err(git_error("No cherry-pick is in progress.", -1));
-            };
             if self.is_native() {
                 return if step == "--skip" {
                     crate::native_write::pick::skip_cherry_pick(self, location, progress, cancel)
@@ -159,6 +156,9 @@ impl Git {
                     crate::native_write::pick::continue_cherry_pick(self, location, progress, cancel)
                 };
             }
+            let Some(before) = sequencer_files(&location.git_directory)? else {
+                return Err(git_error("No cherry-pick is in progress.", -1));
+            };
             let head = self.resolve_tip(location)?;
             let result = self.run_local(&directory, &["cherry-pick".into(), step.to_string()], progress)?;
             let state = self.read_cherry_pick_state(location)?;
@@ -512,11 +512,6 @@ pub(crate) struct SequencerFiles {
     pub message: Option<String>,
 }
 
-/// [`sequencer_files`] for `native_write/pick.rs`, which cannot say an error yet and takes it for "none".
-pub(crate) fn read_sequencer_files(git_directory: &Path) -> Option<SequencerFiles> {
-    sequencer_files(git_directory).ok().flatten()
-}
-
 /// Reads `CHERRY_PICK_HEAD` and the sequencer folder of `git_directory` (per worktree). None when no cherry-pick is in
 /// progress: neither exists, or the sequence is a revert (C#: `ReadSequencerFiles`). One that cannot be read is an error.
 pub(crate) fn sequencer_files(git_directory: &Path) -> Result<Option<SequencerFiles>> {
@@ -595,7 +590,7 @@ mod tests {
         .unwrap();
         std::fs::write(git.join("sequencer").join("head"), "3333333333333333333333333333333333333333\n").unwrap();
         std::fs::write(git.join("sequencer").join("opts"), "[options]\nrecord-origin = true\nmainline = 2\n").unwrap();
-        let files = read_sequencer_files(&git).unwrap();
+        let files = sequencer_files(&git).unwrap().unwrap();
         assert_eq!(files.todo.len(), 2);
         assert_eq!(files.todo[1], SequencerStep { id: "2222222".into(), subject: "third one".into() });
         assert_eq!(files.head.as_deref(), Some("3333333333333333333333333333333333333333"));
@@ -604,7 +599,7 @@ mod tests {
         assert!(files.pick_head.is_none());
 
         std::fs::write(git.join("sequencer").join("todo"), "revert 1111111 undo\n").unwrap();
-        assert!(read_sequencer_files(&git).is_none(), "a revert sequence is not a cherry-pick");
+        assert!(sequencer_files(&git).unwrap().is_none(), "a revert sequence is not a cherry-pick");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

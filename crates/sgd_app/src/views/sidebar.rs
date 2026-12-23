@@ -14,6 +14,7 @@ use gpui::{App, FocusHandle, IntoElement, ParentElement, RenderOnce, Styled, Win
 use sgd_workspace::commands::workspace_commands;
 
 use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::controls::focus_stop;
 use crate::kit::{badge, hline, ic, icon_button, probe, tip};
 use crate::palette::Palette;
 use crate::views::command::{self, BindCommand as _};
@@ -52,6 +53,8 @@ pub struct SidebarTabs {
     pub changes_count: Option<usize>,
     /// The strip's focus (a tab stop; the window owns it).
     pub focus: FocusHandle,
+    /// The Refresh button's (a tab stop).
+    pub refresh: FocusHandle,
 }
 
 impl RenderOnce for SidebarTabs {
@@ -157,7 +160,7 @@ impl RenderOnce for SidebarTabs {
             )
             .child(div().flex_1())
             .child(
-                div().h_full().flex().items_center().mr(px(6.)).child(
+                div().h_full().flex().items_center().mr(px(6.)).child(focus_stop(
                     icon_button(
                         "refresh",
                         ic::REFRESH,
@@ -171,7 +174,14 @@ impl RenderOnce for SidebarTabs {
                     .bind_command(workspace_commands::REFRESH, cx)
                     .a11y(command::command(workspace_commands::REFRESH, cx).a11y())
                     .child(probe("refresh")),
-                ),
+                    &self.refresh,
+                    command::command(workspace_commands::REFRESH, cx).enabled,
+                    |window, cx| {
+                        command::execute(workspace_commands::REFRESH, window, cx);
+                    },
+                    window,
+                    cx,
+                )),
             )
             .child(div().absolute().left(px(0.)).right(px(0.)).bottom(px(0.)).child(hline(palette.line)))
     }

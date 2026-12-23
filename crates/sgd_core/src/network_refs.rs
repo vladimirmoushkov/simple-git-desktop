@@ -5,12 +5,13 @@
 use crate::cancel::Cancel;
 use crate::config_value::{self, Choose};
 use crate::native_write::hooks::{HookSet, Strength};
+use crate::network_current::Current;
 use crate::object_id::{Format, zero_beside};
 use crate::ref_store::refs::Deletion;
 use crate::ref_store::remove_log;
 use anyhow::Result;
 use git2::{Oid, Repository, Signature};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// One entry of a remote's reference advertisement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,19 +151,16 @@ pub(crate) fn without_peeled(heads: &[RemoteRef]) -> Vec<&RemoteRef> {
     heads.iter().filter(|head| !head.name.ends_with("^{}")).collect()
 }
 
-/// The commit an annotated tag finally points at (its `^{}` entry), else the tag's own object.
-pub(crate) fn peeled_oid(heads: &[RemoteRef], name: &str) -> Option<Oid> {
-    let peeled = format!("{name}^{{}}");
-    heads
-        .iter()
-        .find(|head| head.name == peeled)
-        .or_else(|| heads.iter().find(|head| head.name == name))
-        .map(|head| head.oid)
-}
-
 /// What the specs ask for, from the advertisement. `Err` names a reference the remote does not have (Git: "couldn't
-/// find remote ref").
-pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::result::Result<Plan, String> {
+/// find remote ref"). `is_symbolic` tells whether a local reference is a symbolic one: a `*` never selects a remote
+/// reference for it (Git: `remote.c`, `ignore_symref_update`), so `refs/remotes/<name>/HEAD` stays what it is when the
+/// remote has a branch `HEAD`.
+pub(crate) fn plan(
+    specs: &[Spec],
+    heads: &[RemoteRef],
+    tags: TagMode,
+    is_symbolic: &dyn Fn(&str) -> bool,
+) -> std::result::Result<Plan, String> {
     let visible = without_peeled(heads);
     let negatives: Vec<&Spec> = specs.iter().filter(|spec| spec.negative).collect();
     let left_out = |name: &str| negatives.iter().any(|spec| spec.excludes(name));
@@ -180,8 +178,12 @@ pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::r
                 continue;
             }
             matched = true;
-            add_fetched(&mut plan, head, spec.local_name(&head.name));
-            if let Some(local) = spec.local_name(&head.name)
+            let local = spec.local_name(&head.name);
+            if spec.is_glob() && local.as_deref().is_some_and(is_symbolic) {
+                continue;
+            }
+            add_fetched(&mut plan, head, local.clone());
+            if let Some(local) = local
                 && seen_local.insert(local.clone())
             {
                 plan.updates.push(Update { local, oid: head.oid, force: spec.force, source: head.name.clone() });
@@ -193,7 +195,7 @@ pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::r
     }
     if tags == TagMode::All {
         for head in &visible {
-            if head.name.starts_with("refs/tags/") && !left_out(&head.name) {
+            if head.name.starts_with("refs/tags/") && !left_out(&head.name) && !is_symbolic(&head.name) {
                 add_fetched(&mut plan, head, Some(head.name.clone()));
                 if seen_local.insert(head.name.clone()) {
                     plan.updates.push(Update {
@@ -218,11 +220,14 @@ pub(crate) fn followed_tags(
     has_ref: &dyn Fn(&str) -> bool,
 ) -> Vec<Update> {
     let covered: HashSet<&str> = planned.updates.iter().map(|update| update.local.as_str()).collect();
+    // the commit an annotated tag finally points at
+    let peeled: HashMap<&str, Oid> =
+        heads.iter().filter_map(|head| head.name.strip_suffix("^{}").map(|name| (name, head.oid))).collect();
     without_peeled(heads)
         .into_iter()
         .filter(|head| head.name.starts_with("refs/tags/"))
         .filter(|head| !covered.contains(head.name.as_str()) && !has_ref(&head.name))
-        .filter(|head| peeled_oid(heads, &head.name).is_some_and(exists))
+        .filter(|head| exists(peeled.get(head.name.as_str()).copied().unwrap_or(head.oid)))
         .map(|head| Update { local: head.name.clone(), oid: head.oid, force: false, source: head.name.clone() })
         .collect()
 }
@@ -232,13 +237,14 @@ pub(crate) fn followed_tags(
 pub(crate) fn stale(specs: &[Spec], heads: &[RemoteRef], locals: &[String]) -> Vec<String> {
     let advertised: HashSet<&str> = without_peeled(heads).into_iter().map(|head| head.name.as_str()).collect();
     let mut stale = Vec::new();
+    let mut seen = HashSet::new();
     let negatives: Vec<&Spec> = specs.iter().filter(|spec| spec.negative).collect();
     for spec in specs.iter().filter(|spec| spec.dst.is_some()) {
         for local in locals {
             if let Some(source) = spec.remote_name(local)
                 && !advertised.contains(source.as_str())
                 && !negatives.iter().any(|negative| negative.excludes(&source))
-                && !stale.contains(local)
+                && seen.insert(local)
             {
                 stale.push(local.clone());
             }
@@ -477,21 +483,29 @@ pub(crate) fn apply(
         // a plain fetch prunes first, a transaction of its own: an old name that is in the way of a new one is gone
         finish_pruned(repo, deletion)?;
     }
+    // A reference that is what the remote has takes no part, as in Git (`fetch.c`, `update_local_ref`: it returns before it
+    // adds the update to the transaction): no lock, no write, no line in the reflog.
+    let current = Current::read(repo);
+    let changes = |update: &&Update| current.id(&update.local) != Some(update.oid);
+    by_libgit2.retain(changes);
+    by_file.retain(changes);
     let mut transaction = repo.transaction().map_err(lock_error)?;
     for update in &by_libgit2 {
         transaction.lock_ref(&update.local).map_err(lock_error)?;
     }
-    // Decided under the locks: what each reference is now.
+    // Decided under the locks: what each of the others is now.
+    let to_file: HashSet<&str> = by_file.iter().map(|update| update.local.as_str()).collect();
+    let locked: HashSet<&str> = by_libgit2.iter().map(|update| update.local.as_str()).collect();
     let mut refused = Vec::new();
     let mut writes = Vec::new();
     for update in updates {
-        if unkept.contains(&update.local) {
-            continue;
-        }
-        let old = if by_file.contains(&update) {
-            packed::read_packed(&common, Format::of_id(update.oid), &update.local)
+        let name = update.local.as_str();
+        let old = if to_file.contains(name) {
+            packed::read_packed(&common, Format::of_id(update.oid), name)
+        } else if locked.contains(name) {
+            repo.refname_to_id(name).ok()
         } else {
-            repo.refname_to_id(&update.local).ok()
+            continue;
         };
         match classify(repo, update, old) {
             Ok(Change::Unchanged) => {}
@@ -510,7 +524,7 @@ pub(crate) fn apply(
     let rejected = rejected_error;
     let mut file_sets: Vec<(String, Oid)> = Vec::new();
     for (update, change) in &writes {
-        if by_file.contains(update) {
+        if to_file.contains(update.local.as_str()) {
             file_sets.push((update.local.clone(), update.oid));
             continue;
         }
@@ -526,7 +540,7 @@ pub(crate) fn apply(
         count => format!("{}, and {} more", names[..8].join(", "), count - 8),
     };
     let written = || -> String {
-        let done = writes.iter().filter(|(update, _)| !by_file.contains(update));
+        let done = writes.iter().filter(|(update, _)| !to_file.contains(update.local.as_str()));
         list(&done.map(|(update, _)| update.local.as_str()).collect::<Vec<_>>())
     };
     if let Some(deletion) = deletion
@@ -587,6 +601,16 @@ fn rejected(refused: &[(&Update, Refusal)]) -> anyhow::Error {
         "error: some local refs could not be updated; try running\n 'git remote prune' to remove any old, conflicting branches",
     );
     crate::process::git_error(text, 1)
+}
+
+/// What Git says when a reference is no longer what it was when the fetch looked.
+fn moved(name: &str, now: Option<Oid>, expected: Option<Oid>) -> anyhow::Error {
+    let shown = |id: Option<Oid>| id.map(|id| id.to_string()).unwrap_or_default();
+    let text = match now {
+        Some(_) => format!("is at {} but expected {}", shown(now), shown(expected)),
+        None => format!("unable to resolve reference '{name}'"),
+    };
+    crate::process::git_error(format!("error: cannot lock ref '{name}': {text}"), 1)
 }
 
 fn lock_error(error: git2::Error) -> anyhow::Error {
@@ -655,15 +679,11 @@ fn update_line(old: Option<Oid>, update: &Update) -> String {
 /// The writes in the order Git makes them: one for each FETCH_HEAD entry that has a local reference (`fetched_order`: the
 /// local name of each entry, in the order of the entries); a write no entry names comes last.
 fn write_order(writes: &[(&Update, Change, Option<Oid>)], fetched_order: &[Option<&str>]) -> Vec<usize> {
-    let mut done = vec![false; writes.len()];
-    let mut order = Vec::new();
-    for local in fetched_order.iter().flatten() {
-        if let Some(index) = (0..writes.len()).find(|&index| !done[index] && writes[index].0.local == *local) {
-            done[index] = true;
-            order.push(index);
-        }
-    }
-    order.extend((0..writes.len()).filter(|&index| !done[index]));
+    // (a plan has each local name once)
+    let mut left: HashMap<&str, usize> =
+        writes.iter().enumerate().map(|(index, (update, ..))| (update.local.as_str(), index)).collect();
+    let mut order: Vec<usize> = fetched_order.iter().flatten().filter_map(|local| left.remove(local)).collect();
+    order.extend((0..writes.len()).filter(|&index| left.contains_key(writes[index].0.local.as_str())));
     order
 }
 
@@ -754,8 +774,9 @@ pub(crate) fn apply_with_hooks(
     // what each reference is now, and what would change
     let mut refused = Vec::new();
     let mut writes: Vec<(&Update, Change, Option<Oid>)> = Vec::new();
+    let current = Current::read(repo);
     for update in updates {
-        let old = repo.refname_to_id(&update.local).ok();
+        let old = current.id(&update.local);
         match classify(repo, update, old) {
             Ok(Change::Unchanged) => {}
             Ok(change) => writes.push((update, change, old)),
@@ -782,6 +803,17 @@ pub(crate) fn apply_with_hooks(
         let mut transaction = repo.transaction().map_err(lock_error)?;
         for &index in &order {
             transaction.lock_ref(&writes[index].0.local).map_err(lock_error)?;
+        }
+        // The hook has seen what each reference was. Git compares it under the lock where it moves a branch (`fetch.c`,
+        // `update_local_ref`: `check_old`), and overwrites a tag or a reference that was not there.
+        for &index in &order {
+            let (update, change, old) = &writes[index];
+            let checked =
+                !update.local.starts_with("refs/tags/") && matches!(change, Change::FastForward | Change::Forced);
+            let now = checked.then(|| repo.refname_to_id(&update.local).ok()).flatten();
+            if checked && now != *old {
+                return Err(moved(&update.local, now, *old));
+            }
         }
         for &index in &order {
             let (update, change, _) = &writes[index];
@@ -1049,20 +1081,20 @@ mod tests {
             head("refs/tags/v1", 3),
             head("refs/tags/v1^{}", 4),
         ];
-        let found = plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, TagMode::Auto).unwrap();
+        let found = plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, TagMode::Auto, &|_| false).unwrap();
         let names: Vec<&str> = found.updates.iter().map(|update| update.local.as_str()).collect();
         assert_eq!(names, ["refs/remotes/origin/main", "refs/remotes/origin/topic"]);
         assert!(found.updates.iter().all(|update| update.force));
         assert_eq!(found.fetched.len(), 2);
-        let all = plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, TagMode::All).unwrap();
+        let all = plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, TagMode::All, &|_| false).unwrap();
         assert!(
             all.updates.iter().any(|update| update.local == "refs/tags/v1" && update.oid == oid(3) && !update.force)
         );
         assert_eq!(
-            plan(&specs(&["refs/heads/missing:refs/remotes/o/missing"]), &heads, TagMode::No),
+            plan(&specs(&["refs/heads/missing:refs/remotes/o/missing"]), &heads, TagMode::No, &|_| false),
             Err("refs/heads/missing".to_string())
         );
-        let head_only = plan(&specs(&["HEAD"]), &heads, TagMode::No).unwrap();
+        let head_only = plan(&specs(&["HEAD"]), &heads, TagMode::No, &|_| false).unwrap();
         assert!(head_only.updates.is_empty());
         assert_eq!(head_only.fetched, vec![Fetched { source: "HEAD".into(), oid: oid(1), local: None }]);
     }
@@ -1074,7 +1106,7 @@ mod tests {
         assert!(
             list[1].negative && list[1].dst.is_none() && Spec::parse("^a:b").is_none() && Spec::parse("^").is_none()
         );
-        let found = plan(&list, &heads, TagMode::All).unwrap();
+        let found = plan(&list, &heads, TagMode::All, &|_| false).unwrap();
         let names: Vec<&str> = found.updates.iter().map(|update| update.local.as_str()).collect();
         assert_eq!(names, ["refs/remotes/origin/main"]);
         assert_eq!(found.fetched.len(), 1);
@@ -1102,8 +1134,6 @@ mod tests {
         let has_v1 = |name: &str| name == "refs/tags/v1";
         let again = followed_tags(&heads, &nothing, &exists, &has_v1);
         assert_eq!(again.len(), 1);
-        assert_eq!(peeled_oid(&heads, "refs/tags/v1"), Some(oid(4)));
-        assert_eq!(peeled_oid(&heads, "refs/tags/light"), Some(oid(5)));
     }
 
     #[test]

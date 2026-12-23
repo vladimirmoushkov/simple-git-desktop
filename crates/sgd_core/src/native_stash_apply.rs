@@ -15,8 +15,10 @@
 //! says is refused in Git's words ("Your local changes to the following files would be overwritten by merge").
 //!
 //! **Refused by name, before anything changes:** a merge with conflicts (the writer of conflict markers is not here yet),
-//! a merge the computation does not reproduce exactly (its `reason` is named), a staged change of the stash that does
-//! not apply to the index exactly as it was staged (Git may still apply it by its context; this engine does not guess),
+//! a merge the computation does not reproduce exactly (its `reason` is named), a staged change of the stash to a text
+//! that is another one in the index (Git may still apply it by its context; this engine does not guess), one that the
+//! index has already and that Git may stage a second time (see [`may_apply_again`]), a staged line with white space that
+//! `apply.whitespace` may change,
 //! some untracked files of the stash with others already there, assume-unchanged or skip-worktree or intent-to-add
 //! entries, a sparse checkout, a path that changes between a submodule and a file or link, a submodule the stash and the
 //! index both changed.
@@ -30,11 +32,13 @@
 
 use crate::Git;
 use crate::cancel::Cancel;
+use crate::config_value::{self, Choose};
 use crate::model::{RepositoryLocation, StashApplyResult, StashEntry};
 use crate::native_write::checkout_guards::{self, Change};
+use crate::native_write::declined;
 use crate::native_write::guards;
 use crate::native_write::identity::{self, Role};
-use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::index_txn::{IndexTxn, PushedOut};
 use crate::native_write::merge_compute;
 use crate::native_write::refs::HeadState;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
@@ -148,6 +152,209 @@ fn flatten(repo: &Repository, tree: Oid) -> Result<BTreeMap<String, (Oid, u32)>>
     Ok(out)
 }
 
+/// A staged change of a file that the stash does not write, over a file with changes that are not staged: Git writes the files
+/// of the stash and stops at the index then ("Entry 'x' not uptodate"), with a part of it staged.
+fn refuse_changed_under_staged(
+    txn: &IndexTxn,
+    staged: &BTreeMap<String, Option<(Oid, u32)>>,
+    moves: &[Change],
+) -> Result<()> {
+    let written: BTreeSet<&str> = moves.iter().map(|change| change.path.as_str()).collect();
+    let mut options = git2::DiffOptions::new();
+    options.disable_pathspec_match(true);
+    let mut any = false;
+    for (path, target) in staged.iter().filter(|(path, _)| !written.contains(path.as_str())) {
+        let now = txn.index.get_path(Path::new(path), 0).map(|entry| (entry.id, entry.mode));
+        if now.is_some() && now != *target {
+            options.pathspec(path.as_str()).map_err(|e| native_write::fatal(&e))?;
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(());
+    }
+    let diff =
+        txn.repo.diff_index_to_workdir(Some(&txn.index), Some(&mut options)).map_err(|e| native_write::fatal(&e))?;
+    let changed: Vec<String> = diff
+        .deltas()
+        .filter(|delta| delta.status() != git2::Delta::Deleted && delta.old_file().mode() != git2::FileMode::Commit)
+        .filter_map(|delta| delta.old_file().path_bytes().map(|path| String::from_utf8_lossy(path).into_owned()))
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(unsupported_error(
+        OP,
+        format!(
+            "it has staged changes of files that you have changed since ({}); nothing was changed. Commit or discard your \
+             changes of them first",
+            changed.join(", ")
+        ),
+    ))
+}
+
+/// The settings `git apply` reads.
+struct PatchSettings {
+    /// `apply.whitespace`, when it changes or refuses white space (Git's own default only warns).
+    whitespace: Option<String>,
+    /// A patch fits lines that differ from its own in white space only: `apply.ignoreWhitespace`, or `whitespace` as above.
+    fits_loosely: bool,
+}
+
+impl PatchSettings {
+    /// A value Git does not know stops Git, and so it does here.
+    fn read(config: &git2::Config) -> Result<Self> {
+        let value = |key: &str, known: &[&str]| match config_value::text(config, key).unsupported(OP)? {
+            Some(value) if !known.contains(&value.as_str()) => Err(unsupported_error(
+                OP,
+                format!(
+                    "the setting {key} is '{value}', which Git does not know and stops at too; nothing was changed"
+                ),
+            )),
+            value => Ok(value),
+        };
+        let whitespace = value("apply.whitespace", &["warn", "nowarn", "error", "error-all", "fix", "strip"])?
+            .filter(|value| !matches!(value.as_str(), "warn" | "nowarn"));
+        let ignored = value("apply.ignorewhitespace", &["change", "no", "false", "never", "none"])?;
+        Ok(Self { fits_loosely: whitespace.is_some() || ignored.as_deref() == Some("change"), whitespace })
+    }
+}
+
+type Side = Option<(Oid, u32)>;
+
+/// What Git's patch of one staged change (`git apply --cached`) does to an index entry.
+enum Staged {
+    /// It applies, and the entry is this one then.
+    As(Side),
+    /// It does not apply, and Git stages none of the changes ("conflicts in index").
+    DoesNotApply,
+    /// The entry has the change already, and the patch may find a place there once more.
+    Twice,
+    Uncertain,
+}
+
+/// The change from `before` to `after`, applied to the entry `now`. For Git the mode of a file is not a part of what has to
+/// match: another one is a warning, a change of the mode applies to any text, and a change of the text leaves the mode.
+fn staged_again(repo: &Repository, before: Side, after: Side, now: Side, settings: &PatchSettings) -> Result<Staged> {
+    let file = |side: Side| side.filter(|(_, mode)| matches!(mode, 0o100_644 | 0o100_755));
+    if now == before {
+        return Ok(Staged::As(after));
+    }
+    if let (Some((old, old_mode)), Some((id, mode))) = (file(before), file(now)) {
+        if after.is_none() && id == old {
+            return Ok(Staged::As(None));
+        }
+        if let Some((new, new_mode)) = file(after) {
+            if new == old {
+                return Ok(Staged::As(Some((id, new_mode))));
+            }
+            if id == old {
+                return Ok(Staged::As(Some((new, if new_mode == old_mode { mode } else { new_mode }))));
+            }
+            if id == new {
+                let again = settings.fits_loosely || may_apply_again(repo, old, new)?;
+                return Ok(if again { Staged::Twice } else { Staged::DoesNotApply });
+            }
+        }
+    }
+    // a file that is there or gone already, another link, another commit of a submodule
+    Ok(if now == after { Staged::DoesNotApply } else { Staged::Uncertain })
+}
+
+/// The text of a side: nothing for one that is not there, or that is a submodule.
+fn text_of(repo: &Repository, side: Side) -> Result<Vec<u8>> {
+    match side.filter(|(_, mode)| *mode != GITLINK) {
+        Some((id, _)) => Ok(repo.find_blob(id).map_err(|e| native_write::fatal(&e))?.content().to_vec()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The patch between two texts with Git's three lines around a change. `heuristic` is `diff.indentHeuristic`: which of
+/// several equal lines is the changed one.
+fn patch_of<'a>(old: &'a [u8], new: &'a [u8], heuristic: bool) -> Result<git2::Patch<'a>> {
+    let mut options = git2::DiffOptions::new();
+    options.context_lines(3).indent_heuristic(heuristic).force_text(true);
+    git2::Patch::from_buffers(old, None, new, None, Some(&mut options)).map_err(|e| native_write::fatal(&e))
+}
+
+/// Whether the patch from `old` to `new` may apply to `new` itself. It does not when a line it needs is nowhere in `new`, or
+/// when its first hunk has no place there. Git looks for a hunk everywhere in the file; one that begins at the first line, or
+/// that has no line after its change, fits only at the start or at the end.
+fn may_apply_again(repo: &Repository, old: Oid, new: Oid) -> Result<bool> {
+    let fatal = |e: git2::Error| native_write::fatal(&e);
+    let (old, new) = (repo.find_blob(old).map_err(fatal)?, repo.find_blob(new).map_err(fatal)?);
+    let lines: Vec<&[u8]> = new.content().split_inclusive(|byte| *byte == b'\n').collect();
+    let known: std::collections::HashSet<&[u8]> = lines.iter().copied().collect();
+    for heuristic in [true, false] {
+        let patch = patch_of(old.content(), new.content(), heuristic)?;
+        let mut fits = true;
+        for hunk in 0..patch.num_hunks() {
+            let (header, count) = patch.hunk(hunk).map_err(fatal)?;
+            let start = header.old_start();
+            let mut needed: Vec<Vec<u8>> = Vec::new();
+            let mut after_change = 0;
+            for line in 0..count {
+                let line = patch.line_in_hunk(hunk, line).map_err(fatal)?;
+                match line.origin() {
+                    ' ' => after_change += 1,
+                    '-' | '+' => after_change = 0,
+                    // (the note that the line before has no line end)
+                    _ => continue,
+                }
+                if line.origin() != '+' {
+                    needed.push(line.content().to_vec());
+                }
+            }
+            let at = |place: usize| {
+                lines
+                    .get(place..place + needed.len())
+                    .is_some_and(|there| there.iter().zip(&needed).all(|(a, b)| *a == b.as_slice()))
+            };
+            let end = lines.len().checked_sub(needed.len());
+            let placed = match (start <= 1, after_change == 0) {
+                (true, true) => end == Some(0) && at(0),
+                (true, false) => at(0),
+                (false, true) => end.is_some_and(at),
+                (false, false) => (0..=end.unwrap_or(0)).any(at),
+            };
+            // (the hunks before a later one may have moved or made its lines: there only a line that is nowhere decides)
+            if needed.iter().any(|line| !known.contains(line.as_slice())) || (hunk == 0 && !placed) {
+                fits = false;
+                break;
+            }
+        }
+        if fits {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a line that is added from `before` to `after` may have what Git calls a white space error. Git's rules can be set
+/// (`core.whitespace`, the attribute `whitespace`), so this is wider than any of them: white space at the end of a line or
+/// at its start, or an empty line added to a text that ends with one.
+fn adds_whitespace(repo: &Repository, before: Side, after: Side) -> Result<bool> {
+    let fatal = |e: git2::Error| native_write::fatal(&e);
+    let white = |byte: &u8| byte.is_ascii_whitespace() || *byte == 0x0b;
+    let blank = |line: &[u8]| line.iter().all(white);
+    let (old, new) = (text_of(repo, before)?, text_of(repo, after)?);
+    let ends_blank = new.split_inclusive(|byte| *byte == b'\n').next_back().is_some_and(blank);
+    let patch = patch_of(&old, &new, true)?;
+    for hunk in 0..patch.num_hunks() {
+        for line in 0..patch.num_lines_in_hunk(hunk).map_err(fatal)? {
+            let line = patch.line_in_hunk(hunk, line).map_err(fatal)?;
+            if line.origin() != '+' {
+                continue;
+            }
+            let text = line.content().strip_suffix(b"\n").unwrap_or(line.content());
+            if text.first().is_some_and(white) || text.last().is_some_and(white) || (text.is_empty() && ends_blank) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// What Git does with the submodules of a move. A folder that is there is left alone, whatever commit it is at and
 /// whatever it holds; a missing one is made (empty). A submodule the stash does not have loses its folder only when that
 /// is empty: Git tries to remove it, warns, and goes on, so such a removal is not a move of any file and is taken out.
@@ -194,7 +401,7 @@ pub(crate) fn apply(
 ) -> Result<StashApplyResult> {
     cancel.check()?;
     // (what the engine cannot do is said before what is wrong with the entry)
-    guards::refuse_sparse_checkout(&native_write::open_for_write(git, location, OP)?, OP)?;
+    guards::refuse_sparse_checkout(&declined::before_any_change(native_write::open_for_write(git, location, OP))?, OP)?;
     // the entry is still what the caller saw
     let listed = git.stashes(location)?;
     if !listed.get(stash.index).is_some_and(|entry| entry.id.eq_ignore_ascii_case(&stash.id)) {
@@ -290,29 +497,45 @@ pub(crate) fn apply_commit(
     let mut index_restored = true;
     let bring_back = staged && c_tree != i_tree;
     if bring_back {
+        let settings = PatchSettings::read(&repo.config().map_err(|e| native_write::fatal(&e))?)?;
         let paths: BTreeSet<&String> = b_files.keys().chain(i_files.keys()).collect();
+        let mut uncertain: Option<String> = None;
         for path in paths {
             let (before, after) = (b_files.get(path).copied(), i_files.get(path).copied());
             if before == after {
                 continue;
             }
             let now = txn.index.get_path(Path::new(path), 0).map(|entry| (entry.id, entry.mode));
-            if now == before {
-                staged_paths.insert(path.clone(), after);
-            } else if now == after {
-                // the change is staged already: Git's patch does not apply, and the changes come without the index
-                index_restored = false;
-                staged_paths.clear();
-                break;
-            } else {
-                return Err(unsupported_error(
-                    OP,
-                    format!(
-                        "{path} is staged differently from the stash's base, and whether Git applies the \
-                         staged change to it is not certain; nothing was changed"
-                    ),
-                ));
-            }
+            let why = match staged_again(&txn.repo, before, after, now, &settings)? {
+                Staged::As(target) => {
+                    staged_paths.insert(path.clone(), target);
+                    match &settings.whitespace {
+                        Some(value) if adds_whitespace(&txn.repo, before, after)? => format!(
+                            "the setting apply.whitespace is {value}, and a line that is staged in {path} has white space \
+                             that Git may change or refuse with it"
+                        ),
+                        _ => continue,
+                    }
+                }
+                // one change that does not apply is enough: all of them come without the index then
+                Staged::DoesNotApply => {
+                    index_restored = false;
+                    break;
+                }
+                Staged::Twice => format!(
+                    "the staged change to {path} is in the current file already, and Git may stage it there a second time"
+                ),
+                Staged::Uncertain => format!(
+                    "{path} is staged differently from the stash's base, and whether Git applies the staged change to it \
+                     is not certain"
+                ),
+            };
+            uncertain.get_or_insert(why);
+        }
+        if !index_restored {
+            staged_paths.clear();
+        } else if let Some(why) = uncertain {
+            return Err(unsupported_error(OP, format!("{why}; nothing was changed")));
         }
     }
     // Git's merge needs the index to be what HEAD holds when the staged state is brought back: it names the files
@@ -386,15 +609,43 @@ pub(crate) fn apply_commit(
     }
     std::mem::drop((from, to));
     settle_submodules(&workdir, &mut moves)?;
+    if with_staged_state {
+        refuse_changed_under_staged(&txn, &staged_paths, &moves)?;
+    }
+    // An untracked file that comes back where a tracked one is missing (deleted on the disk, not staged so) takes the entry out
+    // of the index: its own, that of a file at the name of one of its folders, or those of a folder at its name. They are set
+    // aside here and put back below: the deletion is not staged.
+    let named: BTreeSet<&str> = moves.iter().map(|change| change.path.as_str()).collect();
+    let mut pushed_out = PushedOut::default();
+    let mut set_aside: BTreeMap<String, IndexEntry> = BTreeMap::new();
+    for path in restored.keys() {
+        let own = txn.index.get_path(Path::new(path), 0);
+        for entry in pushed_out.by(&txn.index, path).into_iter().chain(own) {
+            let name = String::from_utf8(entry.path.clone()).map_err(|_| {
+                unsupported_error(
+                    OP,
+                    format!("the name of {} is not UTF-8 text; nothing was changed", entry.path.escape_ascii()),
+                )
+            })?;
+            if !named.contains(name.as_str()) {
+                set_aside.insert(name, entry);
+            }
+        }
+    }
+    for path in set_aside.keys() {
+        txn.index.remove(Path::new(path), 0).map_err(|e| native_write::fatal(&e))?;
+    }
     for (path, target) in &restored {
         moves.push(Change { path: path.clone(), old: None, new: Some(*target) });
     }
-    if with_staged_state {
-        log_index_reset(git, location, &repo, head)?;
-    }
     let opened = git.open(&workdir)?;
     let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves };
-    let token = prove_move(&request, &txn.repo, &txn.index).map_err(with_index_note)?;
+    let proved = prove_move(&request, &txn.repo, &txn.index).map_err(with_index_note);
+    // Git resets the index first, whatever its merge says then; a decline of this engine changes nothing, the log neither
+    if with_staged_state && !matches!(&proved, Err(error) if crate::unsupported(error).is_some()) {
+        log_index_reset(git, location, &repo, head)?;
+    }
+    let token = proved?;
     step("stash-apply:proved")?;
     cancel.check()?;
 
@@ -479,6 +730,9 @@ pub(crate) fn apply_commit(
                 let _ = txn.index.remove_path(path);
             }
             // otherwise the file is new, and the writer's entry (staged, with the file's stat) stays
+        }
+        for entry in set_aside.values() {
+            txn.index.add(entry).map_err(|e| e.message().to_string())?;
         }
         if with_staged_state {
             for (path, target) in &staged_paths {

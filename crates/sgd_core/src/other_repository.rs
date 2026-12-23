@@ -94,8 +94,12 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
 /// `write_guard` to say.
 pub(crate) fn formats_of(repository: &Repository) -> Result<Formats, git2::Error> {
     let own = repository.config()?.open_level(git2::ConfigLevel::Local);
-    refuse_extensions_without_a_version(&own)?;
-    Ok(Formats { ids: Format::of(repository)?, tables: crate::ref_store::tables_named_in(&own)? })
+    let ids = Format::of(repository)?;
+    if Format::named_in(&own)? != ids {
+        // (the engine asks the configuration again later, without libgit2)
+        return Err(git2::Error::from_str("the object format is not the one the configuration names"));
+    }
+    Ok(Formats { ids, tables: crate::ref_store::tables_named_in(&own)? })
 }
 
 /// What is not SHA-1 with references in files. Git takes the two extensions from the repository's own `config` only.
@@ -106,21 +110,6 @@ fn special_format(repository: &Repository) -> Result<Option<UnwrittenFormat>, gi
         (Format::Sha1, true) => Some(UnwrittenFormat::References),
         (Format::Sha1, false) => None,
     })
-}
-
-/// Git stops at a repository of version 0 that has one of these extensions, whatever it says; libgit2 opens it.
-fn refuse_extensions_without_a_version(own: &Result<git2::Config, git2::Error>) -> Result<(), git2::Error> {
-    let Ok(own) = own else { return Ok(()) };
-    if !own.get_i32("core.repositoryformatversion").is_ok_and(|version| version == 0) {
-        return Ok(());
-    }
-    for name in ["objectformat", "refstorage"] {
-        if own.get_entry(&format!("extensions.{name}")).is_ok_and(|entry| entry.include_depth() == 0) {
-            let text = format!("repo version is 0, but v1-only extension found: {name}");
-            return Err(git2::Error::from_str(&text));
-        }
-    }
-    Ok(())
 }
 
 /// The refusal of a clone, a fetch or a pull whose source has names of the other format. `source` is the format there.

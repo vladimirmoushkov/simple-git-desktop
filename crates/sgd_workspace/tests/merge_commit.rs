@@ -230,20 +230,117 @@ fn a_message_of_more_than_a_megabyte_is_not_offered(cx: &mut TestAppContext) {
     wait_message(&app, cx, "");
 }
 
-/// The merge was quit in a terminal after the person saw it: Commit must not make an ordinary commit under the
-/// merge's message.
+/// Branches `side` and `other`, both against what `main` has in `f.txt`.
+fn two_sides(sandbox: &Sandbox) -> PathBuf {
+    let repo = sandbox.repository("work", &[("f.txt", "base\n")]);
+    for branch in ["side", "other"] {
+        run(&repo, &["switch", "-q", "-c", branch, "main"]);
+        sandbox.write(&repo, "f.txt", &format!("{branch}\n"));
+        sandbox.commit(&repo, branch);
+    }
+    run(&repo, &["switch", "-q", "main"]);
+    sandbox.write(&repo, "f.txt", "ours\n");
+    sandbox.commit(&repo, "ours");
+    repo
+}
+
+/// The window shows the repository as it is now, with the person's own message typed. Then `terminal` changes it, and
+/// Commit is pressed without a refresh: nothing is committed, the message stays, and the repository is as the terminal
+/// left it.
+fn commit_is_refused_after(cx: &mut TestAppContext, repo: &Path, terminal: impl FnOnce()) {
+    let (app, git) = Harness::open_native(cx, repo);
+    assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_identity())), "no commit identity");
+    app.when_idle(cx);
+    app.composer.update(cx, |composer, cx| composer.set_message("My words", cx));
+    assert_eq!(blocked(&app, cx), None);
+    terminal();
+    let before = result(repo);
+    let task = app.actions.update(cx, |actions, cx| actions.commit(cx));
+    assert!(!Slot::of(task, cx).wait(cx), "the commit was made");
+    let said = app.operations.read_with(cx, |operations, _| operations.error().map(|error| error.details.to_string()));
+    let said = said.expect("nothing is said");
+    assert!(said.ends_with("Nothing was committed. Refresh, look at the changes, and commit again."), "{said}");
+    app.when_idle(cx);
+    assert_eq!(result(repo), before);
+    wait_message(&app, cx, "My words");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}
+
+/// The merge was quit in a terminal after the person saw it: Commit must not make an ordinary commit.
 #[gpui::test]
-#[ignore = "waits for the engine to take the merge heads that were read with the status"]
 fn a_merge_quit_in_a_terminal_is_not_committed_as_an_ordinary_commit(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("merge_commit_quit");
     let repo = stopped(&sandbox, &[], &[]);
     resolve(&repo, "both\n");
+    commit_is_refused_after(cx, &repo, || {
+        run(&repo, &["merge", "--quit"]);
+    });
+}
+
+#[gpui::test]
+fn a_merge_replaced_by_another_is_not_committed(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_replaced");
+    let repo = two_sides(&sandbox);
+    assert!(!succeeds(&repo, &["merge", "-q", "side"]));
+    resolve(&repo, "both\n");
+    commit_is_refused_after(cx, &repo, || {
+        run(&repo, &["merge", "--abort"]);
+        assert!(!succeeds(&repo, &["merge", "-q", "other"]));
+        resolve(&repo, "both\n");
+    });
+}
+
+#[gpui::test]
+fn a_merge_begun_after_the_status_was_shown_is_not_committed(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_begun");
+    let repo = two_sides(&sandbox);
+    sandbox.write(&repo, "new.txt", "staged\n");
+    run(&repo, &["add", "new.txt"]);
+    commit_is_refused_after(cx, &repo, || {
+        run(&repo, &["reset", "-q", "--hard"]);
+        assert!(!succeeds(&repo, &["merge", "-q", "side"]));
+        resolve(&repo, "both\n");
+    });
+}
+
+#[gpui::test]
+fn a_branch_switched_in_a_terminal_is_not_committed_to(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_switched");
+    let repo = two_sides(&sandbox);
+    sandbox.write(&repo, "new.txt", "staged\n");
+    run(&repo, &["add", "new.txt"]);
+    commit_is_refused_after(cx, &repo, || {
+        run(&repo, &["switch", "-q", "-c", "elsewhere"]);
+    });
+}
+
+/// The offered message is the message of the merge the status shows: another merge gets its own, also where the first
+/// one's was cleared, and typed words stay.
+#[gpui::test]
+fn another_merge_has_its_message_offered_anew(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_anew");
+    let repo = two_sides(&sandbox);
+    assert!(!succeeds(&repo, &["merge", "-q", "side"]));
     let (app, _git) = Harness::open_native(cx, &repo);
     wait_message(&app, cx, "Merge branch 'side'");
-    assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_identity())), "no commit identity");
-    let head = run(&repo, &["rev-parse", "HEAD"]);
-    run(&repo, &["merge", "--quit"]);
-    let task = app.actions.update(cx, |actions, cx| actions.commit(cx));
-    assert!(!Slot::of(task, cx).wait(cx), "the commit was made");
-    assert_eq!(run(&repo, &["rev-parse", "HEAD"]), head);
+    let replace = |cx: &mut TestAppContext, branch: &str| {
+        run(&repo, &["merge", "--abort"]);
+        assert!(!succeeds(&repo, &["merge", "-q", branch]));
+        app.refresh(cx);
+    };
+    replace(cx, "other");
+    wait_message(&app, cx, "Merge branch 'other'");
+
+    // The same words for other heads: cleared once, they are offered again.
+    app.composer.update(cx, |composer, cx| composer.set_message("", cx));
+    run(&repo, &["merge", "--abort"]);
+    run(&repo, &["branch", "-q", "-f", "other", "side"]);
+    assert!(!succeeds(&repo, &["merge", "-q", "other"]));
+    app.refresh(cx);
+    wait_message(&app, cx, "Merge branch 'other'");
+
+    app.composer.update(cx, |composer, cx| composer.set_message("My words", cx));
+    replace(cx, "side");
+    app.when_idle(cx);
+    wait_message(&app, cx, "My words");
 }

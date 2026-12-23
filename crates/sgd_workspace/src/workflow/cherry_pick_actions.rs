@@ -454,11 +454,10 @@ impl CherryPickActions {
     pub fn step(&mut self, skip: bool, cx: &mut Context<Self>) -> Task<()> {
         let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
         let banner = self.banner.read(cx);
-        if !banner.is_visible() {
-            return Task::ready(());
-        }
+        // What was on the screen at the click: a cherry-pick that stands elsewhere now is left alone.
+        let Some(seen) = banner.state().cloned().filter(|_| banner.is_visible()) else { return Task::ready(()) };
         let target = banner.target();
-        let no_commit = banner.state().is_some_and(|state| state.no_commit);
+        let no_commit = seen.no_commit;
         let text = if skip { "Skipping the commit…" } else { "Continuing the cherry-pick…" };
         let (git, location) = (session.git.clone(), session.location.clone());
         let clock = self.workspace.read(cx).clock().clone();
@@ -473,9 +472,9 @@ impl CherryPickActions {
                     GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
                 let report = |value: Progress| progress.report(value);
                 if skip {
-                    git.skip_cherry_pick(&location, Some(&report), handle.cancel())
+                    git.skip_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel())
                 } else {
-                    git.continue_cherry_pick(&location, Some(&report), handle.cancel())
+                    git.continue_cherry_pick_as_seen(&location, &seen, Some(&report), handle.cancel())
                 }
             },
         );
@@ -494,9 +493,8 @@ impl CherryPickActions {
     pub fn abort(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
         let banner = self.banner.read(cx);
-        if !banner.is_visible() {
-            return Task::ready(());
-        }
+        // What the question is about: a cherry-pick begun while it stayed open is not thrown away.
+        let Some(seen) = banner.state().cloned().filter(|_| banner.is_visible()) else { return Task::ready(()) };
         let message = banner.abort_message();
         let confirm =
             cx.new(|_| ConfirmationDialog::new("Abort the cherry-pick?", message, None, "Abort cherry-pick", true));
@@ -524,7 +522,9 @@ impl CherryPickActions {
                         OperationOptions::UNCANCELLABLE_WRITE,
                         Some(SharedString::from(notice)),
                         cx,
-                        move |handle| async move { git.abort_cherry_pick_noticing(&location, None, handle.cancel()) },
+                        move |handle| async move {
+                            git.abort_cherry_pick_as_seen(&location, &seen, None, handle.cancel())
+                        },
                     ))
                 })
                 .ok()

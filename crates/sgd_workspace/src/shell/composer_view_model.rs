@@ -93,6 +93,8 @@ type PendingKey = (String, String, bool, Option<String>, u32);
 /// The message of a merge in progress, offered for one checkout.
 struct MergeOffer {
     text: String,
+    /// What the merge it was read for brings in: another merge's message is offered anew.
+    heads: Vec<String>,
     /// The person took it out of the box: not offered again while Git's message stays the same.
     declined: bool,
 }
@@ -462,24 +464,35 @@ impl ComposerViewModel {
             self.withdraw_merge_message(&key, cx);
             return;
         }
+        let heads = session.status.merge_heads.clone();
         let git = session.git.clone();
         let location = session.location.clone();
+        // Another merge than the offer's: its message must not stay in the box, not even until the new one is read.
+        if self.merge_offers.get(&key).is_some_and(|offer| offer.heads != heads) {
+            self.withdraw_merge_message(&key, cx);
+        }
         let read = cx.background_spawn(crate::threading::caught(async move { git.read_merge_message(&location) }));
         self.merge_task = Some(cx.spawn(async move |this, cx| {
             // A message that cannot be read is not offered; the commit itself reports what is wrong with the files.
             let Ok(Ok(text)) = read.await else { return };
-            this.update(cx, |this, cx| this.offer_merge_message(&key, text, cx)).ok();
+            this.update(cx, |this, cx| this.offer_merge_message(&key, heads, text, cx)).ok();
         }));
     }
 
-    fn offer_merge_message(&mut self, key: &str, text: Option<String>, cx: &mut Context<Self>) {
+    fn offer_merge_message(&mut self, key: &str, heads: Vec<String>, text: Option<String>, cx: &mut Context<Self>) {
         let open = self.draft_key.as_deref().is_some_and(|current| PathKeys::same(Some(key), Some(current)));
-        let Some(text) = text.filter(|_| open) else { return };
+        if !open {
+            return;
+        }
+        let Some(text) = text else {
+            self.withdraw_merge_message(key, cx);
+            return;
+        };
         let previous = self.merge_offers.remove(key);
         let declined = previous.as_ref().is_some_and(|offer| offer.declined && offer.text == text);
         // an empty box, or the message of an earlier merge as it was offered
         let free = self.message.is_empty() || previous.is_some_and(|offer| offer.text == self.message);
-        self.merge_offers.insert(key.to_string(), MergeOffer { text: text.clone(), declined });
+        self.merge_offers.insert(key.to_string(), MergeOffer { text: text.clone(), heads, declined });
         if free && !declined && self.drafts.get(key).is_empty() {
             self.set_message_from_draft(&text, cx);
         }

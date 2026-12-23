@@ -38,7 +38,7 @@ use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::declined;
 use crate::native_write::guards;
 use crate::native_write::identity::{self, Role};
-use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::index_txn::{IndexTxn, PushedOut};
 use crate::native_write::merge_compute;
 use crate::native_write::refs::HeadState;
 use crate::native_write::worktree_guard::{MoveRequest, Wording, prove_move};
@@ -150,6 +150,47 @@ fn flatten(repo: &Repository, tree: Oid) -> Result<BTreeMap<String, (Oid, u32)>>
         ));
     }
     Ok(out)
+}
+
+/// A staged change of a file that the stash does not write, over a file with changes that are not staged: Git writes the files
+/// of the stash and stops at the index then ("Entry 'x' not uptodate"), with a part of it staged.
+fn refuse_changed_under_staged(
+    txn: &IndexTxn,
+    staged: &BTreeMap<String, Option<(Oid, u32)>>,
+    moves: &[Change],
+) -> Result<()> {
+    let written: BTreeSet<&str> = moves.iter().map(|change| change.path.as_str()).collect();
+    let mut options = git2::DiffOptions::new();
+    options.disable_pathspec_match(true);
+    let mut any = false;
+    for (path, target) in staged.iter().filter(|(path, _)| !written.contains(path.as_str())) {
+        let now = txn.index.get_path(Path::new(path), 0).map(|entry| (entry.id, entry.mode));
+        if now.is_some() && now != *target {
+            options.pathspec(path.as_str()).map_err(|e| native_write::fatal(&e))?;
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(());
+    }
+    let diff =
+        txn.repo.diff_index_to_workdir(Some(&txn.index), Some(&mut options)).map_err(|e| native_write::fatal(&e))?;
+    let changed: Vec<String> = diff
+        .deltas()
+        .filter(|delta| delta.status() != git2::Delta::Deleted && delta.old_file().mode() != git2::FileMode::Commit)
+        .filter_map(|delta| delta.old_file().path_bytes().map(|path| String::from_utf8_lossy(path).into_owned()))
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(unsupported_error(
+        OP,
+        format!(
+            "it has staged changes of files that you have changed since ({}); nothing was changed. Commit or discard your \
+             changes of them first",
+            changed.join(", ")
+        ),
+    ))
 }
 
 /// The settings `git apply` reads.
@@ -568,15 +609,43 @@ pub(crate) fn apply_commit(
     }
     std::mem::drop((from, to));
     settle_submodules(&workdir, &mut moves)?;
+    if with_staged_state {
+        refuse_changed_under_staged(&txn, &staged_paths, &moves)?;
+    }
+    // An untracked file that comes back where a tracked one is missing (deleted on the disk, not staged so) takes the entry out
+    // of the index: its own, that of a file at the name of one of its folders, or those of a folder at its name. They are set
+    // aside here and put back below: the deletion is not staged.
+    let named: BTreeSet<&str> = moves.iter().map(|change| change.path.as_str()).collect();
+    let mut pushed_out = PushedOut::default();
+    let mut set_aside: BTreeMap<String, IndexEntry> = BTreeMap::new();
+    for path in restored.keys() {
+        let own = txn.index.get_path(Path::new(path), 0);
+        for entry in pushed_out.by(&txn.index, path).into_iter().chain(own) {
+            let name = String::from_utf8(entry.path.clone()).map_err(|_| {
+                unsupported_error(
+                    OP,
+                    format!("the name of {} is not UTF-8 text; nothing was changed", entry.path.escape_ascii()),
+                )
+            })?;
+            if !named.contains(name.as_str()) {
+                set_aside.insert(name, entry);
+            }
+        }
+    }
+    for path in set_aside.keys() {
+        txn.index.remove(Path::new(path), 0).map_err(|e| native_write::fatal(&e))?;
+    }
     for (path, target) in &restored {
         moves.push(Change { path: path.clone(), old: None, new: Some(*target) });
     }
-    if with_staged_state {
-        log_index_reset(git, location, &repo, head)?;
-    }
     let opened = git.open(&workdir)?;
     let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves };
-    let token = prove_move(&request, &txn.repo, &txn.index).map_err(with_index_note)?;
+    let proved = prove_move(&request, &txn.repo, &txn.index).map_err(with_index_note);
+    // Git resets the index first, whatever its merge says then; a decline of this engine changes nothing, the log neither
+    if with_staged_state && !matches!(&proved, Err(error) if crate::unsupported(error).is_some()) {
+        log_index_reset(git, location, &repo, head)?;
+    }
+    let token = proved?;
     step("stash-apply:proved")?;
     cancel.check()?;
 
@@ -661,6 +730,9 @@ pub(crate) fn apply_commit(
                 let _ = txn.index.remove_path(path);
             }
             // otherwise the file is new, and the writer's entry (staged, with the file's stat) stays
+        }
+        for entry in set_aside.values() {
+            txn.index.add(entry).map_err(|e| e.message().to_string())?;
         }
         if with_staged_state {
             for (path, target) in &staged_paths {

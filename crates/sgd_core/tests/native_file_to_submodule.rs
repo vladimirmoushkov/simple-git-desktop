@@ -1,5 +1,6 @@
 //! A file (or a link, or a folder of files) that becomes a submodule: the files go and an empty folder comes, as with Git,
-//! whichever operation moves the working folder; and a submodule that becomes a folder of files.
+//! whichever operation moves the working folder; and a submodule that becomes a folder of files. Also a folder of tracked
+//! files with a file in its place on the disk.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -293,6 +294,76 @@ fn a_submodule_that_becomes_a_folder_gives_way_when_it_is_empty() {
         true,
         false,
     );
+}
+
+/// A file (or a link) stands where the folder of a tracked file was: for Git the tracked file has changed, whatever the move
+/// does with it, and the move stops. (A tracked file that is only missing does not stop it.)
+#[test]
+fn a_file_in_the_place_of_a_tracked_folder_stops_the_move() {
+    let mut wrong = Vec::new();
+    for becomes in ["nothing", "another text", "a file at the folder's name"] {
+        for there in ["nothing", "a file", "an ignored file", "the tracked text", "a file, ignoring case", "a link"] {
+            for action in ["switch", "fast-forward", "merge", "pick"] {
+                if there == "a link" && cfg!(not(unix)) {
+                    continue;
+                }
+                let sb = Sandbox::new("file_for_folder");
+                let pair = Pair::empty(&sb);
+                pair.both(|d| {
+                    write(d, "f/b.txt", "b\n");
+                    write(d, "other.txt", "other\n");
+                    git_ok(d, &["add", "-A"]);
+                    commit(d, T0, "base");
+                    git_ok(d, &["switch", "-q", "-c", "side"]);
+                    if becomes == "another text" {
+                        write(d, "f/b.txt", "new\n");
+                    } else {
+                        git_ok(d, &["rm", "-q", "f/b.txt"]);
+                        write(d, if becomes == "nothing" { "other.txt" } else { "f" }, "new\n");
+                    }
+                    git_ok(d, &["add", "-A"]);
+                    commit(d, T0 + 60, "side");
+                    git_ok(d, &["switch", "-q", "main"]);
+                    if matches!(action, "merge" | "pick") {
+                        write(d, "main.txt", "main\n");
+                        git_ok(d, &["add", "-A"]);
+                        commit(d, T0 + 120, "main");
+                    }
+                    std::fs::remove_dir_all(d.join("f")).unwrap();
+                    match there {
+                        "nothing" => {}
+                        "the tracked text" => write(d, "f", "b\n"),
+                        #[cfg(unix)]
+                        "a link" => std::os::unix::fs::symlink("other.txt", d.join("f")).unwrap(),
+                        _ => write(d, "f", "mine\n"),
+                    }
+                    if there == "an ignored file" {
+                        write(&git_dir(d), "info/exclude", "/f\n");
+                    }
+                    if there.ends_with("ignoring case") {
+                        git_ok(d, &["config", "core.ignorecase", "true"]);
+                    }
+                });
+                let before = snapshot(&pair.native);
+                let gits = by_git(&pair.git, action, T0 + 600);
+                let ours = by_the_engine(&pair.native, action, T0 + 600);
+                let after = snapshot(&pair.native);
+                let right = if there == "nothing" {
+                    gits.ok() && ours.is_ok() && snapshot(&pair.git) == after
+                } else {
+                    !gits.ok() && ours.is_err() && before == after
+                };
+                if !right {
+                    let git = gits.text();
+                    wrong.push(format!(
+                        "{becomes}, {there}, {action}: Git {} {git:?}, the engine {ours:?}\n--- before:\n{before}\n--- after:\n{after}",
+                        gits.code
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 #[test]

@@ -715,10 +715,24 @@ fn fast_forward(
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, cancel);
     }
     move_branch(repo, branch, head_id, theirs, who, &format!("merge {their_ref}: Fast-forward"))
+        .map_err(|error| {
+            not_moved(error, "the files and the index are already those of the other branch. Merge it again to finish")
+        })
         .map_err(|error| with_notices(error, &landed.notices))?;
     let _ = hooks.run("post-merge", &["0".into()], None, &[], Strength::Reports, &Cancel::new());
     clear_merge_files(&git_dir);
     Ok(landed.notices)
+}
+
+/// A lock met by the branch when the files are written already, which "nothing was changed" would deny.
+fn not_moved(error: anyhow::Error, state: &str) -> anyhow::Error {
+    let Some(held) = super::lock_held(&error) else { return error };
+    let detail = format!(
+        "Another program is using this repository ({}), so the branch was not moved; {state}. {}",
+        held.what(),
+        held.advice()
+    );
+    super::partial_error("merge", detail)
 }
 
 fn clear_merge_files(git_dir: &std::path::Path) {
@@ -827,8 +841,11 @@ fn finish_merge(
     let reflog = format!("merge {their_ref}: Merge made by the 'ort' strategy.");
     let moved = move_branch(repo, branch, head_id, new_id, who, &reflog);
     if let Err(error) = moved {
-        drop_state(&git_dir);
-        return Err(error);
+        // Git leaves the merge in progress: a commit made without it would lose the other side
+        return Err(not_moved(
+            error,
+            "the merged files are staged and the merge is in progress. Commit it, or abort it",
+        ));
     }
     let _ = subject(&text);
     let _ = hooks.run("post-merge", &["0".into()], None, &[], Strength::Reports, &Cancel::new());

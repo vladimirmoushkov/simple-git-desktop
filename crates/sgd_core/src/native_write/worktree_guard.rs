@@ -35,7 +35,7 @@
 
 use super::checkout_guards::{self, Change};
 use super::guards::{self, FilterCheck, IndexView};
-use super::index_txn::Settings;
+use super::index_txn::{PushedOut, Settings};
 use super::path_rules::{self, System};
 use super::worktree_writer::{
     self as writer, GITLINK, Job, Kind, Looked, Prepared, Replace, SYMLINK, Seen, Token, can_replace, look_once,
@@ -912,6 +912,7 @@ pub(crate) fn prove_move_with(
         .filter(|c| c.new.is_none() && matches!(c.old, Some((_, mode)) if mode != GITLINK))
         .map(|c| c.path.as_str())
         .collect();
+    let changing: HashSet<&str> = changes.iter().map(|change| change.path.as_str()).collect();
     // the folders the move removes files from and adds files to: a name in both roles changes between file and folder
     let folders = |wanted: bool| -> HashSet<&str> {
         let mut set = HashSet::new();
@@ -1075,8 +1076,13 @@ pub(crate) fn prove_move_with(
                 }
             }
             Look::FileAbove(file) => {
-                // a file where a folder is needed: fine when the move removes that file (rule 2 judges it), and a
-                // removal has nothing to write there
+                // a file where a folder is needed: fine when the move removes that file (rule 2 judges it). A tracked file
+                // that was in the folder has changed for Git, also when the move removes it (a submodule there leaves
+                // nothing to remove)
+                if change.old.is_some_and(|(_, mode)| mode != GITLINK) {
+                    found.modified.push(path.to_string());
+                    continue;
+                }
                 if change.new.is_none() {
                     continue;
                 }
@@ -1415,6 +1421,22 @@ pub(crate) fn prove_move_with(
     }
     if !found.is_empty() {
         return Err(refusal_with_ignore(request, found));
+    }
+    // a staged file that the move does not name, and that would leave the index because a file and a folder cannot have one
+    // name. Git's switch lets it go without a word
+    if !index.is_empty() {
+        let mut pushed_out = PushedOut::default();
+        for change in changes.iter().filter(|change| change.new.is_some() && change.old.is_none()) {
+            for entry in pushed_out.by(index, &change.path) {
+                let name = String::from_utf8_lossy(&entry.path).into_owned();
+                if !changing.contains(name.as_str()) {
+                    found.staged_swap.push(name);
+                }
+            }
+        }
+    }
+    if !found.is_empty() {
+        return Err(refusal(operation, &request.wording, workdir, found));
     }
 
     // rule 7: everything the move needs is there, and every file it replaces or removes can be

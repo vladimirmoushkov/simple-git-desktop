@@ -266,3 +266,97 @@ fn a_whitespace_setting_that_changes_what_git_stages_is_refused_by_name() {
     }
     assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// An untracked file of the stash goes where a tracked file was, which is deleted on the disk and not staged so: the index
+/// keeps the tracked one. The same for a file that takes the place of a tracked folder.
+#[test]
+fn an_untracked_file_in_the_place_of_a_deleted_one_does_not_stage_the_deletion() {
+    let mut wrong = Vec::new();
+    for (tracked, untracked, text) in [
+        ("text", "text/new", "mine\n"),
+        ("folder/a", "folder", "mine\n"),
+        ("folder/a", "folder/a/b/c", "mine\n"),
+        // the same name: the file comes back, whatever it holds
+        ("text", "text", "mine\n"),
+        ("text", "text", "1\n2\n3\n"),
+    ] {
+        for staged in [false, true] {
+            for pop in [false, true] {
+                let sb = Sandbox::new("stash_displaced");
+                let pair = Pair::empty(&sb);
+                pair.both(|d| {
+                    write(d, "text", "1\n2\n3\n");
+                    write(d, "folder/a", "a\n");
+                    write(d, "folder/z", "z\n");
+                    write(d, "other", "other\n");
+                    commit_all(d, T0, "base");
+                    git_ok(d, &["branch", "with"]);
+                    git_ok(d, &["rm", "-r", "-q", "--cached", tracked.split('/').next().unwrap()]);
+                    git_dated_ok(d, T0 + 30, &["commit", "-q", "-m", "without"]);
+                    let gone = || {
+                        let _ = std::fs::remove_dir_all(d.join("folder"));
+                        let _ = std::fs::remove_file(d.join("text"));
+                    };
+                    gone();
+                    write(d, untracked, text);
+                    write(d, "other", "other\nmore\n");
+                    if staged {
+                        git_ok(d, &["add", "other"]);
+                    }
+                    git_dated_ok(d, T0 + 60, &["stash", "push", "-q", "--include-untracked"]);
+                    git_ok(d, &["reset", "-q", "--hard"]);
+                    git_dated_ok(d, T0 + 90, &["reset", "-q", "--hard", "with"]);
+                    gone();
+                });
+                if let Some(told) = differs(&pair, pop) {
+                    wrong.push(format!("{untracked} ({text:?}) for {tracked}, staged {staged}, pop {pop}: {told}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A staged change of a file that the stash leaves as it was on the disk, over a changed file: Git writes the files, then stops
+/// at the index ("Entry 'text' not uptodate") with a part of it staged. The engine stops before that.
+#[test]
+fn a_staged_change_does_not_come_back_under_a_changed_file() {
+    let mut wrong = Vec::new();
+    for kind in ["untracked again", "staged and reverted"] {
+        for changed in ["nothing", "text", "deleted"] {
+            for pop in [false, true] {
+                let sb = Sandbox::new("stash_under");
+                let stashed = |d: &Path| {
+                    if kind == "untracked again" {
+                        git_ok(d, &["rm", "-q", "--cached", "text"]);
+                    } else {
+                        write(d, "text", "staged\n");
+                        git_ok(d, &["add", "text"]);
+                        write(d, "text", "1\n2\n3\n");
+                    }
+                    write(d, "other", "other\nmore\n");
+                };
+                let pair = pair(&sb, &stashed, &|_| {});
+                pair.both(|d| match changed {
+                    "text" => write(d, "text", "1\n2\n3\nmine\n"),
+                    "deleted" => std::fs::remove_file(d.join("text")).unwrap(),
+                    _ => {}
+                });
+                let told = if changed == "text" {
+                    let git = oracle(T0 + 600);
+                    let at = git.open(&pair.git).unwrap();
+                    let entry = git.stashes(&at).unwrap().remove(0);
+                    let gits = git.apply_stash(&at, &entry, pop, &Cancel::new());
+                    assert!(gits.is_err(), "{kind}: Git stops: {gits:?}");
+                    refused(&pair, pop, "text")
+                } else {
+                    differs(&pair, pop)
+                };
+                if let Some(told) = told {
+                    wrong.push(format!("{kind}, {changed} changed, pop {pop}: {told}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}

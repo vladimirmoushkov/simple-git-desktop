@@ -41,6 +41,13 @@
 
 ### Fixed
 
+- Applying a stash with the built-in engine, where an untracked file of the stash comes back at the place of a tracked file or folder that you had deleted without staging that: the deletion stays unstaged, as with Git. It was staged without a word.
+- Applying a stash with the built-in engine, where an untracked file of the stash has the name of a tracked file that is missing from the disk: the file comes back, as with Git. It was left out when it was the same as the tracked one, and the stash was refused otherwise.
+- A stash with staged changes of a file that you have changed since, which the stash itself does not write, is refused by name with nothing changed. Git stops halfway there; the built-in engine staged the change under your edit.
+- Switch, merge, pull, cherry-pick and stash apply with the built-in engine, where a file or a link lies in the place of a folder with tracked files: it stops, as Git does, when the other side removed or changed those files. It went on.
+- A merge with the built-in engine, when another Git program holds the branch at the moment it is to move: the merge stays in progress, as with Git, so that the commit you make then joins both branches. The files were staged and the merge was forgotten, so such a commit lost the other branch. A cherry-pick of several commits stopped that way keeps the commits still to pick.
+- When a merge, a cherry-pick or its abort stops after the files were written, the message says what is done and how to finish it. It said that nothing was changed when another program held the branch, or when a picked commit's author could not be read; that author is now checked before anything is written.
+- A switch or a fast-forward with the built-in engine that would drop a staged file without a word, because the other branch has a folder of that file's name (or a file of its folder's name), is refused by name.
 - On Windows, Git in a terminal could fail while the app was reading the same repository: the app did not let Git replace a file it was just reading, such as the list of branches. It lets it now, as Git does itself. This applied to ordinary repositories too.
 - Merge and cherry-pick with the built-in engine, where `merge.renormalize` is on: when your branch deleted a `.gitattributes` file that the other side still has, the merge is refused by name. The merged file could get other line endings than Git gives it.
 - A merge with the built-in engine whose branches were merged into each other before, in commits of the same second: which of those commits comes first is not known to follow Git's choice, so the merge goes on only when every order gives the same result. With `merge=union` lines could come out in another order than Git's.

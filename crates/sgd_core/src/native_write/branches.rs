@@ -1224,7 +1224,7 @@ pub struct InterruptedRename {
     pub new_exists: bool,
     /// Lock files (relative to the common Git folder) that finishing removes: older than the temporary name, so they
     /// belong to the rename that died.
-    pub stale_locks: Vec<String>,
+    pub stale_locks: Vec<PathBuf>,
 }
 
 impl std::fmt::Display for InterruptedRename {
@@ -1245,13 +1245,14 @@ impl std::fmt::Display for InterruptedRename {
     }
 }
 
-fn admin_folders(repo: &Repository) -> Vec<(PathBuf, String)> {
+/// The folder of the main worktree's HEAD and those of the linked ones (whose names are bytes).
+fn admin_folders(repo: &Repository) -> Vec<PathBuf> {
     let common = repo.commondir().to_path_buf();
-    let mut out = vec![(common.clone(), String::new())];
+    let mut out = vec![common.clone()];
     if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
         for entry in entries.flatten() {
             if entry.path().is_dir() {
-                out.push((entry.path(), format!("worktrees/{}/", entry.file_name().to_string_lossy())));
+                out.push(entry.path());
             }
         }
     }
@@ -1310,15 +1311,15 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Result<Option<Interr
             _ => false,
         };
         let mut stale_locks = Vec::new();
-        for (admin, prefix) in admin_folders(&repo) {
+        for admin in admin_folders(&repo) {
             let head = crate::ref_store::head_text(&admin).unwrap_or_default();
             let lock = admin.join(files::HEAD_LOCK);
             if head.trim() == format!("ref: refs/heads/{old}") && lock.exists() && older(&lock) {
-                stale_locks.push(format!("{prefix}{}", files::HEAD_LOCK));
+                stale_locks.push(lock.strip_prefix(&common).map_or_else(|_| lock.clone(), Path::to_path_buf));
             }
         }
         if common.join("config.lock").exists() && older(&common.join("config.lock")) {
-            stale_locks.push("config.lock".to_string());
+            stale_locks.push(PathBuf::from("config.lock"));
         }
         return Ok(Some(InterruptedRename {
             old: old.to_string(),
@@ -1461,17 +1462,49 @@ pub fn finish_interrupted_rename(
     };
     let (old_is_there, new_is_there) = (at_the_same(old)?, at_the_same(new)?);
     let kept = KeptLog::find(&common, &current.temporary, &message)?;
+    // Every lock this needs is free or the dead rename's: another program's stops it here, before the first change.
+    let head_of_old = format!("ref: {}", branch_ref(old));
+    let heads: Vec<PathBuf> = match old_is_there {
+        true => Vec::new(),
+        false => admin_folders(&repo)
+            .into_iter()
+            .filter(|admin| crate::ref_store::head_text(admin).unwrap_or_default().trim() == head_of_old)
+            .collect(),
+    };
+    let mut needed: Vec<PathBuf> = heads.iter().map(|admin| admin.join(files::HEAD_LOCK)).collect();
+    if !old_is_there {
+        needed.push(common.join("config.lock"));
+    }
+    needed.push(common.join("packed-refs.lock"));
+    let last_ref = branch_ref(if old_is_there { old } else { new });
+    for name in [&last_ref, &current.temporary] {
+        needed.push(common.join(format!("{name}.lock")));
+    }
+    for lock in &needed {
+        let inside = lock.strip_prefix(&common).unwrap_or(lock);
+        if lock.symlink_metadata().is_ok() && !current.stale_locks.iter().any(|stale| stale == inside) {
+            return Err(super::lock_error(OP, inside.display().to_string()));
+        }
+    }
     // the locks of the dead rename (proved older than its temporary name)
     for lock in &current.stale_locks {
         let _ = std::fs::remove_file(common.join(lock));
     }
+    // ... and those of HEAD and of the settings are held from here on
+    let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
+    let mut head_locks = Vec::new();
+    for admin in &heads {
+        let lock = HeadLock::take_in(admin, OP, log_all)?;
+        lock.verify_symref(&branch_ref(old))?;
+        head_locks.push((admin, lock));
+    }
+    let config = if old_is_there { None } else { Some(config_text::ConfigEdit::begin(&common, OP)?) };
     if !old_is_there && !new_is_there {
         make_ref(&repo, &mut hooks, &branch_ref(new), tip, &who, &message, cancel)?;
     }
     // The name that holds the commit from here on is locked until the temporary one is gone, and looked at once more.
     let last = if old_is_there { old } else { new };
     let mut lock = repo.transaction().map_err(|e| super::fatal(&e))?;
-    let last_ref = branch_ref(last);
     lock.lock_ref(&last_ref).map_err(|e| crate::ref_store::ref_error(OP, &repo, &last_ref, e))?;
     if !at_the_same(last)? {
         return Err(git_error(format!("error: '{last}' is gone; the commit is still under {}", current.temporary), 1));
@@ -1481,24 +1514,19 @@ pub fn finish_interrupted_rename(
         let kept = if old_is_there { kept.of_old_name() } else { kept };
         notes.extend(kept.install(&log_file(&common, &last_ref), last, &message)?);
     }
-    if !old_is_there {
-        config_text::edit_config(&common, OP, |text| config_text::rename_branch_sections(text, old, new))?;
-        let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
-        for (admin, _) in admin_folders(&repo) {
-            let head = crate::ref_store::head_text(&admin).unwrap_or_default();
-            if head.trim() != format!("ref: refs/heads/{old}") {
-                continue;
-            }
-            let lock = HeadLock::take_in(&admin, OP, log_all)?;
-            lock.verify_symref(&branch_ref(old))?;
-            // (the dead rename can have written this line)
-            let logged = std::fs::read(admin.join("logs/HEAD")).unwrap_or_default();
-            let logged = logged.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
-            if admin.components().eq(repo.path().components()) && log_message(logged) != message.as_bytes() {
-                lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
-            }
-            repoint_head(lock, new, tip, &who, &message)?;
+    if let Some(config) = config
+        && let Some(edited) = config_text::rename_branch_sections(config.text(), old, new)
+    {
+        config.commit(&edited)?;
+    }
+    for (admin, lock) in head_locks {
+        // (the dead rename can have written this line)
+        let logged = std::fs::read(admin.join("logs/HEAD")).unwrap_or_default();
+        let logged = logged.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
+        if admin.components().eq(repo.path().components()) && log_message(logged) != message.as_bytes() {
+            lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
         }
+        repoint_head(lock, new, tip, &who, &message)?;
     }
     drop_ref(&repo, &mut hooks, &current.temporary, tip, OP, cancel)?;
     Ok(notes)

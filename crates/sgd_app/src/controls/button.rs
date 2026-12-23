@@ -8,8 +8,9 @@
 //! button says so ("unavailable"); `help` is C#'s `AutomationProperties.HelpText`.
 
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, Window, actions, div, prelude::*, px,
+    AnyElement, App, Div, ElementId, FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, actions, div, prelude::*,
+    px,
 };
 
 use super::a11y::{A11y, AccessibleExt as _};
@@ -49,6 +50,65 @@ pub fn is_host_focus(focus: &FocusHandle, cx: &App) -> bool {
 /// Whether a focused control draws its ring: keyboard focus, or focus the app placed there itself.
 pub fn ring_visible(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
     focus.is_focused(window) && (window.last_input_was_keyboard() || is_host_focus(focus, cx))
+}
+
+/// Makes a button that is drawn as a plain `div` a tab stop, as `Button` is: Enter and Space press it, and it shows
+/// the focus ring 1 px outside itself. A click still runs its own `on_click`.
+pub fn focus_stop(
+    button: Stateful<Div>,
+    focus: &FocusHandle,
+    enabled: bool,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+    window: &Window,
+    cx: &App,
+) -> Stateful<Div> {
+    ringed_stop(button, -3., focus, enabled, on_press, window, cx)
+}
+
+/// As [`focus_stop`], with the ring inside the button: for segments that touch, where the next one is painted over a
+/// ring that reaches outside.
+pub fn focus_stop_inside(
+    button: Stateful<Div>,
+    focus: &FocusHandle,
+    enabled: bool,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+    window: &Window,
+    cx: &App,
+) -> Stateful<Div> {
+    ringed_stop(button, 0., focus, enabled, on_press, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ringed_stop(
+    button: Stateful<Div>,
+    inset: f32,
+    focus: &FocusHandle,
+    enabled: bool,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+    window: &Window,
+    cx: &App,
+) -> Stateful<Div> {
+    let ring = enabled && ring_visible(focus, window, cx);
+    let color = Palette::get(cx).focus_ring;
+    button
+        .relative()
+        .key_context("SgButton")
+        .track_focus(&focus.clone().tab_stop(enabled))
+        .when(enabled, |d| d.on_action(move |_: &Press, window, cx| on_press(window, cx)))
+        .when(ring, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(inset))
+                    .left(px(inset))
+                    .right(px(inset))
+                    .bottom(px(inset))
+                    .rounded(px(5. - inset))
+                    .border(px(1.5))
+                    .border_color(color)
+                    .child(crate::kit::probe("button:focus-ring")),
+            )
+        })
 }
 
 /// Enter and Space press the focused button (the host's Enter, which accepts the dialog, is shadowed by it).
@@ -334,7 +394,8 @@ impl RenderOnce for Button {
                         .bottom(px(-3.))
                         .rounded(px(8.))
                         .border(px(1.5))
-                        .border_color(palette.focus_ring),
+                        .border_color(palette.focus_ring)
+                        .child(crate::kit::probe("button:focus-ring")),
                 )
             })
             .child(match self.content {

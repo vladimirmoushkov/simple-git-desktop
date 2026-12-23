@@ -439,6 +439,10 @@ try {
     Set-SuiteRecord $hit $hit.Head; Set-BenchRecord $hit $hit.Head
     Write-Text (Join-Path $hit.Release 'notes.md') "Fixed one thing.`n"
     $null = Expect $hit 'after removing it, -Restart goes through' 0 'sweep-commits: done' (With @{ Restart = $true; Through = 'sweep-commits' })
+    # what an earlier -Restart of the same second set aside keeps its name (made here for the next two minutes)
+    $now = Get-Date
+    foreach ($second in 0..120) { Write-Text (Join-Path $hit.Release "state.json.$($now.AddSeconds($second).ToString('yyyyMMdd-HHmmss'))") "earlier`n" }
+    $null = Expect $hit 'a -Restart whose set-aside name is taken takes another' 0 'sweep-commits: done' (With @{ Restart = $true; Through = 'sweep-commits' })
 
     # push: the remote moved
     $moved = Join-Path $fx.Folder 'other'
@@ -597,6 +601,15 @@ try {
     Invoke-FixtureGit $fx.Repo remote set-url origin $fx.Remote | Out-Null
     $null = Expect $fx 'a version that is not one: refused' 1 'is not <major>' @{ Version = 'latest' }
 
+    # publish-release.ps1 by itself: a run that failed still has artifacts, and no release is made from them
+    Set-World $fx { param($w) $w.runs[2].conclusion = 'failure' }
+    $env:FAKE_GH_WORLD = $fx.World
+    $creates = @(Get-Calls $fx '^release create').Count
+    $publish = @{ Tag = $tag; NotesFile = (Join-Path $fx.Release 'notes.md'); RunId = '200'; GhPath = (Join-Path $fx.Folder 'gh\gh.ps1'); OutputDirectory = (Join-Path $fx.Folder 'refused'); Create = $true }
+    $said = try { & (Join-Path $fx.Repo 'packaging/publish-release.ps1') @publish *>&1 | Out-String } catch { $_.Exception.Message }
+    Check 'publish-release.ps1 -Create refuses a run that did not succeed' ($said -match 'not a success: no release is made' -and @(Get-Calls $fx '^release create').Count -eq $creates) $said
+    Set-World $fx
+
     $logs = Join-Path $root 'logs'
     $commit = 'a' * 40
     Write-Text (Join-Path $logs 'commit.txt') "$commit`n"
@@ -604,11 +617,11 @@ try {
 running 1 test
 test a ... EVIDENCE|speed commit|files=1000 staged=10 pairs=9 git_ms=10.0 ours_ms=5.0 ratio=0.50 git_range=1.0-2.0
 EVIDENCE|speed commit|files=1000 staged=10 pairs=9 git_ms=10.0 ours_ms=7.0 ratio=0.70
-EVIDENCE|speed switch 10 changed files in 1000|git 12 ms; ours 9 ms; ratio 0.75; 9 switches each, in turns
-EVIDENCE|speed stash-push untracked files=1000 git_ms=20 ours_ms=24 ratio=1.20
-EVIDENCE|reopen small count git_ms=8.0 ours_ms=2.0 ratio=0.25
+EVIDENCE|speed switch 10 changed files in 1000|pairs=18 git 12 ms; ours 9 ms; ratio 0.75; in turns
+EVIDENCE|speed stash-push untracked files=1000 pairs=9 git_ms=20 ours_ms=24 ratio=1.20
+EVIDENCE|reopen small count pairs=9 git_ms=8.0 ours_ms=2.0 ratio=0.25
 MATRIX files=1000 attrs=none round 0: engine 1.00s, git 2.00s, ratio 0.50
-MATRIX-SUMMARY files=1000 attrs=none: median engine 1.00s, git 2.00s, ratio 0.50
+MATRIX-SUMMARY files=1000 attrs=none: median engine 1.00s, git 2.00s, pairs=9 ratio 0.50
 EVIDENCE|speed worktree-remove (debug build: worst ratio 2.00, limit 1.5 not applied)
 "@
     $recorded = Expect $fx '-RecordBenchmarks makes the record from the logs' 0 'Recorded 5 cells' @{ RecordBenchmarks = $logs }
@@ -618,6 +631,10 @@ EVIDENCE|speed worktree-remove (debug build: worst ratio 2.00, limit 1.5 not app
     Check 'cells above 1.00 are named' ($recorded.Text -match 'above 1\.00: speed stash-push untracked files=1000') $recorded.Text
     Write-Text (Join-Path $logs '02-b.valid.log') "EVIDENCE|speed commit|files=1000 staged=10 pairs=1 git_ms=10.0 ours_ms=5.0 ratio=0.50 (functional run, not a measurement)`n"
     $null = Expect $fx 'a functional run makes no record' 1 'not a measurement' @{ RecordBenchmarks = $logs }
+    Write-Text (Join-Path $logs '02-b.valid.log') "EVIDENCE|speed stash-push tracked files=1000 git_ms=20 ours_ms=10 ratio=0.50`n"
+    $null = Expect $fx 'a line without a pair count makes no record' 1 'without a pair count: speed stash-push tracked' @{ RecordBenchmarks = $logs }
+    Write-Text (Join-Path $logs '02-b.valid.log') "PULL-SUMMARY files=6000 attrs=none change=small: median engine 1.00s, git 2.00s, pairs=3 ratio 0.50 (functional run, not a measurement)`n"
+    $null = Expect $fx 'a short run of the clone and pull benches makes no record' 1 'not a measurement: PULL-SUMMARY' @{ RecordBenchmarks = $logs }
 } finally {
     if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force }
     foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }

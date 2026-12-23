@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Sandbox, git_executable, run};
+use common::{Sandbox, command, run};
 use sgd_core::native_write::{ConfigScope, delete_branch, rename_branch, set_config};
 use sgd_core::{Cancel, Git};
 use std::path::Path;
@@ -58,7 +58,7 @@ const UNSETS: &[(&str, &str)] = &[
 
 /// What `git config --unset` did: whether it removed the setting, or that it failed; and the file it left.
 fn gits_unset(file: &Path, directory: &Path, key: &str) -> (Option<bool>, Vec<u8>) {
-    let status = std::process::Command::new(git_executable())
+    let status = command()
         .arg("-C")
         .arg(directory)
         .args(["config", "--file"])
@@ -129,6 +129,63 @@ fn unsetting_through_a_link_changes_the_file_the_link_names() {
     assert!(set_config(&built_in, Some(&location), ConfigScope::Local, "one.key", None).unwrap());
     assert!(file.symlink_metadata().unwrap().is_symlink(), "the link was replaced by a file");
     assert!(!std::fs::read_to_string(&real).unwrap().contains("one"));
+}
+
+/// A configuration that only its owner can read (it can hold a token) stays so when a setting is written, as with Git, and
+/// one that is read-only for its owner too.
+#[cfg(unix)]
+#[test]
+fn a_setting_written_keeps_the_mode_of_the_file_and_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let built_in = native();
+    for mode in [0o600, 0o640, 0o444] {
+        let sandbox = Sandbox::new("config_set_mode");
+        let repository = sandbox.init("repository");
+        let location = built_in.open(&repository).unwrap();
+        let (file, real) = (repository.join(".git/config"), sandbox.path(&["kept-elsewhere"]));
+        std::fs::rename(&file, &real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        let twin = sandbox.path(&["twin"]);
+        std::fs::copy(&real, &twin).unwrap();
+        run(&repository, &["config", "--file", twin.to_str().unwrap(), "one.key", "a # b"]);
+        assert!(!set_config(&built_in, Some(&location), ConfigScope::Local, "one.key", Some("a # b")).unwrap());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), std::fs::read_to_string(&twin).unwrap());
+        assert!(file.symlink_metadata().unwrap().is_symlink(), "the link was replaced by a file");
+        for file in [&real, &twin] {
+            assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, mode, "{}", file.display());
+        }
+    }
+}
+
+/// A setting that an included file has too is written into the file itself, as Git does it, wherever that file is.
+#[test]
+fn a_setting_that_an_included_file_has_too_is_written_as_git_writes_it() {
+    let built_in = native();
+    let sandbox = Sandbox::new("config_set_include");
+    let repository = sandbox.init("repository");
+    let location = built_in.open(&repository).unwrap();
+    let file = repository.join(".git/config");
+    let start = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(repository.join(".git/other"), "[one]\n\tkey = included\n").unwrap();
+    let absolute = repository.join(".git/other").to_str().unwrap().replace('\\', "/");
+    let mut shapes = Vec::new();
+    for path in ["other", &absolute] {
+        for header in ["[include]", "[Include]", "[includeIf \"gitdir:**\"]"] {
+            shapes.push(format!("{header}\n\tpath = {path}\n"));
+            shapes.push(format!("[one]\n\tkey = own\n{header}\n\tpath = {path}\n"));
+            shapes.push(format!("{header}\n\tpath = {path}\n[one]\n\tother = own\n"));
+        }
+    }
+    for shape in shapes {
+        std::fs::write(&file, format!("{start}{shape}")).unwrap();
+        run(&repository, &["config", "--file", file.to_str().unwrap(), "one.key", "new"]);
+        let expected = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{start}{shape}")).unwrap();
+        set_config(&built_in, Some(&location), ConfigScope::Local, "one.key", Some("new"))
+            .unwrap_or_else(|error| panic!("{shape}: {error:#}"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected, "{shape}");
+    }
 }
 
 /// Sections of a branch `topic` as people and tools leave them.

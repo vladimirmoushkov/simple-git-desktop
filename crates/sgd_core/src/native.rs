@@ -799,7 +799,7 @@ impl<'a> ConversionRules<'a> {
 /// answers: a filter, `ident` or `working-tree-encoding` attribute, a split or sparse index, assume-unchanged,
 /// skip-worktree and intent-to-add entries, and the like, each with its reason.
 pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
-    read_status_with(git, location, false, &|| false)
+    read_status_with(git, location, Rows::Workspace, &|| false)
 }
 
 /// The status, read again only where `journal` says the working folder changed since the status kept for this checkout
@@ -817,7 +817,7 @@ pub(crate) fn read_status_since(
         (Some(kept), Some(paths)) => Some((kept, paths.as_slice())),
         _ => None,
     };
-    match read_status_from(git, location, false, stop, previous, true) {
+    match read_status_from(git, location, Rows::Workspace, stop, previous, true) {
         Ok(read) => {
             if let Some(mut kept) = read.kept {
                 kept.position = journal.now;
@@ -864,12 +864,28 @@ pub(crate) fn read_status_stoppable(
     location: &RepositoryLocation,
     stop: &dyn Fn() -> bool,
 ) -> Result<RepositoryStatus, Decline> {
-    read_status_with(git, location, false, stop)
+    read_status_with(git, location, Rows::Workspace, stop)
 }
 
 /// The whole status, every untracked file on its own, what changed inside submodules included, and no renames.
 pub(crate) fn whole_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
-    read_status_with(git, location, true, &|| false)
+    read_status_with(git, location, Rows::Whole, &|| false)
+}
+
+/// [`whole_status`] without the untracked files of the checkout, and without entering a folder that holds only such.
+pub(crate) fn tracked_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
+    read_status_with(git, location, Rows::Tracked, &|| false)
+}
+
+/// Which rows a status lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// What the app shows of a checkout: renames paired, the content of submodules left out where Git's settings allow.
+    Workspace,
+    /// Everything in a submodule, without renames (`--no-renames`).
+    Whole,
+    /// As `Whole`, without untracked files.
+    Tracked,
 }
 
 /// A checkpoint of a scan: stops it when a newer request exists.
@@ -877,14 +893,14 @@ fn checkpoint(stop: &dyn Fn() -> bool) -> Result<(), Decline> {
     if stop() { Err(Decline::new(crate::scan_gate::SUPERSEDED)) } else { Ok(()) }
 }
 
-/// `read_status`; `no_renames` is `--no-renames` (the count of changes inside a submodule).
+/// `read_status`, for the `rows` asked for.
 fn read_status_with(
     git: &Git,
     location: &RepositoryLocation,
-    no_renames: bool,
+    rows: Rows,
     stop: &dyn Fn() -> bool,
 ) -> Result<RepositoryStatus, Decline> {
-    read_status_from(git, location, no_renames, stop, None, false).map(|read| read.status)
+    read_status_from(git, location, rows, stop, None, false).map(|read| read.status)
 }
 
 /// What `read_status_from` read.
@@ -912,7 +928,7 @@ struct ScanFacts {
 fn read_status_from(
     git: &Git,
     location: &RepositoryLocation,
-    no_renames: bool,
+    rows: Rows,
     stop: &dyn Fn() -> bool,
     previous: Option<(&crate::native_incremental::Kept, &[String])>,
     keep: bool,
@@ -921,7 +937,7 @@ fn read_status_from(
     checkpoint(stop)?;
     git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
-    let operation_before = operation(git_directory);
+    let operation_before = operation(git_directory).map_err(|error| Decline::new(error.to_string()))?;
     let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
     let index_path = git_directory.join("index");
     let unborn_ok = git.is_native();
@@ -1004,8 +1020,8 @@ fn read_status_from(
     }
     let BranchState { tip, branch, upstream: upstream_name, ahead, behind } = branch_state(repo, &config, unborn_ok)?;
     // The workspace status leaves the submodules' content out where the command route does (what changed inside is read
-    // apart, `Git::count_changes_inside`); the count inside a submodule (`no_renames`) is the whole status.
-    let leave_content = !no_renames && can_leave_submodule_content(git, location, &config);
+    // apart, `Git::count_changes_inside`); inside a submodule (`Rows::Whole`) it is read.
+    let leave_content = rows == Rows::Workspace && can_leave_submodule_content(git, location, &config);
     let fold = config_bool(&config, "core.ignorecase").unwrap_or(false);
     let inputs = keep.then(|| {
         let (system, xdg) = git.standard_attribute_locations().map_or((None, None), |found| (found.system, found.xdg));
@@ -1061,7 +1077,7 @@ fn read_status_from(
                 index.as_deref(),
                 &config,
                 tip,
-                no_renames,
+                rows,
                 leave_content,
                 &mut exceptions,
                 &rules,
@@ -1086,7 +1102,7 @@ fn read_status_from(
             index.as_deref(),
             &config,
             tip,
-            no_renames,
+            rows,
             leave_content,
             &mut exceptions,
             &rules,
@@ -1110,7 +1126,7 @@ fn read_status_from(
     }
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
-        || operation(git_directory) != operation_before
+        || !operation(git_directory).is_ok_and(|now| now == operation_before)
     {
         return Err(Decline::transient("the checkout changed while it was read"));
     }
@@ -1236,7 +1252,8 @@ pub(crate) fn read_status_basics(
         ahead,
         behind,
         changes: Vec::new(),
-        operation: operation(&location.git_directory),
+        // (an operation that is not known keeps the actions off, as one in progress does)
+        operation: operation(&location.git_directory).unwrap_or_else(|error| Some(error.to_string())),
         submodule_content: true,
         unread: Vec::new(),
         refused: Some(refusal),
@@ -1257,7 +1274,7 @@ fn collect_changes(
     index: Option<&IndexFile>,
     config: &git2::Config,
     tip: Option<Oid>,
-    no_renames: bool,
+    rows: Rows,
     leave_content: bool,
     exceptions: &mut IndexExceptions,
     rules: &ConversionRules<'_>,
@@ -1267,7 +1284,7 @@ fn collect_changes(
 ) -> Result<Option<Vec<Change>>, Decline> {
     // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies, which are shown as
     // renames only, and the status says so.
-    let renames = !no_renames
+    let renames = rows == Rows::Workspace
         && match rename_setting(config, "status.renames").or_else(|| rename_setting(config, "diff.renames")) {
             Some(RenameSetting::Copies) => {
                 exceptions.notes.push(
@@ -1314,7 +1331,9 @@ fn collect_changes(
     } else {
         std::thread::scope(|scope| {
             let walking = scope.spawn(|| {
-                let tracked = crate::native_ignore::Tracked::new(index, fold).with_stat(stat);
+                let tracked = crate::native_ignore::Tracked::new(index, fold)
+                    .with_stat(stat)
+                    .without_untracked(rows == Rows::Tracked);
                 match area {
                     Some(area) => ignore.walk_scoped(&tracked, threads, area.roots()),
                     None => ignore.walk(&tracked, threads).map(Some),
@@ -2952,7 +2971,7 @@ pub(crate) fn count_unreferenced(repo: &Repository) -> Option<usize> {
 /// read as "nothing there".
 pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize, Decline> {
     let location = git.open(directory).or_decline("the submodule cannot be opened")?;
-    let status = read_status_with(git, &location, true, &|| false)?;
+    let status = read_status_with(git, &location, Rows::Whole, &|| false)?;
     let index_path = location.git_directory.join("index");
     let mut tracked_folders: HashSet<String> = HashSet::new();
     if index_path.exists() {
@@ -2996,9 +3015,14 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
 /// address there may hold a password.
 fn unread_status(repo: &Repository, error: &git2::Error) -> Decline {
     let modules = repo.workdir().map(|top| top.join(".gitmodules")).filter(|file| file.is_file());
-    match modules.and_then(|file| Some((git2::Config::open(&file).err()?, file))) {
-        Some((mistake, file)) => {
-            let line = line_of_mistake(mistake.message(), &std::fs::read(file).unwrap_or_default());
+    let bytes = match modules.as_ref().map(std::fs::read) {
+        Some(Err(reason)) => return Decline::new(format!("the file .gitmodules cannot be read ({reason})")),
+        Some(Ok(bytes)) => bytes,
+        None => Vec::new(),
+    };
+    match modules.and_then(|file| git2::Config::open(&file).err()) {
+        Some(mistake) => {
+            let line = line_of_mistake(mistake.message(), &bytes);
             let place = line.map(|line| format!(", line {line}")).unwrap_or_default();
             Decline::new(format!("the file .gitmodules has a mistake in it{place}"))
         }
@@ -3024,6 +3048,30 @@ fn line_of_mistake(said: &str, text: &[u8]) -> Option<usize> {
     };
     let comment = |line: &[u8]| matches!(line.trim_ascii_start().first(), Some(b'#' | b';'));
     text.split(|byte| *byte == b'\n').position(|line| !comment(line) && has_no_escape(line)).map(|index| index + 1)
+}
+
+#[cfg(all(test, unix))]
+mod unread_status_tests {
+    /// What is said when libgit2 gave no status: a mistake only where the bytes were read and do not parse.
+    #[test]
+    fn a_status_that_failed_names_what_is_wrong_with_gitmodules() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("sgd-unread-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = git2::Repository::init(&root).unwrap();
+        let error = git2::Error::from_str("x https://u:secret@example.invalid/");
+        let said = || super::unread_status(&repo, &error).reason().to_string();
+        assert_eq!(said(), "libgit2 could not read the status (None, GenericError)");
+        let modules = root.join(".gitmodules");
+        std::fs::write(&modules, "[a]\n\tb = c\\d\n").unwrap();
+        assert_eq!(said(), "the file .gitmodules has a mistake in it, line 2");
+        std::fs::set_permissions(&modules, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&modules).is_err() {
+            let said = said();
+            assert!(said.starts_with("the file .gitmodules cannot be read (Permission denied"), "{said}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -95,3 +95,36 @@ fn an_add_through_a_link_into_a_folder_that_is_not_utf_8_is_refused() {
     assert!(!setup.repository.join(".git/worktrees/new").exists(), "a registration was left");
     unchanged(&setup, &before, result);
 }
+
+/// A submodule whose path is not UTF-8 is a submodule all the same: Git does not move a worktree that holds one.
+#[test]
+fn a_worktree_with_a_submodule_that_is_not_utf_8_is_not_moved() {
+    let sandbox = Sandbox::new("worktree_bytes_submodule");
+    let setup = setup(&sandbox);
+    let module = setup.plain.join(OsStr::from_bytes(b"lib\xe9"));
+    std::fs::create_dir(&module).unwrap();
+    run(&module, &["init", "--quiet"]);
+    let commit = run(&setup.repository, &["rev-parse", "HEAD"]);
+    let entry = [b"160000,", commit.trim().as_bytes(), b",lib\xe9"].concat();
+    let added = common::command()
+        .current_dir(&setup.plain)
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(OsStr::from_bytes(&entry))
+        .status()
+        .unwrap();
+    assert!(added.success());
+    let destination = sandbox.path(&["moved"]);
+    let gits = common::command()
+        .current_dir(&setup.repository)
+        .args(["worktree", "move"])
+        .args([&setup.plain, &destination])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&gits.stderr).into_owned();
+    assert!(!gits.status.success() && said.contains("submodules"), "{said}");
+    let before = files(&setup);
+    let error = format!("{:#}", move_to(&setup, &destination).expect_err("Git refuses this"));
+    assert!(error.contains(said.trim()), "{error}");
+    assert_eq!(files(&setup), before, "{error}");
+    assert!(!destination.exists() && module.is_dir(), "{error}");
+}

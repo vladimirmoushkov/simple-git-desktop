@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-seven files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirty files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
-`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb.c`, `refdb_fs.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -4247,7 +4247,7 @@ Test: `cargo test -p sgd_core --test native_reftable_library` (`a_list_that_is_e
  		err = reftable_stack_reload_once(st, (const char **) names, reuse_open);
 ```
 
-### 19. refdb.c, refdb_fs.c and refdb_reftable.c (an existing reflog always gets its line)
+### 19. refdb.c, refdb.h, refdb_fs.c, refdb_reftable.c and transaction.c (an existing reflog always gets its line)
 
 In Git `core.logAllRefUpdates` says which logs are made; a log that exists gets every line. libgit2 differed in two ways:
 
@@ -4255,7 +4255,8 @@ In Git `core.logAllRefUpdates` says which logs are made; a log that exists gets 
 - HEAD's line, when its branch moves, was written only if the branch's was. Git asks for each log by itself: HEAD's log gets
   the line although the branch has none.
 
-HEAD is therefore looked at for every reference that is written, also a tag. That HEAD's branch cannot be read stops only a
+HEAD is therefore looked at for every reference that is written, also a tag, but only once in a transaction, as in Git: a
+fetch of 5,000 new tags opens 5,055 files (5,053 before this patch; 15,053 if every tag looked at HEAD). That HEAD's branch cannot be read stops only a
 write that needs it, no longer one of another reference.
 
 Not changed: in a linked worktree of a reftable repository a single write puts HEAD's line in the main worktree's log. The
@@ -4327,9 +4328,25 @@ Test: `cargo test -p sgd_core --test native_reflog_setting` (both stores; main, 
  
  out:
  	git_reference_free(resolved);
+--- a/libgit2/src/libgit2/refdb.h
++++ b/libgit2/src/libgit2/refdb.h
+@@ -108,6 +108,13 @@ int git_refdb_reflog_write(git_reflog *reflog);
+  * @param ref The reference one wants to check.
+  * @return `0` on success, a negative error code otherwise.
+  */
++/*
++ * Simple Git Desktop: `update_reflog` of `git_refdb_unlock` for a reference
++ * that is known not to be HEAD's branch, so that nobody needs to look at HEAD.
++ * See third_party/libgit2-sys/README.md, patch 19.
++ */
++#define GIT_REFDB_REFLOG_NOT_HEAD 2
++
+ int git_refdb_should_write_reflog(int *out, git_refdb *db, const git_reference *ref);
+ 
+ /**
 --- a/libgit2/src/libgit2/refdb_fs.c
 +++ b/libgit2/src/libgit2/refdb_fs.c
-@@ -1750,12 +1750,13 @@ static int refdb_fs_backend__write_tail(
+@@ -1750,12 +1750,14 @@ static int refdb_fs_backend__write_tail(
  		    (error = git_refdb_should_write_reflog(&should_write, refdb, ref)) < 0)
  			goto on_error;
  
@@ -4344,7 +4361,8 @@ Test: `cargo test -p sgd_core --test native_reflog_setting` (both stores; main, 
 +			goto on_error;
 +
 +		/* Simple Git Desktop: also when the branch has no log (README.md, patch 19) */
-+		if ((error = maybe_append_head(backend, ref, who, message)) < 0)
++		if (update_reflog != GIT_REFDB_REFLOG_NOT_HEAD &&
++		    (error = maybe_append_head(backend, ref, who, message)) < 0)
 +			goto on_error;
  	}
  
@@ -4389,6 +4407,113 @@ Test: `cargo test -p sgd_core --test native_reflog_setting` (both stores; main, 
  		if (write_reflog &&
  		    (error = refdb_reftable_log_fill(&log_records[logs_nr++], data->who, &old_id, &new_id,
  						     data->ref->name, data->message, update_index)) < 0) {
+--- a/libgit2/src/libgit2/transaction.c
++++ b/libgit2/src/libgit2/transaction.c
+@@ -298,7 +298,48 @@ int git_transaction_set_reflog(git_transaction *tx, const char *refname, const g
+ 	return 0;
+ }
+ 
+-static int update_target(git_refdb *db, transaction_node *node)
++/*
++ * Simple Git Desktop: the branch HEAD names, read once for the transaction as
++ * Git does. NULL when it has to be asked for each reference: a single one, or
++ * a transaction that changes HEAD or a link itself.
++ * See third_party/libgit2-sys/README.md, patch 19.
++ */
++static char *branch_of_head(git_transaction *tx)
++{
++	transaction_node *node;
++	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
++	git_reference *head = NULL, *branch = NULL;
++	const char *name = GIT_HEAD_REF;
++	char *out = NULL;
++	size_t sets = 0;
++
++	while (git_transaction_nodemap_iterate(&iter, NULL, &node, &tx->locks) == 0) {
++		if (node->ref_type == GIT_REFERENCE_SYMBOLIC || !strcmp(node->name, GIT_HEAD_REF))
++			return NULL;
++		if (node->ref_type == GIT_REFERENCE_DIRECT)
++			sets++;
++	}
++
++	if (sets < 2 || git_refdb_lookup(&head, tx->db, GIT_HEAD_REF) < 0)
++		goto out;
++
++	if (git_reference_type(head) == GIT_REFERENCE_SYMBOLIC) {
++		name = git_reference_symbolic_target(head);
++		/* a link to a link: leave it to the look at each reference */
++		if (git_refdb_lookup(&branch, tx->db, name) == 0 &&
++		    git_reference_type(branch) == GIT_REFERENCE_SYMBOLIC)
++			goto out;
++	}
++
++	out = git__strdup(name);
++
++out:
++	git_reference_free(branch);
++	git_reference_free(head);
++	return out;
++}
++
++static int update_target(git_refdb *db, transaction_node *node, const char *head_branch)
+ {
+ 	git_reference *ref;
+ 	int error, update_reflog;
+@@ -313,6 +354,8 @@ static int update_target(git_refdb *db, transaction_node *node)
+ 
+ 	GIT_ERROR_CHECK_ALLOC(ref);
+ 	update_reflog = node->reflog == NULL;
++	if (update_reflog && head_branch && strcmp(node->name, head_branch))
++		update_reflog = GIT_REFDB_REFLOG_NOT_HEAD;
+ 
+ 	if (node->remove) {
+ 		error =  git_refdb_unlock(db, node->payload, 2, false, ref, NULL, NULL);
+@@ -334,6 +377,7 @@ int git_transaction_commit(git_transaction *tx)
+ {
+ 	transaction_node *node;
+ 	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
++	char *head_branch;
+ 	int error = 0;
+ 
+ 	GIT_ASSERT_ARG(tx);
+@@ -346,25 +390,30 @@ int git_transaction_commit(git_transaction *tx)
+ 		return error;
+ 	}
+ 
++	head_branch = branch_of_head(tx);
++
+ 	while (git_transaction_nodemap_iterate(&iter, NULL, &node, &tx->locks) == 0) {
+ 		if (node->reflog) {
+ 			if ((error = tx->db->backend->reflog_write(tx->db->backend, node->reflog)) < 0)
+-				return error;
++				goto out;
+ 		}
+ 
+ 		if (node->ref_type == GIT_REFERENCE_INVALID) {
+ 			/* ref was locked but not modified */
+-			if ((error = git_refdb_unlock(tx->db, node->payload, false, false, NULL, NULL, NULL)) < 0) {
+-				return error;
+-			}
++			if ((error = git_refdb_unlock(tx->db, node->payload, false, false, NULL, NULL, NULL)) < 0)
++				goto out;
+ 			node->committed = true;
+ 		} else {
+-			if ((error = update_target(tx->db, node)) < 0)
+-				return error;
++			if ((error = update_target(tx->db, node, head_branch)) < 0)
++				goto out;
+ 		}
+ 	}
+ 
+-	return 0;
++	error = 0;
++
++out:
++	git__free(head_branch);
++	return error;
+ }
+ 
+ void git_transaction_free(git_transaction *tx)
 ```
 
 ### 20. deps/reftable/system.c (a list that cannot be replaced leaves no lock)
@@ -4423,6 +4548,109 @@ Test: `cargo test -p sgd_core --test native_reftable_batch` (`a_list_that_cannot
  
  out:
  	libgit2_flock_release(l);
+```
+
+### 21. revwalk.c (the starting points of a fetch's negotiation are sorted once)
+
+Before a fetch asks for a pack, libgit2 tells the server which commits are there, beginning with the newest reference. It put the
+commit of every reference into a list in the order of the dates by going through the list each time, one entry for each
+reference, also when many are at the same commit, and it looked each reference up a second time. With 20,000 references that took
+longer than all the rest of a fetch of one commit. Now the commits are collected and sorted once, by the same comparison and with
+the same order among equal dates, so the server is told the same as before. Only `git_revwalk__push_glob` with `insert_by_date`
+sorts (the negotiation is its only caller); every glob saves the second look-up, but for symbolic references.
+
+Test: `cargo test -p sgd_core --test native_transport` (`a_fetch_tells_the_server_its_newest_commits_first`, with
+`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: the order is the one it was). What it saves: `native_network_costs`.
+
+```diff
+--- a/libgit2/src/libgit2/revwalk.c
++++ b/libgit2/src/libgit2/revwalk.c
+@@ -140,6 +140,44 @@ int git_revwalk__push_ref(git_revwalk *walk, const char *refname, const git_revw
+ 	return git_revwalk__push_commit(walk, &oid, opts);
+ }
+ 
++/*
++ * Simple Git Desktop: puts the starting points in the order of their dates, the
++ * newest first and those of one date as they were pushed, which is where
++ * insert_by_date puts them one by one. See third_party/libgit2-sys/README.md,
++ * patch 21.
++ */
++static int sort_user_input_by_date(git_revwalk *walk)
++{
++	git_vector commits = GIT_VECTOR_INIT;
++	git_commit_list *list;
++	size_t i;
++	int error;
++
++	if (!walk->user_input)
++		return 0;
++
++	if ((error = git_vector_init(&commits, 0, git_commit_list_time_cmp)) < 0)
++		return error;
++
++	for (list = walk->user_input; list; list = list->next) {
++		if ((error = git_commit_list_parse(walk, list->item)) < 0 ||
++		    (error = git_vector_insert(&commits, list->item)) < 0)
++			goto out;
++	}
++
++	/* The last one pushed is the first of the list; the sort is stable. */
++	git_vector_reverse(&commits);
++	git_vector_set_sorted(&commits, 0);
++	git_vector_sort(&commits);
++
++	for (i = 0, list = walk->user_input; list; list = list->next, i++)
++		list->item = git_vector_get(&commits, i);
++
++out:
++	git_vector_dispose(&commits);
++	return error;
++}
++
+ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwalk__push_options *given_opts)
+ {
+ 	git_revwalk__push_options opts = GIT_REVWALK__PUSH_OPTIONS_INIT;
+@@ -148,6 +186,7 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
+ 	git_reference *ref;
+ 	git_reference_iterator *iter;
+ 	size_t wildcard;
++	bool by_date;
+ 
+ 	GIT_ASSERT_ARG(walk);
+ 	GIT_ASSERT_ARG(glob);
+@@ -170,9 +209,22 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
+ 	if ((error = git_reference_iterator_glob_new(&iter, walk->repo, buf.ptr)) < 0)
+ 		goto out;
+ 
++	/*
++	 * Simple Git Desktop: with insert_by_date each commit was put into the list
++	 * by going through it, and each reference was looked up a second time: with
++	 * many references that took longer than the rest of a fetch. See
++	 * third_party/libgit2-sys/README.md, patch 21.
++	 */
++	by_date = opts.insert_by_date && !walk->user_input;
++	if (by_date)
++		opts.insert_by_date = 0;
++
+ 	opts.from_glob = true;
+ 	while ((error = git_reference_next(&ref, iter)) == 0) {
+-		error = git_revwalk__push_ref(walk, git_reference_name(ref), &opts);
++		if (git_reference_type(ref) == GIT_REFERENCE_DIRECT)
++			error = git_revwalk__push_commit(walk, git_reference_target(ref), &opts);
++		else
++			error = git_revwalk__push_ref(walk, git_reference_name(ref), &opts);
+ 		git_reference_free(ref);
+ 		if (error < 0)
+ 			break;
+@@ -180,7 +232,7 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
+ 	git_reference_iterator_free(iter);
+ 
+ 	if (error == GIT_ITEROVER)
+-		error = 0;
++		error = by_date ? sort_user_input_by_date(walk) : 0;
+ out:
+ 	git_str_dispose(&buf);
+ 	return error;
 ```
 
 ## Licence

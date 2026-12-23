@@ -478,6 +478,45 @@ fn a_fetch_cancelled_during_the_pack_leaves_no_reference_and_no_pack() {
     assert_eq!(rev(&clone, "origin/main"), rev(&seed, "main"));
 }
 
+/// The server is told the newest commits first, whatever the order of the names, and a commit several references are at
+/// once (libgit2 patch 21 sorts them at once; it put them in their places one by one).
+#[test]
+fn a_fetch_tells_the_server_its_newest_commits_first() {
+    gated!();
+    let scratch = Scratch::new("http_haves");
+    let servers = &init().servers;
+    let (bare, seed) = seeded(&servers.http, &scratch, "haves");
+    let address = url(&servers.http, "http", "127.0.0.1", "haves");
+    let git = engine();
+    let clone = scratch.path("clone");
+    let location = no_launch(|| git.clone_repository(&address, &clone, &Cancel::new(), None)).unwrap();
+    // branches the server does not know, dated in another order than their names; two have one date, two one commit
+    let tree = run_git(&clone, &["rev-parse", "HEAD^{tree}"]);
+    let mut made = Vec::new();
+    for (name, seconds) in [("a", 300), ("b", 500), ("c", 100), ("d", 500), ("e", 400)] {
+        let date = format!("{} +0000", 4_000_000_000_u64 + seconds);
+        let output = harness::oracle_command(&clone)
+            .args(["commit-tree", "-p", "HEAD", "-m", name, tree.trim()])
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .unwrap();
+        let id = String::from_utf8(output.stdout).unwrap().trim().to_string();
+        run_git(&clone, &["update-ref", &format!("refs/heads/{name}"), &id]);
+        made.push(id);
+    }
+    run_git(&clone, &["tag", "same", "a"]);
+    commit(&seed, "new.txt", "new\n", "new");
+    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+    let before = servers.http.haves().len();
+    no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+    assert_eq!(rev(&clone, "origin/main"), rev(&seed, "main"));
+    let said = servers.http.haves()[before].clone();
+    let told: Vec<&str> = said.split(' ').collect();
+    let wanted: Vec<&str> = [1, 3, 4, 0, 2].iter().map(|&n| made[n].as_str()).collect();
+    assert_eq!(told[..5], wanted, "{said}");
+    assert_eq!(told.len(), told.iter().collect::<std::collections::HashSet<_>>().len(), "each once: {said}");
+}
+
 #[test]
 fn settings_that_cannot_be_honoured_are_refused_by_name_before_any_connection() {
     gated!();
@@ -649,8 +688,15 @@ fn a_redirect_between_http_and_https_does_not_pass_the_proxy_by() {
     git.trust_certificate("127.0.0.1", secure.port, &std::fs::read(&der).unwrap());
     let location = git.open(&work).unwrap();
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
-    assert!(sgd_core::redirect_refused(&error).is_some(), "{error:#}");
-    assert!(proxy.log_lines().iter().any(|line| line.starts_with("CONNECT ")), "{:?}", proxy.log_lines());
+    if cfg!(windows) {
+        // Windows passes a proxy by for a server on this computer, so the engine refuses before it sends anything
+        let refusal = network_refused(&error).unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(refusal.setting, "all_proxy", "{refusal}");
+        assert_eq!((requests(&secure), requests(&proxy)), (0, 0));
+    } else {
+        assert!(sgd_core::redirect_refused(&error).is_some(), "{error:#}");
+        assert!(proxy.log_lines().iter().any(|line| line.starts_with("CONNECT ")), "{:?}", proxy.log_lines());
+    }
     assert_eq!(requests(&plain), 0, "{:?}", plain.log_lines());
     assert!(!proxy.log_lines().iter().any(|line| line.starts_with("GET ")), "{:?}", proxy.log_lines());
 

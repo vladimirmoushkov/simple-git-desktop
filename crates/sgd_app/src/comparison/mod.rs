@@ -37,7 +37,7 @@ pub use self::view::ViewProbe;
 use self::view::{DiffEvent, DiffView};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::menu::{MenuChoice, MenuItemSpec};
-use crate::controls::{CommandMenu, MenuEntry};
+use crate::controls::{CommandMenu, MenuEntry, focus_stop, focus_stop_inside};
 use crate::kit::tip;
 use crate::palette::Palette;
 use crate::views::command;
@@ -171,6 +171,9 @@ pub struct ComparisonPane {
     /// The diff's own context menu (Copy, Select all), opened by a right-click on the text.
     context_menu: Entity<CommandMenu>,
     more_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The toolbar's buttons, each a tab stop, as they stand: the three layouts, the two toggles, previous and next
+    /// change, Find and More (C#: a stop for each).
+    toolbar_stops: [FocusHandle; 9],
     /// A notice, an error or a reused comparison that must report `Shown` once it is on screen.
     pending_shown: Option<(DiffRequest, usize)>,
     /// Line staging (the Changes pane only): the bar in the header and the line commands in the menu.
@@ -237,6 +240,7 @@ impl ComparisonPane {
             menu,
             context_menu,
             more_bounds: Rc::default(),
+            toolbar_stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             pending_shown: None,
             lines: None,
             find: None,
@@ -476,6 +480,14 @@ impl ComparisonPane {
         window.focus(&self.diff.read(cx).focus_handle(cx), cx);
     }
 
+    fn toggle_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.workflow.update(cx, |workflow, cx| workflow.set_ignore_whitespace(!workflow.ignore_whitespace(), cx));
+    }
+
+    fn toggle_full_context(&mut self, cx: &mut Context<Self>) {
+        self.workflow.update(cx, |workflow, cx| workflow.set_full_context(!workflow.full_context(), cx));
+    }
+
     pub fn next_change(&mut self, cx: &mut Context<Self>) {
         self.diff.update(cx, |diff, cx| diff.next_change(cx));
     }
@@ -541,7 +553,7 @@ impl Render for ComparisonPane {
             .size_0()
         });
         let find = self.find_bar(window, cx);
-        let header = self.render_header(&palette, cx);
+        let header = self.render_header(&palette, window, cx);
         let content = match body {
             Body::Rows => {
                 div().flex_1().min_h_0().relative().child(self.diff.clone()).children(marker).into_any_element()
@@ -602,7 +614,7 @@ impl Render for ComparisonPane {
 impl ComparisonPane {
     /// The header (`ComparisonPane.axaml`, 40 px): the file name, its folder, the counts and the state tag at the left;
     /// the layout segments, the two toggles, the change navigation with its position and the More menu at the right.
-    fn render_header(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_header(&self, palette: &Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let palette = *palette;
         let workflow = self.workflow.read(cx);
         let request = workflow.request().cloned();
@@ -754,6 +766,16 @@ impl ComparisonPane {
                         this.pick_layout(layout, cx);
                     }))
             };
+        let pane = cx.entity();
+        // A toolbar button as a tab stop: the key does what the click does.
+        type Act = fn(&mut ComparisonPane, &mut Window, &mut Context<ComparisonPane>);
+        let stop = |index: usize, button: gpui::Stateful<gpui::Div>, enabled: bool, act: Act, cx: &App| {
+            let pane = pane.clone();
+            let press = move |window: &mut Window, cx: &mut App| pane.update(cx, |this, cx| act(this, window, cx));
+            // The three layout segments touch: their ring stays inside, or the next one covers half of it.
+            let ringed = if index < 3 { focus_stop_inside } else { focus_stop };
+            ringed(button, &self.toolbar_stops[index], enabled, press, window, cx)
+        };
         let toggle =
             |id: &'static str, icon: &'static str, checked: bool, tip_text: &'static str, name: &'static str| {
                 div()
@@ -810,29 +832,48 @@ impl ComparisonPane {
                     .p(px(2.0))
                     .rounded(px(6.0))
                     .bg(palette.panel_alt_bg)
-                    .child(segment(
-                        "unified",
-                        icons::UNIFIED,
-                        Layout::Unified,
-                        "Unified: one column, removed lines above added lines",
-                        "Unified layout",
+                    .child(stop(
+                        0,
+                        segment(
+                            "unified",
+                            icons::UNIFIED,
+                            Layout::Unified,
+                            "Unified: one column, removed lines above added lines",
+                            "Unified layout",
+                        ),
+                        true,
+                        |this, _, cx| this.pick_layout(Layout::Unified, cx),
+                        cx,
                     ))
-                    .child(segment(
-                        "split",
-                        icons::SPLIT,
-                        Layout::Split,
-                        "Side by side: before on the left, after on the right",
-                        "Side by side layout",
+                    .child(stop(
+                        1,
+                        segment(
+                            "split",
+                            icons::SPLIT,
+                            Layout::Split,
+                            "Side by side: before on the left, after on the right",
+                            "Side by side layout",
+                        ),
+                        true,
+                        |this, _, cx| this.pick_layout(Layout::Split, cx),
+                        cx,
                     ))
-                    .child(segment(
-                        "stacked",
-                        icons::STACKED,
-                        Layout::Stacked,
-                        "Stacked: before above, after below",
-                        "Stacked layout",
+                    .child(stop(
+                        2,
+                        segment(
+                            "stacked",
+                            icons::STACKED,
+                            Layout::Stacked,
+                            "Stacked: before above, after below",
+                            "Stacked layout",
+                        ),
+                        true,
+                        |this, _, cx| this.pick_layout(Layout::Stacked, cx),
+                        cx,
                     )),
             )
-            .child(
+            .child(stop(
+                3,
                 toggle(
                     "whitespace",
                     icons::WHITESPACE,
@@ -840,21 +881,28 @@ impl ComparisonPane {
                     "Ignore whitespace changes",
                     "Ignore whitespace changes",
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.workflow.update(cx, |workflow, cx| workflow.set_ignore_whitespace(!ignore_whitespace, cx));
-                })),
-            )
-            .child(
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.toggle_whitespace(cx))),
+                true,
+                |this, _, cx| this.toggle_whitespace(cx),
+                cx,
+            ))
+            .child(stop(
+                4,
                 toggle("fullcontext", icons::FULL_CONTEXT, full_context, "Show the whole file", "Show the whole file")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        this.workflow.update(cx, |workflow, cx| workflow.set_full_context(!full_context, cx));
-                    })),
-            )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.toggle_full_context(cx))),
+                true,
+                |this, _, cx| this.toggle_full_context(cx),
+                cx,
+            ))
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(6.0)).bg(palette.line))
-            .child(
+            .child(stop(
+                5,
                 step("previous", icons::ARROW_UP, history_commands::PREVIOUS_CHANGE, can_previous)
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.previous_change(cx))),
-            )
+                can_previous,
+                |this, _, cx| this.previous_change(cx),
+                cx,
+            ))
             .child(
                 div()
                     .id("change-position")
@@ -867,13 +915,18 @@ impl ComparisonPane {
                     .text_color(palette.text_muted)
                     .child(SharedString::from(position)),
             )
-            .child(
+            .child(stop(
+                6,
                 step("next", icons::ARROW_DOWN, history_commands::NEXT_CHANGE, can_next)
                     .relative()
                     .child(crate::kit::probe("diff:next"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.next_change(cx))),
-            )
-            .child(
+                can_next,
+                |this, _, cx| this.next_change(cx),
+                cx,
+            ))
+            .child(stop(
+                7,
                 div()
                     .id("find-in-comparison")
                     .a11y(find.a11y().disabled(!searchable).expanded(self.find.is_some()))
@@ -896,8 +949,12 @@ impl ComparisonPane {
                     .relative()
                     .child(crate::kit::probe("toolbar:find"))
                     .tooltip(tip(find.tooltip)),
-            )
-            .child(
+                searchable,
+                |this, window, cx| this.open_find(window, cx),
+                cx,
+            ))
+            .child(stop(
+                8,
                 div()
                     .id("more")
                     .a11y(A11y::button("More comparison actions").expanded(self.menu.read(cx).is_open()))
@@ -914,7 +971,10 @@ impl ComparisonPane {
                     .child(crate::kit::probe("toolbar:more"))
                     .when(!self.menu.read(cx).is_open(), |d| d.tooltip(tip("More actions for this file")))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_more_menu(window, cx))),
-            );
+                true,
+                |this, window, cx| this.open_more_menu(window, cx),
+                cx,
+            ));
 
         div()
             .h(px(40.0))

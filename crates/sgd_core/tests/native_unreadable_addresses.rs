@@ -328,8 +328,7 @@ fn a_local_target_that_runs_hooks_is_refused_however_it_is_named() {
     type Target =
         (&'static str, &'static [u8], &'static [u8], Option<&'static [u8]>, &'static str, Option<&'static str>);
     let cases: [Target; 6] = [
-        // (refused with or without a hook: libgit2 calls no linked worktree bare)
-        ("linked worktree", linked, b"", Some(b"hooks"), "pre-receive", Some("local push")),
+        ("linked worktree", linked, b"", Some(b"hooks"), "pre-receive", Some("hooks/pre-receive")),
         (
             "a folder that is not text",
             origin,
@@ -394,4 +393,87 @@ fn a_receive_setting_in_the_configuration_of_a_worktree_is_seen() {
     let error = git.push(&git.open(&side.work).unwrap(), "main", Some("origin"), None).unwrap_err();
     assert_eq!(network_refused(&error).unwrap_or_else(|| panic!("{error:#}")).setting, "receive.denynonfastforwards");
     assert_eq!(side.references(), before);
+}
+
+/// A fetch writes who made it into the reflogs: Git writes the bytes of the name, the engine refuses it by its setting
+/// before it asks the remote. A name that does not count, behind one that does, stops nothing.
+#[test]
+fn a_fetch_never_records_somebody_else_for_a_name_that_is_not_text() {
+    let origin = "[remote \"origin\"]\nurl = {right}\nfetch = +refs/heads/*:refs/remotes/origin/*\n";
+    let cases: [(&[u8], Option<&str>); 5] = [
+        (b"[user]\nname = J\xf6rg\n", Some("user.name")),
+        (b"[user]\nemail = j\xf6rg@example.com\n", Some("user.email")),
+        (b"[committer]\nname = J\xf6rg\n", Some("committer.name")),
+        (b"[committer]\nname = Other\n[user]\nname = J\xf6rg\n", None),
+        (b"[author]\nname = J\xf6rg\n", None),
+    ];
+    let git = common::native(Vec::new());
+    for (settings, refusal) in cases {
+        let side = Side::new(&[origin.as_bytes(), b"[core]\nlogAllRefUpdates = true\n", settings].concat());
+        let case = settings.escape_ascii().to_string();
+        let result = git.fetch(&git.open(&side.work).unwrap(), &Cancel::new(), None);
+        match refusal {
+            Some(setting) => {
+                let error = result.expect_err(&case);
+                assert!(format!("{error:#}").contains(setting), "{case}: {error:#}");
+                assert_eq!(side.fetched(), "", "{case}");
+                assert!(!side.work.join(".git/FETCH_HEAD").exists(), "{case}");
+            }
+            None => {
+                result.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                let log = side.work.join(".git/logs/refs/remotes/origin/main");
+                let ours = std::fs::read(&log).unwrap();
+                std::fs::remove_dir_all(side.work.join(".git/logs/refs/remotes")).unwrap();
+                run(&side.work, &["update-ref", "-d", "refs/remotes/origin/main"]);
+                run(&side.work, &["fetch", "--quiet", "origin"]);
+                let gits = std::fs::read(&log).unwrap();
+                let who = |log: &[u8]| {
+                    let text = String::from_utf8_lossy(log).into_owned();
+                    text[82..text.find('>').unwrap()].to_string()
+                };
+                assert_eq!(who(&ours), who(&gits), "{case}");
+            }
+        }
+    }
+}
+
+/// The engine opens no repository in a folder whose name is not text, so it clones none into one: refused before the server
+/// is asked, with nothing made. (Git clones there.)
+#[test]
+fn a_clone_into_a_folder_whose_real_path_is_not_text_makes_nothing() {
+    let sandbox = Sandbox::new("clone_odd_place");
+    let odd = sandbox.root.join(OsStr::from_bytes(b"pl\xe9ce"));
+    std::fs::create_dir(&odd).unwrap();
+    let link = sandbox.path(&["link"]);
+    std::os::unix::fs::symlink(&odd, &link).unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let address = format!("http://127.0.0.1:{}/a.git", server.local_addr().unwrap().port());
+    let git = common::native(Vec::new());
+    let empty = link.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    for target in [link.join("new"), link.join("a").join("b"), empty.clone(), odd.join("direct")] {
+        for noticing in [false, true] {
+            let result = if noticing {
+                git.clone_repository_noticing(&address, &target, None, &Cancel::new(), None).map(drop)
+            } else {
+                git.clone_repository(&address, &target, &Cancel::new(), None).map(drop)
+            };
+            let said = format!("{:#}", result.unwrap_err());
+            assert!(said.contains("is not UTF-8 text"), "{}: {said}", target.display());
+        }
+    }
+    let left: Vec<_> = std::fs::read_dir(&odd).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["empty"]);
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    assert!(server.accept().is_err(), "the server was asked");
+}
+
+#[test]
+fn a_remote_whose_name_is_not_text_is_told_apart() {
+    let side = Side::new(b"[remote \"r\xe9mote\"]\nurl = {right}\n[remote \"origin\"]\nurl = {right}\n");
+    let git = common::native(Vec::new());
+    let location = git.open(&side.work).unwrap();
+    assert_eq!(git.list_remotes(&location).unwrap(), ["origin"]);
+    assert_eq!(git.unusable_remotes(&location).unwrap(), ["r\u{fffd}mote"]);
 }

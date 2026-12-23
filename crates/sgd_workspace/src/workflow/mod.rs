@@ -21,6 +21,7 @@ mod history_rules;
 mod history_workflow;
 mod items;
 mod line_staging;
+mod merge_actions;
 mod startup_read;
 mod stash_actions;
 mod stash_workflow;
@@ -58,6 +59,7 @@ pub use items::{CommitItem, FileItem, FileStatusKind};
 pub use line_staging::{
     LineAction, LineStaging, LineStagingEvent, StagedLines, action_for, band_rows, hunk_of, hunk_rows, line_id, pick_of,
 };
+pub use merge_actions::{AbortMergeDialog, MergeActions, MergeLoss};
 pub use startup_read::StartupRead;
 pub use stash_actions::{StashActions, StashDialog};
 pub use stash_workflow::{StashEvent, StashItem, StashNavigation, StashPage, StashWorkflow};

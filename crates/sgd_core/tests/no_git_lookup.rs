@@ -548,3 +548,63 @@ fn files_of_test_modules_and_the_selfcheck_folder_are_exempt_and_nothing_else() 
     assert!(!is_tooling(&relative));
     assert_eq!(scan(&[(relative, call.to_string())]).len(), 1);
 }
+
+/// The test files that may start a Git by its path: the helpers that give it the tests' own configuration, the
+/// transport harness (which sets that configuration for its whole process) and this file, whose text holds the forms.
+const MAY_START_GIT: [&str; 3] = ["common/mod.rs", "native_transport/harness.rs", "no_git_lookup.rs"];
+
+/// The lines of a test source that start the tests' Git, or `git` by name, without `common::command()`. Such a Git reads
+/// the machine's system configuration: its credential helper may wait for a person (the macOS keychain, which held a
+/// run on a Mac runner until the job's time was over).
+fn bare_git(text: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (position, _) in text.match_indices("Command::new(") {
+        let line_start = text[..position].rfind('\n').map_or(0, |n| n + 1);
+        if text[line_start..position].trim_start().starts_with("//") {
+            continue;
+        }
+        // the argument, up to the bracket that closes the call
+        let mut depth = 1;
+        let argument: String = text[position + "Command::new(".len()..]
+            .chars()
+            .take_while(|c| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth > 0
+            })
+            .collect();
+        if argument.contains("git_executable") || argument.contains("\"git\"") {
+            found.push(text[..position].matches('\n').count() + 1);
+        }
+    }
+    found
+}
+
+#[test]
+fn tests_start_git_only_with_the_tests_own_configuration() {
+    // (the workspace tests set it for their whole process, so theirs are not looked at)
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut paths = Vec::new();
+    sources(&tests, &mut paths);
+    assert!(paths.len() > 150, "found only {} test sources", paths.len());
+    let mut problems = Vec::new();
+    for path in paths {
+        let relative = path.strip_prefix(&tests).unwrap().to_string_lossy().replace('\\', "/");
+        if !MAY_START_GIT.contains(&relative.as_str()) {
+            let text = std::fs::read_to_string(&path).unwrap();
+            problems.extend(bare_git(&text).into_iter().map(|line| format!("{relative}:{line}")));
+        }
+    }
+    assert!(problems.is_empty(), "use common::command() instead:\n{}", problems.join("\n"));
+}
+
+#[test]
+fn a_bare_git_in_a_test_is_caught() {
+    assert_eq!(bare_git("let mut git = Command::new(common::git_executable());"), [1]);
+    assert_eq!(bare_git("\nlet c = std::process::Command::new(\n    super::common::git_executable(),\n);"), [2]);
+    assert_eq!(bare_git("Command::new(std::env::var(\"X\").unwrap_or_else(|_| \"git\".into()))"), [1]);
+    assert_eq!(bare_git("// Command::new(git_executable())\ncommon::command(); Command::new(\"cmd\")"), [0usize; 0]);
+}

@@ -329,7 +329,6 @@ fn the_title_controls_have_the_c_sharp_names_help_texts_and_roles(cx: &mut TestA
 fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns_the_focus(cx: &mut TestAppContext) {
     let header = Header::new("repository_flyout");
     let mut view = header.open(cx, &header.main);
-    let window_focus = view.read(gpui::Focusable::focus_handle);
     open_flyout(&mut view, "r", FlyoutKind::Repository);
     // The flyout is drawn in the frame of the key press: its filter, its first rows and its footer.
     assert!(view.bounds("selector:repository:filter").is_some(), "the filter field is drawn at once");
@@ -347,7 +346,7 @@ fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns
     view.press("escape");
     assert_eq!(flyout(&mut view), None, "Escape closes the flyout");
     assert!(view.bounds("selector:repository:filter").is_none());
-    assert!(view.cx.update(|window, _| window_focus.is_focused(window)), "the focus returns to the window");
+    assert!(view.bounds("chip:repository:ring").is_some(), "the focus returns to the chip that opened it");
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -1505,4 +1504,59 @@ fn windows_caption_buttons_pass_both_halves_of_the_click_to_windows(cx: &mut Tes
             assert!(passed, "{id} swallowed a native Windows click");
         }
     }
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn tab_shows_a_ring_on_the_chips_and_the_sync_button(cx: &mut TestAppContext) {
+    let header = Header::new("title_rings");
+    let mut view = header.open(cx, &header.main);
+    let controls = [
+        ("chip:repository:ring", "chip:repository"),
+        ("chip:worktree:ring", "chip:worktree"),
+        ("chip:branch:ring", "chip:branch"),
+        ("sync:primary:ring", "sync:primary"),
+        ("sync:menu-button:ring", "sync:menu-button"),
+    ];
+    for (ring, _) in controls {
+        assert_eq!(view.bounds(ring), None, "{ring} before the keyboard is used");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..30 {
+        view.press("tab");
+        for (ring, control) in controls {
+            if let Some(bounds) = view.bounds(ring) {
+                let control = view.bounds(control).expect("the control is drawn");
+                assert!(bounds.contains(&control.center()), "{ring}: {bounds:?} around {control:?}");
+                seen.insert(ring);
+            }
+        }
+    }
+    assert_eq!(seen.len(), controls.len(), "Tab showed only {seen:?}");
+}
+
+/// Escape and a choice in a title popup give the focus back to the chip that opened it.
+#[sgd_selfcheck_macros::view_test]
+fn a_title_popup_returns_the_focus_to_its_chip(cx: &mut TestAppContext) {
+    let header = Header::new("popup_focus");
+    let mut view = header.open(cx, &header.main);
+    for (key, kind, ring) in [
+        ("r", FlyoutKind::Repository, "chip:repository:ring"),
+        ("t", FlyoutKind::Worktree, "chip:worktree:ring"),
+        ("b", FlyoutKind::Branch, "chip:branch:ring"),
+    ] {
+        view.settle();
+        open_flyout(&mut view, key, kind);
+        view.press("escape");
+        assert_eq!(flyout(&mut view), None);
+        assert!(view.bounds(ring).is_some(), "Escape: {ring}");
+    }
+    // A choice: the current branch, chosen with Enter, only closes the popup.
+    view.settle();
+    // (a popup dismissed a moment ago is not opened again at once: `REOPEN_GUARD`)
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    view.press("enter");
+    view.settle();
+    assert_eq!(flyout(&mut view), None, "Enter chooses and closes");
+    assert!(view.bounds("chip:branch:ring").is_some(), "a choice: the chip");
 }

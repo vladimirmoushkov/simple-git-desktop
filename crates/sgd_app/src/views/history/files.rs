@@ -12,7 +12,7 @@ use gpui::{
 use sgd_workspace::commands::history_commands;
 use sgd_workspace::workflow::FileItem;
 
-use super::HistoryTab;
+use super::{HistoryTab, command_stop};
 use crate::assets::MONO_FONT;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::{DropItem, MenuEntry};
@@ -20,7 +20,7 @@ use crate::kit::{self, ic, icon_button, middle_text, path_text, tip};
 use crate::palette::Palette;
 use crate::text_input::field_frame;
 use crate::views::command::{self, BindCommand as _};
-use crate::views::rows::{selection_bar, status_letter};
+use crate::views::rows::{current_row_marks, selection_bar, status_letter};
 
 /// The file list's context menu (C#: the `ContextFlyout` of `CommitFiles`).
 const FILE_MENU: &[MenuEntry] = &[
@@ -131,7 +131,7 @@ impl HistoryTab {
                                     }),
                             ),
                     )
-                    .child(
+                    .child(command_stop(
                         icon_button(
                             "copy-id",
                             ic::COPY,
@@ -144,11 +144,56 @@ impl HistoryTab {
                         )
                         .ml(px(4.))
                         .bind_command(history_commands::COPY_SHOWN_COMMIT_ID, cx)
-                        .a11y(copy.a11y()),
-                    ),
+                        .a11y(copy.a11y())
+                        .child(kit::probe("copy-id")),
+                        &self.stops[2],
+                        history_commands::COPY_SHOWN_COMMIT_ID,
+                        window,
+                        cx,
+                    )),
             )
             .children(merge)
             .child(filter)
+    }
+
+    /// The files list has the keyboard (Tab, or a press in it): Up and Down move in it, not in the commits.
+    pub fn files_focused(&self, window: &Window) -> bool {
+        self.files_focus.is_focused(window)
+    }
+
+    /// Up and down in the files list: the next or previous file of the shown commit.
+    pub fn move_file_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let history = self.history.read(cx);
+        let files = history.visible_files().clone();
+        if files.is_empty() {
+            return;
+        }
+        let current =
+            history.selected_file().and_then(|selected| files.iter().position(|item| Arc::ptr_eq(item, selected)));
+        let next = match current {
+            Some(i) => (i as isize + delta).clamp(0, files.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.select_file(next, cx);
+        self.files_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// The menu key and Shift+F10 while the files list has the keyboard: the menu of the shown file.
+    pub fn open_file_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let history = self.history.read(cx);
+        let Some(index) = history
+            .selected_file()
+            .and_then(|shown| history.visible_files().iter().position(|item| Arc::ptr_eq(item, shown)))
+        else {
+            return false;
+        };
+        let Some(bounds) = crate::views::probe::UiBounds::of(cx).get(&format!("file:{index}")) else {
+            return false;
+        };
+        let at = gpui::point(bounds.left() + px(48.), bounds.center().y);
+        self.file_menu.update(cx, |menu, cx| menu.open_at(at, FILE_MENU, window, cx));
+        true
     }
 
     /// A click on a row of the commit's files: shows that file.
@@ -168,7 +213,7 @@ pub(super) fn commit_file_row(
     view_index: usize,
     count: usize,
     row: &Arc<FileItem>,
-    selected: bool,
+    (selected, framed): (bool, bool),
     tooltips: bool,
     palette: &Palette,
     cx: &mut Context<HistoryTab>,
@@ -189,7 +234,7 @@ pub(super) fn commit_file_row(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                window.focus(&this.focus, cx);
+                window.focus(&this.files_focus, cx);
                 this.select_file(view_index, cx);
                 this.file_menu.update(cx, |menu, cx| menu.open_at(event.position, FILE_MENU, window, cx));
                 window.prevent_default();
@@ -210,6 +255,8 @@ pub(super) fn commit_file_row(
                 .when(selected, |d| d.bg(palette.row_selected))
                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                 .when(selected, |d| d.child(selection_bar(&palette)))
+                // (only while the list has the keyboard: otherwise the current row is the commit's)
+                .when(selected && framed, |d| d.children(current_row_marks(true, &palette)))
                 .child(match rename {
                     Some(text) => {
                         div().flex_1().min_w(px(0.)).flex().child(middle_text(text, palette.text)).into_any_element()

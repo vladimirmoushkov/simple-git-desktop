@@ -62,10 +62,14 @@ fn encode(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// The configuration file at `file` as the functions here take it; None when it cannot be read. For what a caller keeps
+/// The configuration file at `file` as the functions here take it; None when there is no file. For what a caller keeps
 /// to compare with [`ConfigEdit::text`] later, or to put back.
-pub fn read_text(file: &Path) -> Option<String> {
-    std::fs::read(file).ok().map(|bytes| decode(&bytes))
+pub fn read_text(file: &Path) -> Result<Option<String>> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(decode(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::process::git_error(format!("fatal: cannot read config: {e}; nothing was changed"), 128)),
+    }
 }
 
 /// `[section "subsection"] rest`: the section, the subsection when there is one, and the text after the `]`.
@@ -167,37 +171,59 @@ pub fn restore_branch_sections(
     name: &str,
     ours: &[(&str, &str)],
 ) -> Option<String> {
+    restore_sections(text, before, after, ("branch", name), ours)
+}
+
+/// `restore_branch_sections` for the sections `[<section> "<name>"]`. The values of `ours` are as the file has them
+/// ([`section_value`]).
+pub fn restore_sections(
+    text: &str,
+    before: &Option<String>,
+    after: &Option<String>,
+    of: (&str, &str),
+    ours: &[(&str, &str)],
+) -> Option<String> {
     if let (Some(before), Some(after)) = (before, after)
         && text == after
     {
         return (text != before).then(|| before.clone());
     }
     let previous: Vec<Option<String>> =
-        ours.iter().map(|(key, _)| before.as_deref().and_then(|before| branch_value(before, name, key))).collect();
-    remove_branch_settings_with(text, name, ours, &previous)
+        ours.iter().map(|(key, _)| before.as_deref().and_then(|before| section_value(before, of, key))).collect();
+    remove_settings_with(text, of, ours, &previous)
 }
 
 /// The settings of ours that are still in `text` with another value (somebody else changed them): named by the caller.
+/// The value is with it only when it cannot be an address, which can hold a password (`branch.<name>.remote` takes one).
 pub fn changed_by_others(text: &str, name: &str, ours: &[(&str, &str)]) -> Vec<String> {
+    changed_in_sections(text, ("branch", name), ours)
+}
+
+/// `changed_by_others` for the sections `[<section> "<name>"]`.
+pub fn changed_in_sections(text: &str, of: (&str, &str), ours: &[(&str, &str)]) -> Vec<String> {
     let mut found = Vec::new();
     for (key, value) in ours {
-        if let Some(now) = branch_value(text, name, key)
+        if let Some(now) = section_value(text, of, key)
             && now != *value
         {
-            let now = now.replace(stands_for_a_byte, "\u{FFFD}");
-            found.push(format!("branch.{name}.{key} = {now}"));
+            let setting = format!("{}.{}.{key}", of.0, of.1);
+            let address = key.eq_ignore_ascii_case("url") || now.contains([':', '@']);
+            found.push(match address {
+                true => setting,
+                false => format!("{setting} = {}", now.replace(stands_for_a_byte, "\u{FFFD}")),
+            });
         }
     }
     found
 }
 
-/// The last value of `key` in the `[branch "<name>"]` sections of `text`.
-fn branch_value(text: &str, name: &str, key: &str) -> Option<String> {
+/// The last value of `key` in the `[<section> "<name>"]` sections of `text`, as it is written (with its quotes).
+pub fn section_value(text: &str, (section, name): (&str, &str), key: &str) -> Option<String> {
     let mut inside = false;
     let mut found = None;
     for line in text.split_inclusive('\n') {
         if is_header(line) {
-            inside = matches_branch(line, name).is_some();
+            inside = matches_section(line, section, name).is_some();
             continue;
         }
         if inside
@@ -214,14 +240,14 @@ fn branch_value(text: &str, name: &str, key: &str) -> Option<String> {
 /// has nothing else left in it: what somebody else wrote there since (a description, a value of another key, another
 /// value of the same key) stays. None when nothing matched.
 pub fn remove_branch_settings(text: &str, name: &str, ours: &[(&str, &str)]) -> Option<String> {
-    remove_branch_settings_with(text, name, ours, &[])
+    remove_settings_with(text, ("branch", name), ours, &[])
 }
 
 /// `remove_branch_settings`, where a setting of ours that replaced a value the branch had before (`previous`, one
 /// entry for each of `ours`) puts that value back in its place.
-fn remove_branch_settings_with(
+fn remove_settings_with(
     text: &str,
-    name: &str,
+    (section, name): (&str, &str),
     ours: &[(&str, &str)],
     previous: &[Option<String>],
 ) -> Option<String> {
@@ -248,7 +274,7 @@ fn remove_branch_settings_with(
     for line in text.split_inclusive('\n') {
         if is_header(line) {
             flush(&mut out, &mut header, &mut kept, &mut took);
-            if matches_branch(line, name).is_some() {
+            if matches_section(line, section, name).is_some() {
                 header = Some(line.to_string());
             } else {
                 out.push_str(line);
@@ -354,20 +380,189 @@ impl ConfigEdit {
         self.text.as_deref().unwrap_or("")
     }
 
+    /// The text with `settings` (whole names, values) set, as libgit2 writes them. Nothing is replaced yet. It is worked
+    /// out in a copy that only this user can read: libgit2 gives a file it writes the usual mode, a private one too.
+    pub fn with(&self, settings: &[(&str, &str)]) -> Result<String> {
+        let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot copy the config: {e}"), 128);
+        let folder = PrivateFolder::new().map_err(io)?;
+        let copy = folder.0.join("config");
+        // (what libgit2 says about the file names the copy)
+        let fatal = |error: git2::Error| {
+            let (at, own) = (copy.display().to_string(), self.path.display().to_string());
+            let message = error.message().replace(&at, &own).replace(&at.replace('\\', "/"), &own);
+            crate::process::git_error(format!("fatal: {message}"), 128)
+        };
+        // Git writes the key into this file whatever a file it includes says; libgit2 refuses, so it does not see them
+        let hidden = hide_includes(self.text());
+        std::fs::write(&copy, encode(&hidden)).map_err(io)?;
+        let mut config = git2::Config::open(&copy).map_err(fatal)?;
+        for (key, value) in settings {
+            config.set_str(key, value).map_err(fatal)?;
+        }
+        drop(config);
+        std::fs::read(&copy).map(|bytes| decode(&bytes).replace(HIDDEN, "[")).map_err(io)
+    }
+
+    /// Whether the file is there.
+    pub fn exists(&self) -> bool {
+        self.text.is_some()
+    }
+
+    /// Deletes the file. The lock is released either way.
+    pub fn remove(self) -> Result<()> {
+        std::fs::remove_file(&self.path)
+            .map_err(|e| crate::process::git_error(format!("fatal: cannot remove {}: {e}", self.path.display()), 128))
+    }
+
     /// Replaces the config with `text`. The lock is released either way.
     pub fn commit(mut self, text: &str) -> Result<()> {
         let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&self.lock).map_err(io)?;
+        // the new file keeps the mode of the old one (a config made private stays private), from before it has any text
+        if let Ok(meta) = std::fs::metadata(&self.path)
+            && std::fs::metadata(&self.lock).map_err(io)?.permissions() != meta.permissions()
+        {
+            std::fs::set_permissions(&self.lock, meta.permissions()).map_err(io)?;
+        }
         std::io::Write::write_all(&mut file, &encode(text)).and_then(|()| file.sync_all()).map_err(io)?;
         drop(file);
-        // the new file keeps the mode of the old one (a config made private stays private)
-        if let Ok(meta) = std::fs::metadata(&self.path) {
-            let _ = std::fs::set_permissions(&self.lock, meta.permissions());
-        }
+        super::failpoint("config:written").map_err(io)?;
         super::index_txn::rename_with_retry(&self.lock, &self.path, Duration::from_millis(300))
             .map_err(|e| super::fatal(&e))?;
         self.done = true;
         Ok(())
+    }
+}
+
+/// A configuration file that one edit, under one lock, changed: what it found and what it left. For an operation that can
+/// still fail later and then takes its settings back beside whatever other programs have written since.
+pub struct Written {
+    file: std::path::PathBuf,
+    /// None: there was no file.
+    before: Option<String>,
+    after: String,
+}
+
+impl Written {
+    /// Sets what `settings` answers (whole names, values); it is asked with the lock held.
+    pub fn write<'a>(
+        file: &Path,
+        operation: &str,
+        settings: impl FnOnce(&str) -> Result<Vec<(&'a str, &'a str)>>,
+    ) -> Result<Written> {
+        let held = ConfigEdit::begin_file(file, operation)?;
+        let before = held.exists().then(|| held.text().to_string());
+        let after = held.with(&settings(held.text())?)?;
+        held.commit(&after)?;
+        Ok(Written { file: file.to_path_buf(), before, after })
+    }
+
+    /// The remote and the branch that `branch.<name>` follows, set in `<common>/config`.
+    pub fn upstream(common: &Path, operation: &str, name: &str, remote: &str, merge: &str) -> Result<Written> {
+        let [remote_key, merge_key] = ["remote", "merge"].map(|key| format!("branch.{name}.{key}"));
+        Written::write(&common.join("config"), operation, |_| Ok(vec![(&remote_key, remote), (&merge_key, merge)]))
+    }
+
+    /// The file as it was, when it still is what this edit left. Otherwise somebody else has written it: it stays, with
+    /// `what` in it, and is named.
+    pub fn take_back_whole(&self, operation: &str, what: &str) -> Option<String> {
+        let shown = self.file.file_name().unwrap_or_default().display().to_string();
+        let held = match ConfigEdit::begin_file(&self.file, operation) {
+            Ok(held) => held,
+            Err(error) => return Some(format!("{shown} still has {what}: {error:#}")),
+        };
+        if held.text() != self.after {
+            return held.exists().then(|| {
+                format!("{shown} was changed by another program meanwhile and was left as it is, with {what}")
+            });
+        }
+        let done = match &self.before {
+            Some(before) => held.commit(before),
+            None => held.remove(),
+        };
+        done.err().map(|error| format!("{shown} could not be put back as it was: {error:#}"))
+    }
+
+    /// The file as it was, when it still is what this edit left. Otherwise only the settings `keys` of the section `of`
+    /// that this edit changed and that still have its values go, or become again what they were. What stays is named.
+    pub fn take_back_settings(&self, operation: &str, of: (&str, &str), keys: &[&str]) -> Vec<String> {
+        let mut ours = Vec::new();
+        for key in keys {
+            let value = section_value(&self.after, of, key);
+            if value != self.before.as_deref().and_then(|before| section_value(before, of, key)) {
+                ours.extend(value.map(|value| (*key, value)));
+            }
+        }
+        let ours: Vec<(&str, &str)> = ours.iter().map(|(key, value)| (*key, value.as_str())).collect();
+        let mut left = Vec::new();
+        let edited = ConfigEdit::begin_file(&self.file, operation).and_then(|held| {
+            left.extend(changed_in_sections(held.text(), of, &ours).into_iter().map(|now| {
+                format!("{now} in the repository's configuration was set by another program meanwhile and stays")
+            }));
+            match restore_sections(held.text(), &self.before, &Some(self.after.clone()), of, &ours) {
+                Some(text) => held.commit(&text),
+                None => Ok(()),
+            }
+        });
+        if let Err(error) = edited {
+            for (key, _) in &ours {
+                left.push(format!("{}.{}.{key} is still in the repository's configuration: {error:#}", of.0, of.1));
+            }
+        }
+        left
+    }
+}
+
+/// `error` with what an undo had to leave, when that is anything (a Git-worded error keeps its exit code).
+pub(crate) fn with_left(error: anyhow::Error, left: &[String]) -> anyhow::Error {
+    if left.is_empty() {
+        return error;
+    }
+    let note = format!("Left behind: {}.", left.join("; "));
+    match error.downcast_ref::<crate::GitError>() {
+        Some(git) => crate::process::git_error(format!("{}\n\n{note}", git.message), git.exit_code),
+        None => {
+            let note = format!("{error}\n\n{note}");
+            error.context(note)
+        }
+    }
+}
+
+/// What stands for the `[` of a hidden header: the start of a section name that nobody else uses.
+const HIDDEN: &str = "[simplegit-hidden-";
+
+/// `text` with every `[include]` and `[includeIf "..."]` header renamed (`HIDDEN`), so that a reader opens no other file.
+fn hide_includes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let name = line.trim_start().strip_prefix('[').unwrap_or("");
+        let name = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.')).next().unwrap_or("");
+        match name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeif") {
+            true => out.push_str(&line.replacen('[', HIDDEN, 1)),
+            false => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// A new folder for temporary files that only this user can open; it goes with its content.
+struct PrivateFolder(std::path::PathBuf);
+
+impl PrivateFolder {
+    fn new() -> std::io::Result<PrivateFolder> {
+        let path = std::env::temp_dir().join(format!("simplegit-config-{}", crate::revisions::unique_name()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path)?;
+        Ok(PrivateFolder(path))
+    }
+}
+
+impl Drop for PrivateFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -724,6 +919,57 @@ mod tests {
         assert_eq!(encode(&text), bytes);
         assert!(text.contains("\u{e9}") && text.contains('\u{240}'));
         assert_eq!(decode(b"plain \xc3\xa9"), "plain \u{e9}");
+    }
+
+    /// The lock is taken before the file is read: a setting another writer commits while ours is edited is not lost.
+    #[test]
+    fn a_setting_committed_during_an_edit_is_not_lost() {
+        let folder = std::env::temp_dir().join(format!("simplegit-confedit-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (config, lock) = (folder.join("config"), folder.join("config.lock"));
+        std::fs::write(&config, "").unwrap();
+        let writer = {
+            let (config, lock) = (config.clone(), lock.clone());
+            std::thread::spawn(move || {
+                for index in 0..200 {
+                    // Git's order: take the lock, read, write the lock, rename it over the file
+                    while std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() {
+                        std::thread::yield_now();
+                    }
+                    // (on Windows a rename over a file is not one step for a reader)
+                    let mut text = loop {
+                        if let Ok(text) = std::fs::read_to_string(&config) {
+                            break text;
+                        }
+                    };
+                    text.push_str(&format!("[extra \"{index}\"]\n\tkey = 1\n"));
+                    std::fs::write(&lock, text).unwrap();
+                    while std::fs::rename(&lock, &config).is_err() {
+                        std::thread::yield_now();
+                    }
+                }
+            })
+        };
+        while !writer.is_finished() {
+            // refused while the writer holds the lock
+            let _ = edit_config(&folder, "test", |text| Some(format!("{text}#\n")));
+        }
+        writer.join().unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(text.matches("[extra ").count(), 200);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_error_about_the_copy_names_the_file_itself() {
+        let folder = PrivateFolder::new().unwrap();
+        let path = folder.0.join("own-config");
+        let lock = folder.0.join("own-config.lock");
+        let held = ConfigEdit { path: path.clone(), lock, text: Some("[a]\n\tb = 1\n[bad\n".into()), done: false };
+        let error = format!("{:#}", held.with(&[("a.b", "2")]).unwrap_err());
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        let shown = error.replace(&folder.0.display().to_string(), "");
+        assert!(!shown.contains("simplegit-config-"), "{error}");
     }
 
     #[test]

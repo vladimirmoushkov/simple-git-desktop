@@ -19,9 +19,12 @@ use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::config_value::{self, Choose, Read, Setting, Unusable, Why};
 use crate::model::{RemoteRewrite, RepositoryLocation};
+use crate::native_write::config_text::ConfigEdit;
 use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, Strength};
+use crate::native_write::lock_held;
 use crate::network_conn::Link;
+use crate::network_current::Current;
 use crate::network_policy::{check_local_push_target, local_path};
 use crate::network_refs::{self, Plan, RemoteRef, Spec, TagMode, apply, followed_tags, plan, stale};
 use crate::object_id::Format;
@@ -34,6 +37,7 @@ use anyhow::Result;
 use git2::build::{CheckoutBuilder, CloneLocal, RepoBuilder};
 use git2::{AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// What a transfer into a staging folder needs besides the address and the folders (see [`Git::clone_to_stage`]).
@@ -348,15 +352,12 @@ impl<'a> Engine<'a> {
     /// A line that does not start with an id of this repository's length is passed over, as Git does.
     fn merge_heads(&self) -> Result<Vec<Oid>> {
         let ids = Format::of(&self.repo)?;
-        let text = std::fs::read_to_string(self.repo.path().join("FETCH_HEAD")).unwrap_or_default();
-        Ok(text
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.splitn(3, '\t');
-                let (id, flag) = (fields.next()?, fields.next()?);
-                (flag.is_empty()).then(|| ids.parse(id).ok()).flatten()
-            })
-            .collect())
+        let path = self.repo.path().join("FETCH_HEAD");
+        match std::fs::read(&path) {
+            Ok(entries) => Ok(heads_to_merge(&entries, ids)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(git_error(format!("error: cannot open '{}': {error}", path.display()), 128)),
+        }
     }
 
     /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
@@ -537,6 +538,7 @@ impl<'a> Engine<'a> {
             (flag("prune", "fetch.prune").refused()?, flag("pruneTags", "fetch.pruneTags").refused()?);
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, false, true)?;
+        network_refs::check_committer(self.git, &self.config)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.choose_proxy(&self.config, &name)?;
         let anonymous_merges = self.repo.find_remote(&name).is_err() && !merges_of.is_empty();
@@ -596,7 +598,8 @@ impl<'a> Engine<'a> {
         if anonymous_merges && specs.iter().any(|spec| heads.iter().any(|head| head.name == spec.src)) {
             specs.retain(|spec| heads.iter().any(|head| head.name == spec.src));
         }
-        let mut plan = plan(&specs, &heads, tags)
+        let current = Current::read(&self.repo);
+        let mut plan = plan(&specs, &heads, tags, &|name| current.is_symbolic(name))
             .map_err(|source| git_error(format!("fatal: couldn't find remote ref {source}"), 128))?;
         for merge in extra_merges {
             if let Some(head) = heads.iter().find(|head| &head.name == merge)
@@ -608,7 +611,7 @@ impl<'a> Engine<'a> {
         if tags == TagMode::Auto {
             let odb = self.repo.odb().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             let exists = |id: Oid| odb.exists(id);
-            let has_ref = |name: &str| self.repo.find_reference(name).is_ok();
+            let has_ref = |name: &str| current.has(name);
             let followed: Vec<_> = followed_tags(&heads, &plan, &exists, &has_ref)
                 .into_iter()
                 .filter(|update| !specs.iter().any(|spec| spec.excludes(&update.source)))
@@ -658,8 +661,8 @@ impl<'a> Engine<'a> {
                 prune_specs.push(Spec::parse("refs/tags/*:refs/tags/*").expect("a refspec"));
             }
             let locals = self.local_references();
-            let planned: Vec<&str> = plan.updates.iter().map(|update| update.local.as_str()).collect();
-            stale(&prune_specs, &heads, &locals).into_iter().filter(|name| !planned.contains(&name.as_str())).collect()
+            let planned: HashSet<&str> = plan.updates.iter().map(|update| update.local.as_str()).collect();
+            stale(&prune_specs, &heads, &locals).into_iter().filter(|name| !planned.contains(name.as_str())).collect()
         } else {
             Vec::new()
         };
@@ -829,7 +832,10 @@ impl<'a> Engine<'a> {
         let mut used = None;
         for update in &plan.updates {
             let Some(branch) = update.local.strip_prefix("refs/heads/") else { continue };
-            let used = used.get_or_insert_with(|| used_branches(&self.repo, true, UsesOf::Branch));
+            let used = match &mut used {
+                Some(used) => used,
+                None => used.insert(used_branches(&self.repo, true, UsesOf::Branch)?),
+            };
             let Some(mut uses) = used.remove(branch.as_bytes()) else { continue };
             if self.action.is_some() {
                 // Git's pull passes --update-head-ok and goes on after "fetch updated the current branch head"
@@ -911,6 +917,47 @@ impl<'a> Engine<'a> {
 
     // ---- push ---------------------------------------------------------------------------------------------------
 
+    /// A submodule for which a commit records another state, among the commits of `pushed` that no branch of the remote is
+    /// known to have (`find_unpushed_submodules`). Git then looks into the submodule; the engine stops there.
+    fn submodule_changed_by(&self, remote_name: &str, pushed: &[Oid]) -> Result<Option<String>> {
+        let failed = |error: git2::Error| git_error(format!("fatal: {}", error.message()), 128);
+        let mut walk = self.repo.revwalk().map_err(failed)?;
+        for id in pushed.iter().filter(|id| !id.is_zero()) {
+            // (a tag of a tree or a file brings no commit)
+            let object = self.repo.find_object(*id, None).map_err(failed)?;
+            if let Ok(commit) = object.peel_to_commit() {
+                walk.push(commit.id()).map_err(failed)?;
+            }
+        }
+        walk.hide_glob(&format!("refs/remotes/{remote_name}/*")).map_err(failed)?;
+        for id in walk {
+            self.cancel.check()?;
+            let commit = self.repo.find_commit(id.map_err(failed)?).map_err(failed)?;
+            let tree = commit.tree().map_err(failed)?;
+            let parents = commit
+                .parents()
+                .map(|parent| parent.tree())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(failed)?;
+            let mut options = git2::DiffOptions::new();
+            options.ignore_submodules(false);
+            let diff = self.repo.diff_tree_to_tree(parents.first(), Some(&tree), Some(&mut options)).map_err(failed)?;
+            for delta in diff.deltas().filter(|delta| delta.new_file().mode() == git2::FileMode::Commit) {
+                let file = delta.new_file();
+                let Some(bytes) = file.path_bytes() else { continue };
+                // a merge that takes the state of one of its parents changes nothing
+                let path = crate::paths::from_bytes(bytes);
+                let same = |parent: &git2::Tree<'_>| {
+                    path.as_deref().is_some_and(|path| parent.get_path(path).is_ok_and(|entry| entry.id() == file.id()))
+                };
+                if !parents.iter().skip(1).any(same) {
+                    return Ok(Some(String::from_utf8_lossy(bytes).into_owned()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Pushes `refspec` (`[+]src:dst`, one branch) to `remote_name`. `lease` is the value the remote's reference must
     /// still have. Returns when the remote has answered.
     fn push(
@@ -942,15 +989,21 @@ impl<'a> Engine<'a> {
         let url = self.relative_to_worktree(url);
         crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
         crate::network_policy::check_transfer_settings(&self.config, true, false)?;
+        let with_submodules = crate::network_policy::submodule_recurse_counts(&self.config)?;
         let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
         link.choose_proxy(&self.config, remote_name)?;
+        let mut local_target = None;
         if let Some(path) = local_path(&url) {
             let absolute = if path.is_absolute() {
                 path
             } else {
                 full_path(self.repo.workdir().unwrap_or(self.repo.path()).join(path))
             };
-            check_local_push_target(self.git, &absolute)?;
+            let target = check_local_push_target(self.git, &absolute)?;
+            if let Some(instead) = &target.instead {
+                link.connect_url = instead.clone();
+            }
+            local_target = Some(target);
         }
         let mut hooks = HookSet::locate(self.git, &self.repo, "push")?;
         hooks.ensure_runnable("push", &["pre-push"])?;
@@ -1002,6 +1055,24 @@ impl<'a> Engine<'a> {
                     if !force && !old.is_zero() && old != new && !self.is_fast_forward(old, new) {
                         *rejection.borrow_mut() = Some(push_rejected(&display, &src, &name, "non-fast-forward"));
                         return Err(git2::Error::from_str("non-fast-forward"));
+                    }
+                }
+                for update in updates.iter().filter(|update| update.src() != update.dst()) {
+                    let name = update.dst_refname().unwrap_or("");
+                    if let Some(why) = local_target.as_ref().and_then(|target| target.denies(name)) {
+                        *rejection.borrow_mut() = Some(remote_rejected(&display, &src, name, why));
+                        return Err(git2::Error::from_str("denied by the remote's worktrees"));
+                    }
+                }
+                if with_submodules {
+                    let pushed: Vec<Oid> = updates.iter().map(|update| update.dst()).collect();
+                    let error = match self.submodule_changed_by(remote_name, &pushed) {
+                        Ok(changed) => changed.map(with_a_submodule),
+                        Err(error) => Some(error),
+                    };
+                    if error.is_some() {
+                        *rejection.borrow_mut() = error;
+                        return Err(git2::Error::from_str("the submodules would have to be pushed"));
                     }
                 }
                 // Git's pre-push hook: arguments the remote's name and address; a line per reference on its input.
@@ -1147,6 +1218,25 @@ fn remote_heads(remote: &git2::Remote<'_>) -> Result<Vec<RemoteRef>> {
         .collect())
 }
 
+/// Git's words for a branch the repository on the other side does not take.
+fn remote_rejected(url: &str, src: &str, dst: &str, why: &str) -> anyhow::Error {
+    let short = |name: &str| name.strip_prefix("refs/heads/").unwrap_or(name).to_string();
+    let what = if src.is_empty() { short(dst) } else { format!("{} -> {}", short(src), short(dst)) };
+    git_error(format!("To {url}\n ! [remote rejected] {what} ({why})\nerror: failed to push some refs to '{url}'"), 1)
+}
+
+/// The refusal of a push for which Git would push the submodule at `path` first.
+fn with_a_submodule(path: String) -> anyhow::Error {
+    crate::network_error::refused(
+        "submodule.recurse",
+        format!(
+            "This repository sets submodule.recurse, so Git pushes the submodules first, and the commits to push change \
+             the submodule '{path}'. Simple Git Desktop does not do that yet. Push the submodule yourself, and then this \
+             repository with push.recurseSubmodules set to no (after submodule.recurse, as the later one counts)."
+        ),
+    )
+}
+
 fn push_rejected(url: &str, source: &str, destination: &str, why: &str) -> anyhow::Error {
     let hint = if why == "non-fast-forward" {
         "\nhint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. \
@@ -1249,17 +1339,23 @@ impl Git {
         };
         let profile = authentication_for(profiles, Some(remote));
         engine.push(remote, &format!("{reference}:{reference}"), None, None, profile)?;
-        // --set-upstream
-        let mut local = engine
-            .repo
-            .config()
-            .and_then(|config| config.open_level(git2::ConfigLevel::Local))
-            .map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
-        let mut set = |key: String, value: &str| {
-            local.set_str(&key, value).map_err(|error| git_error(format!("error: {}", error.message()), 1))
-        };
-        set(format!("branch.{branch}.remote"), remote)?;
-        set(format!("branch.{branch}.merge"), &reference)?;
+        // --set-upstream: both settings or none, and the file keeps its mode, as Git's does
+        let settings = [
+            (format!("branch.{branch}.remote"), remote.to_string()),
+            (format!("branch.{branch}.merge"), reference.clone()),
+        ];
+        let settings: Vec<(&str, &str)> = settings.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        let saved = ConfigEdit::begin(engine.repo.commondir(), "push").and_then(|edit| {
+            let text = edit.with(&settings)?;
+            edit.commit(&text)
+        });
+        saved.map_err(|error| {
+            let why = match lock_held(&error) {
+                Some(held) => format!("{} exists. If no Git program is running, remove that file", held.lock),
+                None => format!("{error:#}"),
+            };
+            git_error(format!("error: {branch} was pushed, but its upstream was not saved: {why}."), 1)
+        })?;
         Ok(())
     }
 
@@ -1293,7 +1389,7 @@ impl Git {
         let on_branch =
             head.symbolic_target().ok().flatten() == Some(format!("refs/heads/{}", rewrite.branch).as_str());
         let tip = engine.repo.refname_to_id("HEAD").ok();
-        if !on_branch || tip != Some(local) || operation(&location.git_directory).is_some() {
+        if !on_branch || tip != Some(local) || operation(&location.git_directory)?.is_some() {
             return Err(changed_head());
         }
         let upstream_changed = || git_error("The upstream changed. Review the current target before rewriting it.", 1);
@@ -1442,6 +1538,19 @@ impl Git {
             git_error(format!("The repository was cloned to {} but checkout failed.\n\n{error}", path.display()), -1)
         })
     }
+}
+
+/// The ids in FETCH_HEAD that are to be merged. What stands behind them is of any bytes (a branch, an address).
+fn heads_to_merge(entries: &[u8], ids: Format) -> Vec<Oid> {
+    let id_of = |line: &[u8]| {
+        let mut fields = line.splitn(3, |byte| *byte == b'\t');
+        let (id, flag) = (fields.next()?, fields.next()?);
+        if !flag.is_empty() {
+            return None;
+        }
+        ids.parse(std::str::from_utf8(id).ok()?).ok()
+    };
+    entries.split(|byte| *byte == b'\n').filter_map(id_of).collect()
 }
 
 /// The entries of FETCH_HEAD as (the local reference the entry updates, if any, and the line), in the order Git writes
@@ -1666,6 +1775,7 @@ impl Git {
         let connect = instead_of(&global, &address).refused()?;
         crate::network_policy::check_protocol_allowed_as(self, &global, &connect, from_user)?;
         crate::network_policy::check_transfer_settings(&global, false, true)?;
+        network_refs::check_committer(self, &global)?;
         let mut link = Link::new(self, &global, &connect, profile, cancel)?;
         link.choose_proxy(&global, "origin")?;
         let report = |progress_value: Progress| {
@@ -1767,6 +1877,16 @@ impl Git {
         Ok(names)
     }
 
+    /// See `Git::unusable_remotes`.
+    pub(crate) fn native_unusable_remotes(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        let repo = open_repository(self, location)?;
+        let names = repo.remotes().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        let odd = names.iter_bytes().filter(|name| std::str::from_utf8(name).is_err());
+        let mut shown: Vec<String> = odd.map(|name| String::from_utf8_lossy(name).into_owned()).collect();
+        shown.sort();
+        Ok(shown)
+    }
+
     /// `git remote get-url -- <remote>`.
     pub(crate) fn native_remote_url(&self, location: &RepositoryLocation, remote: &str) -> Result<String> {
         let repo = open_repository(self, location)?;
@@ -1808,6 +1928,16 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_name_that_is_not_text_hides_no_head_to_merge() {
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        let mut entries = format!("{one}\t\tbranch 'main' of x\n{two}\tnot-for-merge\tbranch '").into_bytes();
+        entries.extend(b"b\xe9' of x\n");
+        let found = heads_to_merge(&entries, Format::Sha1);
+        assert_eq!(found.iter().map(Oid::to_string).collect::<Vec<_>>(), [one]);
+        assert!(heads_to_merge(b"", Format::Sha1).is_empty());
+    }
 
     #[test]
     fn a_push_succeeds_only_when_the_remote_reports_the_reference() {

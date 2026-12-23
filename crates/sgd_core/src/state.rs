@@ -70,6 +70,14 @@ impl Drop for Held<'_> {
 /// The answer of `list_unpushed_commits` with the stamp and limit it was read for.
 type UnpushedEntry = (RepositoryStamp, usize, Arc<UnpushedCommits>);
 
+/// What a repository's own configuration says of how it is kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Formats {
+    pub ids: Format,
+    /// The references are in a reftable (or in something this version does not know), not in files.
+    pub tables: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     gates: Mutex<HashMap<String, Arc<Gate>>>,
@@ -79,8 +87,8 @@ pub(crate) struct State {
     pub(crate) authors: Mutex<HashMap<String, (i64, i64, ConfiguredAuthor)>>,
     /// The gitlinks of the last indexes read (`GitRepository.Submodules.cs`).
     pub(crate) gitlinks: crate::submodules::GitlinkCache,
-    /// The object format of the Git folders `Git::open` found (`Git::format_at`).
-    formats: Mutex<HashMap<PathBuf, Format>>,
+    /// The formats of the Git folders `Git::open` found (`Git::format_at`).
+    formats: Mutex<HashMap<PathBuf, Formats>>,
     /// Where Git's file monitor can run (`GitRepository.SpeedUp.cs`; tests replace it), and the build features of the
     /// selected Git once they were read.
     pub(crate) speed_up: crate::speed_up::SpeedUpState,
@@ -99,16 +107,16 @@ fn key_of(text: &str) -> String {
 
 impl Git {
     /// Keeps what `Git::open` read, so that the reads of an index need not ask again.
-    pub(crate) fn remember_format(&self, git_directory: &Path, format: Format) {
+    pub(crate) fn remember_formats(&self, git_directory: &Path, kept: Formats) {
         let mut formats = self.inner.state.formats.lock().unwrap();
         if formats.len() >= 256 {
             formats.clear();
         }
-        formats.insert(git_directory.to_path_buf(), format);
+        formats.insert(git_directory.to_path_buf(), kept);
     }
 
-    /// The format of a repository that was opened before; no file is read.
-    pub(crate) fn known_format(&self, git_directory: &Path) -> Option<Format> {
+    /// The formats of a repository that was opened before; no file is read.
+    pub(crate) fn known_formats(&self, git_directory: &Path) -> Option<Formats> {
         self.inner.state.formats.lock().unwrap().get(git_directory).copied()
     }
 
@@ -116,25 +124,35 @@ impl Git {
         self.inner.state.formats.lock().unwrap().remove(git_directory);
     }
 
-    /// The object format of the repository with this Git folder. None when its configuration cannot be read or names
-    /// one that is not known.
-    pub(crate) fn format_at(&self, git_directory: &Path) -> Option<Format> {
-        let known = self.inner.state.formats.lock().unwrap().get(git_directory).copied();
-        known.or_else(|| {
-            let format = Format::of_git_directory(git_directory).ok()?;
-            self.remember_format(git_directory, format);
-            Some(format)
+    fn formats_at(&self, git_directory: &Path) -> Option<Formats> {
+        self.known_formats(git_directory).or_else(|| {
+            let own = crate::object_id::own_config(git_directory);
+            let kept =
+                Formats { ids: Format::named_in(&own).ok()?, tables: crate::ref_store::tables_named_in(&own).ok()? };
+            self.remember_formats(git_directory, kept);
+            Some(kept)
         })
     }
 
-    /// As [`Git::format_at`], for a write: not known is an error.
-    pub(crate) fn format_for(&self, location: &RepositoryLocation) -> Result<Format> {
-        self.format_at(&location.git_directory).ok_or_else(|| {
+    /// The object format of the repository with this Git folder. None when its configuration cannot be read or names
+    /// one that is not known.
+    pub(crate) fn format_at(&self, git_directory: &Path) -> Option<Format> {
+        self.formats_at(git_directory).map(|kept| kept.ids)
+    }
+
+    /// Both formats, for a write: not known is an error.
+    pub(crate) fn formats_for(&self, location: &RepositoryLocation) -> Result<Formats> {
+        self.formats_at(&location.git_directory).ok_or_else(|| {
             crate::process::git_error(
                 "fatal: the repository's object format could not be read; nothing was changed",
                 128,
             )
         })
+    }
+
+    /// As [`Git::format_at`], for a write: not known is an error.
+    pub(crate) fn format_for(&self, location: &RepositoryLocation) -> Result<Format> {
+        self.formats_for(location).map(|kept| kept.ids)
     }
 
     /// Runs `action` while holding the repository's write lock (C#: `InWriteLockAsync`). One write at a time per

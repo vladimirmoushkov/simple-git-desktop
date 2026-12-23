@@ -285,7 +285,7 @@ pub(super) fn land(
         return Err(unsupported_error(operation.to_string(), refusal.to_string()));
     }
     drop((from, to));
-    land_changes(git, location, repo, &changes, &[], stages, auto_merge, operation, wording, progress, cancel)
+    land_changes(git, location, repo, &changes, stages, auto_merge, operation, wording, progress, cancel)
 }
 
 /// The index as a move that settles unmerged paths is to see it: each path of `adopt` (unmerged now) holds what the
@@ -303,15 +303,13 @@ pub(super) fn adopt_working_files(index: &mut Index, workdir: &std::path::Path, 
     }
 }
 
-/// [`land`] for the changes given. `adopt` names paths that are unmerged now: the move sees them as ordinary entries
-/// holding what the working folder has ([`adopt_working_files`]), and the changes must be made from that state.
+/// [`land`] for the changes given.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn land_changes(
     git: &Git,
     location: &RepositoryLocation,
     repo: &Repository,
     changes: &[Change],
-    adopt: &[String],
     stages: &[&MergedEntry],
     auto_merge: Option<Oid>,
     operation: &str,
@@ -320,12 +318,7 @@ pub(super) fn land_changes(
     cancel: &Cancel,
 ) -> Result<Landed> {
     let request = MoveRequest { git, location, operation, wording, changes };
-    let workdir = repo.workdir().map(std::path::Path::to_path_buf).unwrap_or_default();
-    let mut seen = repo.index().map_err(|e| super::fatal(&e))?;
-    if !adopt.is_empty() {
-        seen.read(true).map_err(|e| super::fatal(&e))?;
-        adopt_working_files(&mut seen, &workdir, adopt);
-    }
+    let seen = repo.index().map_err(|e| super::fatal(&e))?;
     // Git's merge writes `AUTO_MERGE` before it looks at the files, but leaves none behind when an untracked file is in
     // the way; a refusal for changes to tracked files leaves it (a cherry-pick leaves none). Its tree is not Git's there
     // (Git's holds the person's changed files, with nothing that the merge adds): nothing reads it, and the twin tests
@@ -343,9 +336,6 @@ pub(super) fn land_changes(
     let first = proved(worktree_guard::prove_move(&request, repo, &seen))?;
     cancel.check()?;
     let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), operation)?;
-    if !adopt.is_empty() {
-        adopt_working_files(&mut txn.index, &workdir, adopt);
-    }
     let token = if first.still_valid(&txn.index) {
         first
     } else {

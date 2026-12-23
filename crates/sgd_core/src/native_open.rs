@@ -61,16 +61,12 @@ pub(crate) enum WorktreeSetting {
     OnlyOutsideTheRepository,
 }
 
-/// Reads `core.worktree` the way Git does (the repository's own configuration files only) and compares it with `folder`,
-/// the folder the search found the repository in. Every submodule Git makes names its folder (its own configuration
-/// says `worktree = ../../../<path>`, relative to its Git directory, and the `.git` file in `folder` leads to it); an
-/// absolute path is the same.
-pub(crate) fn core_worktree_setting(
+/// The repository's own `core.worktree` entry (Some(None) has no value), or what stands for there being none.
+fn own_worktree_value(
     config: &git2::Config,
     git_directory: &Path,
     common_directory: &Path,
-    folder: &Path,
-) -> WorktreeSetting {
+) -> Result<Option<String>, WorktreeSetting> {
     // The repository's own files: `config` and, with `extensions.worktreeConfig`, `config.worktree` after it (that one
     // wins). Git reads `core.worktree` from the shared `config` in a linked worktree too when the extension is on, and
     // ignores it there when it is off (as libgit2 does, whose working folder is the one the `gitdir` file leads to).
@@ -85,7 +81,7 @@ pub(crate) fn core_worktree_setting(
     let value = if let Some(value) = own_worktree {
         value
     } else if linked && !extension {
-        return WorktreeSetting::Ignored;
+        return Err(WorktreeSetting::Ignored);
     } else {
         // (the merged configuration of a handle also holds the main working folder's `config.worktree` entries, which
         // are no setting of this checkout: only the repository's `config` and the user and system files are asked)
@@ -93,10 +89,74 @@ pub(crate) fn core_worktree_setting(
         match local.as_ref().and_then(|local| local.get_entry("core.worktree").ok()).and_then(read) {
             Some(value) => value,
             None if core_worktree_in_user_or_system_files(config) => {
-                return WorktreeSetting::OnlyOutsideTheRepository;
+                return Err(WorktreeSetting::OnlyOutsideTheRepository);
             }
-            None => return WorktreeSetting::Ignored,
+            None => return Err(WorktreeSetting::Ignored),
         }
+    };
+    Ok(value)
+}
+
+/// The folder an absolute or relative `core.worktree` names as Git reports it (`strbuf_realpath`): links are followed,
+/// every other part is spelled as written, which on a disk that ignores capitals need not be the disk's spelling. None
+/// when a link cannot be read or they go in a circle.
+#[cfg(unix)]
+fn real_path_as_written(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    let mut rest: Vec<std::ffi::OsString> = path.components().rev().map(|part| part.as_os_str().to_owned()).collect();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        match Path::new(&part).components().next()? {
+            Component::RootDir => resolved = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            _ => {
+                resolved.push(&part);
+                if resolved.symlink_metadata().ok()?.file_type().is_symlink() {
+                    links += 1;
+                    if links > 32 {
+                        return None;
+                    }
+                    let target = std::fs::read_link(&resolved).ok()?;
+                    resolved.pop();
+                    rest.extend(target.components().rev().map(|part| part.as_os_str().to_owned()));
+                }
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// The working folder of a checkout whose `core.worktree` names it: on Windows Git reports the disk's spelling, elsewhere
+/// the spelling of the setting.
+fn named_worktree(config: &git2::Config, git_directory: &Path, common_directory: &Path, workdir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    if let Ok(Some(value)) = own_worktree_value(config, git_directory, common_directory)
+        && let Some(named) = real_path_as_written(&git_directory.join(value))
+    {
+        return named;
+    }
+    #[cfg(not(unix))]
+    let _ = (config, git_directory, common_directory);
+    crate::native_write::resolved_folder(workdir)
+}
+
+/// Reads `core.worktree` the way Git does (the repository's own configuration files only) and compares it with `folder`,
+/// the folder the search found the repository in. Every submodule Git makes names its folder (its own configuration
+/// says `worktree = ../../../<path>`, relative to its Git directory, and the `.git` file in `folder` leads to it); an
+/// absolute path is the same.
+pub(crate) fn core_worktree_setting(
+    config: &git2::Config,
+    git_directory: &Path,
+    common_directory: &Path,
+    folder: &Path,
+) -> WorktreeSetting {
+    let value = match own_worktree_value(config, git_directory, common_directory) {
+        Ok(value) => value,
+        Err(setting) => return setting,
     };
     let Some(value) = value else { return WorktreeSetting::NoValue };
     let named = Path::new(&value);
@@ -208,7 +268,7 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     match crate::other_repository::unread_format(&repository) {
         Ok(None) => {
             if let Ok(format) = crate::object_id::Format::of(&repository) {
-                git.remember_format(&git_directory, format);
+                git.remember_formats(&git_directory, crate::state::Formats { ids: format, tables: false });
             }
         }
         Ok(Some(format)) => {
@@ -258,9 +318,12 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     if same_path(&directory, &git_directory) || directory.starts_with(&git_directory) {
         return Err(git_error("Open a checkout directory or a bare repository.", -1));
     }
-    // Git reports a `core.worktree` it follows as the folder itself, in the spelling the disk has (its `real_path`)
-    let worktree =
-        if named_folder { trimmed(&crate::native_write::resolved_folder(workdir)) } else { trimmed(workdir) };
+    // Git reports a `core.worktree` it follows as the folder itself (its `real_path`)
+    let worktree = if named_folder {
+        trimmed(&named_worktree(&config, &git_directory, &common_directory, workdir))
+    } else {
+        trimmed(workdir)
+    };
     Ok(RepositoryLocation { common_directory, git_directory, worktree_path: Some(worktree), is_bare: false })
 }
 
@@ -284,6 +347,22 @@ fn open_error(directory: &Path, ceilings: &[&Path], error: &git2::Error) -> anyh
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_named_folder_keeps_its_spelling_and_loses_its_links() {
+        let root = std::env::temp_dir().join(format!("simplegit-realpath-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(root.join("Real/Inner")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::os::unix::fs::symlink("Real", root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("link/Inner"), root.join("twice")).unwrap();
+        let real = super::real_path_as_written;
+        assert_eq!(real(&root.join("twice/../Inner/.")), Some(root.join("Real/Inner")));
+        assert_eq!(real(&root.join("link")), Some(root.join("Real")));
+        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        assert_eq!(real(&root.join("loop")), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     /// Git reads `extensions.*` from the repository's own `config` only: a value in the user's file is no extension.

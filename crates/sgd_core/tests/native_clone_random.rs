@@ -238,7 +238,7 @@ fn stored_only(clone: &Path, paths: &[String]) -> Vec<String> {
 
 fn try_git(directory: &Path, args: &[&str]) -> Option<String> {
     let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .arg("-C")
         .arg(directory)
         .current_dir(directory)

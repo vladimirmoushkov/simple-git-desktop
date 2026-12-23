@@ -192,6 +192,8 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
     assert_eq!(selected(&mut view), Some(0));
     view.press("down");
     assert_eq!((selected(&mut view), page(&mut view)), (Some(1), StashPage::List));
+    let row = view.bounds("list:selected-row").expect("a stash is highlighted");
+    assert_eq!(view.bounds("list:focus-ring"), Some(row), "the keyboard frame of the stash list");
     // Esc goes back to Changes: the lists and the Changes comparison are back.
     view.press("escape");
     wait_page(&mut view, StashPage::None);
@@ -228,6 +230,8 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
     // Down shows the next file's comparison; a press on a file selects it.
     view.press("down");
     assert_eq!(selected_path(&mut view).as_deref(), Some("src/app/LoginRules.md"));
+    let row = view.bounds("list:selected-row").expect("a file is highlighted");
+    assert_eq!(view.bounds("list:focus-ring"), Some(row), "the keyboard frame of the stash's files");
     assert!(view.wait_until(|_, cx| {
         list.read(cx).comparison().read(cx).request().is_some_and(|r| r.path == "src/app/LoginRules.md")
     }));
@@ -458,4 +462,65 @@ fn f6_reaches_the_stash_comparison_while_the_stash_pane_is_open(cx: &mut TestApp
     view.press("shift-f6");
     view.press("shift-f6");
     assert!(in_place(&mut view, FocusPlace::Comparison), "Shift+F6 goes back the same way");
+}
+
+/// The header's buttons of the list and of an open stash, and its Apply, Delete and More, are tab stops in the order in
+/// which they stand, before the list, each with a ring; Enter and Space press them.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_the_buttons_of_the_stash_pane(cx: &mut TestAppContext) {
+    let (_sandbox, path, mut view) = open_with_stashes(cx, "stash_tab_buttons");
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+    view.settle();
+    // With nothing to stash "+" is disabled: Tab passes over it, and the list still follows the header.
+    view.press("down shift-tab");
+    assert_eq!(view.ringed(&["stash-back", "stash-changes"]), Some("stash-back"));
+    view.press("tab");
+    assert!(view.bounds("list:focus-ring").is_some(), "back in the list");
+    view.click("stash-back");
+    wait_page(&mut view, StashPage::None);
+    std::fs::write(path.join("unsaved.txt"), "unsaved\n").expect("write a file");
+    view.click("refresh");
+    view.settle();
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+    view.settle();
+    let buttons = ["stash-back", "stash-changes"];
+    // From the list, back: "+", then Back; and forward again to the list.
+    view.press("shift-tab");
+    assert_eq!(view.ringed(&buttons), Some("stash-changes"));
+    view.press("shift-tab");
+    assert_eq!(view.ringed(&buttons), Some("stash-back"));
+    view.press("tab");
+    assert_eq!(view.ringed(&buttons), Some("stash-changes"));
+    view.press("tab");
+    assert_eq!(view.ringed(&buttons), None);
+    assert!(view.bounds("list:focus-ring").is_some(), "the list follows the header");
+
+    view.press("up up");
+    view.press("enter");
+    wait_page(&mut view, StashPage::Detail);
+    wait_files(&mut view, 2);
+    view.settle();
+    let buttons = ["stash-detail-back", "stash:apply", "stash:delete", "stash:more"];
+    for wanted in buttons.iter().rev() {
+        view.press("shift-tab");
+        assert_eq!(view.ringed(&buttons), Some(*wanted), "backwards");
+    }
+    for wanted in &buttons[1..] {
+        view.press("tab");
+        assert_eq!(view.ringed(&buttons), Some(*wanted), "forwards");
+    }
+    // Enter on More opens its menu; Escape gives the focus back to the button.
+    view.press("enter");
+    assert!(!view.probes("menu:").is_empty(), "Enter opens the menu");
+    view.press("escape");
+    assert_eq!(view.ringed(&buttons), Some("stash:more"));
+    view.press("tab");
+    assert!(view.bounds("list:focus-ring").is_some(), "the files follow More");
+    // Space on Back goes back to the list.
+    view.press("shift-tab shift-tab shift-tab shift-tab");
+    assert_eq!(view.ringed(&buttons), Some("stash-detail-back"));
+    view.press("space");
+    wait_page(&mut view, StashPage::List);
 }

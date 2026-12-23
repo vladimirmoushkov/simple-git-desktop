@@ -127,7 +127,7 @@ const HANDED_BACK: Duration = Duration::from_millis(500);
 pub struct TitleBar {
     controller: Entity<WorkspaceController>,
     title: Entity<TitleBarViewModel>,
-    /// Where the keyboard goes when a flyout closes (the window's own focus).
+    /// Where the keyboard goes when a flyout closes and its chip cannot take it (the window's own focus).
     return_focus: FocusHandle,
     chrome: Chrome,
     /// The sidebar's width as the last render read it from the splitter (the repository chip's column follows it).
@@ -352,9 +352,13 @@ impl TitleBar {
             FlyoutKind::Worktree => title.worktree_selector().clone().update(cx, |selector, cx| selector.closed(cx)),
             FlyoutKind::Branch => title.branch_selector().clone().update(cx, |selector, cx| selector.closed(cx)),
         }
-        // Focus goes back to the window unless something took it meanwhile (the dialog an action opened).
+        // Escape and a choice give the focus back to the chip that opens this flyout (C#: `SelectorFlyout` on
+        // `Closed`), unless something took it meanwhile (the dialog an action opened). A chip that cannot be used
+        // now leaves it to the window.
         if flyout.view.holds_focus(window, cx) {
-            window.focus(&self.return_focus, cx);
+            let chip = &self.chip_focus[flyout.kind as usize];
+            let target = if self.can_open(flyout.kind, cx) { chip } else { &self.return_focus }.clone();
+            window.focus(&target, cx);
         }
         cx.notify();
     }
@@ -477,6 +481,7 @@ impl Render for TitleBar {
                 focus: self.chip_focus[0].clone(),
             },
             &palette,
+            window,
             cx,
         );
         let worktree_chip = has_session.then(|| {
@@ -494,6 +499,7 @@ impl Render for TitleBar {
                     focus: self.chip_focus[1].clone(),
                 },
                 &palette,
+                window,
                 cx,
             )
         });
@@ -512,6 +518,7 @@ impl Render for TitleBar {
                     focus: self.chip_focus[2].clone(),
                 },
                 &palette,
+                window,
                 cx,
             )
         });

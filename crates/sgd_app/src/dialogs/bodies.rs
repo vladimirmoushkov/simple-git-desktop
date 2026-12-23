@@ -15,9 +15,11 @@ use sgd_workspace::signin::{
     UnknownHostDialog, WindowsAccountDialog,
 };
 use sgd_workspace::workflow::{
-    AddSubmoduleDialog, CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog, UndoCommitDialog,
+    AbortMergeDialog, AddSubmoduleDialog, CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog,
+    UndoCommitDialog,
 };
 
+use super::abort_merge_view::AbortMergeView;
 use super::cherry_pick_view::CherryPickView;
 use super::commit_editor_view::CommitEditorView;
 use super::form_view::form_body;
@@ -71,9 +73,16 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
         )*};
     }
     confirmations!(ConfirmationDialog, DeleteWorktreeDialog, SwitchWithChangesDialog);
+    if let Some(model) = dialog.downcast::<AbortMergeDialog>() {
+        let view = cx.new(|cx| AbortMergeView::new(model, cx));
+        return Some(DialogBody::plain(view));
+    }
     if let Some(model) = dialog.downcast::<MessageDialog>() {
         let reader = model.clone();
-        let view = cx.new(|cx| FnBody::new(&model, move |window, cx| message_body(&reader, window, cx), cx));
+        let view = cx.new(|cx| {
+            let copy = cx.focus_handle().tab_stop(true);
+            FnBody::new(&model, move |window, cx| message_body(&reader, &copy, window, cx), cx)
+        });
         return Some(DialogBody::plain(view));
     }
     if let Some(model) = dialog.downcast::<UndoCommitDialog>() {
@@ -110,10 +119,11 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
         return Some(DialogBody::new(view, |view: &GitHubAccountsView, _| view.first_focus()));
     }
     macro_rules! static_bodies {
-        ($($ty:ty => |$dialog:ident, $window:ident, $cx:ident| $draw:expr),* $(,)?) => {$(
+        ($($ty:ty => |$dialog:ident, $stops:ident, $window:ident, $cx:ident| $draw:expr),* $(,)?) => {$(
             if let Some(model) = dialog.downcast::<$ty>() {
                 let reader = model.clone();
                 let view = cx.new(|cx| {
+                    let $stops: signin_views::CopyStops = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
                     FnBody::new(
                         &model,
                         move |$window, $cx| {
@@ -128,11 +138,11 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
         )*};
     }
     static_bodies!(
-        UnknownHostDialog => |dialog, window, cx| signin_views::unknown_host(dialog, window, cx),
-        HostKeyChangedDialog => |dialog, window, cx| signin_views::host_key_changed(dialog, window, cx),
-        WindowsAccountDialog => |dialog, _window, cx| signin_views::windows_account(dialog, cx),
-        CertificateDialog => |dialog, window, cx| signin_views::certificate(dialog, window, cx),
-        RedirectRefusedDialog => |dialog, window, cx| signin_views::redirect_refused(dialog, window, cx),
+        UnknownHostDialog => |dialog, stops, window, cx| signin_views::unknown_host(dialog, &stops, window, cx),
+        HostKeyChangedDialog => |dialog, stops, window, cx| signin_views::host_key_changed(dialog, &stops, window, cx),
+        WindowsAccountDialog => |dialog, _stops, _window, cx| signin_views::windows_account(dialog, cx),
+        CertificateDialog => |dialog, stops, window, cx| signin_views::certificate(dialog, &stops, window, cx),
+        RedirectRefusedDialog => |dialog, stops, window, cx| signin_views::redirect_refused(dialog, &stops, window, cx),
     );
     if let Some(model) = dialog.downcast::<PassphraseDialog>() {
         let view = cx.new(|cx| PassphraseView::new(model, cx));

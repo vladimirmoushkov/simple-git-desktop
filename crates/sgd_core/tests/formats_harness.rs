@@ -220,8 +220,8 @@ fn the_engine_refuses_the_new_kinds_by_name_and_changes_nothing() {
         for folder in fixture.checkouts().into_iter().chain([source.as_path()]) {
             let git = common::native(Vec::new());
             let opened = git.open(folder);
-            if kind == Kind::FilesSha1 {
-                // the control: the same repository in the kind the engine reads opens, and its changes are Git's
+            if !kind.is_reftable() {
+                // the kinds the engine reads: the repository opens, and its changes are Git's
                 let location = opened.unwrap_or_else(|error| panic!("{}: {error:#}", folder.display()));
                 let status = git.status(&location).unwrap_or_else(|error| panic!("{}: {error:#}", folder.display()));
                 let expected = formats::status(folder).lines().filter(|line| !line.starts_with('#')).count();
@@ -234,9 +234,11 @@ fn the_engine_refuses_the_new_kinds_by_name_and_changes_nothing() {
             // libgit2 1.9 names the extension or its value, the engine on libgit2 2.0 the format
             let words =
                 refusal.requirement.to_lowercase().replace("sha-256", "sha256").replace("refstorage", "reftable");
-            let named =
-                (kind.is_sha256() && words.contains("sha256")) || (kind.is_reftable() && words.contains("reftable"));
-            assert!(named, "{kind:?}: {}", refusal.requirement);
+            assert!(
+                words.contains("reftable") || (kind.is_sha256() && words.contains("sha256")),
+                "{kind:?}: {}",
+                refusal.requirement
+            );
             assert!(git.cli_attempts().is_empty(), "{kind:?}: {:?}", git.cli_attempts());
         }
         assert!(formats::snapshot(&fixture.sandbox.root) == before, "{kind:?}: something in the repository changed");

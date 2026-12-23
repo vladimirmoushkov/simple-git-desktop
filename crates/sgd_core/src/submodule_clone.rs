@@ -7,6 +7,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::RepositoryLocation;
+use crate::native_write::config_text::Written;
 use crate::network_native::CloneOptions;
 use crate::process::{full_path, git_error, unsupported_error};
 use crate::progress::Progress;
@@ -383,6 +384,7 @@ impl Git {
                 stage_dir = None;
             }
             created.create_dirs(&folder).map_err(|error| io("could not create the submodule folder", error))?;
+            let worktree_setting = relative_path(&folder, &gitdir);
             let pointer = folder.join(".git");
             let text = format!("gitdir: {}\n", relative_path(&gitdir, &folder));
             let mut file = std::fs::OpenOptions::new()
@@ -394,11 +396,10 @@ impl Git {
             std::io::Write::write_all(&mut file, text.as_bytes())
                 .map_err(|error| io("could not write the .git file", error))?;
             drop(file);
-            let mut config = git2::Config::open(&gitdir.join("config"))
-                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
-            config
-                .set_str("core.worktree", &relative_path(&folder, &gitdir))
-                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            // (a folder that was there before can have a configuration only its owner reads; it keeps its mode)
+            Written::write(&gitdir.join("config"), "update submodules", |_| {
+                Ok(vec![("core.worktree", worktree_setting.as_str())])
+            })?;
             cancel.check()?;
             let repo = crate::other_repository::open(&folder).map_err(|error| {
                 error.into_error("update submodules", &format!("the repository of '{}'", folder.display()))

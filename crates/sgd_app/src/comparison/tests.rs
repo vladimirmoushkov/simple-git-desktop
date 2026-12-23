@@ -530,3 +530,66 @@ fn a_long_path_trims_while_the_counts_and_the_tag_keep_8_px_from_the_layout_segm
     tree.expect(Role::Label, "+12");
     tree.expect(Role::Label, "Added");
 }
+
+/// Every button of the toolbar is a tab stop with a ring, in the order in which they stand, and Enter or Space does
+/// what a click does.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_every_button_of_the_toolbar(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_cmp_tab");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    view.click("commit:2");
+    assert!(view.wait_until(|workspace, cx| workspace.commit_file_paths(cx) == ["src/service.txt"]));
+    view.settle();
+    let buttons = [
+        "layout:unified",
+        "layout:split",
+        "layout:stacked",
+        "toolbar:whitespace",
+        "toolbar:fullcontext",
+        "toolbar:previous",
+        "toolbar:next",
+        "toolbar:find",
+        "toolbar:more",
+    ];
+    let tab_to = |view: &mut crate::views::test_support::ViewHarness, wanted: &str| {
+        for _ in 0..30 {
+            view.press("tab");
+            if view.ringed(&buttons) == Some(wanted) {
+                return;
+            }
+        }
+        panic!("Tab did not reach {wanted}");
+    };
+    tab_to(&mut view, "layout:unified");
+    // The segments touch, so their ring stays inside: the selected neighbour does not cover half of it.
+    for name in ["layout:unified", "layout:split", "layout:stacked"] {
+        tab_to(&mut view, name);
+        let (ring, segment) = (view.bounds("button:focus-ring").unwrap(), view.bounds(name).unwrap());
+        assert!(ring.left() >= segment.left() && ring.right() <= segment.right(), "{name}: {ring:?} {segment:?}");
+    }
+    tab_to(&mut view, "layout:unified");
+    // At the first change there is nothing before it: "Previous change" is passed over.
+    for wanted in buttons[1..].iter().filter(|name| **name != "toolbar:previous") {
+        view.press("tab");
+        assert_eq!(view.ringed(&buttons), Some(*wanted));
+    }
+    tab_to(&mut view, "layout:unified");
+    view.press("enter");
+    view.settle();
+    assert_eq!(settings_layout(&mut view).as_deref(), Some("Unified"));
+    tab_to(&mut view, "toolbar:whitespace");
+    view.press("space");
+    view.settle();
+    let comparison = view.read(|workspace, cx| workspace.history_comparison().unwrap().read(cx).workflow().clone());
+    assert!(comparison.read_with(&view.cx, |workflow, _| workflow.ignore_whitespace()), "Space turns it on, once");
+    tab_to(&mut view, "toolbar:next");
+    view.press("enter");
+    view.settle();
+    tab_to(&mut view, "toolbar:previous");
+    view.press("enter");
+    view.settle();
+    tab_to(&mut view, "toolbar:more");
+    view.press("enter");
+    assert!(!view.probes("menu:").is_empty(), "Enter opens the menu");
+}

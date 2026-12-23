@@ -319,9 +319,16 @@ holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` gua
   skipped, as C#'s `MovePaneFocus` skips a disabled one. "Focus is in a pane"
   means its scope handle contains the focused element (`title_scope`, `focus`, `comparison_scope`).
 - **Focus that returns:** when the focused element leaves the tree, `on_focus_lost` moves focus to the closest
-  ancestor that can take it, else to the sidebar's handle (the welcome view's first action while it shows). Flyouts
-  return focus to the sidebar handle when they close (`TitleBar::new` takes it); dialogs return focus themselves
-  (`DialogHost`). Start-up focus on the welcome view's first action is placed only until the user types or clicks.
+  ancestor that can take it, else to the sidebar's handle (the welcome view's first action while it shows). A title
+  popup closed by Escape or a choice returns focus to the chip that opened it (`TitleBar::close_flyout`; to the
+  sidebar's handle while the chip cannot be used); dialogs return focus themselves (`DialogHost`). Start-up focus on the welcome view's first action is placed only until the user types or clicks.
+- **The lists in the Tab order:** the sidebar's handle is painted before everything in the column. The Changes lists
+  keep that place. History's commits and the lists of the stash and Submodules panes stand under other controls, so
+  `Workspace::step_tab_stop` passes over the handle there and enters it after the pane's `list_anchor` (the search
+  box, or the header's last button). History's changed files have a handle of their own (`files_focus`), after their
+  filter: Up and Down move in the files while it has the focus, and F6 counts it as the sidebar.
+- **Buttons drawn as a `div`** become tab stops with `controls::button::focus_stop` (a handle the view keeps, Enter
+  and Space, the ring outside); `Button` takes its handle with `Button::focus`.
 - **The view tabs** are one tab stop (a named tab list); Left and Right switch the tab through the commands.
 - **The sidebar's splitter** (`views::splitter`): `SidebarWidth` is the model (382, 258 to 540), a global the title bar
   and status row read (`sidebar_width`, `sidebar_column_width`); the handle drags (GPUI drag) and takes Left, Right,

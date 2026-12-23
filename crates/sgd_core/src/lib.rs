@@ -49,6 +49,7 @@ mod network;
 mod network_auth;
 mod network_clone_files;
 mod network_conn;
+mod network_current;
 mod network_error;
 mod network_native;
 mod network_packed;
@@ -61,8 +62,8 @@ mod object_id;
 pub mod operations;
 mod other_repository;
 mod parse;
-mod paths;
 mod patchformat;
+mod paths;
 mod process;
 mod process_tree;
 mod progress;
@@ -113,14 +114,15 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
+pub use parse::MERGE_IN_PROGRESS;
 
 /// How many whole-history reads were answered through a commit-graph file in this process (for tests).
 #[doc(hidden)]
 pub fn commit_graph_uses_for_tests() -> usize {
     commit_graph::USES.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub use native_incremental::WatchJournal;
 pub use native_ignore::IgnoreAnswer;
+pub use native_incremental::WatchJournal;
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
     SystemCredentialStore, normalize_origin, origin_of,
@@ -149,7 +151,7 @@ pub use transport::{
     AuthenticationProfiles, GitAuthentication, GitAuthenticationKind, address_has_no_host, url_scheme_and_host,
 };
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
-pub use write_guard::{READ_ONLY, WriteKind};
+pub use write_guard::{READ_ONLY, READ_ONLY_REFTABLE, WriteKind};
 
 use anyhow::Result;
 use process::*;

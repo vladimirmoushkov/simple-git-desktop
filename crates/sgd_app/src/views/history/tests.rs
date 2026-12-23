@@ -616,3 +616,90 @@ fn the_branch_list_is_wide_enough_for_its_names(cx: &mut TestAppContext) {
     assert!(list.size.width > chip.size.width + gpui::px(40.), "the list {list:?} keeps to the chip {chip:?}");
     assert!(list.size.width <= gpui::px(420.5), "{list:?}");
 }
+
+#[sgd_selfcheck_macros::view_test]
+fn the_current_commit_has_a_frame_for_the_keyboard_only(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_frame");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    view.click("commit:0");
+    assert!(view.bounds("list:selected-row").is_some());
+    assert_eq!(view.bounds("list:focus-ring"), None, "no frame after a click");
+    view.press("down");
+    let row = view.bounds("list:selected-row").expect("a commit is shown");
+    assert_eq!(view.bounds("list:focus-ring"), Some(row));
+    assert!(view.bounds("commit:1").is_some_and(|outer| outer.contains(&row.center())), "{row:?}");
+}
+
+/// Tab reaches the search box, the commits and the changed files in the order in which they stand; Up and Down move in
+/// whichever list has the keyboard, which shows the frame.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_the_search_box_the_commits_and_the_changed_files(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_tab_order");
+    let dir = fixture(&sandbox);
+    // A commit with two files, to move between them.
+    sandbox.write(&dir, "a.txt", "a\n");
+    sandbox.write(&dir, "b.txt", "b\n");
+    sandbox.commit(&dir, "Two files");
+    let mut view = ViewHarness::open(cx, &dir);
+    view.click("tab:history");
+    assert!(view.wait_until(|workspace, cx| workspace.commit_file_paths(cx) == ["a.txt", "b.txt"]));
+    view.settle();
+    view.click("commit:0");
+    view.press("down up");
+    let commit = selected_subjects(&mut view);
+    let in_search = |view: &mut ViewHarness| {
+        let tab = view.read(|workspace, _| workspace.history_tab().clone());
+        view.cx.update(|window, cx| tab.read(cx).search_focused(window, cx))
+    };
+    let in_files = |view: &mut ViewHarness| {
+        let tab = view.read(|workspace, _| workspace.history_tab().clone());
+        view.cx.update(|window, cx| tab.read(cx).files_focused(window))
+    };
+    // Back from the commits is the search box, and forward from it the commits again.
+    view.press("shift-tab");
+    assert!(in_search(&mut view), "Shift+Tab from the commits: {:?}", focused_name(&mut view));
+    view.press("tab");
+    assert!(focus_in_lists(&mut view), "Tab from the search box: {:?}", focused_name(&mut view));
+    assert!(view.bounds("list:focus-ring").is_some());
+    // Forward from the commits: the pager and the header's button, the filter, then the files.
+    let mut passed = Vec::new();
+    while !in_files(&mut view) && passed.len() < 6 {
+        view.press("tab");
+        passed.push(focused_name(&mut view).map(|(_, name)| name).unwrap_or_default());
+    }
+    assert!(in_files(&mut view), "Tab from the commits passed {passed:?}");
+    assert_eq!(passed.iter().rev().nth(1).map(String::as_str), Some("Filter changed files"), "{passed:?}");
+    let first = view.bounds("list:focus-ring").expect("the file has the frame");
+    assert!(view.bounds("file:0").is_some_and(|row| row.contains(&first.center())), "{first:?}");
+    view.press("down");
+    view.settle();
+    assert_eq!(selected_subjects(&mut view), commit, "Down moved in the files, not in the commits");
+    let second = view.bounds("list:focus-ring").expect("the next file has the frame");
+    assert!(view.bounds("file:1").is_some_and(|row| row.contains(&second.center())), "{second:?}");
+    view.press("up");
+    view.settle();
+    assert_eq!(view.bounds("list:focus-ring"), Some(first));
+    // And back the same way.
+    for _ in &passed {
+        view.press("shift-tab");
+    }
+    assert!(focus_in_lists(&mut view), "Shift+Tab from the files: {:?}", focused_name(&mut view));
+    assert!(view.bounds("list:focus-ring").is_some());
+}
+
+/// "Copy commit ID" is a tab stop: Enter copies.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_copy_commit_id(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_copy_tab");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    let reached = (0..30).any(|_| {
+        view.press("tab");
+        view.ringed(&["copy-id"]).is_some()
+    });
+    assert!(reached, "Tab did not reach Copy commit ID");
+    view.press("enter");
+    let copied = view.cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+    assert_eq!(copied.len(), 40, "{copied:?}");
+}

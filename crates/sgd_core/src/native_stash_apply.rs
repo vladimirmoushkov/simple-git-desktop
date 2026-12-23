@@ -193,14 +193,30 @@ pub(crate) fn apply(
     cancel: &Cancel,
 ) -> Result<StashApplyResult> {
     cancel.check()?;
-    let repo = native_write::open_for_write(git, location, OP)?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
+    // (what the engine cannot do is said before what is wrong with the entry)
+    guards::refuse_sparse_checkout(&native_write::open_for_write(git, location, OP)?, OP)?;
     // the entry is still what the caller saw
     let listed = git.stashes(location)?;
     if !listed.get(stash.index).is_some_and(|entry| entry.id.eq_ignore_ascii_case(&stash.id)) {
         return Err(git_error(crate::stash::STASH_LIST_CHANGED, 1));
     }
-    let work_id = Oid::from_str(&stash.id).map_err(|e| native_write::fatal(&e))?;
+    apply_commit(git, location, &stash.id, true, drop.then_some(stash), cancel)
+}
+
+/// [`apply`] of the stash commit `id`, in the list or not (a merge's autostash is not). `with_index`: bring back what was
+/// staged as staged. `drop`: the entry of the list that goes once everything is in place.
+pub(crate) fn apply_commit(
+    git: &Git,
+    location: &RepositoryLocation,
+    id: &str,
+    with_index: bool,
+    drop: Option<&StashEntry>,
+    cancel: &Cancel,
+) -> Result<StashApplyResult> {
+    cancel.check()?;
+    let repo = native_write::open_for_write(git, location, OP)?;
+    guards::refuse_sparse_checkout(&repo, OP)?;
+    let work_id = Oid::from_str(id).map_err(|e| native_write::fatal(&e))?;
     let work = repo.find_commit(work_id).map_err(|e| native_write::fatal(&e))?;
     let parents: Vec<Oid> = work.parent_ids().collect();
     if parents.len() < 2 || parents.len() > 3 {
@@ -215,7 +231,7 @@ pub(crate) fn apply(
         Some(id) => Some(repo.find_commit(*id).map_err(|e| native_write::fatal(&e))?.tree_id()),
         None => None,
     };
-    let staged = b_tree != i_tree;
+    let staged = with_index && b_tree != i_tree;
 
     let workdir = native_write::resolved_folder(location.worktree_path.as_deref().expect("checked by open_for_write"));
     let mut txn = IndexTxn::begin(&workdir, OP)?;
@@ -491,7 +507,7 @@ pub(crate) fn apply(
     }
     worktree_writer::forget_record(location.git_directory.as_path());
     // everything is in place: a failure to take the entry out of the list is not "nothing was changed"
-    let dropped = if drop {
+    let dropped = if let Some(stash) = drop {
         match git
             .open(&workdir)
             .and_then(|current| crate::ref_store::stash_log::drop_entry(git, &current, stash.index, &stash.id))

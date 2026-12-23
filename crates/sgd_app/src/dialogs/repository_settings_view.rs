@@ -166,7 +166,7 @@ impl Render for RepositorySettingsView {
             dialog.has_status(),
             dialog.can_cancel_work(),
         );
-        let remote_error = dialog.remote_error(cx);
+        let (remote_error, remotes_note) = (dialog.remote_error(cx), dialog.remotes_note());
         let (show_account, show_github) = (dialog.show_account(cx), dialog.show_github_accounts(cx));
         let (account, account_choices, loading_accounts) =
             (dialog.account().to_string(), dialog.account_choices().to_vec(), dialog.is_loading_accounts());
@@ -281,7 +281,8 @@ impl Render for RepositorySettingsView {
                     .flex_1()
                     .min_w(px(0.))
                     .child(target_label("_Remote", self.remote.read(cx).focus_handle(cx), !is_working))
-                    .child(self.remote.clone()),
+                    .child(self.remote.clone())
+                    .children(remotes_note.map(|note| hint_line(note, false, false, &palette))),
             )
             .children(is_new_remote.then(|| {
                 div()

@@ -649,8 +649,15 @@ fn a_redirect_between_http_and_https_does_not_pass_the_proxy_by() {
     git.trust_certificate("127.0.0.1", secure.port, &std::fs::read(&der).unwrap());
     let location = git.open(&work).unwrap();
     let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
-    assert!(sgd_core::redirect_refused(&error).is_some(), "{error:#}");
-    assert!(proxy.log_lines().iter().any(|line| line.starts_with("CONNECT ")), "{:?}", proxy.log_lines());
+    if cfg!(windows) {
+        // Windows passes a proxy by for a server on this computer, so the engine refuses before it sends anything
+        let refusal = network_refused(&error).unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(refusal.setting, "all_proxy", "{refusal}");
+        assert_eq!((requests(&secure), requests(&proxy)), (0, 0));
+    } else {
+        assert!(sgd_core::redirect_refused(&error).is_some(), "{error:#}");
+        assert!(proxy.log_lines().iter().any(|line| line.starts_with("CONNECT ")), "{:?}", proxy.log_lines());
+    }
     assert_eq!(requests(&plain), 0, "{:?}", plain.log_lines());
     assert!(!proxy.log_lines().iter().any(|line| line.starts_with("GET ")), "{:?}", proxy.log_lines());
 

@@ -38,6 +38,8 @@ def log(line, suffix=""):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # as web servers do: an answer's body does not wait until the client has confirmed its head (40 ms)
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):  # silence the default access log
         pass

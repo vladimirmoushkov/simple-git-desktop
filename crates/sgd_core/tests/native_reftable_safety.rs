@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// A reftable repository made by Git with `count` commits on `main`; the ids, the oldest first.
@@ -151,23 +151,72 @@ fn write_batches(repo: &Path, ids: &[Oid]) -> usize {
     TURNS
 }
 
-/// Git's part.
-fn write_with_git(repo: &Path, ids: &[Oid]) -> usize {
+/// Windows only: Git gives up with an I/O error when somebody has the list of tables open at the wrong moment without
+/// letting others replace it. Nothing is written then, and a person tries again. They are counted.
+fn in_the_way(said: &str, count: &AtomicUsize) -> bool {
+    let found = cfg!(windows) && said.contains("I/O error");
+    count.fetch_add(usize::from(found), Ordering::Relaxed);
+    found
+}
+
+/// Git's part, on the branches `<side>-0` to `<side>-3` and the shared one.
+fn write_with_git(repo: &Path, ids: &[Oid], side: &str, io_errors: &AtomicUsize) -> usize {
     let (mut moved, zero) = (0, Oid::ZERO_SHA1.to_string());
     for turn in 0..TURNS {
-        let name = format!("refs/heads/git-{}", turn % 4);
+        let name = format!("refs/heads/{side}-{}", turn % 4);
         let old = turn.checked_sub(4).map_or(zero.clone(), |turn| ids[turn].to_string());
-        let (new, message) = (ids[turn].to_string(), format!("git {turn}"));
+        let (new, message) = (ids[turn].to_string(), format!("{side} {turn}"));
+        let mut tries = 0;
         while let Err(said) = try_git(repo, &["update-ref", "--create-reflog", "-m", &message, &name, &new, &old]) {
-            assert!(said.contains("lock"), "{said}");
+            assert!(in_the_way(&said, io_errors) || said.contains("lock"), "{said}");
+            tries += 1;
+            assert!(tries < 1000, "{said}");
         }
         let shared = value(repo, "refs/heads/shared").unwrap();
         let next = ids[(ids.iter().position(|id| *id == shared).unwrap() + 1) % ids.len()].to_string();
-        moved += usize::from(
-            try_git(repo, &["update-ref", "-m", &message, "refs/heads/shared", &next, &shared.to_string()]).is_ok(),
-        );
+        match try_git(repo, &["update-ref", "-m", &message, "refs/heads/shared", &next, &shared.to_string()]) {
+            Ok(()) => moved += 1,
+            Err(said) => drop(in_the_way(&said, io_errors)),
+        }
     }
     moved
+}
+
+/// Git merges tables until the others are done.
+fn pack_with_git(repo: &Path, done: &AtomicBool, io_errors: &AtomicUsize) {
+    while !done.load(Ordering::Relaxed) {
+        if let Err(said) = try_git(repo, &["pack-refs"]) {
+            // somebody else was writing, or merged the same tables first; Git says nothing when only its tidying
+            // up found the lock taken (exit 251). Two Gits alone end in these three ways, too.
+            let expected = said.is_empty() || said.contains("is locked") || said.contains("concurrently modified");
+            assert!(expected || in_the_way(&said, io_errors), "{said}");
+        }
+    }
+}
+
+/// The same work with Git alone (two writers, one that packs, one that reads): how often Git is in its own way.
+fn git_beside_git(sandbox: &Sandbox) -> usize {
+    let (repo, ids) = repository(sandbox, "git-alone", 100);
+    run(&repo, &["update-ref", "--create-reflog", "-m", "made", "refs/heads/shared", &ids[0].to_string()]);
+    let (done, io_errors) = (AtomicBool::new(false), AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| pack_with_git(&repo, &done, &io_errors));
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let _ = try_git(&repo, &["for-each-ref"]);
+            }
+        });
+        let writers = ["one", "two"].map(|side| {
+            let (repo, ids, io_errors) = (&repo, &ids, &io_errors);
+            scope.spawn(move || write_with_git(repo, ids, side, io_errors))
+        });
+        let ended = writers.map(|writer| writer.join());
+        done.store(true, Ordering::Relaxed);
+        for count in ended {
+            count.expect("a writer failed");
+        }
+    });
+    io_errors.into_inner()
 }
 
 /// Git and we write one store, Git packs it all the while, and a reader looks on.
@@ -178,19 +227,9 @@ fn git_and_batches_write_one_store_at_the_same_time() {
     let fixed: String = (0..200).map(|i| format!("create refs/tags/t{i:03} {}\n", ids[i % 100])).collect();
     run_input(&repo, &fixed, &["update-ref", "--stdin"]);
     run(&repo, &["update-ref", "--create-reflog", "-m", "made", "refs/heads/shared", &ids[0].to_string()]);
-    let done = AtomicBool::new(false);
+    let (done, io_errors) = (AtomicBool::new(false), AtomicUsize::new(0));
     let moved = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
-                if let Err(said) = try_git(&repo, &["pack-refs"]) {
-                    // somebody else was writing, or merged the same tables first; Git says nothing when only its tidying
-                    // up found the lock taken (exit 251). Two Gits alone end in these three ways, too.
-                    let expected =
-                        said.is_empty() || said.contains("is locked") || said.contains("concurrently modified");
-                    assert!(expected, "{said}");
-                }
-            }
-        });
+        scope.spawn(|| pack_with_git(&repo, &done, &io_errors));
         scope.spawn(|| {
             let handle = Repository::open(&repo).unwrap();
             while !done.load(Ordering::Relaxed) {
@@ -200,7 +239,10 @@ fn git_and_batches_write_one_store_at_the_same_time() {
                 assert_eq!(handle.head().unwrap().target(), ids.last().copied());
             }
         });
-        let writers = [scope.spawn(|| write_batches(&repo, &ids)), scope.spawn(|| write_with_git(&repo, &ids))];
+        let writers = [
+            scope.spawn(|| write_batches(&repo, &ids)),
+            scope.spawn(|| write_with_git(&repo, &ids, "git", &io_errors)),
+        ];
         let moved = writers.map(|writer| writer.join());
         done.store(true, Ordering::Relaxed);
         moved.map(|count| count.expect("a writer failed"))
@@ -218,6 +260,49 @@ fn git_and_batches_write_one_store_at_the_same_time() {
     assert!(moved[1] > 0, "Git never came between");
     git_is_content(&repo);
     assert_eq!(stored(&repo), listed(&repo), "files that no list names were left behind");
+    // whose fault is it that Git failed? Ours, unless Git does the same to itself
+    let beside_us = io_errors.into_inner();
+    if beside_us > 0 {
+        let alone = git_beside_git(&sandbox);
+        println!("Git gave up with an I/O error {beside_us} times beside us, {alone} times beside Git alone");
+        assert!(alone > 0, "Git gave up with an I/O error {beside_us} times beside us, and never beside Git alone");
+    }
+}
+
+/// What makes the person's Git fail on Windows, one after the other instead of by chance: whoever has `tables.list` open
+/// must let others replace it. Git's own reads do, and so must libgit2's (third_party/libgit2-sys/README.md, patch 22).
+#[cfg(windows)]
+#[test]
+fn a_file_that_is_being_read_can_be_replaced() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ_WRITE: u32 = 1 | 2; // FILE_SHARE_READ | FILE_SHARE_WRITE
+    const DELETE_TOO: u32 = READ_WRITE | 4; // FILE_SHARE_DELETE
+    const DELETE: u32 = 0x0001_0000; // the right a rename over the file asks for
+    let sandbox = Sandbox::new("safety_sharing");
+    let (repo, ids) = repository(&sandbox, "repo", 5);
+    let list = store_of(&repo).join("tables.list");
+    let hold = |share: u32| std::fs::File::options().read(true).share_mode(share).open(&list).unwrap();
+    let write = |name: &str| try_git(&repo, &["update-ref", name, &ids[0].to_string()]);
+
+    let held = hold(READ_WRITE);
+    let said = write("refs/heads/refused").expect_err("the list cannot be replaced");
+    assert!(said.contains("I/O error"), "{said}");
+    drop(held);
+    let held = hold(DELETE_TOO);
+    write("refs/heads/written").unwrap();
+    drop(held);
+
+    // libgit2 closes the list after each read, too soon to look at it. A pack it keeps open, by the same function.
+    run(&repo, &["repack", "--quiet", "-a", "-d"]);
+    let packs = std::fs::read_dir(repo.join(".git").join("objects").join("pack")).unwrap();
+    let pack = packs.map(|entry| entry.unwrap().path()).find(|path| path.extension().is_some_and(|e| e == "pack"));
+    let pack = pack.expect("a pack");
+    let handle = Repository::open(&repo).unwrap();
+    handle.find_commit(ids[0]).unwrap();
+    let open = |access: u32, share: u32| std::fs::File::options().access_mode(access).share_mode(share).open(&pack);
+    assert!(open(DELETE, 0).is_err(), "libgit2 has the pack open, or this test shows nothing");
+    open(DELETE, DELETE_TOO).expect("libgit2 lets others delete or replace the file");
+    drop(handle);
 }
 
 // ------------------------------------------------------------------------------------------------ killed writers

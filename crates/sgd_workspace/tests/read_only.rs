@@ -82,7 +82,7 @@ const WRITES: &[&str] = &[
     submodule::REMOVE,
 ];
 
-/// The writes that are offered with SHA-256 names too: staging, unstaging and committing.
+/// The writes that are offered with SHA-256 names too: staging and unstaging files and lines, and committing.
 const PROVEN: &[&str] = &[
     changes::STAGE_ALL,
     changes::UNSTAGE_ALL,
@@ -90,6 +90,12 @@ const PROVEN: &[&str] = &[
     changes::UNSTAGE_SELECTED,
     changes::STAGE_FILE,
     changes::UNSTAGE_FILE,
+    changes::STAGE_LINE,
+    changes::UNSTAGE_LINE,
+    changes::STAGE_LINES,
+    changes::UNSTAGE_LINES,
+    changes::STAGE_HUNK,
+    changes::UNSTAGE_HUNK,
     changes::COMMIT,
     pick::MARK_RESOLVED,
     submodule::STAGE_POINTER,
@@ -616,7 +622,7 @@ impl App {
     }
 }
 
-/// Stage all, unstage all, stage again and commit, by the commands: the same in both formats.
+/// Stage a part of a file and take it back, stage all, unstage all, stage again and commit, by the commands: the same in both formats.
 #[gpui::test]
 fn files_are_staged_and_committed_in_a_sha256_repository(cx: &mut TestAppContext) {
     let mut sides = Vec::new();
@@ -625,14 +631,27 @@ fn files_are_staged_and_committed_in_a_sha256_repository(cx: &mut TestAppContext
         let path = repository(&sandbox, format);
         let app = App::opened(cx, &path);
         let mut seen = Vec::new();
+        let staged = || run(&path, &["diff", "--cached", "--no-color", "--", "loose.txt"]);
+        assert_eq!(staged(), "", "{format}");
+        app.select_change(cx, "loose.txt", false);
+        assert!(app.execute(cx, changes::STAGE_HUNK), "{format}: no part was staged");
+        app.settle(cx);
+        // (the first line has the ids)
+        let part: Vec<String> = staged().lines().filter(|line| !line.starts_with("index ")).map(String::from).collect();
+        assert!(part.len() > 4, "{format}: {part:?}");
+        seen.push((part, Vec::new()));
+        app.select_change(cx, "loose.txt", true);
+        assert!(app.execute(cx, changes::UNSTAGE_HUNK), "{format}: no part was unstaged");
+        app.settle(cx);
+        assert_eq!(staged(), "", "{format}");
         for id in [changes::STAGE_ALL, changes::UNSTAGE_ALL, changes::STAGE_ALL] {
             assert!(app.execute(cx, id), "{format}: {id} did not run");
             app.settle(cx);
             seen.push((app.harness.staged_paths(cx), app.harness.unstaged_paths(cx)));
             seen.push((status(&path).into_iter().map(|(code, path)| format!("{code} {path}")).collect(), Vec::new()));
         }
-        assert_eq!(seen[0].0.len(), 4, "{format}: {seen:?}");
-        assert!(seen[0].1.is_empty() && seen[2].0.is_empty(), "{format}: {seen:?}");
+        assert_eq!(seen[1].0.len(), 4, "{format}: {seen:?}");
+        assert!(seen[1].1.is_empty() && seen[3].0.is_empty(), "{format}: {seen:?}");
         app.harness.type_message(cx, "From the app");
         assert!(app.execute(cx, changes::COMMIT), "{format}: no commit");
         app.settle(cx);

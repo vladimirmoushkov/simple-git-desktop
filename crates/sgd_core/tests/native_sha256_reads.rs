@@ -852,7 +852,9 @@ fn the_lists_of_submodules_are_gits() {
             // (Git names a superproject for any repository its index has a gitlink of)
             let theirs = run(folder, &["rev-parse", "--show-superproject-working-tree"]).trim().to_string();
             let ours = twins.ours.find_superproject(folder).map(|link| (link.worktree, link.path));
-            let theirs = (!theirs.is_empty()).then(|| (PathBuf::from(theirs), "library".to_string()));
+            // the same folder: on Windows Git writes it with `/`, and the app shows it with `\\`
+            let theirs = PathBuf::from(theirs).components().collect::<PathBuf>();
+            let theirs = (!theirs.as_os_str().is_empty()).then(|| (theirs, "library".to_string()));
             twins.equal(
                 format!("the superproject of {}", folder.display()),
                 format!("{ours:?}"),

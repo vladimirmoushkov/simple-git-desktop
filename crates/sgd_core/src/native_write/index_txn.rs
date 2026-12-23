@@ -138,6 +138,47 @@ impl Fold {
     }
 }
 
+/// The entries that adding a file pushes out of an index without a word, because a file and a folder cannot have one name: a
+/// file at the name of a folder of the new path, and everything below the new path itself.
+#[derive(Default)]
+pub(crate) struct PushedOut {
+    /// Folders looked at already: they are no files.
+    folders: std::collections::HashSet<String>,
+}
+
+impl PushedOut {
+    /// Those for `path`, as they are in `index` now.
+    pub(crate) fn by(&mut self, index: &Index, path: &str) -> Vec<IndexEntry> {
+        let mut found = Vec::new();
+        let mut end = path.len();
+        while let Some(at) = path[..end].rfind('/') {
+            let folder = &path[..at];
+            // (the folders above a known one are known too)
+            if self.folders.contains(folder) {
+                break;
+            }
+            match index.get_path(Path::new(folder), 0) {
+                Some(entry) => {
+                    found.push(entry);
+                    break;
+                }
+                None => _ = self.folders.insert(folder.to_string()),
+            }
+            end = at;
+        }
+        let below = format!("{path}/");
+        if let Ok(first) = index.find_prefix(below.as_str()) {
+            found.extend(
+                (first..index.len())
+                    .map_while(|at| index.get(at))
+                    .take_while(|entry| entry.path.starts_with(below.as_bytes()))
+                    .filter(|entry| (entry.flags >> 12) & 3 == 0),
+            );
+        }
+        found
+    }
+}
+
 /// Which blob Git would store for the bytes read from a path (see [`IndexTxn::smudge_racy`]).
 pub type BlobIdOf<'a> = dyn FnMut(&Repository, &Index, &[u8], Vec<u8>, &IndexEntry) -> Option<git2::Oid> + 'a;
 

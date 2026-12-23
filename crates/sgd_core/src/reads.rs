@@ -302,8 +302,9 @@ impl Git {
         };
         let result = self.run(worktree, status_arguments(submodule_content))?;
         result.ensure_success(&[])?;
-        let status = parse_status(&result.output, operation(&location.git_directory)?)?;
-        Ok(RepositoryStatus { submodule_content, ..status })
+        let InProgress { operation, merge_heads } = in_progress(&location.git_directory)?;
+        let status = parse_status(&result.output, operation)?;
+        Ok(RepositoryStatus { merge_heads, submodule_content, ..status })
     }
 
     /// C#: `ResolveTipAsync`.

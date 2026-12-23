@@ -8,8 +8,10 @@
 mod harness;
 
 use harness::{Scratch, Server, run_git, serial};
-use sgd_core::{Cancel, CredentialStore, Git, StoredCredential, network_refused, untrusted_certificate};
-use std::io::{BufRead, BufReader, Write};
+use sgd_core::{
+    Cancel, CredentialStore, Git, StoredCredential, network_refused, redirect_refused, untrusted_certificate,
+};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -258,6 +260,125 @@ fn an_authorization_header_of_the_settings_is_sent_alone() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each request a server got: the method, what was asked for, and whether the person's `Authorization` came with it.
+type Asked = Arc<Mutex<Vec<(String, bool)>>>;
+
+/// A server that has one branch, or that sends a request which starts with a `moved` word on to that address.
+fn repository_server(moved: Option<(&'static str, String)>) -> (u16, Asked) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Asked::default();
+    let kept = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let head: Vec<String> =
+                reader.by_ref().lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+            let Some(first) = head.first() else { continue };
+            let length =
+                head.iter().find_map(|line| line.to_lowercase().strip_prefix("content-length: ")?.parse().ok());
+            let _ = reader.read_exact(&mut vec![0; length.unwrap_or(0)]);
+            let what = first.trim_end_matches(" HTTP/1.1").to_string();
+            let with_it = head.iter().any(|line| line.to_lowercase().starts_with("authorization:"));
+            kept.lock().unwrap().push((what.split('?').next().unwrap().to_string(), with_it));
+            let place = what.split(' ').nth(1).unwrap_or_default().to_string();
+            let (status, more, body) = match &moved {
+                Some((method, to)) if what.starts_with(method) => {
+                    let target = if to == "/" { format!("/moved{place}") } else { format!("{to}{place}") };
+                    if place.starts_with("/moved") {
+                        answer(&what)
+                    } else {
+                        ("307 Moved", format!("Location: {target}\r\n"), String::new())
+                    }
+                }
+                _ => answer(&what),
+            };
+            let head =
+                format!("HTTP/1.1 {status}\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all((head + &body).as_bytes());
+        }
+    });
+    (port, asked)
+}
+
+/// The list of references for a GET, and nothing (404) for a POST.
+fn answer(what: &str) -> (&'static str, String, String) {
+    if !what.starts_with("GET ") {
+        return ("404 Not Found", String::new(), String::new());
+    }
+    let line = |text: String| format!("{:04x}{text}", text.len() + 4);
+    let reference = format!("{} refs/heads/main\0side-band-64k ofs-delta\n", "1".repeat(40));
+    let body = format!("{}0000{}0000", line("# service=git-upload-pack\n".into()), line(reference));
+    ("200 OK", "Content-Type: application/x-git-upload-pack-advertisement\r\n".into(), body)
+}
+
+/// A server that sends a request on to another one does not get the person's `Authorization` header carried there: the
+/// engine asks the other server nothing at all. (Git asks it, without the header at first, and with the header from the next
+/// request on, because the new address is the remote's from then on.) On the same server the header stays, as with Git.
+#[test]
+fn an_authorization_header_never_goes_to_another_server() {
+    gated!();
+    let scratch = Scratch::new("http_authorization_moved");
+    let settings = "[http]\nextraHeader = Authorization: Bearer made-up\n";
+    let get = |place: &str, with_it: bool| (format!("GET {place}/a.git/info/refs"), with_it);
+    let post = |place: &str, with_it: bool| (format!("POST {place}/a.git/git-upload-pack"), with_it);
+    for (index, (moved, same_server)) in [("GET", false), ("POST", false), ("GET", true)].into_iter().enumerate() {
+        for side in ["git", "fetch", "clone"] {
+            let (other, other_asked) = repository_server(None);
+            let to = if same_server { "/".to_string() } else { format!("http://127.0.0.1:{other}") };
+            let (port, asked) = repository_server(Some((moved, to)));
+            let address = format!("http://127.0.0.1:{port}/a.git");
+            let work = repository(&scratch, &format!("{side}-{index}"), &address, settings);
+            let error = match side {
+                "git" => {
+                    assert!(!harness::try_git(&work, &["fetch"]).0);
+                    None
+                }
+                "fetch" => {
+                    let git = engine(&[]);
+                    Some(git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err())
+                }
+                _ => {
+                    // (a clone reads the settings of the person, here the file of this run; the tests run one by one)
+                    let global = harness::init().root.join("home").join(".gitconfig");
+                    let before = std::fs::read_to_string(&global).unwrap();
+                    std::fs::write(&global, format!("{before}{settings}")).unwrap();
+                    let target = scratch.path(&format!("cloned-{index}"));
+                    let cloned = engine(&[]).clone_repository(&address, &target, &Cancel::new(), None);
+                    std::fs::write(&global, before).unwrap();
+                    Some(cloned.unwrap_err())
+                }
+            };
+            let (here, there) = (asked.lock().unwrap().clone(), other_asked.lock().unwrap().clone());
+            let case = format!("{moved}, {side}, the same server: {same_server}, {error:?}");
+            match (moved, same_server) {
+                ("GET", true) => {
+                    assert_eq!(here, [get("", true), get("/moved", true), post("/moved", true)], "{case}");
+                    assert_eq!(there, [], "{case}");
+                }
+                ("GET", false) => {
+                    assert_eq!(here, [get("", true)], "{case}");
+                    let gits = [get("", false), post("", true)];
+                    assert_eq!(there, if side == "git" { &gits[..] } else { &[] }, "{case}");
+                }
+                _ => {
+                    assert_eq!(here, [get("", true), post("", true)], "{case}");
+                    assert_eq!(there, [], "{case}");
+                }
+            }
+            if let Some(error) = error.filter(|_| !same_server) {
+                // (only the first request may be sent on at all: any other redirect ends the operation)
+                match redirect_refused(&error) {
+                    Some(refused) => assert!(moved == "GET" && refused.to.contains(&other.to_string()), "{case}"),
+                    None => assert!(moved == "POST" && format!("{error:#}").contains("unexpected redirect"), "{case}"),
+                }
+                assert!(!format!("{error:#} {error:?}").contains("made-up"), "{case}: the header is shown");
+            }
+        }
+    }
 }
 
 /// A line that is no header, or one that names a header the engine makes itself, is refused by the setting's name before

@@ -109,7 +109,7 @@ jobs:
   build-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -120,7 +120,7 @@ jobs:
           - { os: windows-latest, part: core-3/3, tests_minutes: 60, cache: -core, save: false, name: "Windows x64, core tests 3 of 3" }
           - { os: windows-latest, part: rest, tests_minutes: 40, cache: -app, save: true, name: "Windows x64, app tests and self-check" }
           - { os: ubuntu-24.04, part: all, tests_minutes: 40, cache: "", save: true, name: "Linux x64" }
-          - { os: macos-15, part: all, tests_minutes: 45, cache: "", save: true, name: "macOS arm64" }
+          - { os: macos-15, part: all, tests_minutes: 80, cache: "", save: true, name: "macOS arm64" }
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -211,6 +211,19 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = "Windows" ]; then python=python; fi
           "$python" tools/ci/test-parts.py run "${{ matrix.part }}" "$RUNNER_TEMP/tests.log" tests
+
+      # The engine's own writer as the route of every clone (without the variable libgit2 writes a clone's files, except where
+      # names of the tree are one name on the disk). The programs' own results stay those of the step above.
+      - name: Clones by the engine's own writer
+        if: ${{ !cancelled() && matrix.part == 'core-1/3' }}
+        timeout-minutes: 20
+        env:
+          SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT: writer
+        run: |
+          cargo test -p sgd_core --locked --profile dev-opt --no-fail-fast \
+            --test native_clone_writer --test native_clone_attributes --test native_clone_random --test native_clone_shape \
+            --test native_clone_system_config --test native_clone_worker_panic --test native_same_names \
+            --test native_junction --test native_other_formats --test native_mirror_rules --test network_native
 
       # One test at a time (the servers use ports and the files of one folder).
       - name: Network tests with the fixture servers

@@ -114,6 +114,7 @@ const LOSSY: &[Place] = &[
     ("native_patch.rs", "working_side", 1, SHOWN),
     ("native_stash_apply.rs", "apply_commit", 1, SHOWN),
     ("native_stash_apply.rs", "flatten", 1, SHOWN),
+    ("native_stash_apply.rs", "refuse_changed_under_staged", 1, SHOWN),
     ("native_worktree_remove.rs", "finish_folder", 1, SHOWN),
     (
         "native_worktree_remove.rs",
@@ -241,6 +242,7 @@ const LOSSY: &[Place] = &[
     ("native_write/staging.rs", "text", 1, SHOWN),
     ("native_write/worktree_guard.rs", "link_bytes", 1, WINDOWS),
     ("native_write/worktree_guard.rs", "prove_first_checkout", 1, SHOWN),
+    ("native_write/worktree_guard.rs", "prove_move_with", 1, SHOWN),
     ("native_write/worktree_guard.rs", "refusal", 1, SHOWN),
     ("native_write/worktree_guard.rs", "relative", 1, SHOWN),
     ("native_write/worktree_guard.rs", "too_long", 1, WINDOWS),

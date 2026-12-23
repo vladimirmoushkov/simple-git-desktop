@@ -1428,9 +1428,8 @@ pub(crate) fn prove_move_with(
         let mut pushed_out = PushedOut::default();
         for change in changes.iter().filter(|change| change.new.is_some() && change.old.is_none()) {
             for entry in pushed_out.by(index, &change.path) {
-                let name = String::from_utf8_lossy(&entry.path).into_owned();
-                if !changing.contains(name.as_str()) {
-                    found.staged_swap.push(name);
+                if !std::str::from_utf8(&entry.path).is_ok_and(|name| changing.contains(name)) {
+                    found.staged_swap.push(String::from_utf8_lossy(&entry.path).into_owned());
                 }
             }
         }

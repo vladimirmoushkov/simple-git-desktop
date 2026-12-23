@@ -853,8 +853,8 @@ enum Target {
     Remote {
         id: Oid,
         tracking_ref: String,
-        remote: String,
-        merge: String,
+        /// The remote the new branch follows, and which branch of it.
+        upstream: Option<(String, String)>,
     },
 }
 
@@ -916,20 +916,46 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
             }
         }
     };
-    let remote = found.remote_name(OP)?;
+    // (shown before anything else is looked at: no branch can be made to follow a name that is not text)
+    found.remote_name(OP)?;
     let tracking_ref = found.reference_name(OP)?;
-    if remote_rules::sources_of(&config, &tracking_ref, OP)?.len() > 1 {
+    let upstream = upstream_of_guessed(&config, name, &tracking_ref, OP)?;
+    Ok(Target::Remote { id, tracking_ref, upstream })
+}
+
+/// What the branch `name` follows when a switch makes it from `tracking_ref`, by `branch.autoSetupMerge`: the remote's
+/// branch that the reference is, if one remote's rules say so. Nothing with `false`, and with `inherit`, since a tracking
+/// reference follows nothing itself; `simple` wants the same name on both sides.
+fn upstream_of_guessed(
+    config: &git2::Config,
+    name: &str,
+    tracking_ref: &str,
+    operation: &str,
+) -> Result<Option<(String, String)>> {
+    let mode = config_value::setting(config, "branch.autoSetupMerge").unsupported(operation)?;
+    let simple = match mode.as_ref().map(|mode| (mode, mode.value.as_deref())) {
+        Some((_, Some(b"inherit"))) => return Ok(None),
+        Some((_, Some(b"simple"))) => true,
+        None | Some((_, Some(b"always"))) => false,
+        Some((mode, _)) if mode.flag().unsupported(operation)? => false,
+        Some(_) => return Ok(None),
+    };
+    let mut sources = remote_rules::sources_of(config, tracking_ref, operation)?;
+    if sources.len() > 1 {
         return Err(unsupported_error(
-            OP,
+            operation,
             format!(
                 "more than one remote's fetch rules map {tracking_ref}, so what the new branch follows is not clear; \
                  nothing was changed"
             ),
         ));
     }
-    let merge = branch_ref(name);
-    refuse_auto_rebase(&config, OP)?;
-    Ok(Target::Remote { id, tracking_ref, remote, merge })
+    let Some(source) = sources.pop() else { return Ok(None) };
+    if simple && source.reference != branch_ref(name).as_bytes() {
+        return Ok(None);
+    }
+    refuse_auto_rebase(config, operation)?;
+    Ok(Some((source.remote_name(operation)?, source.reference_name(operation)?)))
 }
 
 /// `git switch -- <name>`.
@@ -1079,7 +1105,7 @@ pub fn switch_branch_with_progress(
     }
     let mut written = None;
     let mut made_branch = false;
-    if let Target::Remote { id, tracking_ref, remote, merge } = &target {
+    if let Target::Remote { id, tracking_ref, upstream } = &target {
         let made = (|| -> Result<()> {
             super::failpoint("switch:branch-ref")
                 .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
@@ -1088,7 +1114,9 @@ pub fn switch_branch_with_progress(
             made_branch = true;
             super::failpoint("switch:upstream")
                 .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))?;
-            written = Some(config_text::Written::upstream(&location.common_directory, OP, name, remote, merge)?);
+            if let Some((remote, merge)) = upstream {
+                written = Some(config_text::Written::upstream(&location.common_directory, OP, name, remote, merge)?);
+            }
             Ok(())
         })();
         if let Err(error) = made {

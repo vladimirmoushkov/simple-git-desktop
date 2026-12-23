@@ -56,7 +56,7 @@ pub use branches::{
     BranchDeleted, InterruptedRename, create_branch, delete_branch, finish_interrupted_rename, interrupted_rename,
     rename_branch, switch_branch, switch_branch_with_notices, switch_branch_with_progress,
 };
-pub use commit::{CommitOutcome, CommitRequest, commit};
+pub use commit::{CommitOutcome, CommitRequest, commit, commit_as_seen};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
 pub use init::{init, init_with_step};

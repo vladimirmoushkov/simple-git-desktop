@@ -98,7 +98,18 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<CherryPickResult> {
-        self.sequencer_step(location, WriteKind::ContinueCherryPick, "--continue", progress, cancel)
+        self.sequencer_step(location, WriteKind::ContinueCherryPick, "--continue", None, progress, cancel)
+    }
+
+    /// As `continue_cherry_pick`, for a person who looks at `seen`: refused when the cherry-pick stands elsewhere now.
+    pub fn continue_cherry_pick_as_seen(
+        &self,
+        location: &RepositoryLocation,
+        seen: &CherryPickState,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<CherryPickResult> {
+        self.sequencer_step(location, WriteKind::ContinueCherryPick, "--continue", Some(seen), progress, cancel)
     }
 
     /// `git cherry-pick --skip` (Git 2.23+): drops the commit Git stopped on and picks the rest.
@@ -108,7 +119,18 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<CherryPickResult> {
-        self.sequencer_step(location, WriteKind::SkipCherryPick, "--skip", progress, cancel)
+        self.sequencer_step(location, WriteKind::SkipCherryPick, "--skip", None, progress, cancel)
+    }
+
+    /// As `skip_cherry_pick`, for a person who looks at `seen`: refused when the cherry-pick stands elsewhere now.
+    pub fn skip_cherry_pick_as_seen(
+        &self,
+        location: &RepositoryLocation,
+        seen: &CherryPickState,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<CherryPickResult> {
+        self.sequencer_step(location, WriteKind::SkipCherryPick, "--skip", Some(seen), progress, cancel)
     }
 
     /// `git cherry-pick --abort`: returns the branch, the index and the working tree to where they were.
@@ -129,7 +151,30 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<Vec<String>> {
+        self.abort_checked(location, None, progress, cancel)
+    }
+
+    /// As `abort_cherry_pick_noticing`, for a person who looks at `seen`: refused when the cherry-pick stands elsewhere
+    /// now.
+    pub fn abort_cherry_pick_as_seen(
+        &self,
+        location: &RepositoryLocation,
+        seen: &CherryPickState,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
+        self.abort_checked(location, Some(seen), progress, cancel)
+    }
+
+    fn abort_checked(
+        &self,
+        location: &RepositoryLocation,
+        seen: Option<&CherryPickState>,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
         self.in_write_lock_with_progress(location, WriteKind::AbortCherryPick, cancel, progress, None, || {
+            refuse_other_pick(&location.git_directory, seen)?;
             if self.is_native() {
                 require_worktree(location)?;
                 return crate::native_write::pick::abort_cherry_pick(self, location, progress, cancel);
@@ -147,11 +192,13 @@ impl Git {
         location: &RepositoryLocation,
         write: WriteKind,
         step: &str,
+        seen: Option<&CherryPickState>,
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<CherryPickResult> {
         self.in_write_lock_with_progress(location, write, cancel, progress, None, || {
             let directory = require_worktree(location)?;
+            refuse_other_pick(&location.git_directory, seen)?;
             if self.is_native() {
                 let result = if step == "--skip" {
                     crate::native_write::pick::skip_cherry_pick(self, location, progress, cancel)
@@ -300,15 +347,7 @@ impl Git {
                 current = parse_commits(&read.output).into_iter().next();
             }
         }
-        let remaining: Vec<SequencerStep> = if !files.todo.is_empty()
-            && current.as_ref().is_some_and(|c| c.id.to_lowercase().starts_with(&files.todo[0].id.to_lowercase()))
-        {
-            files.todo[1..].to_vec()
-        } else if files.pick_head.is_none() {
-            files.todo.iter().skip(1).cloned().collect()
-        } else {
-            files.todo.clone()
-        };
+        let remaining = files.after(current.as_ref());
         if in_process_done {
         } else if let Some(original) = files.head.as_deref().filter(|h| is_object_id(h)) {
             let range = format!("{original}..HEAD");
@@ -545,6 +584,43 @@ pub(crate) struct SequencerFiles {
     pub head: Option<String>,
     pub options: HashMap<String, String>,
     pub message: Option<String>,
+}
+
+impl SequencerFiles {
+    /// The commits still to pick after `current`.
+    fn after(&self, current: Option<&Commit>) -> Vec<SequencerStep> {
+        let first = self.todo.first();
+        let listed =
+            first.zip(current).is_some_and(|(first, c)| c.id.to_lowercase().starts_with(&first.id.to_lowercase()));
+        if listed || self.pick_head.is_none() { self.todo.iter().skip(1).cloned().collect() } else { self.todo.clone() }
+    }
+
+    /// Whether this is the stop that `seen` shows: the same commit, from the same start, with the same commits to go.
+    fn is(&self, seen: &CherryPickState) -> bool {
+        let at = self.pick_head.as_ref().or_else(|| self.todo.first().map(|step| &step.id));
+        self.pick_head == seen.pick_head
+            && self.head == seen.original_head
+            && seen
+                .current
+                .as_ref()
+                .is_none_or(|c| at.is_some_and(|at| c.id.to_lowercase().starts_with(&at.to_lowercase())))
+            && self.after(seen.current.as_ref()) == seen.remaining
+    }
+}
+
+/// Refuses to go on with, or to take back, another cherry-pick than the one `seen` shows: its commit would be made, or its
+/// resolution thrown away, unseen. One that has ended is the step's own refusal, and of one that could not be read
+/// nothing is known to compare.
+fn refuse_other_pick(git_directory: &Path, seen: Option<&CherryPickState>) -> Result<()> {
+    let Some(seen) = seen.filter(|seen| seen.unread.is_none()) else { return Ok(()) };
+    match sequencer_files(git_directory)? {
+        Some(files) if !files.is(seen) => Err(git_error(
+            "The cherry-pick in progress is not where it was when it was shown. Nothing was changed. Refresh, look at the \
+             changes, and try again.",
+            1,
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Reads `CHERRY_PICK_HEAD` and the sequencer folder of `git_directory` (per worktree). None when no cherry-pick is in

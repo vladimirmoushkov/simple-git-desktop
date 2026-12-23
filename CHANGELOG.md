@@ -43,6 +43,7 @@
 
 ### Fixed
 
+- A commit made with the built-in engine while a merge is in progress: a hook that ends the merge stops the commit, as in Git (the branch that was merged counted as merged without its changes); an empty `MERGE_HEAD` stops it too, where Git makes an ordinary commit; and a parent that another one already contains is left out, as in Git.
 - Applying a stash with the built-in engine, where an untracked file of the stash comes back at the place of a tracked file or folder that you had deleted without staging that: the deletion stays unstaged, as with Git. It was staged without a word.
 - Applying a stash with the built-in engine, where an untracked file of the stash has the name of a tracked file that is missing from the disk: the file comes back, as with Git. It was left out when it was the same as the tracked one, and the stash was refused otherwise.
 - A stash with staged changes of a file that you have changed since, which the stash itself does not write, is refused by name with nothing changed. Git stops halfway there; the built-in engine staged the change under your edit.

@@ -178,6 +178,7 @@ pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<Repo
         behind,
         changes,
         operation,
+        merge_heads: Vec::new(),
         submodule_content: true,
         unread: Vec::new(),
         refused: None,
@@ -235,6 +236,50 @@ pub(crate) fn operation(git_directory: &Path) -> Result<Option<String>> {
         }));
     }
     Ok(None)
+}
+
+/// `operation`, and what a merge in progress brings in (`RepositoryStatus::merge_heads`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InProgress {
+    pub operation: Option<String>,
+    pub merge_heads: Vec<String>,
+}
+
+pub(crate) fn in_progress(git_directory: &Path) -> Result<InProgress> {
+    let operation = operation(git_directory)?;
+    // (no further read when no merge is in progress)
+    let merge_heads = if operation.as_deref() == Some(MERGE_IN_PROGRESS) {
+        let bytes = std::fs::read(git_directory.join("MERGE_HEAD")).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).lines().map(|line| line.trim().to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(InProgress { operation, merge_heads })
+}
+
+/// What a commit says when the state is not the one the person looked at.
+pub(crate) fn look_again(what: &str) -> anyhow::Error {
+    crate::process::git_error(
+        format!("{what} Nothing was committed. Refresh, look at the changes, and commit again."),
+        1,
+    )
+}
+
+/// Refuses a commit when another operation is in progress than the one `seen` has.
+pub(crate) fn refuse_other_operation(git_directory: &Path, seen: &RepositoryStatus) -> Result<()> {
+    let now = in_progress(git_directory)?;
+    if now.operation == seen.operation && now.merge_heads == seen.merge_heads {
+        return Ok(());
+    }
+    let merging = |operation: &Option<String>| operation.as_deref() == Some(MERGE_IN_PROGRESS);
+    Err(look_again(&match (merging(&seen.operation), merging(&now.operation), &now.operation, &seen.operation) {
+        (true, true, ..) => "The merge in progress is not the one that was shown.".to_string(),
+        (true, false, ..) => "The merge in progress has ended since the changes were shown.".to_string(),
+        (false, true, ..) => "A merge has begun since the changes were shown.".to_string(),
+        (_, _, Some(now), _) => format!("The changes were shown before this began: {now}."),
+        (_, _, None, Some(seen)) => format!("This has ended since the changes were shown: {seen}."),
+        (_, _, None, None) => unreachable!("both have no operation, and no heads"),
+    }))
 }
 
 /// The log format of History: `%H%x00%P%x00%an%x00%aI%x00%s`, NUL separated by `-z`.

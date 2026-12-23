@@ -230,10 +230,6 @@ fn drop_ref_announcing(
 
 // ------------------------------------------------------------------------------------------------------ settings
 
-fn repository_config(location: &RepositoryLocation) -> Result<git2::Config> {
-    git2::Config::open(&location.common_directory.join("config")).map_err(|e| super::fatal(&e))
-}
-
 /// `branch.autoSetupMerge`: what `switch --create` writes as the new branch's upstream, from HEAD's branch. `always`
 /// tracks the current branch itself (remote `.`); `inherit` copies the current branch's upstream when it has one and
 /// otherwise does what `always` does. Nothing for any other value, or without a current branch. With
@@ -273,41 +269,25 @@ fn refuse_auto_rebase(config: &git2::Config, operation: &str) -> Result<()> {
     Ok(())
 }
 
-fn set_upstream(location: &RepositoryLocation, name: &str, remote: &str, merge: &str) -> Result<()> {
-    let mut config = repository_config(location)?;
-    config.set_str(&format!("branch.{name}.remote"), remote).map_err(|e| super::fatal(&e))?;
-    config.set_str(&format!("branch.{name}.merge"), merge).map_err(|e| super::fatal(&e))?;
-    Ok(())
-}
-
 // ------------------------------------------------------------------------------------------------------ create
 
 /// Takes back a branch this call made a moment ago (nothing else points at it): the ref and its reflog, and the
-/// branch's settings, which go back to the exact text they had (a branch of this name may have left some).
+/// settings this call gave it (`written`), beside what other programs have saved since. Returns what had to stay.
 fn take_back_branch(
     repo: &Repository,
-    location: &RepositoryLocation,
     name: &str,
     tip: Oid,
-    before_config: &Option<String>,
+    written: Option<&config_text::Written>,
     operation: &str,
-) {
+) -> Vec<String> {
     let target = branch_ref(name);
     if repo.find_reference(&target).ok().and_then(|r| r.target()) == Some(tip) {
         let _ = refs::delete_ref(repo, &target, tip, operation);
         remove_log(repo, &target);
     }
-    let _ = config_text::edit_config(&location.common_directory, operation, |text| {
-        let Some(before) = before_config else { return config_text::remove_branch_sections(text, name) };
-        // only this branch's sections differ from before: put the old file back as it was
-        let ours_only = config_text::remove_branch_sections(text, name).unwrap_or_else(|| text.to_string())
-            == config_text::remove_branch_sections(before, name).unwrap_or_else(|| before.clone());
-        if ours_only {
-            (text != before).then(|| before.clone())
-        } else {
-            config_text::remove_branch_sections(text, name)
-        }
-    });
+    // (settings that a branch of this name left before stay as they are)
+    written
+        .map_or_else(Vec::new, |written| written.take_back_settings(operation, ("branch", name), &["remote", "merge"]))
 }
 
 /// Git's refusal of a branch name whose folder is a branch (`old/y` while `old` exists) or that is a folder of branches
@@ -355,34 +335,35 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let lock = HeadLock::take(&repo, OP)?;
     lock.verify(&head)?;
 
-    // the settings as they are now: what the undo puts back, byte for byte (a branch of this name may have left some)
-    let before_config = config_text::read_text(&location.common_directory.join("config"))?;
+    // (a configuration that cannot be read stops the call before the branch is made)
+    config_text::read_text(&location.common_directory.join("config"))?;
     super::failpoint("create:ref").map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
     make_ref(&repo, &mut hooks, &target, tip, &who, "branch: Created from HEAD", cancel)?;
-    let undo = |repo: &Repository| take_back_branch(repo, location, name, tip, &before_config, OP);
+    let mut written = None;
+    let undo = |written: &Option<config_text::Written>, error: anyhow::Error| {
+        config_text::with_left(error, &take_back_branch(&repo, name, tip, written.as_ref(), OP))
+    };
     if let Some((remote, merge)) = &tracking {
         let set = super::failpoint("create:upstream")
             .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))
-            .and_then(|()| set_upstream(location, name, remote, merge));
-        if let Err(error) = set {
-            undo(&repo);
-            return Err(error);
+            .and_then(|()| config_text::Written::upstream(&location.common_directory, OP, name, remote, merge));
+        match set {
+            Ok(set) => written = Some(set),
+            Err(error) => return Err(undo(&written, error)),
         }
     }
 
     let line = symbolic_line(Format::of_id(tip), name);
     let message = format!("checkout: moving from {} to {name}", head.reflog_name());
     if let Err(error) = prepared(&mut hooks, &line, cancel) {
-        undo(&repo);
-        return Err(error);
+        return Err(undo(&written, error));
     }
     let moved = super::failpoint("create:head")
         .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))
         .and_then(|()| lock.write_symref(name, Some(LogEntry { old: tip, new: tip, who: &who, message: &message })));
     if let Err(error) = moved {
         ended(&mut hooks, "aborted", &line);
-        undo(&repo);
-        return Err(error);
+        return Err(undo(&written, error));
     }
     ended(&mut hooks, "committed", &line);
     leave_branch_state(git, &repo);
@@ -1080,10 +1061,11 @@ pub fn switch_branch_with_progress(
     };
     // The branch of a remote-only name is made before any file changes, so that a refusal or a failure of the move
     // takes it back and a second switch has nothing left to do but the files.
-    let before_config = match config_text::read_text(&location.common_directory.join("config")) {
-        Ok(before) => before,
-        Err(error) => return Err(stop(&mut hooks, error)),
-    };
+    // (a configuration that cannot be read stops the call before that)
+    if let Err(error) = config_text::read_text(&location.common_directory.join("config")) {
+        return Err(stop(&mut hooks, error));
+    }
+    let mut written = None;
     let mut made_branch = false;
     if let Target::Remote { id, tracking_ref, remote, merge } = &target {
         let made = (|| -> Result<()> {
@@ -1094,19 +1076,20 @@ pub fn switch_branch_with_progress(
             made_branch = true;
             super::failpoint("switch:upstream")
                 .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))?;
-            set_upstream(location, name, remote, merge)
+            written = Some(config_text::Written::upstream(&location.common_directory, OP, name, remote, merge)?);
+            Ok(())
         })();
         if let Err(error) = made {
-            if made_branch {
-                take_back_branch(&repo, location, name, *id, &before_config, OP);
-            }
-            return Err(stop(&mut hooks, error));
+            let left = match made_branch {
+                true => take_back_branch(&repo, name, *id, written.as_ref(), OP),
+                false => Vec::new(),
+            };
+            return Err(config_text::with_left(stop(&mut hooks, error), &left));
         }
     }
-    let take_back = || {
-        if made_branch {
-            take_back_branch(&repo, location, name, target_id, &before_config, OP);
-        }
+    let take_back = || match made_branch {
+        true => take_back_branch(&repo, name, target_id, written.as_ref(), OP),
+        false => Vec::new(),
     };
     let old_label = head.reflog_name();
     let git_dir = repo.path().to_path_buf();
@@ -1137,10 +1120,10 @@ pub fn switch_branch_with_progress(
     // what is found clean there stays clean, also when the new branch's attributes no longer explain the file's line ends.
     let replaced = changes.iter().map(|change| change.path.as_str());
     if let Err(error) = super::refresh::refresh_index(&mut txn, git, OP, replaced) {
-        take_back();
+        let left = take_back();
         let cause =
             format!("fatal: the index could not be compared with the files ({}); nothing was changed", error.message());
-        return Err(stop(&mut hooks, git_error(cause, 128)));
+        return Err(config_text::with_left(stop(&mut hooks, git_error(cause, 128)), &left));
     }
     let applied = match worktree_writer::apply_with_progress(
         token,
@@ -1149,13 +1132,13 @@ pub fn switch_branch_with_progress(
     ) {
         Ok(applied) => applied,
         Err(stopped) => {
-            take_back();
+            let left = take_back();
             let error = if stopped.changed {
                 halfway(stopped.cause)
             } else {
                 git_error(format!("fatal: {}; nothing was changed", stopped.cause), 128)
             };
-            return Err(stop(&mut hooks, error));
+            return Err(config_text::with_left(stop(&mut hooks, error), &left));
         }
     };
     // The refresh left the paths of the move out; the write has just filled the entries of the files it made.
@@ -1163,8 +1146,9 @@ pub fn switch_branch_with_progress(
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {
-            take_back();
-            return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
+            let left = take_back();
+            let error = halfway(format!("the index could not be saved ({})", error.message()));
+            return Err(config_text::with_left(stop(&mut hooks, error), &left));
         }
     };
     worktree_writer::forget_record(&git_dir);

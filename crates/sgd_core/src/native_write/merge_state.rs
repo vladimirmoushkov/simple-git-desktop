@@ -422,11 +422,12 @@ pub struct MergeStop {
 /// `ORIG_HEAD`, `MERGE_HEAD`, `MERGE_MODE` (empty: neither `--no-ff` nor `--ff-only`), `MERGE_MSG` and `AUTO_MERGE`.
 pub fn write_merge_stop(repo: &Repository, stop: &MergeStop) -> Result<()> {
     let git = repo.path();
-    set_pseudo(git, Pseudo::OrigHead, stop.head)?;
+    // `MERGE_HEAD` first: a stop after it is a merge in progress, whose commit joins both branches
     let heads: String = stop.merge_heads.iter().map(|id| format!("{id}\n")).collect();
     write_file(&git.join("MERGE_HEAD"), heads.as_bytes())?;
     write_file(&git.join("MERGE_MODE"), b"")?;
     write_file(&git.join("MERGE_MSG"), stop.message.as_bytes())?;
+    set_pseudo(git, Pseudo::OrigHead, stop.head)?;
     if let Some(tree) = stop.auto_merge {
         set_pseudo(git, Pseudo::AutoMerge, tree)?;
     }

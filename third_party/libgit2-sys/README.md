@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirty files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirty-one files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `streams/socket.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -4651,6 +4651,42 @@ Test: `cargo test -p sgd_core --test native_transport` (`a_fetch_tells_the_serve
  out:
  	git_str_dispose(&buf);
  	return error;
+```
+
+### 22. streams/socket.c (small requests are sent at once)
+
+libgit2 writes the head of a POST and its body in two calls. The system holds the second one back until the server has
+acknowledged the first (Nagle's algorithm), which a server may put off for 40 ms and more, so a fetch of one commit, which
+sends two such requests, took twice as long as Git's. The socket has `TCP_NODELAY` now, as curl gives it to Git's. It is set for every
+connection of libgit2's own (HTTP, and TLS and SSH over it; on Windows HTTP goes through WinHTTP, not through this file). A
+system that refuses the option only loses the time.
+
+Test: `cargo test -p sgd_core --test native_transport` (`a_connection_sends_small_requests_at_once`, with
+`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`; Linux and macOS). What it saves: `native_network_costs`.
+
+```diff
+--- a/libgit2/src/libgit2/streams/socket.c
++++ b/libgit2/src/libgit2/streams/socket.c
+@@ -221,6 +221,19 @@ static int socket_connect(git_stream *stream)
+ 		if (s == INVALID_SOCKET)
+ 			continue;
+ 
++		/*
++		 * Simple Git Desktop (README.md, patch 22): a request goes out in several small writes (its head, then
++		 * its body). Without this the second one waits until the
++		 * server has acknowledged the first, which a server may put
++		 * off for 40 ms and more. (curl sets it for Git, too. A
++		 * failure only costs time.)
++		 */
++		{
++			int nodelay = 1;
++			(void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
++			                 (const char *)&nodelay, sizeof(nodelay));
++		}
++
+ 		error = connect_with_timeout(s, p->ai_addr,
+ 				(socklen_t)p->ai_addrlen,
+ 				st->parent.connect_timeout);
 ```
 
 ## Licence

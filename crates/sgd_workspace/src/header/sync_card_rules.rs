@@ -313,7 +313,7 @@ impl SyncCardRules {
     }
 
     /// The one line for `SyncCardKind::Message`, in the words of the button's tooltip: its first line (the action:
-    /// "Add a remote to publish this repository", "Merge in progress. Resolve any conflicts, then commit", "Reading remotes…"),
+    /// "Add a remote to publish this repository", "Merge in progress. Resolve, then commit", "Reading remotes…"),
     /// except where that line is only the fallback Fetch and the state says more: "Detached HEAD", "Bare repository",
     /// and for a branch without commits the reason Push gives ("This branch has no commits yet").
     pub fn message(verb: SyncVerb, status: &RepositoryStatus, tooltip: &str, is_worktree: bool) -> String {

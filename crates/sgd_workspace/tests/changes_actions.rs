@@ -258,7 +258,7 @@ fn conflicts_are_marked_block_the_commit_and_stage_as_resolved(cx: &mut TestAppC
     let status_row = app.shell.read_with(cx, |shell, _| shell.status().clone());
     assert!(pump(cx, |cx| {
         status_row.read_with(cx, |status, _| {
-            status.idle_text().as_ref() == "Merge in progress. Resolve any conflicts, then commit."
+            status.idle_text().as_ref() == "Merge in progress. Resolve, then commit."
         })
     }));
 

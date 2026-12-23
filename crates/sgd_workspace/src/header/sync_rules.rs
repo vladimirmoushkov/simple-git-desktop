@@ -366,7 +366,7 @@ pub(crate) fn n0(value: impl Into<i64>) -> String {
 /// its band, both in the app; the others are not.
 pub(crate) fn operation_line(operation: &str) -> String {
     match operation {
-        MERGE_IN_PROGRESS => format!("{operation}. Resolve any conflicts, then commit"),
+        MERGE_IN_PROGRESS => format!("{operation}. Resolve, then commit"),
         CHERRY_PICK_IN_PROGRESS => format!("{operation}. Continue or abort it below the header"),
         _ => format!("{operation}. Continue in a terminal"),
     }

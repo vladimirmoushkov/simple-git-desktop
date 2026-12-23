@@ -140,6 +140,44 @@ int git_revwalk__push_ref(git_revwalk *walk, const char *refname, const git_revw
 	return git_revwalk__push_commit(walk, &oid, opts);
 }
 
+/*
+ * Simple Git Desktop: puts the starting points in the order of their dates, the
+ * newest first and those of one date as they were pushed, which is where
+ * insert_by_date puts them one by one. See third_party/libgit2-sys/README.md,
+ * patch 21.
+ */
+static int sort_user_input_by_date(git_revwalk *walk)
+{
+	git_vector commits = GIT_VECTOR_INIT;
+	git_commit_list *list;
+	size_t i;
+	int error;
+
+	if (!walk->user_input)
+		return 0;
+
+	if ((error = git_vector_init(&commits, 0, git_commit_list_time_cmp)) < 0)
+		return error;
+
+	for (list = walk->user_input; list; list = list->next) {
+		if ((error = git_commit_list_parse(walk, list->item)) < 0 ||
+		    (error = git_vector_insert(&commits, list->item)) < 0)
+			goto out;
+	}
+
+	/* The last one pushed is the first of the list; the sort is stable. */
+	git_vector_reverse(&commits);
+	git_vector_set_sorted(&commits, 0);
+	git_vector_sort(&commits);
+
+	for (i = 0, list = walk->user_input; list; list = list->next, i++)
+		list->item = git_vector_get(&commits, i);
+
+out:
+	git_vector_dispose(&commits);
+	return error;
+}
+
 int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwalk__push_options *given_opts)
 {
 	git_revwalk__push_options opts = GIT_REVWALK__PUSH_OPTIONS_INIT;
@@ -148,6 +186,7 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
 	git_reference *ref;
 	git_reference_iterator *iter;
 	size_t wildcard;
+	bool by_date;
 
 	GIT_ASSERT_ARG(walk);
 	GIT_ASSERT_ARG(glob);
@@ -170,9 +209,22 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
 	if ((error = git_reference_iterator_glob_new(&iter, walk->repo, buf.ptr)) < 0)
 		goto out;
 
+	/*
+	 * Simple Git Desktop: with insert_by_date each commit was put into the list
+	 * by going through it, and each reference was looked up a second time: with
+	 * many references that took longer than the rest of a fetch. See
+	 * third_party/libgit2-sys/README.md, patch 21.
+	 */
+	by_date = opts.insert_by_date && !walk->user_input;
+	if (by_date)
+		opts.insert_by_date = 0;
+
 	opts.from_glob = true;
 	while ((error = git_reference_next(&ref, iter)) == 0) {
-		error = git_revwalk__push_ref(walk, git_reference_name(ref), &opts);
+		if (git_reference_type(ref) == GIT_REFERENCE_DIRECT)
+			error = git_revwalk__push_commit(walk, git_reference_target(ref), &opts);
+		else
+			error = git_revwalk__push_ref(walk, git_reference_name(ref), &opts);
 		git_reference_free(ref);
 		if (error < 0)
 			break;
@@ -180,7 +232,7 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
 	git_reference_iterator_free(iter);
 
 	if (error == GIT_ITEROVER)
-		error = 0;
+		error = by_date ? sort_user_input_by_date(walk) : 0;
 out:
 	git_str_dispose(&buf);
 	return error;

@@ -17,6 +17,7 @@ closed after its answer (TLS too, without the alert that ends it), and no answer
 import argparse
 import base64
 import os
+import re
 import time
 import ssl
 import subprocess
@@ -103,6 +104,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         log(f"{self.command} {parts.path} te={te} len={length} body={len(body)} git-protocol={self.headers.get('Git-Protocol', '-')} via={self.headers.get('Via', '-')} proxy-auth={'yes' if self.headers.get('Proxy-Authorization') else 'no'} ua={self.headers.get('User-Agent', '-')}", ".headers")
+        if self.command == "POST" and parts.path.endswith("/git-upload-pack"):
+            # what the client says it has, one request a line
+            log(" ".join(have.decode() for have in re.findall(rb"have ([0-9a-f]{40,64})\n", body)), ".haves")
         if ARGS.hang_post and self.command == "POST":
             time.sleep(3600)
         authed = "auth" if self.headers.get("Authorization") else "anon"

@@ -200,6 +200,13 @@ impl Server {
             .unwrap_or_default()
     }
 
+    /// What each request for a pack said the client has (the HTTP server): one line of ids a request.
+    pub fn haves(&self) -> Vec<String> {
+        fs::read_to_string(format!("{}.haves", self.log.display()))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
     /// Log lines written since `since` lines.
     pub fn log_lines(&self) -> Vec<String> {
         fs::read_to_string(&self.log).map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default()

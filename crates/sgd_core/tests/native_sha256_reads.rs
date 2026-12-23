@@ -1,6 +1,6 @@
-//! The built-in engine reads a repository with SHA-256 object names as Git does. Every read runs with the engine and with
-//! the same request answered by a Git program, on the standard fixture with SHA-1 and with SHA-256 names; the two answers
-//! must be equal, and an engine that declines counts as a difference.
+//! The built-in engine reads a repository with SHA-256 object names, and one with its references in a reftable, as Git
+//! does. Every read runs with the engine and with the same request answered by a Git program, on the standard fixture in
+//! all four formats; the two answers must be equal, and an engine that declines counts as a difference.
 
 mod common;
 #[path = "common/formats.rs"]
@@ -12,7 +12,10 @@ use sgd_core::*;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
-const KINDS: [Kind; 2] = [Kind::FilesSha1, Kind::FilesSha256];
+const KINDS: [Kind; 4] = Kind::ALL;
+
+/// What `Git::open` takes: the reads that open another repository, or this one again, are compared for these only.
+const OPENED: [Kind; 2] = [Kind::FilesSha1, Kind::FilesSha256];
 
 /// The two engines and what they did not agree on.
 struct Twins {
@@ -81,7 +84,17 @@ impl Twins {
 }
 
 fn place(checkout: &Path) -> RepositoryLocation {
-    common::native([]).open(checkout).unwrap()
+    let ask = |what: &str| run(checkout, &["rev-parse", "--path-format=absolute", what]).trim().to_string();
+    if ask("--show-ref-format") == "files" {
+        return common::native([]).open(checkout).unwrap();
+    }
+    // `Git::open` still refuses a reftable: the location is made by hand
+    RepositoryLocation {
+        common_directory: ask("--git-common-dir").into(),
+        git_directory: ask("--git-dir").into(),
+        worktree_path: Some(ask("--show-toplevel").into()),
+        is_bare: false,
+    }
 }
 
 fn id(checkout: &Path, revision: &str) -> String {
@@ -523,7 +536,7 @@ fn git_lines(directory: &Path, args: &[&str]) -> Vec<String> {
 /// The unstaged change of a submodule in each state of its checkout, and what the app counts as lost with it.
 #[test]
 fn what_changed_in_a_submodule_is_gits() {
-    for kind in KINDS {
+    for kind in OPENED {
         let fixture = formats::make(kind, "reads_pointer");
         let sandbox = &fixture.sandbox;
         let entry = with_submodule(&fixture, kind);
@@ -812,7 +825,7 @@ fn ignored_paths_filters_remotes_and_the_identity_are_gits() {
 /// A checkout whose status is refused still opens with what Git says about HEAD, the branch and its upstream.
 #[test]
 fn a_refused_status_and_the_other_ways_to_ask_are_gits() {
-    for kind in KINDS {
+    for kind in OPENED {
         let fixture = formats::make(kind, "reads_refused");
         let repo = &fixture.repo;
         let at = place(repo);
@@ -908,7 +921,9 @@ fn the_stamps_follow_gits_changes() {
             if (before.0 != after.0) != *moves {
                 wrong.push(format!("{args:?}: the repository's stamp, {:?}", after.0.compare_to(Some(&before.0))));
             }
-            if (before.1 != after.1) != *moves_stashes {
+            // (one list for all references of a reftable: another change moves the stamp of the stashes too)
+            let another = kind.is_reftable() && before.1 != after.1 && before.0 != after.0;
+            if (before.1 != after.1) != *moves_stashes && !another {
                 wrong.push(format!("{args:?}: the stamp of the stashes"));
             }
         }

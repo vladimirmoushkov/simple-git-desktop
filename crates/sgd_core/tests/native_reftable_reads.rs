@@ -469,6 +469,50 @@ fn an_onbranch_include_follows_a_switch() {
     }
 }
 
+/// The checkout of a submodule with a reftable: its commit and branch, and a stamp that follows each change of them.
+#[test]
+fn the_head_of_a_submodule_is_what_git_says() {
+    for kind in KINDS {
+        let fixture = formats::make(kind, "submodule_head");
+        let inner = fixture.repo.join("library");
+        run(&fixture.repo, &["clone", "--quiet", "--no-hardlinks", ".", "library"]);
+        if kind.is_reftable() {
+            run(&inner, &["refs", "migrate", "--ref-format=reftable"]);
+        }
+        run(&fixture.repo, &["add", "--force", "library"]);
+        fixture.sandbox.write(&fixture.repo, ".gitmodules", "[submodule \"library\"]\n\tpath = library\n\turl = .\n");
+        let git = common::native([]);
+        let entry = || git.list_submodules(&location(&fixture.repo)).unwrap().remove(0);
+        let check = |what: &str, args: &[&str], branch: Option<&str>, born: bool| {
+            let before = entry();
+            let list = inner.join(".git").join("reftable").join("tables.list");
+            let time = kind.is_reftable().then(|| std::fs::metadata(&list).unwrap().modified().unwrap());
+            if !args.is_empty() {
+                run(&inner, args);
+                if let Some(time) = time {
+                    std::fs::File::options().write(true).open(&list).unwrap().set_modified(time).unwrap();
+                }
+            }
+            let after = entry();
+            let head = born.then(|| run(&inner, &["rev-parse", "HEAD"]).trim().to_string());
+            assert_eq!((after.head, after.branch.as_deref()), (head, branch), "{kind:?}, {what}");
+            assert_eq!(before.stamp == after.stamp, args.is_empty(), "{kind:?}, {what}: the stamp");
+        };
+        check("as cloned", &[], Some("main"), true);
+        check("a commit", &["commit", "--quiet", "--allow-empty", "-m", "inside"], Some("main"), true);
+        check("the branch moves", &["update-ref", "refs/heads/main", "HEAD~1"], Some("main"), true);
+        check("another branch", &["switch", "--quiet", "-c", "größe"], Some("größe"), true);
+        check("detached", &["switch", "--quiet", "--detach"], None, true);
+        check("unborn", &["symbolic-ref", "HEAD", "refs/heads/unborn"], Some("unborn"), false);
+        // damaged tables: not known, which is not the same as a branch without a commit
+        if kind.is_reftable() {
+            damage(&inner.join(".git"));
+            let entry = entry();
+            assert_eq!((entry.head, entry.branch), (None, None), "{kind:?}");
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------------------------- locks left behind
 
 #[test]

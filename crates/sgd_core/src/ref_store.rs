@@ -53,7 +53,7 @@ pub(crate) fn head_bytes(git_dir: &Path) -> std::io::Result<Vec<u8>> {
     }
     let file = std::fs::read(path)?;
     if file.trim_ascii_end() == HEAD_BESIDE_TABLES || uses_tables(git_dir)? {
-        return record(git_dir, "HEAD")?.ok_or_else(|| std::io::Error::other("the reference table has no HEAD"));
+        return record(git_dir, b"HEAD")?.ok_or_else(|| std::io::Error::other("the reference table has no HEAD"));
     }
     Ok(file)
 }
@@ -76,9 +76,9 @@ pub(crate) fn uses_tables(git_dir: &Path) -> std::io::Result<bool> {
 const HEAD_BESIDE_TABLES: &[u8] = b"ref: refs/heads/.invalid";
 
 /// What a table has for `name`, in the words of a reference's file.
-fn record(git_dir: &Path, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn record(git_dir: &Path, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
     let ids = Format::named_in(&crate::object_id::own_config(git_dir)).map_err(unread_table)?;
-    let value = git2::reftable_read(git_dir, ids.to_git2(), name.as_bytes()).map_err(unread_table)?;
+    let value = git2::reftable_read(git_dir, ids.to_git2(), name).map_err(unread_table)?;
     Ok(value.map(|value| match value {
         git2::RefValue::Symbolic(name) => [b"ref: ", name.as_slice(), b"\n"].concat(),
         git2::RefValue::Id(id) => format!("{id}\n").into_bytes(),
@@ -114,7 +114,7 @@ impl Pseudo {
 /// Whether the worktree with the Git folder `git_dir` has this pseudo reference; an error when its table cannot be read.
 pub(crate) fn pseudo_is_set(git_dir: &Path, which: Pseudo) -> std::io::Result<bool> {
     match uses_tables(git_dir)? {
-        true => Ok(record(git_dir, which.name())?.is_some()),
+        true => Ok(record(git_dir, which.name().as_bytes())?.is_some()),
         false => Ok(git_dir.join(which.name()).is_file()),
     }
 }
@@ -128,7 +128,7 @@ pub(crate) fn has_pseudo(git_dir: &Path, which: Pseudo) -> bool {
 /// What it holds, as Git writes its file: an id and a line break. `NotFound` only when it is not set.
 pub(crate) fn pseudo_bytes(git_dir: &Path, which: Pseudo) -> std::io::Result<Vec<u8>> {
     match uses_tables(git_dir)? {
-        true => record(git_dir, which.name())?.ok_or_else(|| std::io::ErrorKind::NotFound.into()),
+        true => record(git_dir, which.name().as_bytes())?.ok_or_else(|| std::io::ErrorKind::NotFound.into()),
         false => std::fs::read(git_dir.join(which.name())),
     }
 }

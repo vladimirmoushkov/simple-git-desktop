@@ -27,7 +27,7 @@ use crate::process::{git_error, unsupported_error};
 use crate::{Cancel, Git, model::RepositoryLocation};
 use anyhow::Result;
 use git2::{Oid, Repository, RepositoryState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const OP: &str = "update submodules";
 const GITLINK: u32 = 0o160000;
@@ -43,6 +43,24 @@ pub(crate) struct Written {
     pub files: Vec<PathBuf>,
     /// The empty folders of the submodules inside the new one (a gitlink is a folder, never a file).
     pub folders: Vec<PathBuf>,
+    /// The files are there and the index has them: a later failure (HEAD, a hook) takes nothing back.
+    pub kept: bool,
+}
+
+impl Written {
+    /// The paths `changes` creates in `workdir`.
+    fn record(&mut self, workdir: &Path, changes: &[Change]) {
+        for change in changes {
+            if let Some((_, mode)) = change.new {
+                let path = workdir.join(&change.path);
+                if mode == GITLINK {
+                    self.folders.push(path);
+                } else {
+                    self.files.push(path);
+                }
+            }
+        }
+    }
 }
 
 fn announce(hooks: &mut HookSet, state: &str, line: &[u8], cancel: &Cancel, strength: Strength) -> Result<()> {
@@ -96,16 +114,7 @@ pub(crate) fn write_new_files(
     // Recorded only now, after the proof: a path the proof refused (a file another program made in the folder while the clone
     // ran) was never this call's, and the take-back must not remove it. Before the proof the plan was recorded, and a refusal
     // took back files the engine had not written (G3 H2).
-    for change in &changes {
-        if let Some((_, mode)) = change.new {
-            let path = workdir.join(&change.path);
-            if mode == GITLINK {
-                written.folders.push(path);
-            } else {
-                written.files.push(path);
-            }
-        }
-    }
+    written.record(&workdir, &changes);
     let git_dir = repo.path().to_path_buf();
     let applied = worktree_writer::apply(token, &mut txn.index).map_err(|stopped| {
         if stopped.changed {
@@ -135,10 +144,15 @@ pub(crate) fn write_new_files(
 
 /// `git checkout -q <target>` in the populated submodule at `location`: the files, the index and HEAD (detached) move from
 /// HEAD to `target`. Returns the notices of files that could not be handled (named, left as they were).
+///
+/// With `emptied`, it is `git checkout -q -f <target>` in a folder that was emptied and connected again to the repository
+/// it had (`git submodule deinit` keeps that, with its index, in which the caller found nothing staged): every file is
+/// written, also when HEAD is at `target` already. `emptied` receives what the move can create, as in [`write_new_files`].
 pub(crate) fn check_out_detached(
     git: &Git,
     location: &RepositoryLocation,
     target: Oid,
+    mut emptied: Option<&mut Written>,
     cancel: &Cancel,
 ) -> Result<Vec<String>> {
     cancel.check()?;
@@ -147,7 +161,7 @@ pub(crate) fn check_out_detached(
     refuse_state(&repo)?;
     let head = HeadState::read(&repo)?;
     let from = head.commit();
-    if from == Some(target) {
+    if from == Some(target) && emptied.is_none() {
         return Ok(Vec::new());
     }
     let who = {
@@ -156,9 +170,14 @@ pub(crate) fn check_out_detached(
     };
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &HOOKS)?;
-    let changes = changes_between(&repo, from, target)?;
+    let changes = changes_between(&repo, from.filter(|_| emptied.is_none()), target)?;
     let request = MoveRequest { git, location, operation: OP, wording: CHECKOUT, changes: &changes };
-    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)?;
+    let index = match emptied {
+        // (its entries would say that the files are there)
+        Some(_) => native_write::format_of(&repo)?.new_index(),
+        None => repo.index(),
+    };
+    let first = worktree_guard::prove_move(&request, &repo, &index.map_err(|e| native_write::fatal(&e))?)?;
     cancel.check()?;
 
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
@@ -194,6 +213,11 @@ pub(crate) fn check_out_detached(
         if let Err(error) = owner.locked_index(&repo.path().join("index.lock")) {
             return Err(stop(&mut hooks, error));
         }
+        if emptied.is_some()
+            && let Err(error) = txn.index.clear()
+        {
+            return Err(stop(&mut hooks, native_write::fatal(&error)));
+        }
         let token = if first.still_valid(&txn.index) {
             first
         } else {
@@ -204,7 +228,14 @@ pub(crate) fn check_out_detached(
         };
         let git_dir = repo.path().to_path_buf();
         let old_label = head.reflog_name();
+        let taken_back = emptied.is_some();
         let halfway = |cause: String| -> anyhow::Error {
+            if taken_back {
+                let text = format!(
+                    "The files of {target} could not be written; those that were are taken back. Cause: {cause}"
+                );
+                return native_write::partial_error(OP, text);
+            }
             native_write::partial_error(
                 OP,
                 format!(
@@ -214,6 +245,9 @@ pub(crate) fn check_out_detached(
                 ),
             )
         };
+        if let Some(written) = emptied.as_deref_mut() {
+            written.record(location.worktree_path.as_deref().expect("checked by open_for_write"), &changes);
+        }
         // Git's checkout refreshes the index first, while the files and the attributes are still those of the old commit:
         // see `native_write::refresh`.
         let replaced = changes.iter().map(|change| change.path.as_str());
@@ -238,14 +272,19 @@ pub(crate) fn check_out_detached(
         if let Err(error) = txn.commit_if_changed() {
             return Err(stop(&mut hooks, halfway(format!("the index could not be saved ({})", error.message()))));
         }
+        if let Some(written) = emptied {
+            written.kept = true;
+        }
         worktree_writer::forget_record(&git_dir);
         // Git writes its index for every checkout, a move to a commit with the same tree too, and says so to the hook
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
+        // (Git logs no move of a detached HEAD to where it is)
+        let already = from == Some(target) && old_label == target.to_string();
         let message = format!("checkout: moving from {old_label} to {target}");
         let entry = LogEntry { old: from.unwrap_or(zero_beside(target)), new: target, who: &who, message: &message };
         let moved = native_write::failpoint("submodule:head")
             .map_err(|e| git_error(format!("fatal: cannot write HEAD: {e}"), 128))
-            .and_then(|()| lock.write_detached(target, Some(entry)));
+            .and_then(|()| lock.write_detached(target, (!already).then_some(entry)));
         if let Err(error) = moved {
             return Err(stop(
                 &mut hooks,

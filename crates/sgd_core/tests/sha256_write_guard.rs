@@ -3,8 +3,7 @@
 //!
 //! 1. Every public method of `Git` is in one of the lists below, so a new one has to be put into one.
 //! 2. Every write is called in a repository of each kind, with arguments that work in the same SHA-1 repository, and is
-//!    refused by name with nothing changed, or is proven ([`PROVEN_WITH_SHA256`]) and works. `Git::open` refuses a reftable repository too, so its location is made by
-//!    hand: the guard is there without that refusal.
+//!    refused by name with nothing changed, or is proven ([`PROVEN_WITH_SHA256`]) and works.
 //! 3. Every read is called in both and changes nothing, so a write among the reads is found.
 
 mod common;
@@ -87,18 +86,7 @@ fn slashed(path: &Path) -> String {
 }
 
 fn location(checkout: &Path) -> RepositoryLocation {
-    let ask = |what: &str| PathBuf::from(run(checkout, &["rev-parse", "--path-format=absolute", what]).trim());
-    let common_directory = ask("--git-common-dir");
-    if !common_directory.join("reftable").is_dir() {
-        return common::native([]).open(checkout).unwrap();
-    }
-    // `Git::open` refuses this one for now
-    RepositoryLocation {
-        common_directory,
-        git_directory: ask("--git-dir"),
-        worktree_path: Some(ask("--show-toplevel")),
-        is_bare: false,
-    }
+    common::native([]).open(checkout).unwrap()
 }
 
 impl Scene {
@@ -733,7 +721,7 @@ fn refused_with(kind: Kind, word: &str) -> Vec<String> {
 fn no_read_changes_a_repository() {
     let mut wrong = Vec::new();
     let mut errors = Vec::new();
-    for kind in [Kind::FilesSha256, Kind::FilesSha1] {
+    for kind in [Kind::FilesSha1, Kind::FilesSha256, Kind::ReftableSha1, Kind::ReftableSha256] {
         let mut failed = Vec::new();
         for with_submodule in [false, true] {
             let rows = if with_submodule { submodule_reads() } else { reads() };
@@ -761,7 +749,9 @@ fn no_read_changes_a_repository() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // what was not read was not tried either: only what the engine has for no repository may fail
-    assert_eq!(errors[0], errors[1], "reads that fail with SHA-256 (left) and with SHA-1 (right)");
+    for other in &errors[1..] {
+        assert_eq!(other, &errors[0], "reads that fail in another format (left) and with SHA-1 and files (right)");
+    }
 }
 
 /// Another repository can be put into the folder after it was opened: the format is read again under the lock.

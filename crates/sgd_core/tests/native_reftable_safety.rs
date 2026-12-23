@@ -305,6 +305,35 @@ fn a_file_that_is_being_read_can_be_replaced() {
     drop(handle);
 }
 
+/// As above for a reflog that is appended to. libgit2 closes it after the line, so its open is called here by itself, with
+/// the flags of the append (`refdb_fs.c`).
+#[cfg(windows)]
+#[test]
+fn a_log_that_is_appended_to_can_be_replaced() {
+    use std::ffi::{CString, c_char, c_int};
+    unsafe extern "C" {
+        fn p_open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn _close(file: c_int) -> c_int;
+    }
+    const WRONLY: c_int = 0x0001;
+    const APPEND: c_int = 0x0008;
+    const CREAT: c_int = 0x0100;
+    let sandbox = Sandbox::new("safety_append");
+    let (repo, _) = repository(&sandbox, "repo", 1); // (libgit2 is started)
+    let (log, new) = (repo.join("log"), repo.join("log.lock"));
+    let path = CString::new(log.to_str().unwrap()).unwrap();
+    for (flags, replaced) in [(WRONLY | CREAT | APPEND, true), (WRONLY | CREAT, false)] {
+        std::fs::write(&log, "old\n").unwrap();
+        std::fs::write(&new, "new\n").unwrap();
+        let file = unsafe { p_open(path.as_ptr(), flags, 0o666 as c_int) };
+        assert!(file >= 0, "{flags}: {}", std::io::Error::last_os_error());
+        let renamed = std::fs::rename(&new, &log);
+        assert_eq!(renamed.is_ok(), replaced, "{flags}: {renamed:?}");
+        assert_eq!(unsafe { _close(file) }, 0);
+        assert_eq!(std::fs::read(&log).unwrap(), if replaced { b"new\n" } else { b"old\n" });
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ killed writers
 
 const WRITER_IN: &str = "SGD_TEST_REFTABLE_WRITER_IN";

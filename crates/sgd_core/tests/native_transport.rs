@@ -478,6 +478,44 @@ fn a_fetch_cancelled_during_the_pack_leaves_no_reference_and_no_pack() {
     assert_eq!(rev(&clone, "origin/main"), rev(&seed, "main"));
 }
 
+/// A request is sent as it is written: its head and its body are two writes, and the second one does not wait for the
+/// server's acknowledgement of the first (libgit2 patch 23). Asked of the engine's own socket while it waits for an answer.
+#[cfg(unix)]
+#[test]
+fn a_connection_sends_small_requests_at_once() {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    gated!();
+    let scratch = Scratch::new("http_at_once");
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let listener = match std::net::TcpListener::bind(address) {
+            Ok(listener) => listener,
+            Err(error) if address.starts_with('[') => {
+                println!("no IPv6 here: {error}");
+                continue;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let here = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut connection, client) = listener.accept().unwrap();
+            assert!(connection.read(&mut [0; 4096]).unwrap() > 0, "a request");
+            let set = (3..4096).find_map(|number| {
+                // SAFETY: the number may be any file of this process, or none. It is only asked for its addresses and the
+                // option, and never closed here.
+                let socket = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(number) });
+                (socket.local_addr().ok()? == client && socket.peer_addr().ok()? == here)
+                    .then(|| socket.nodelay().unwrap())
+            });
+            connection.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            set
+        });
+        let into = scratch.path(if here.is_ipv6() { "six" } else { "four" });
+        engine().clone_repository(&format!("http://{here}/a.git"), &into, &Cancel::new(), None).unwrap_err();
+        assert_eq!(server.join().unwrap(), Some(true), "{here}");
+    }
+}
+
 /// The server is told the newest commits first, whatever the order of the names, and a commit several references are at
 /// once (libgit2 patch 21 sorts them at once; it put them in their places one by one).
 #[test]

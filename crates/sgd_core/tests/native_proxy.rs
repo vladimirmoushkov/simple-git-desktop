@@ -459,7 +459,9 @@ fn the_variables_name_the_proxy_as_for_git() {
         ],
     );
     let names: Vec<&str> = refusals.iter().map(|(setting, _)| setting.as_str()).collect();
-    assert_eq!(names, ["http_proxy", "all_proxy", "ALL_PROXY"]);
+    // (the names of variables have no case on Windows: the one asked for first is found, and named)
+    let capitals = if cfg!(windows) { "all_proxy" } else { "ALL_PROXY" };
+    assert_eq!(names, ["http_proxy", "all_proxy", capitals]);
 }
 
 /// On Windows the names of variables have no case; elsewhere `HTTP_PROXY` is not read, as a web server sets it from a

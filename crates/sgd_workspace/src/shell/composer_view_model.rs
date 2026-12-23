@@ -847,8 +847,11 @@ impl ComposerViewModel {
         self.session(cx)?.write_blocked(WriteKind::UndoCommit)
     }
 
-    /// What Undo will actually do (inconsistency 5: it depends on the index).
+    /// What Undo will actually do (inconsistency 5: it depends on the index), or why this repository does not offer it.
     pub fn undo_tooltip(&self, cx: &App) -> String {
+        if let Some(reason) = self.undo_not_offered(cx) {
+            return reason;
+        }
         match &self.pending {
             None => "Undo the latest local commit".to_string(),
             Some(pending) if !self.changes.read(cx).staged().is_empty() => {

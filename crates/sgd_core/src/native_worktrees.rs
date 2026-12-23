@@ -30,6 +30,7 @@ use crate::native_write::guards::{self, BranchVerb, UsesOf, branch_in_use_error,
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
+use crate::native_write::remote_rules;
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
@@ -524,27 +525,14 @@ fn resolve_start(repo: &Repository, typed: &str) -> Result<Start> {
 
 /// The remote a tracking branch belongs to and the branch of that remote it follows, by the remotes' fetch rules.
 fn tracking_for(repo: &Repository, tracking_ref: &str) -> Result<Option<(String, String)>> {
-    let remotes = repo.remotes().map_err(|e| crate::native_write::fatal(&e))?;
-    let mut matches: Vec<(String, String)> = Vec::new();
-    for remote in (0..remotes.len()).filter_map(|at| remotes.get(at).ok().flatten()) {
-        let Ok(found) = repo.find_remote(remote) else { continue };
-        for spec in found.refspecs() {
-            if spec.direction() != git2::Direction::Fetch {
-                continue;
-            }
-            let (Ok(src), Ok(dst)) = (spec.src(), spec.dst()) else { continue };
-            if let (Some(src_prefix), Some(dst_prefix)) = (src.strip_suffix('*'), dst.strip_suffix('*'))
-                && let Some(rest) = tracking_ref.strip_prefix(dst_prefix)
-            {
-                matches.push((remote.to_string(), format!("{src_prefix}{rest}")));
-            } else if dst == tracking_ref {
-                matches.push((remote.to_string(), src.to_string()));
-            }
-        }
-    }
+    let config = repo.config().map_err(|e| crate::native_write::fatal(&e))?;
+    let mut matches = remote_rules::sources_of(&config, tracking_ref, ADD)?;
     match matches.len() {
         0 => Ok(None),
-        1 => Ok(matches.pop()),
+        1 => {
+            let found = matches.remove(0);
+            Ok(Some((found.remote_name(ADD)?, found.reference_name(ADD)?)))
+        }
         _ => Err(unsupported_error(
             ADD,
             format!(

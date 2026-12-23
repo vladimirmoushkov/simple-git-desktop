@@ -150,7 +150,7 @@ const LOSSY: &[Place] = &[
     ("native_worktrees.rs", "refuse_unmakeable_name", 2, WINDOWS),
     ("native_worktrees.rs", "relocate", 2, "`written_path` refuses such a destination first"),
     ("native_worktrees.rs", "unlock", 1, TEXT),
-    ("native_write/branches.rs", "admin_folders", 1, "open LOW, writer: the path of a stale HEAD.lock"),
+    ("native_write/branches.rs", "finish_interrupted_rename", 1, SHOWN),
     ("native_write/branches.rs", "install", 1, SHOWN),
     ("native_write/branches.rs", "refuse_name_conflict", 1, SHOWN),
     ("native_write/branches.rs", "rename_branch", 1, SHOWN),
@@ -444,12 +444,7 @@ const SETTINGS: &[Place] = &[
         2,
         "a preferred remote that is not text leaves the name ambiguous, which is refused",
     ),
-    (
-        "native_write/branches.rs",
-        "tracking_from_head",
-        3,
-        "open LOW, writer: an upstream that is not text is not inherited",
-    ),
+    ("native_write/branches.rs", "tracking_from_head", 1, KEYWORD),
     ("native_write/commit.rs", "check_cleanup_value", 1, KEYWORD),
     ("native_write/commit.rs", "cleanup_mode", 1, KEYWORD),
     ("native_write/commit.rs", "commit", 1, KEYWORD),
@@ -524,10 +519,9 @@ const SETTINGS: &[Place] = &[
         2,
         "a host name is ASCII; without one a Match rule that asks for it does not apply",
     ),
-    ("object_id.rs", "named_in", 1, ERROR),
+    ("object_id.rs", "extension_in", 3, ERROR),
     ("other_repository.rs", "format_of_source", 1, "only \"not found\" is not set; any other error gives no answer"),
     ("process.rs", "variable_in", 1, COMMAND),
-    ("ref_store.rs", "tables_named_in", 1, ERROR),
     ("ref_store/head.rs", "take", 1, KEYWORD),
     ("ref_store/refs.rs", "packed_timeout", 1, KEYWORD),
     ("speed_up.rs", "read_native_refresh", 1, KEYWORD),
@@ -621,6 +615,10 @@ enum Shape {
     Lossy,
     Setting,
     File,
+    /// A setting's value is taken out of its entry.
+    Value,
+    /// The entry is asked whether it has one.
+    Asked,
 }
 
 #[test]
@@ -717,6 +715,15 @@ struct Open {
 fn is_place(shape: Shape, before: &str, word: &str, rest: &str) -> bool {
     let after = &rest[word.len()..];
     match shape {
+        // `value()` is a name other types use too: it counts in a file that reads configuration entries.
+        Shape::Value => {
+            let entries = ["ConfigEntry", "multivar(", "get_entry(", "entries(None)", "entries(Some("];
+            before.ends_with('.')
+                && after.starts_with("()")
+                && (word == "value_bytes"
+                    || word == "value" && entries.iter().any(|sign| before.contains(sign) || rest.contains(sign)))
+        }
+        Shape::Asked => word == "has_value",
         Shape::File => READERS.contains(&word) && after.starts_with('(') && !goes_to_the_caller(after),
         Shape::Lossy => CONVERSIONS.contains(&word) && (word != "display" || after.starts_with('(')),
         Shape::Setting => {
@@ -761,6 +768,37 @@ fn goes_to_the_caller(rest: &str) -> bool {
         }
     }
     false
+}
+
+/// git2's `ConfigEntry::value` and `value_bytes` panic for a setting written without a value, which Git allows for any
+/// name. A function that calls one of them asks `has_value` too, in every crate's sources.
+#[test]
+fn no_value_of_a_setting_is_read_before_it_is_known_to_be_there() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for member in std::fs::read_dir(crates).unwrap().map(|entry| entry.unwrap().path().join("src")) {
+        if member.is_dir() {
+            rust_files(&member, &mut files);
+        }
+    }
+    let mut read = 0;
+    let mut unasked = Vec::new();
+    for file in &files {
+        let name = file.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
+        if name.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(file).unwrap();
+        let asked: Vec<String> = places(&text, Shape::Asked).into_iter().map(|(_, function)| function).collect();
+        for (line, function) in places(&text, Shape::Value) {
+            read += 1;
+            if !asked.contains(&function) {
+                unasked.push(format!("{name}:{line}: `{function}` reads a value without has_value()"));
+            }
+        }
+    }
+    assert!(read > 10, "the reads of values were not found");
+    assert!(unasked.is_empty(), "{}", unasked.join("\n"));
 }
 
 /// The places of one file, as line and function; lossy conversions inside messages are left out. A small reader of
@@ -899,6 +937,10 @@ fn literal(rest: &str) -> Option<usize> {
 /// The lint itself: what it must find and what it must leave alone.
 #[test]
 fn the_lint_finds_each_kind_of_place() {
+    let value = "fn a(entry: &ConfigEntry) { let v = entry.value_bytes(); let t = entry.value(); }";
+    assert_eq!(places(value, Shape::Value).len(), 2);
+    assert_eq!(places("fn a(stamp: Stamp) { stamp.value(); }", Shape::Value), Vec::new());
+    assert_eq!(places("fn a(e: &ConfigEntry) { if e.has_value() { } }", Shape::Asked).len(), 1);
     for bad in [
         "fn a() { let name = String::from_utf8_lossy(&bytes); }",
         "fn a() { let name = path.to_string_lossy(); }",

@@ -136,3 +136,59 @@ fn a_rename_that_dies_after_the_new_name_is_made_is_found_and_finished() {
         assert!(interrupted_rename(&pair.location()).unwrap().is_none(), "{step}");
     }
 }
+
+/// A lock that is not the dead rename's stops it before the first change, whichever of the needed ones it is.
+#[test]
+fn an_interrupted_rename_is_not_begun_while_another_program_holds_a_lock() {
+    for held in ["HEAD.lock", "config.lock", "packed-refs.lock", "refs/heads/x/y.lock", "worktrees/w/HEAD.lock"] {
+        let (sb, pair) = died("rename_foreign_lock", "rename:new-ref");
+        let (d, folder) = (&pair.native, git_dir(&pair.native));
+        let found = found(&pair, held);
+        // (a second worktree on the old name)
+        let other = sb.path("w");
+        git_ok(d, &["worktree", "add", "-q", "--detach", other.to_str().unwrap(), "main"]);
+        std::fs::write(folder.join("worktrees/w/HEAD"), "ref: refs/heads/x\n").unwrap();
+        let lock = folder.join(held);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "theirs").unwrap();
+        // newer than the temporary name, so nobody takes it for the dead rename's
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new().write(true).open(&lock).unwrap().set_modified(later).unwrap();
+        let state = || (snapshot(d), kept(d), std::fs::read(folder.join("worktrees/w/HEAD")).unwrap());
+        let before = state();
+        let outcome = finish_interrupted_rename(&native(), &pair.location(), &found, &Cancel::new());
+        assert_eq!(state(), before, "{held}: something changed");
+        assert_eq!(std::fs::read(&lock).unwrap(), b"theirs", "{held}");
+        let error = format!("{:#}", outcome.expect_err(held));
+        assert!(error.contains(held.rsplit('/').next().unwrap()), "{held}: {error}");
+        // the lock is gone: it is finished, in both worktrees
+        std::fs::remove_file(&lock).unwrap();
+        finish_interrupted_rename(&native(), &pair.location(), &found, &Cancel::new()).unwrap();
+        for head in ["HEAD", "worktrees/w/HEAD"] {
+            assert_eq!(read(&folder, head), "ref: refs/heads/x/y\n", "{held}: {head}");
+        }
+        assert!(lock_files(d).is_empty(), "{held}: {:?}", lock_files(d));
+    }
+}
+
+/// The dead rename's own lock in the folder of a worktree whose name is not UTF-8 is found and removed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stale_lock_of_a_worktree_whose_name_is_not_utf8_is_removed() {
+    use std::os::unix::ffi::OsStrExt;
+    let (sb, pair) = died("rename_odd_worktree", "rename:new-ref");
+    let (d, folder) = (&pair.native, git_dir(&pair.native));
+    let other = sb.path("w");
+    git_ok(d, &["worktree", "add", "-q", "--detach", other.to_str().unwrap(), "main"]);
+    let odd = folder.join("worktrees").join(std::ffi::OsStr::from_bytes(b"w\xe9"));
+    std::fs::rename(folder.join("worktrees/w"), &odd).unwrap();
+    std::fs::write(other.join(".git"), [b"gitdir: ", odd.as_os_str().as_bytes(), b"\n"].concat()).unwrap();
+    std::fs::write(odd.join("HEAD"), "ref: refs/heads/x\n").unwrap();
+    std::fs::write(odd.join("HEAD.lock"), "").unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::OpenOptions::new().write(true).open(odd.join("HEAD.lock")).unwrap().set_modified(long_ago).unwrap();
+    let found = found(&pair, "odd worktree");
+    finish_interrupted_rename(&native(), &pair.location(), &found, &Cancel::new()).unwrap();
+    assert!(!odd.join("HEAD.lock").exists());
+    assert_eq!(std::fs::read(odd.join("HEAD")).unwrap(), b"ref: refs/heads/x/y\n");
+}

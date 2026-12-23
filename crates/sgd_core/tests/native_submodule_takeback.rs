@@ -210,3 +210,35 @@ fn an_add_of_a_submodule_keeps_the_modes_of_the_two_files() {
         }
     }
 }
+
+/// The repository of a submodule that comes back (Git keeps it in `modules`, without `core.worktree` after a switch to a
+/// commit that does not have the submodule) is connected again: its configuration has Git's text and keeps its mode.
+#[cfg(unix)]
+#[test]
+fn a_submodule_that_comes_back_keeps_the_mode_of_its_configuration() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut answers = Vec::new();
+    for engine in ["git", "native"] {
+        let sandbox = Sandbox::new("takeback_reuse_mode");
+        let (sup, far) = superproject(&sandbox, true, "");
+        std::fs::remove_file(sup.join(".git/index.lock")).unwrap();
+        git_ok(&sup, &["submodule", "add", &far, "libs"]);
+        let config = sup.join(".git/modules/libs/config");
+        git_ok(&sup, &["submodule", "deinit", "--force", "libs"]);
+        git_ok(&sup, &["submodule", "init", "libs"]);
+        git_try(&sup, &["config", "--file", config.to_str().unwrap(), "--unset", "core.worktree"]);
+        assert!(!text_of(&config).contains("worktree"), "{}", text_of(&config));
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if engine == "git" {
+            git_ok(&sup, &["submodule", "update", "--init", "libs"]);
+        } else {
+            let paths = ["libs".to_string()];
+            native().initialize_submodules(&location(&sup), &paths, None, &Cancel::new()).unwrap();
+        }
+        assert!(sup.join("libs/a.txt").exists(), "{engine}");
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode() & 0o777;
+        answers.push((mode, text_of(&config).replace(&far, "<far>")));
+    }
+    assert!(answers[0].0 == 0o600 && answers[0].1.contains("worktree = "), "{answers:?}");
+    assert_eq!(answers[1], answers[0]);
+}

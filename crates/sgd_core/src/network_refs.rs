@@ -411,8 +411,11 @@ pub(crate) struct Applied {
     /// the way (`Main` beside `main`). They are named to the person, never dropped silently.
     pub unkept: Vec<String>,
     /// A plain fetch writes what it can and then fails for the references it refused (a branch that is not a
-    /// fast-forward): the error to return after FETCH_HEAD is written.
+    /// fast-forward) or could not write (one somebody holds a lock of): the error to return after FETCH_HEAD is written.
     pub rejected: Option<anyhow::Error>,
+    /// One of them was refused by the rules. Git then leaves the remote's HEAD alone (`fetch.c`, `do_fetch`), and follows it
+    /// when references only could not be written.
+    pub refused: bool,
 }
 
 /// Sets and deletes references: all of them, or none (but see `unkept`). References whose names are no file names here, or
@@ -490,12 +493,16 @@ pub(crate) fn apply(
     by_libgit2.retain(changes);
     by_file.retain(changes);
     let mut transaction = repo.transaction().map_err(lock_error)?;
+    let mut left_out = Vec::new();
+    let mut locked: HashSet<&str> = HashSet::new();
     for update in &by_libgit2 {
-        transaction.lock_ref(&update.local).map_err(lock_error)?;
+        match lock(&mut transaction, &current, &update.local, partial)? {
+            Some(why) => left_out.push(why),
+            None => _ = locked.insert(&update.local),
+        }
     }
     // Decided under the locks: what each of the others is now.
     let to_file: HashSet<&str> = by_file.iter().map(|update| update.local.as_str()).collect();
-    let locked: HashSet<&str> = by_libgit2.iter().map(|update| update.local.as_str()).collect();
     let mut refused = Vec::new();
     let mut writes = Vec::new();
     for update in updates {
@@ -514,14 +521,10 @@ pub(crate) fn apply(
         }
     }
     // a plain fetch writes the others and then fails for these (`partial`); an atomic one writes nothing
-    let mut rejected_error = None;
-    if !refused.is_empty() {
-        if !partial {
-            return Err(rejected(&refused));
-        }
-        rejected_error = Some(rejected(&refused));
+    if !partial && !refused.is_empty() {
+        return Err(rejected(&refused, &[]));
     }
-    let rejected = rejected_error;
+    let rejected = (!refused.is_empty() || !left_out.is_empty()).then(|| rejected(&refused, &left_out));
     let mut file_sets: Vec<(String, Oid)> = Vec::new();
     for (update, change) in &writes {
         if to_file.contains(update.local.as_str()) {
@@ -567,7 +570,7 @@ pub(crate) fn apply(
             1,
         ));
     }
-    Ok(Applied { unkept, rejected })
+    Ok(Applied { unkept, rejected, refused: !refused.is_empty() })
 }
 
 /// The references a prune deletes, locked; `None` when there are none.
@@ -587,9 +590,41 @@ fn finish_pruned(repo: &Repository, deletion: Deletion) -> Result<()> {
     deletion.finish()
 }
 
-/// What Git says when some references are not updated.
-fn rejected(refused: &[(&Update, Refusal)]) -> anyhow::Error {
-    let mut text = String::new();
+/// Locks a reference that is to be written. With `leave_out` (a plain fetch) one that is locked by somebody else, or that
+/// another one is in the way of, is left out: the answer is why. Git writes the others then, and fails at the end
+/// (`fetch.c`, `commit_ref_transaction`; `refs.c`, `ref_transaction_maybe_set_rejected`). An atomic fetch stops.
+fn lock(
+    transaction: &mut git2::Transaction<'_>,
+    current: &Current<'_>,
+    name: &str,
+    leave_out: bool,
+) -> Result<Option<String>> {
+    let why = match current.in_the_way(name) {
+        Some(other) => {
+            format!("'{other}' exists; cannot create '{name}'\nhint: a stale branch may be in the way; try pruning.")
+        }
+        None => match transaction.lock_ref(name) {
+            Ok(()) => return Ok(None),
+            // (reftables have one lock for all)
+            Err(error) if error.code() == git2::ErrorCode::Locked && !current.has_tables() => {
+                error.message().to_string()
+            }
+            Err(error) => return Err(lock_error(error)),
+        },
+    };
+    let text = format!("error: cannot lock ref '{name}': {why}");
+    if leave_out { Ok(Some(text)) } else { Err(crate::process::git_error(text, 1)) }
+}
+
+/// What Git says when some references are not updated: `refused` by the rules, `left_out` because they could not be locked.
+fn rejected(refused: &[(&Update, Refusal)], left_out: &[String]) -> anyhow::Error {
+    let mut text = left_out.join("\n");
+    if refused.is_empty() {
+        return crate::process::git_error(text, 1);
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
     for (update, reason) in refused {
         let why = match reason {
             Refusal::NonFastForward => "non-fast-forward",
@@ -604,13 +639,13 @@ fn rejected(refused: &[(&Update, Refusal)]) -> anyhow::Error {
 }
 
 /// What Git says when a reference is no longer what it was when the fetch looked.
-fn moved(name: &str, now: Option<Oid>, expected: Option<Oid>) -> anyhow::Error {
+fn moved(name: &str, now: Option<Oid>, expected: Option<Oid>) -> String {
     let shown = |id: Option<Oid>| id.map(|id| id.to_string()).unwrap_or_default();
     let text = match now {
         Some(_) => format!("is at {} but expected {}", shown(now), shown(expected)),
         None => format!("unable to resolve reference '{name}'"),
     };
-    crate::process::git_error(format!("error: cannot lock ref '{name}': {text}"), 1)
+    format!("error: cannot lock ref '{name}': {text}")
 }
 
 fn lock_error(error: git2::Error) -> anyhow::Error {
@@ -798,30 +833,45 @@ pub(crate) fn apply_with_hooks(
     let remove = |repo: &Repository| -> std::result::Result<(), anyhow::Error> {
         lock_pruned(repo, deletes, &[])?.map_or(Ok(()), |deletion| finish_pruned(repo, deletion))
     };
-    let write = |repo: &Repository, with_deletes: bool| -> std::result::Result<(), anyhow::Error> {
+    // (the answer: why references were left out, which only a plain fetch does)
+    let write = |repo: &Repository, with_deletes: bool| -> std::result::Result<Vec<String>, anyhow::Error> {
+        let leave_out = batching == Batching::Plain;
         let deletion = if with_deletes { lock_pruned(repo, deletes, &[])? } else { None };
         let mut transaction = repo.transaction().map_err(lock_error)?;
+        // (a plain fetch has pruned since)
+        let now = (leave_out && has_deletes).then(|| Current::read(repo));
+        let mut left_out = Vec::new();
+        let mut locked = Vec::new();
         for &index in &order {
-            transaction.lock_ref(&writes[index].0.local).map_err(lock_error)?;
+            match lock(&mut transaction, now.as_ref().unwrap_or(&current), &writes[index].0.local, leave_out)? {
+                Some(why) => left_out.push(why),
+                None => locked.push(index),
+            }
         }
         // The hook has seen what each reference was. Git compares it under the lock where it moves a branch (`fetch.c`,
         // `update_local_ref`: `check_old`), and overwrites a tag or a reference that was not there.
-        for &index in &order {
+        let mut kept = Vec::new();
+        for index in locked {
             let (update, change, old) = &writes[index];
             let checked =
                 !update.local.starts_with("refs/tags/") && matches!(change, Change::FastForward | Change::Forced);
             let now = checked.then(|| repo.refname_to_id(&update.local).ok()).flatten();
-            if checked && now != *old {
-                return Err(moved(&update.local, now, *old));
+            if !checked || now == *old {
+                kept.push(index);
+            } else if leave_out {
+                left_out.push(moved(&update.local, now, *old));
+            } else {
+                return Err(crate::process::git_error(moved(&update.local, now, *old), 1));
             }
         }
-        for &index in &order {
+        for index in kept {
             let (update, change, _) = &writes[index];
             let message = reflog_message(label, &update.local, *change);
             transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
         }
         transaction.commit().map_err(lock_error)?;
-        deletion.map_or(Ok(()), |deletion| finish_pruned(repo, deletion))
+        deletion.map_or(Ok(()), |deletion| finish_pruned(repo, deletion))?;
+        Ok(left_out)
     };
     let mut rejected_error = None;
     match batching {
@@ -832,7 +882,7 @@ pub(crate) fn apply_with_hooks(
                 if !all.is_empty() {
                     free(hooks, "aborted", &all);
                 }
-                return Err(stop(rejected(&refused), 0));
+                return Err(stop(rejected(&refused, &[]), 0));
             }
             let at = |error| stop(error, kept);
             gate(hooks, "preparing", &all, &[all.as_str()], cancel).map_err(at)?;
@@ -882,17 +932,21 @@ pub(crate) fn apply_with_hooks(
             let at = |error| stop(error, kept);
             gate(hooks, "preparing", &upd, &[upd.as_str()], cancel).map_err(at)?;
             gate(hooks, "prepared", &upd, &[upd.as_str()], cancel).map_err(at)?;
-            if let Err(error) = cancel.check().map_err(anyhow::Error::from).and_then(|()| write(repo, false)) {
-                free(hooks, "aborted", &upd);
-                return Err(stop(error, kept));
-            }
+            let left_out = match cancel.check().map_err(anyhow::Error::from).and_then(|()| write(repo, false)) {
+                Ok(left_out) => left_out,
+                Err(error) => {
+                    free(hooks, "aborted", &upd);
+                    return Err(stop(error, kept));
+                }
+            };
+            // (Git names those it left out here, too)
             free(hooks, "committed", &upd);
-            if !refused.is_empty() {
-                rejected_error = Some(rejected(&refused));
+            if !refused.is_empty() || !left_out.is_empty() {
+                rejected_error = Some(rejected(&refused, &left_out));
             }
         }
     }
-    Ok(Applied { unkept: Vec::new(), rejected: rejected_error })
+    Ok(Applied { unkept: Vec::new(), rejected: rejected_error, refused: !refused.is_empty() })
 }
 
 /// `remote.<name>.followRemoteHEAD` (else `fetch.followRemoteHEAD`): what a fetch does with `refs/remotes/<name>/HEAD`
@@ -975,6 +1029,33 @@ fn head_differs_warning(
     text
 }
 
+/// The reflog's line for a remote's HEAD that was pointed at a branch (Git: "fetch"), which libgit2 writes for none but the
+/// repository's own HEAD. As with every reflog, one that cannot be written stops nothing. (Reftables hold theirs themselves.)
+fn log_followed_head(repo: &Repository, name: &str, old: Option<Oid>) {
+    use crate::ref_store::{log_file, log_identity};
+    use std::io::Write;
+    let common = repo.commondir();
+    let (false, Ok(new), Ok(who)) = (crate::ref_store::has_tables(common), repo.refname_to_id(name), committer(repo))
+    else {
+        return;
+    };
+    let log = log_file(common, name);
+    let Ok(config) = repo.config() else { return };
+    let made = match config_value::text(&config, "core.logAllRefUpdates") {
+        Ok(None) => !repo.is_bare(),
+        Ok(setting) => crate::ref_store::logs_head(&setting),
+        // (no value: true)
+        Err(unusable) => unusable.why == config_value::Why::NoValue,
+    };
+    if !made && !log.is_file() {
+        return;
+    }
+    let _ = log.parent().map(std::fs::create_dir_all);
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
+        let _ = writeln!(file, "{} {new} {}\tfetch", old.unwrap_or(zero_beside(new)), log_identity(&who));
+    }
+}
+
 /// After a fetch of all of a remote's branches: `refs/remotes/<remote>/HEAD` follows the remote's HEAD branch, which is
 /// `target` here (its remote-tracking branch). Git announces it to the `reference-transaction` hook as one more
 /// transaction: `preparing` with the link as the new value (the line has no old value, it reads all zeros), and, when
@@ -1026,10 +1107,14 @@ pub(crate) fn follow_remote_head(
     } else if !needs {
         return Ok(None);
     }
+    let old = repo.refname_to_id(&name).ok();
     let written = repo
         .reference_symbolic(&name, target, true, "fetch: the remote's HEAD")
         .map(|_| ())
         .map_err(|error| crate::process::git_error(format!("error: cannot update {name}: {}", error.message()), 1));
+    if written.is_ok() {
+        log_followed_head(repo, &name, old);
+    }
     if let Some(hooks) = hooks {
         match &written {
             Ok(()) => free(hooks, "committed", &line),

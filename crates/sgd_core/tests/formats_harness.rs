@@ -8,7 +8,6 @@ mod formats;
 
 use common::run;
 use formats::{Fixture, Kind, hex};
-use sgd_core::unsupported;
 use std::path::{Path, PathBuf};
 
 fn read(path: &Path) -> Vec<u8> {
@@ -207,38 +206,21 @@ fn a_second_fixture_is_a_twin_until_one_changes() {
     assert_ne!(ours.answers(), theirs.answers(), "{kind:?}: the file's content differs");
 }
 
-/// Until the engine reads a format, opening such a repository is refused with a sentence that names the format, from
-/// every folder a person can open, and no file is written, added, deleted or touched. (The phase that reads a kind takes
-/// it out of this list.)
+/// Each kind opens from every folder a person can open, its changes are Git's, and no file is written, added, deleted or
+/// touched.
 #[test]
-fn the_engine_refuses_the_new_kinds_by_name_and_changes_nothing() {
+fn the_engine_opens_every_kind_and_changes_nothing() {
     for kind in Kind::ALL {
-        let fixture = formats::make(kind, "formats_refused");
+        let fixture = formats::make(kind, "formats_opened");
         let before = formats::snapshot(&fixture.sandbox.root);
         assert!(before.len() > 50, "{kind:?}: the snapshot holds the repository ({} entries)", before.len());
         let source = fixture.repo.join("src");
         for folder in fixture.checkouts().into_iter().chain([source.as_path()]) {
             let git = common::native(Vec::new());
-            let opened = git.open(folder);
-            if !kind.is_reftable() {
-                // the kinds the engine reads: the repository opens, and its changes are Git's
-                let location = opened.unwrap_or_else(|error| panic!("{}: {error:#}", folder.display()));
-                let status = git.status(&location).unwrap_or_else(|error| panic!("{}: {error:#}", folder.display()));
-                let expected = formats::status(folder).lines().filter(|line| !line.starts_with('#')).count();
-                assert_eq!(status.changes.len(), expected, "{}", folder.display());
-                continue;
-            }
-            let error = opened.expect_err("a kind the engine does not read");
-            let refusal = unsupported(&error).unwrap_or_else(|| panic!("{kind:?}: {error:#}"));
-            assert_eq!(refusal.operation, "open this repository", "{kind:?}");
-            // libgit2 1.9 names the extension or its value, the engine on libgit2 2.0 the format
-            let words =
-                refusal.requirement.to_lowercase().replace("sha-256", "sha256").replace("refstorage", "reftable");
-            assert!(
-                words.contains("reftable") || (kind.is_sha256() && words.contains("sha256")),
-                "{kind:?}: {}",
-                refusal.requirement
-            );
+            let location = git.open(folder).unwrap_or_else(|error| panic!("{}: {error:#}", folder.display()));
+            let status = git.status(&location).unwrap_or_else(|error| panic!("{}: {error:#}", folder.display()));
+            let expected = formats::status(folder).lines().filter(|line| !line.starts_with('#')).count();
+            assert_eq!(status.changes.len(), expected, "{}", folder.display());
             assert!(git.cli_attempts().is_empty(), "{kind:?}: {:?}", git.cli_attempts());
         }
         assert!(formats::snapshot(&fixture.sandbox.root) == before, "{kind:?}: something in the repository changed");

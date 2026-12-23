@@ -45,8 +45,10 @@ use super::identity::{self, Ident};
 use super::index_txn::IndexTxn;
 use super::lock_owner::SwitchOwner;
 use super::refs::{self, HeadState};
+use super::remote_rules::{self, Mapped};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
+use crate::config_value::{self, Choose};
 use crate::object_id::{Format, zero_beside};
 use crate::process::{git_error, unsupported_error};
 use crate::ref_store::{
@@ -241,8 +243,10 @@ fn tracking_from_head(repo: &Repository, head: &HeadState) -> Result<Option<(Str
     let upstream = match mode.as_str() {
         "always" => (".".to_string(), branch_ref(current)),
         "inherit" => {
-            let remote = config.get_string(&format!("branch.{current}.remote")).ok();
-            let merge = config.get_string(&format!("branch.{current}.merge")).ok();
+            let value = |key: &str| {
+                config_value::text(&config, &format!("branch.{current}.{key}")).unsupported("create a branch")
+            };
+            let (remote, merge) = (value("remote")?, value("merge")?);
             match (remote, merge) {
                 (Some(remote), Some(merge)) => (remote, merge),
                 // Git warns "asked to inherit tracking from '<branch>', but no remote is set" and sets nothing
@@ -849,8 +853,8 @@ enum Target {
     Remote {
         id: Oid,
         tracking_ref: String,
-        remote: String,
-        merge: String,
+        /// The remote the new branch follows, and which branch of it.
+        upstream: Option<(String, String)>,
     },
 }
 
@@ -860,6 +864,21 @@ impl Target {
             Target::Local { id } | Target::Remote { id, .. } => *id,
         }
     }
+}
+
+/// The commit the reference `name` is at, also when its name is not UTF-8 (libgit2 finds such a one only in the list).
+fn commit_at(repo: &Repository, name: &[u8]) -> Result<Option<Oid>> {
+    let id = |reference: git2::Reference<'_>| reference.resolve().ok().and_then(|direct| direct.target());
+    if let Ok(name) = std::str::from_utf8(name) {
+        return Ok(repo.find_reference(name).ok().and_then(id));
+    }
+    for reference in repo.references().map_err(|e| super::fatal(&e))? {
+        let reference = reference.map_err(|e| super::fatal(&e))?;
+        if reference.name_bytes() == name {
+            return Ok(id(reference));
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
@@ -872,20 +891,21 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
     if config.get_bool("checkout.guess") == Ok(false) {
         return Err(invalid());
     }
-    let remotes = repo.remotes().map_err(|e| super::fatal(&e))?;
-    let mut candidates: Vec<(String, Oid)> = Vec::new();
-    for remote in (0..remotes.len()).filter_map(|at| remotes.get(at).ok().flatten()) {
-        let tracking = format!("refs/remotes/{remote}/{name}");
-        if let Some(id) = repo.find_reference(&tracking).ok().and_then(|r| r.target()) {
-            candidates.push((remote.to_string(), id));
+    // whatever bytes a remote's name has, and wherever its rule writes the branch, it counts
+    let mut candidates = Vec::new();
+    for mapped in remote_rules::tracking_refs_of(&config, &branch_ref(name), OP)? {
+        if let Some(id) = commit_at(repo, &mapped.reference)? {
+            candidates.push((mapped, id));
         }
     }
-    let (remote, id) = match candidates.len() {
+    let (found, id) = match candidates.len() {
         0 => return Err(invalid()),
         1 => candidates.remove(0),
         n => {
             let preferred = config.get_string("checkout.defaultremote").ok();
-            match candidates.iter().find(|(remote, _)| Some(remote) == preferred.as_ref()) {
+            let is_preferred =
+                |mapped: &Mapped| preferred.as_ref().is_some_and(|name| mapped.remote == name.as_bytes());
+            match candidates.iter().find(|(mapped, _)| is_preferred(mapped)) {
                 Some(found) => found.clone(),
                 None => {
                     return Err(git_error(
@@ -896,28 +916,46 @@ fn resolve_target(repo: &Repository, name: &str) -> Result<Target> {
             }
         }
     };
-    let tracking_ref = format!("refs/remotes/{remote}/{name}");
-    // which branch of the remote it follows: the remote's own fetch rule says
-    let mut merge = None;
-    if let Ok(found) = repo.find_remote(&remote) {
-        for spec in found.refspecs() {
-            let (Ok(src), Ok(dst)) = (spec.src(), spec.dst()) else { continue };
-            if let (Some(src_prefix), Some(dst_prefix)) = (src.strip_suffix('*'), dst.strip_suffix('*'))
-                && let Some(rest) = tracking_ref.strip_prefix(dst_prefix)
-            {
-                merge = Some(format!("{src_prefix}{rest}"));
-                break;
-            }
-        }
-    }
-    let Some(merge) = merge else {
-        return Err(unsupported_error(
-            OP,
-            format!("the fetch rules of the remote '{remote}' do not say which of its branches '{name}' follows"),
-        ));
+    // (shown before anything else is looked at: no branch can be made to follow a name that is not text)
+    found.remote_name(OP)?;
+    let tracking_ref = found.reference_name(OP)?;
+    let upstream = upstream_of_guessed(&config, name, &tracking_ref, OP)?;
+    Ok(Target::Remote { id, tracking_ref, upstream })
+}
+
+/// What the branch `name` follows when a switch makes it from `tracking_ref`, by `branch.autoSetupMerge`: the remote's
+/// branch that the reference is, if one remote's rules say so. Nothing with `false`, and with `inherit`, since a tracking
+/// reference follows nothing itself; `simple` wants the same name on both sides.
+fn upstream_of_guessed(
+    config: &git2::Config,
+    name: &str,
+    tracking_ref: &str,
+    operation: &str,
+) -> Result<Option<(String, String)>> {
+    let mode = config_value::setting(config, "branch.autoSetupMerge").unsupported(operation)?;
+    let simple = match mode.as_ref().map(|mode| (mode, mode.value.as_deref())) {
+        Some((_, Some(b"inherit"))) => return Ok(None),
+        Some((_, Some(b"simple"))) => true,
+        None | Some((_, Some(b"always"))) => false,
+        Some((mode, _)) if mode.flag().unsupported(operation)? => false,
+        Some(_) => return Ok(None),
     };
-    refuse_auto_rebase(&config, OP)?;
-    Ok(Target::Remote { id, tracking_ref, remote, merge })
+    let mut sources = remote_rules::sources_of(config, tracking_ref, operation)?;
+    if sources.len() > 1 {
+        return Err(unsupported_error(
+            operation,
+            format!(
+                "more than one remote's fetch rules map {tracking_ref}, so what the new branch follows is not clear; \
+                 nothing was changed"
+            ),
+        ));
+    }
+    let Some(source) = sources.pop() else { return Ok(None) };
+    if simple && source.reference != branch_ref(name).as_bytes() {
+        return Ok(None);
+    }
+    refuse_auto_rebase(config, operation)?;
+    Ok(Some((source.remote_name(operation)?, source.reference_name(operation)?)))
 }
 
 /// `git switch -- <name>`.
@@ -1067,7 +1105,7 @@ pub fn switch_branch_with_progress(
     }
     let mut written = None;
     let mut made_branch = false;
-    if let Target::Remote { id, tracking_ref, remote, merge } = &target {
+    if let Target::Remote { id, tracking_ref, upstream } = &target {
         let made = (|| -> Result<()> {
             super::failpoint("switch:branch-ref")
                 .map_err(|e| git_error(format!("fatal: cannot create a ref: {e}"), 128))?;
@@ -1076,7 +1114,9 @@ pub fn switch_branch_with_progress(
             made_branch = true;
             super::failpoint("switch:upstream")
                 .map_err(|e| git_error(format!("fatal: cannot write config: {e}"), 128))?;
-            written = Some(config_text::Written::upstream(&location.common_directory, OP, name, remote, merge)?);
+            if let Some((remote, merge)) = upstream {
+                written = Some(config_text::Written::upstream(&location.common_directory, OP, name, remote, merge)?);
+            }
             Ok(())
         })();
         if let Err(error) = made {
@@ -1212,7 +1252,7 @@ pub struct InterruptedRename {
     pub new_exists: bool,
     /// Lock files (relative to the common Git folder) that finishing removes: older than the temporary name, so they
     /// belong to the rename that died.
-    pub stale_locks: Vec<String>,
+    pub stale_locks: Vec<PathBuf>,
 }
 
 impl std::fmt::Display for InterruptedRename {
@@ -1233,13 +1273,14 @@ impl std::fmt::Display for InterruptedRename {
     }
 }
 
-fn admin_folders(repo: &Repository) -> Vec<(PathBuf, String)> {
+/// The folder of the main worktree's HEAD and those of the linked ones (whose names are bytes).
+fn admin_folders(repo: &Repository) -> Vec<PathBuf> {
     let common = repo.commondir().to_path_buf();
-    let mut out = vec![(common.clone(), String::new())];
+    let mut out = vec![common.clone()];
     if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
         for entry in entries.flatten() {
             if entry.path().is_dir() {
-                out.push((entry.path(), format!("worktrees/{}/", entry.file_name().to_string_lossy())));
+                out.push(entry.path());
             }
         }
     }
@@ -1298,15 +1339,15 @@ pub fn interrupted_rename(location: &RepositoryLocation) -> Result<Option<Interr
             _ => false,
         };
         let mut stale_locks = Vec::new();
-        for (admin, prefix) in admin_folders(&repo) {
+        for admin in admin_folders(&repo) {
             let head = crate::ref_store::head_text(&admin).unwrap_or_default();
             let lock = admin.join(files::HEAD_LOCK);
             if head.trim() == format!("ref: refs/heads/{old}") && lock.exists() && older(&lock) {
-                stale_locks.push(format!("{prefix}{}", files::HEAD_LOCK));
+                stale_locks.push(lock.strip_prefix(&common).map_or_else(|_| lock.clone(), Path::to_path_buf));
             }
         }
         if common.join("config.lock").exists() && older(&common.join("config.lock")) {
-            stale_locks.push("config.lock".to_string());
+            stale_locks.push(PathBuf::from("config.lock"));
         }
         return Ok(Some(InterruptedRename {
             old: old.to_string(),
@@ -1449,17 +1490,49 @@ pub fn finish_interrupted_rename(
     };
     let (old_is_there, new_is_there) = (at_the_same(old)?, at_the_same(new)?);
     let kept = KeptLog::find(&common, &current.temporary, &message)?;
+    // Every lock this needs is free or the dead rename's: another program's stops it here, before the first change.
+    let head_of_old = format!("ref: {}", branch_ref(old));
+    let heads: Vec<PathBuf> = match old_is_there {
+        true => Vec::new(),
+        false => admin_folders(&repo)
+            .into_iter()
+            .filter(|admin| crate::ref_store::head_text(admin).unwrap_or_default().trim() == head_of_old)
+            .collect(),
+    };
+    let mut needed: Vec<PathBuf> = heads.iter().map(|admin| admin.join(files::HEAD_LOCK)).collect();
+    if !old_is_there {
+        needed.push(common.join("config.lock"));
+    }
+    needed.push(common.join("packed-refs.lock"));
+    let last_ref = branch_ref(if old_is_there { old } else { new });
+    for name in [&last_ref, &current.temporary] {
+        needed.push(common.join(format!("{name}.lock")));
+    }
+    for lock in &needed {
+        let inside = lock.strip_prefix(&common).unwrap_or(lock);
+        if lock.symlink_metadata().is_ok() && !current.stale_locks.iter().any(|stale| stale == inside) {
+            return Err(super::lock_error(OP, inside.display().to_string()));
+        }
+    }
     // the locks of the dead rename (proved older than its temporary name)
     for lock in &current.stale_locks {
         let _ = std::fs::remove_file(common.join(lock));
     }
+    // ... and those of HEAD and of the settings are held from here on
+    let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
+    let mut head_locks = Vec::new();
+    for admin in &heads {
+        let lock = HeadLock::take_in(admin, OP, log_all)?;
+        lock.verify_symref(&branch_ref(old))?;
+        head_locks.push((admin, lock));
+    }
+    let config = if old_is_there { None } else { Some(config_text::ConfigEdit::begin(&common, OP)?) };
     if !old_is_there && !new_is_there {
         make_ref(&repo, &mut hooks, &branch_ref(new), tip, &who, &message, cancel)?;
     }
     // The name that holds the commit from here on is locked until the temporary one is gone, and looked at once more.
     let last = if old_is_there { old } else { new };
     let mut lock = repo.transaction().map_err(|e| super::fatal(&e))?;
-    let last_ref = branch_ref(last);
     lock.lock_ref(&last_ref).map_err(|e| crate::ref_store::ref_error(OP, &repo, &last_ref, e))?;
     if !at_the_same(last)? {
         return Err(git_error(format!("error: '{last}' is gone; the commit is still under {}", current.temporary), 1));
@@ -1469,24 +1542,19 @@ pub fn finish_interrupted_rename(
         let kept = if old_is_there { kept.of_old_name() } else { kept };
         notes.extend(kept.install(&log_file(&common, &last_ref), last, &message)?);
     }
-    if !old_is_there {
-        config_text::edit_config(&common, OP, |text| config_text::rename_branch_sections(text, old, new))?;
-        let log_all = repo.config().ok().and_then(|c| c.get_bool("core.logallrefupdates").ok()).unwrap_or(true);
-        for (admin, _) in admin_folders(&repo) {
-            let head = crate::ref_store::head_text(&admin).unwrap_or_default();
-            if head.trim() != format!("ref: refs/heads/{old}") {
-                continue;
-            }
-            let lock = HeadLock::take_in(&admin, OP, log_all)?;
-            lock.verify_symref(&branch_ref(old))?;
-            // (the dead rename can have written this line)
-            let logged = std::fs::read(admin.join("logs/HEAD")).unwrap_or_default();
-            let logged = logged.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
-            if admin.components().eq(repo.path().components()) && log_message(logged) != message.as_bytes() {
-                lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
-            }
-            repoint_head(lock, new, tip, &who, &message)?;
+    if let Some(config) = config
+        && let Some(edited) = config_text::rename_branch_sections(config.text(), old, new)
+    {
+        config.commit(&edited)?;
+    }
+    for (admin, lock) in head_locks {
+        // (the dead rename can have written this line)
+        let logged = std::fs::read(admin.join("logs/HEAD")).unwrap_or_default();
+        let logged = logged.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
+        if admin.components().eq(repo.path().components()) && log_message(logged) != message.as_bytes() {
+            lock.append_log(&LogEntry { old: tip, new: zero_beside(tip), who: &who, message: &message });
         }
+        repoint_head(lock, new, tip, &who, &message)?;
     }
     drop_ref(&repo, &mut hooks, &current.temporary, tip, OP, cancel)?;
     Ok(notes)

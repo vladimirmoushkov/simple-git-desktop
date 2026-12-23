@@ -2334,21 +2334,30 @@ fn merged_bases<'r>(
 }
 
 /// The orders in which Git may take `bases`: by commit date, oldest first (commit-reach.c sorts what it found at the end),
-/// with those of one date in every order. `None` with more than three of one date. A date Git may read in another way
-/// than libgit2 (none, or outside what a commit-graph holds) could be any.
+/// with those of one date in every order. `None` when that is more than [`MOST_ORDERS`]. A date Git may read in another
+/// way than libgit2 (none, or outside what a commit-graph holds) could be any.
 fn orders_of_bases(repo: &Repository, bases: &[Oid]) -> Result<Option<Vec<Vec<Oid>>>> {
     let mut dated: Vec<(i64, Oid)> = Vec::new();
     for id in bases {
         dated.push((repo.find_commit(*id)?.time().seconds(), *id));
     }
+    Ok(orders_by_date(dated))
+}
+
+/// The most orders of merge bases that are tried: each one is a merge of all of them.
+const MOST_ORDERS: usize = 12;
+
+fn orders_by_date(mut dated: Vec<(i64, Oid)>) -> Option<Vec<Vec<Oid>>> {
     if dated.iter().any(|(date, _)| !(1..1 << 34).contains(date)) {
         dated.iter_mut().for_each(|(date, _)| *date = 0);
     }
     dated.sort_by_key(|(date, _)| *date);
     let mut orders: Vec<Vec<Oid>> = vec![Vec::new()];
     for tied in dated.chunk_by(|a, b| a.0 == b.0) {
-        if tied.len() > 3 {
-            return Ok(None);
+        // (counted before they are made: the orders so far, times those of this date)
+        let count = (1..=tied.len()).try_fold(orders.len(), |count, n| count.checked_mul(n));
+        if count.is_none_or(|count| count > MOST_ORDERS) {
+            return None;
         }
         for _ in tied {
             // each order so far, followed by each of the tied ones it does not have
@@ -2361,7 +2370,7 @@ fn orders_of_bases(repo: &Repository, bases: &[Oid]) -> Result<Option<Vec<Vec<Oi
                 .collect();
         }
     }
-    Ok(Some(orders))
+    Some(orders)
 }
 
 /// [`merged_bases`] in the order given.
@@ -2681,6 +2690,43 @@ fn compute_reading(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The orders multiply over the dates; above the limit none is tried.
+    #[test]
+    fn merge_bases_of_one_date_are_tried_in_a_limited_number_of_orders() {
+        let count = |ties: &[usize]| {
+            let mut dated = Vec::new();
+            for (date, tied) in ties.iter().enumerate() {
+                for _ in 0..*tied {
+                    let id = Oid::from_bytes(&[dated.len() as u8 + 1; 20]).unwrap();
+                    dated.insert(0, (100 + date as i64, id));
+                }
+            }
+            let orders = orders_by_date(dated.clone())?;
+            let different: BTreeSet<_> = orders.iter().cloned().collect();
+            assert_eq!(different.len(), orders.len());
+            let date_of = |id: &Oid| dated.iter().find(|(_, other)| other == id).unwrap().0;
+            for order in &orders {
+                assert_eq!(order.len(), dated.len());
+                assert!(order.is_sorted_by_key(date_of), "oldest first");
+            }
+            Some(orders.len())
+        };
+        for (ties, expected) in [
+            (&[1][..], Some(1)),
+            (&[1, 1, 1, 1, 1], Some(1)),
+            (&[2, 1], Some(2)),
+            (&[3], Some(6)),
+            (&[2, 2, 2], Some(8)),
+            (&[3, 2], Some(12)),
+            (&[4], None),
+            (&[2, 2, 2, 2], None),
+            (&[3, 3], None),
+            (&[40], None),
+        ] {
+            assert_eq!(count(ties), expected, "{ties:?}");
+        }
+    }
 
     /// Twin A of S6 phase 1: `side()`, built from the changed walk, against the side libgit2's tree diff gives (the code
     /// before the walk, kept here as the oracle), on random tree pairs. Also: every folder the walk opened differs

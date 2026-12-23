@@ -163,10 +163,10 @@ impl CherryPickBanner {
         self.state.as_ref().is_some_and(|state| state.pick_head.is_none() && state.unread.is_none())
     }
 
-    /// Why nothing but Abort is offered: the cherry-pick's details cannot be read.
+    /// Why nothing but Abort is offered: the cherry-pick's details cannot be shown.
     fn unread_reason(&self) -> Option<String> {
         let reason = self.state.as_ref()?.unread.as_ref()?;
-        Some(format!("This cherry-pick's details cannot be read: {reason}."))
+        Some(format!("This cherry-pick's details cannot be shown: {reason}."))
     }
 
     /// Why this repository offers no such write (the built-in engine only reads it), or `None`.

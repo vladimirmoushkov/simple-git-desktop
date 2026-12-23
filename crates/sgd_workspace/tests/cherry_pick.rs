@@ -1025,7 +1025,7 @@ fn a_pick_refused_after_the_changes_are_stashed_says_where_they_are(cx: &mut Tes
 }
 
 /// A folder, or junk, in the place of one of the files of a cherry-pick of two commits stopped on the first. The band
-/// shows all the same, says that the details cannot be read, and offers only Abort, which works where the engine can
+/// shows all the same, says that the details cannot be shown, and offers only Abort, which works where the engine can
 /// (it needs `sequencer/head`).
 fn damaged_state_still_shows_the_band(cx: &mut TestAppContext, while_open: bool) {
     let files = ["CHERRY_PICK_HEAD", "sequencer/todo", "sequencer/opts", "sequencer/head", "MERGE_MSG"];
@@ -1062,13 +1062,13 @@ fn damaged_state_still_shows_the_band(cx: &mut TestAppContext, while_open: bool)
         banner.read_with(cx, |banner, _| {
             assert_eq!(banner.headline(), "Cherry-pick stopped", "{case}");
             let said = banner.explanation().unwrap();
-            assert!(said.starts_with("This cherry-pick's details cannot be read: "), "{case}: {said}");
+            assert!(said.starts_with("This cherry-pick's details cannot be shown: "), "{case}: {said}");
             assert!(said.contains(file) && said.ends_with(". It can be aborted."), "{case}: {said}");
             assert!(!banner.can_continue() && !banner.skip_is_default(), "{case}");
         });
         for command in [ids::CONTINUE, ids::SKIP] {
             let (_, tooltip, enabled, _) = command_text(&h, cx, command);
-            assert!(!enabled && tooltip.contains("details cannot be read"), "{case}: {command} {enabled} {tooltip}");
+            assert!(!enabled && tooltip.contains("details cannot be shown"), "{case}: {command} {enabled} {tooltip}");
         }
         wait_idle(&h, cx);
         assert!(execute(&h, cx, ids::ABORT), "{case}: Abort is off");

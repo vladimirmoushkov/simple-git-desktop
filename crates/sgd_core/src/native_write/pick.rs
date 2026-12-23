@@ -70,6 +70,8 @@ struct Run<'a> {
     record_origin: bool,
     mainline: Option<u32>,
     no_commit: bool,
+    /// Continue or Skip: the sequence is there already.
+    continued: bool,
     comment: u8,
     advice: bool,
     created: Vec<Oid>,
@@ -123,6 +125,7 @@ impl<'a> Run<'a> {
             record_origin: options.record_origin,
             mainline: options.mainline,
             no_commit: options.no_commit,
+            continued: false,
             comment,
             advice,
             created: Vec::new(),
@@ -130,6 +133,10 @@ impl<'a> Run<'a> {
             progress,
             cancel,
         })
+    }
+
+    fn options_to_write(&self) -> Option<bool> {
+        (!self.continued).then_some(self.record_origin)
     }
 
     fn head_tree(&self) -> Result<Oid> {
@@ -152,9 +159,7 @@ impl<'a> Run<'a> {
             (1, Some(_)) => {
                 return Err(failed(format!("error: mainline was specified but commit {picked} is not a merge.")));
             }
-            (_, None) => {
-                return Err(failed(format!("error: commit {picked} is a merge but no -m option was given.")));
-            }
+            (_, None) => return Err(failed(format!("error: commit {picked} is a merge but no -m option was given."))),
             (count, Some(number)) if number as usize > count => {
                 return Err(failed(format!("error: commit {picked} does not have parent {number}")));
             }
@@ -359,7 +364,8 @@ impl<'a> Run<'a> {
                         || super::partial_write(&error).is_some()
                         || super::lock_held(&error).is_some();
                     if sequenced && (after_commit || (dropped_first && !own)) {
-                        let _ = write_sequencer(&self.repo, original_head, &todo[at..], self.record_origin, self.head);
+                        let _ =
+                            write_sequencer(&self.repo, original_head, &todo[at..], self.options_to_write(), self.head);
                     }
                     if sequenced && after_commit {
                         // what the command line does: Git fails after its first commit, a pick is in progress, and the
@@ -381,7 +387,7 @@ impl<'a> Run<'a> {
             };
             if let Step::Stopped { kind, paths, message } = step {
                 if sequenced {
-                    write_sequencer(&self.repo, original_head, &todo[at..], self.record_origin, self.head)?;
+                    write_sequencer(&self.repo, original_head, &todo[at..], self.options_to_write(), self.head)?;
                 }
                 return Ok(Outcome::Stopped { kind, paths, message });
             }
@@ -479,7 +485,8 @@ fn pick_failed(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// `sequencer/head`, `todo`, `opts` and `abort-safety` for the commits still to pick (the one that stopped first).
-fn write_sequencer(repo: &Repository, original: Oid, todo: &[Oid], record_origin: bool, current: Oid) -> Result<()> {
+/// `options`: `-x` or not, to be written; `None`: a sequence that goes on keeps the options it has.
+fn write_sequencer(repo: &Repository, original: Oid, todo: &[Oid], options: Option<bool>, current: Oid) -> Result<()> {
     let folder = repo.path().join("sequencer");
     std::fs::create_dir_all(&folder)
         .map_err(|e| git_error(format!("fatal: could not create the sequencer folder: {e}"), 128))?;
@@ -495,8 +502,13 @@ fn write_sequencer(repo: &Repository, original: Oid, todo: &[Oid], record_origin
     write("head", &format!("{original}\n"))?;
     write("todo", &lines)?;
     write("abort-safety", &format!("{current}\n"))?;
-    if record_origin {
-        write("opts", "[options]\n\trecord-origin = true\n")?;
+    match options {
+        Some(true) => write("opts", "[options]\n\trecord-origin = true\n")?,
+        // (one that is there is from another sequence)
+        Some(false) => {
+            let _ = std::fs::remove_file(folder.join("opts"));
+        }
+        None => {}
     }
     Ok(())
 }
@@ -509,9 +521,7 @@ fn clear_pick_state(git_dir: &Path) {
 
 /// The commits of HEAD that `since` does not have, oldest first.
 fn created_since(repo: &Repository, since: Option<Oid>, head: Oid) -> Vec<String> {
-    let Ok(mut walk) = repo.revwalk() else {
-        return Vec::new();
-    };
+    let Ok(mut walk) = repo.revwalk() else { return Vec::new() };
     let _ = walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::REVERSE);
     if walk.push(head).is_err() {
         return Vec::new();
@@ -618,9 +628,7 @@ fn picks_in(text: &str) -> Result<Vec<String>> {
         let mut words = line.split(' ').filter(|word| !word.is_empty());
         match (words.next(), words.next()) {
             (Some("pick" | "p" | "revert" | "r"), Some(commit)) => picks.push(commit.to_string()),
-            _ => {
-                return Err(damaged("sequencer/todo", &format!("cannot be understood in line {}", at + 1)));
-            }
+            _ => return Err(damaged("sequencer/todo", &format!("cannot be understood in line {}", at + 1))),
         }
     }
     if text.lines().any(is_revert) {
@@ -629,16 +637,68 @@ fn picks_in(text: &str) -> Result<Vec<String>> {
     Ok(picks)
 }
 
-/// Whether `sequencer/opts` says `-x`.
-fn records_origin(git_dir: &Path) -> Result<bool> {
+/// `sequencer/opts`: what the cherry-pick was started with (sequencer.c, `save_opts`).
+#[derive(Default)]
+struct Started {
+    record_origin: bool,
+    mainline: Option<u32>,
+    /// `--edit`: the commit of the resolved pick opens an editor too.
+    edit: bool,
+    /// The others that change what is made of the commits still to pick, as they are written on the command line.
+    not_done: Vec<String>,
+}
+
+fn started_with(git_dir: &Path) -> Result<Started> {
     const FILE: &str = "sequencer/opts";
+    let mut started = Started::default();
     if state_bytes(git_dir, FILE)?.is_none() {
-        return Ok(false);
+        return Ok(started);
     }
     let unread = |error: git2::Error| damaged(FILE, &format!("cannot be understood ({})", error.message()));
     let config = git2::Config::open(&git_dir.join("sequencer").join("opts")).map_err(unread)?;
-    let flag = crate::config_value::flag(&config, "options.record-origin");
-    Ok(flag.map_err(|_| damaged(FILE, "has a line that Git does not write there"))?.unwrap_or(false))
+    let mut entries = config.entries(None).map_err(unread)?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(unread)?;
+        let unusable = || damaged(FILE, "has a line that Git does not write there");
+        let (Ok(key), Some(Ok(value))) = (entry.name(), entry.has_value().then(|| entry.value())) else {
+            return Err(unusable());
+        };
+        let name = key.strip_prefix("options.").ok_or_else(unusable)?;
+        let is_on = || crate::config_value::boolean(value).ok_or_else(unusable);
+        match name {
+            "record-origin" => started.record_origin = is_on()?,
+            "edit" => started.edit = is_on()?,
+            "mainline" => {
+                started.mainline = Some(value.parse().ok().filter(|parent| *parent > 0).ok_or_else(unusable)?);
+            }
+            // the merge that is made anyway
+            "strategy" if value == "ort" => {}
+            "strategy" | "strategy-option" => started.not_done.push(format!("--{name}={value}")),
+            "gpg-sign" => started.not_done.push("--gpg-sign".to_string()),
+            "default-msg-cleanup" => started.not_done.push(format!("--cleanup={value}")),
+            "allow-rerere-auto" => {
+                let no = if is_on()? { "" } else { "no-" };
+                started.not_done.push(format!("--{no}rerere-autoupdate"));
+            }
+            "no-commit"
+            | "signoff"
+            | "allow-ff"
+            | "allow-empty"
+            | "allow-empty-message"
+            | "drop-redundant-commits"
+            | "keep-redundant-commits" => {
+                if is_on()? {
+                    started.not_done.push(match name {
+                        "allow-ff" => "--ff".to_string(),
+                        "drop-redundant-commits" => "--empty=drop".to_string(),
+                        _ => format!("--{name}"),
+                    });
+                }
+            }
+            _ => return Err(unusable()),
+        }
+    }
+    Ok(started)
 }
 
 fn is_revert(line: &str) -> bool {
@@ -705,9 +765,11 @@ fn step(
         return Err(git_error("No cherry-pick is in progress.", -1));
     }
     let _ = state_bytes(&git_dir, "MERGE_MSG")?;
-    let record_origin = records_origin(&git_dir)?;
-    let options = CherryPickOptions { record_origin, no_commit: false, mainline: None };
+    let started = started_with(&git_dir)?;
+    let options =
+        CherryPickOptions { record_origin: started.record_origin, no_commit: false, mainline: started.mainline };
     let mut run = Run::open(git, location, &options, progress, cancel)?;
+    run.continued = true;
     let before = run.head;
     // (without it a later stop would write another start, and an abort then goes back to the wrong commit)
     let original = if sequenced { Some(start_of_sequence(&run.repo, &git_dir)?) } else { None };
@@ -731,6 +793,20 @@ fn step(
             })
         })
         .collect::<Result<_>>()?;
+    let mut not_done = if remaining.len() > 1 { started.not_done } else { Vec::new() };
+    if started.edit && (!skip || remaining.len() > 1) {
+        not_done.push("--edit".to_string());
+    }
+    if !not_done.is_empty() {
+        return Err(unsupported_error(
+            OP.to_string(),
+            format!(
+                "it was started with {}, which is not done here yet; nothing was changed. Abort it, or finish it with the \
+                 program that started it",
+                not_done.join(" ")
+            ),
+        ));
+    }
     // a pick that was refused before it began leaves no pick head, but HEAD where the sequence left it and the item
     // first in the list: skipping it is a `reset --merge` to HEAD, and the item goes (below)
     let refused_pick = skip && !stopped_on_pick && sequenced && sequencer_is_at_head(&git_dir, run.head)?;
@@ -828,9 +904,7 @@ fn start_of_sequence(repo: &Repository, git_dir: &Path) -> Result<Oid> {
 
 /// Whether `sequencer/abort-safety` names `head`: nothing was committed since the sequence last did.
 fn sequencer_is_at_head(git_dir: &Path, head: Oid) -> Result<bool> {
-    let Some(bytes) = state_bytes(git_dir, "sequencer/abort-safety")? else {
-        return Ok(false);
-    };
+    let Some(bytes) = state_bytes(git_dir, "sequencer/abort-safety")? else { return Ok(false) };
     Ok(std::str::from_utf8(&bytes).ok().and_then(|text| Oid::from_str(text.trim()).ok()) == Some(head))
 }
 

@@ -493,6 +493,7 @@ const SETTINGS: &[Place] = &[
     ("native_write/path_removal.rs", "relative_deletes", 1, OWN),
     ("native_write/path_rules.rs", "from_config", 2, KEYWORD),
     ("native_write/pick.rs", "open", 1, KEYWORD),
+    ("native_write/pick.rs", "started_with", 1, "a value that is not text is refused by the file's name"),
     ("native_write/pick.rs", "step", 1, KEYWORD),
     ("native_write/staging.rs", "advice_setting", 1, KEYWORD),
     (

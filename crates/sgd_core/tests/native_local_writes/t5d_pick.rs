@@ -1550,6 +1550,127 @@ fn a_pick_that_cannot_be_aborted_ends_by_hand_as_the_message_says() {
     }
 }
 
+/// Starts `git cherry-pick <args>` in both copies; it must stop on a conflict.
+fn started_by_git(pair: &Pair, args: &[&str]) {
+    pair.both(|d| {
+        let all: Vec<&str> = std::iter::once("cherry-pick").chain(args.iter().copied()).collect();
+        let git = git_dated_try(d, T0 + 300, &all);
+        assert!(!git.ok() && git_dir(d).join("CHERRY_PICK_HEAD").exists(), "{args:?}: {}", git.text());
+    });
+}
+
+/// A sequence that the command line started, with options that are done here or change nothing: Continue and Skip go on as
+/// Git does, to the next conflict and to the end, and the options stay for the step after.
+#[test]
+fn options_of_a_started_sequence_are_followed_where_they_can_be() {
+    for (at, args) in [&["-x"][..], &["--no-edit"], &["-x", "--strategy=ort", "--no-edit"], &[]].iter().enumerate() {
+        for what in ["continue", "skip"] {
+            let sb = Sandbox::new(&format!("t5dp_opts_{what}_{at}"));
+            let pair = history(&sb, true);
+            add_other(&pair);
+            started_by_git(&pair, &[args, &["side~2", "side~1", "other", "side"][..]].concat());
+            for time in [T0 + 400, T0 + 500] {
+                resolve(&pair);
+                pair.both(|d| {
+                    write(d, "a.txt", &format!("resolved at {time}\n"));
+                    git_ok(d, &["add", "a.txt"]);
+                });
+                let (o, n) = step_both(&pair, what, time);
+                assert!(o.is_ok(), "{args:?} {what}: {o:?}");
+                same(&format!("{args:?} {what}"), &pair, &o, &n, false);
+            }
+            assert!(!git_dir(&pair.native).join("sequencer").exists(), "{args:?} {what}: not at the end");
+        }
+    }
+}
+
+/// `-m 1` for several merge commits, the first of which conflicts.
+#[test]
+fn the_mainline_of_a_started_sequence_is_followed() {
+    for what in ["continue", "skip"] {
+        let sb = Sandbox::new(&format!("t5dp_opts_mainline_{what}"));
+        let pair = history(&sb, true);
+        pair.both(|d| {
+            git_ok(d, &["switch", "-q", "-c", "merged", "main~1"]);
+            git_dated_ok(d, T0 + 220, &["merge", "-q", "--no-ff", "-m", "merge one", "side~2"]);
+            git_dated_ok(d, T0 + 230, &["merge", "-q", "--no-ff", "-m", "merge two", "side"]);
+            git_ok(d, &["switch", "-q", "main"]);
+        });
+        started_by_git(&pair, &["-m", "1", "merged~1", "merged"]);
+        resolve(&pair);
+        let (o, n) = step_both(&pair, what, T0 + 400);
+        assert!(matches!(&o, Ok(r) if r.completed()), "{what}: {o:?}");
+        same(what, &pair, &o, &n, false);
+    }
+}
+
+/// Any other option stops Continue and Skip by its name before anything changes; Abort does not need them.
+#[test]
+fn an_option_that_is_not_done_here_stops_continue_and_skip_by_name() {
+    let cases = [
+        ("-s", "--signoff"),
+        ("--edit", "--edit"),
+        ("-Xours", "--strategy-option=ours"),
+        ("--strategy=resolve", "--strategy=resolve"),
+        ("--allow-empty", "--allow-empty"),
+        ("--allow-empty-message", "--allow-empty-message"),
+        ("--empty=drop", "--empty=drop"),
+        ("--empty=keep", "--keep-redundant-commits"),
+        ("--ff", "--ff"),
+        ("--cleanup=verbatim", "--cleanup=verbatim"),
+        ("--rerere-autoupdate", "--rerere-autoupdate"),
+        ("--no-rerere-autoupdate", "--no-rerere-autoupdate"),
+        // (written into the file: Git would ask for a key, and commits nothing with `-n`)
+        ("gpg-sign = ABCD", "--gpg-sign"),
+        ("no-commit = true", "--no-commit"),
+        ("colour = red", "sequencer/opts"),
+        ("signoff", "sequencer/opts"),
+        ("signoff = perhaps", "sequencer/opts"),
+    ];
+    for (at, (arg, named)) in cases.into_iter().enumerate() {
+        let sb = Sandbox::new(&format!("t5dp_opts_refused_{at}"));
+        let pair = history(&sb, true);
+        let ids = ["side~2", "side~1", "side"];
+        if arg.starts_with('-') {
+            started_by_git(&pair, &[&[arg][..], &ids[..]].concat());
+        } else {
+            started_by_git(&pair, &ids);
+            pair.both(|d| {
+                std::fs::write(git_dir(d).join("sequencer/opts"), format!("[options]\n\t{arg}\n")).unwrap();
+            });
+        }
+        resolve(&pair);
+        let before = snapshot(&pair.native);
+        let engine = native_dated(T0 + 400);
+        for what in ["continue", "skip"] {
+            let answer = match what {
+                "continue" => engine.continue_cherry_pick(&pair.location(), None, &Cancel::new()),
+                _ => engine.skip_cherry_pick(&pair.location(), None, &Cancel::new()),
+            };
+            let error = answer.expect_err(arg).to_string();
+            assert!(error.contains(named), "{arg} {what}: {error}");
+            assert_eq!(snapshot(&pair.native), before, "{arg} {what}: something changed");
+        }
+        let (o, n) = abort_both(&pair, T0 + 500);
+        assert!(o.is_ok(), "{arg}: {o:?}");
+        same(arg, &pair, &o.map(|()| ok_result()), &n.map(|()| ok_result()), false);
+    }
+}
+
+/// On the last pick an option for the picks after it changes nothing: the person can finish.
+#[test]
+fn an_option_for_the_rest_does_not_stop_the_last_pick() {
+    for what in ["continue", "skip"] {
+        let sb = Sandbox::new(&format!("t5dp_opts_last_{what}"));
+        let pair = history(&sb, true);
+        started_by_git(&pair, &["-s", "side~1", "side~2"]);
+        resolve(&pair);
+        let (o, n) = step_both(&pair, what, T0 + 400);
+        assert!(matches!(&o, Ok(r) if r.completed()), "{what}: {o:?}");
+        same(what, &pair, &o, &n, false);
+    }
+}
+
 /// A single pick made while a revert of several waits: Continue refuses as Git does, and commits nothing.
 #[test]
 fn a_continue_during_a_revert_of_several_is_refused_like_git() {

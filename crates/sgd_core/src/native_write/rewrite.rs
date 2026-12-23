@@ -123,7 +123,8 @@ fn save_orig_head(
     cancel: &Cancel,
 ) -> Result<()> {
     let current = repo.refname_to_id("ORIG_HEAD").ok();
-    let line = transaction_line(Format::of_id(commit), current, Some(commit), "ORIG_HEAD");
+    // zeros for the old id, whatever it was: Git's `update-ref` without an expected value announces it so
+    let line = transaction_line(Format::of_id(commit), None, Some(commit), "ORIG_HEAD");
     prepared(hooks, &line, cancel)?;
     let result = step("undo:orig-head", "cannot write ORIG_HEAD").and_then(|()| {
         identity::update_ref(repo, "ORIG_HEAD", commit, current, who, message)

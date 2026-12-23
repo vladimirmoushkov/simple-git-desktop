@@ -581,6 +581,7 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     text.extend_from_slice(now_line(tip, tip, &who, &message).as_bytes());
     let mut staged = StagedLog::write(repo.commondir(), &text)?;
     cancel.check()?;
+    refs::refuse_held(&repo, &old_ref_name, OP)?;
 
     let new_log = log_file(repo.commondir(), &new_ref);
     let conflict = names_conflict(old, new);
@@ -653,15 +654,17 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     }
 
     // 2. the branch's configuration
+    let mut settings = None;
     if let Some(edited) = new_config {
         let committed = super::failpoint("rename:config")
             .map_err(|e| git_error(format!("fatal: cannot write config.lock: {e}"), 128))
-            .and_then(|()| config.commit(&edited));
-        if let Err(error) = committed {
-            if !old_gone {
+            .and_then(|()| config.commit_kept(&edited));
+        match committed {
+            Ok(written) => settings = Some(written),
+            Err(error) if !old_gone => {
                 return Err(if undo_new(&repo) { error } else { report(false, "its settings could not be copied") });
             }
-            problems.push(format!("its settings could not be copied ({error})"));
+            Err(error) => problems.push(format!("its settings could not be copied ({error})")),
         }
     } else {
         drop(config);
@@ -673,7 +676,26 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
             .map_err(|e| git_error(format!("fatal: cannot remove a ref: {e}"), 128))
             .and_then(|()| drop_ref_announcing(&repo, &mut hooks, &old_ref_name, tip, OP, cancel, true))
     {
-        return Err(report(false, &format!("the old name could not be removed ({error})")));
+        // the settings and the new name go back, the settings first: the name that is left has them
+        let old_there = repo.find_reference(&old_ref_name).ok().and_then(|r| r.target()) == Some(tip);
+        let left = settings.filter(|_| old_there).and_then(|s| s.take_back_whole(OP, "the settings of the new name"));
+        let cause = match super::lock_held(&error) {
+            Some(held) => format!("another program is using this repository: {}. {}", held.what(), held.advice()),
+            None => error.to_string().trim_start_matches("fatal: ").trim_end_matches('.').to_string(),
+        };
+        if undo_new(&repo) && left.is_none() {
+            return Err(match super::hooks::hook_failed(&error) {
+                Some(_) => error,
+                None => git_error(
+                    format!(
+                        "fatal: cannot rename the branch: '{old}' could not be removed ({cause}). Nothing was changed."
+                    ),
+                    128,
+                ),
+            });
+        }
+        let detail = format!("the old name could not be removed ({cause})");
+        return Err(config_text::with_left(report(false, &detail), &Vec::from_iter(left)));
     }
     // 3. Git then moves the symbolic HEAD of each working folder that had the branch, after the ref itself was renamed:
     // one transaction each, with no old value, announced before the write. A hook that refuses `preparing` or `prepared`

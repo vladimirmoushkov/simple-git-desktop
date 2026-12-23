@@ -47,6 +47,7 @@ mod g2fix8_removal;
 mod g2fix9_speed;
 mod h1_aliases;
 mod h2b_created;
+mod held_locks;
 mod hooks;
 mod init;
 mod l1_twins;

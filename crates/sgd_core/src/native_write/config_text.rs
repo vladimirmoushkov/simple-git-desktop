@@ -415,6 +415,14 @@ impl ConfigEdit {
     }
 
     /// Replaces the config with `text`. The lock is released either way.
+    /// `commit`, for an operation that can still fail and then takes it back.
+    pub fn commit_kept(self, text: &str) -> Result<Written> {
+        let before = self.exists().then(|| self.text().to_string());
+        let file = self.path.clone();
+        self.commit(text)?;
+        Ok(Written { file, before, after: text.to_string() })
+    }
+
     pub fn commit(mut self, text: &str) -> Result<()> {
         let io = |e: std::io::Error| crate::process::git_error(format!("fatal: cannot write config.lock: {e}"), 128);
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&self.lock).map_err(io)?;

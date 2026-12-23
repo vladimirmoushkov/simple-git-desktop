@@ -201,9 +201,10 @@ fn format_of_source(source: &Path) -> Option<Format> {
     let config = git2::Config::open(&config).ok()?;
     match config.get_entry("extensions.objectformat") {
         // Git takes an extension from this file only, not from one it includes
-        Ok(entry) if entry.include_depth() == 0 => match entry.value_bytes() {
-            b"sha1" => Some(Format::Sha1),
-            b"sha256" => Some(Format::Sha256),
+        // Without a value Git stops ("missing value for 'extensions.objectformat'"): not a format that can be read.
+        Ok(entry) if entry.include_depth() == 0 => match entry.has_value().then(|| entry.value_bytes()) {
+            Some(b"sha1") => Some(Format::Sha1),
+            Some(b"sha256") => Some(Format::Sha256),
             _ => None,
         },
         Ok(_) => None,

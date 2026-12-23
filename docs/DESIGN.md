@@ -125,6 +125,10 @@ Two parts split at the sidebar seam. Left, under the repository chip in a column
 
 - **Staged lines.** A plain check mark beside a line number means the line is already staged. The square checkbox is a separate control for picking lines. In the Staged comparison both additions and removals are marked. In the Unstaged comparison of a partially staged file, an index line that is still in view keeps the mark, including unchanged context or the before side of a later edit. A deletion that no longer has text in the index appears in the Staged comparison.
 
+### Abort a merge
+
+While a merge is in progress, an amber band under the status row, as for a stopped cherry-pick, says "Merge in progress" and has Abort… (red text; a tab stop, Enter or Space presses it). The status row still says "Merge in progress. Continue in Terminal." The dialog "Abort merge" opens at once and counts behind it: "Counting what would be lost…", with the action disabled. When nothing is lost it says "The files go back to how they were before the merge. Changes you had not staged stay." and the action is "Abort merge". Otherwise it says "These files have changes that would be lost for good:", lists the files (ten rows show; more come by scrolling, also with the arrows and Page Up/Down once Tab has reached the list, under them "and N more"), and the action is "Abort and lose these changes". When the count fails, the reason shows and the action stays disabled. Cancel has the focus and Escape cancels. If there is more to lose by the time of the abort, nothing changes and the dialog comes again with the new list. What the abort has to tell follows "Merge aborted" in the status row. A refusal's headline is the sentence that says what to do; Git's words are in Details.
+
 ### Cherry-pick
 
 Cherry-pick copies commits from another branch to the checked-out one, and records where each copy came from unless the user turns that off on purpose.

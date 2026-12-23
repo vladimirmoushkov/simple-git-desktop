@@ -1501,10 +1501,8 @@ impl Git {
             let repository = Repository::open(crate::native_write::resolved_folder(path))
                 .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             if repository.head().is_ok() {
-                // the engine's own writer, where it is asked for; `None`: the tree has names only libgit2 can write
-                if crate::network_clone_files::own_writer()
-                    && let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)?
-                {
+                // the engine's own writer, where it is asked for or libgit2 would lose files; `None`: libgit2 writes them
+                if let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)? {
                     let mut notes = std::mem::take(&mut clone_notes);
                     notes.extend(lines);
                     return Ok((location, notes));

@@ -20,6 +20,7 @@ use sgd_workspace::shell::{ComposerEvent, ComposerViewModel, ShellViewModel};
 use sgd_workspace::workflow::CherryPickBanner;
 
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::focus_stop;
 use crate::controls::menu::CommandMenu;
 use crate::controls::text_area::AreaHeight;
 use crate::controls::{TextArea, TextAreaEvent};
@@ -35,6 +36,9 @@ pub struct ComposerView {
     menu: Entity<CommandMenu>,
     /// The identity chip is a tab stop: Enter and Space open the picker.
     chip_focus: FocusHandle,
+    /// The expand button and the Undo of the strip, each a tab stop.
+    expand_focus: FocusHandle,
+    undo_focus: FocusHandle,
     /// The view model asked for the message field's focus, or for the picker: done when the composer draws.
     focus_requested: bool,
     picker_requested: bool,
@@ -82,6 +86,8 @@ impl ComposerView {
             area,
             menu,
             chip_focus: cx.focus_handle().tab_stop(true),
+            expand_focus: cx.focus_handle().tab_stop(true),
+            undo_focus: cx.focus_handle().tab_stop(true),
             focus_requested: false,
             picker_requested: false,
             _subscriptions: subscriptions,
@@ -169,7 +175,7 @@ impl Render for ComposerView {
                             .gap(px(3.))
                             .child(
                                 div().relative().w_full().child(self.area.clone()).child(
-                                    div().absolute().top(px(4.)).right(px(4.)).child(
+                                    div().absolute().top(px(4.)).right(px(4.)).child(focus_stop(
                                         icon_button(
                                             "expand-editor",
                                             ic::EXPAND,
@@ -188,8 +194,16 @@ impl Render for ComposerView {
                                             }
                                             spec
                                         })
-                                        .bind_command(changes_commands::EXPAND_EDITOR, cx),
-                                    ),
+                                        .bind_command(changes_commands::EXPAND_EDITOR, cx)
+                                        .child(super::corner_probe("composer:expand")),
+                                        &self.expand_focus,
+                                        expand.enabled,
+                                        |window, cx| {
+                                            execute(changes_commands::EXPAND_EDITOR, window, cx);
+                                        },
+                                        window,
+                                        cx,
+                                    )),
                                 ),
                             )
                             .when(summary_long, |d| {
@@ -302,7 +316,7 @@ impl Render for ComposerView {
                                             .child(a11y::text(("pending-caption", 0usize), pending_caption)),
                                     ),
                             )
-                            .child(
+                            .child(focus_stop(
                                 icon_button(
                                     "undo-commit",
                                     ic::UNDO,
@@ -317,8 +331,16 @@ impl Render for ComposerView {
                                 .tooltip(tip(undo_tip))
                                 .on_click(|_, window, cx| {
                                     execute(changes_commands::UNDO_LAST_COMMIT, window, cx);
-                                }),
-                            )
+                                })
+                                .child(super::corner_probe("composer:undo")),
+                                &self.undo_focus,
+                                undo.enabled,
+                                |window, cx| {
+                                    execute(changes_commands::UNDO_LAST_COMMIT, window, cx);
+                                },
+                                window,
+                                cx,
+                            ))
                     })),
             )
             .child(self.menu.clone())

@@ -99,6 +99,8 @@ pub struct ChangesTab {
     stash_pane: Entity<StashPane>,
     /// The conflict tools' buttons, each a tab stop.
     conflict_stops: [FocusHandle; 4],
+    /// The + and ... of the Unstaged header, then of the Staged one.
+    header_stops: [FocusHandle; 4],
     submodules_pane: Entity<SubmodulesPane>,
     /// The stash row's and the Submodules row's focus (C#: they are buttons, so tab stops).
     stash_row_focus: FocusHandle,
@@ -143,6 +145,7 @@ impl ChangesTab {
         ChangesTab {
             stash_pane,
             conflict_stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            header_stops: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             submodules_pane,
             stash_row_focus: cx.focus_handle().tab_stop(true),
             submodules_row_focus: cx.focus_handle().tab_stop(true),
@@ -219,14 +222,22 @@ impl ChangesTab {
     }
 
     /// Where Tab reaches the lists of the shown pane (`Workspace::on_next_tab_stop`): after a button of its header.
-    /// The Changes lists themselves keep the sidebar's place, before the tabs.
+    /// The Changes lists stand under the first header that is shown: after its ....
     pub fn list_anchor(&self, cx: &App) -> Option<FocusHandle> {
         if self.stash_pane.read(cx).is_shown(cx) {
             Some(self.stash_pane.read(cx).list_anchor(cx))
         } else if self.submodules_pane.read(cx).is_shown(cx) {
             Some(self.submodules_pane.read(cx).list_anchor())
         } else {
-            None
+            let changes = self.changes.read(cx);
+            let section = if !changes.unstaged().is_empty() {
+                0
+            } else if !changes.staged().is_empty() {
+                1
+            } else {
+                return None;
+            };
+            Some(self.header_stops[section * 2 + 1].clone())
         }
     }
 

@@ -202,8 +202,7 @@ fn n2_a_lock_that_is_not_provably_the_dead_switchs_is_never_removed() {
     let pair = Pair::new(&sb);
     add_edit_branch(&pair);
     let dead = {
-        let mut child =
-            Command::new(super::common::git_executable()).arg("--version").stdout(Stdio::null()).spawn().unwrap();
+        let mut child = super::common::command().arg("--version").stdout(Stdio::null()).spawn().unwrap();
         let id = child.id();
         child.wait().unwrap();
         id
@@ -263,8 +262,7 @@ fn n3_the_sweep_names_exact_files_and_a_tracked_file_is_never_swept() {
     let sb = Sandbox::new("g2fix5_n3");
     let pair = Pair::new(&sb);
     let dead = {
-        let mut child =
-            Command::new(super::common::git_executable()).arg("--version").stdout(Stdio::null()).spawn().unwrap();
+        let mut child = super::common::command().arg("--version").stdout(Stdio::null()).spawn().unwrap();
         let id = child.id();
         child.wait().unwrap();
         id
@@ -297,8 +295,7 @@ fn n3_a_link_in_the_way_stops_the_sweep_and_a_refusal_deletes_nothing() {
     let sb = Sandbox::new("g2fix5_n3_link");
     let pair = Pair::new(&sb);
     let dead = {
-        let mut child =
-            Command::new(super::common::git_executable()).arg("--version").stdout(Stdio::null()).spawn().unwrap();
+        let mut child = super::common::command().arg("--version").stdout(Stdio::null()).spawn().unwrap();
         let id = child.id();
         child.wait().unwrap();
         id
@@ -353,8 +350,7 @@ fn n3_the_sweep_does_not_go_through_a_junction_when_the_move_goes_ahead() {
     let pair = Pair::new(&sb);
     add_edit_branch(&pair);
     let dead = {
-        let mut child =
-            Command::new(super::common::git_executable()).arg("--version").stdout(Stdio::null()).spawn().unwrap();
+        let mut child = super::common::command().arg("--version").stdout(Stdio::null()).spawn().unwrap();
         let id = child.id();
         child.wait().unwrap();
         id
@@ -400,8 +396,7 @@ fn n3_a_listed_temporary_file_is_swept_and_an_unlisted_one_stays() {
     add_edit_branch(&pair);
     git_ok(&pair.git, &["switch", "-q", "edit"]);
     let dead = {
-        let mut child =
-            Command::new(super::common::git_executable()).arg("--version").stdout(Stdio::null()).spawn().unwrap();
+        let mut child = super::common::command().arg("--version").stdout(Stdio::null()).spawn().unwrap();
         let id = child.id();
         child.wait().unwrap();
         id

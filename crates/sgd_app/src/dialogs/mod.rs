@@ -17,6 +17,7 @@
 //! | `AuthenticationFieldsView` | `authentication_view.rs` |
 //! | `DialogViews.Register` | `bodies::build_body` |
 
+pub mod abort_merge_view;
 pub mod authentication_view;
 pub mod bodies;
 pub mod cherry_pick_view;

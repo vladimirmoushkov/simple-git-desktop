@@ -621,7 +621,7 @@ fn try_git(copy: &Path, args: &[&str]) -> (bool, String) {
     let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
     let inside = std::fs::canonicalize(copy).is_ok_and(|path| path.starts_with(&temp));
     assert!(inside, "{} is outside the temporary folder", copy.display());
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .arg("-C")
         .arg(copy)
         .current_dir(copy)

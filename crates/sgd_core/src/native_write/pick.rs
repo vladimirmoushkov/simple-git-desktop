@@ -29,10 +29,11 @@ use super::integrate::{
 use super::merge_compute::{MergedEntry, compute_with_base};
 use super::merge_state::{self, Labels};
 use super::refs::{HeadState, subject};
-use crate::cherry_pick::read_sequencer_files;
 use crate::model::{CherryPickOptions, CherryPickResult, CherryPickStop, RepositoryLocation};
+use crate::parse::is_object_id;
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
+use crate::ref_store::{Pseudo, pseudo_bytes, remove_pseudo, set_pseudo};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -69,6 +70,8 @@ struct Run<'a> {
     record_origin: bool,
     mainline: Option<u32>,
     no_commit: bool,
+    /// Continue or Skip: the sequence is there already.
+    continued: bool,
     comment: u8,
     advice: bool,
     created: Vec<Oid>,
@@ -122,6 +125,7 @@ impl<'a> Run<'a> {
             record_origin: options.record_origin,
             mainline: options.mainline,
             no_commit: options.no_commit,
+            continued: false,
             comment,
             advice,
             created: Vec::new(),
@@ -129,6 +133,10 @@ impl<'a> Run<'a> {
             progress,
             cancel,
         })
+    }
+
+    fn options_to_write(&self) -> Option<bool> {
+        (!self.continued).then_some(self.record_origin)
     }
 
     fn head_tree(&self) -> Result<Oid> {
@@ -242,9 +250,9 @@ impl<'a> Run<'a> {
         }
         if worked.tree == head_tree {
             // nothing left to commit: Git stops, as it does after a resolution that leaves nothing
-            write_state_file(&git_dir, "CHERRY_PICK_HEAD", format!("{picked}\n").as_bytes())?;
+            set_pseudo(&git_dir, Pseudo::CherryPickHead, picked)?;
             write_state_file(&git_dir, "MERGE_MSG", message.as_bytes())?;
-            write_state_file(&git_dir, "AUTO_MERGE", format!("{}\n", worked.tree).as_bytes())?;
+            set_pseudo(&git_dir, Pseudo::AutoMerge, worked.tree)?;
             // Git's attempt to commit it showed the message in COMMIT_EDITMSG
             write_state_file(&git_dir, "COMMIT_EDITMSG", message.as_bytes())?;
             let text = format!(
@@ -260,11 +268,11 @@ impl<'a> Run<'a> {
         let author = super::commit::picked_author(&commit, OP)?;
         drop(commit);
         // while it is committed the pick shows as in progress, to the hooks too; a hook that refuses leaves it so
-        write_state_file(&git_dir, "CHERRY_PICK_HEAD", format!("{picked}\n").as_bytes())?;
+        set_pseudo(&git_dir, Pseudo::CherryPickHead, picked)?;
         write_state_file(&git_dir, "MERGE_MSG", message.as_bytes())?;
         match self.commit_pick(&author, &message, worked.tree) {
             Ok(()) => {
-                let _ = std::fs::remove_file(git_dir.join("CHERRY_PICK_HEAD"));
+                remove_pseudo(&git_dir, Pseudo::CherryPickHead);
                 let _ = std::fs::remove_file(git_dir.join("MERGE_MSG"));
                 Ok(Step::Committed)
             }
@@ -356,7 +364,8 @@ impl<'a> Run<'a> {
                         || super::partial_write(&error).is_some()
                         || super::lock_held(&error).is_some();
                     if sequenced && (after_commit || (dropped_first && !own)) {
-                        let _ = write_sequencer(&self.repo, original_head, &todo[at..], self.record_origin, self.head);
+                        let _ =
+                            write_sequencer(&self.repo, original_head, &todo[at..], self.options_to_write(), self.head);
                     }
                     if sequenced && after_commit {
                         // what the command line does: Git fails after its first commit, a pick is in progress, and the
@@ -378,7 +387,7 @@ impl<'a> Run<'a> {
             };
             if let Step::Stopped { kind, paths, message } = step {
                 if sequenced {
-                    write_sequencer(&self.repo, original_head, &todo[at..], self.record_origin, self.head)?;
+                    write_sequencer(&self.repo, original_head, &todo[at..], self.options_to_write(), self.head)?;
                 }
                 return Ok(Outcome::Stopped { kind, paths, message });
             }
@@ -476,7 +485,8 @@ fn pick_failed(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// `sequencer/head`, `todo`, `opts` and `abort-safety` for the commits still to pick (the one that stopped first).
-fn write_sequencer(repo: &Repository, original: Oid, todo: &[Oid], record_origin: bool, current: Oid) -> Result<()> {
+/// `options`: `-x` or not, to be written; `None`: a sequence that goes on keeps the options it has.
+fn write_sequencer(repo: &Repository, original: Oid, todo: &[Oid], options: Option<bool>, current: Oid) -> Result<()> {
     let folder = repo.path().join("sequencer");
     std::fs::create_dir_all(&folder)
         .map_err(|e| git_error(format!("fatal: could not create the sequencer folder: {e}"), 128))?;
@@ -492,16 +502,20 @@ fn write_sequencer(repo: &Repository, original: Oid, todo: &[Oid], record_origin
     write("head", &format!("{original}\n"))?;
     write("todo", &lines)?;
     write("abort-safety", &format!("{current}\n"))?;
-    if record_origin {
-        write("opts", "[options]\n\trecord-origin = true\n")?;
+    match options {
+        Some(true) => write("opts", "[options]\n\trecord-origin = true\n")?,
+        // (one that is there is from another sequence)
+        Some(false) => {
+            let _ = std::fs::remove_file(folder.join("opts"));
+        }
+        None => {}
     }
     Ok(())
 }
 
 fn clear_pick_state(git_dir: &Path) {
-    for name in ["CHERRY_PICK_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD", "AUTO_MERGE"] {
-        let _ = std::fs::remove_file(git_dir.join(name));
-    }
+    clear_pick_files(git_dir);
+    remove_pseudo(git_dir, Pseudo::AutoMerge);
     let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
 }
 
@@ -585,6 +599,147 @@ pub fn skip_cherry_pick(
     step(git, location, true, progress, cancel)
 }
 
+/// Whether a cherry-pick stopped on a commit (`CHERRY_PICK_HEAD`). The error: there is one, and it says nothing.
+fn stopped_on_pick(git_dir: &Path) -> Result<bool> {
+    match pseudo_bytes(git_dir, Pseudo::CherryPickHead) {
+        Ok(bytes) if std::str::from_utf8(&bytes).is_ok_and(|text| is_object_id(text.trim())) => Ok(true),
+        Ok(_) => Err(damaged("CHERRY_PICK_HEAD", "names no commit")),
+        Err(error) if is_not_there(&error) => Ok(false),
+        Err(error) => Err(damaged("CHERRY_PICK_HEAD", &format!("cannot be read ({error})"))),
+    }
+}
+
+/// `sequencer/todo`: several commits were asked for.
+fn list_of_picks(git_dir: &Path) -> Result<Option<String>> {
+    Ok(state_bytes(git_dir, "sequencer/todo")?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// The commits that `sequencer/todo` names, none when it is a revert's. A line that is not understood is an error: its
+/// commit would be left out without a word.
+fn picks_in(text: &str) -> Result<Vec<String>> {
+    if text.trim().is_empty() {
+        return Err(damaged("sequencer/todo", "lists no commit"));
+    }
+    let mut picks = Vec::new();
+    for (at, line) in text.lines().map(str::trim).enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.split(' ').filter(|word| !word.is_empty());
+        match (words.next(), words.next()) {
+            (Some("pick" | "p" | "revert" | "r"), Some(commit)) => picks.push(commit.to_string()),
+            _ => return Err(damaged("sequencer/todo", &format!("cannot be understood in line {}", at + 1))),
+        }
+    }
+    if text.lines().any(is_revert) {
+        picks.clear();
+    }
+    Ok(picks)
+}
+
+/// `sequencer/opts`: what the cherry-pick was started with (sequencer.c, `save_opts`).
+#[derive(Default)]
+struct Started {
+    record_origin: bool,
+    mainline: Option<u32>,
+    /// `--edit`: the commit of the resolved pick opens an editor too.
+    edit: bool,
+    /// The others that change what is made of the commits still to pick, as they are written on the command line.
+    not_done: Vec<String>,
+}
+
+fn started_with(git_dir: &Path) -> Result<Started> {
+    const FILE: &str = "sequencer/opts";
+    let mut started = Started::default();
+    if state_bytes(git_dir, FILE)?.is_none() {
+        return Ok(started);
+    }
+    let unread = |error: git2::Error| damaged(FILE, &format!("cannot be understood ({})", error.message()));
+    let config = git2::Config::open(&git_dir.join("sequencer").join("opts")).map_err(unread)?;
+    let mut entries = config.entries(None).map_err(unread)?;
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(unread)?;
+        let unusable = || damaged(FILE, "has a line that Git does not write there");
+        let (Ok(key), Some(Ok(value))) = (entry.name(), entry.has_value().then(|| entry.value())) else {
+            return Err(unusable());
+        };
+        let name = key.strip_prefix("options.").ok_or_else(unusable)?;
+        let is_on = || crate::config_value::boolean(value).ok_or_else(unusable);
+        match name {
+            "record-origin" => started.record_origin = is_on()?,
+            "edit" => started.edit = is_on()?,
+            "mainline" => {
+                started.mainline = Some(value.parse().ok().filter(|parent| *parent > 0).ok_or_else(unusable)?);
+            }
+            // the merge that is made anyway
+            "strategy" if value == "ort" => {}
+            "strategy" | "strategy-option" => started.not_done.push(format!("--{name}={value}")),
+            "gpg-sign" => started.not_done.push("--gpg-sign".to_string()),
+            "default-msg-cleanup" => started.not_done.push(format!("--cleanup={value}")),
+            "allow-rerere-auto" => {
+                let no = if is_on()? { "" } else { "no-" };
+                started.not_done.push(format!("--{no}rerere-autoupdate"));
+            }
+            "no-commit"
+            | "signoff"
+            | "allow-ff"
+            | "allow-empty"
+            | "allow-empty-message"
+            | "drop-redundant-commits"
+            | "keep-redundant-commits" => {
+                if is_on()? {
+                    started.not_done.push(match name {
+                        "allow-ff" => "--ff".to_string(),
+                        "drop-redundant-commits" => "--empty=drop".to_string(),
+                        _ => format!("--{name}"),
+                    });
+                }
+            }
+            _ => return Err(unusable()),
+        }
+    }
+    Ok(started)
+}
+
+fn is_revert(line: &str) -> bool {
+    matches!(line.split_whitespace().next(), Some("revert" | "r"))
+}
+
+/// A file of the stopped cherry-pick; `None` only when it is not there.
+fn state_bytes(git_dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(git_dir.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if is_not_there(&error) => Ok(None),
+        Err(error) => Err(damaged(name, &format!("cannot be read ({error})"))),
+    }
+}
+
+fn is_not_there(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
+/// Abort asks for less than Continue and Skip, so it is the way out.
+fn damaged(name: &str, what: &str) -> anyhow::Error {
+    let text = format!(
+        "fatal: the cherry-pick in progress: {name} {what}. Nothing was changed. Put that file right and try again, or \
+         abort the cherry-pick."
+    );
+    git_error(text, 128)
+}
+
+/// A damage that Abort cannot go on with either: Git's words or ours, and how to end the cherry-pick by hand, which is what
+/// `git cherry-pick --quit` does.
+fn no_way_back(git_dir: &Path, said: &str) -> anyhow::Error {
+    let shown = |name: &str| git_dir.join(name).display().to_string().replace('\\', "/");
+    let text = format!(
+        "{said}\nNothing was changed. To end the cherry-pick and keep the branch and the files as they are now, delete {} and \
+         {}, if they are there.",
+        shown("CHERRY_PICK_HEAD"),
+        shown("sequencer")
+    );
+    git_error(text, 128)
+}
+
 fn step(
     git: &Git,
     location: &RepositoryLocation,
@@ -594,39 +749,67 @@ fn step(
 ) -> Result<CherryPickResult> {
     cancel.check()?;
     let git_dir = location.git_directory.clone();
-    let Some(files) = read_sequencer_files(&git_dir) else {
-        return Err(git_error("No cherry-pick is in progress.", -1));
+    let todo = list_of_picks(&git_dir)?;
+    let sequenced = todo.is_some();
+    let picks = todo.as_deref().map(picks_in).transpose()?.unwrap_or_default();
+    // Skip drops the pick that stopped: with a list it is the first there, whatever `CHERRY_PICK_HEAD` says. Git goes on
+    // over a folder in its place; over a broken file it can only end a list, as its next pick cannot write the reference
+    let skips_unnamed = skip && (picks.len() == 1 || (picks.len() > 1 && git_dir.join("CHERRY_PICK_HEAD").is_dir()));
+    let (stopped_on_pick, unnamed) = match stopped_on_pick(&git_dir) {
+        Ok(stopped) => (stopped, false),
+        Err(_) if skips_unnamed => (false, true),
+        Err(error) if sequenced => return Err(error),
+        Err(error) => return Err(no_way_back(&git_dir, &without_way_out(&error))),
     };
-    let record_origin = files
-        .options
-        .get("record-origin")
-        .is_some_and(|value| matches!(value.trim().to_lowercase().as_str(), "true" | "yes" | "on" | "1"));
-    let options = CherryPickOptions { record_origin, no_commit: false, mainline: None };
+    if !stopped_on_pick && picks.is_empty() {
+        return Err(git_error("No cherry-pick is in progress.", -1));
+    }
+    let _ = state_bytes(&git_dir, "MERGE_MSG")?;
+    let started = started_with(&git_dir)?;
+    let options =
+        CherryPickOptions { record_origin: started.record_origin, no_commit: false, mainline: started.mainline };
     let mut run = Run::open(git, location, &options, progress, cancel)?;
-    let sequenced = git_dir.join("sequencer").join("todo").is_file();
+    run.continued = true;
     let before = run.head;
-    let original = files.head.as_deref().and_then(|h| Oid::from_str(h).ok());
-    let stopped_on_pick = git_dir.join("CHERRY_PICK_HEAD").is_file();
+    // (without it a later stop would write another start, and an abort then goes back to the wrong commit)
+    let original = if sequenced { Some(start_of_sequence(&run.repo, &git_dir)?) } else { None };
     // Git's sequencer takes only `pick` lines in a cherry-pick's todo: a hand-edited list with a blank, white-space or
-    // comment line is refused the way it words a todo of another kind. Continue stops before it commits; Skip first
-    // does its `reset --merge` (below), then stops. `sequencer/` stays.
-    let bad_todo = std::fs::read(git_dir.join("sequencer").join("todo")).is_ok_and(|bytes| {
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let text = text.strip_suffix('\n').unwrap_or(&text);
-        !text.is_empty() && text.split('\n').any(|line| line.trim().is_empty() || line.starts_with('#'))
+    // comment line is refused the way it words a todo of another kind (a revert's). Continue stops before it commits;
+    // Skip first does its `reset --merge` (below), then stops. `sequencer/` stays.
+    let bad_todo = todo.as_deref().is_some_and(|text| {
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        text.split('\n').any(|line| line.trim().is_empty() || line.starts_with('#') || is_revert(line))
     });
     let bad_todo_error = || git_error("error: cannot cherry-pick during a revert.\nfatal: cherry-pick failed", 128);
     if bad_todo && !skip {
         return Err(bad_todo_error());
     }
-    let mut remaining: Vec<Oid> = files
-        .todo
+    let mut remaining: Vec<Oid> = picks
         .iter()
-        .filter_map(|step| run.repo.revparse_single(&step.id).ok().map(|object| object.id()))
-        .collect();
+        .map(|pick| {
+            let commit = run.repo.revparse_single(pick).and_then(|object| object.peel_to_commit());
+            commit.map(|commit| commit.id()).map_err(|_| {
+                damaged("sequencer/todo", &format!("lists '{pick}', which is no commit of this repository"))
+            })
+        })
+        .collect::<Result<_>>()?;
+    let mut not_done = if remaining.len() > 1 { started.not_done } else { Vec::new() };
+    if started.edit && (!skip || remaining.len() > 1) {
+        not_done.push("--edit".to_string());
+    }
+    if !not_done.is_empty() {
+        return Err(unsupported_error(
+            OP.to_string(),
+            format!(
+                "it was started with {}, which is not done here yet; nothing was changed. Abort it, or finish it with the \
+                 program that started it",
+                not_done.join(" ")
+            ),
+        ));
+    }
     // a pick that was refused before it began leaves no pick head, but HEAD where the sequence left it and the item
     // first in the list: skipping it is a `reset --merge` to HEAD, and the item goes (below)
-    let refused_pick = skip && !stopped_on_pick && sequenced && sequencer_is_at_head(&git_dir, run.head);
+    let refused_pick = skip && !stopped_on_pick && sequenced && sequencer_is_at_head(&git_dir, run.head)?;
     if stopped_on_pick || refused_pick {
         if skip {
             reset_merge(&mut run, before).map_err(|error| {
@@ -645,7 +828,7 @@ fn step(
                 ))
             })?;
             clear_pick_files(&git_dir);
-            let _ = std::fs::remove_file(git_dir.join("AUTO_MERGE"));
+            remove_pseudo(&git_dir, Pseudo::AutoMerge);
             if bad_todo {
                 // the command-line engine reports this one as a stop (the skip itself was done)
                 let message = "error: cannot cherry-pick during a revert.\nfatal: cherry-pick failed".to_string();
@@ -694,7 +877,7 @@ fn step(
     let outcome = if remaining.is_empty() {
         Outcome::Done
     } else {
-        run.run_picks(start, &remaining, true, stopped_on_pick || !run.created.is_empty(), dropped)?
+        run.run_picks(start, &remaining, true, stopped_on_pick || unnamed || !run.created.is_empty(), dropped)?
     };
     if matches!(outcome, Outcome::Done) {
         let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
@@ -704,16 +887,32 @@ fn step(
     run.result(outcome, created, summary)
 }
 
+/// The refusal [`damaged`] made, without its last sentence.
+fn without_way_out(error: &anyhow::Error) -> String {
+    let said = error.to_string();
+    said.split(" Nothing was changed.").next().unwrap_or(&said).to_string()
+}
+
+/// The commit `sequencer/head` names: where the sequence began.
+fn start_of_sequence(repo: &Repository, git_dir: &Path) -> Result<Oid> {
+    const FILE: &str = "sequencer/head";
+    let bytes = state_bytes(git_dir, FILE).map_err(|error| no_way_back(git_dir, &without_way_out(&error)))?;
+    let id = bytes.as_deref().and_then(|bytes| Oid::from_str(std::str::from_utf8(bytes).ok()?.trim()).ok());
+    id.filter(|id| repo.find_commit(*id).is_ok())
+        .ok_or_else(|| no_way_back(git_dir, &without_way_out(&damaged(FILE, "names no commit of this repository"))))
+}
+
 /// Whether `sequencer/abort-safety` names `head`: nothing was committed since the sequence last did.
-fn sequencer_is_at_head(git_dir: &Path, head: Oid) -> bool {
-    std::fs::read_to_string(git_dir.join("sequencer").join("abort-safety"))
-        .ok()
-        .and_then(|text| Oid::from_str(text.trim()).ok())
-        == Some(head)
+fn sequencer_is_at_head(git_dir: &Path, head: Oid) -> Result<bool> {
+    let Some(bytes) = state_bytes(git_dir, "sequencer/abort-safety")? else { return Ok(false) };
+    Ok(std::str::from_utf8(&bytes).ok().and_then(|text| Oid::from_str(text.trim()).ok()) == Some(head))
 }
 
 fn clear_pick_files(git_dir: &Path) {
-    for name in ["CHERRY_PICK_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_HEAD"] {
+    remove_pseudo(git_dir, Pseudo::CherryPickHead);
+    // (a damaged one may be an empty folder: Git replaces that too)
+    let _ = std::fs::remove_dir(git_dir.join(Pseudo::CherryPickHead.name()));
+    for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_HEAD"] {
         let _ = std::fs::remove_file(git_dir.join(name));
     }
 }
@@ -730,39 +929,43 @@ pub fn abort_cherry_pick(
 ) -> Result<Vec<String>> {
     cancel.check()?;
     let git_dir = location.git_directory.clone();
-    let Some(files) = read_sequencer_files(&git_dir) else {
-        return Err(git_error("error: no cherry-pick or revert in progress\nfatal: cherry-pick failed", 128));
-    };
+    // Git asks for `sequencer/head`, `sequencer/abort-safety` and, for a single pick, `CHERRY_PICK_HEAD`, and for nothing
+    // else: an abort is the way out of what is damaged
+    let on_pick = stopped_on_pick(&git_dir);
+    let todo = list_of_picks(&git_dir);
+    let reverts = matches!(&todo, Ok(Some(text)) if text.lines().any(is_revert));
+    let sequenced = !matches!(todo, Ok(None)) || git_dir.join("sequencer").join("head").exists();
+    if !matches!(on_pick, Ok(true)) && (reverts || !sequenced) {
+        return Err(match on_pick {
+            Err(error) if !reverts => no_way_back(&git_dir, &without_way_out(&error)),
+            _ => git_error("error: no cherry-pick or revert in progress\nfatal: cherry-pick failed", 128),
+        });
+    }
     let options = CherryPickOptions { record_origin: false, no_commit: false, mainline: None };
     let mut run = Run::open(git, location, &options, progress, cancel)?;
-    let sequenced = git_dir.join("sequencer").join("todo").is_file();
     let target = if sequenced {
-        let Some(original) = files.head.as_deref().and_then(|h| Oid::from_str(h).ok()) else {
-            return Err(unsupported_error(
-                OP.to_string(),
-                "sequencer/head does not name a commit, which is not handled here; nothing was changed".to_string(),
-            ));
-        };
+        let original = start_of_sequence(&run.repo, &git_dir)?;
         // Git stops, with the sequence kept, when the file is there and says nothing it can use
         let safety = git_dir.join("sequencer").join("abort-safety");
         let shown = safety.display().to_string().replace('\\', "/");
         let safe = match std::fs::read(&safety) {
             Ok(bytes) => {
                 let id = std::str::from_utf8(&bytes).ok().and_then(|text| Oid::from_str(text.trim()).ok());
-                Some(id.ok_or_else(|| git_error(format!("fatal: could not parse {shown}"), 128))?)
+                Some(id.ok_or_else(|| no_way_back(&git_dir, &format!("fatal: could not parse {shown}")))?)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                return Err(git_error(
-                    format!("fatal: could not read '{shown}': {}", super::path_removal::reason(&error)),
-                    128,
-                ));
+                let reason = super::path_removal::reason(&error);
+                return Err(no_way_back(&git_dir, &format!("fatal: could not read '{shown}': {reason}")));
             }
         };
         if safe != Some(run.head) {
             // Git warns ("You seem to have moved HEAD. Not rewinding, check your HEAD!"), leaves the files and HEAD
             // alone, removes the sequencer folder and succeeds: the pick is over, whatever the person committed stays
             let _ = std::fs::remove_dir_all(git_dir.join("sequencer"));
+            if on_pick.is_err() {
+                clear_pick_files(&git_dir);
+            }
             return Ok(vec![crate::cherry_pick::HEAD_MOVED.to_string()]);
         }
         original
@@ -795,7 +998,7 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         let _ = run.hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, run.cancel);
     }
     // ORIG_HEAD is where HEAD was, whether or not the branch moves
-    write_state_file(repo.path(), "ORIG_HEAD", format!("{}\n", run.head).as_bytes())?;
+    set_pseudo(repo.path(), Pseudo::OrigHead, run.head)?;
     let message = format!("reset: moving to {label}");
     if target != run.head {
         move_branch(repo, &run.branch, run.head, target, &run.who, &message)?;
@@ -805,4 +1008,46 @@ fn reset_merge(run: &mut Run<'_>, target: Oid) -> Result<()> {
         lock.append_log(&LogEntry { old: target, new: target, who: &run.who, message: &message });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index_tests::common;
+
+    /// A repository with a reftable is not opened yet, so only the question itself is asked here: is a pick in progress?
+    #[test]
+    fn a_stopped_pick_is_seen_in_a_reference_table_and_a_damaged_table_is_no_answer() {
+        let root = std::env::temp_dir().join(format!("simplegit-pick-table-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |args: &[&str]| common::run(&root, args);
+        run(&["init", "--quiet", "--initial-branch=main", "--ref-format=reftable"]);
+        let commit = |text: &str| {
+            std::fs::write(root.join("a"), text).unwrap();
+            run(&["add", "a"]);
+            run(&["-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "-m", text]);
+        };
+        commit("base");
+        run(&["switch", "--quiet", "-c", "side"]);
+        commit("one");
+        commit("two");
+        run(&["switch", "--quiet", "main"]);
+        commit("main");
+        let git_dir = root.join(".git");
+        assert!(!stopped_on_pick(&git_dir).unwrap(), "nothing yet");
+        let output = common::command().current_dir(&root).args(["cherry-pick", "side~1", "side"]).output().unwrap();
+        assert!(!output.status.success(), "it must stop");
+        assert!(!git_dir.join("CHERRY_PICK_HEAD").exists(), "it is in the table");
+        assert!(stopped_on_pick(&git_dir).unwrap(), "a pick is in progress");
+
+        for entry in std::fs::read_dir(git_dir.join("reftable")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "ref") {
+                std::fs::write(&path, "no table\n").unwrap();
+            }
+        }
+        let error = stopped_on_pick(&git_dir).expect_err("no answer").to_string();
+        assert!(error.contains("CHERRY_PICK_HEAD cannot be read"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

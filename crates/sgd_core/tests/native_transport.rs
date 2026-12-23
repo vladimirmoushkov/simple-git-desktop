@@ -479,7 +479,7 @@ fn a_fetch_cancelled_during_the_pack_leaves_no_reference_and_no_pack() {
 }
 
 /// A request is sent as it is written: its head and its body are two writes, and the second one does not wait for the
-/// server's acknowledgement of the first (libgit2 patch 22). Asked of the engine's own socket while it waits for an answer.
+/// server's acknowledgement of the first (libgit2 patch 23). Asked of the engine's own socket while it waits for an answer.
 #[cfg(unix)]
 #[test]
 fn a_connection_sends_small_requests_at_once() {

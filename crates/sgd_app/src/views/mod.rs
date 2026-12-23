@@ -11,6 +11,7 @@ pub mod changes;
 pub mod cherry_pick_banner;
 pub mod command;
 pub mod history;
+pub mod merge_banner;
 pub mod probe;
 pub mod rows;
 pub mod sidebar;

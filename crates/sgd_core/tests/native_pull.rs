@@ -32,7 +32,7 @@ fn text(path: &Path) -> String {
 /// Git's pull in `clone`: whether it worked, and what it printed.
 fn git_pull(clone: &Path) -> (bool, String) {
     let temp = std::env::temp_dir();
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .arg("-C")
         .arg(clone)
         .current_dir(clone)
@@ -227,7 +227,7 @@ fn move_ahead(sandbox: &Sandbox, server: &Path) {
 /// What the pull has to say on standard error, and whether it worked.
 fn git_pull_stderr(clone: &Path) -> (bool, String) {
     let temp = std::env::temp_dir();
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .arg("-C")
         .arg(clone)
         .current_dir(clone)

@@ -900,37 +900,24 @@ fn a_lock_file_that_cannot_be_read_stops_remove_move_lock_and_unlock() {
 fn a_folder_that_cannot_be_listed_at_the_end_keeps_its_git_file() {
     let s = sides("rm_r5_listing", &["wts/one"]);
     let wt = s.native_root.join("wts/one");
-    let folder = wt.display().to_string().replace('/', "\\");
-    let deny = {
-        let folder = folder.clone();
-        move |on: bool| {
-            let args: Vec<String> = if on {
-                vec![folder.clone(), "/deny".into(), "*S-1-1-0:(RD)".into()]
-            } else {
-                vec![folder.clone(), "/remove:d".into(), "*S-1-1-0".into()]
-            };
-            let done = std::process::Command::new("icacls").args(&args).output().unwrap();
-            let said = [done.stdout, done.stderr].map(|text| String::from_utf8_lossy(&text).trim().to_string());
-            assert!(done.status.success(), "icacls {args:?}: {}, {said:?}", done.status);
-        }
-    };
-    let on = deny.clone();
+    // Held open with no sharing from the last step on, so that nothing can list it. A denial by `icacls` is not enough:
+    // on the Windows runner the folder was listed and removed in spite of it (an inference, until a Windows run of this
+    // shows it: that account's backup privilege gets around the denial, and nothing gets around a sharing mode).
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (keep, folder) = (held.clone(), wt.clone());
     sgd_core::native_write::set_failpoint(Some(Box::new(move |at| {
         if at == "worktree-remove:leftovers-gone" {
-            on(true);
+            // (FILE_FLAG_BACKUP_SEMANTICS: a folder's handle)
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).share_mode(0).custom_flags(0x0200_0000);
+            *keep.lock().unwrap() = Some(options.open(&folder).expect("hold the folder"));
         }
         None
     })));
     let outcome = native_side(&s, "wts/one", 0);
     sgd_core::native_write::set_failpoint(None);
-    // (before the denial is taken back: should that fail, this tells whether the folder was kept at all)
-    println!(
-        "{outcome:?}; the folder is there: {:?}, its .git: {:?}, its registration: {}",
-        std::fs::symlink_metadata(&wt).map(|_| ()),
-        std::fs::symlink_metadata(wt.join(".git")).map(|_| ()),
-        s.native.join(".git/worktrees/one").exists()
-    );
-    deny(false);
+    assert!(held.lock().unwrap().take().is_some(), "the removal did not reach the end of the folder");
     let Outcome::Partial(text) = &outcome else { panic!("{outcome:?}") };
     assert!(text.contains("could not be listed"), "{text}");
     assert!(wt.join(".git").exists(), "the .git file went although the folder could not be listed");

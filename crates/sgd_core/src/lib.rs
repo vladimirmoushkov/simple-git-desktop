@@ -71,6 +71,7 @@ mod reads;
 mod ref_store;
 mod repository;
 mod revisions;
+mod same_names;
 mod scan_gate;
 mod settings;
 mod source_text;
@@ -114,6 +115,7 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
+pub use parse::MERGE_IN_PROGRESS;
 
 /// How many whole-history reads were answered through a commit-graph file in this process (for tests).
 #[doc(hidden)]
@@ -150,7 +152,7 @@ pub use transport::{
     AuthenticationProfiles, GitAuthentication, GitAuthenticationKind, address_has_no_host, url_scheme_and_host,
 };
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
-pub use write_guard::{READ_ONLY, READ_ONLY_REFTABLE, WriteKind};
+pub use write_guard::{NOT_YET_WITH_SHA256, READ_ONLY_REFTABLE, WriteKind};
 
 use anyhow::Result;
 use process::*;

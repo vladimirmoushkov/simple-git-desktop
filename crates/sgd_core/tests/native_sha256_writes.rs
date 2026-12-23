@@ -3,7 +3,7 @@
 //! references, reflogs, objects and the files of the Git folder. Each scene runs with SHA-1 names too, and the two
 //! formats must say the same (`Fixture::neutral`).
 //!
-//! The writes are called below the write guard, which refuses them until they are on its list.
+//! The writes are called as the app calls them, through the write guard and the lock of the process.
 
 mod common;
 #[path = "common/formats.rs"]
@@ -12,7 +12,7 @@ mod formats;
 use common::{run, run_input};
 use formats::{Fixture, Kind, git_at};
 use sgd_core::native_write::index_txn::set_before_lock_hook;
-use sgd_core::native_write::{lock_held, set_failpoint, staging};
+use sgd_core::native_write::{lock_held, set_failpoint};
 use sgd_core::*;
 use std::path::{Path, PathBuf};
 
@@ -105,6 +105,58 @@ fn written_tree(checkout: &Path, git_directory: &Path) -> String {
     String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()
 }
 
+/// The times of the engine's reflog lines are the clock's, also when `GIT_COMMITTER_DATE` is set. Git puts the logs of
+/// all references in the order of those times: here they stand by reference, each in its own order.
+fn without_times(logs: &str) -> String {
+    let mut text = String::new();
+    let mut rest = logs;
+    while let Some((before, after)) = rest.split_once("@{") {
+        text.push_str(before);
+        rest = after.split_once('}').map_or("", |(_, rest)| rest);
+    }
+    text += rest;
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort_by_key(|line| line.split(' ').next().unwrap_or_default().to_string());
+    lines.join("\n")
+}
+
+/// What Git says when nothing is staged, without what the engine is known to leave out in either format: how far the
+/// branch is from its upstream, and that the commit would be the first one.
+fn without_the_known_rest(outcome: Outcome) -> Outcome {
+    outcome.map_err(|text| {
+        let text =
+            match (text.find("Your branch is "), text.find("(use \"git push\" to publish your local commits)\n\n")) {
+                (Some(start), Some(end)) if start < end => {
+                    let rest = text[end..].split_once("\n\n").unwrap().1;
+                    format!("{}{rest}", &text[..start])
+                }
+                _ => text,
+            };
+        text.replace("\n\nInitial commit\n\n", "\n").replace(
+            "nothing to commit (create/copy files and use \"git add\" to track)",
+            "nothing to commit, working tree clean",
+        )
+    })
+}
+
+/// The calls of a hook without those for the deletion of AUTO_MERGE, which a commit of Git announces also when there is
+/// none (the engine does not, in either format).
+fn without_auto_merge(calls: &str) -> String {
+    let lines: Vec<&str> = calls.lines().collect();
+    let about = |at: usize| lines.get(at).is_some_and(|line| line.ends_with(" AUTO_MERGE"));
+    (0..lines.len()).filter(|at| !about(*at) && !about(at + 1)).map(|at| format!("{}\n", lines[at])).collect()
+}
+
+/// The variables that give a commit the time of the `step`th Git command (`formats::git_at`).
+fn dated(step: u64) -> Vec<(String, String)> {
+    let date = format!("{} +0000", 1_600_100_000 + step * 60);
+    ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|name| (name.to_string(), date.clone())).to_vec()
+}
+
+fn engine_commit(git: &Git, checkout: &Path, message: &str) -> anyhow::Result<()> {
+    git.commit(&git.open(checkout)?, message, None, None, &Cancel::new())
+}
+
 /// One scene of a kind, made twice: the engine writes in `ours`, Git in `theirs`.
 struct Pair {
     ours: Fixture,
@@ -171,9 +223,14 @@ impl Pair {
             ("index", formats::index as fn(&Path) -> String),
             ("status", formats::status),
             ("refs", formats::refs),
-            ("reflogs", formats::reflogs),
+            ("reflogs", |checkout| without_times(&formats::reflogs(checkout))),
+            ("log", formats::log),
         ] {
             text.push_str(&format!("== {name}\n{}\n", read(&checkout)));
+        }
+        for name in ["COMMIT_EDITMSG", "MERGE_MSG", "MERGE_HEAD"] {
+            let content = std::fs::read(place.git_directory.join(name)).unwrap_or_default();
+            text.push_str(&format!("{name}: {}\n", content.escape_ascii()));
         }
         text.push_str(&run(&checkout, &["cat-file", "--batch-all-objects", "--batch-check"]));
         let mut names: Vec<String> = formats::snapshot(&place.common_directory)
@@ -219,7 +276,7 @@ impl Pair {
     fn stage(&mut self, what: &str, paths: &[&str]) -> Outcome {
         let files = to_stage(paths);
         let ours = self.engine.open(&self.at(&self.ours)).unwrap();
-        let ours = told(staging::stage(&self.engine, &ours, &files, &Cancel::new()));
+        let ours = told(self.engine.stage_cancellable(&ours, &files, &Cancel::new()));
         let theirs = told(self.git.stage(&self.git.open(&self.at(&self.theirs)).unwrap(), &files));
         self.compare(&format!("stage {what}"), ours.clone(), theirs);
         ours
@@ -228,10 +285,37 @@ impl Pair {
     fn unstage(&mut self, what: &str, paths: &[&str]) -> Outcome {
         let files = to_unstage(paths);
         let ours = self.engine.open(&self.at(&self.ours)).unwrap();
-        let ours = told(staging::unstage(&self.engine, &ours, &files, &Cancel::new()));
+        let ours = told(self.engine.unstage_cancellable(&ours, &files, &Cancel::new()));
         let theirs = told(self.git.unstage(&self.git.open(&self.at(&self.theirs)).unwrap(), &files));
         self.compare(&format!("unstage {what}"), ours.clone(), theirs);
         ours
+    }
+
+    fn commit(&mut self, step: u64, what: &str, message: &str) -> Outcome {
+        let ours = told(engine_commit(&common::native(dated(step)), &self.at(&self.ours), message));
+        let git = Git::with_environment(common::git_executable(), dated(step));
+        git.locations().confirmed();
+        let place = git.open(&self.at(&self.theirs)).unwrap();
+        let theirs = told(git.commit(&place, message, None, None, &Cancel::new()));
+        if !self.theirs.repo.join(".git").join("logs").exists() && ours.is_err() {
+            // Git leaves an empty index where there was none, also when it makes no first commit; the engine none
+            let _ = std::fs::remove_file(self.theirs.repo.join(".git").join("index"));
+        }
+        self.compare(&format!("commit {what}"), ours.clone(), without_the_known_rest(theirs));
+        ours
+    }
+
+    /// Both must refuse; the words around the hook's are not compared (Git ends with the hook's own output).
+    fn commit_that_a_hook_refuses(&mut self, step: u64, hook: &str) -> String {
+        let ours = told(engine_commit(&common::native(dated(step)), &self.at(&self.ours), "refused"));
+        let git = Git::with_environment(common::git_executable(), dated(step));
+        git.locations().confirmed();
+        let place = git.open(&self.at(&self.theirs)).unwrap();
+        let theirs = told(git.commit(&place, "refused", None, None, &Cancel::new()));
+        let said = ours.expect_err(hook);
+        theirs.expect_err(hook);
+        self.compare(&format!("commit refused by {hook}"), Err(String::new()), Err(String::new()));
+        said
     }
 
     fn finish(self, at_least: usize) -> String {
@@ -409,7 +493,7 @@ fn a_submodule_is_staged_as_git_does() {
         let before = formats::snapshot(&pair.ours.repo.join(".git"));
         let files = to_stage(&["src/code.txt", "other"]);
         let place = pair.engine.open(&pair.ours.repo).unwrap();
-        let ours = told(staging::stage(&pair.engine, &place, &files, &Cancel::new())).unwrap_err();
+        let ours = told(pair.engine.stage_cancellable(&place, &files, &Cancel::new())).unwrap_err();
         let theirs =
             told(pair.git.stage(&pair.git.open(&pair.theirs.repo).unwrap(), &files)).expect_err("Git staged it");
         assert_eq!(ours, theirs, "{kind:?}: a submodule of the other format");
@@ -460,7 +544,7 @@ fn a_change_by_git_in_between_is_kept_and_noticed() {
         set_before_lock_hook(Some(Box::new(move || {
             run_input(&hooked, "new file ü.txt\n", &["update-index", "--add", "--stdin"]);
         })));
-        let staged = staging::stage(&git, &place, &to_stage(&["src/code.txt"]), &Cancel::new());
+        let staged = git.stage_cancellable(&place, &to_stage(&["src/code.txt"]), &Cancel::new());
         set_before_lock_hook(None);
         staged.unwrap();
         let listed = run(&repo, &["-c", "core.quotepath=false", "diff", "--cached", "--name-only"]);
@@ -477,7 +561,7 @@ fn a_change_by_git_in_between_is_kept_and_noticed() {
         let before = formats::snapshot(&repo);
         let mut said = String::new();
         for unstage in [false, true] {
-            let write = if unstage { staging::unstage } else { staging::stage };
+            let write = if unstage { Git::unstage_cancellable } else { Git::stage_cancellable };
             let error = write(&git, &place, &to_stage(&["src/code.txt"]), &Cancel::new()).unwrap_err();
             assert!(lock_held(&error).is_some(), "{kind:?}: {error:#}");
             assert_eq!(formats::snapshot(&repo), before, "{kind:?}: the refused write changed something");
@@ -499,9 +583,9 @@ fn a_write_that_stops_at_a_step_leaves_a_whole_index() {
                     let git = common::native([]);
                     let place = git.open(&fixture.repo).unwrap();
                     let (write, path) = if unstage {
-                        (staging::unstage as Write, "notes.txt")
+                        (Git::unstage_cancellable as Write, "notes.txt")
                     } else {
-                        (staging::stage as Write, "src/code.txt")
+                        (Git::stage_cancellable as Write, "src/code.txt")
                     };
                     let before = std::fs::read(place.git_directory.join("index")).unwrap();
                     let reached = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -553,11 +637,269 @@ fn a_cancelled_write_changes_nothing() {
         let git = common::native([]);
         let place = git.open(&fixture.repo).unwrap();
         let before = formats::snapshot(&fixture.repo);
-        for write in [staging::stage as Write, staging::unstage as Write] {
+        for write in [Git::stage_cancellable as Write, Git::unstage_cancellable as Write] {
             let cancel = Cancel::new();
             cancel.cancel();
             assert!(write(&git, &place, &to_stage(&["src/code.txt"]), &cancel).is_err());
             assert_eq!(formats::snapshot(&fixture.repo), before, "{kind:?}");
         }
     }
+}
+
+#[test]
+fn commits_are_gits() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "commit_plain");
+        pair.commit(100, "of what is staged", "Größe\n\n\nof it  \n# no comment\n").unwrap();
+        pair.commit(101, "of nothing", "nothing").unwrap_err();
+        pair.stage("the rest", &["src/code.txt", "docs/größe.txt", "new file ü.txt"]).unwrap();
+        pair.commit(102, "with a long history", "the rest").unwrap();
+        // Git builds on the engine's commit, and the engine on Git's
+        pair.write("more.txt", "more\n");
+        pair.git(103, &["add", "more.txt"]);
+        pair.git(103, &["commit", "--quiet", "--amend", "-m", "amended"]);
+        pair.write("deep/er/file.txt", "deep\n");
+        pair.stage("a folder", &["deep"]).unwrap();
+        pair.commit(104, "on Git's", "on Git's").unwrap();
+        pair.commit(105, "of a clean checkout", "clean").unwrap_err();
+        for (checkout, name) in [("side", "a linked worktree"), ("detached", "no branch")] {
+            pair.checkout = checkout;
+            pair.write("linked.txt", "linked\n");
+            pair.stage(name, &["linked.txt"]).unwrap();
+            pair.commit(106, name, name).unwrap();
+        }
+        pair.finish(11)
+    });
+}
+
+#[test]
+fn the_first_commit_is_gits() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "commit_first");
+        pair.checkout = "empty";
+        for fixture in [&mut pair.ours, &mut pair.theirs] {
+            fixture.repo = fixture.sandbox.path(&["empty"]);
+        }
+        pair.both(|checkout| {
+            formats::init(kind, checkout, &[]);
+        });
+        pair.commit(100, "of nothing", "nothing").unwrap_err();
+        pair.write("a.txt", "a\n");
+        pair.commit(100, "of an untracked file", "untracked").unwrap_err();
+        pair.stage("the first file", &["a.txt"]).unwrap();
+        pair.commit(101, "the first", "first").unwrap();
+        pair.finish(4)
+    });
+}
+
+/// A merge and a cherry-pick that stopped are finished by a commit: two parents, the picked author, no state left.
+#[test]
+fn a_commit_ends_a_merge_and_a_cherry_pick_as_gits_does() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "commit_merge");
+        pair.checkout = "side";
+        pair.both(|checkout| {
+            let merged = common::command()
+                .current_dir(checkout)
+                .args(["merge", "--no-commit", "--no-ff", "main"])
+                .output()
+                .expect("start git");
+            assert_eq!(merged.status.code(), Some(1), "{}", String::from_utf8_lossy(&merged.stdout));
+        });
+        pair.commit(100, "with a conflict", "too early").unwrap_err();
+        pair.write("shared.txt", "both\n");
+        pair.stage("the resolved file", &["shared.txt"]).unwrap();
+        pair.commit(101, "of a merge", "merged by hand").unwrap();
+        let parents = run(&pair.at(&pair.ours), &["rev-list", "--parents", "-1", "HEAD"]);
+        assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+
+        pair.checkout = "stopped";
+        pair.write("shared.txt", "picked\n");
+        pair.stage("the picked file", &["shared.txt"]).unwrap();
+        pair.commit(102, "of a cherry-pick", "picked by hand").unwrap();
+        pair.finish(5)
+    });
+}
+
+/// What each hook of a commit was called with and given, in order.
+#[test]
+fn the_hooks_of_a_commit_are_called_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "commit_hooks");
+        let git = common::git_in_sh();
+        let hook = |pair: &Pair, name: &str, text: &str| {
+            pair.both(|checkout| {
+                let file = checkout.join(".git").join("hooks").join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                common::write_hook(&file, format!("#!/bin/sh\necho \"{name} $*\" >> .git/hooks-ran\n{text}\n"))
+                    .unwrap();
+            });
+        };
+        hook(&pair, "pre-commit", &format!("echo hooked > hooked.txt\n{git} add hooked.txt src/code.txt"));
+        hook(&pair, "prepare-commit-msg", "echo prepared >> \"$1\"");
+        hook(&pair, "commit-msg", "echo 'Checked-by: a hook' >> \"$1\"");
+        hook(&pair, "post-commit", &format!("{git} rev-parse HEAD >> .git/hooks-ran"));
+        hook(&pair, "reference-transaction", "cat >> .git/hooks-ran");
+        let ran = |fixture: &Fixture| {
+            let file = fixture.repo.join(".git").join("hooks-ran");
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let _ = std::fs::remove_file(&file);
+            without_auto_merge(&text)
+        };
+        let mut said = String::new();
+        let same = |pair: &Pair, what: &str| {
+            let (ours, theirs) = (ran(&pair.ours), ran(&pair.theirs));
+            assert_eq!(ours, theirs, "{kind:?}: the hooks of {what}");
+            pair.ours.neutral(&ours)
+        };
+        // (the hooks run before the readers of `compare` see the result)
+        pair.commit(100, "whose hook stages files", "hooked").unwrap();
+        said.push_str(&same(&pair, "a commit"));
+        let listed = run(&pair.ours.repo, &["show", "--format=%B", "--name-only", "HEAD"]);
+        for expected in ["prepared", "Checked-by: a hook", "hooked.txt", "notes.txt", "src/code.txt"] {
+            assert!(listed.lines().any(|line| line == expected), "{kind:?}: no {expected} in {listed}");
+        }
+
+        for (name, text) in [("commit-msg", "exit 1"), ("pre-commit", "echo no; exit 3")] {
+            pair.write("again.txt", name);
+            pair.stage("for a hook that refuses", &["again.txt"]).unwrap();
+            said.push_str(&same(&pair, "a stage"));
+            hook(&pair, name, text);
+            let refused = pair.commit_that_a_hook_refuses(101, name);
+            said.push_str(&same(&pair, "a refused commit"));
+            said.push_str(&refused);
+        }
+        hook(&pair, "pre-commit", "");
+        hook(&pair, "commit-msg", "");
+        hook(&pair, "reference-transaction", "cat >> .git/hooks-ran\n[ \"$1\" != prepared ]");
+        let refused = pair.commit_that_a_hook_refuses(102, "reference-transaction");
+        said.push_str(&same(&pair, "a refused update"));
+        said + &refused + &pair.finish(6)
+    });
+}
+
+/// A setting that is on for signed commits is refused by name: never an unsigned commit.
+#[test]
+fn a_commit_that_should_be_signed_is_refused() {
+    in_both_formats(|kind| {
+        let fixture = formats::make(kind, "commit_signed");
+        run(&fixture.repo, &["config", "commit.gpgSign", "true"]);
+        let before = formats::snapshot(&fixture.sandbox.root);
+        let error = engine_commit(&common::native(dated(100)), &fixture.repo, "signed").unwrap_err();
+        assert!(unsupported(&error).is_some_and(|r| r.requirement.contains("commit.gpgSign")), "{error:#}");
+        assert_eq!(formats::snapshot(&fixture.sandbox.root), before, "{kind:?}: something changed");
+        run(&fixture.repo, &["config", "commit.gpgSign", "false"]);
+        engine_commit(&common::native(dated(100)), &fixture.repo, "not signed").unwrap();
+        format!("{error:#}")
+    });
+}
+
+/// A commit that fails or dies at each of its steps: the branch is at the old or at the new commit, the index is whole,
+/// and the next commit works.
+#[test]
+fn a_commit_that_stops_at_a_step_can_be_made_again() {
+    // (the last two: the branch has moved, so the commit is there)
+    const STEPS: [(&str, bool); 9] = [
+        ("index:locked", false),
+        ("index:written", false),
+        ("index:install", false),
+        ("commit:message", false),
+        ("commit:object", false),
+        ("commit:reference", false),
+        ("head:locked", false),
+        ("commit:state", true),
+        ("commit:end", true),
+    ];
+    in_both_formats(|kind| {
+        let mut said = String::new();
+        for (step, made) in STEPS {
+            for dies in [false, true] {
+                if made && !dies {
+                    continue; // nothing after the update fails the call
+                }
+                let what = format!("{step}, dies {dies}");
+                let fixture = formats::make(kind, "commit_stops");
+                let repo = &fixture.repo;
+                let git = common::native(dated(100));
+                let place = git.open(repo).unwrap();
+                let head = run(repo, &["rev-parse", "HEAD"]);
+                let staged = formats::index(repo);
+                let reached = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = reached.clone();
+                set_failpoint(Some(Box::new(move |name| {
+                    (name == step).then(|| {
+                        seen.set(seen.get() + 1);
+                        dies
+                    })
+                })));
+                let attempt =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine_commit(&git, repo, "stopped")));
+                set_failpoint(None);
+                assert_eq!(reached.get(), 1, "{kind:?}: {step} was reached another number of times");
+                match attempt {
+                    Err(_) => assert!(dies, "{kind:?}, {what}: a panic"),
+                    Ok(result) => said.push_str(&format!("{what}: {:#}\n", result.expect_err(&what))),
+                }
+                assert_eq!(run(repo, &["rev-parse", "HEAD"]) != head, made, "{kind:?}, {what}: the branch");
+                assert_eq!(formats::index(repo), staged, "{kind:?}, {what}: the index");
+                formats::verify(repo);
+                let locks: Vec<PathBuf> =
+                    ["index.lock", "HEAD.lock"].iter().map(|name| place.git_directory.join(name)).collect();
+                for lock in locks.iter().filter(|lock| lock.exists()) {
+                    assert!(dies, "{kind:?}, {what}: {} is left", lock.display());
+                    let error = engine_commit(&git, repo, "stopped").unwrap_err();
+                    assert!(lock_held(&error).is_some(), "{kind:?}, {what}: {error:#}");
+                    said.push_str(&format!("{what}, next: {error:#}\n"));
+                    std::fs::remove_file(lock).unwrap();
+                }
+                let next = engine_commit(&git, repo, "stopped");
+                assert_eq!(next.is_err(), made, "{kind:?}, {what}: {next:?}");
+                if let Err(error) = next {
+                    said.push_str(&fixture.neutral(&format!("{what}, next: {error:#}\n")));
+                }
+                assert_eq!(run(repo, &["rev-parse", "HEAD~1"]), head, "{kind:?}, {what}: one commit was made");
+                formats::verify(repo);
+                said.push_str(&fixture.neutral(&formats::status(repo)));
+            }
+        }
+        said
+    });
+}
+
+/// Git stages while a commit is about to begin: its file is in the commit. A branch that moved under the commit stops it.
+#[test]
+fn a_commit_sees_what_git_did_in_between() {
+    in_both_formats(|kind| {
+        let fixture = formats::make(kind, "commit_between");
+        let repo = fixture.repo.clone();
+        let git = common::native(dated(100));
+        let place = git.open(&repo).unwrap();
+        let before = git.read_repository_stamp(&place);
+        let hooked = repo.clone();
+        set_before_lock_hook(Some(Box::new(move || {
+            run_input(&hooked, "new file ü.txt\n", &["update-index", "--add", "--stdin"]);
+        })));
+        let made = engine_commit(&git, &repo, "with Git's file");
+        set_before_lock_hook(None);
+        made.unwrap();
+        let listed = run(&repo, &["-c", "core.quotepath=false", "show", "--format=", "--name-only", "HEAD"]);
+        assert_eq!(listed.lines().collect::<Vec<_>>(), ["new file ü.txt", "notes.txt"], "{kind:?}");
+        let changes = git.read_repository_stamp(&place).compare_to(Some(&before));
+        assert!(changes.has(RepositoryChanges::REFERENCES) && changes.has(RepositoryChanges::INDEX), "{kind:?}");
+
+        run(&repo, &["add", "src/code.txt"]);
+        let hooked = repo.clone();
+        set_failpoint(Some(Box::new(move |name| {
+            if name == "commit:reference" {
+                run(&hooked, &["update-ref", "refs/heads/main", "main~1"]);
+            }
+            None
+        })));
+        let moved = engine_commit(&git, &repo, "too late");
+        set_failpoint(None);
+        let error = moved.expect_err("the branch moved");
+        assert_eq!(run(&repo, &["log", "-1", "--format=%s", "HEAD@{1}"]), "with Git's file\n");
+        formats::verify(&repo);
+        fixture.neutral(&format!("{error:#}\n{}", formats::status(&repo)))
+    });
 }

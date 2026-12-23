@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirty-one files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirty-two files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `streams/socket.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `util/win32/posix_w32.c`, `streams/socket.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -4653,7 +4653,43 @@ Test: `cargo test -p sgd_core --test native_transport` (`a_fetch_tells_the_serve
  	return error;
 ```
 
-### 22. streams/socket.c (small requests are sent at once)
+### 22. util/win32/posix_w32.c (a file that is being read can be replaced)
+
+On Windows a file can only be renamed over or deleted if everybody who has it open allows it. libgit2 opened files without
+allowing it (`git_win32__createfile_sharemode`: reading and writing). Git allows it for every existing file it opens
+(`mingw_open_existing` in `compat/mingw.c`), and its own renames count on that: while libgit2 read `tables.list`, `HEAD`,
+`packed-refs` or a branch, a Git that put its lock in the place of that file failed, after five short waits (71 ms together).
+Now libgit2 allows it for the files it opens without creating or emptying them, and for a file it appends to (a reflog; Git:
+`mingw_open_append`). New files, a lock among them, stay as they were, in Git too.
+
+Not changed: `p_rename` calls `MoveFileExW`, where Git asks for a rename with POSIX semantics. So a write of libgit2 can still
+fail while a Git reads the file. That one is refused with an error and changes nothing.
+
+Test, on Windows: `cargo test -p sgd_core --test native_reftable_safety` (`a_file_that_is_being_read_can_be_replaced`).
+
+```diff
+--- a/libgit2/src/util/win32/posix_w32.c
++++ b/libgit2/src/util/win32/posix_w32.c
+@@ -484,6 +484,16 @@ GIT_INLINE(void) open_opts_from_posix(struct open_opts *opts, int flags, mode_t
+ 
+ 	opts->sharing = (DWORD)git_win32__createfile_sharemode;
+ 
++	/*
++	 * Simple Git Desktop: as Git does, let others replace or delete an
++	 * existing file, or one that is appended to (a reflog), while it is
++	 * open here. Without it a Git that renames its lock over a file that
++	 * is just being read fails.
++	 * See third_party/libgit2-sys/README.md, patch 22.
++	 */
++	if (!(flags & (O_CREAT | O_TRUNC)) || (flags & O_APPEND))
++		opts->sharing |= FILE_SHARE_DELETE;
++
+ 	switch (flags & (O_CREAT | O_TRUNC | O_EXCL)) {
+ 	case O_CREAT | O_EXCL:
+ 	case O_CREAT | O_TRUNC | O_EXCL:
+```
+
+### 23. streams/socket.c (small requests are sent at once)
 
 libgit2 writes the head of a POST and its body in two calls. The system holds the second one back until the server has
 acknowledged the first (Nagle's algorithm), which a server may put off for 40 ms and more, so a fetch of one commit, which
@@ -4667,16 +4703,17 @@ Test: `cargo test -p sgd_core --test native_transport` (`a_connection_sends_smal
 ```diff
 --- a/libgit2/src/libgit2/streams/socket.c
 +++ b/libgit2/src/libgit2/streams/socket.c
-@@ -221,6 +221,19 @@ static int socket_connect(git_stream *stream)
+@@ -221,6 +221,20 @@ static int socket_connect(git_stream *stream)
  		if (s == INVALID_SOCKET)
  			continue;
  
 +		/*
-+		 * Simple Git Desktop (README.md, patch 22): a request goes out in several small writes (its head, then
-+		 * its body). Without this the second one waits until the
-+		 * server has acknowledged the first, which a server may put
-+		 * off for 40 ms and more. (curl sets it for Git, too. A
-+		 * failure only costs time.)
++		 * Simple Git Desktop: a request goes out in several small
++		 * writes (its head, then its body). Without this the second
++		 * one waits until the server has acknowledged the first,
++		 * which a server may put off for 40 ms and more. (curl sets
++		 * it for Git, too. A failure only costs time.)
++		 * See third_party/libgit2-sys/README.md, patch 23.
 +		 */
 +		{
 +			int nodelay = 1;

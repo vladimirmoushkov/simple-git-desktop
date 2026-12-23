@@ -51,6 +51,15 @@ SSL_CTX *git__ssl_ctx;
 static BIO_METHOD *git_stream_bio_method;
 static int init_bio_method(void);
 
+/*
+ * OpenSSL is initialized when it's first used, as that reads the
+ * certificates of the system. `openssl_ensure_initialized` does the
+ * work under a mutex. (Simple Git Desktop: upstream does so only when
+ * it loads OpenSSL dynamically.)
+ */
+git_mutex openssl_mutex;
+bool openssl_initialized;
+
 #ifdef GIT_HTTPS_APPLE_SECTRUST
 /* Whether the application chose where to find certificates */
 static bool custom_cert_locations;
@@ -71,6 +80,9 @@ static void shutdown_ssl(void)
 		SSL_CTX_free(git__ssl_ctx);
 		git__ssl_ctx = NULL;
 	}
+
+	/* Simple Git Desktop: a library started again makes a new context */
+	openssl_initialized = false;
 }
 
 #ifdef VALGRIND
@@ -185,36 +197,27 @@ error:
 	return -1;
 }
 
-/*
- * When we use dynamic loading, we defer OpenSSL initialization until
- * it's first used.  `openssl_ensure_initialized` will do the work
- * under a mutex.
- */
-git_mutex openssl_mutex;
-bool openssl_initialized;
-
 int git_openssl_stream_global_init(void)
 {
-#ifndef GIT_HTTPS_OPENSSL_DYNAMIC
-	return openssl_init();
-#else
 	if (git_mutex_init(&openssl_mutex) != 0)
 		return -1;
 
 	return 0;
-#endif
 }
 
 static int openssl_ensure_initialized(void)
 {
-#ifdef GIT_HTTPS_OPENSSL_DYNAMIC
 	int error = 0;
 
-	if (git_mutex_lock(&openssl_mutex) != 0)
+	if (git_mutex_lock(&openssl_mutex) != 0) {
+		git_error_set(GIT_ERROR_THREAD, "could not lock the start of openssl");
 		return -1;
+	}
 
 	if (!openssl_initialized) {
+#ifdef GIT_HTTPS_OPENSSL_DYNAMIC
 		if ((error = git_openssl_stream_dynamic_init()) == 0)
+#endif
 			error = openssl_init();
 
 		openssl_initialized = !error;
@@ -222,10 +225,6 @@ static int openssl_ensure_initialized(void)
 
 	error |= git_mutex_unlock(&openssl_mutex);
 	return error;
-
-#else
-	return 0;
-#endif
 }
 
 #if !defined(GIT_HTTPS_OPENSSL_LEGACY) && !defined(GIT_HTTPS_OPENSSL_DYNAMIC)

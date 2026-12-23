@@ -245,6 +245,71 @@ fn a_reftable_repository_is_opened_and_another_store_is_not_guessed() {
     assert!(error.contains("v1-only extension found: objectformat"), "{error}");
 }
 
+/// `core.repositoryformatversion` decides whether an extension counts: without a version Git ignores it, and goes on with
+/// SHA-1 names and files; 0, no value and a version that is not known stop it. A write reads the configuration again, so it
+/// has to come to the same answer.
+#[test]
+fn an_extension_counts_as_git_counts_it() {
+    let git = native();
+    let mut opened = Vec::new();
+    for extension in
+        ["", "\tobjectFormat = sha256\n", "\trefStorage = reftable\n", "\tobjectFormat\n", "\trefStorage\n"]
+    {
+        for version in [
+            "",
+            "\trepositoryformatversion\n",
+            "\trepositoryformatversion =\n",
+            "\trepositoryformatversion = 0\n",
+            "\trepositoryformatversion = 2\n",
+        ] {
+            let what = format!("{extension:?} with {version:?}");
+            let sandbox = Sandbox::new("open_versions");
+            let repo = sandbox.init("repo");
+            sandbox.write(&repo, "a.txt", "one\n");
+            sandbox.commit(&repo, "first");
+            let config = repo.join(".git").join("config");
+            let kept = std::fs::read_to_string(&config).unwrap();
+            let kept: String = kept
+                .lines()
+                .filter(|line| !line.contains("repositoryformatversion"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let extensions = if extension.is_empty() { String::new() } else { format!("[extensions]\n{extension}") };
+            std::fs::write(&config, format!("{kept}[core]\n{version}{extensions}")).unwrap();
+            let theirs = common::command().current_dir(&repo).args(["rev-parse", "HEAD^{commit}"]).output().unwrap();
+            let ours = git.open(&repo);
+            assert_eq!(
+                ours.is_ok(),
+                theirs.status.success(),
+                "{what}: {}\n{ours:?}",
+                String::from_utf8_lossy(&theirs.stderr)
+            );
+            let Ok(location) = ours else { continue };
+            opened.push(what.clone());
+            sandbox.write(&repo, "a.txt", "two\n");
+            // (what the open remembered is forgotten under the write lock)
+            let changes = git.status(&location).unwrap().changes;
+            git.stage(&location, &changes).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            assert_eq!(run(&repo, &["diff", "--cached", "--name-only"]), "a.txt\n", "{what}");
+            assert_eq!(run(&repo, &["ls-files", "-s"]).split(' ').nth(1).unwrap().len(), 40, "{what}");
+            git.create_branch(&location, "new").unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            run(&repo, &["fsck", "--strict"]);
+        }
+    }
+    assert_eq!(opened.len(), 4, "{opened:#?}"); // no version at all, three times, and 0 without an extension
+    // no configuration file at all
+    let sandbox = Sandbox::new("open_no_config");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    std::fs::remove_file(repo.join(".git").join("config")).unwrap();
+    let head = run(&repo, &["rev-parse", "HEAD"]);
+    let location = git.open(&repo).unwrap();
+    assert_eq!(git.status(&location).unwrap().head.as_deref(), Some(head.trim()));
+    git.create_branch(&location, "new").unwrap();
+    assert_eq!(run(&repo, &["rev-parse", "new"]), head);
+}
+
 #[test]
 fn git_ceiling_directories_stop_the_search_like_git() {
     let sandbox = Sandbox::new("open_ceiling");

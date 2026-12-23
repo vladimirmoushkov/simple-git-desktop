@@ -562,6 +562,13 @@ fn tab_reaches_every_button_of_the_toolbar(cx: &mut TestAppContext) {
         panic!("Tab did not reach {wanted}");
     };
     tab_to(&mut view, "layout:unified");
+    // The segments touch, so their ring stays inside: the selected neighbour does not cover half of it.
+    for name in ["layout:unified", "layout:split", "layout:stacked"] {
+        tab_to(&mut view, name);
+        let (ring, segment) = (view.bounds("button:focus-ring").unwrap(), view.bounds(name).unwrap());
+        assert!(ring.left() >= segment.left() && ring.right() <= segment.right(), "{name}: {ring:?} {segment:?}");
+    }
+    tab_to(&mut view, "layout:unified");
     // At the first change there is nothing before it: "Previous change" is passed over.
     for wanted in buttons[1..].iter().filter(|name| **name != "toolbar:previous") {
         view.press("tab");

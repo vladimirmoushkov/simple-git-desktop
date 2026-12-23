@@ -45,7 +45,8 @@ use crate::settings::{ReleaseVersion, SettingsFeature, SettingsParts, SettingsSt
 use crate::threading::Clock;
 use crate::workflow::{
     ChangesActions, ChangesWorkflow, CherryPickActions, CherryPickBanner, CherryPickEvent, HistoryActions,
-    HistoryPlatform, HistoryWorkflow, StartupRead, StashActions, SubmoduleActions, WorkspaceController, WorkspaceView,
+    HistoryPlatform, HistoryWorkflow, MergeActions, StartupRead, StashActions, SubmoduleActions, WorkspaceController,
+    WorkspaceView,
 };
 
 /// The Changes tab's tooltip in a bare repository.
@@ -99,6 +100,7 @@ pub struct ShellViewModel {
     cherry_pick: Entity<CherryPickBanner>,
     history_actions: Entity<HistoryActions>,
     cherry_pick_actions: Entity<CherryPickActions>,
+    merge_actions: Entity<MergeActions>,
     starting: bool,
     activation_refresh: Option<Task<()>>,
     was_deactivated: bool,
@@ -172,6 +174,11 @@ impl ShellViewModel {
                 (workspace.clone(), operations.clone(), cherry_pick.clone(), commands.clone(), dialogs.clone());
             cx.new(|cx| CherryPickActions::new(workspace, operations, banner, commands, dialogs, cx))
         };
+        let merge_actions = {
+            let (workspace, operations, commands, dialogs) =
+                (workspace.clone(), operations.clone(), commands.clone(), dialogs.clone());
+            cx.new(|cx| MergeActions::new(workspace, operations, commands, dialogs, cx))
+        };
         let subscriptions = vec![
             cx.subscribe(&cherry_pick, |this, banner, event: &CherryPickEvent, cx| {
                 if let CherryPickEvent::ReadFailed(reason) = event {
@@ -218,6 +225,7 @@ impl ShellViewModel {
             cherry_pick,
             history_actions,
             cherry_pick_actions,
+            merge_actions,
             starting: true,
             activation_refresh: None,
             was_deactivated: false,
@@ -234,6 +242,11 @@ impl ShellViewModel {
 
     pub fn history_actions(&self) -> &Entity<HistoryActions> {
         &self.history_actions
+    }
+
+    /// The Abort of a merge in progress.
+    pub fn merge_actions(&self) -> &Entity<MergeActions> {
+        &self.merge_actions
     }
 
     pub fn cherry_pick_actions(&self) -> &Entity<CherryPickActions> {

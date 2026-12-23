@@ -121,8 +121,13 @@ impl OperationError {
         let lines: Vec<&str> = paragraph.split('\n').map(str::trim).filter(|line| !line.is_empty()).collect();
         // A merge that stopped at conflicts: Git's first line ("Auto-merging <file>") says nothing about that.
         if lines.contains(&"Automatic merge failed; fix conflicts and then commit the result.") {
-            return "The merge stopped at conflicts. Resolve them and commit, or run \"git merge --abort\" in a terminal."
-                .to_string();
+            return "The merge stopped at conflicts. Resolve them and commit, or abort the merge.".to_string();
+        }
+        // A refused Abort or Skip that says what to do: that sentence, which the engine puts after Git's words.
+        if lines.iter().any(|line| line.starts_with("error:"))
+            && let Some(advice) = lines.last().filter(|line| line.ends_with(", and try again."))
+        {
+            return advice.to_string();
         }
         // A move back that was refused (Abort): the line that names the file in the way, not the summary under it.
         if lines.iter().any(|line| line.starts_with("fatal: Could not reset index file"))

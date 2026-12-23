@@ -37,6 +37,7 @@ use crate::palette::Palette;
 use crate::views::changes::ChangesTab;
 use crate::views::cherry_pick_banner::CherryPickBannerView;
 use crate::views::history::{HistoryList, HistoryTab};
+use crate::views::merge_banner::MergeBannerView;
 use crate::views::sidebar::SidebarTabs;
 use crate::views::splitter::{self, SidebarLayout, SidebarWidth, Splitter, SplitterDrag, WidthChanged};
 use crate::views::status_bar::StatusBar;
@@ -132,6 +133,7 @@ pub struct Workspace {
     changes_tab: Entity<ChangesTab>,
     history_tab: Entity<HistoryTab>,
     cherry_pick_banner: Entity<CherryPickBannerView>,
+    merge_banner: Entity<MergeBannerView>,
     /// A submodule's commits in place of the comparison (C#: `MainWindow`'s `SubmoduleDetail`).
     submodule_detail: Entity<SubmoduleDetailView>,
     /// One pane per tab, like the C# window's `ChangesComparison` and `HistoryComparison`: each keeps its document
@@ -150,6 +152,7 @@ pub struct Workspace {
     comparison_scope: FocusHandle,
     /// The tab strip's focus (one tab stop; Left and Right switch the tab).
     tabs_focus: FocusHandle,
+    refresh_focus: FocusHandle,
     /// The sidebar's width and its splitter (`views::splitter`); the width is kept in the settings once it stops moving.
     sidebar: Entity<SidebarWidth>,
     splitter: Entity<Splitter>,
@@ -237,6 +240,10 @@ impl Workspace {
             let banner = shell.read(cx).cherry_pick().clone();
             cx.new(|cx| CherryPickBannerView::new(banner, cx))
         };
+        let merge_banner = {
+            let controller = controller.clone();
+            cx.new(|cx| MergeBannerView::new(controller, cx))
+        };
         let submodule_detail = {
             let list = controller.read(cx).submodule_list().clone();
             cx.new(|cx| SubmoduleDetailView::new(list, cx))
@@ -298,6 +305,7 @@ impl Workspace {
             changes_tab,
             history_tab,
             cherry_pick_banner,
+            merge_banner,
             submodule_detail,
             changes_comparison,
             history_comparison,
@@ -306,6 +314,7 @@ impl Workspace {
             title_scope: cx.focus_handle(),
             comparison_scope: cx.focus_handle(),
             tabs_focus: cx.focus_handle().tab_stop(true),
+            refresh_focus: cx.focus_handle().tab_stop(true),
             sidebar,
             splitter,
             save_width: Task::ready(()),
@@ -1025,7 +1034,12 @@ impl Workspace {
                     // Its background reaches the window's bottom-left corner, which the root rounds.
                     .rounded_bl(radius)
                     .bg(palette.panel_bg)
-                    .child(SidebarTabs { current: tab, changes_count, focus: self.tabs_focus.clone() })
+                    .child(SidebarTabs {
+                        current: tab,
+                        changes_count,
+                        focus: self.tabs_focus.clone(),
+                        refresh: self.refresh_focus.clone(),
+                    })
                     .child(shown),
             )
             .child(splitter::seam(palette))
@@ -1133,6 +1147,7 @@ impl Render for Workspace {
             )
             // Level 2: a stopped cherry-pick's band across the window.
             .child(div().flex_none().w_full().child(self.cherry_pick_banner.clone()))
+            .child(div().flex_none().w_full().child(self.merge_banner.clone()))
             // Level 3: sidebar, seam, comparison.
             .child(self.render_body(tab, &palette, radius, cx))
             .children(crate::views::title_bar::app_icon(&palette, cx))

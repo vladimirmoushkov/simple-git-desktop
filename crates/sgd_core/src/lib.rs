@@ -114,6 +114,7 @@ pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
+pub use parse::MERGE_IN_PROGRESS;
 
 /// How many whole-history reads were answered through a commit-graph file in this process (for tests).
 #[doc(hidden)]

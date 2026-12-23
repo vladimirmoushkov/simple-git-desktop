@@ -850,3 +850,83 @@ fn the_focus_frame_of_a_changes_row_has_the_bounds_of_its_selection(cx: &mut Tes
         assert_eq!(frame, row, "at {width} x {height}");
     }
 }
+
+/// Tab reaches Refresh, the headers' + and ..., the message box's Expand and the strip's Undo, in the order in which
+/// they stand, and each has the ring.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_the_header_buttons_refresh_expand_and_undo(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_tab_stops");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n"), ("b.txt", "one\n"), ("c.txt", "one\n")]);
+    sandbox.write(&checkout, "a.txt", "two\n");
+    sandbox.write(&checkout, "b.txt", "two\n");
+    sandbox.write(&checkout, "c.txt", "two\n");
+    common::run(&checkout, &["add", "a.txt"]);
+    let mut view = ViewHarness::open(cx, &checkout);
+    // A commit from the app, so that the Undo strip shows.
+    let composer_model = composer(&mut view);
+    let ready = composer_model.clone();
+    assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
+    composer_model.update(&mut view.cx, |composer, cx| composer.request_message_focus(cx));
+    view.settle();
+    view.cx.simulate_input("One file");
+    view.press(&format!("{}-enter", primary()));
+    wait_idle(&mut view);
+    common::run(&checkout, &["add", "b.txt"]);
+    view.press("f5");
+    view.settle();
+
+    let probes =
+        ["refresh", "all:unstaged", "more:unstaged", "all:staged", "more:staged", "composer:expand", "composer:undo"];
+    // Round the window once from Refresh, noting each ring.
+    let mut met = Vec::new();
+    for _ in 0..60 {
+        view.press("tab");
+        if view.ringed(&probes) == Some("refresh") {
+            break;
+        }
+    }
+    met.extend(view.ringed(&probes));
+    for _ in 0..30 {
+        view.press("tab");
+        match view.ringed(&probes) {
+            Some("refresh") => break,
+            Some(probe) => met.push(probe),
+            None => {}
+        }
+    }
+    assert_eq!(met, probes);
+    // Back again, the same stops in the other order.
+    let mut back = vec!["refresh"];
+    for _ in 0..30 {
+        view.press("shift-tab");
+        match view.ringed(&probes) {
+            Some("refresh") => break,
+            Some(probe) => back.push(probe),
+            None => {}
+        }
+    }
+    back[1..].reverse();
+    assert_eq!(back, probes);
+
+    // A key presses them: + stages all, More opens its menu.
+    for _ in 0..60 {
+        view.press("tab");
+        if view.ringed(&probes) == Some("more:unstaged") {
+            break;
+        }
+    }
+    view.press("enter");
+    view.settle();
+    assert!(!menu_items(&mut view).is_empty(), "More opened no menu");
+    view.press("escape");
+    view.settle();
+    for _ in 0..60 {
+        view.press("tab");
+        if view.ringed(&probes) == Some("all:unstaged") {
+            break;
+        }
+    }
+    view.press("space");
+    wait_idle(&mut view);
+    assert!(unstaged(&mut view).is_empty(), "+ did not stage all");
+}

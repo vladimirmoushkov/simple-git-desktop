@@ -307,7 +307,7 @@ fn writes() -> Vec<Row> {
         }),
         row("commit", |git, on| git.commit(&on.repo, "a commit", None, None, &Cancel::new())),
         row("commit_as_seen", |git, on| {
-            git.commit_as_seen(&on.repo, "a commit", None, &git.status(&on.repo)?, None, &Cancel::new())
+            git.commit_as_seen(&on.repo, "a commit", None, &gits().status(&on.repo)?, None, &Cancel::new())
         }),
         row("switch", |git, on| git.switch(&on.side, "feature/größe", None, &Cancel::new())),
         row("switch_noticing", |git, on| done(git.switch_noticing(&on.side, "feature/größe", None, &Cancel::new()))),
@@ -335,16 +335,16 @@ fn writes() -> Vec<Row> {
             done(git.continue_cherry_pick(&on.stopped, None, &Cancel::new()))
         }),
         after(resolved, "continue_cherry_pick_as_seen", |git, on| {
-            let seen = git.read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
             done(git.continue_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("skip_cherry_pick", |git, on| done(git.skip_cherry_pick(&on.stopped, None, &Cancel::new()))),
         row("skip_cherry_pick_as_seen", |git, on| {
-            let seen = git.read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
             done(git.skip_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("abort_cherry_pick_as_seen", |git, on| {
-            let seen = git.read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
+            let seen = gits().read_cherry_pick_state(&on.stopped)?.expect("a stopped pick");
             done(git.abort_cherry_pick_as_seen(&on.stopped, &seen, None, &Cancel::new()))
         }),
         row("abort_cherry_pick", |git, on| git.abort_cherry_pick(&on.stopped, None, &Cancel::new())),

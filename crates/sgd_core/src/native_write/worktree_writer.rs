@@ -1056,6 +1056,42 @@ fn written_size(prepared: &Prepared, job: &Job) -> u32 {
     prepared.converter.to_worktree(plan, blob.content(), id).len() as u32
 }
 
+/// Whether two writes make the same file, byte for byte.
+fn same_file(one: &Job, other: &Job) -> bool {
+    one.new.is_some() && one.new == other.new && one.plan == other.plan
+}
+
+/// The entry of `lost` gets the stat of `taker`, the same file under its other spelling. Git's clone writes both, one
+/// directly after the other, and records for the first what it wrote. Windows' file times have a coarse clock, so that
+/// both files nearly always have one time: Git's first entry then fits the second file, and nothing shows as changed.
+/// (On macOS the two times differ, and Git shows the first name as changed until something refreshes the index.)
+fn share_stat(entries: &mut [IndexEntry], lost: &str, taker: &str) {
+    let find = |entries: &[IndexEntry], path: &str| entries.iter().position(|entry| entry.path == path.as_bytes());
+    if let (Some(lost), Some(taker)) = (find(entries, lost), find(entries, taker))
+        && entries[lost].file_size == entries[taker].file_size
+    {
+        let path = std::mem::take(&mut entries[lost].path);
+        entries[lost] = IndexEntry { path, ..copy_of(&entries[taker]) };
+    }
+}
+
+fn copy_of(entry: &IndexEntry) -> IndexEntry {
+    IndexEntry {
+        ctime: entry.ctime,
+        mtime: entry.mtime,
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+        file_size: entry.file_size,
+        id: entry.id,
+        flags: entry.flags,
+        flags_extended: entry.flags_extended,
+        path: entry.path.clone(),
+    }
+}
+
 /// What stands at one (folded) name while the writes are played through in Git's order.
 enum Place {
     File(usize),
@@ -2392,6 +2428,13 @@ fn apply_counting(
             None => {}
         }
     }
+    if cfg!(windows) {
+        for (at, lost) in clashes.lost.iter().filter(|(at, _)| replaced.contains(writes[**at].path.as_str())) {
+            if let Some(taker) = writes.iter().find(|job| job.path == lost.taker && same_file(job, writes[*at])) {
+                share_stat(&mut entries, &writes[*at].path, &taker.path);
+            }
+        }
+    }
     if let Some(cause) = full {
         return Err(stopped(notices, format!("the disk is full ({cause})"), true));
     }
@@ -2632,6 +2675,32 @@ mod tests {
         check(&["S@", "s"], &["S: S=s"], &none);
         check(&["S", "s@"], &["S: S=s"], &none);
         check(&["D/x", "d>"], &["D/x: D=d"], &none);
+    }
+
+    #[test]
+    fn a_name_lost_to_the_same_file_has_that_files_stat() {
+        let id = Oid::hash_object(git2::ObjectType::Blob, b"s").unwrap();
+        let stat = |size| Stat { ctime: (5, 6), mtime: (7, 8), dev: 1, ino: 2, uid: 3, gid: 4, size };
+        let lost = |size| IndexEntry { file_size: size, ..entry_from("SAME.txt", 0o100644, id, None) };
+        for (size, seconds) in [(1, 7), (3, 0)] {
+            let mut entries = vec![entry_from("same.txt", 0o100644, id, Some(&stat(1))), lost(size)];
+            share_stat(&mut entries, "SAME.txt", "same.txt");
+            assert_eq!((entries[1].path.as_slice(), entries[1].file_size), (b"SAME.txt".as_slice(), size));
+            assert_eq!(entries[1].mtime.seconds(), seconds, "another size is another file");
+        }
+        let job = |mode, plan| Job {
+            path: "a".into(),
+            old: None,
+            new: Some((id, mode)),
+            seen: MISSING,
+            plan,
+            size: 1,
+            already: false,
+        };
+        let plan = |ident| Some(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident });
+        assert!(same_file(&job(0o100644, plan(false)), &job(0o100644, plan(false))));
+        assert!(!same_file(&job(0o100644, plan(false)), &job(0o100755, plan(false))));
+        assert!(!same_file(&job(0o100644, plan(false)), &job(0o100644, plan(true))));
     }
 
     /// The one row in which Git's clone differs from its switch: a folder with files stays where a link comes after it.

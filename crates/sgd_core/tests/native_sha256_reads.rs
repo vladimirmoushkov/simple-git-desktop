@@ -641,6 +641,7 @@ fn a_submodule_is_dirty_when_git_calls_it_so() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(library.join("many/3/3.txt"), std::fs::Permissions::from_mode(bits)).unwrap()
         };
+        #[cfg_attr(not(unix), allow(unused_mut))] // (more states follow on Unix)
         let mut states: Vec<State<'_>> = vec![
             ("nothing, all written in the second of the index", false, Box::new(|| ())),
             ("another size", true, Box::new(|| drop(sandbox.write(&library, "many/3/3.txt", "longer\n")))),

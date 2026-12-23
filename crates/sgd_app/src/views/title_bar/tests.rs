@@ -1621,6 +1621,8 @@ fn tab_reaches_a_rows_buttons_and_the_footer(cx: &mut TestAppContext) {
     view.press("escape");
     assert_eq!(flyout(&mut view), None);
     assert_eq!(focused(&mut view), "Branch");
+    // (the guard against the press that closed the list reopening it)
+    std::thread::sleep(super::REOPEN_GUARD);
     open_flyout(&mut view, "b", FlyoutKind::Branch);
     view.cx.simulate_input("done");
     view.settle();

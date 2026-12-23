@@ -31,12 +31,13 @@ use sgd_workspace::shell::TitleBarViewModel;
 use super::icons::icon_path;
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::access_keys::{self, AccessKeys, Marked};
+use crate::controls::button::{Press, ring_visible};
 use crate::kit::{self, icon, middle_text, probe, tag, tip};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent, field_frame};
 use crate::views::command;
 
-actions!(sg_selector, [SelectNext, SelectPrev, PageDown, PageUp]);
+actions!(sg_selector, [SelectNext, SelectPrev, PageDown, PageUp, NextStop, PreviousStop, CloseFlyout]);
 
 /// Binds the keys of the title bar: the flyouts' list and the sync button.
 pub fn bind_keys(cx: &mut App) {
@@ -46,6 +47,9 @@ pub fn bind_keys(cx: &mut App) {
         gpui::KeyBinding::new("up", SelectPrev, Some("SgSelector")),
         gpui::KeyBinding::new("pagedown", PageDown, Some("SgSelector")),
         gpui::KeyBinding::new("pageup", PageUp, Some("SgSelector")),
+        gpui::KeyBinding::new("tab", NextStop, Some("SgSelector")),
+        gpui::KeyBinding::new("shift-tab", PreviousStop, Some("SgSelector")),
+        gpui::KeyBinding::new("escape", CloseFlyout, Some("SgSelector")),
     ]);
 }
 
@@ -102,6 +106,9 @@ pub struct SelectorPanel<T: FlyoutRow> {
     width: f32,
     scroll: ScrollHandle,
     focus: FocusHandle,
+    /// The highlighted row's buttons and the footer's, by position: Tab goes through them.
+    action_focus: Vec<FocusHandle>,
+    footer_focus: Vec<FocusHandle>,
     /// The key of the row the list last scrolled to.
     revealed: Option<String>,
     /// The highlight moved to another row: the next frame scrolls it into view.
@@ -158,6 +165,8 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             width,
             scroll: ScrollHandle::new(),
             focus,
+            action_focus: Vec::new(),
+            footer_focus: Vec::new(),
             revealed: None,
             reveal_pending: false,
             _subscriptions: subscriptions,
@@ -187,11 +196,49 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         self.reveal_pending = true;
     }
 
-    fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Tab stays in the flyout: the filter, the highlighted row's buttons, the footer, and round again. Only what
+    /// can be pressed is a stop.
+    fn move_stop(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut stops = vec![self.filter_focus(cx)];
+        let header = self.title.read(cx).actions().cloned();
+        if let (Some(item), Some(header)) = (self.model.read(cx).highlighted().cloned(), header) {
+            let target = T::target(item.clone());
+            for (n, action) in base(&item).actions.iter().enumerate() {
+                if header.read(cx).gates().can_run(&action.command, Some(&target), cx) {
+                    stops.extend(self.action_focus.get(n).cloned());
+                }
+            }
+        }
+        for (n, id) in self.model.read(cx).footer().to_vec().iter().enumerate() {
+            if command::command(id, cx).enabled {
+                stops.extend(self.footer_focus.get(n).cloned());
+            }
+        }
+        let at = stops.iter().position(|stop| stop.is_focused(window)).unwrap_or(0);
+        let step = if forward { 1 } else { stops.len() - 1 };
+        window.focus(&stops[(at + step) % stops.len()], cx);
+        cx.notify();
+    }
+
+    fn next_stop(&mut self, _: &NextStop, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_stop(true, window, cx);
+    }
+
+    fn previous_stop(&mut self, _: &PreviousStop, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_stop(false, window, cx);
+    }
+
+    fn close(&mut self, _: &CloseFlyout, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.filter_focus(cx), cx);
         self.model.update(cx, |model, cx| model.move_by(1, cx));
     }
 
-    fn select_prev(&mut self, _: &SelectPrev, _window: &mut Window, cx: &mut Context<Self>) {
+    fn select_prev(&mut self, _: &SelectPrev, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.filter_focus(cx), cx);
         self.model.update(cx, |model, cx| model.move_by(-1, cx));
     }
 
@@ -213,6 +260,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         highlighted: bool,
         registry: Option<&Entity<CommandRegistry>>,
         palette: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let data = base(item);
@@ -225,7 +273,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         // with empty boxes of the same size, so a row's text never moves when its buttons come, and nothing there
         // catches the pointer: entering a row anywhere, its buttons' room included, highlights it.
         let actions: Vec<AnyElement> = match registry {
-            Some(registry) if highlighted => self.row_actions(position, item, registry, &palette, cx),
+            Some(registry) if highlighted => self.row_actions(position, item, registry, &palette, window, cx),
             Some(_) => {
                 data.actions.iter().map(|_| div().flex_none().size(px(ACTION_SIZE)).into_any_element()).collect()
             }
@@ -295,14 +343,15 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                             .items_center()
                             .gap(px(8.))
                             .min_w(px(0.))
+                            // A long name keeps both ends (the row's tooltip has it whole).
                             .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .max_w(px(260.))
-                                    .truncate()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if muted_title { palette.text_muted } else { palette.text })
-                                    .child(data.title.clone()),
+                                div().min_w(px(0.)).max_w(px(260.)).flex().child(
+                                    middle_text(
+                                        data.title.clone(),
+                                        if muted_title { palette.text_muted } else { palette.text },
+                                    )
+                                    .weight(gpui::FontWeight::SEMIBOLD),
+                                ),
                             )
                             .children(data.detail.clone().filter(|detail| !detail.is_empty()).map(|detail| {
                                 div()
@@ -335,6 +384,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         item: &Arc<T>,
         registry: &Entity<CommandRegistry>,
         palette: &Palette,
+        window: &Window,
         cx: &App,
     ) -> Vec<AnyElement> {
         let data = base(item);
@@ -359,6 +409,9 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                 } else {
                     (palette.text_disabled, palette.text_disabled)
                 };
+                let focus = self.action_focus.get(n).cloned();
+                let ring = focus.as_ref().is_some_and(|focus| ring_visible(focus, window, cx));
+                let press = (command_id.clone(), target.clone(), run.clone());
                 kit::icon_button(
                     ("selector-action", position * 8 + n),
                     path,
@@ -371,6 +424,18 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                 )
                 // The row's tooltip and click stay off the buttons.
                 .occlude()
+                .border_1()
+                .border_color(if ring { palette.focus_ring } else { gpui::transparent_black() })
+                .when_some(focus, |d, focus| d.track_focus(&focus))
+                .key_context("SgButton")
+                .on_action(move |_: &Press, _, cx| {
+                    let (id, target, actions) = &press;
+                    if enabled && let Some(actions) = actions {
+                        actions.update(cx, |actions, cx| {
+                            actions.run_row_action(id, target.clone(), cx);
+                        });
+                    }
+                })
                 .a11y(A11y::button(name).disabled(!enabled))
                 .tooltip(tip(tooltip))
                 .child(probe(format!("selector:{}:action:{position}:{n}", self.kind)))
@@ -392,6 +457,13 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
         let registry = command::registry(cx);
+        let rows_actions = self.model.read(cx).highlighted().map_or(0, |item| base(item).actions.len());
+        let footers = self.model.read(cx).footer().len();
+        for (handles, wanted) in [(&mut self.action_focus, rows_actions), (&mut self.footer_focus, footers)] {
+            while handles.len() < wanted {
+                handles.push(cx.focus_handle().tab_stop(true));
+            }
+        }
         let model = self.model.read(cx);
         let visible: Vec<Arc<T>> = model.visible().to_vec();
         let highlighted = model.highlighted_index();
@@ -454,6 +526,7 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
                     highlighted == Some(position),
                     registry.as_ref(),
                     &palette,
+                    window,
                     cx,
                 )
             })
@@ -498,9 +571,21 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
                     let help = access_keys::help_with(Some(&view.description), marked);
                     a11y = a11y.help(help.unwrap_or_else(|| view.description.clone()));
                 }
+                let focus = self.footer_focus.get(n).cloned();
+                let ring = focus.as_ref().is_some_and(|focus| ring_visible(focus, window, cx));
+                let pressed = id.clone();
                 div()
                     .id(("selector-footer", n))
                     .a11y(a11y)
+                    .border_1()
+                    .border_color(if ring { palette.focus_ring } else { gpui::transparent_black() })
+                    .when_some(focus, |d, focus| d.track_focus(&focus))
+                    .key_context("SgButton")
+                    .on_action(move |_: &Press, window, cx| {
+                        if enabled {
+                            command::execute(&pressed, window, cx);
+                        }
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -533,6 +618,9 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::page_down))
             .on_action(cx.listener(Self::page_up))
+            .on_action(cx.listener(Self::next_stop))
+            .on_action(cx.listener(Self::previous_stop))
+            .on_action(cx.listener(Self::close))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             // A press on a row or on the panel's own room leaves the keyboard in the filter field: without this the
             // panel takes it, and Escape, Enter and typing go nowhere.

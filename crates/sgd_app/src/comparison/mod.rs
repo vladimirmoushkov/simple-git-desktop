@@ -564,7 +564,19 @@ impl Render for ComparisonPane {
                     .flex_col()
                     .items_center()
                     .gap(px(10.0))
-                    .child(div().text_size(px(13.0)).text_color(palette.text_muted).child(text));
+                    .w_full()
+                    .px(px(16.0))
+                    // A long sentence (a file that is too large to show) wraps inside the pane.
+                    .child(
+                        div()
+                            .max_w_full()
+                            .relative()
+                            .text_center()
+                            .text_size(px(13.0))
+                            .text_color(palette.text_muted)
+                            .child(crate::kit::probe("comparison:message"))
+                            .child(text),
+                    );
                 if let Some((label, action)) = action {
                     column = column.child(
                         div()

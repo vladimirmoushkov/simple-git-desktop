@@ -60,6 +60,19 @@ pub(crate) fn open_history(cx: &mut TestAppContext, dir: &Path) -> ViewHarness {
     view
 }
 
+/// A repository without a commit: the picker still names the branch, and no legend stands over the empty list.
+#[sgd_selfcheck_macros::view_test]
+fn an_empty_repositorys_picker_names_the_branch(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_unborn");
+    let dir = sandbox.repository("repo", &[]);
+    let mut view = ViewHarness::open(cx, &dir);
+    view.click("tab:history");
+    view.settle();
+    assert!(view.wait_until(|_, _| true));
+    let tree = A11yTree::of(&mut view.cx);
+    assert_eq!(tree.expect(Role::ComboBox, "History of").value.as_deref(), Some("main, no commits yet"));
+}
+
 fn history(view: &mut ViewHarness) -> Entity<HistoryWorkflow> {
     view.shell.read_with(&view.cx, |shell, cx| shell.workspace().read(cx).history().clone())
 }

@@ -29,6 +29,7 @@ use super::hooks::{HookRun, HookSet, RefTransaction, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
+use crate::config_value::Choose as _;
 use crate::model::{Identity, RepositoryLocation, RepositoryStatus};
 use crate::object_id::Format;
 use crate::parse::{look_again, refuse_other_operation};
@@ -38,6 +39,7 @@ use crate::ref_store::{self, Batch, Pseudo, pseudo_bytes, pseudo_is_set, remove_
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
+use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -183,6 +185,65 @@ pub(crate) fn commit_environment(repo: &Repository) -> Vec<(String, String)> {
 pub(crate) fn transaction_line(ids: Format, old: Option<Oid>, new: Option<Oid>, name: &str) -> Vec<u8> {
     let show = |id: Option<Oid>| id.unwrap_or(ids.zero());
     format!("{} {} {}\n", show(old), show(new), name).into_bytes()
+}
+
+impl Git {
+    /// The message Git prepared for the commit of the merge in progress (`MERGE_MSG`), as `git commit` offers it in
+    /// the editor: without its comment lines and without what follows a scissors line. `None` with no merge in
+    /// progress, or with nothing left to offer.
+    pub fn read_merge_message(&self, location: &RepositoryLocation) -> Result<Option<String>> {
+        let git_dir = &location.git_directory;
+        if location.worktree_path.is_none() || !git_dir.join("MERGE_HEAD").is_file() {
+            return Ok(None);
+        }
+        // A message of more than this is no message to put into a text box.
+        const LIMIT: u64 = 1 << 20;
+        let mut bytes = Vec::new();
+        match std::fs::File::open(git_dir.join("MERGE_MSG")) {
+            Ok(file) => file.take(LIMIT + 1).read_to_end(&mut bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => Err(e),
+        }
+        .map_err(|e| git_error(format!("fatal: could not read MERGE_MSG: {e}"), 128))?;
+        if bytes.len() as u64 > LIMIT {
+            return Ok(None);
+        }
+        let repo = Repository::open(super::resolved_folder(git_dir)).map_err(|e| super::fatal(&e))?;
+        // Git 2.45 takes a comment string of several characters. The two names are one setting: the last one wins.
+        let mut comment = "#".to_string();
+        let config = repo.config()?;
+        if let Some(setting) = guards::comment_setting(&config).unsupported("Commit")?
+            && let Ok(value) = setting.text()
+            && !value.is_empty()
+        {
+            comment = value.to_string();
+        }
+        let text = text_as_recorded(&bytes);
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        const SCISSORS: &str = " ------------------------ >8 ------------------------";
+        // With `auto` Git chooses a character that starts no line of the message, so only what it added itself can
+        // be told from the message: from its scissors line, or from its list of conflicts, on.
+        let mut from = 0;
+        if comment == "auto" {
+            let added = lines.iter().enumerate().rev().find_map(|(index, line)| {
+                let line = line.trim_end();
+                let mark = line.strip_suffix(SCISSORS).or_else(|| line.strip_suffix(" Conflicts:"))?;
+                (mark.chars().count() == 1).then(|| (index, mark.to_string()))
+            });
+            (from, comment) = added.unwrap_or((lines.len(), comment));
+        }
+        let scissors = format!("{comment}{SCISSORS}");
+        let kept: String = lines
+            .iter()
+            .enumerate()
+            .take_while(|(_, line)| line.trim_end() != scissors)
+            .filter(|(index, line)| *index < from || !line.starts_with(&comment))
+            .map(|(_, line)| *line)
+            .collect();
+        let message = git2::message_prettify(&kept, None).map_err(|e| super::fatal(&e))?;
+        let message = message.trim_end();
+        Ok((!message.is_empty()).then(|| message.to_string()))
+    }
 }
 
 pub fn commit(

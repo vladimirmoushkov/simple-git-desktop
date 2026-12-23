@@ -1080,7 +1080,8 @@ fn damaged_state_still_shows_the_band(cx: &mut TestAppContext, while_open: bool)
         } else {
             wait_notice(&h, cx, "Cherry-pick aborted · feature is back where it was");
             let gone = pump(cx, |cx| !banner_visible(&h, cx));
-            let left: Vec<_> = std::fs::read_dir(checkout.join(".git")).unwrap().map(|e| e.unwrap().file_name()).collect();
+            let left: Vec<_> =
+                std::fs::read_dir(checkout.join(".git")).unwrap().map(|e| e.unwrap().file_name()).collect();
             let shown = banner.read_with(cx, |banner, _| banner.state().cloned());
             assert!(gone, "{case}: {left:?} {shown:?}");
             assert_eq!(id(&checkout, "HEAD"), original, "{case}");
@@ -1096,4 +1097,34 @@ fn a_cherry_pick_with_unreadable_details_is_shown_and_can_be_aborted(cx: &mut Te
 #[gpui::test]
 fn the_band_stays_when_the_details_become_unreadable_while_open(cx: &mut TestAppContext) {
     damaged_state_still_shows_the_band(cx, true);
+}
+
+/// The question was about one cherry-pick; a terminal ends it and begins another while it stays open: the answer takes
+/// nothing of the new one back.
+#[gpui::test]
+fn an_abort_answered_after_another_pick_began_throws_nothing_away(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_abort_late");
+    let checkout = repository(&sandbox, "abortlate");
+    let pick = |subject: &str| {
+        let commit = id(&checkout, &format!("main^{{/{subject}}}"));
+        assert!(!try_run(&checkout, &["cherry-pick", &commit]), "the pick was to stop on a conflict");
+    };
+    pick("Retry sensor reads");
+    let (h, _git) = Harness::open_native(cx, &checkout);
+    assert!(pump(cx, |cx| banner_visible(&h, cx)));
+    wait_idle(&h, cx);
+    assert!(execute(&h, cx, ids::ABORT));
+    h.wait_dialog::<ConfirmationDialog>(cx);
+    run(&checkout, &["cherry-pick", "--abort"]);
+    sandbox.write(&checkout, "log.txt", "the feature's own log\n");
+    sandbox.commit(&checkout, "Log here");
+    pick("Log the sensor");
+    sandbox.write(&checkout, "log.txt", "resolved by hand\n");
+    let state = |checkout: &Path| (id(checkout, "HEAD"), id(checkout, "CHERRY_PICK_HEAD"), status(checkout));
+    let before = state(&checkout);
+    accept_open(&h, cx);
+    assert!(pump(cx, |cx| h.operations.read_with(cx, |operations, _| operations.has_error())), "nothing is said");
+    wait_idle(&h, cx);
+    assert_eq!(state(&checkout), before);
+    assert_eq!(std::fs::read_to_string(checkout.join("log.txt")).unwrap(), "resolved by hand\n");
 }

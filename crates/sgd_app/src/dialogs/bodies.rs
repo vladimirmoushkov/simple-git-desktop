@@ -4,8 +4,8 @@
 use gpui::{AppContext as _, Context};
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, MessageDialog};
 use sgd_workspace::header::{
-    CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
-    PublishDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
+    CloneDialog, DeleteWorktreeDialog, FolderPathDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog,
+    NewWorktreeDialog, PublishDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
 };
 use sgd_workspace::settings::{
     GitHubAccountsDialog, IdentitiesDialog, IdentityFormDialog, RepositorySettingsDialog, SettingsDialog,
@@ -45,6 +45,7 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
     forms!(
         AddSubmoduleDialog,
         CloneDialog,
+        FolderPathDialog,
         NewWorktreeDialog,
         MoveWorktreeDialog,
         LockWorktreeDialog,

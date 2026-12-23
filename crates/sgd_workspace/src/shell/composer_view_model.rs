@@ -15,13 +15,14 @@
 //! - "Settings.Changed" is the settings entity's `SettingsChanged` event.
 //! - The drafts load on a worker and apply when done, as C#'s `LoadAsync().ContinueWith(OnDraftsLoaded)`.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
-use sgd_core::{Cancel, ConfiguredAuthor, WriteKind};
+use sgd_core::{Cancel, ConfiguredAuthor, MERGE_IN_PROGRESS, WriteKind};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::operations::{OperationError, OperationEvent, OperationTracker};
@@ -89,6 +90,15 @@ pub enum ComposerEvent {
 
 type PendingKey = (String, String, bool, Option<String>, u32);
 
+/// The message of a merge in progress, offered for one checkout.
+struct MergeOffer {
+    text: String,
+    /// What the merge it was read for brings in: another merge's message is offered anew.
+    heads: Vec<String>,
+    /// The person took it out of the box: not offered again while Git's message stays the same.
+    declined: bool,
+}
+
 /// C#: `ComposerViewModel`.
 pub struct ComposerViewModel {
     workspace: Entity<WorkspaceController>,
@@ -114,6 +124,9 @@ pub struct ComposerViewModel {
     is_committing: bool,
     recent_commit: Option<String>,
     cherry_pick_owns_commit: bool,
+    /// By draft key. An offered message is in the box but is no draft: nothing saves it until the person edits it.
+    merge_offers: HashMap<String, MergeOffer>,
+    merge_task: Option<Task<()>>,
     after_comparison: Option<Task<()>>,
     after_comparison_generation: u64,
     drafts_task: Option<Task<()>>,
@@ -175,8 +188,10 @@ impl ComposerViewModel {
                 WorkspaceEvent::Opened => {
                     this.after_first_comparison(cx);
                     this.read_drafts_again(false, cx);
+                    this.read_merge_message(cx);
                 }
                 WorkspaceEvent::Refreshed { .. } => {
+                    this.read_merge_message(cx);
                     this.read_author(false, cx);
                     this.update_pending(cx);
                     this.read_drafts_again(false, cx);
@@ -222,6 +237,8 @@ impl ComposerViewModel {
             is_committing: false,
             recent_commit: None,
             cherry_pick_owns_commit: false,
+            merge_offers: HashMap::new(),
+            merge_task: None,
             after_comparison: None,
             after_comparison_generation: 0,
             drafts_task,
@@ -258,6 +275,9 @@ impl ComposerViewModel {
         self.draft_revision += 1;
         if let Some(key) = &self.draft_key {
             self.drafts.set(key, &self.message);
+            if let Some(offer) = self.merge_offers.get_mut(key) {
+                offer.declined = self.message.trim().is_empty();
+            }
         }
         // typing while the saved messages cannot be read: look again (the lock may be gone), and say so if not
         self.read_drafts_again(true, cx);
@@ -298,6 +318,7 @@ impl ComposerViewModel {
 
     pub fn staged_hint(&self, cx: &App) -> String {
         match self.changes.read(cx).staged().len() {
+            0 if self.is_merging(cx) => "Nothing staged: the commit records the merge".to_string(),
             0 => "Nothing staged".to_string(),
             1 => "1 file staged".to_string(),
             count => format!("{} files staged", crate::workflow::group(count)),
@@ -307,7 +328,9 @@ impl ComposerViewModel {
     /// A draft is waiting for the checkout `key` (the box, or the stored draft of another checkout).
     pub fn has_draft(&self, key: &str) -> bool {
         match &self.draft_key {
-            Some(current) if PathKeys::same(Some(key), Some(current)) => !self.message.trim().is_empty(),
+            Some(current) if PathKeys::same(Some(key), Some(current)) => {
+                !self.message.trim().is_empty() && !self.is_offered(current)
+            }
             _ => !self.drafts.get(key).trim().is_empty(),
         }
     }
@@ -316,7 +339,7 @@ impl ComposerViewModel {
     pub fn store_draft(&mut self, key: &str, text: &str, only_if_empty: bool, cx: &mut Context<Self>) {
         let open = self.draft_key.as_deref().is_some_and(|current| PathKeys::same(Some(key), Some(current)));
         if open {
-            if !only_if_empty || self.message.trim().is_empty() {
+            if !only_if_empty || self.message.trim().is_empty() || self.is_offered(key) {
                 self.set_message(text, cx);
             }
             return;
@@ -402,7 +425,7 @@ impl ComposerViewModel {
         }
         // The checkout opened before the drafts file was read: show its draft unless the user has typed already.
         if let Some(key) = self.draft_key.clone()
-            && self.message.is_empty()
+            && (self.message.is_empty() || self.is_offered(&key))
         {
             let saved = self.drafts.get(&key);
             if !saved.is_empty() {
@@ -418,6 +441,70 @@ impl ComposerViewModel {
         self.message = text.to_string();
         self.draft_revision += 1;
         self.raise_message_state(cx);
+    }
+
+    // ------------------------------------------------------------------ the message of a merge
+
+    /// The box holds what was offered for the checkout `key`, unchanged.
+    fn is_offered(&self, key: &str) -> bool {
+        self.merge_offers.get(key).is_some_and(|offer| offer.text == self.message)
+    }
+
+    fn is_merging(&self, cx: &App) -> bool {
+        self.session(cx).is_some_and(|session| session.status.operation.as_deref() == Some(MERGE_IN_PROGRESS))
+    }
+
+    /// While a merge is in progress, puts Git's message for it into an empty box; once it is over (committed, aborted,
+    /// here or elsewhere), takes an unchanged one out again.
+    fn read_merge_message(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx).cloned() else { return };
+        let key = session.location.git_directory.to_string_lossy().into_owned();
+        if !self.is_merging(cx) {
+            self.merge_task = None;
+            self.withdraw_merge_message(&key, cx);
+            return;
+        }
+        let heads = session.status.merge_heads.clone();
+        let git = session.git.clone();
+        let location = session.location.clone();
+        // Another merge than the offer's: its message must not stay in the box, not even until the new one is read.
+        if self.merge_offers.get(&key).is_some_and(|offer| offer.heads != heads) {
+            self.withdraw_merge_message(&key, cx);
+        }
+        let read = cx.background_spawn(crate::threading::caught(async move { git.read_merge_message(&location) }));
+        self.merge_task = Some(cx.spawn(async move |this, cx| {
+            // A message that cannot be read is not offered; the commit itself reports what is wrong with the files.
+            let Ok(Ok(text)) = read.await else { return };
+            this.update(cx, |this, cx| this.offer_merge_message(&key, heads, text, cx)).ok();
+        }));
+    }
+
+    fn offer_merge_message(&mut self, key: &str, heads: Vec<String>, text: Option<String>, cx: &mut Context<Self>) {
+        let open = self.draft_key.as_deref().is_some_and(|current| PathKeys::same(Some(key), Some(current)));
+        if !open {
+            return;
+        }
+        let Some(text) = text else {
+            self.withdraw_merge_message(key, cx);
+            return;
+        };
+        let previous = self.merge_offers.remove(key);
+        let declined = previous.as_ref().is_some_and(|offer| offer.declined && offer.text == text);
+        // an empty box, or the message of an earlier merge as it was offered
+        let free = self.message.is_empty() || previous.is_some_and(|offer| offer.text == self.message);
+        self.merge_offers.insert(key.to_string(), MergeOffer { text: text.clone(), heads, declined });
+        if free && !declined && self.drafts.get(key).is_empty() {
+            self.set_message_from_draft(&text, cx);
+        }
+    }
+
+    fn withdraw_merge_message(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(offer) = self.merge_offers.remove(key) else { return };
+        let open = self.draft_key.as_deref().is_some_and(|current| PathKeys::same(Some(key), Some(current)));
+        if open && self.message == offer.text {
+            self.drafts.remove(key);
+            self.set_message_from_draft("", cx);
+        }
     }
 
     // ------------------------------------------------------------------ commit enablement
@@ -501,6 +588,7 @@ impl ComposerViewModel {
     /// "Commit 1 staged file (detached HEAD)". Shown while Commit is enabled; otherwise the tooltip says why it is not.
     pub fn commit_description(&self, cx: &App) -> String {
         let files = match self.changes.read(cx).staged().len() {
+            0 if self.is_merging(cx) => "Commit the merge".to_string(),
             0 => "Commit the staged files".to_string(),
             1 => "Commit 1 staged file".to_string(),
             count => format!("Commit {} staged files", crate::workflow::group(count)),
@@ -538,7 +626,8 @@ impl ComposerViewModel {
         if changes.has_conflicts() {
             return Some("Resolve the conflicts before committing".into());
         }
-        if changes.staged().is_empty() {
+        // As `git commit`: a merge is committed with nothing staged too (resolved to what HEAD has).
+        if changes.staged().is_empty() && !self.is_merging(cx) {
             return Some("Stage the files to commit".into());
         }
         if self.message.trim().is_empty() {

@@ -106,7 +106,9 @@ pub fn refuse_valueless(config: &Config, operation: &str, keys: &[&str]) -> Resu
         if keys.iter().any(|key| key.eq_ignore_ascii_case(name)) {
             return Err(unsupported_error(
                 operation.to_string(),
-                format!("the setting {name} has no value, which stops Git too. Give it a value and try again"),
+                format!(
+                    "the setting {name} has no value, which stops Git too; nothing was changed. Give it a value and try again"
+                ),
             ));
         }
     }

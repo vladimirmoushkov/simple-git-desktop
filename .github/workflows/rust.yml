@@ -96,10 +96,13 @@ jobs:
       matrix:
         include:
           - name: Windows x64
+            tests_minutes: 100
             os: windows-latest
           - name: Linux x64
+            tests_minutes: 40
             os: ubuntu-24.04
           - name: macOS arm64
+            tests_minutes: 45
             os: macos-15
     steps:
       - name: Check out
@@ -149,7 +152,10 @@ jobs:
         id: clippy
         run: cargo clippy --workspace --all-targets --locked --profile dev-opt -- -D warnings
 
+      # Limits of their own, below the job's: a test that hangs costs minutes, and the later steps still give their
+      # results.
       - name: Tests
+        timeout-minutes: ${{ matrix.tests_minutes }}
         run: cargo test --workspace --locked --profile dev-opt --no-fail-fast
 
       # The built-in network engine against the fixture servers (HTTP with Basic, NTLM and Negotiate challenges, redirects,
@@ -171,6 +177,7 @@ jobs:
           "$python" -m pip install --only-binary :all: --require-hashes -r tools/ci/transport-tests-requirements.txt
 
       - name: Network tests with the fixture servers
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.clippy.outcome == 'success' }}
         env:
           SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS: "1"
@@ -281,10 +288,12 @@ jobs:
           : > "$TRIPWIRE_LOG"
 
       - name: Tests
+        timeout-minutes: 40
         run: cargo test --workspace --locked --profile dev-opt --no-fail-fast
 
       # The reading areas of the headless self-checks: the window, the lists and History over the built-in engine.
       - name: Self-checks
+        timeout-minutes: 15
         run: |
           cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area shell
           cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area history

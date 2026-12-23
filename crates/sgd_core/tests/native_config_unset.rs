@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Sandbox, git_executable, run};
+use common::{Sandbox, command, run};
 use sgd_core::native_write::{ConfigScope, delete_branch, rename_branch, set_config};
 use sgd_core::{Cancel, Git};
 use std::path::Path;
@@ -58,7 +58,7 @@ const UNSETS: &[(&str, &str)] = &[
 
 /// What `git config --unset` did: whether it removed the setting, or that it failed; and the file it left.
 fn gits_unset(file: &Path, directory: &Path, key: &str) -> (Option<bool>, Vec<u8>) {
-    let status = std::process::Command::new(git_executable())
+    let status = command()
         .arg("-C")
         .arg(directory)
         .args(["config", "--file"])

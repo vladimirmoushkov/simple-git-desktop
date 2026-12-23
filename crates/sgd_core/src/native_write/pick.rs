@@ -315,6 +315,14 @@ impl<'a> Run<'a> {
                     );
                     Ok(Step::Stopped { kind: CherryPickStop::Other, paths: Vec::new(), message })
                 }
+                None if crate::is_cancelled(&error) => Ok(Step::Stopped {
+                    kind: CherryPickStop::Other,
+                    paths: Vec::new(),
+                    message:
+                        "It was cancelled. The picked changes are in the files and staged, but not committed. The \
+                              cherry-pick is in progress: Continue commits them, and Abort goes back."
+                            .to_string(),
+                }),
                 None => Err(error),
             },
         }

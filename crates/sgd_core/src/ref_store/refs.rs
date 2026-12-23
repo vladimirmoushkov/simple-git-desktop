@@ -276,6 +276,17 @@ fn take_packed(common: &Path, operation: &str) -> Result<(RemoveOnDrop, Vec<u8>)
     Ok((lock, packed.unwrap_or_default()))
 }
 
+/// Whether a lock that [`delete_ref`] will need is held now, for a write that changes other things first: nothing is
+/// changed yet, and the error says so. (A lock can still appear afterwards.)
+pub fn refuse_held(repo: &Repository, full: &str, operation: &str) -> Result<()> {
+    for lock in [format!("{full}.lock"), "packed-refs.lock".to_string()] {
+        if repo.commondir().join(&lock).symlink_metadata().is_ok() {
+            return Err(crate::native_write::lock_error(operation, lock));
+        }
+    }
+    Ok(())
+}
+
 /// Deletes the direct reference `full` (for example `refs/heads/x`) when it still has the value `expected`, as
 /// [`Deletion`] does.
 ///

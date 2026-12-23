@@ -65,7 +65,8 @@ pub enum WriteKind {
 
 /// The writes a twin test has shown to leave a SHA-256 repository as Git 2.56 leaves it
 /// (`tests/native_sha256_writes.rs`).
-const PROVEN_WITH_SHA256: &[WriteKind] = &[WriteKind::Stage, WriteKind::Unstage, WriteKind::Commit];
+const PROVEN_WITH_SHA256: &[WriteKind] =
+    &[WriteKind::Stage, WriteKind::Unstage, WriteKind::StageLines, WriteKind::Commit];
 
 /// The writes a twin test has shown to leave a repository with a reftable as Git 2.56 leaves it. None yet.
 const PROVEN_WITH_REFTABLE: &[WriteKind] = &[];

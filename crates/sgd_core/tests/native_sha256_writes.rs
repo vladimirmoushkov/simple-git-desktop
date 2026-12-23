@@ -530,6 +530,180 @@ fn the_hook_after_a_change_of_the_index_runs_as_with_git() {
     });
 }
 
+/// The lines of the comparison with these texts, by the marker each has there.
+fn picked(git: &Git, place: &RepositoryLocation, request: &DiffRequest, wanted: &[&str]) -> LinePick {
+    let shown = git.patch(place, request).unwrap();
+    let mut pick = LinePick::default();
+    for text in wanted {
+        let line = shown
+            .iter()
+            .find(|line| {
+                matches!(line.kind, PatchLineKind::Added | PatchLineKind::Removed)
+                    && line.text.trim_end_matches('\r') == *text
+            })
+            .unwrap_or_else(|| panic!("{text:?} is not in {shown:#?}"));
+        let text = text[1..].to_string();
+        if line.kind == PatchLineKind::Added {
+            pick.added.push(PickedLine { number: line.new_line.unwrap(), text });
+        } else {
+            pick.removed.push(PickedLine { number: line.old_line.unwrap(), text });
+        }
+    }
+    pick
+}
+
+fn lines_of(place: &RepositoryLocation, kind: DiffKind, path: &str, old_path: Option<&str>) -> DiffRequest {
+    DiffRequest {
+        directory: place.worktree_path.clone().unwrap(),
+        path: path.to_string(),
+        old_path: old_path.map(str::to_string),
+        kind,
+        commit: None,
+        parent: None,
+        ignore_whitespace: false,
+        full_context: false,
+    }
+}
+
+impl Pair {
+    /// Stages or unstages the lines `wanted` (`+text`, `-text`) of the comparison each side shows.
+    fn lines(&mut self, what: &str, kind: DiffKind, path: &str, wanted: &[&str]) -> Outcome {
+        self.lines_of_renamed(what, kind, path, None, wanted)
+    }
+
+    fn lines_of_renamed(
+        &mut self,
+        what: &str,
+        kind: DiffKind,
+        path: &str,
+        old_path: Option<&str>,
+        wanted: &[&str],
+    ) -> Outcome {
+        let apply = |git: &Git, checkout: &Path| {
+            let place = git.open(checkout).unwrap();
+            let request = lines_of(&place, kind, path, old_path);
+            told(git.apply_lines(&place, &request, &picked(git, &place, &request, wanted)))
+        };
+        let ours = apply(&self.engine, &self.at(&self.ours));
+        let theirs = apply(&self.git, &self.at(&self.theirs));
+        self.compare(&format!("lines, {what}"), ours.clone(), theirs);
+        ours
+    }
+}
+
+#[test]
+fn single_lines_are_staged_and_unstaged_as_git_does() {
+    use DiffKind::{Index, Untracked, Worktree};
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "lines");
+        let text = |changed: &[(usize, &str)]| -> String {
+            (1..=60)
+                .map(|number| {
+                    let new = changed.iter().find(|(at, _)| *at == number);
+                    new.map_or_else(|| format!("line {number}\n"), |(_, text)| format!("{text}\n"))
+                })
+                .collect()
+        };
+        pair.write("lines.txt", &text(&[]));
+        pair.write("gone.txt", "first\nsecond\n");
+        pair.write("moved.txt", &text(&[]));
+        pair.write("end.txt", "one\ntwo");
+        pair.git(100, &["add", "lines.txt", "gone.txt", "moved.txt", "end.txt"]);
+        pair.git(100, &["commit", "--quiet", "-m", "files", "--", "lines.txt", "gone.txt", "moved.txt", "end.txt"]);
+
+        pair.write("lines.txt", &text(&[(2, "two"), (3, "three\nand more"), (40, "forty"), (60, "sixty")]));
+        pair.lines("part of a hunk", Worktree, "lines.txt", &["-line 2", "+two"]).unwrap();
+        pair.lines("an added line alone", Worktree, "lines.txt", &["+and more"]).unwrap();
+        pair.lines("two hunks", Worktree, "lines.txt", &["-line 40", "+forty", "-line 60"]).unwrap();
+        pair.lines("part of what is staged", Index, "lines.txt", &["+and more", "-line 60"]).unwrap();
+        pair.lines("the rest of it", Index, "lines.txt", &["-line 2", "+two", "-line 40", "+forty"]).unwrap();
+
+        // no line break at the end
+        pair.write("end.txt", "one\ntwo\nthree");
+        pair.lines("after a last line without a break", Worktree, "end.txt", &["+three"]).unwrap();
+        pair.lines("it is taken back", Index, "end.txt", &["+three"]).unwrap();
+
+        // a new file gets its entry from its lines, and loses it with them
+        pair.write("fresh ü.txt", "a\nb\nc\n");
+        pair.lines("a new file in part", Untracked, "fresh ü.txt", &["+b"]).unwrap();
+        pair.lines("more of it", Worktree, "fresh ü.txt", &["+a", "+c"]).unwrap();
+        pair.lines("a part of the new file", Index, "fresh ü.txt", &["+a"]).unwrap();
+        pair.lines("all of the new file", Index, "fresh ü.txt", &["+b", "+c"]).unwrap();
+
+        pair.both(|checkout| std::fs::remove_file(checkout.join("gone.txt")).unwrap());
+        pair.lines("a deleted file in part", Worktree, "gone.txt", &["-first"]).unwrap();
+        pair.lines("the rest of it", Worktree, "gone.txt", &["-second"]).unwrap();
+        pair.git(101, &["rm", "--cached", "--quiet", "--ignore-unmatch", "gone.txt"]);
+        pair.lines("a deletion taken back in part", Index, "gone.txt", &["-second"]).unwrap();
+
+        pair.git(102, &["mv", "moved.txt", "to.txt"]);
+        pair.write("to.txt", &text(&[(5, "five"), (50, "fifty")]));
+        pair.git(102, &["add", "to.txt"]);
+        pair.lines_of_renamed("a renamed file", Index, "to.txt", Some("moved.txt"), &["-line 5", "+five"]).unwrap();
+
+        // Git goes on with what is there
+        pair.git(103, &["commit", "--quiet", "-m", "what was staged"]);
+        pair.lines("after a commit", Worktree, "to.txt", &["-line 5", "+five"]).unwrap();
+        pair.finish(16)
+    });
+}
+
+/// With `core.autocrlf` and with attributes the index holds other line ends than the file.
+#[test]
+fn single_lines_keep_the_line_ends_git_keeps() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "lines_ends");
+        pair.write(".gitattributes", "*.crlf text eol=crlf\n*.raw -text\n");
+        pair.write("a.crlf", "one\r\ntwo\r\n");
+        pair.write("a.raw", "one\r\ntwo\r\n");
+        pair.git(100, &["add", ".gitattributes", "a.crlf", "a.raw"]);
+        pair.git(100, &["commit", "--quiet", "-m", "line ends", "--", ".gitattributes", "a.crlf", "a.raw"]);
+        for path in ["a.crlf", "a.raw"] {
+            pair.write(path, "one\r\nmiddle\r\ntwo\r\nlast\r\n");
+            pair.lines(path, DiffKind::Worktree, path, &["+middle"]).unwrap();
+            pair.lines(path, DiffKind::Index, path, &["+middle"]).unwrap();
+        }
+        pair.git(101, &["config", "core.autocrlf", "true"]);
+        pair.write("new.txt", "one\r\ntwo\r\n");
+        pair.lines("a new file", DiffKind::Untracked, "new.txt", &["+two"]).unwrap();
+        pair.finish(5)
+    });
+}
+
+/// The lines that were shown are no longer there, or the file has none: both refuse, and nothing changes.
+#[test]
+fn single_lines_that_are_not_there_are_refused_as_by_git() {
+    in_both_formats(|kind| {
+        let mut pair = Pair::new(kind, "lines_refused");
+        pair.write("bytes.bin", "a\0b\n");
+        pair.write("both.txt", "base\n");
+        pair.git(100, &["add", "bytes.bin", "both.txt"]);
+        pair.git(100, &["commit", "--quiet", "-m", "files", "--", "bytes.bin", "both.txt"]);
+        pair.write("bytes.bin", "a\0c\n");
+        let line = |text: &str| LinePick {
+            added: vec![PickedLine { number: 1, text: text.to_string() }],
+            ..LinePick::default()
+        };
+        for (what, kind, path) in [
+            ("a file that changed since", DiffKind::Worktree, "src/code.txt"),
+            ("a file that is not changed", DiffKind::Worktree, "both.txt"),
+            ("a binary file", DiffKind::Worktree, "bytes.bin"),
+            ("nothing staged", DiffKind::Index, "both.txt"),
+            ("a new file that is staged by now", DiffKind::Untracked, "both.txt"),
+        ] {
+            let apply = |git: &Git, checkout: &Path| {
+                let place = git.open(checkout).unwrap();
+                told(git.apply_lines(&place, &lines_of(&place, kind, path, None), &line("not there")))
+            };
+            let ours = apply(&pair.engine, &pair.at(&pair.ours));
+            let theirs = apply(&pair.git, &pair.at(&pair.theirs));
+            assert!(ours.is_err(), "{what}");
+            pair.compare(what, ours, theirs);
+        }
+        pair.finish(5)
+    });
+}
+
 /// Another program's change of the index is kept when it ends before ours has the lock, and is waited for no longer
 /// than the lock is there; the stamp tells the app about each.
 #[test]

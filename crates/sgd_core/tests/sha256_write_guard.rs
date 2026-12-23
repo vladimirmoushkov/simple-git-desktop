@@ -398,7 +398,8 @@ fn writes() -> Vec<Row> {
 }
 
 /// These work with SHA-256 names; that they do as Git does is shown in `native_sha256_writes`.
-const PROVEN_WITH_SHA256: &[&str] = &["stage", "stage_cancellable", "unstage", "unstage_cancellable", "commit"];
+const PROVEN_WITH_SHA256: &[&str] =
+    &["stage", "stage_cancellable", "unstage", "unstage_cancellable", "apply_lines", "commit"];
 
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
 const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];

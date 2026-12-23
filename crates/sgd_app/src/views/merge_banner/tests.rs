@@ -119,6 +119,18 @@ fn abort_names_what_would_be_lost_and_the_keyboard_scrolls_the_list(cx: &mut Tes
     });
     let tree = A11yTree::of(&mut view.cx);
     tree.expect(gpui::Role::Label, "and 5 more");
+    // Shift+Tab from Cancel reaches the list, and End brings the last file into view.
+    let last = "generated/file-13.txt";
+    let drawn = |view: &mut ViewHarness| {
+        A11yTree::of(&mut view.cx).all(gpui::Role::ListItem).iter().any(|node| node.name() == last)
+    };
+    assert!(!drawn(&mut view), "the fifteenth file should be out of view");
+    view.press("shift-tab");
+    assert!(view.bounds("abort-merge:list").is_some());
+    view.press("end");
+    view.settle();
+    assert!(drawn(&mut view), "End did not scroll the list");
+    view.press("tab");
     // Enter on Cancel, which has the focus, changes nothing.
     view.press("enter");
     assert!(view.wait_until(|workspace, cx| !workspace.shell().read(cx).dialogs().read(cx).is_open()));

@@ -206,6 +206,13 @@ fn a_resolved_merge_is_finished_with_commit(cx: &mut TestAppContext) {
     assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
     composer.update(&mut view.cx, |composer, cx| composer.request_message_focus(cx));
     view.settle();
+    // Git's prepared message is in the box; the person's own replaces it.
+    let offered = composer.clone();
+    assert!(common::pump(&mut view.cx, move |cx| {
+        offered.read_with(cx, |composer, _| composer.message().starts_with("Merge branch "))
+    }));
+    view.settle();
+    view.press(&format!("{}-a", primary()));
     view.cx.simulate_input("Merge side");
     view.press(&format!("{}-enter", primary()));
     assert!(view.wait_until(|_, _| !merging(&checkout)), "Commit did not finish the merge");

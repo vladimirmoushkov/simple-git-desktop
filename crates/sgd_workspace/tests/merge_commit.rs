@@ -170,3 +170,80 @@ fn the_offered_message_leaves_with_the_merge_unless_it_was_changed(cx: &mut Test
     app.when_idle(cx);
     wait_message(&app, cx, "My words");
 }
+
+/// `core.commentString` and `core.commentChar` are one setting: the one set last is the one in force.
+#[gpui::test]
+fn the_comment_setting_that_was_set_last_counts(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_two_settings");
+    let repo = stopped(&sandbox, &[("core.commentString", "//"), ("core.commentChar", ";")], &[]);
+    assert!(std::fs::read_to_string(repo.join(".git/MERGE_MSG")).unwrap().contains("; Conflicts:"));
+    resolve(&repo, "both\n");
+    commit_and_compare(cx, &sandbox, &repo, "Merge branch 'side'");
+}
+
+#[gpui::test]
+fn with_auto_only_what_git_added_is_left_out(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_auto");
+    let repo = stopped(&sandbox, &[("core.commentChar", "auto")], &[]);
+    resolve(&repo, "both\n");
+    commit_and_compare(cx, &sandbox, &repo, "Merge branch 'side'");
+}
+
+/// A first line that starts with `#` is the message's own. (`git commit` then picks another character and records
+/// the list of conflicts too, which the box leaves out.)
+#[gpui::test]
+fn with_auto_a_line_of_the_message_that_starts_with_a_hash_stays(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_auto_hash");
+    let repo = stopped(&sandbox, &[("core.commentChar", "auto")], &["-m", "#12 joined"]);
+    resolve(&repo, "both\n");
+    let (app, _git) = Harness::open_native(cx, &repo);
+    wait_message(&app, cx, "#12 joined");
+}
+
+#[gpui::test]
+fn a_message_that_is_not_utf8_is_offered_as_git_records_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_latin1");
+    let repo = stopped(&sandbox, &[], &[]);
+    std::fs::write(repo.join(".git/MERGE_MSG"), b"Caf\xe9 merged\n\n# Conflicts:\n#\tf.txt\n").unwrap();
+    resolve(&repo, "both\n");
+    commit_and_compare(cx, &sandbox, &repo, "Caf\u{e9} merged");
+}
+
+#[gpui::test]
+fn a_message_with_crlf_line_ends(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_crlf");
+    let repo = stopped(&sandbox, &[], &[]);
+    let message = "Subject\r\n\r\nbody  \r\n\r\n# Conflicts:\r\n#\tf.txt\r\n";
+    std::fs::write(repo.join(".git/MERGE_MSG"), message).unwrap();
+    resolve(&repo, "both\n");
+    commit_and_compare(cx, &sandbox, &repo, "Subject\n\nbody");
+}
+
+#[gpui::test]
+fn a_message_of_more_than_a_megabyte_is_not_offered(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_huge");
+    let repo = stopped(&sandbox, &[], &[]);
+    std::fs::write(repo.join(".git/MERGE_MSG"), "x".repeat((1 << 20) + 1)).unwrap();
+    resolve(&repo, "both\n");
+    let (app, _git) = Harness::open_native(cx, &repo);
+    app.when_idle(cx);
+    wait_message(&app, cx, "");
+}
+
+/// The merge was quit in a terminal after the person saw it: Commit must not make an ordinary commit under the
+/// merge's message.
+#[gpui::test]
+#[ignore = "waits for the engine to take the merge heads that were read with the status"]
+fn a_merge_quit_in_a_terminal_is_not_committed_as_an_ordinary_commit(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("merge_commit_quit");
+    let repo = stopped(&sandbox, &[], &[]);
+    resolve(&repo, "both\n");
+    let (app, _git) = Harness::open_native(cx, &repo);
+    wait_message(&app, cx, "Merge branch 'side'");
+    assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_identity())), "no commit identity");
+    let head = run(&repo, &["rev-parse", "HEAD"]);
+    run(&repo, &["merge", "--quit"]);
+    let task = app.actions.update(cx, |actions, cx| actions.commit(cx));
+    assert!(!Slot::of(task, cx).wait(cx), "the commit was made");
+    assert_eq!(run(&repo, &["rev-parse", "HEAD"]), head);
+}

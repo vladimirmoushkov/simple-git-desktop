@@ -1589,3 +1589,44 @@ fn a_right_press_on_a_flyout_does_not_reach_the_diff_under_it(cx: &mut TestAppCo
     view.settle();
     assert!(right(&mut view, at), "the diff is not under the point, so this test says nothing");
 }
+
+/// With the keyboard alone: Tab goes through the highlighted row's buttons and the footer and stays in the flyout, and
+/// Enter on the bin asks to delete the branch.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_a_rows_buttons_and_the_footer(cx: &mut TestAppContext) {
+    let header = Header::new("header_flyout_tab");
+    common::run(&header.main, &["branch", "done-with"]);
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    view.cx.simulate_input("done");
+    view.settle();
+    let focused = |view: &mut ViewHarness| {
+        let tree = A11yTree::of(&mut view.cx);
+        tree.focused().map(|node| node.name().to_string()).unwrap_or_default()
+    };
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        view.press("tab");
+        assert_eq!(flyout(&mut view), Some(FlyoutKind::Branch), "Tab left the flyout: {seen:?}");
+        seen.push(focused(&mut view));
+    }
+    assert!(seen.iter().any(|name| name.starts_with("Delete")), "{seen:?}");
+    assert!(seen.iter().any(|name| name.starts_with("New branch")), "{seen:?}");
+    view.press("shift-tab");
+    assert_eq!(flyout(&mut view), Some(FlyoutKind::Branch), "Shift+Tab left the flyout");
+    // Escape on a button closes the flyout, and the keyboard is back on the chip that opened it.
+    while !focused(&mut view).starts_with("New branch") {
+        view.press("tab");
+    }
+    view.press("escape");
+    assert_eq!(flyout(&mut view), None);
+    assert_eq!(focused(&mut view), "Branch");
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    view.cx.simulate_input("done");
+    view.settle();
+    while !focused(&mut view).starts_with("Delete") {
+        view.press("tab");
+    }
+    view.press("enter");
+    assert!(view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).current().is_some()));
+}

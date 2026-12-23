@@ -40,6 +40,7 @@
 
 ### Fixed
 
+- With the built-in engine, in a repository where `git replace` replaced an object: merge, cherry-pick, switch, undo, squash, stash, staging lines and other changes worked with the object that was replaced, could give another result than Git and reported success. They are refused by name now, with nothing changed, and their buttons say why. Creating a branch, saving a remote and moving or locking a worktree still work. Dropping a stash is refused where `info/grafts` gives commits other parents.
 - With the built-in engine, a repository opens when its Git configuration (the repository's, the global one or an included file) has a setting written without a value, which Git reads as "yes". It showed "An internal error stopped this read" instead.
 - A repository that names an object format or a reference store but says it is of version 0 is refused when it is opened, as Git refuses it. It was opened, and could be written to. One that says no version at all is read and written with SHA-1 names and references in files, as Git does it.
 - On Windows, Git in a terminal could fail while the app was reading the same repository: the app did not let Git replace a file it was just reading, such as the list of branches. It lets it now, as Git does itself. This applied to ordinary repositories too.

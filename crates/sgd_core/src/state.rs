@@ -89,6 +89,8 @@ pub(crate) struct State {
     pub(crate) gitlinks: crate::submodules::GitlinkCache,
     /// The formats of the Git folders `Git::open` found (`Git::format_at`).
     formats: Mutex<HashMap<PathBuf, Formats>>,
+    /// What was last found in the place of recorded objects, by common folder (`write_guard`).
+    pub(crate) substituted: Mutex<HashMap<PathBuf, crate::write_guard::Substituted>>,
     /// Where Git's file monitor can run (`GitRepository.SpeedUp.cs`; tests replace it), and the build features of the
     /// selected Git once they were read.
     pub(crate) speed_up: crate::speed_up::SpeedUpState,

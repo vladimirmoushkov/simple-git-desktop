@@ -8,10 +8,12 @@ pub(crate) mod files;
 pub mod head;
 mod logs;
 pub mod refs;
+mod replaced;
 pub(crate) mod stash_log;
 
 pub(crate) use batch::{Batch, ref_error, update, update_ref};
 pub(crate) use logs::{StagedLog, log_file, log_identity, logs_head, record_reset_to_head, remove_log};
+pub(crate) use replaced::has_replaced;
 
 // what the modules below reach as `super::..`
 use crate::native_write::{failpoint, fatal, identity, index_txn, lock_error, lock_file, merge_state};

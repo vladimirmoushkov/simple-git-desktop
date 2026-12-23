@@ -160,7 +160,13 @@ impl CherryPickBanner {
 
     /// Git stopped before it could start the current commit (no `CHERRY_PICK_HEAD`).
     pub fn is_paused(&self) -> bool {
-        self.state.as_ref().is_some_and(|state| state.pick_head.is_none())
+        self.state.as_ref().is_some_and(|state| state.pick_head.is_none() && state.unread.is_none())
+    }
+
+    /// Why nothing but Abort is offered: the cherry-pick's details cannot be shown.
+    fn unread_reason(&self) -> Option<String> {
+        let reason = self.state.as_ref()?.unread.as_ref()?;
+        Some(format!("This cherry-pick's details cannot be shown: {reason}."))
     }
 
     /// Why this repository offers no such write (the built-in engine only reads it), or `None`.
@@ -170,12 +176,17 @@ impl CherryPickBanner {
 
     /// Why Skip or Abort is disabled, or `None`.
     pub fn end_blocked(&self, write: WriteKind) -> Option<String> {
-        if self.is_visible() { self.write_blocked(write) } else { Some("No cherry-pick is in progress".to_string()) }
+        if !self.is_visible() {
+            return Some("No cherry-pick is in progress".to_string());
+        }
+        let unread = self.unread_reason().filter(|_| write != WriteKind::AbortCherryPick);
+        unread.or_else(|| self.write_blocked(write))
     }
 
     pub fn can_continue(&self) -> bool {
         self.is_visible()
             && self.write_blocked(WriteKind::ContinueCherryPick).is_none()
+            && self.unread_reason().is_none()
             && self.conflicts().is_empty()
             && !self.is_empty()
             && !(self.is_paused() && self.has_staged())
@@ -186,7 +197,7 @@ impl CherryPickBanner {
         if !self.is_visible() {
             return "No cherry-pick is in progress".to_string();
         }
-        if let Some(reason) = self.write_blocked(WriteKind::ContinueCherryPick) {
+        if let Some(reason) = self.unread_reason().or_else(|| self.write_blocked(WriteKind::ContinueCherryPick)) {
             return reason;
         }
         let conflicts = self.conflicts();
@@ -215,6 +226,9 @@ impl CherryPickBanner {
     /// "Cherry-picking 2 of 2 stopped: 1 file has conflicts".
     pub fn headline(&self) -> String {
         let Some(state) = &self.state else { return String::new() };
+        if state.unread.is_some() {
+            return "Cherry-pick stopped".to_string();
+        }
         let prefix = if state.total() > 1 {
             format!("Cherry-picking {} of {} stopped", group(state.position()), group(state.total()))
         } else {
@@ -268,14 +282,16 @@ impl CherryPickBanner {
 
     /// One line for the stops that need it: an empty commit, or a commit Git could not start.
     pub fn explanation(&self) -> Option<String> {
-        if self.is_empty() {
+        if let Some(reason) = self.unread_reason() {
+            Some(format!("{reason} It can be aborted."))
+        } else if self.is_empty() {
             Some(format!(
                 "Nothing is left to commit: {} already has this change, so the copy would be empty. Skip it to go on.",
                 self.target()
             ))
         } else if self.is_paused() {
             Some(
-                "Git could not start this commit (a merge commit needs a parent, or local changes were in the way). Skip it, or abort."
+                "This commit could not be started (a merge commit needs a parent, or local changes were in the way). Skip it, or abort."
                     .to_string(),
             )
         } else {
@@ -341,6 +357,10 @@ impl CherryPickBanner {
     /// What the Abort confirmation says the branch returns to.
     pub fn abort_message(&self) -> String {
         match &self.state {
+            Some(state) if state.unread.is_some() => format!(
+                "This returns {} to where it was before the cherry-pick: what it applied and any conflict resolution are removed.",
+                self.target()
+            ),
             Some(state) if !state.applied.is_empty() => format!(
                 "This returns {} to where it was before the cherry-pick: the {} it applied and any conflict resolution are removed.",
                 self.target(),
@@ -380,7 +400,9 @@ impl CherryPickBanner {
         let (git, location) = (session.git.clone(), session.location.clone());
         self.read_task = Some(cx.spawn(async move |this, cx| {
             let read = cx
-                .background_spawn(crate::threading::guarded_read(async move { git.read_cherry_pick_state(&location) }))
+                .background_spawn(crate::threading::guarded_read(
+                    async move { git.read_cherry_pick_for_show(&location) },
+                ))
                 .await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {

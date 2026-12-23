@@ -332,16 +332,16 @@ impl HeaderActions {
                             let locked = listed.as_ref().is_some_and(|listed| listed.is_locked);
                             dialog.refuse(
                                 if locked {
-                                    format!("{name} is locked. Git does not delete a locked worktree; unlock it first.")
+                                    format!("{name} is locked. A locked worktree is not deleted; unlock it first.")
                                 } else {
-                                    format!("{name} is no longer a worktree Git can delete.")
+                                    format!("{name} is no longer a worktree that can be deleted.")
                                 },
                                 cx,
                             );
                         } else if changed > 0 && !pending {
                             dialog.refuse(
                                 format!(
-                                    "{name} has uncommitted changes. Git deletes only clean worktrees: commit, stash or discard the {} changed {} first.",
+                                    "{name} has uncommitted changes. Only a clean worktree is deleted: commit, stash or discard the {} changed {} first.",
                                     n0(changed as i64),
                                     if changed == 1 { "file" } else { "files" }
                                 ),

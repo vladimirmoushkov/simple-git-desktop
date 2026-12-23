@@ -224,6 +224,8 @@ pub struct DiffView {
     hover_row: Option<usize>,
     /// Where the hunk action was drawn (window coordinates): a press there is the button's, not the diff's.
     hunk_button: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The hitbox of the whole diff in the current frame.
+    surface: Option<Hitbox>,
     _lines_observer: Option<Subscription>,
 }
 
@@ -277,6 +279,7 @@ impl DiffView {
             hover_staged: false,
             hover_row: None,
             hunk_button: Rc::default(),
+            surface: None,
             _lines_observer: None,
         }
     }
@@ -2331,11 +2334,21 @@ impl DiffView {
     fn register_listeners(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity();
         let hunk_button = self.hunk_button.clone();
+        // Whether the pointer at `position` is on the diff itself: on its surface with nothing occluding it there, or
+        // on the hunk action, which is part of the diff although it occludes it.
+        let Some(surface) = self.surface.clone() else { return };
+        let button = hunk_button.clone();
+        let reaches = move |position: Point<Pixels>, window: &Window| {
+            surface.should_handle_scroll(window) || button.get().is_some_and(|button| button.contains(&position))
+        };
+        let reaches_move = reaches.clone();
         window.on_mouse_event({
             let view = view.clone();
-            move |event: &ScrollEvent, phase, _window, cx| {
+            let reaches = reaches.clone();
+            move |event: &ScrollEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble
                     || !bounds.contains(&event.position)
+                    || !reaches(event.position, window)
                     || crate::dialogs::modal_open(cx)
                     || crate::kit::popup_open(cx)
                 {
@@ -2350,6 +2363,7 @@ impl DiffView {
                 if phase != DispatchPhase::Bubble
                     || !matches!(event.button, MouseButton::Left | MouseButton::Right)
                     || !bounds.contains(&event.position)
+                    || !reaches(event.position, window)
                     || crate::dialogs::modal_open(cx)
                     || crate::kit::popup_open(cx)
                     || hunk_button.get().is_some_and(|button| button.contains(&event.position))
@@ -2374,10 +2388,17 @@ impl DiffView {
         });
         window.on_mouse_event({
             let view = view.clone();
-            move |event: &MouseMoveEvent, phase, _window, cx| {
+            move |event: &MouseMoveEvent, phase, window, cx| {
                 // These listeners run on the window even over an occluding menu. Do not retarget
                 // Stage hunk while the pointer travels from the invocation point to the command.
-                if phase != DispatchPhase::Bubble || crate::dialogs::modal_open(cx) || crate::kit::popup_open(cx) {
+                let covered = event.pressed_button.is_none()
+                    && bounds.contains(&event.position)
+                    && !reaches_move(event.position, window);
+                if phase != DispatchPhase::Bubble
+                    || covered
+                    || crate::dialogs::modal_open(cx)
+                    || crate::kit::popup_open(cx)
+                {
                     return;
                 }
                 let local = event.position - bounds.origin;
@@ -2576,6 +2597,9 @@ impl Element for DiffElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Hitbox> {
+        // The whole diff, for what its window-level listeners may take: a popup over it occludes it.
+        let surface = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.view.update(cx, |view, _| view.surface = Some(surface));
         // C#: the I-beam over the text, not over the scrollbars.
         let area = self.view.read(cx).text_area(f32::from(bounds.size.width), f32::from(bounds.size.height))?;
         let area = Bounds::new(bounds.origin, size(px(area.0), px(area.1)));

@@ -70,7 +70,7 @@ impl Render for TextTip {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         // C# hides a button's tooltip when its menu opens; here the tooltip would be drawn on top of the menu's items.
         // A tooltip of something inside an open popup (the pointer is over it) still shows.
-        if popup_hides_tooltip(window.mouse_position(), cx) {
+        if popup_hides_tooltip(window.mouse_position(), cx) || dialog_hides_tooltip(window.mouse_position(), cx) {
             return div().into_any_element();
         }
         let palette = Palette::get(cx);
@@ -93,6 +93,23 @@ impl Render for TextTip {
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text: SharedString = text.into();
     move |_window, cx| cx.new(|_| TextTip(text.clone())).into()
+}
+
+/// Where the pointer rested when the newest dialog opened, while one is open.
+#[derive(Default)]
+struct PointerAtDialog(Option<gpui::Point<Pixels>>);
+
+impl Global for PointerAtDialog {}
+
+/// Tells the tooltips that a dialog opened over everything (`Some`: where the pointer is) or that none is open.
+pub(crate) fn set_dialog_opened(pointer: Option<gpui::Point<Pixels>>, cx: &mut App) {
+    cx.set_global(PointerAtDialog(pointer));
+}
+
+/// A tooltip shown, or about to be, for what the pointer rested on when a dialog opened belongs to what is now behind
+/// the dialog. A tooltip of the dialog's own needs the pointer to move, which also ends the old one.
+fn dialog_hides_tooltip(pointer: gpui::Point<Pixels>, cx: &App) -> bool {
+    cx.try_global::<PointerAtDialog>().is_some_and(|at| at.0 == Some(pointer))
 }
 
 /// The popups that are open (menus), by their owner's entity, with the bounds they were drawn at.

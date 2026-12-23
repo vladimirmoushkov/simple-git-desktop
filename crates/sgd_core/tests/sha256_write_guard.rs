@@ -415,6 +415,7 @@ fn reads() -> Vec<Row> {
         }),
         row("read_branch_details", |git, on| done(git.read_branch_details(&on.repo, &Cancel::new()))),
         row("read_cherry_pick_state", |git, on| done(git.read_cherry_pick_state(&on.stopped))),
+        row("read_cherry_pick_for_show", |git, on| done(git.read_cherry_pick_for_show(&on.stopped))),
         row("count_lost_with_merge", |git, on| done(git.count_lost_with_merge(&on.side))),
         row("list_missing_commits", |git, on| {
             done(git.list_missing_commits(&on.repo, Some(&on.id("main")), &on.id("side"), &Cancel::new()))

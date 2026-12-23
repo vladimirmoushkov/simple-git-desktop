@@ -338,6 +338,37 @@ impl Git {
             record_origin: record,
             mainline,
             no_commit,
+            unread: None,
+        }))
+    }
+
+    /// `read_cherry_pick_state` for what shows the cherry-pick: with `CHERRY_PICK_HEAD` or `sequencer/todo` there, a
+    /// state that cannot be read, or that Continue could not go on from, is still a cherry-pick in progress (`unread`
+    /// says why), so that it can be shown and aborted.
+    pub fn read_cherry_pick_for_show(&self, location: &RepositoryLocation) -> Result<Option<CherryPickState>> {
+        let read = self.read_cherry_pick_state(location);
+        if location.worktree_path.is_none() {
+            return read;
+        }
+        let there = |name: &str| location.git_directory.join(name).symlink_metadata().is_ok();
+        if !there("CHERRY_PICK_HEAD") && !there("sequencer/todo") {
+            return read;
+        }
+        let reason = match (crate::native_write::pick::unreadable(&location.git_directory), read) {
+            (Some(reason), _) => reason,
+            (None, Err(error)) => format!("{error:#}"),
+            (None, read) => return read,
+        };
+        Ok(Some(CherryPickState {
+            pick_head: None,
+            current: None,
+            remaining: Vec::new(),
+            applied: Vec::new(),
+            original_head: None,
+            record_origin: false,
+            mainline: None,
+            no_commit: false,
+            unread: Some(reason),
         }))
     }
 

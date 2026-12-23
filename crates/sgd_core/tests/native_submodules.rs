@@ -1056,6 +1056,36 @@ fn a_submodule_whose_folder_was_emptied_gets_its_files_back_where_git_gives_them
     }
 }
 
+/// Somebody put a file of their own into the emptied folder, with the name of a tracked one. Git's checkout replaces it. The
+/// engine refuses by the folder's name, and the file and the repository stay as they are.
+#[test]
+fn a_file_put_into_an_emptied_submodule_folder_is_never_replaced() {
+    for init in [true, false] {
+        let fixture = fixture(&format!("sm_emptied_own_{init}"));
+        let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+        let update = ["submodule", "--quiet", "update", "--init", "--", "libs/lib"];
+        for copy in [&oracle, &ours] {
+            run_with(&NO_SYSTEM, copy, &update);
+            std::fs::remove_dir_all(copy.join("libs/lib")).unwrap();
+            fixture.sandbox.write(copy, "libs/lib/lib.txt", "mine\n");
+        }
+        run_with(&NO_SYSTEM, &oracle, &update);
+        assert_ne!(std::fs::read(oracle.join("libs/lib/lib.txt")).unwrap(), b"mine\n", "Git kept it");
+        let modules = ours.join(".git/modules/libs/lib");
+        let before = (files_of(&ours), files_of(&modules));
+        let git = native();
+        let (at, paths) = (location(&git, &ours), ["libs/lib".to_string()]);
+        let result = if init {
+            git.initialize_submodules(&at, &paths, None, &Cancel::new())
+        } else {
+            git.check_out_recorded_submodules(&at, &paths, None, &Cancel::new())
+        };
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("libs/lib' already exists and is not an empty directory"), "{error}");
+        assert_eq!((files_of(&ours), files_of(&modules)), before, "init {init}");
+    }
+}
+
 /// The hooks of the repository that `deinit` kept run for that checkout as for Git's, and a `post-checkout` that fails is
 /// an error after which the files stay.
 #[test]

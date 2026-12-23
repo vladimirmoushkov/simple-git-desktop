@@ -442,12 +442,7 @@ const SETTINGS: &[Place] = &[
         2,
         "a preferred remote that is not text leaves the name ambiguous, which is refused",
     ),
-    (
-        "native_write/branches.rs",
-        "tracking_from_head",
-        3,
-        "open LOW, writer: an upstream that is not text is not inherited",
-    ),
+    ("native_write/branches.rs", "tracking_from_head", 1, KEYWORD),
     ("native_write/commit.rs", "check_cleanup_value", 1, KEYWORD),
     ("native_write/commit.rs", "cleanup_mode", 1, KEYWORD),
     ("native_write/commit.rs", "commit", 1, KEYWORD),

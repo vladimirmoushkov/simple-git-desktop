@@ -39,6 +39,7 @@
 
 ### Fixed
 
+- With the built-in engine, a repository opens when its Git configuration (the repository's, the global one or an included file) has a setting written without a value, which Git reads as "yes". It showed "An internal error stopped this read" instead.
 - On Windows, Git in a terminal could fail while the app was reading the same repository: the app did not let Git replace a file it was just reading, such as the list of branches. It lets it now, as Git does itself. This applied to ordinary repositories too.
 - A fetch, and the fetch inside a pull, with the built-in engine takes no part in references that already are what the server has, as Git does. It locked every one of them: thousands of references took longer than with Git, and a lock file somebody left beside an unchanged branch stopped the fetch.
 - A fetch with the built-in engine leaves a symbolic reference below `refs/remotes` as it is, as Git does. A server with a branch called `HEAD` turned `refs/remotes/origin/HEAD` into an ordinary reference.

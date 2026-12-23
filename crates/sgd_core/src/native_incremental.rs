@@ -187,13 +187,25 @@ pub(crate) fn index_identity(path: &Path) -> Option<(u64, std::time::SystemTime,
 pub(crate) fn config_digest(config: &git2::Config) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut digest = std::collections::hash_map::DefaultHasher::new();
+    let mut whole = false;
     if let Ok(mut entries) = config.entries(None) {
-        while let Some(Ok(entry)) = entries.next() {
+        loop {
+            let entry = match entries.next() {
+                Some(Ok(entry)) => entry,
+                // an entry that cannot be read hides what comes after it: not the whole configuration
+                Some(Err(_)) => break,
+                None => {
+                    whole = true;
+                    break;
+                }
+            };
             entry.name_bytes().hash(&mut digest);
-            entry.value_bytes().hash(&mut digest);
+            // a setting without a value (yes) and one with an empty value (no) are different
+            entry.has_value().then(|| entry.value_bytes()).hash(&mut digest);
             (entry.level() as i32).hash(&mut digest);
         }
-    } else {
+    }
+    if !whole {
         // unreadable: a digest no other read gives, so the next status is a full scan
         std::time::SystemTime::now().hash(&mut digest);
     }
@@ -280,6 +292,21 @@ mod tests {
         assert!(Scope::new([".gitmodules"], false).is_everything());
         assert!(Scope::new([".GITMODULES"], true).is_everything());
         assert_eq!(Scope::new(["sub/.gitmodules", "x/.gitattributes"], false).roots(), ["x", "sub/.gitmodules"]);
+    }
+
+    /// A name alone on its line is yes, and `name =` is no: the digest must tell the two apart, and take both.
+    #[test]
+    fn the_digest_takes_a_setting_without_a_value_and_tells_it_from_an_empty_one() {
+        let folder = std::env::temp_dir().join(format!("sgd-config-digest-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let digest = |text: &str| {
+            let file = folder.join("config");
+            std::fs::write(&file, text).unwrap();
+            config_digest(&git2::Config::open(&file).unwrap())
+        };
+        assert_eq!(digest("[x]\n\ty\n"), digest("[x]\n\ty\n"));
+        assert_ne!(digest("[x]\n\ty\n"), digest("[x]\n\ty =\n"));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

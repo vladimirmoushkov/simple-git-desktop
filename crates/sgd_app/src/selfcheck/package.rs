@@ -49,11 +49,13 @@ fn the_fixtures_and_the_engine_read_only_the_private_configuration(_cx: &mut Tes
         std::env::var_os("GIT_CONFIG_GLOBAL").map(std::path::PathBuf::from).expect("GIT_CONFIG_GLOBAL is set");
     assert!(private.starts_with(crate::views::minigit::root()), "the global configuration is not private: {private:?}");
     let own = Config::open(&private).expect("the private configuration opens");
-    let mut written: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut written: BTreeSet<(String, Option<String>)> = BTreeSet::new();
     let mut entries = own.entries(None).expect("entries of the private file");
     while let Some(entry) = entries.next() {
         let entry = entry.expect("an entry");
-        written.insert((entry.name().unwrap_or_default().to_string(), entry.value().unwrap_or_default().to_string()));
+        // `value` panics for a setting written without one: ask first.
+        let value = entry.has_value().then(|| entry.value().unwrap_or_default().to_string());
+        written.insert((entry.name().unwrap_or_default().to_string(), value));
     }
     assert!(!written.is_empty(), "the private configuration is empty");
 
@@ -62,20 +64,21 @@ fn the_fixtures_and_the_engine_read_only_the_private_configuration(_cx: &mut Tes
     let mut entries = effective.entries(None).expect("entries of the effective configuration");
     while let Some(entry) = entries.next() {
         let entry = entry.expect("an entry");
-        let pair = (entry.name().unwrap_or_default().to_string(), entry.value().unwrap_or_default().to_string());
+        let value = entry.has_value().then(|| entry.value().unwrap_or_default().to_string());
+        let pair = (entry.name().unwrap_or_default().to_string(), value);
         let own_file = match entry.level() {
             ConfigLevel::Local => true,
             // (The engine reaches `GIT_CONFIG_GLOBAL` through a small generated file that includes it: that one entry.)
             ConfigLevel::Global => {
                 written.contains(&pair)
                     || (pair.0 == "include.path"
-                        && pair.1.replace('\\', "/").to_lowercase()
+                        && pair.1.as_deref().unwrap_or_default().replace('\\', "/").to_lowercase()
                             == private.to_string_lossy().replace('\\', "/").to_lowercase())
             }
             _ => false,
         };
         if !own_file {
-            strangers.push(format!("{} = {} ({:?})", pair.0, pair.1, entry.level()));
+            strangers.push(format!("{} = {:?} ({:?})", pair.0, pair.1, entry.level()));
         }
     }
     assert!(strangers.is_empty(), "settings from outside the private files reach the fixtures: {strangers:?}");

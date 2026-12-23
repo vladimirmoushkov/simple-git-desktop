@@ -183,11 +183,8 @@ fn request_paths(files: &[Change], indexed: bool) -> Result<Vec<String>> {
 fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<(PathBuf, HookSet)> {
     let repo = super::open_for_write(git, location, operation)?;
     super::guards::refuse_sparse_checkout(&repo, operation)?;
-    super::guards::refuse_valueless(
-        &repo.config()?,
-        operation,
-        &["core.autocrlf", "core.safecrlf", "core.filemode", "core.symlinks", "core.ignorecase", "core.eol"],
-    )?;
+    // Git stops for `core.eol` without a value. The others it reads here are yes or no, where no value means yes.
+    super::guards::refuse_valueless(&repo.config()?, operation, &["core.eol"])?;
     let mut hooks = HookSet::locate(git, &repo, operation)?;
     hooks.ensure_runnable(operation, &["post-index-change"])?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");

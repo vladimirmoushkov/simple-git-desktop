@@ -446,11 +446,22 @@ fn a_branch_name_that_is_not_valid_is_refused_in_the_words_of_git_2_56() {
                 git_ok(side, &["config", "advice.refSyntax", value]);
             }
         }
-        let git = git_try(&s.git, &["worktree", "add", "-b", "bad..name", "--", &s.git_root.join("w").display().to_string(), "main"]);
+        let git = git_try(
+            &s.git,
+            &["worktree", "add", "-b", "bad..name", "--", &s.git_root.join("w").display().to_string(), "main"],
+        );
         assert_eq!(git.code, 255, "{}", git.stderr);
-        let wanted: Vec<&str> = git.stderr.lines().filter(|l| l.starts_with("fatal:") || l.starts_with("hint:")).collect();
+        let wanted: Vec<&str> =
+            git.stderr.lines().filter(|l| l.starts_with("fatal:") || l.starts_with("hint:")).collect();
         let error = native()
-            .add_worktree(&location(&s.native), &s.native_root.join("w"), "bad..name", Some("main"), None, &Cancel::new())
+            .add_worktree(
+                &location(&s.native),
+                &s.native_root.join("w"),
+                "bad..name",
+                Some("main"),
+                None,
+                &Cancel::new(),
+            )
             .unwrap_err();
         let e = error.downcast_ref::<GitError>().expect("Git's own error");
         assert_eq!(e.exit_code, 255);
@@ -493,8 +504,11 @@ fn post_checkout_runs_in_the_new_folder_and_a_failure_keeps_the_worktree() {
         assert_eq!(lines[2], "0", "GIT_DIR was set: {ran}");
     }
     for side in [&s.git, &s.native] {
-        crate::common::write_hook(side.join(".git").join("hooks").join("post-checkout"), script.replace("${HOOK_EXIT:-0}", "3"))
-            .unwrap();
+        crate::common::write_hook(
+            side.join(".git").join("hooks").join("post-checkout"),
+            script.replace("${HOOK_EXIT:-0}", "3"),
+        )
+        .unwrap();
     }
     run(&s, &[new("wts/hooked2", "h2", "main")], "hook fails", false);
     assert!(s.native_root.join("wts").join("hooked2").join("a.txt").exists());
@@ -594,7 +608,7 @@ fn f2_a_failed_add_keeps_the_settings_the_branch_had_before() {
 #[test]
 fn n4_an_undo_after_another_program_changed_the_branchs_own_section_takes_out_only_our_settings() {
     type Edit = fn(&str) -> String;
-    let cases: [(&str, &str, Edit, &str); 4] = [
+    let cases: [(&str, &str, Edit, &str); 5] = [
         // (name, text before, what the other program does, what must be left)
         (
             "F2a",
@@ -609,6 +623,13 @@ fn n4_an_undo_after_another_program_changed_the_branchs_own_section_takes_out_on
             "[branch \"x\"]\n\tdescription = changed by them\n",
         ),
         ("F2d", "", |t| t.replace("remote = origin", "remote = upstream"), "[branch \"x\"]\n\tremote = upstream\n"),
+        // (Git takes an address there too)
+        (
+            "F2d address",
+            "",
+            |t| t.replace("remote = origin", "remote = https://user:secret@example.com/r.git"),
+            "[branch \"x\"]\n\tremote = https://user:secret@example.com/r.git\n",
+        ),
         (
             "F2e",
             "[branch \"x\"]\n\tremote = old\n",
@@ -639,6 +660,10 @@ fn n4_an_undo_after_another_program_changed_the_branchs_own_section_takes_out_on
         assert_eq!(now, expected, "{name}: the configuration after the undo (it started as {start:?})");
         if name == "F2d" {
             assert!(message.contains("branch.x.remote = upstream"), "{name}: the kept value is not named: {message}");
+        }
+        if name == "F2d address" {
+            assert!(message.contains("branch.x.remote"), "{name}: the kept setting is not named: {message}");
+            assert!(!message.contains("secret") && !message.contains("example.com"), "{message}");
         }
     }
 }

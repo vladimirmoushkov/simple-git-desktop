@@ -48,7 +48,8 @@ use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
 use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
 use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
 use crate::native_patch::{Stop, try_export_patch};
-use crate::other_repository::{self, NotOpened, UnreadFormat};
+use crate::object_id::Format;
+use crate::other_repository::{self, NotOpened};
 use crate::process::{Decline, busy_error, git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
@@ -715,12 +716,12 @@ fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<St
 
 /// The repositories a pointer is staged for, opened before anything is written: one with other object names than this
 /// repository is refused as Git refuses it, one the engine cannot read by name.
-fn open_embedded<'a>(workdir: &Path, paths: &'a [String]) -> Result<Vec<(&'a str, Repository)>> {
+fn open_embedded<'a>(workdir: &Path, ids: Format, paths: &'a [String]) -> Result<Vec<(&'a str, Repository)>> {
     let mut opened = Vec::with_capacity(paths.len());
     for path in paths {
-        match other_repository::open(&workdir.join(path)) {
-            Ok(repository) => opened.push((path.as_str(), repository)),
-            Err(NotOpened::Format(UnreadFormat::Sha256)) => {
+        match other_repository::open_for_pointer(&workdir.join(path), ids) {
+            Ok(Some(repository)) => opened.push((path.as_str(), repository)),
+            Ok(None) => {
                 return Err(git_error(
                     format!(
                         "error: cannot add a submodule of a different hash algorithm\nerror: unable to index file \
@@ -1066,7 +1067,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     refuse_inside_submodule(&txn.index, &paths)?;
     let plan = plan_stage(git, location, &txn, &workdir, &paths, cancel)?;
     phase("planned");
-    let embedded = open_embedded(&workdir, &plan.embedded)?;
+    let embedded = open_embedded(&workdir, txn.ids, &plan.embedded)?;
     let (converter, plans) = {
         let names = ConversionNames::new(git, &txn.repo, STAGE)?;
         let converter = names.converter(STAGE)?;

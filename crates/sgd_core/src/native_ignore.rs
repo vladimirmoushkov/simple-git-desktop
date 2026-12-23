@@ -374,7 +374,7 @@ impl Ignore {
                 .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
-                if only_tracked || only.is_some() {
+                if only_tracked || only.is_some() || tracked.no_untracked {
                     continue;
                 }
                 let shown = format!("{directory}/{}", name.to_string_lossy());
@@ -401,12 +401,21 @@ impl Ignore {
                 && !tracked.has_file(&path);
             let replaces_tracked = link_folder && tracked.holds_files_below(&path);
             if link_folder && !replaces_tracked {
+                if tracked.no_untracked {
+                    continue;
+                }
                 found.unread.push((
                     path,
                     "it is a link to a folder, which Git may read as a folder and libgit2 as a file".to_string(),
                 ));
             } else if kind.is_dir() || replaces_tracked {
                 if tracked.is_gitlink(&path) {
+                    continue;
+                }
+                if tracked.no_untracked {
+                    if tracked.holds_files_below(&path) {
+                        below.push((path, false, through || replaces_tracked, None));
+                    }
                     continue;
                 }
                 if only_tracked || self.is_ignored(&path, true)? {
@@ -428,7 +437,7 @@ impl Ignore {
                 if let Some(stale) = tracked.stale(&path, &entry) {
                     found.stale.push(stale);
                 }
-            } else if !only_tracked && !self.is_ignored(&path, false)? {
+            } else if !only_tracked && !tracked.no_untracked && !self.is_ignored(&path, false)? {
                 found.files.push(path);
             }
         }
@@ -447,6 +456,8 @@ pub(crate) struct Tracked<'a> {
     folded_sorted: OnceLock<Vec<String>>,
     /// How the stat data of the entries are compared, when the walk is to name the files that no longer fit them.
     stat: Option<StatRules>,
+    /// The walk looks at tracked files only: it lists no untracked file and enters no folder without a tracked one.
+    no_untracked: bool,
     /// The submodules (gitlinks), as `folded` is.
     gitlinks: HashSet<String>,
 }
@@ -464,12 +475,18 @@ impl<'a> Tracked<'a> {
                 folded.entry(entry.path.to_ascii_lowercase()).or_insert(place);
             }
         }
-        Tracked { index, fold, folded, folded_sorted: OnceLock::new(), gitlinks, stat: None }
+        Tracked { index, fold, folded, folded_sorted: OnceLock::new(), gitlinks, stat: None, no_untracked: false }
     }
 
     /// The walk also names the tracked files that look other than their entry says.
     pub(crate) fn with_stat(mut self, rules: StatRules) -> Tracked<'a> {
         self.stat = Some(rules);
+        self
+    }
+
+    /// The walk leaves out every untracked file, and asks no ignore rule.
+    pub(crate) fn without_untracked(mut self, leave_out: bool) -> Tracked<'a> {
+        self.no_untracked = leave_out;
         self
     }
 

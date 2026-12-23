@@ -5,6 +5,7 @@
 
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
+use crate::config_value::{self, Choose, Read};
 use crate::network_auth::{NetworkSettings, StoredCredential};
 use crate::network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, TimedOut,
@@ -25,15 +26,16 @@ use std::path::{Path, PathBuf};
 
 /// `HOME`; on Windows then `HOMEDRIVE` + `HOMEPATH`, then `USERPROFILE` (this instance's variables first).
 pub(crate) fn home_directory(git: &Git) -> Option<PathBuf> {
-    let get = |key: &str| git.variable(key).filter(|value| !value.is_empty());
+    let get = |key: &str| git.variable_os(key).filter(|value| !value.is_empty());
     if let Some(home) = get("HOME") {
         return Some(PathBuf::from(home));
     }
     if !cfg!(windows) {
         return None;
     }
-    if let (Some(drive), Some(path)) = (get("HOMEDRIVE"), get("HOMEPATH")) {
-        let combined = PathBuf::from(format!("{drive}{path}"));
+    if let (Some(mut drive), Some(path)) = (get("HOMEDRIVE"), get("HOMEPATH")) {
+        drive.push(path);
+        let combined = PathBuf::from(drive);
         if combined.is_dir() {
             return Some(combined);
         }
@@ -382,7 +384,9 @@ impl<'a> Link<'a> {
             && let Some(address) = parse_ssh_address(url)
         {
             let files = DiskFiles;
-            let local = local_user(git).unwrap_or_default();
+            // (a name that is not text stands in the context as one no rule means, and is refused where it is needed)
+            let local =
+                local_user(git).unwrap_or_else(|_| Some(char::REPLACEMENT_CHARACTER.into())).unwrap_or_default();
             let context = Context {
                 home: link.home.as_deref(),
                 host: &address.host,
@@ -397,7 +401,10 @@ impl<'a> Link<'a> {
             link.connect_url = rewrite_ssh_url(&address, &resolved);
             link.host = resolved.host_name.clone().unwrap_or_else(|| address.host.clone());
             link.port = address.port.or(resolved.port).unwrap_or(22);
-            link.ssh_user = address.user.or_else(|| resolved.user.clone()).or_else(|| local_user(git));
+            link.ssh_user = match address.user.or_else(|| resolved.user.clone()) {
+                Some(user) => Some(user),
+                None => local_user(git).refused()?,
+            };
             link.ssh = Some(resolved);
         } else if let Some(parsed) = Url::parse(url) {
             link.host = parsed.host.clone();
@@ -1150,8 +1157,8 @@ fn redirect_refused_in(message: &str) -> Option<RedirectRefused> {
     Some(RedirectRefused { from: from.to_string(), to: to.to_string() })
 }
 
-fn local_user(git: &Git) -> Option<String> {
-    ["USER", "USERNAME", "LOGNAME"].iter().find_map(|name| git.variable(name).filter(|value| !value.is_empty()))
+fn local_user(git: &Git) -> Read<Option<String>> {
+    config_value::first_variable(git, &["USER", "USERNAME", "LOGNAME"])
 }
 
 impl Git {

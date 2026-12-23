@@ -109,6 +109,8 @@ pub struct RepositorySettingsDialog {
     identity: IdentityChoice,
     identity_choices: Vec<IdentityChoice>,
     remotes: Vec<RemoteChoice>,
+    /// The remotes that can't be chosen: their names are not UTF-8 text.
+    unusable_remotes: Vec<String>,
     selected_remote: Option<usize>,
     new_remote_name: String,
     url: String,
@@ -178,6 +180,7 @@ impl RepositorySettingsDialog {
             ),
             identity_choices: Vec::new(),
             remotes: Vec::new(),
+            unusable_remotes: Vec::new(),
             selected_remote: None,
             new_remote_name: "origin".into(),
             url: String::new(),
@@ -399,6 +402,12 @@ impl RepositorySettingsDialog {
 
     pub fn status(&self) -> Option<&str> {
         self.status.as_deref()
+    }
+
+    /// Which remotes are not in the list, and why.
+    pub fn remotes_note(&self) -> Option<String> {
+        let names = self.unusable_remotes.join(", ");
+        (!names.is_empty()).then(|| format!("Not usable, the name is not UTF-8 text: {names}"))
     }
 
     pub fn has_status(&self) -> bool {
@@ -893,7 +902,10 @@ impl RepositorySettingsDialog {
                     })?;
                 }
                 let (lister, place) = (git.clone(), location.clone());
-                let names = cx.background_executor().spawn(async move { lister.list_remotes(&place) }).await?;
+                let (names, unusable) = cx
+                    .background_executor()
+                    .spawn(async move { lister.list_remotes(&place).and_then(|n| Ok((n, lister.unusable_remotes(&place)?))) })
+                    .await?;
                 let preferred = names.iter().find(|name| name.as_str() == "origin").or_else(|| names.first()).cloned();
                 let (git_for_state, location_for_state) = (git.clone(), location.clone());
                 this.update(cx, |dialog, cx| {
@@ -901,6 +913,7 @@ impl RepositorySettingsDialog {
                     dialog.repository = Some(location_for_state);
                     dialog.remotes = names.iter().map(|name| RemoteChoice { name: name.clone(), is_new: false }).collect();
                     dialog.remotes.push(RemoteChoice { name: String::new(), is_new: true });
+                    dialog.unusable_remotes = unusable;
                     dialog.selected_remote = Some(match &preferred {
                         Some(preferred) => {
                             dialog.remotes.iter().position(|item| &item.name == preferred && !item.is_new).unwrap_or(0)

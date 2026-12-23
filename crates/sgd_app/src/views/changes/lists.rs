@@ -26,7 +26,7 @@ use crate::controls::menu::{MenuChoice, MenuEntry, MenuItemSpec};
 use crate::kit::{self, badge, ic, icon, icon_button, path_text, tip};
 use crate::palette::Palette;
 use crate::views::command::{BindCommand as _, command};
-use crate::views::rows::{selection_bar, status_letter};
+use crate::views::rows::{current_row_marks, selection_bar, status_letter};
 
 pub(super) fn section_name(section: ChangeSection) -> &'static str {
     match section {
@@ -584,19 +584,7 @@ fn file_row(
                 })
                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                 .when(selected, |d| d.child(selection_bar(&palette)))
-                .when(selected && primary, |d| d.child(kit::probe("changes:selected-row")))
-                .when(selected && primary && list_focused && keyboard, |d| {
-                    // (placed by its corner: left to the layout, it would start after the row's left padding)
-                    d.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .child(kit::probe("changes:focus-ring"))
-                            .child(div().size_full().rounded(px(4.)).border(px(1.5)).border_color(palette.focus_ring)),
-                    )
-                })
+                .when(selected && primary, |d| d.children(current_row_marks(list_focused && keyboard, &palette)))
                 .child(path_text(row.name.clone(), row.directory.clone(), palette.text, palette.text_muted))
                 .children(conflict_tag)
                 .when_some(row.submodule_tag.clone(), |d, tag| d.child(div().ml(px(6.)).child(kit::tag(tag, &palette))))

@@ -169,8 +169,9 @@ fn switching_is_not_much_slower_than_git() {
             evidence(
                 &format!("speed switch {size} changed files in {files} writers={shown}"),
                 format!(
-                    "git {git_median:.0} ms; ours {our_median:.0} ms; ratio {ratio:.2}; mean ratio {mean_ratio:.2}; \
-                     median pair ratio {pair_ratio:.2}; {pairs} pairs, in turns"
+                    "pairs={pairs} git {git_median:.0} ms; ours {our_median:.0} ms; ratio {ratio:.2}; \
+                     mean ratio {mean_ratio:.2}; median pair ratio {pair_ratio:.2}; in turns{}",
+                    if pairs < 9 { " (functional run, not a measurement)" } else { "" }
                 ),
             );
         }

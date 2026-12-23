@@ -15,6 +15,7 @@ use sgd_workspace::workflow::{CommitEditorDialog, MarkdownBlock, MarkdownBlockKi
 
 use crate::assets::{MONO_FONT, UI_FONT};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::button::{Press, ring_visible};
 use crate::controls::text_area::AreaHeight;
 use crate::controls::{TextArea, TextAreaEvent};
 use crate::palette::Palette;
@@ -30,7 +31,8 @@ pub fn bind_keys(cx: &mut gpui::App) {
 pub struct CommitEditorView {
     dialog: Entity<CommitEditorDialog>,
     area: Entity<TextArea>,
-    write: FocusHandle,
+    /// The Write and Preview segments, each a tab stop (the preview itself keeps `preview`).
+    segments: [FocusHandle; 2],
     preview: FocusHandle,
     preview_scroll: gpui::ScrollHandle,
     was_preview: bool,
@@ -55,8 +57,8 @@ impl CommitEditorView {
         Self {
             dialog,
             area,
-            write: cx.focus_handle().tab_stop(true),
             preview: cx.focus_handle().tab_stop(true),
+            segments: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             preview_scroll: gpui::ScrollHandle::new(),
             was_preview: false,
             _subscriptions: subscriptions,
@@ -116,7 +118,6 @@ impl Render for CommitEditorView {
             // A change made elsewhere (not by the segments): focus follows the visible part only when it was inside.
             self.was_preview = is_preview;
         }
-        let write_focus = self.write.clone().tab_stop(!is_preview);
         let preview_focus = self.preview.clone().tab_stop(is_preview);
         let segment = |id: &'static str,
                        label: &'static str,
@@ -124,6 +125,7 @@ impl Render for CommitEditorView {
                        selected: bool,
                        preview: bool,
                        focus: &FocusHandle| {
+            let ring = ring_visible(focus, window, cx);
             let target = preview;
             div()
                 .id(id)
@@ -144,6 +146,13 @@ impl Render for CommitEditorView {
                 })
                 .on_click(cx.listener(move |this, _, window, cx| this.set_preview(target, window, cx)))
                 .child(label)
+                .relative()
+                .on_action(cx.listener(move |this, _: &Press, window, cx| this.set_preview(target, window, cx)))
+                .key_context("SgButton")
+                .when(ring, |d| {
+                    let line = div().size_full().rounded(px(4.)).border(px(1.5)).border_color(palette.focus_ring);
+                    d.child(div().absolute().top_0().left_0().size_full().child(line))
+                })
         };
         let preview_frame = {
             let focused = preview_focus.is_focused(window);
@@ -220,7 +229,7 @@ impl Render for CommitEditorView {
                                 "Edit the message",
                                 !is_preview,
                                 false,
-                                &write_focus,
+                                &self.segments[0],
                             ))
                             .child(segment(
                                 "segment-preview",
@@ -228,7 +237,7 @@ impl Render for CommitEditorView {
                                 "Show the Markdown rendered (read-only; your text is not changed)",
                                 is_preview,
                                 true,
-                                &preview_focus,
+                                &self.segments[1],
                             )),
                     ),
             )

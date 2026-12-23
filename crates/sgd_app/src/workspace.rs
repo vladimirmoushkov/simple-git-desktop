@@ -545,13 +545,19 @@ impl Workspace {
         self.shell.read(cx).dialogs().read(cx).is_open()
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         if self.dialog_open(cx) {
             return;
         }
         match self.tab(cx) {
             Tab::Changes => self.changes_tab.update(cx, |changes, cx| changes.move_selection(delta, cx)),
-            Tab::History => self.history_tab.update(cx, |history, cx| history.move_selection(delta, cx)),
+            Tab::History => self.history_tab.update(cx, |history, cx| {
+                if history.files_focused(window) {
+                    history.move_file_selection(delta, cx);
+                } else {
+                    history.move_selection(delta, cx);
+                }
+            }),
         }
     }
 
@@ -559,7 +565,11 @@ impl Workspace {
     /// Anywhere else the key goes on to the key-down handlers (GPUI dispatches bindings first and falls through only
     /// when the action propagates): the Changes lists extend their own selection there.
     fn extend_selection(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
-        if self.dialog_open(cx) || self.tab(cx) != Tab::History || !self.focus.contains_focused(window, cx) {
+        if self.dialog_open(cx)
+            || self.tab(cx) != Tab::History
+            || !self.focus.contains_focused(window, cx)
+            || self.history_tab.read(cx).files_focused(window)
+        {
             cx.propagate();
             return;
         }
@@ -598,7 +608,7 @@ impl Workspace {
             cx.propagate();
             return;
         }
-        self.move_selection(1, cx);
+        self.move_selection(1, window, cx);
     }
 
     fn on_prev_row(&mut self, _: &SelectPrevRow, window: &mut Window, cx: &mut Context<Self>) {
@@ -609,7 +619,7 @@ impl Workspace {
             cx.propagate();
             return;
         }
-        self.move_selection(-1, cx);
+        self.move_selection(-1, window, cx);
     }
 
     /// The diff has the keyboard and a line picked from it (line staging): Up and Down move that line, not the list.
@@ -631,6 +641,13 @@ impl Workspace {
                 return;
             }
         }
+        // History's changed files have their own menu.
+        if self.tab(cx) == Tab::History && self.history_tab.read(cx).files_focused(window) {
+            if !self.history_tab.update(cx, |history, cx| history.open_file_menu(window, cx)) {
+                cx.propagate();
+            }
+            return;
+        }
         if !self.focus.is_focused(window) {
             cx.propagate();
             return;
@@ -646,11 +663,62 @@ impl Workspace {
 
     /// Tab and Shift+Tab: the window's next and previous tab stop (a dialog's own bindings win while one is open).
     fn on_next_tab_stop(&mut self, _: &NextTabStop, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_next(cx);
+        // (a bound key: the window's key listener does not see it, and start-up focus must not take focus back)
+        self.initial_focus_pending = false;
+        self.step_tab_stop(true, window, cx);
     }
 
     fn on_previous_tab_stop(&mut self, _: &PreviousTabStop, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev(cx);
+        self.initial_focus_pending = false;
+        self.step_tab_stop(false, window, cx);
+    }
+
+    /// The lists of the sidebar have one focus, which the window paints before everything in the column, so in paint
+    /// order Tab would reach them before the tabs. In History and in the stash and Submodules panes they stand under a
+    /// control of the column (`list_anchor`), and Tab takes them there.
+    fn step_tab_stop(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let anchor = match self.tab(cx) {
+            _ if self.dialog_open(cx) || self.shell.read(cx).show_welcome(cx) => None,
+            Tab::Changes => self.changes_tab.read(cx).list_anchor(cx),
+            Tab::History => Some(self.history_tab.read(cx).list_anchor(cx)),
+        };
+        let list = self.focus.clone();
+        // One stop on, passing over the lists' place in paint order.
+        let step = |forward: bool, window: &mut Window, cx: &mut Context<Self>| {
+            for _ in 0..2 {
+                if forward {
+                    window.focus_next(cx);
+                } else {
+                    window.focus_prev(cx);
+                }
+                if anchor.is_none() || !list.is_focused(window) {
+                    break;
+                }
+            }
+            window.focused(cx)
+        };
+        let (Some(anchor), Some(current)) = (anchor.as_ref(), window.focused(cx)) else {
+            step(forward, window, cx);
+            return;
+        };
+        // What follows the anchor in paint order: the lists come between the two.
+        window.focus(anchor, cx);
+        let after = step(true, window, cx);
+        if current == list {
+            if let (false, Some(after)) = (forward, after) {
+                // Back from the lists: the stop before `after`, which is the anchor unless it is disabled.
+                window.focus(&after, cx);
+                step(false, window, cx);
+            }
+            return;
+        }
+        window.focus(&current, cx);
+        let passed = if forward { step(true, window, cx) == after } else { after.as_ref() == Some(&current) };
+        if passed {
+            window.focus(&list, cx);
+        } else if !forward {
+            step(false, window, cx);
+        }
     }
 
     /// Unhandled keys reach the command registry (C#: `KeyboardShortcuts`). Not a `cx.listener`: the handlers of the

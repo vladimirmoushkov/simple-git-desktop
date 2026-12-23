@@ -6,7 +6,7 @@
 
 .DESCRIPTION
   1. Finds the run of .github/workflows/rust-packages.yml that the tag's push started (or takes -RunId), and checks
-     that it ran on the tag's commit and succeeded.
+     that it ran on the tag's commit and succeeded (a -RunId that did not succeed is refused with -Create).
   2. Downloads its three artifacts (rust-packages-windows-x64, -linux-x64, -macos-arm64; GitHub keeps them 14 days).
   3. Checks every package against the SHA256SUMS of its own artifact, and finds the eight release packages by their
      exact names for this version (docs/PACKAGING.md, "Publishing a release"):
@@ -90,7 +90,11 @@ if (-not $RunId) {
     $runCommit = $run.headSha
 } else {
     $run = Invoke-Gh run view $RunId @repoArgs --json 'status,conclusion,headSha,workflowName' | ConvertFrom-Json
-    if ($run.conclusion -ne 'success') { Write-Warning "Run $RunId is $($run.status)/$($run.conclusion), not a success." }
+    if ($run.conclusion -ne 'success') {
+        # its artifacts are uploaded even when a test of the packages failed: they are looked at, never released
+        if ($Create) { throw "Run $RunId is $($run.status)/$($run.conclusion), not a success: no release is made from it." }
+        Write-Warning "Run $RunId is $($run.status)/$($run.conclusion), not a success."
+    }
     $runCommit = $run.headSha
 }
 if ($tagCommit -and $runCommit -ne $tagCommit) { throw "Run $RunId built $runCommit, the tag $Tag is $tagCommit" }

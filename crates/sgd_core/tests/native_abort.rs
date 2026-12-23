@@ -1,0 +1,1016 @@
+//! Abort: `git cherry-pick --abort` and `git merge --abort` against the engine, on two copies that Git itself brought into
+//! the same state. What is stopped halfway can be asked for again, and nothing is lost on the way.
+
+#[path = "common/mod.rs"]
+mod common;
+#[path = "native_local_writes/support.rs"]
+mod support;
+
+use sgd_core::Cancel;
+use sgd_core::native_write::set_failpoint;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use support::*;
+
+const STATE: [&str; 11] = [
+    "ORIG_HEAD",
+    "MERGE_HEAD",
+    "MERGE_MODE",
+    "MERGE_MSG",
+    "MERGE_RR",
+    "MERGE_AUTOSTASH",
+    "AUTO_MERGE",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "SQUASH_MSG",
+    "sgd-written",
+];
+
+/// [`snapshot`] with the state files, and with what each file is (`snapshot` reads through links and knows no modes).
+fn whole(d: &Path) -> String {
+    let mut out = snapshot(d);
+    let git = std::path::PathBuf::from(git_ok(d, &["rev-parse", "--absolute-git-dir"]).trim());
+    for name in STATE {
+        if let Ok(text) = std::fs::read(git.join(name)) {
+            out.push_str(&format!("[{name}] {}\n", String::from_utf8_lossy(&text)));
+        }
+    }
+    out.push_str(&kinds(d));
+    out
+}
+
+#[cfg(unix)]
+fn kinds(d: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = String::new();
+    let mut entries: Vec<_> = std::fs::read_dir(d).unwrap().flatten().map(|entry| entry.path()).collect();
+    entries.sort();
+    for path in entries {
+        let meta = path.symlink_metadata().unwrap();
+        let link = std::fs::read_link(&path).ok();
+        let name = path.file_name().unwrap().to_owned();
+        out.push_str(&format!("{name:?} {:?} {link:?} {}\n", meta.file_type(), meta.permissions().mode() & 0o100));
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn kinds(_: &Path) -> String {
+    String::new()
+}
+
+fn assert_whole(what: &str, pair: &Pair) {
+    let (git, native) = (whole(&pair.git), whole(&pair.native));
+    assert!(git == native, "{what}: differs from Git's\n--- git\n{git}\n--- native\n{native}");
+}
+
+/// Runs `call` until the step `step`, where the process dies or the disk fails. Whether it got there.
+fn stopped_at(step: &'static str, dies: bool, call: impl FnOnce() -> anyhow::Result<()>) -> bool {
+    let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = hit.clone();
+    set_failpoint(Some(Box::new(move |name| {
+        (name == step).then(|| {
+            seen.set(true);
+            dies
+        })
+    })));
+    let outcome = catch_unwind(AssertUnwindSafe(call));
+    set_failpoint(None);
+    assert!(!matches!(outcome, Ok(Ok(()))), "{step}: it went on");
+    hit.get()
+}
+
+#[cfg(unix)]
+fn executable(path: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(if on { 0o755 } else { 0o644 })).unwrap();
+}
+
+/// `main` and `side`, which edit `a.txt` in one place. `side` also changes a file, a mode, a link, a file into a link and
+/// a link into a file, removes one and adds one in a folder of its own.
+fn two_branches(d: &Path) {
+    write(d, "a.txt", "1\n2\n3\n");
+    write(d, "b.txt", "b\n");
+    write(d, "gone.txt", "gone on side\n");
+    write(d, "mode.sh", "echo\n");
+    write(d, "keep.txt", "k\n");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("b.txt", d.join("link")).unwrap();
+        std::os::unix::fs::symlink("b.txt", d.join("link-to-file")).unwrap();
+        write(d, "file-to-link", "text\n");
+    }
+    git_ok(d, &["add", "-A"]);
+    git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+    git_ok(d, &["switch", "-q", "-c", "side"]);
+    write(d, "a.txt", "1\nside\n3\n");
+    write(d, "b.txt", "b of side\n");
+    write(d, "new/n.txt", "n\n");
+    std::fs::remove_file(d.join("gone.txt")).unwrap();
+    #[cfg(unix)]
+    {
+        executable(&d.join("mode.sh"), true);
+        for name in ["link", "link-to-file", "file-to-link"] {
+            std::fs::remove_file(d.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink("a.txt", d.join("link")).unwrap();
+        std::os::unix::fs::symlink("a.txt", d.join("file-to-link")).unwrap();
+        write(d, "link-to-file", "now a file\n");
+    }
+    git_ok(d, &["add", "-A"]);
+    git_dated_ok(d, T0 + 10, &["commit", "-q", "-m", "side"]);
+    git_ok(d, &["switch", "-q", "main"]);
+    write(d, "a.txt", "1\nmain\n3\n");
+    git_dated_ok(d, T0 + 20, &["commit", "-q", "-am", "main"]);
+}
+
+/// Both copies stopped in a cherry-pick of `side`, begun by Git.
+fn stopped_pick(sb: &Sandbox, more: impl Fn(&Path)) -> Pair {
+    let pair = Pair::empty(sb);
+    pair.both(|d| {
+        two_branches(d);
+        more(d);
+        assert_eq!(git_dated_try(d, T0 + 30, &["cherry-pick", "side"]).code, 1);
+    });
+    assert_whole("the start", &pair);
+    pair
+}
+
+fn abort_pick(d: &Path) -> anyhow::Result<()> {
+    native_dated(T0 + 40).abort_cherry_pick(&location(d), None, &Cancel::new())
+}
+
+/// The steps of the move, in order; `n` below is every file it writes.
+const STEPS: [&str; 5] =
+    ["worktree:removals", "worktree:writes", "worktree:create:b.txt", "worktree:create:gone.txt", "worktree:index"];
+
+#[test]
+fn an_abort_of_a_pick_that_stopped_between_files_and_index_can_be_run_again() {
+    let mut wrong = Vec::new();
+    for step in STEPS {
+        for dies in [true, false] {
+            // (a file that cannot be made the first way is made another way)
+            if step.starts_with("worktree:create") && !dies {
+                continue;
+            }
+            let sb = Sandbox::new("abort_pick_again");
+            let pair = stopped_pick(&sb, |_| {});
+            if !stopped_at(step, dies, || abort_pick(&pair.native)) {
+                assert!(!step.starts_with("worktree:create") || cfg!(windows), "{step} was not reached");
+            }
+            assert!(git_dir(&pair.native).join("CHERRY_PICK_HEAD").exists(), "{step}: still in progress");
+            assert_eq!(git_dated_try(&pair.git, T0 + 40, &["cherry-pick", "--abort"]).code, 0);
+            if let Err(error) = abort_pick(&pair.native) {
+                wrong.push(format!("{step}, dies {dies}: {error:#}"));
+                continue;
+            }
+            assert_whole(step, &pair);
+        }
+    }
+    assert!(wrong.is_empty(), "{} refused again:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Skip goes back the same way, and so does the abort of several commits, which leaves the branch where it began.
+#[test]
+fn a_skip_and_an_abort_of_several_picks_can_be_run_again() {
+    for skip in [true, false] {
+        let sb = Sandbox::new("abort_pick_several");
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            two_branches(d);
+            git_ok(d, &["switch", "-q", "-c", "clean", "side~1"]);
+            write(d, "clean.txt", "picked first\n");
+            git_ok(d, &["add", "-A"]);
+            git_dated_ok(d, T0 + 25, &["commit", "-q", "-m", "clean"]);
+            git_ok(d, &["switch", "-q", "main"]);
+            assert_eq!(git_dated_try(d, T0 + 30, &["cherry-pick", "clean", "side"]).code, 1);
+        });
+        let back = |d: &Path| {
+            if skip {
+                native_dated(T0 + 40).skip_cherry_pick(&location(d), None, &Cancel::new()).map(|_| ())
+            } else {
+                abort_pick(d)
+            }
+        };
+        assert!(stopped_at("worktree:index", true, || back(&pair.native)));
+        let step = if skip { "--skip" } else { "--abort" };
+        assert_eq!(git_dated_try(&pair.git, T0 + 40, &["cherry-pick", step]).code, 0);
+        back(&pair.native).expect(step);
+        assert_whole(step, &pair);
+        assert_eq!(pair.native.join("clean.txt").exists(), skip);
+    }
+}
+
+/// What was changed between the two tries is somebody's work: the second one refuses, in Git's words, and keeps it.
+#[test]
+fn an_abort_run_again_keeps_what_was_changed_in_between() {
+    type Change = fn(&Path);
+    #[cfg_attr(not(unix), allow(unused_mut))] // (more are added on Unix)
+    let mut changes: Vec<(&str, Change)> = vec![
+        ("b.txt", |d| write(d, "b.txt", "my own\n")),
+        // (its content is the target's, only longer)
+        ("gone.txt", |d| write(d, "gone.txt", "gone on side\nmore\n")),
+    ];
+    #[cfg(unix)]
+    changes.extend([
+        ("mode.sh", (|d| write(d, "mode.sh", "mine\n")) as Change),
+        ("link", |d| {
+            std::fs::remove_file(d.join("link")).unwrap();
+            std::os::unix::fs::symlink("keep.txt", d.join("link")).unwrap();
+        }),
+        // a file with the text of the link, and a link to a file with the text of the file, are not what the target has
+        ("link", |d| {
+            std::fs::remove_file(d.join("link")).unwrap();
+            write(d, "link", "b.txt");
+        }),
+        ("file-to-link", |d| {
+            std::fs::remove_file(d.join("file-to-link")).unwrap();
+            write(d, "elsewhere", "text\n");
+            std::os::unix::fs::symlink("elsewhere", d.join("file-to-link")).unwrap();
+        }),
+        ("b.txt", |d| executable(&d.join("b.txt"), true)),
+    ]);
+    for (at, (path, change)) in changes.into_iter().enumerate() {
+        let sb = Sandbox::new("abort_pick_edited");
+        let pair = stopped_pick(&sb, |_| {});
+        assert!(stopped_at("worktree:index", true, || abort_pick(&pair.native)));
+        change(&pair.native);
+        let before = whole(&pair.native);
+        let error = abort_pick(&pair.native).expect_err(path).to_string();
+        assert!(error.contains(path), "{at} {path}: {error}");
+        assert_eq!(whole(&pair.native), before, "{at} {path}: something changed");
+    }
+}
+
+/// A refusal says what to do after Git's words, and doing it lets the abort through.
+#[test]
+fn a_refused_abort_says_what_to_do_and_that_works() {
+    type Step = fn(&Path);
+    let cases: [(&str, Step, &str, Step); 3] = [
+        (
+            "changed after it was staged",
+            |d| write(d, "b.txt", "my own\n"),
+            "b.txt was changed after it was merged or staged, and going back would lose that change. Copy what you want \
+             to keep to another place, stage b.txt, and try again.",
+            |d| drop(git_ok(d, &["add", "b.txt"])),
+        ),
+        (
+            "untracked in the way",
+            |d| write(d, "gone.txt", "mine\n"),
+            "gone.txt is not tracked, and it is where a file comes back. Move or rename it, and try again.",
+            |d| std::fs::rename(d.join("gone.txt"), d.join("mine.txt")).unwrap(),
+        ),
+        (
+            "a folder in the way",
+            |d| write(d, "gone.txt/notes", "mine\n"),
+            "gone.txt is a folder where a file comes back, and it holds files that are not tracked. Move or rename it, \
+             and try again.",
+            |d| std::fs::rename(d.join("gone.txt"), d.join("mine")).unwrap(),
+        ),
+    ];
+    for (what, before, advice, follow) in cases {
+        let sb = Sandbox::new("abort_pick_advice");
+        let pair = stopped_pick(&sb, |_| {});
+        pair.both(before);
+        let start = whole(&pair.native);
+        let by_git = git_dated_try(&pair.git, T0 + 40, &["cherry-pick", "--abort"]);
+        assert_eq!(by_git.code, 128, "{what}");
+        let error = abort_pick(&pair.native).expect_err(what).to_string();
+        assert_eq!(error, format!("{}\n{advice}", by_git.stderr.trim_end()), "{what}");
+        assert_eq!(whole(&pair.native), start, "{what}");
+        pair.both(follow);
+        assert_eq!(git_dated_try(&pair.git, T0 + 50, &["cherry-pick", "--abort"]).code, 0, "{what}");
+        native_dated(T0 + 50).abort_cherry_pick(&location(&pair.native), None, &Cancel::new()).expect(what);
+        assert_whole(what, &pair);
+    }
+}
+
+/// A submodule is never touched by Git's `reset --merge`: one whose checkout has moved, and one that the pick added and the
+/// person checked out.
+#[test]
+fn an_abort_leaves_submodules_as_git_does() {
+    std::fs::write(&environment().global, "[protocol \"file\"]\n\tallow = always\n").unwrap();
+    let mut wrong = Vec::new();
+    const CASES: [&str; 8] = [
+        "moved",
+        "moved and staged",
+        "moved, staged and moved again",
+        "conflict",
+        "conflict, moved to theirs",
+        "conflict, resolved to theirs",
+        "added, not checked out",
+        "added, checked out",
+    ];
+    for (verb, case) in ["cherry-pick", "merge"].into_iter().flat_map(|verb| CASES.map(|case| (verb, case))) {
+        let sb = Sandbox::new("abort_pick_submodule");
+        let far = sb.path("far");
+        std::fs::create_dir_all(&far).unwrap();
+        git_ok(&far, &["init", "-q", "--initial-branch=main"]);
+        for (n, text) in ["one", "two"].into_iter().enumerate() {
+            write(&far, "l.txt", text);
+            git_ok(&far, &["add", "-A"]);
+            git_dated_ok(&far, T0 + n as i64, &["commit", "-q", "-m", text]);
+        }
+        git_ok(&far, &["checkout", "-q", "-b", "fork", "main~1"]);
+        write(&far, "l.txt", "three");
+        git_dated_ok(&far, T0 + 5, &["commit", "-q", "-am", "three"]);
+        git_ok(&far, &["checkout", "-q", "main"]);
+        let far_text = far.to_str().unwrap().to_string();
+        let pair = Pair::empty(&sb);
+        pair.both(|d| {
+            let add = || {
+                git_ok(d, &["submodule", "--quiet", "add", &far_text, "sub"]);
+                git_dated_ok(d, T0 + 25, &["commit", "-q", "-m", "submodule"]);
+            };
+            two_branches(d);
+            if case.starts_with("added") {
+                git_ok(d, &["switch", "-q", "side"]);
+                add();
+                git_dated_ok(d, T0 + 26, &["reset", "-q", "--soft", "side~2"]);
+                git_dated_ok(d, T0 + 26, &["commit", "-q", "-m", "side with a submodule"]);
+                // (its folder stays when Git leaves the branch)
+                git_ok(d, &["submodule", "--quiet", "deinit", "-f", "--all"]);
+                git_ok(d, &["switch", "-q", "main"]);
+            } else if case.starts_with("conflict") {
+                git_ok(d, &["submodule", "--quiet", "add", &far_text, "sub"]);
+                git_ok(&d.join("sub"), &["checkout", "-q", "main~1"]);
+                git_ok(d, &["add", "-A"]);
+                git_dated_ok(d, T0 + 25, &["commit", "-q", "-m", "submodule"]);
+                for (branch, at) in [("theirs", "origin/fork"), ("main", "origin/main")] {
+                    if branch == "theirs" {
+                        git_ok(d, &["switch", "-q", "-c", "theirs"]);
+                    } else {
+                        git_ok(d, &["switch", "-q", "main"]);
+                    }
+                    git_ok(&d.join("sub"), &["checkout", "-q", at]);
+                    write(d, "a.txt", branch);
+                    git_ok(d, &["add", "-A"]);
+                    git_dated_ok(d, T0 + 26, &["commit", "-q", "-m", branch]);
+                }
+                assert_eq!(git_dated_try(d, T0 + 30, &[verb, "theirs"]).code, 1);
+                assert!(git_ok(d, &["ls-files", "-u"]).contains("sub"));
+                if case != "conflict" {
+                    git_ok(&d.join("sub"), &["checkout", "-q", "origin/fork"]);
+                }
+                if case.contains("resolved") {
+                    git_ok(d, &["add", "sub"]);
+                }
+                return;
+            } else {
+                add();
+            }
+            assert_eq!(git_dated_try(d, T0 + 30, &[verb, "side"]).code, 1);
+            match case {
+                "added, checked out" => drop(git_ok(d, &["submodule", "--quiet", "update", "--init"])),
+                "added, not checked out" => {}
+                _ => {
+                    git_ok(&d.join("sub"), &["checkout", "-q", "HEAD~1"]);
+                    if case != "moved" {
+                        git_ok(d, &["add", "sub"]);
+                    }
+                    if case.ends_with("again") {
+                        git_ok(&d.join("sub"), &["checkout", "-q", "origin/fork"]);
+                    }
+                }
+            }
+        });
+        let start = whole(&pair.native);
+        let by_git = git_dated_try(&pair.git, T0 + 40, &[verb, "--abort"]);
+        assert_eq!(by_git.code, 0, "{verb}, {case}: {}", by_git.text());
+        let ours = match verb {
+            "merge" => abort_merge(&pair.native, &count(&pair.native)).map(|_| ()),
+            _ => abort_pick(&pair.native),
+        };
+        match ours {
+            Err(error) => {
+                wrong.push(format!("{verb}, {case}: {error:#}\n   changed: {}", whole(&pair.native) != start))
+            }
+            Ok(()) if whole(&pair.git) != whole(&pair.native) => {
+                wrong.push(format!("{verb}, {case}: git\n{}\nnative\n{}", whole(&pair.git), whole(&pair.native)));
+            }
+            Ok(()) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+// ------------------------------------------------------------------------------------------------------ git merge --abort
+
+/// Both copies in a merge of `side` that stopped at the conflict in `a.txt`, begun by Git. `before` runs on main, `options`
+/// go to the merge.
+fn stopped_merge(sb: &Sandbox, options: &[&str], before: impl Fn(&Path)) -> Pair {
+    let pair = Pair::empty(sb);
+    pair.both(|d| {
+        two_branches(d);
+        before(d);
+        let mut args = vec!["merge", "-q"];
+        args.extend(options);
+        args.push("side");
+        assert_eq!(git_dated_try(d, T0 + 30, &args).code, 1);
+    });
+    assert_whole("the start", &pair);
+    pair
+}
+
+fn count(d: &Path) -> Vec<String> {
+    native().count_lost_with_merge(&location(d)).expect("the count")
+}
+
+fn abort_merge(d: &Path, confirmed: &[String]) -> anyhow::Result<Vec<String>> {
+    native_dated(T0 + 40).abort_merge(&location(d), confirmed, None, &Cancel::new())
+}
+
+fn abort_by_git(d: &Path) -> Out {
+    git_dated_try(d, T0 + 40, &["merge", "--abort"])
+}
+
+/// Both abort, both succeed, and everything is the same. What the engine told the person.
+fn both_abort(what: &str, pair: &Pair) -> Vec<String> {
+    let start = whole(&pair.native);
+    let lost = count(&pair.native);
+    assert_eq!(whole(&pair.native), start, "{what}: the count changed something");
+    let by_git = abort_by_git(&pair.git);
+    assert_eq!(by_git.code, 0, "{what}: {}", by_git.text());
+    let said = abort_merge(&pair.native, &lost).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+    assert_whole(what, pair);
+    assert!(lock_files(&pair.native).is_empty(), "{what}");
+    said
+}
+
+type Edit = fn(&Path);
+
+#[test]
+fn an_aborted_merge_is_gits() {
+    let nothing: Edit = |_| {};
+    let cases: Vec<(&str, &[&str], Edit, Edit)> = vec![
+        ("untouched", &[], nothing, nothing),
+        ("resolved", &[], nothing, |d| {
+            write(d, "a.txt", "mine\n");
+            git_ok(d, &["add", "a.txt"]);
+        }),
+        ("half resolved", &[], nothing, |d| write(d, "a.txt", "half\n")),
+        ("resolved by deleting", &[], nothing, |d| drop(git_ok(d, &["rm", "-q", "a.txt"]))),
+        ("changed before", &[], |d| write(d, "keep.txt", "before\n"), nothing),
+        ("changed after", &[], nothing, |d| write(d, "keep.txt", "after\n")),
+        ("staged after", &[], nothing, |d| {
+            write(d, "keep.txt", "after\n");
+            write(d, "mine.txt", "new\n");
+            git_ok(d, &["add", "-A"]);
+        }),
+        ("another file in a new folder", &[], nothing, |d| write(d, "new/keep", "k\n")),
+        ("a merged file deleted", &[], nothing, |d| std::fs::remove_file(d.join("b.txt")).unwrap()),
+        ("a pick's file is there too", &[], nothing, |d| {
+            let id = git_ok(d, &["rev-parse", "side"]);
+            write(&git_dir(d), "CHERRY_PICK_HEAD", &id);
+        }),
+        ("diff3", &[], |d| drop(git_ok(d, &["config", "merge.conflictStyle", "diff3"])), nothing),
+        ("rerere", &[], |d| drop(git_ok(d, &["config", "rerere.enabled", "true"])), nothing),
+        ("merge.autostash", &[], |d| drop(git_ok(d, &["config", "merge.autostash", "true"])), nothing),
+        ("detached", &[], |d| drop(git_ok(d, &["switch", "-q", "--detach"])), nothing),
+        ("no-ff", &["--no-ff"], nothing, nothing),
+    ];
+    for (what, options, before, after) in cases {
+        let sb = Sandbox::new("abort_merge");
+        let pair = stopped_merge(&sb, options, before);
+        pair.both(after);
+        let said = both_abort(what, &pair);
+        assert!(said.is_empty(), "{what}: {said:?}");
+        assert!(!git_dir(&pair.native).join("MERGE_HEAD").exists());
+    }
+}
+
+#[test]
+fn an_aborted_merge_without_a_conflict_is_gits() {
+    let sb = Sandbox::new("abort_merge_clean");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        two_branches(d);
+        git_dated_ok(d, T0 + 25, &["reset", "-q", "--hard", "main~1"]);
+        git_dated_ok(d, T0 + 30, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    });
+    assert_eq!(count(&pair.native), Vec::<String>::new());
+    both_abort("not committed", &pair);
+}
+
+/// Two renames of one file, and a file on one side where the other has a folder: `x~HEAD` and both new names go.
+#[test]
+fn an_aborted_merge_takes_the_extra_names_away() {
+    let sb = Sandbox::new("abort_merge_names");
+    let pair = Pair::empty(&sb);
+    pair.both(|d| {
+        write(d, "x", "1\n2\n3\n4\n5\n6\n");
+        write(d, "r", "a\nb\nc\nd\ne\nf\n");
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0, &["commit", "-q", "-m", "base"]);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        git_ok(d, &["rm", "-q", "x"]);
+        write(d, "x/f", "f\n");
+        git_ok(d, &["mv", "r", "r-side"]);
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 10, &["commit", "-q", "-m", "side"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        write(d, "x", "1\n2\n3\n4\n5\n6\n7\n");
+        git_ok(d, &["mv", "r", "r-main"]);
+        git_ok(d, &["add", "-A"]);
+        git_dated_ok(d, T0 + 20, &["commit", "-q", "-m", "main"]);
+        assert_eq!(git_dated_try(d, T0 + 30, &["merge", "-q", "side"]).code, 1);
+        assert!(d.join("x~HEAD").exists());
+    });
+    assert_eq!(count(&pair.native), Vec::<String>::new());
+    both_abort("names", &pair);
+}
+
+#[test]
+fn an_aborted_merge_in_a_linked_worktree_is_gits() {
+    let sb = Sandbox::new("abort_merge_linked");
+    let pair = Pair::empty(&sb);
+    // (of one name, which Git gives to the folder below .git/worktrees too)
+    let linked = Pair { git: sb.path("1").join("linked"), native: sb.path("2").join("linked") };
+    for (main, at) in [(&pair.git, &linked.git), (&pair.native, &linked.native)] {
+        two_branches(main);
+        git_ok(main, &["worktree", "add", "-q", "-b", "wt", at.to_str().unwrap(), "main"]);
+        assert_eq!(git_dated_try(at, T0 + 30, &["merge", "-q", "side"]).code, 1);
+    }
+    both_abort("linked", &linked);
+    assert_whole("the main worktree", &pair);
+}
+
+#[test]
+fn an_aborted_pull_keeps_what_was_fetched() {
+    let sb = Sandbox::new("abort_merge_pull");
+    let far = sb.path("far");
+    std::fs::create_dir_all(&far).unwrap();
+    git_ok(&far, &["init", "-q", "--initial-branch=main"]);
+    two_branches(&far);
+    let pair = stopped_merge(&sb, &[], |_| {});
+    pair.both(|d| {
+        git_ok(d, &["merge", "--abort"]);
+        assert_eq!(git_dated_try(d, T0 + 35, &["pull", "-q", "--no-rebase", far.to_str().unwrap(), "side"]).code, 1);
+    });
+    let fetched = read(&git_dir(&pair.native), "FETCH_HEAD");
+    both_abort("pulled", &pair);
+    assert_eq!(read(&git_dir(&pair.native), "FETCH_HEAD"), fetched);
+}
+
+/// Line ends are converted: an untouched conflict is no loss, and the files come back with the checkout's line ends.
+#[test]
+fn an_aborted_merge_with_converted_line_ends_is_gits() {
+    let sb = Sandbox::new("abort_merge_crlf");
+    let pair = stopped_merge(&sb, &[], |d| {
+        git_ok(d, &["config", "core.autocrlf", "true"]);
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+        git_ok(d, &["checkout", "-q", "--", "a.txt"]);
+    });
+    assert!(read(&pair.native, "a.txt").contains("\r\n"));
+    assert_eq!(count(&pair.native), Vec::<String>::new());
+    both_abort("crlf", &pair);
+}
+
+#[test]
+fn without_a_merge_in_progress_the_abort_says_gits_words() {
+    for squash in [false, true] {
+        let sb = Sandbox::new("abort_merge_none");
+        let pair = stopped_merge(&sb, &[], |_| {});
+        pair.both(|d| {
+            git_ok(d, &["merge", "--abort"]);
+            if squash {
+                git_dated_try(d, T0 + 30, &["merge", "-q", "--squash", "side"]);
+            }
+        });
+        let by_git = abort_by_git(&pair.git);
+        assert_eq!(by_git.code, 128);
+        assert_eq!(abort_merge(&pair.native, &[]).unwrap_err().to_string(), by_git.stderr.trim_end());
+        let error = native().count_lost_with_merge(&location(&pair.native)).unwrap_err();
+        assert_eq!(error.to_string(), by_git.stderr.trim_end());
+        assert_whole("none", &pair);
+    }
+}
+
+/// Git refuses, and so does the engine, in the same words with a sentence of advice after them.
+#[test]
+fn a_refused_abort_of_a_merge_changes_nothing() {
+    let cases: [(&str, Edit); 5] = [
+        ("merged, then edited", |d| write(d, "b.txt", "mine\n")),
+        ("staged, then edited", |d| {
+            write(d, "keep.txt", "one\n");
+            git_ok(d, &["add", "keep.txt"]);
+            write(d, "keep.txt", "two\n");
+        }),
+        ("intent to add", |d| {
+            write(d, "mine.txt", "mine\n");
+            git_ok(d, &["add", "-N", "mine.txt"]);
+        }),
+        ("untracked in the way", |d| write(d, "gone.txt", "mine\n")),
+        ("a folder in the way", |d| {
+            std::fs::remove_file(d.join("a.txt")).unwrap();
+            write(d, "a.txt/note", "mine\n");
+        }),
+    ];
+    for (what, after) in cases {
+        let sb = Sandbox::new("abort_merge_refused");
+        // with an autostash: it must not be lost sight of, as it is with Git
+        let pair = stopped_merge(&sb, &["--autostash"], |d| write(d, "keep.txt", "before\n"));
+        pair.both(after);
+        let start = whole(&pair.native);
+        assert!(start.contains("[MERGE_AUTOSTASH]"));
+        let lost = count(&pair.native);
+        let by_git = abort_by_git(&pair.git);
+        assert_eq!(by_git.code, 128, "{what}: {}", by_git.text());
+        let error = abort_merge(&pair.native, &lost).expect_err(what).to_string();
+        assert!(error.starts_with(&format!("{}\n", by_git.stderr.trim_end())), "{what}: {error}\n{}", by_git.text());
+        assert!(error.ends_with("and try again."), "{what}: {error}");
+        assert_eq!(whole(&pair.native), start, "{what}");
+    }
+}
+
+/// Stated differences: Git overwrites an ignored file, and here everything that cannot be done is refused by name first.
+#[test]
+fn what_is_not_done_is_refused_by_name_with_nothing_changed() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases: Vec<(&str, &str, Edit)> = vec![
+        ("an ignored file in the way", "gone.txt", |d| {
+            write(d, "gone.txt", "mine\n");
+            write(&git_dir(d), "info/exclude", "gone.txt\n");
+        }),
+        ("sparse", "core.sparseCheckout", |d| drop(git_ok(d, &["config", "core.sparseCheckout", "true"]))),
+        ("an autostash that is none", "MERGE_AUTOSTASH", |d| write(&git_dir(d), "MERGE_AUTOSTASH", "nothing\n")),
+        ("an autostash that is no stash", "MERGE_AUTOSTASH", |d| {
+            let id = git_ok(d, &["rev-parse", "side"]);
+            write(&git_dir(d), "MERGE_AUTOSTASH", &id);
+        }),
+        ("a held index.lock", "index.lock", |d| write(&git_dir(d), "index.lock", "")),
+        ("a held HEAD.lock", "HEAD.lock", |d| write(&git_dir(d), "HEAD.lock", "")),
+    ];
+    #[cfg(unix)]
+    cases.extend([
+        (
+            "a reference-transaction hook",
+            "reference-transaction",
+            (|d| {
+                let hook = git_dir(d).join("hooks").join("reference-transaction");
+                common::write_hook(hook, "#!/bin/sh\nexit 0\n").unwrap();
+            }) as Edit,
+        ),
+        ("a name that is no text", "UTF-8", |d| {
+            use std::os::unix::ffi::OsStrExt;
+            std::fs::write(d.join(std::ffi::OsStr::from_bytes(b"\xe9.txt")), "mine\n").unwrap();
+            git_ok(d, &["add", "-A"]);
+        }),
+    ]);
+    for (what, named, after) in cases {
+        let sb = Sandbox::new("abort_merge_by_name");
+        let pair = stopped_merge(&sb, &[], |_| {});
+        let lost = count(&pair.native);
+        after(&pair.native);
+        let files = (worktree_files(&pair.native), index_bytes(&pair.native), git_files(&pair.native));
+        let error = format!("{:#}", abort_merge(&pair.native, &lost).expect_err(what));
+        assert!(error.contains(named), "{what}: {error}");
+        let now = (worktree_files(&pair.native), index_bytes(&pair.native), git_files(&pair.native));
+        assert_eq!(now, files, "{what}");
+        assert!(git_dir(&pair.native).join("MERGE_HEAD").exists(), "{what}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------- the count
+
+const MERGED: [&str; 2] = ["b.txt", "new/n.txt"];
+
+#[test]
+fn the_count_names_what_is_nowhere_else() {
+    let resolve: Edit = |d| {
+        write(d, "a.txt", "mine\n");
+        git_ok(d, &["add", "a.txt"]);
+    };
+    let cases: Vec<(&str, Edit, Edit, Vec<&str>)> = vec![
+        ("untouched", |_| {}, |_| {}, vec![]),
+        ("resolved", |_| {}, resolve, vec!["a.txt"]),
+        ("half resolved", |_| {}, |d| write(d, "a.txt", "half\n"), vec!["a.txt"]),
+        ("HEAD's side", |_| {}, |d| drop(git_ok(d, &["checkout", "-q", "HEAD", "--", "a.txt"])), vec![]),
+        ("HEAD's side, not staged", |_| {}, |d| drop(git_ok(d, &["checkout", "-q", "--ours", "--", "a.txt"])), vec![]),
+        ("the other side", |_| {}, |d| drop(git_ok(d, &["checkout", "-q", "--theirs", "--", "a.txt"])), vec!["a.txt"]),
+        ("deleted", |_| {}, |d| std::fs::remove_file(d.join("a.txt")).unwrap(), vec![]),
+        ("a staged deletion", |_| {}, |d| drop(git_ok(d, &["rm", "-q", "keep.txt"])), vec![]),
+        ("not staged", |_| {}, |d| write(d, "keep.txt", "mine\n"), vec![]),
+        (
+            "git add -A takes what was there before",
+            |d| {
+                write(d, "keep.txt", "before\n");
+                write(d, "notes.txt", "never added\n");
+            },
+            |d| {
+                write(d, "a.txt", "mine\n");
+                git_ok(d, &["add", "-A"]);
+            },
+            vec!["a.txt", "keep.txt", "notes.txt"],
+        ),
+    ];
+    for (what, before, after, expected) in cases {
+        let sb = Sandbox::new("abort_count");
+        let pair = stopped_merge(&sb, &[], before);
+        after(&pair.native);
+        let start = whole(&pair.native);
+        assert_eq!(count(&pair.native), expected, "{what}");
+        assert_eq!(whole(&pair.native), start, "{what}: the count changed something");
+    }
+}
+
+/// A submodule in conflict is no loss, but a file that somebody put where its folder was is one.
+#[test]
+fn a_file_in_place_of_a_submodule_in_conflict_counts() {
+    let sb = Sandbox::new("abort_count_submodule");
+    let pair = Pair::empty(&sb);
+    let d = &pair.native;
+    two_branches(d);
+    let commits = ["main", "side", "main~1"].map(|name| git_ok(d, &["rev-parse", name]).trim().to_string());
+    let link = |commit: &str, branch: &str| {
+        git_ok(d, &["switch", "-q", branch]);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},sub")]);
+        git_dated_ok(d, T0 + 25, &["commit", "-q", "-m", "a submodule"]);
+    };
+    link(&commits[0], "main");
+    link(&commits[1], "side");
+    git_ok(d, &["switch", "-q", "main"]);
+    assert_eq!(git_dated_try(d, T0 + 30, &["merge", "-q", "side"]).code, 1);
+    assert!(git_ok(d, &["ls-files", "-u"]).contains("\tsub"));
+    assert_eq!(count(d), Vec::<String>::new());
+    std::fs::remove_dir(d.join("sub")).unwrap();
+    write(d, "sub", "mine\n");
+    assert_eq!(count(d), ["sub"]);
+}
+
+/// When it cannot be told what the merge left, everything that is not HEAD's counts.
+#[test]
+fn the_count_takes_everything_when_auto_merge_is_not_this_merges() {
+    let cases: [(&str, Edit); 5] = [
+        ("gone", |d| std::fs::remove_file(git_dir(d).join("AUTO_MERGE")).unwrap()),
+        ("no id", |d| write(&git_dir(d), "AUTO_MERGE", "nothing\n")),
+        ("no such tree", |d| write(&git_dir(d), "AUTO_MERGE", &format!("{}\n", "12".repeat(20)))),
+        ("without the file in conflict", |d| {
+            let tree = git_ok(d, &["rev-parse", "side:new"]);
+            write(&git_dir(d), "AUTO_MERGE", &tree);
+        }),
+        ("from another time", |d| {
+            let file = std::fs::File::options().write(true).open(git_dir(d).join("AUTO_MERGE")).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        }),
+    ];
+    for (what, after) in cases {
+        let sb = Sandbox::new("abort_count_all");
+        let pair = stopped_merge(&sb, &[], |_| {});
+        assert_eq!(count(&pair.native), Vec::<String>::new());
+        after(&pair.native);
+        let found = count(&pair.native);
+        assert!(found.contains(&"a.txt".to_string()), "{what}: {found:?}");
+        for path in MERGED {
+            assert!(found.contains(&path.to_string()), "{what}: {found:?}");
+        }
+        assert!(!found.iter().any(|path| path == "keep.txt" || path == "gone.txt"), "{what}: {found:?}");
+    }
+}
+
+#[test]
+fn more_than_was_confirmed_stops_the_abort() {
+    let sb = Sandbox::new("abort_count_more");
+    let pair = stopped_merge(&sb, &[], |_| {});
+    let native = &pair.native;
+    write(native, "a.txt", "mine\n");
+    let confirmed = count(native);
+    write(native, "keep.txt", "staged since\n");
+    git_ok(native, &["add", "keep.txt"]);
+    let start = whole(native);
+    let error = abort_merge(native, &confirmed).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "error: more would be lost than you confirmed: keep.txt. Nothing was changed; look at the files and abort the \
+         merge again."
+    );
+    // as many paths, but others
+    assert!(abort_merge(native, &["a.txt".into(), "other".into()]).is_err());
+    assert_eq!(whole(native), start);
+    abort_merge(native, &count(native)).expect("confirmed");
+    assert_eq!(read(native, "a.txt"), "1\nmain\n3\n");
+}
+
+// ------------------------------------------------------------------------------------------- --autostash, and stops
+
+#[test]
+fn an_abort_puts_the_autostash_back_as_git_does() {
+    let back = "Your changes from before the merge are back.";
+    let cases: [(&str, Edit, Edit, &str); 3] = [
+        ("not staged", |d| write(d, "keep.txt", "before\n"), |_| {}, back),
+        (
+            "staged, with a new file",
+            |d| {
+                write(d, "keep.txt", "before\n");
+                write(d, "mine.txt", "mine\n");
+                git_ok(d, &["add", "-A"]);
+            },
+            |_| {},
+            "Your changes from before the merge are back. Stage again what you had staged.",
+        ),
+        (
+            "something is in the way",
+            |d| write(d, "keep.txt", "before\n"),
+            |d| write(d, "keep.txt", "changed since\n"),
+            "Your changes from before the merge could not be put back. They are safe in the stash list as \"autostash\".",
+        ),
+    ];
+    for (what, before, after, sentence) in cases {
+        let sb = Sandbox::new("abort_autostash");
+        let pair = stopped_merge(&sb, &["--autostash"], before);
+        assert!(git_dir(&pair.native).join("MERGE_AUTOSTASH").exists());
+        pair.both(after);
+        let said = both_abort(what, &pair);
+        assert_eq!(said.len(), 1, "{what}: {said:?}");
+        assert!(said[0].starts_with(sentence), "{what}: {said:?}");
+        let stashes = |d: &Path| git_ok(d, &["stash", "list"]);
+        assert_eq!(stashes(&pair.git), stashes(&pair.native), "{what}");
+    }
+}
+
+/// [`whole`] where a step that was done twice left the same reflog line twice.
+fn once(text: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.dedup();
+    lines.join("\n")
+}
+
+/// Stopped after each step, by a crash or an error: until the merge is over another abort finishes it as Git's would have,
+/// and the changes from before the merge are in the files, in the stash list or still in MERGE_AUTOSTASH.
+#[test]
+fn an_abort_of_a_merge_that_stopped_anywhere_can_be_finished() {
+    let mut steps = STEPS.to_vec();
+    steps.extend(["abort-merge:orig-head", "abort-merge:reflog", "abort-merge:state", "abort-merge:merge-head"]);
+    let last = ["abort-merge:autostash", "abort-merge:autostash-file"];
+    for step in steps.iter().chain(&last).copied() {
+        for dies in [true, false] {
+            let what = format!("{step}, dies {dies}");
+            if step.starts_with("worktree:create") && !dies {
+                continue;
+            }
+            let sb = Sandbox::new("abort_merge_again");
+            let pair = stopped_merge(&sb, &["--autostash"], |d| write(d, "keep.txt", "before\n"));
+            pair.both(|d| write(d, "a.txt", "half\n"));
+            let native = &pair.native;
+            let confirmed = count(native);
+            assert_eq!(confirmed, ["a.txt"]);
+            assert_eq!(abort_by_git(&pair.git).code, 0);
+            if last.contains(&step) {
+                // the merge is over: nothing is left to abort, and only the stash is on its way
+                let mut said = Vec::new();
+                let run = || {
+                    said = abort_merge(native, &confirmed)?;
+                    if dies { Ok(()) } else { anyhow::bail!("not an error for the caller") }
+                };
+                assert!(stopped_at(step, dies, run), "{what}: not reached");
+                assert!(!git_dir(native).join("MERGE_HEAD").exists(), "{what}");
+                let kept = git_dir(native).join("MERGE_AUTOSTASH").exists();
+                let listed = !git_ok(native, &["stash", "list"]).is_empty();
+                let back = read(native, "keep.txt") == "before\n";
+                let expected = match (step, dies) {
+                    ("abort-merge:autostash", true) => (true, false, false),
+                    ("abort-merge:autostash", false) => (false, true, false),
+                    _ => (true, false, true),
+                };
+                assert_eq!((kept, listed, back), expected, "{what}: {said:?}");
+                if kept {
+                    // the next switch puts it in the list
+                    git_ok(native, &["checkout", "-q", "--", "keep.txt"]);
+                    let git = native_dated(T0 + 60);
+                    sgd_core::native_write::switch_branch(&git, &location(native), "side", &Cancel::new()).unwrap();
+                    assert!(git_ok(native, &["stash", "list"]).contains("autostash"), "{what}");
+                }
+                continue;
+            }
+            let reached = stopped_at(step, dies, || abort_merge(native, &confirmed).map(|_| ()));
+            assert!(reached, "{what}: not reached");
+            assert!(git_dir(native).join("MERGE_HEAD").exists(), "{what}");
+            assert!(git_dir(native).join("MERGE_AUTOSTASH").exists(), "{what}");
+            let again = count(native);
+            assert!(again.iter().all(|path| confirmed.contains(path)), "{what}: {again:?}");
+            abort_merge(native, &confirmed).unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            let (by_git, ours) = (once(&whole(&pair.git)), once(&whole(native)));
+            assert!(by_git == ours, "{what}: differs from Git's\n--- git\n{by_git}\n--- native\n{ours}");
+        }
+    }
+}
+
+/// A file that cannot be deleted stays, with a sentence, and the abort is done.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_deleted_is_left_with_a_notice() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("abort_merge_stuck");
+    let pair = stopped_merge(&sb, &[], |_| {});
+    let rights = |mode: u32| {
+        pair.both(|d| std::fs::set_permissions(d.join("new"), std::fs::Permissions::from_mode(mode)).unwrap());
+    };
+    rights(0o555);
+    if std::fs::write(pair.git.join("new/probe"), "").is_ok() {
+        evidence("abort of a merge", "not run: a folder's rights stop nothing here");
+        return;
+    }
+    let by_git = abort_by_git(&pair.git);
+    let said = abort_merge(&pair.native, &[]);
+    rights(0o755);
+    assert_eq!(by_git.code, 0);
+    let said = said.unwrap();
+    assert!(said.len() == 1 && said[0].contains("new/n.txt could not be removed"), "{said:?}");
+    assert_whole("stuck", &pair);
+}
+
+/// Somebody saves a file in conflict while the abort is at work: until the files are written it is seen, and kept.
+#[test]
+fn a_file_saved_while_a_merge_is_aborted_is_not_lost() {
+    let mut lost = Vec::new();
+    for step in ["abort:locked", "abort:between", "abort:settled", "worktree:removals", "worktree:writes"] {
+        let sb = Sandbox::new("abort_merge_saved");
+        let pair = stopped_merge(&sb, &[], |_| {});
+        let native = pair.native.clone();
+        assert_eq!(count(&native), Vec::<String>::new());
+        let hit = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, file) = (hit.clone(), native.join("a.txt"));
+        set_failpoint(Some(Box::new(move |name| {
+            if name == step {
+                seen.set(true);
+                std::fs::write(&file, "saved meanwhile\n").unwrap();
+            }
+            None
+        })));
+        let outcome = abort_merge(&native, &[]);
+        set_failpoint(None);
+        assert!(hit.get(), "{step} was not reached");
+        println!("{step}: {outcome:?}");
+        if read(&native, "a.txt") != "saved meanwhile\n" {
+            lost.push(step);
+        }
+        // before the first file is written nothing else has changed either
+        if step.starts_with("abort:") && !lost.contains(&step) {
+            assert!(outcome.is_err(), "{step}");
+            assert!(git_dir(&native).join("MERGE_HEAD").exists(), "{step}");
+            assert_eq!(read(&native, "b.txt"), "b of side\n", "{step}");
+            assert!(lock_files(&native).is_empty(), "{step}");
+        }
+    }
+    assert!(lost.is_empty(), "lost when saved at {lost:?}");
+}
+
+/// A `filter` attribute: it cannot be told whether the file is what the merge left, so it counts, and the abort is refused.
+#[test]
+fn a_file_in_conflict_with_a_filter_counts_and_nothing_changes() {
+    let sb = Sandbox::new("abort_merge_filter");
+    let pair = stopped_merge(&sb, &[], |d| {
+        git_ok(d, &["config", "filter.x.smudge", "sed s/^/x/"]);
+        git_ok(d, &["config", "filter.x.clean", "sed s/^x//"]);
+        write(&git_dir(d), "info/attributes", "a.txt filter=x\n");
+        std::fs::remove_file(d.join("a.txt")).unwrap();
+        git_ok(d, &["checkout", "-q", "--", "a.txt"]);
+    });
+    let native = &pair.native;
+    assert!(read(native, "a.txt").starts_with("x1\n"));
+    let start = whole(native);
+    assert_eq!(count(native), ["a.txt"]);
+    let error = abort_merge(native, &[]).unwrap_err().to_string();
+    assert!(error.contains("more would be lost than you confirmed: a.txt."), "{error}");
+    assert_eq!(whole(native), start);
+    let error = format!("{:#}", abort_merge(native, &count(native)).unwrap_err());
+    assert!(error.contains("a.txt") && error.contains("filter"), "{error}");
+    assert_eq!(whole(native), start);
+}
+
+#[test]
+fn a_branch_without_a_commit_is_refused_by_name() {
+    let sb = Sandbox::new("abort_merge_unborn");
+    let pair = stopped_merge(&sb, &[], |_| {});
+    let native = &pair.native;
+    git_ok(native, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    let files = (worktree_files(native), index_bytes(native), git_files(native));
+    let counted = native_dated(T0).count_lost_with_merge(&location(native)).map(|_| ());
+    for outcome in [counted, abort_merge(native, &[]).map(|_| ())] {
+        let error = outcome.unwrap_err();
+        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+        assert!(error.to_string().contains("the branch has no commit yet"), "{error:#}");
+    }
+    assert_eq!((worktree_files(native), index_bytes(native), git_files(native)), files);
+}
+
+/// The edition that starts Git has neither: its abort would not look at what was confirmed.
+#[test]
+fn the_git_edition_refuses_both_by_name() {
+    let sb = Sandbox::new("abort_merge_git_edition");
+    let pair = stopped_merge(&sb, &[], |_| {});
+    let native = &pair.native;
+    let start = whole(native);
+    let mut variables = base_variables();
+    variables.extend(dated(T0 + 40));
+    let git = sgd_core::Git::with_environment(common::git_executable(), variables);
+    git.locations().confirmed();
+    let counted = git.count_lost_with_merge(&location(native)).map(|_| ());
+    for outcome in [counted, git.abort_merge(&location(native), &["a.txt".into()], None, &Cancel::new()).map(|_| ())] {
+        let error = outcome.unwrap_err();
+        assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+        assert!(error.to_string().contains("only the built-in engine"), "{error:#}");
+    }
+    assert_eq!(whole(native), start);
+}

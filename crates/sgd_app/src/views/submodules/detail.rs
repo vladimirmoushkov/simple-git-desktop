@@ -17,6 +17,7 @@ use sgd_workspace::workflow::{CommitItem, SubmoduleCommitLine, SubmoduleDetail, 
 use crate::assets::MONO_FONT;
 use crate::controls::ButtonKind;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::controls::button::ring_visible;
 use crate::kit::{hline, ic, icon, tip};
 use crate::palette::Palette;
 use crate::views::command;
@@ -137,15 +138,27 @@ impl Render for SubmoduleDetailView {
                 )
             });
         let body = body(&detail, label_width, &self.action_focus, &palette, cx);
-        div().size_full().flex().flex_col().bg(palette.surface_bg).child(header).child(hline(palette.line)).child(
+        // The body is a tab stop (it scrolls); it has no edge of its own, so its ring is just inside it.
+        let ring = ring_visible(&self.body_focus, window, cx).then(|| {
+            let line = div().size_full().border(px(1.5)).border_color(palette.focus_ring);
             div()
-                .id("submodule-detail-body")
-                .track_focus(&self.body_focus)
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .child(div().p(px(16.)).child(body)),
-        )
+                .absolute()
+                .top(px(1.))
+                .left(px(1.))
+                .right(px(1.))
+                .bottom(px(1.))
+                .child(crate::kit::probe("submodule-body-ring"))
+                .child(line)
+        });
+        let scroll = div()
+            .id("submodule-detail-body")
+            .track_focus(&self.body_focus)
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(div().p(px(16.)).child(body));
+        let body = div().relative().flex_1().min_h(px(0.)).flex().flex_col().child(scroll).children(ring);
+        div().size_full().flex().flex_col().bg(palette.surface_bg).child(header).child(hline(palette.line)).child(body)
     }
 }
 

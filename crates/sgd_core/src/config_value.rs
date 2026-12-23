@@ -134,13 +134,18 @@ fn parts(name: &[u8]) -> (&[u8], Option<&[u8]>, &[u8]) {
 pub(crate) fn shown(name: &[u8]) -> String {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let (section, Some(middle), key) = parts(name) else { return text(name) };
-    let mut middle = crate::network_conn::anonymize_url(&text(middle));
-    if let Some((_, rest)) = middle.split_once("://")
-        && rest.rsplit_once('@').is_some_and(|(sign_in, _)| sign_in.contains(':'))
-    {
-        middle = without_sign_in(&middle);
+    format!("{}.{}.{}", text(section), shown_address(&text(middle)), text(key))
+}
+
+/// An address for a message: without its password.
+pub(crate) fn shown_address(address: &str) -> String {
+    let shown = crate::network_conn::anonymize_url(address);
+    match shown.split_once("://") {
+        Some((_, rest)) if rest.rsplit_once('@').is_some_and(|(sign_in, _)| sign_in.contains(':')) => {
+            without_sign_in(&shown)
+        }
+        _ => shown,
     }
-    format!("{}.{middle}.{}", text(section), text(key))
 }
 
 /// `text` without anything between the first `://` and the last `@` after it.
@@ -236,6 +241,13 @@ pub(crate) fn variable(git: &Git, name: &str) -> Read<Option<String>> {
         Some(Ok(value)) => Ok(Some(value)),
         Some(Err(_)) => Err(Unusable { setting: name.to_string(), why: Why::NotText }),
     }
+}
+
+/// The first of the variables `names` that is set and not empty. One that is not text is an error, not a reason to take the
+/// next: that one could name somebody else.
+pub(crate) fn first_variable(git: &Git, names: &[&str]) -> Read<Option<String>> {
+    let set = |name: &&&str| git.variable_os(name).is_some_and(|value| !value.is_empty());
+    names.iter().find(set).map_or(Ok(None), |name| variable(git, name))
 }
 
 /// Git's `git_parse_maybe_bool`: the words in any capitals, nothing at all for false, or a number (with `k`, `m`, `g`).

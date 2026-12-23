@@ -183,7 +183,7 @@ fn an_extension_libgit2_does_not_know_is_unsupported_not_guessed() {
 }
 
 #[test]
-fn another_object_format_is_unsupported_not_guessed() {
+fn a_repository_with_sha256_object_names_opens() {
     let sandbox = Sandbox::new("open_sha256");
     let repo = sandbox.path(&["repo"]);
     std::fs::create_dir_all(&repo).unwrap();
@@ -199,8 +199,11 @@ fn another_object_format_is_unsupported_not_guessed() {
         made,
         "this Git cannot make a sha256 repository (git init --object-format=sha256); the app needs Git 2.36+"
     );
-    let error = native().open(&repo).unwrap_err();
-    assert!(unsupported(&error).is_some(), "{error:#}");
+    let location = native().open(&repo).unwrap();
+    assert_eq!(location, crate::common::git().open(&repo).unwrap());
+    // a format nobody knows is refused, not taken for one of the two
+    run(&repo, &["config", "extensions.objectFormat", "sha999"]);
+    assert!(native().open(&repo).is_err());
 }
 
 /// libgit2 1.9 refused the `refStorage` extension; libgit2 2.0 reads reftables, but the engine's writers keep references

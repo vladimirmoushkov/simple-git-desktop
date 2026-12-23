@@ -196,3 +196,37 @@ fn the_status_row_shows_the_path_and_the_conflict_tags_show_while_the_banner_own
         A11yTree::of(&mut view.cx).expect(Role::Label, "Conflict · both modified");
     }
 }
+
+/// The band's buttons and the conflict tools are tab stops: Enter and Space press them.
+#[sgd_selfcheck_macros::view_test]
+fn tab_reaches_the_band_s_buttons_and_the_conflict_tools(cx: &mut TestAppContext) {
+    let (_sandbox, checkout, _tip) = stopped("cp_tab_view");
+    let (mut view, banner) = open(cx, &checkout);
+    // Continue waits for the conflict, so Tab passes over it.
+    let buttons = ["cherry-pick:continue", "cherry-pick:skip", "cherry-pick:abort"];
+    assert!(view.tab_to("Skip this commit"));
+    assert_eq!(view.ringed(&buttons), Some("cherry-pick:skip"));
+    view.press("tab");
+    assert_eq!(view.ringed(&buttons), Some("cherry-pick:abort"));
+    view.press("enter");
+    assert!(view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()), "Abort asks");
+    view.press("escape");
+    view.settle();
+    let tools: Vec<String> = A11yTree::of(&mut view.cx)
+        .all(Role::Button)
+        .iter()
+        .map(|node| node.name().to_string())
+        .filter(|name| name.starts_with("Use ") || name == "Open in editor" || name == "Mark resolved and stage")
+        .collect();
+    assert_eq!(tools.len(), 4, "{tools:?}");
+    assert!(view.tab_to(&tools[0]), "Tab did not reach {}", tools[0]);
+    assert!(view.bounds("button:focus-ring").is_some());
+    view.press("tab");
+    assert_eq!(view.focused_name().as_deref(), Some(tools[1].as_str()));
+    // Space on "Use theirs" resolves the file: Continue can run.
+    view.press("space");
+    view.settle();
+    let registry = commands(&mut view);
+    assert!(view.wait_until(|_, cx| registry.read(cx).can_execute(ids::CONTINUE, cx)));
+    assert!(banner.read_with(&view.cx, |banner, _| banner.is_visible()));
+}

@@ -21,7 +21,7 @@ use crate::controls::{CommandMenu, MenuEntry, MenuEvent};
 use crate::kit::{self, badge, icon, icon_button_named, tip};
 use crate::palette::Palette;
 use crate::views::command::{self, command};
-use crate::views::rows::selection_bar;
+use crate::views::rows::{current_row_marks, selection_bar};
 
 /// The full-width quiet row under the Changes lists ("Stashes 3", "Submodules 4 · 1 not initialized"): 32 px, a
 /// hairline above, the icon, the title, the count badge, the caption in the accent and a chevron. A press, or Enter or
@@ -101,7 +101,7 @@ pub fn list_row(
     probe_id: String,
     height: f32,
     right_padding: f32,
-    selected: bool,
+    (selected, framed): (bool, bool),
     palette: &Palette,
     content: impl IntoElement,
 ) -> Stateful<Div> {
@@ -119,6 +119,7 @@ pub fn list_row(
             .items_center()
             .when(selected, |d| d.bg(palette.row_selected).child(selection_bar(&palette)))
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
+            .when(selected, |d| d.children(current_row_marks(framed, &palette)))
             .child(content),
     )
 }

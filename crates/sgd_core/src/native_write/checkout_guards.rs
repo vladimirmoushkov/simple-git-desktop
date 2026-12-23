@@ -26,7 +26,12 @@ pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Res
 pub fn changes_for(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>, operation: &str) -> Result<Vec<Change>> {
     let diff = repo.diff_tree_to_tree(from, Some(to), None).map_err(|e| super::fatal(&e))?;
     let side = |file: git2::DiffFile<'_>| -> Option<(Oid, u32)> {
-        (!file.id().is_zero()).then(|| (file.id(), i32::from(file.mode()) as u32))
+        // (an early Git wrote the mode 100664 into trees; it is an ordinary file, in the index too)
+        let mode = match file.mode() {
+            git2::FileMode::BlobGroupWritable => git2::FileMode::Blob,
+            mode => mode,
+        };
+        (!file.id().is_zero()).then(|| (file.id(), i32::from(mode) as u32))
     };
     let mut out = Vec::new();
     for delta in diff.deltas() {

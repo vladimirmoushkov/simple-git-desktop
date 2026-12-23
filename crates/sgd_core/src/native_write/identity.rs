@@ -206,7 +206,7 @@ pub(crate) fn refuse_unreadable_date(git: &Git, role: Role) -> Result<()> {
         Some(text) if parse_date(&text).is_none() => Err(crate::process::unsupported_error(
             "commit",
             format!(
-                "{named} is in a form that is not read yet ({text:?}); use a raw `seconds +hhmm` date; nothing was changed"
+                "{named} is in a form that is not read here ({text:?}); use a raw `seconds +hhmm` date; nothing was changed"
             ),
         )),
         _ => Ok(()),
@@ -220,7 +220,7 @@ pub(crate) fn signature(git: &Git, role: Role, ident: &Ident) -> Result<Signatur
             let Some(moment) = parse_date(&text) else {
                 return Err(crate::process::unsupported_error(
                     "commit",
-                    format!("{named} is in a form that is not read yet ({text:?}); use a raw `seconds +hhmm` date"),
+                    format!("{named} is in a form that is not read here ({text:?}); use a raw `seconds +hhmm` date"),
                 ));
             };
             Signature::new(&ident.name, &ident.email, &Time::new(moment.seconds, moment.offset_minutes))

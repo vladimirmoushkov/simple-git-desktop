@@ -106,9 +106,7 @@ pub fn refuse_valueless(config: &Config, operation: &str, keys: &[&str]) -> Resu
         if keys.iter().any(|key| key.eq_ignore_ascii_case(name)) {
             return Err(unsupported_error(
                 operation.to_string(),
-                format!(
-                    "{name} is set without a value; Git stops for that, and this engine does not guess what was meant"
-                ),
+                format!("the setting {name} has no value, which stops Git too. Give it a value and try again"),
             ));
         }
     }
@@ -135,7 +133,7 @@ pub fn refuse_sparse_checkout(repo: &Repository, operation: &str) -> Result<()> 
         if flag(&config, key) {
             return Err(unsupported_error(
                 operation.to_string(),
-                "core.sparseCheckout is on in this repository, which is not supported yet; nothing was changed",
+                "core.sparseCheckout is on in this repository, which is not supported here; nothing was changed",
             ));
         }
     }
@@ -604,7 +602,7 @@ pub(crate) fn refuse_named(operation: &str, found: &[String]) -> Result<()> {
         operation.to_string(),
         format!(
             "{} {} a filter or working-tree-encoding attribute (Git LFS, a clean/smudge filter or a text encoding), \
-             which is not applied yet: {}{}; nothing was changed",
+             which is not applied here: {}{}; nothing was changed",
             found.len(),
             if found.len() == 1 { "path has" } else { "paths have" },
             shown.join(", "),
@@ -673,7 +671,7 @@ pub fn refuse_attribute_files_naming_filters(repo: &Repository, operation: &str,
                     operation,
                     format!(
                         "{} names a filter or working-tree-encoding attribute (Git LFS, a clean/smudge filter or a \
-                         text encoding), which is not applied yet; nothing was changed",
+                         text encoding), which is not applied here; nothing was changed",
                         change.path
                     ),
                 ));

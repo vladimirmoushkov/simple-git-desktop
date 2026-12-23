@@ -9,7 +9,9 @@
 //! - when the engine refuses, the reason is counted (and whether Git merged cleanly or conflicted).
 //!
 //! `SGD_GEN_PROFILE=gentle` makes smaller histories (one or two commits of one or two changes per side), closer to
-//! what a person merges. The seed is printed and set with `SGD_GEN_SEED`; `SGD_GEN_ROUNDS` sets the number of rounds, `SGD_GEN_THREADS` the
+//! what a person merges. `SGD_GEN_PROFILE=onesided` gives each side folders of its own (`p/`, `q/`) and makes most of its
+//! changes there, with similar files, moves in and out of them and small rename limits: the folders the merge takes by
+//! their id. `SGD_GEN_PROFILE=attributes` puts merge attributes in the working folder. The seed is printed and set with `SGD_GEN_SEED`; `SGD_GEN_ROUNDS` sets the number of rounds, `SGD_GEN_THREADS` the
 //! threads, `SGD_GEN_ONLY=<round>` runs one round again with its description. `SGD_GEN_EXPECT_FAILURES=1` makes the
 //! test pass when it finds violations.
 //!
@@ -177,6 +179,72 @@ fn base_tree(rng: &mut Rng) -> Tree {
     tree
 }
 
+/// The folders one side has for itself in the profile `onesided`, ours and theirs: with a file of the same text in it, a
+/// folder below it, and one beside it.
+const OWN: [&[&str]; 2] = [
+    &["p/a.txt", "p/b.txt", "p/s/c.txt", "p/s/d.txt", "p/z.txt"],
+    &["q/a.txt", "q/b.txt", "q/t/c.txt", "q/t/d.txt", "q/z.txt"],
+];
+
+/// Adds both sides' own folders to the base of the profile `onesided`.
+fn own_folders(rng: &mut Rng, tree: &mut Tree) {
+    let same = text(rng, 8);
+    for path in OWN.concat() {
+        if rng.percent(80) {
+            let bytes = if rng.percent(25) { same.clone() } else { text(rng, 8) };
+            tree.insert(path.to_string(), Node::Blob { bytes, exec: false });
+        }
+    }
+}
+
+/// One change of a side in its own folder, or (a fifth of them) a move or a copy between it and the rest of the tree.
+fn mutate_own(rng: &mut Rng, tree: &mut Tree, side: usize, log: &mut Vec<String>) {
+    let own = &OWN[side][0][..2];
+    let (inside, outside): (Vec<String>, Vec<String>) = tree.keys().cloned().partition(|path| path.starts_with(own));
+    let across = rng.percent(20);
+    let (from, to) = match (across, rng.percent(50)) {
+        (true, true) => (&outside, OWN[side]),
+        (true, false) => (&inside, POOL),
+        (false, _) => (&inside, OWN[side]),
+    };
+    if from.is_empty() {
+        return;
+    }
+    let (key, target) = (rng.pick(from).clone(), rng.pick(to).to_string());
+    let node = tree.get(&key).cloned().unwrap();
+    let edited = |rng: &mut Rng, node: Node| match node {
+        Node::Blob { bytes, exec } if !bytes.contains(&0) => Node::Blob { bytes: edit_text(rng, &bytes), exec },
+        other => other,
+    };
+    match if across { 4 + rng.below(4) } else { rng.below(9) } {
+        0..=2 => {
+            let node = edited(rng, node);
+            tree.insert(key.clone(), node);
+            log.push(format!("edit {key}"));
+        }
+        3 => {
+            tree.remove(&key);
+            log.push(format!("delete {key}"));
+        }
+        4..=6 => {
+            tree.remove(&key);
+            if fits(tree, &target) {
+                let node = if rng.percent(40) { edited(rng, node) } else { node };
+                tree.insert(target.clone(), node);
+                log.push(format!("rename {key} -> {target}"));
+            } else {
+                tree.insert(key, node);
+            }
+        }
+        _ => {
+            if fits(tree, &target) {
+                tree.insert(target.clone(), node);
+                log.push(format!("copy {key} -> {target}"));
+            }
+        }
+    }
+}
+
 /// One random change of one side, described in `log`.
 fn mutate(rng: &mut Rng, tree: &mut Tree, log: &mut Vec<String>) {
     let keys: Vec<String> = tree.keys().cloned().collect();
@@ -322,6 +390,173 @@ struct Spec {
     parents: Vec<usize>,
 }
 
+/// The paths of the profile `bases`: few, so that the sides meet, with names that sort between `f` and `f/a`, and three
+/// folders that hold modes of an early Git (`old`) in half of the rounds.
+const BASES_POOL: &[&str] =
+    &["f", "f-", "f.txt", "f/a", "f/b", "g", "g/h", "x", "y", "z/x", "old/a", "old/b", "old/in/c", "older/d"];
+
+/// The history of the profile `bases`: up to three levels of two (at the last one sometimes three) merge bases, with the
+/// changes the bases are sensitive to. Answers the two tips.
+fn bases_history(rng: &mut Rng, specs: &mut Vec<Spec>, log: &mut Vec<String>) -> [usize; 2] {
+    let long = |rng: &mut Rng| Node::Blob { bytes: text(rng, 12), exec: rng.percent(15) };
+    let mut root = Tree::new();
+    root.insert("keep".into(), Node::Blob { bytes: b"keep\n".to_vec(), exec: false });
+    for path in BASES_POOL {
+        if rng.percent(35) && fits(&root, path) {
+            root.insert(path.to_string(), long(rng));
+        }
+    }
+    let change = |rng: &mut Rng, tree: &mut Tree, log: &mut Vec<String>, shared: &Tree| {
+        let keys: Vec<String> = tree.keys().cloned().collect();
+        let (key, target) = (rng.pick(&keys).clone(), rng.pick(BASES_POOL).to_string());
+        let node = tree.get(&key).cloned().unwrap();
+        // about half of the lines of a file replaced
+        let halved = |rng: &mut Rng, node: Node| match node {
+            Node::Blob { bytes, exec } => {
+                let share = 30 + rng.below(40) as u64;
+                let lines = lines_of(&bytes)
+                    .into_iter()
+                    .map(|line| if rng.percent(share) { format!("{} new\n", rng.pick(WORDS)) } else { line });
+                let lines: Vec<String> = lines.collect();
+                Node::Blob { bytes: lines.concat().into_bytes(), exec }
+            }
+            other => other,
+        };
+        match rng.below(10) {
+            0..=2 => {
+                if let Node::Blob { bytes, exec } = node {
+                    tree.insert(key.clone(), Node::Blob { bytes: edit_text(rng, &bytes), exec });
+                    log.push(format!("edit {key}"));
+                }
+            }
+            3 => {
+                tree.remove(&key);
+                log.push(format!("delete {key}"));
+            }
+            4 | 5 => {
+                tree.remove(&key);
+                if fits(tree, &target) {
+                    let node = if rng.percent(70) { halved(rng, node) } else { node };
+                    tree.insert(target.clone(), node);
+                    log.push(format!("rename {key} -> {target}"));
+                } else {
+                    tree.insert(key, node);
+                }
+            }
+            6 => {
+                if let Node::Blob { bytes, exec } = node {
+                    tree.insert(key.clone(), Node::Blob { bytes, exec: !exec });
+                    log.push(format!("chmod {key}"));
+                }
+            }
+            7 | 8 => {
+                // the same few files are added by both sides, with either mode, some of them empty
+                if fits(tree, &target) {
+                    let bytes = match (rng.below(4), shared.get(&target)) {
+                        (0, _) => Vec::new(),
+                        (1, Some(Node::Blob { bytes, .. })) => edit_text(rng, bytes),
+                        (_, Some(Node::Blob { bytes, .. })) => bytes.clone(),
+                        _ => format!("added {target}\n").into_bytes(),
+                    };
+                    let exec = rng.percent(50);
+                    tree.insert(target.clone(), Node::Blob { bytes, exec });
+                    log.push(format!("add {target}{}", if exec { " (exec)" } else { "" }));
+                }
+            }
+            _ => {
+                tree.insert(key.clone(), halved(rng, node));
+                log.push(format!("rewrite {key}"));
+            }
+        }
+        if tree.is_empty() {
+            tree.insert("keep".into(), Node::Blob { bytes: b"keep\n".to_vec(), exec: false });
+        }
+    };
+    specs.push(Spec { tree: root.clone(), parents: vec![] });
+    let mut tips: Vec<usize> = vec![0];
+    let levels = 1 + rng.below(3) + usize::from(rng.percent(20));
+    for level in 0..levels {
+        let last = level + 1 == levels;
+        // (three bases for the last level come from three tips below it)
+        let wide = if last || !rng.percent(15) { 2 } else { 3 };
+        let mut next = Vec::new();
+        for side in 0..wide {
+            // the merge takes one tip whole, or what one of them has at each path
+            let first = tips[side % tips.len()];
+            let mut tree = specs[first].tree.clone();
+            if tips.len() > 1 && rng.percent(75) {
+                for other in &tips {
+                    for path in BASES_POOL {
+                        let there = specs[*other].tree.get(*path).cloned();
+                        if there != root.get(*path).cloned() && rng.percent(75) {
+                            tree.remove(*path);
+                            if let Some(node) = there
+                                && fits(&tree, path)
+                            {
+                                tree.insert(path.to_string(), node);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut said = Vec::new();
+            for _ in 0..rng.below(3) + usize::from(tips.len() == 1) {
+                change(rng, &mut tree, &mut said, &root);
+            }
+            let mut parents = vec![first];
+            parents.extend(tips.iter().copied().filter(|tip| *tip != first));
+            log.push(format!("commit {} on {parents:?}: {}", specs.len(), said.join("; ")));
+            specs.push(Spec { tree, parents });
+            next.push(specs.len() - 1);
+        }
+        tips = next;
+    }
+    [tips[0], tips[1]]
+}
+
+/// The commits of the profile `bases`, written as they are: `git fast-import` knows no mode of an early Git. With `early`,
+/// the files below `old/` that are no programs have the mode 100664.
+fn write_commits(repo: &git2::Repository, specs: &[Spec], early: bool) -> Vec<String> {
+    fn folder(repo: &git2::Repository, tree: &Tree, at: &str, early: bool) -> git2::Oid {
+        let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (path, node) in tree.range(at.to_string()..).take_while(|(path, _)| path.starts_with(at)) {
+            let rest = &path[at.len()..];
+            let (key, mode, name, id) = match rest.split_once('/') {
+                Some((name, _)) => {
+                    if entries.contains_key(&format!("{name}/")) {
+                        continue;
+                    }
+                    (format!("{name}/"), "40000", name, folder(repo, tree, &format!("{at}{name}/"), early))
+                }
+                None => {
+                    let Node::Blob { bytes, exec } = node else { unreachable!("this profile has files only") };
+                    let mode = match (exec, early && path.starts_with("old/")) {
+                        (true, _) => "100755",
+                        (false, true) => "100664",
+                        (false, false) => "100644",
+                    };
+                    (rest.to_string(), mode, rest, repo.blob(bytes).unwrap())
+                }
+            };
+            let mut line = format!("{mode} {name}\0").into_bytes();
+            line.extend_from_slice(id.as_bytes());
+            entries.insert(key, line);
+        }
+        let bytes: Vec<u8> = entries.into_values().flatten().collect();
+        repo.odb().unwrap().write(git2::ObjectType::Tree, &bytes).unwrap()
+    }
+    let mut ids: Vec<git2::Oid> = Vec::new();
+    for (i, spec) in specs.iter().enumerate() {
+        let tree = repo.find_tree(folder(repo, &spec.tree, "", early)).unwrap();
+        let who = git2::Signature::new("Gen", "gen@example.com", &git2::Time::new(T0 + i as i64 * 10, 0)).unwrap();
+        let parents: Vec<_> = spec.parents.iter().map(|at| repo.find_commit(ids[*at]).unwrap()).collect();
+        let name = format!("refs/sgdgen/c{i}");
+        let id = repo.commit(Some(&name), &who, &who, "c", &tree, &parents.iter().collect::<Vec<_>>());
+        ids.push(id.unwrap_or_else(|error| panic!("commit {i}: {error}")));
+    }
+    ids.iter().map(git2::Oid::to_string).collect()
+}
+
 fn fast_import(dir: &Path, specs: &[Spec]) -> Vec<String> {
     let mut stream: Vec<u8> = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
@@ -449,7 +684,7 @@ fn bump(totals: &mut Totals, key: impl Into<String>) {
     *totals.counts.entry(key.into()).or_default() += 1;
 }
 
-fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) {
+fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>, Vec<String>) {
     // returns (count keys, violations)
     let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(number as u64));
     let sandbox = Sandbox::new(&format!("mg{number}"));
@@ -473,60 +708,89 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
         }
     }
 
-    let base = base_tree(&mut rng);
-    let mut specs = vec![Spec { tree: base.clone(), parents: vec![] }];
-    let unrelated = rng.percent(2);
-    let gentle = std::env::var("SGD_GEN_PROFILE").is_ok_and(|v| v == "gentle");
-    let criss_cross = !unrelated && rng.percent(if gentle { 3 } else { 10 });
-    let mut side_tip = [0usize, 0usize];
-    let mut trees = [base.clone(), base.clone()];
-    let mut start = [0usize, 0usize];
-    if unrelated {
-        let other = base_tree(&mut rng);
-        specs.push(Spec { tree: other.clone(), parents: vec![] });
-        trees[1] = other;
-        start[1] = 1;
-        side_tip[1] = 1;
-        description.push("unrelated histories".into());
+    let own = profile == "onesided";
+    if own && rng.percent(15) {
+        let (key, value) = (*rng.pick(&["merge.renameLimit", "diff.renameLimit"]), *rng.pick(&["1", "2"]));
+        git_ok(&dir, &["config", key, value]);
+        description.push(format!("config {key}={value}"));
     }
-    let mut side_logs: [Vec<String>; 2] = [Vec::new(), Vec::new()];
-    for side in 0..2 {
-        let mut parent = start[side];
-        let commits = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
-        for _ in 0..commits {
-            let mut log = Vec::new();
-            let changes = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
-            for _ in 0..changes {
-                mutate(&mut rng, &mut trees[side], &mut log);
+
+    let mut specs: Vec<Spec> = Vec::new();
+    let mut side_tip;
+    let mut early = false;
+    if profile == "bases" {
+        early = rng.percent(30);
+        side_tip = bases_history(&mut rng, &mut specs, &mut description);
+        if early {
+            description.push("early modes below old/".into());
+        }
+    } else {
+        let mut base = base_tree(&mut rng);
+        if own {
+            own_folders(&mut rng, &mut base);
+        }
+        specs = vec![Spec { tree: base.clone(), parents: vec![] }];
+        let unrelated = rng.percent(2);
+        let gentle = profile == "gentle";
+        let criss_cross = !unrelated && rng.percent(if gentle { 3 } else { 10 });
+        side_tip = [0usize, 0usize];
+        let mut trees = [base.clone(), base.clone()];
+        let mut start = [0usize, 0usize];
+        if unrelated {
+            let other = base_tree(&mut rng);
+            specs.push(Spec { tree: other.clone(), parents: vec![] });
+            trees[1] = other;
+            start[1] = 1;
+            side_tip[1] = 1;
+            description.push("unrelated histories".into());
+        }
+        let mut side_logs: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for side in 0..2 {
+            let mut parent = start[side];
+            let commits = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
+            for _ in 0..commits {
+                let mut log = Vec::new();
+                let changes = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
+                for _ in 0..changes {
+                    if own && rng.percent(75) {
+                        mutate_own(&mut rng, &mut trees[side], side, &mut log);
+                    } else {
+                        mutate(&mut rng, &mut trees[side], &mut log);
+                    }
+                }
+                side_logs[side].extend(log);
+                specs.push(Spec { tree: trees[side].clone(), parents: vec![parent] });
+                parent = specs.len() - 1;
             }
-            side_logs[side].extend(log);
-            specs.push(Spec { tree: trees[side].clone(), parents: vec![parent] });
-            parent = specs.len() - 1;
+            side_tip[side] = parent;
         }
-        side_tip[side] = parent;
-    }
-    if criss_cross {
-        // each side merges the other's first commit, then both go on: two merge bases
-        let (a, b) = (side_tip[0], side_tip[1]);
-        for (side, (mine, theirs)) in [(a, b), (b, a)].into_iter().enumerate() {
-            let mut tree = trees[side].clone();
-            let mut log = Vec::new();
-            mutate(&mut rng, &mut tree, &mut log);
-            side_logs[side].push(format!("merge of the other side ({})", log.join(", ")));
-            specs.push(Spec { tree: tree.clone(), parents: vec![mine, theirs] });
-            let merged = specs.len() - 1;
-            let mut log2 = Vec::new();
-            mutate(&mut rng, &mut tree, &mut log2);
-            side_logs[side].extend(log2);
-            specs.push(Spec { tree: tree.clone(), parents: vec![merged] });
-            side_tip[side] = specs.len() - 1;
-            trees[side] = tree;
+        if criss_cross {
+            // each side merges the other's first commit, then both go on: two merge bases
+            let (a, b) = (side_tip[0], side_tip[1]);
+            for (side, (mine, theirs)) in [(a, b), (b, a)].into_iter().enumerate() {
+                let mut tree = trees[side].clone();
+                let mut log = Vec::new();
+                mutate(&mut rng, &mut tree, &mut log);
+                side_logs[side].push(format!("merge of the other side ({})", log.join(", ")));
+                specs.push(Spec { tree: tree.clone(), parents: vec![mine, theirs] });
+                let merged = specs.len() - 1;
+                let mut log2 = Vec::new();
+                mutate(&mut rng, &mut tree, &mut log2);
+                side_logs[side].extend(log2);
+                specs.push(Spec { tree: tree.clone(), parents: vec![merged] });
+                side_tip[side] = specs.len() - 1;
+                trees[side] = tree;
+            }
+            description.push("criss-cross".into());
         }
-        description.push("criss-cross".into());
+        description.push(format!("ours: {}", side_logs[0].join("; ")));
+        description.push(format!("theirs: {}", side_logs[1].join("; ")));
     }
-    description.push(format!("ours: {}", side_logs[0].join("; ")));
-    description.push(format!("theirs: {}", side_logs[1].join("; ")));
-    let ids = fast_import(&dir, &specs);
+    let ids = if profile == "bases" {
+        write_commits(&git2::Repository::open(&dir).unwrap(), &specs, early)
+    } else {
+        fast_import(&dir, &specs)
+    };
     let (ours, theirs) = if rng.percent(50) { (side_tip[0], side_tip[1]) } else { (side_tip[1], side_tip[0]) };
     let (ours, theirs) = (ids[ours].clone(), ids[theirs].clone());
     if verbose {
@@ -553,6 +817,18 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
         }
     }
 
+    if profile == "attributes" {
+        // the working folder's own rules, which Git's merge reads whether they are committed or not
+        let mut rules = String::from("[attr]mine -merge\n");
+        for _ in 0..1 + rng.below(3) {
+            let path = *rng.pick(&["*", "*.txt", "a.txt", "d/*", "/b.txt", "e/"]);
+            let rule =
+                *rng.pick(&["merge", "-merge", "!merge", "binary", "mine", "merge=text", "merge=union", "merge=union"]);
+            rules.push_str(&format!("{path} {rule}\n"));
+        }
+        std::fs::write(dir.join(".gitattributes"), &rules).unwrap();
+        description.push(format!("working folder .gitattributes {rules:?}"));
+    }
     let oracle = run_oracle(&dir, &ours, &theirs);
     let repo = git2::Repository::open(&dir).unwrap();
     let engine = compute(&repo, git2::Oid::from_str(&ours).unwrap(), git2::Oid::from_str(&theirs).unwrap());
@@ -811,11 +1087,12 @@ fn end_to_end(
         && sgd_core::unsupported(error).is_some()
     {
         let text = error.to_string();
-        let reason = text
-            .split_once("not done here yet (")
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .map(|(reason, _)| reason.to_string())
-            .unwrap_or_else(|| text.chars().take(70).collect());
+        // why, without the names of files (the rule's own name is counted where the merge is computed)
+        let why = text.split_once(" yet: ").map_or(text.as_str(), |(_, rest)| rest);
+        let reason: String = why.split('\'').step_by(2).collect::<Vec<_>>().join("..").chars().take(90).collect();
+        if !text.contains(" yet: ") || !text.contains(". Nothing was changed. ") || text.contains("not done here") {
+            violations.push(say(format!("a refusal that is not in plain words: {text}")));
+        }
         keys.push(format!("{kind}, engine refuses: {reason}"));
         // a refusal by name changes nothing: no file, no index entry, no state file (ORIG_HEAD included)
         if snapshot(&native_copy) != before || state_text(&native_copy) != before_state {
@@ -848,12 +1125,32 @@ fn end_to_end(
             return (keys, violations);
         }
     }
-    let commit = |d: &Path| git_ok(d, &["cat-file", "-p", "HEAD"]);
+    // Git commits a folder with a mode of an early Git as it is when its index remembers the folder's tree, and else with
+    // the usual mode; the engine keeps every folder it takes whole, as `git merge-tree` does. The same files: only counted
+    let head = |d: &Path| git_ok(d, &["rev-parse", "HEAD", "HEAD^{tree}"]);
+    let files = |d: &Path| git_ok(d, &["ls-tree", "-r", "HEAD"]);
+    let ids: Vec<(String, String)> = head(&git_copy)
+        .lines()
+        .zip(head(&native_copy).lines())
+        .filter(|(git, ours)| git != ours)
+        .map(|(git, ours)| (git.to_string(), ours.to_string()))
+        .collect();
+    let early = ids.len() == 2
+        && description.iter().any(|line| line.starts_with("early modes"))
+        && files(&git_copy) == files(&native_copy);
+    if early {
+        keys.push(format!("{kind}: the tree has other ids, for modes of an early Git"));
+    }
+    let as_gits = |text: String| match early {
+        true => ids.iter().fold(text, |text, (git, ours)| text.replace(ours, git)),
+        false => text,
+    };
+    let commit = |d: &Path| as_gits(git_ok(d, &["cat-file", "-p", "HEAD"]));
     let mut failures: Vec<&str> = Vec::new();
     if commit(&git_copy) != commit(&native_copy) {
         failures.push("the commit");
     }
-    let (g, n) = (snapshot(&git_copy), snapshot(&native_copy));
+    let (g, n) = (snapshot(&git_copy), as_gits(snapshot(&native_copy)));
     // when `git merge` cannot bring back what it had put aside for itself, it has reset the checkout before: the person's
     // staged change is gone there. The engine puts nothing aside: its refusal has changed nothing but the reflog, which has
     // the line Git's has
@@ -883,6 +1180,16 @@ fn end_to_end(
     if refused_for_changes && native_has_none && git_dir(&git_copy).join("AUTO_MERGE").exists() {
         keys.push(format!("{kind}: AUTO_MERGE not written (its merge cannot be worked out here)"));
     }
+    // Refused for an untracked file, with changes of the person's: Git puts those aside and back (`git stash apply`, a merge
+    // of its own), and the AUTO_MERGE of that stays. The engine puts nothing aside; nothing reads the file
+    let stash_left_one = matches!(&git_result, Err(e) if e.to_string().contains("untracked working tree files would be"))
+        && matches!(variant, 3 | 6)
+        && git_dir(&git_copy).join("AUTO_MERGE").exists()
+        && native_has_none;
+    if stash_left_one {
+        keys.push(format!("{kind}: AUTO_MERGE of Git's own stash, not written here"));
+    }
+    let refused_for_changes = refused_for_changes || stash_left_one;
     // Git takes its AUTO_MERGE away again (its own `reset --hard`) when it cannot bring back what it had put aside for
     // itself, and says so; the engine puts nothing aside and leaves the file, which nothing reads
     let git_took_it_away = matches!(&git_result, Err(e) if e.to_string().contains("Index was not unstashed."))
@@ -1006,6 +1313,8 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                 .iter()
                 .filter(|e| e.stage == 0)
                 .map(|e| (String::from_utf8_lossy(&e.path).into_owned(), mode_text(e.mode), e.id.to_string()))
+                // (`git ls-tree` shows a mode of an early Git as the usual one)
+                .map(|(path, mode, id)| (path, mode.replace("100664", "100644"), id))
                 .filter(|(p, _, _)| !conflicted.contains(p))
                 .collect();
             if git_clean != engine_clean {
@@ -1045,11 +1354,34 @@ fn tree_entries(dir: &Path, tree: &str, skip: &BTreeSet<String>) -> Vec<(String,
 
 #[test]
 fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated(&std::env::var("SGD_GEN_PROFILE").unwrap_or_default());
+}
+
+/// The same with folders only one side changed, which the merge does not read.
+#[test]
+fn a_merge_with_folders_of_one_side_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated("onesided");
+}
+
+/// The same with merge attributes in the working folder.
+#[test]
+fn a_merge_with_merge_attributes_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated("attributes");
+}
+
+/// Histories with several merge bases, at more than one level, and what those are sensitive to: files both sides add with
+/// different modes, moves near half of the content, a file against a folder, modes of an early Git.
+#[test]
+fn a_merge_with_bases_of_bases_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated("bases");
+}
+
+fn compare_generated(profile: &str) {
     let seed: u64 = std::env::var("SGD_GEN_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(20_261_217);
     let rounds: usize = std::env::var("SGD_GEN_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
     let threads: usize = std::env::var("SGD_GEN_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
     let only: Option<usize> = std::env::var("SGD_GEN_ONLY").ok().and_then(|s| s.parse().ok());
-    println!("seed {seed}, rounds {rounds}, threads {threads}");
+    println!("seed {seed}, rounds {rounds}, threads {threads}, profile {profile:?}");
     // libgit2 reads no configuration of the person running the test
     {
         let home = environment().home.clone();
@@ -1072,7 +1404,7 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
                 loop {
                     let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&number) = numbers.get(at) else { break };
-                    let (keys, violations) = round(seed, number, only.is_some());
+                    let (keys, violations) = round(seed, number, only.is_some(), profile);
                     let mut totals = totals.lock().unwrap();
                     totals.rounds += 1;
                     for key in keys {
@@ -1091,11 +1423,11 @@ fn a_computed_merge_equals_git_merge_tree_or_is_refused_by_name() {
         println!("VIOLATION {violation}");
     }
     evidence(
-        &format!("generated merge seed {seed}"),
+        &format!("generated merge {profile} seed {seed}"),
         format!("rounds {}; violations {}", totals.rounds, totals.violations.len()),
     );
     for (key, count) in &totals.counts {
-        evidence(&format!("generated merge seed {seed}: {key}"), format!("{count}"));
+        evidence(&format!("generated merge {profile} seed {seed}: {key}"), format!("{count}"));
     }
     if std::env::var("SGD_GEN_EXPECT_FAILURES").is_ok() {
         assert!(!totals.violations.is_empty(), "the generator was expected to find violations");

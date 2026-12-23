@@ -337,23 +337,26 @@ pub fn render_conflict(
     algorithm: Algorithm,
 ) -> Result<Option<Vec<u8>>> {
     let (Some(ours), Some(theirs)) = (ours, theirs) else { return Ok(None) };
-    let empty = git2::IndexEntry {
-        ctime: git2::IndexTime::new(0, 0),
-        mtime: git2::IndexTime::new(0, 0),
-        dev: 0,
-        ino: 0,
-        mode: 0o100644,
-        uid: 0,
-        gid: 0,
-        file_size: 0,
-        // an ancestor that does not exist is the empty file (written, so that libgit2 can read it)
-        id: repo.blob(b"").map_err(|e| super::fatal(&e))?,
-        flags: 0,
-        flags_extended: 0,
-        path: ours.path.clone(),
-    };
-    let base = ancestor.unwrap_or(&empty);
+    let read = |entry: &git2::IndexEntry| repo.find_blob(entry.id).map_err(|e| super::fatal(&e));
+    let base = ancestor.map(read).transpose()?;
+    let (ours_blob, theirs_blob) = (read(ours)?, read(theirs)?);
+    let texts = [base.as_ref().map_or(&b""[..], |blob| blob.content()), ours_blob.content(), theirs_blob.content()];
+    render_texts(texts, labels, style, false, algorithm).map(Some)
+}
+
+/// The text of a conflicted file from its versions (the base, empty when there is none, our side and their side), merged
+/// with markers, or (`union`) with both sides' lines where they conflict.
+pub(super) fn render_texts(
+    texts: [&[u8]; 3],
+    labels: &Labels,
+    style: Style,
+    union: bool,
+    algorithm: Algorithm,
+) -> Result<Vec<u8>> {
     let mut options = algorithm.file_options();
+    if union {
+        options.favor(git2::FileFavor::Union);
+    }
     let label = |e: git2::Error| super::fatal(&e);
     options.ancestor_label(&labels.base).map_err(label)?;
     options.our_label(&labels.ours).map_err(label)?;
@@ -367,8 +370,23 @@ pub fn render_conflict(
             options.style_zdiff3(true);
         }
     }
-    let result = repo.merge_file_from_index(base, ours, theirs, Some(&mut options)).map_err(|e| super::fatal(&e))?;
-    Ok(Some(result.content().to_vec()))
+    let result = merge_texts(texts, [0o100644; 3], &mut options).map_err(|e| super::fatal(&e))?;
+    Ok(result.content().to_vec())
+}
+
+/// libgit2's merge of three texts, of files with these modes (base, our side, their side).
+pub(super) fn merge_texts(
+    texts: [&[u8]; 3],
+    modes: [u32; 3],
+    options: &mut git2::MergeFileOptions,
+) -> std::result::Result<git2::MergeFileResult, git2::Error> {
+    let [base, ours, theirs] = [0, 1, 2].map(|at| {
+        let mode = if modes[at] == 0o100755 { git2::FileMode::BlobExecutable } else { git2::FileMode::Blob };
+        let mut input = git2::MergeFileInput::new();
+        input.content(texts[at]).mode(Some(mode));
+        input
+    });
+    git2::merge_file(&base, &ours, &theirs, Some(options))
 }
 
 // ------------------------------------------------------------------------------------------------- state files

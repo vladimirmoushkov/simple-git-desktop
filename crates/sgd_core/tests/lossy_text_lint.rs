@@ -227,7 +227,7 @@ const LOSSY: &[Place] = &[
     ("native_write/path_removal.rs", "spelled_exactly", 2, SHOWN),
     ("native_write/path_removal.rs", "wide", 1, WINDOWS),
     ("native_write/pick.rs", "abort_cherry_pick", 1, SHOWN),
-    ("native_write/pick.rs", "step", 1, "looked through for empty and comment lines"),
+    ("native_write/pick.rs", "stopped", 1, "looked through for commands, empty and comment lines"),
     (
         "native_write/staging.rs",
         "spelled_as_on_disk",
@@ -593,7 +593,6 @@ const FILES: &[Place] = &[
         "open LOW, writer: a process whose name is not text has no start time",
     ),
     ("native_write/lock_owner.rs", "read_owner", 1, OURS),
-    ("native_write/pick.rs", "sequencer_is_at_head", 1, IDS),
     ("native_write/worktree_writer.rs", "load_record", 1, OURS),
     ("native_write/worktree_writer.rs", "record_temps", 1, OURS),
     ("network_ssh.rs", "key_needs_passphrase", 1, IDS),

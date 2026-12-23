@@ -42,7 +42,7 @@ pub fn refuse_unreproduced_settings(repo: &Repository, operation: &str, current_
             "core.commentchar",
         ],
     )?;
-    let refused = |what: String| Err(unsupported_error(operation.to_string(), what));
+    let refused = |what: String| Err(unsupported_error(operation.to_string(), format!("{what}; nothing was changed")));
     // rerere: on when asked for, or when its folder is there and nothing says otherwise
     match setting(&config, "rerere.enabled") {
         Some(value) if is_true(&value) => {

@@ -502,7 +502,7 @@ fn merge_branch_run(
     const OP: &str = "merge";
     crate::parse::ensure_object_id(expected_head)?;
     cancel.check()?;
-    let repo = super::open_for_write(git, location, OP)?;
+    let repo = super::declined::before_any_change(super::open_for_write(git, location, OP))?;
     let expected = Oid::from_str(expected_head).map_err(|e| super::fatal(&e))?;
     rewrite::verify_checkout(&repo, branch, expected)?;
     guards::refuse_sparse_checkout(&repo, OP)?;

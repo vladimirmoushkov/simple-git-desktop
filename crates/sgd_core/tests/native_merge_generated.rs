@@ -397,7 +397,10 @@ const BASES_POOL: &[&str] =
 
 /// The history of the profile `bases`: up to three levels of two (at the last one sometimes three) merge bases, with the
 /// changes the bases are sensitive to. Answers the two tips.
-fn bases_history(rng: &mut Rng, specs: &mut Vec<Spec>, log: &mut Vec<String>) -> [usize; 2] {
+///
+/// With `ties` (the profile of that name) most changes add a line at one of two places, which `merge=union` joins in the
+/// order of the sides, and three bases are common.
+fn bases_history(rng: &mut Rng, specs: &mut Vec<Spec>, log: &mut Vec<String>, ties: bool) -> [usize; 2] {
     let long = |rng: &mut Rng| Node::Blob { bytes: text(rng, 12), exec: rng.percent(15) };
     let mut root = Tree::new();
     root.insert("keep".into(), Node::Blob { bytes: b"keep\n".to_vec(), exec: false });
@@ -422,7 +425,16 @@ fn bases_history(rng: &mut Rng, specs: &mut Vec<Spec>, log: &mut Vec<String>) ->
             }
             other => other,
         };
-        match rng.below(10) {
+        match if ties && rng.percent(70) { 10 } else { rng.below(10) } {
+            10 => {
+                if let Node::Blob { bytes, exec } = node {
+                    let mut lines = lines_of(&bytes);
+                    let at = if rng.percent(70) { lines.len() } else { lines.len().min(1) };
+                    lines.insert(at, format!("{} {}\n", rng.pick(WORDS), rng.below(100)));
+                    tree.insert(key.clone(), Node::Blob { bytes: lines.concat().into_bytes(), exec });
+                    log.push(format!("add a line to {key}"));
+                }
+            }
             0..=2 => {
                 if let Node::Blob { bytes, exec } = node {
                     tree.insert(key.clone(), Node::Blob { bytes: edit_text(rng, &bytes), exec });
@@ -478,7 +490,7 @@ fn bases_history(rng: &mut Rng, specs: &mut Vec<Spec>, log: &mut Vec<String>) ->
     for level in 0..levels {
         let last = level + 1 == levels;
         // (three bases for the last level come from three tips below it)
-        let wide = if last || !rng.percent(15) { 2 } else { 3 };
+        let wide = if last || !rng.percent(if ties { 45 } else { 15 }) { 2 } else { 3 };
         let mut next = Vec::new();
         for side in 0..wide {
             // the merge takes one tip whole, or what one of them has at each path
@@ -516,7 +528,9 @@ fn bases_history(rng: &mut Rng, specs: &mut Vec<Spec>, log: &mut Vec<String>) ->
 
 /// The commits of the profile `bases`, written as they are: `git fast-import` knows no mode of an early Git. With `early`,
 /// the files below `old/` that are no programs have the mode 100664.
-fn write_commits(repo: &git2::Repository, specs: &[Spec], early: bool) -> Vec<String> {
+///
+/// The dates are `step` seconds apart (0: one date for all).
+fn write_commits(repo: &git2::Repository, specs: &[Spec], early: bool, step: i64) -> Vec<String> {
     fn folder(repo: &git2::Repository, tree: &Tree, at: &str, early: bool) -> git2::Oid {
         let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for (path, node) in tree.range(at.to_string()..).take_while(|(path, _)| path.starts_with(at)) {
@@ -548,7 +562,7 @@ fn write_commits(repo: &git2::Repository, specs: &[Spec], early: bool) -> Vec<St
     let mut ids: Vec<git2::Oid> = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
         let tree = repo.find_tree(folder(repo, &spec.tree, "", early)).unwrap();
-        let who = git2::Signature::new("Gen", "gen@example.com", &git2::Time::new(T0 + i as i64 * 10, 0)).unwrap();
+        let who = git2::Signature::new("Gen", "gen@example.com", &git2::Time::new(T0 + i as i64 * step, 0)).unwrap();
         let parents: Vec<_> = spec.parents.iter().map(|at| repo.find_commit(ids[*at]).unwrap()).collect();
         let name = format!("refs/sgdgen/c{i}");
         let id = repo.commit(Some(&name), &who, &who, "c", &tree, &parents.iter().collect::<Vec<_>>());
@@ -718,9 +732,22 @@ fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>
     let mut specs: Vec<Spec> = Vec::new();
     let mut side_tip;
     let mut early = false;
-    if profile == "bases" {
+    let ties = profile == "ties";
+    if profile == "bases" || ties {
         early = rng.percent(30);
-        side_tip = bases_history(&mut rng, &mut specs, &mut description);
+        side_tip = bases_history(&mut rng, &mut specs, &mut description, ties);
+        if ties {
+            let rule = *rng.pick(&["* merge=union\n", "f* merge=union\n", "merge.default", ""]);
+            if rule == "merge.default" {
+                git_ok(&dir, &["config", "merge.default", "union"]);
+            } else {
+                for spec in &mut specs {
+                    let bytes = rule.as_bytes().to_vec();
+                    spec.tree.insert(".gitattributes".into(), Node::Blob { bytes, exec: false });
+                }
+            }
+            description.push(format!("commits of one date, {rule:?}"));
+        }
         if early {
             description.push("early modes below old/".into());
         }
@@ -786,8 +813,9 @@ fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>
         description.push(format!("ours: {}", side_logs[0].join("; ")));
         description.push(format!("theirs: {}", side_logs[1].join("; ")));
     }
-    let ids = if profile == "bases" {
-        write_commits(&git2::Repository::open(&dir).unwrap(), &specs, early)
+    let ids = if profile == "bases" || ties {
+        let step = if ties { 0 } else { 10 };
+        write_commits(&git2::Repository::open(&dir).unwrap(), &specs, early, step)
     } else {
         fast_import(&dir, &specs)
     };
@@ -1374,6 +1402,12 @@ fn a_merge_with_merge_attributes_equals_git_merge_tree_or_is_refused_by_name() {
 #[test]
 fn a_merge_with_bases_of_bases_equals_git_merge_tree_or_is_refused_by_name() {
     compare_generated("bases");
+}
+
+/// The same with commits of one date, whose order Git's walk decides, and `merge=union`, which shows that order.
+#[test]
+fn a_merge_with_bases_of_one_date_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated("ties");
 }
 
 fn compare_generated(profile: &str) {

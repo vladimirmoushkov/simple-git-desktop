@@ -36,7 +36,8 @@
 //!   one of them.
 //! - `submodule`: a submodule changed on both sides (Git may merge it by looking inside the submodule).
 //! - `criss-cross`: more than one merge base, and merging the bases conflicts. (The bases are merged by the same rules, at
-//!   every level: see [`merged_bases`]. What is refused there has its own reason.)
+//!   every level: see [`merged_bases`]. What is refused there has its own reason. Bases of one date are merged in every
+//!   order, since Git's is not known: refused when that gives another tree.)
 //! - `case`: core.ignorecase is on and two paths differ only in capitals, one of them a path the merge writes or a folder
 //!   of one. A merge built from the changed folders does not read what one side did in a folder of its own, so this is
 //!   asked for its result ([`case_clash`]), before anything is written. libgit2's merge follows `core.ignorecase` in its
@@ -1674,13 +1675,21 @@ fn refuse_renormalized_changes(
         );
     }
     // Git writes the files of the result by the attributes it read during the merge (measured with 2.56.1: a moved file that
-    // both sides edited is enough), so it does not follow an attributes file that the merge brings
+    // both sides edited is enough), so it does not follow an attributes file that the merge brings. One that our side
+    // deleted still counts for it, from the base or the other side
     let brought =
         theirs.added.keys().chain(theirs.modified.keys()).chain(theirs.deleted.keys()).chain(&theirs.typechanged);
     if let Some(path) = brought.into_iter().find(|path| path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes")) {
         return refuse(
             "settings: merge.renormalize",
             format!("the setting merge.renormalize is on, and the other side changed {}", path_text(path)),
+        );
+    }
+    let mut dropped = mine.deleted.keys().chain(&mine.typechanged);
+    if let Some(path) = dropped.find(|path| path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes")) {
+        return refuse(
+            "settings: merge.renormalize",
+            format!("the setting merge.renormalize is on, and your branch no longer has {}", path_text(path)),
         );
     }
     let mut paths: BTreeSet<Vec<u8>> =
@@ -2294,16 +2303,75 @@ fn merge_bases(repo: &Repository, commits: &[Oid]) -> Result<Vec<Oid>> {
 /// `merge_ort_internal`): the first two with their own merge base, the result with the third, and so on, where a merge base
 /// that is not one commit is made the same way. Each of these merges is held to every rule here. One that conflicts is
 /// refused: Git goes on with its own text for the conflict.
+///
+/// Git takes the bases oldest first. In what order it takes those of one date depends on its walk (and on a commit-graph),
+/// so every order of them has to give the same tree.
 fn merged_bases<'r>(
     repo: &'r Repository,
     bases: &[Oid],
     skip: &[&str],
     route: Route,
 ) -> Result<std::result::Result<Tree<'r>, Refusal>> {
+    let ordered = |detail: &str| {
+        Ok(refuse(
+            "criss-cross: order of the bases",
+            format!("they were merged into each other before, in commits of the same second, and {detail}"),
+        ))
+    };
+    let Some(orders) = orders_of_bases(repo, bases)? else { return ordered("there are too many of those") };
+    let mut found: Option<Tree<'r>> = None;
+    for order in &orders {
+        let tree = match merged_in_order(repo, order, skip, route)? {
+            Ok(tree) => tree,
+            refused => return Ok(refused),
+        };
+        if found.as_ref().is_some_and(|other| other.id() != tree.id()) {
+            return ordered("the result depends on which of them comes first");
+        }
+        found = Some(tree);
+    }
+    found.map(Ok).ok_or_else(|| anyhow::anyhow!("no order of the merge bases"))
+}
+
+/// The orders in which Git may take `bases`: by commit date, oldest first (commit-reach.c sorts what it found at the end),
+/// with those of one date in every order. `None` with more than three of one date. A date Git may read in another way
+/// than libgit2 (none, or outside what a commit-graph holds) could be any.
+fn orders_of_bases(repo: &Repository, bases: &[Oid]) -> Result<Option<Vec<Vec<Oid>>>> {
+    let mut dated: Vec<(i64, Oid)> = Vec::new();
+    for id in bases {
+        dated.push((repo.find_commit(*id)?.time().seconds(), *id));
+    }
+    if dated.iter().any(|(date, _)| !(1..1 << 34).contains(date)) {
+        dated.iter_mut().for_each(|(date, _)| *date = 0);
+    }
+    dated.sort_by_key(|(date, _)| *date);
+    let mut orders: Vec<Vec<Oid>> = vec![Vec::new()];
+    for tied in dated.chunk_by(|a, b| a.0 == b.0) {
+        if tied.len() > 3 {
+            return Ok(None);
+        }
+        for _ in tied {
+            // each order so far, followed by each of the tied ones it does not have
+            orders = orders
+                .iter()
+                .flat_map(|order| {
+                    let left = tied.iter().filter(|(_, id)| !order.contains(id));
+                    left.map(|(_, id)| [order.as_slice(), &[*id]].concat())
+                })
+                .collect();
+        }
+    }
+    Ok(Some(orders))
+}
+
+/// [`merged_bases`] in the order given.
+fn merged_in_order<'r>(
+    repo: &'r Repository,
+    order: &[Oid],
+    skip: &[&str],
+    route: Route,
+) -> Result<std::result::Result<Tree<'r>, Refusal>> {
     let tree = |commit: Oid| -> Result<Tree<'r>> { Ok(repo.find_commit(commit)?.tree()?) };
-    // (Git takes them oldest first)
-    let mut order: Vec<Oid> = bases.to_vec();
-    order.reverse();
     let mut done = vec![order[0]];
     let mut merged = tree(order[0])?;
     for next in &order[1..] {
@@ -2331,7 +2399,11 @@ fn merged_bases<'r>(
                 ));
             }
             Err(Refusal { reason, detail, advice }) => {
-                let detail = format!("they were merged into each other before, and in those merges {detail}");
+                const BEFORE: &str = "they were merged into each other before, and in those merges";
+                let detail = match detail.starts_with(BEFORE) {
+                    true => detail,
+                    false => format!("{BEFORE} {detail}"),
+                };
                 return Ok(Err(Refusal { reason, detail, advice }));
             }
         };

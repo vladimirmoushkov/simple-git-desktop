@@ -283,6 +283,49 @@ fn renormalize_with_ident_or_a_filter_outside_the_commits_is_as_git_or_refused()
     }
 }
 
+/// Our side deleted, added or changed the attributes file: with `merge.renormalize` Git still writes the merged file by the
+/// rule of a file that our side deleted.
+#[test]
+fn renormalize_with_our_own_attributes_file_deleted_added_or_changed_is_as_git_or_refused() {
+    let mut wrong = Vec::new();
+    for autocrlf in [false, true] {
+        for rule in ["f eol=crlf\n", "f -text\n", "f text\n"] {
+            for name in [".gitattributes", "d/.gitattributes"] {
+                for change in ["deleted", "added", "changed"] {
+                    for pick in [false, true] {
+                        let sb = Sandbox::new("merge_renormalize_ours");
+                        let pair = pair_of(&sb, |repo| {
+                            let path = if name == ".gitattributes" { "f" } else { "d/f" };
+                            let side = |rule: Option<&str>, edits: &[(usize, &'static str)]| {
+                                let mut all: Files<'static> = vec![(path, ten(edits))];
+                                all.extend(rule.map(|rule| (name, rule.to_string())));
+                                all
+                            };
+                            let (old, new) = match change {
+                                "deleted" => (Some(rule), None),
+                                "added" => (None, Some(rule)),
+                                _ => (Some(rule), Some("f eol=lf\n")),
+                            };
+                            plain(repo, &side(old, &[]), &side(new, &[(1, "ours")]), &side(old, &[(8, "theirs")]))
+                        });
+                        pair.both(|d| {
+                            git_ok(d, &["config", "merge.renormalize", "true"]);
+                            if autocrlf {
+                                git_ok(d, &["config", "core.autocrlf", "true"]);
+                            }
+                        });
+                        let answer = act(&pair, pick);
+                        if answer != Ok(change == "deleted") {
+                            wrong.push(format!("{autocrlf}, {rule:?}, {name} {change}, pick {pick}: {answer:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 72:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// One side changed only the line ends of a file, or the text of an `$Id$`, and the other deleted it: nothing is left of
 /// the change once both are converted, so Git deletes the file.
 #[test]
@@ -434,6 +477,82 @@ fn a_conflict_in_a_file_whose_mode_changed_is_gits() {
                 assert_eq!(act(&pair, pick), Ok(false), "{case}");
                 assert_eq!(git_ok(&pair.git, &["ls-files", "-u"]).lines().count(), 3, "fixture: {case}");
             }
+        }
+    }
+}
+
+/// Two merge bases of one date, joined by `merge=union`: the text shows which of them Git took first, and that is not
+/// libgit2's order. Two and three bases, the bases' own bases, `merge.default`, and with a commit-graph.
+#[test]
+fn bases_of_one_date_are_merged_in_gits_order_or_refused() {
+    for by_attribute in [true, false] {
+        for graph in [false, true] {
+            for flip in [false, true] {
+                // what the third tip makes of it: its text does not follow either order, or the bases do not meet
+                for apart in [false, true] {
+                    let sb = Sandbox::new("merge_tied_bases");
+                    let pair = pair_of(&sb, |repo| {
+                        let side = |text: &str| {
+                            let rule = if by_attribute { "* merge=union\n" } else { "" };
+                            files(&[("f", text), (".gitattributes", rule)])
+                        };
+                        let (first, second, both, back) = match apart {
+                            false => ("0\na\n", "0\nb\n", "0\na\nb\n", "0\nb\na\n"),
+                            true => ("a\n0\n", "0\nb\n", "a\n0\nb\n", "a\n0\nb\n"),
+                        };
+                        let z = commit(repo, &side("0\n"), &[], 0);
+                        let (a, b) = (commit(repo, &side(first), &[z], 0), commit(repo, &side(second), &[z], 0));
+                        let m3 = commit(repo, &side(both), &[a, b], 0);
+                        let m4 = commit(repo, &side(back), &[b, a], 0);
+                        let m5 = commit(repo, &side(back), &[b, m4], 0);
+                        if flip { (m5, m3) } else { (m3, m5) }
+                    });
+                    pair.both(|d| {
+                        if !by_attribute {
+                            git_ok(d, &["config", "merge.default", "union"]);
+                        }
+                        if graph {
+                            git_ok(d, &["commit-graph", "write", "--reachable"]);
+                        }
+                    });
+                    let case = format!("attribute {by_attribute}, graph {graph}, flip {flip}, apart {apart}");
+                    assert_eq!(
+                        git_ok(&pair.git, &["merge-base", "--all", "main", "side"]).lines().count(),
+                        2,
+                        "{case}"
+                    );
+                    let reason = refusal(&pair);
+                    assert_eq!(act(&pair, false), Ok(!apart), "{case}");
+                    assert_eq!(reason, (!apart).then_some("criss-cross: order of the bases"), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// More than three merge bases of one date are refused, three that do not meet are merged.
+#[test]
+fn several_bases_of_one_date_are_as_git_or_refused() {
+    for count in [3, 4] {
+        for step in [0, 1] {
+            let sb = Sandbox::new("merge_many_tied");
+            let pair = pair_of(&sb, |repo| {
+                const NAMES: [&str; 4] = ["b0", "b1", "b2", "b3"];
+                let root = commit(repo, &files(&[]), &[], 0);
+                let bases: Vec<Oid> = (0..count)
+                    .map(|n| commit(repo, &files(&[(NAMES[n], "b\n")]), &[root], 1 + step * n as i64))
+                    .collect();
+                let all = |own: &'static str| -> Files<'static> {
+                    NAMES[..count]
+                        .iter()
+                        .map(|name| (*name, "b\n".to_string()))
+                        .chain([(own, "o\n".to_string())])
+                        .collect()
+                };
+                (commit(repo, &all("ours"), &bases, 9), commit(repo, &all("theirs"), &bases, 9))
+            });
+            assert_eq!(git_ok(&pair.git, &["merge-base", "--all", "main", "side"]).lines().count(), count, "fixture");
+            assert_eq!(act(&pair, false), Ok(count == 4 && step == 0), "{count} bases, {step} seconds apart");
         }
     }
 }

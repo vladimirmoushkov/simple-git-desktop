@@ -229,7 +229,8 @@ const LOSSY: &[Place] = &[
     ("native_write/path_removal.rs", "spelled_exactly", 2, SHOWN),
     ("native_write/path_removal.rs", "wide", 1, WINDOWS),
     ("native_write/pick.rs", "abort_cherry_pick", 1, SHOWN),
-    ("native_write/pick.rs", "stopped", 1, "looked through for commands, empty and comment lines"),
+    ("native_write/pick.rs", "no_way_back", 1, SHOWN),
+    ("native_write/pick.rs", "list_of_picks", 1, "looked through for commands, empty and comment lines"),
     (
         "native_write/staging.rs",
         "spelled_as_on_disk",
@@ -495,6 +496,7 @@ const SETTINGS: &[Place] = &[
     ("native_write/path_removal.rs", "relative_deletes", 1, OWN),
     ("native_write/path_rules.rs", "from_config", 2, KEYWORD),
     ("native_write/pick.rs", "open", 1, KEYWORD),
+    ("native_write/pick.rs", "started_with", 1, "a value that is not text is refused by the file's name"),
     ("native_write/pick.rs", "step", 1, KEYWORD),
     ("native_write/staging.rs", "advice_setting", 1, KEYWORD),
     (

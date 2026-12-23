@@ -3,7 +3,7 @@
 //!
 //! 1. Every public method of `Git` is in one of the lists below, so a new one has to be put into one.
 //! 2. Every write is called in a repository of each kind, with arguments that work in the same SHA-1 repository, and is
-//!    refused by name with nothing changed. `Git::open` refuses a reftable repository too, so its location is made by
+//!    refused by name with nothing changed, or is proven ([`PROVEN_WITH_SHA256`]) and works. `Git::open` refuses a reftable repository too, so its location is made by
 //!    hand: the guard is there without that refusal.
 //! 3. Every read is called in both and changes nothing, so a write among the reads is found.
 
@@ -399,6 +399,9 @@ fn writes() -> Vec<Row> {
     ]
 }
 
+/// These work with SHA-256 names; that they do as Git does is shown in `native_sha256_writes`.
+const PROVEN_WITH_SHA256: &[&str] = &["stage", "stage_cancellable", "unstage", "unstage_cancellable", "commit"];
+
 /// The built-in engine does not have these for any repository, so they cannot succeed with SHA-1.
 const NOT_IN_THE_ENGINE: &[&str] = &["apply_speed_up", "remove_speed_up"];
 
@@ -662,7 +665,7 @@ fn differences(before: &Scene, taken: &std::collections::BTreeMap<PathBuf, Kept>
 type Kept = (std::time::SystemTime, Option<Vec<u8>>);
 
 #[test]
-fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one() {
+fn every_write_works_or_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one() {
     let mut wrong = refused_with(Kind::FilesSha256, "SHA-256");
     for Row { name, before, call } in writes() {
         let scene = Scene::new(Kind::FilesSha1, "guard");
@@ -682,7 +685,7 @@ fn every_write_is_refused_by_name_in_a_sha256_repository_and_works_in_a_sha1_one
 #[test]
 fn every_write_is_refused_by_name_in_a_repository_with_a_reftable() {
     let mut wrong = refused_with(Kind::ReftableSha1, "reftable");
-    // of two things it does not write it names the first
+    // of two things a write is not proven for it names the first
     wrong.extend(refused_with(Kind::ReftableSha256, "SHA-256"));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -694,12 +697,24 @@ fn refused_with(kind: Kind, word: &str) -> Vec<String> {
         let scene = Scene::new(kind, "guard");
         before(&scene);
         let taken = formats::snapshot(&scene.fixture.sandbox.root);
+        let proven = PROVEN_WITH_SHA256.contains(&name);
+        if proven && kind == Kind::FilesSha256 {
+            if let Err(error) = call(&common::native([]), &scene) {
+                wrong.push(format!("{name}: {error:#}"));
+            }
+            if differences(&scene, &taken).is_empty() {
+                wrong.push(format!("{name}: nothing was written"));
+            }
+            continue;
+        }
+        let word = if proven && kind == Kind::ReftableSha256 { "reftable" } else { word };
         match call(&common::native([]), &scene) {
             Ok(()) => wrong.push(format!("{name}: not refused, {kind:?}")),
             Err(error) => {
                 let named = unsupported(&error).is_some_and(|refusal| {
                     REFUSED_FOR_EVERY_REPOSITORY.contains(&name)
-                        || refusal.requirement.contains(word) && refusal.requirement.contains("does not write yet")
+                        || refusal.requirement.contains(word)
+                            && refusal.requirement.contains("the built-in engine does not")
                 });
                 if !named {
                     wrong.push(format!("{name}: refused for another reason, {kind:?}: {error:#}"));
@@ -760,9 +775,15 @@ fn a_repository_that_was_replaced_since_it_was_opened_is_refused() {
         std::fs::rename(&old.fixture.repo, old.fixture.sandbox.path(&["away"])).unwrap();
         std::fs::rename(&new.fixture.repo, &old.fixture.repo).unwrap();
         let taken = formats::snapshot(&old.fixture.sandbox.root);
-        let error = git.stage(&opened, &[change("src/code.txt", '.', 'M')]).expect_err("the repository is another one");
+        let error = git.create_branch(&opened, "new").expect_err("the repository is another one");
         assert!(unsupported(&error).is_some_and(|refusal| refusal.requirement.contains(word)), "{error}");
         assert_eq!(differences(&old, &taken), Vec::<PathBuf>::new());
+        if kind == Kind::FilesSha256 {
+            // what is proven works with the names of the repository that is there now
+            git.stage(&opened, &[change("src/code.txt", '.', 'M')]).unwrap();
+            assert_eq!(run(&old.fixture.repo, &["diff", "--name-only", "--", "src"]), "");
+            formats::verify(&old.fixture.repo);
+        }
     }
 }
 
@@ -792,14 +813,18 @@ fn a_sha256_repository_is_not_added_as_a_submodule() {
 fn a_blocked_write_is_one_the_guard_refuses() {
     for (kind, blocked) in [
         (Kind::FilesSha1, None),
-        (Kind::FilesSha256, Some(sgd_core::READ_ONLY)),
+        (Kind::FilesSha256, Some(sgd_core::NOT_YET_WITH_SHA256)),
         (Kind::ReftableSha1, Some(sgd_core::READ_ONLY_REFTABLE)),
     ] {
         let scene = Scene::new(kind, "blocked");
         let git = common::native([]);
-        let stage = || git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]);
-        assert_eq!(stage().is_err(), blocked.is_some());
-        assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::Stage), blocked);
+        assert_eq!(git.create_branch(&scene.repo, "new").is_err(), blocked.is_some());
+        assert_eq!(git.write_blocked(&scene.repo, sgd_core::WriteKind::CreateBranch), blocked);
+        let blocked = blocked.filter(|_| kind != Kind::FilesSha256);
+        assert_eq!(git.stage(&scene.repo, &[change("src/code.txt", '.', 'M')]).is_err(), blocked.is_some());
+        for write in [sgd_core::WriteKind::Stage, sgd_core::WriteKind::Unstage, sgd_core::WriteKind::Commit] {
+            assert_eq!(git.write_blocked(&scene.repo, write), blocked);
+        }
     }
 }
 
@@ -828,8 +853,8 @@ fn leftovers(scene: &Scene, locks: bool) -> Vec<PathBuf> {
     made
 }
 
-/// Nothing is put in order in a repository that is not written: opening, reading and the refused writes leave the files
-/// of a dead write where they are. A write in a SHA-1 repository does remove them, so they are the real thing.
+/// Nothing is put in order by what does not write: opening, reading and the refused writes leave the files of a dead write
+/// where they are. A write does remove them, so they are the real thing, and it removes the same with both formats.
 #[test]
 fn what_a_dead_write_left_stays_in_a_sha256_repository() {
     let mut wrong = Vec::new();
@@ -854,17 +879,7 @@ fn what_a_dead_write_left_stays_in_a_sha256_repository() {
             }
         }
         // these need nothing but the scene
-        let ready = [
-            "stage",
-            "unstage",
-            "commit",
-            "switch",
-            "create_branch",
-            "delete_branch",
-            "merge_branch",
-            "stash",
-            "fetch",
-        ];
+        let ready = ["switch", "create_branch", "delete_branch", "merge_branch", "stash", "fetch"];
         let rows: Vec<Row> = writes().into_iter().filter(|row| ready.contains(&row.name)).collect();
         assert_eq!(rows.len(), ready.len());
         for Row { name, call, .. } in rows {
@@ -879,6 +894,17 @@ fn what_a_dead_write_left_stays_in_a_sha256_repository() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let kept = [Kind::FilesSha1, Kind::FilesSha256].map(|kind| {
+        let scene = Scene::new(kind, "leftovers");
+        let made = leftovers(&scene, false);
+        common::native([]).stage(&scene.repo, &[change("src/code.txt", '.', 'M')]).unwrap();
+        assert!(!made[0].exists(), "{kind:?}: a write did not remove {}", made[0].display());
+        formats::verify(&scene.fixture.repo);
+        let files: Vec<bool> = made.iter().map(|path| path.exists()).collect();
+        (files, scene.fixture.neutral(&formats::refs(&scene.fixture.repo)))
+    });
+    assert_eq!(kept[0], kept[1], "what a write leaves with SHA-1 and with SHA-256 names");
 
     let scene = Scene::new(Kind::FilesSha1, "leftovers");
     let made = leftovers(&scene, false);

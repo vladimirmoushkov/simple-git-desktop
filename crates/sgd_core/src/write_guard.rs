@@ -57,15 +57,16 @@ pub enum WriteKind {
     TurnOffGitSpeedUps,
 }
 
-/// The writes a twin test has shown to leave a SHA-256 repository as Git 2.56 leaves it. None yet.
-const PROVEN_WITH_SHA256: &[WriteKind] = &[];
+/// The writes a twin test has shown to leave a SHA-256 repository as Git 2.56 leaves it
+/// (`tests/native_sha256_writes.rs`).
+const PROVEN_WITH_SHA256: &[WriteKind] = &[WriteKind::Stage, WriteKind::Unstage, WriteKind::Commit];
 
 /// The writes a twin test has shown to leave a repository with a reftable as Git 2.56 leaves it. None yet.
 const PROVEN_WITH_REFTABLE: &[WriteKind] = &[];
 
 /// What the app says at a command that [`Git::write_blocked`] disables. These two are the one place with these words.
-pub const READ_ONLY: &str = "This repository uses SHA-256 object names. Simple Git Desktop can only read it for now.";
-/// As [`READ_ONLY`], for references in a reftable.
+pub const NOT_YET_WITH_SHA256: &str = "Simple Git Desktop can't do this in a repository with SHA-256 object names yet.";
+/// As [`NOT_YET_WITH_SHA256`], for references in a reftable.
 pub const READ_ONLY_REFTABLE: &str =
     "This repository keeps its references in the reftable format. Simple Git Desktop can only read it for now.";
 
@@ -129,7 +130,7 @@ impl WriteKind {
     fn check(self, kept: Formats) -> Result<()> {
         let what = match self.missing(kept) {
             None => return Ok(()),
-            Some(Unproven::Sha256) => "uses SHA-256 object names, which the built-in engine does not write yet",
+            Some(Unproven::Sha256) => "uses SHA-256 object names, with which the built-in engine does not do this yet",
             Some(Unproven::Reftable) => {
                 "keeps its references in a reftable (extensions.refStorage), which the built-in engine does not write yet"
             }
@@ -151,7 +152,7 @@ impl Git {
     pub fn write_blocked(&self, location: &RepositoryLocation, write: WriteKind) -> Option<&'static str> {
         let kept = self.known_formats(&location.git_directory).filter(|_| self.is_native())?;
         Some(match write.missing(kept)? {
-            Unproven::Sha256 => READ_ONLY,
+            Unproven::Sha256 => NOT_YET_WITH_SHA256,
             Unproven::Reftable => READ_ONLY_REFTABLE,
         })
     }

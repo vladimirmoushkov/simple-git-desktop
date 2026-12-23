@@ -15,6 +15,7 @@
 
 ### Changed
 
+- While a merge is in progress the app no longer sends you to a terminal: it says to resolve any conflicts and commit, which Commit does. Tooltips go away when a dialog opens.
 - With the built-in engine on Windows, a refresh reads again only the files the watcher saw change since the last read, and gives the same answer as a full read. The first read after opening, a read while the watches are starting, a changed index (a commit or a stage from a terminal) and checkouts on network drives are read in full.
 - Merge, cherry-pick and stash apply with the built-in engine, where `core.ignorecase` is on (the default on Windows and macOS): two names that differ only in capitals stop the merge only when one of them is a path either side changed, or a folder of one. A clash that both sides left as it was is merged, as Git merges it (it was refused).
 - Merge, cherry-pick and stash apply with the built-in engine, when no file was moved, keep old file modes (100664) and empty folders in the folders the merge does not touch, as Git does (they were rewritten).

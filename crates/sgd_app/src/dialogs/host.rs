@@ -135,6 +135,9 @@ impl DialogHost {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
         cx.set_global(ModalOpen(next.is_some()));
+        if next.as_ref().map(|d| d.entity_id()) != self.shown.as_ref().map(|d| d.entity_id()) {
+            crate::kit::set_dialog_opened(next.as_ref().map(|_| window.mouse_position()), cx);
+        }
         self.shown = next.clone();
         self.bodies.retain(|_, (dialog, _)| !dialog.state(cx).is_closed());
         self.covered_focus.retain(|id, _| self.bodies.contains_key(id));

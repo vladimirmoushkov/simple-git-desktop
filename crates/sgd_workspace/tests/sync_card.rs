@@ -265,7 +265,7 @@ fn other_states_show_one_line_in_the_tooltip_words() {
     assert_eq!(line(build(&detached, None, None, false, false, false)).as_deref(), Some("Bare repository"));
     let mut merging = status(1, 1);
     merging.operation = Some("Merge in progress".into());
-    assert_eq!(line(simple(&merging, None)).as_deref(), Some("Merge in progress. Continue in a terminal"));
+    assert_eq!(line(simple(&merging, None)).as_deref(), Some("Merge in progress. Resolve any conflicts, then commit"));
     let mut empty = unpublished(status(0, 0));
     empty.head = None;
     assert_eq!(line(simple(&empty, None)).as_deref(), Some("This branch has no commits yet"));

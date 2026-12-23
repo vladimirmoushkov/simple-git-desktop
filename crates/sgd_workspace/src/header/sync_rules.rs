@@ -10,7 +10,9 @@
 //!
 //! The menu always lists Fetch, Pull, Push and Rewrite; an item that does not apply is disabled with the reason.
 
-use sgd_core::{MAXIMUM_REWRITE_DIVERGENCE, RepositoryStatus, is_small_remote_rewrite};
+use sgd_core::{
+    CHERRY_PICK_IN_PROGRESS, MAXIMUM_REWRITE_DIVERGENCE, MERGE_IN_PROGRESS, RepositoryStatus, is_small_remote_rewrite,
+};
 
 use super::sync_card_rules::{SyncCardKind, SyncCardRules};
 
@@ -191,7 +193,7 @@ impl SyncRules {
                 "Resolve".to_string(),
                 "IconTerminal",
                 match &status.operation {
-                    Some(operation) => format!("{operation}. Continue in a terminal"),
+                    Some(operation) => operation_line(operation),
                     None => format!("This branch and {upstream} have diverged. Resolve it in a terminal"),
                 },
             ),
@@ -358,6 +360,16 @@ pub(crate) fn n0(value: impl Into<i64>) -> String {
         out.push(character);
     }
     out
+}
+
+/// What a person is told to do about an operation in progress. A merge is finished with Commit and a cherry-pick in
+/// its band, both in the app; the others are not.
+pub(crate) fn operation_line(operation: &str) -> String {
+    match operation {
+        MERGE_IN_PROGRESS => format!("{operation}. Resolve any conflicts, then commit"),
+        CHERRY_PICK_IN_PROGRESS => format!("{operation}. Continue or abort it below the header"),
+        _ => format!("{operation}. Continue in a terminal"),
+    }
 }
 
 #[cfg(test)]

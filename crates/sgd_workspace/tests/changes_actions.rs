@@ -257,7 +257,9 @@ fn conflicts_are_marked_block_the_commit_and_stage_as_resolved(cx: &mut TestAppC
     // The status row says what is in progress, as R32 did (PARITY §5).
     let status_row = app.shell.read_with(cx, |shell, _| shell.status().clone());
     assert!(pump(cx, |cx| {
-        status_row.read_with(cx, |status, _| status.idle_text().as_ref() == "Merge in progress. Continue in Terminal.")
+        status_row.read_with(cx, |status, _| {
+            status.idle_text().as_ref() == "Merge in progress. Resolve any conflicts, then commit."
+        })
     }));
 
     sandbox.write(&repo, "shared.txt", "resolved\n");

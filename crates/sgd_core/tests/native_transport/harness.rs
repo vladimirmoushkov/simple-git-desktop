@@ -4,7 +4,9 @@
 //!
 //! How the launch count works (Windows): `init` puts the test process into a job object after the servers have
 //! started, so every process this test binary starts later (and its descendants) is counted by the job
-//! (`TotalProcesses`), while the servers and what they start are outside the job. Tests are serialised with
+//! (`TotalProcesses`), while the servers and what they start are outside the job. A server that a test starts for itself
+//! (`backend`, `fixture`, `proxy`) runs Git too: it is started by `launcher.py`, which is outside as well, so that the
+//! count holds what the engine started and nothing else. Tests are serialised with
 //! `serial()`, so a counted closure never overlaps the harness's own Git calls. On Linux the counter looks at the
 //! children of this process: the living ones, and the page faults the system adds up for those that ended
 //! (`count_launches`). Elsewhere it is not implemented, and the tests that need it fail instead of passing silently.
@@ -46,6 +48,7 @@ pub struct Init {
     pub ssh: Option<PathBuf>,
     pub python: String,
     pub servers: Servers,
+    launcher: Mutex<Launcher>,
     #[cfg(windows)]
     job: isize,
 }
@@ -97,30 +100,109 @@ impl std::ops::Deref for SshServer {
     }
 }
 
+/// The process that starts the servers of single tests (`launcher.py`).
+struct Launcher {
+    child: Child,
+    answers: BufReader<std::process::ChildStdout>,
+}
+
+impl Launcher {
+    fn new(python: &str) -> Launcher {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("launcher.py");
+        let mut command = Command::new(python);
+        command.arg("-I").arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        let mut child = quiet(&mut command).spawn().expect("start the launcher");
+        let answers = BufReader::new(child.stdout.take().unwrap());
+        Launcher { child, answers }
+    }
+
+    fn ask(&mut self, order: serde_json::Value) -> serde_json::Value {
+        use std::io::Write;
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{order}").and_then(|()| stdin.flush()).expect("ask the launcher");
+        let mut line = String::new();
+        self.answers.read_line(&mut line).expect("the launcher answers");
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("the launcher said {line:?}: {error}"))
+    }
+}
+
+/// No window of its own (Windows).
+fn quiet(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+/// The words of `command`, as the launcher takes them.
+fn words(command: &Command) -> Vec<String> {
+    std::iter::once(command.get_program()).chain(command.get_args()).map(|word| word.to_str().unwrap().into()).collect()
+}
+
+/// A server's process: started by this one, or by the launcher.
+enum Process {
+    Own(Child),
+    Launched(u32),
+}
+
+/// Starts a server and returns it with the first line it prints. The servers of `init` are started before there is a
+/// launcher, the later ones by it.
+fn launch(command: &mut Command) -> (Process, String) {
+    if let Some(init) = INIT.get() {
+        let mut launcher = init.launcher.lock().unwrap_or_else(|p| p.into_inner());
+        let answer = launcher.ask(serde_json::json!({ "start": words(command) }));
+        return (Process::Launched(answer["pid"].as_u64().unwrap() as u32), answer["line"].as_str().unwrap().into());
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = quiet(command).spawn().unwrap_or_else(|e| panic!("start {command:?}: {e}"));
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    (Process::Own(child), line)
+}
+
 /// A server process of the harness. Its stdin is the lifeline: the process exits when this test binary ends.
 pub struct Server {
     pub port: u16,
     pub root: PathBuf,
     pub log: PathBuf,
-    child: Mutex<Child>,
+    process: Mutex<Process>,
 }
 
 impl Server {
     pub fn pid(&self) -> u32 {
-        self.child.lock().unwrap().id()
+        match &*self.process.lock().unwrap() {
+            Process::Own(child) => child.id(),
+            Process::Launched(pid) => *pid,
+        }
     }
 
-    /// Ends this server (by its process handle, which is its process ID) and waits for it.
+    /// Ends this server (by its process handle) and waits for it.
     fn stop(&self) {
-        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = child.kill();
-        let _ = child.wait();
+        match &mut *self.process.lock().unwrap_or_else(|p| p.into_inner()) {
+            Process::Own(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Process::Launched(pid) => {
+                let mut launcher = init().launcher.lock().unwrap_or_else(|p| p.into_inner());
+                launcher.ask(serde_json::json!({ "stop": *pid }));
+            }
+        }
     }
 
     /// The request headers the HTTP server logged: `METHOD PATH te=<transfer-encoding> len=<content-length> body=<bytes
     /// received or ABORTED>`.
     pub fn header_log(&self) -> Vec<String> {
         fs::read_to_string(format!("{}.headers", self.log.display()))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// What each request for a pack said the client has (the HTTP server): one line of ids a request.
+    pub fn haves(&self) -> Vec<String> {
+        fs::read_to_string(format!("{}.haves", self.log.display()))
             .map(|text| text.lines().map(str::to_string).collect())
             .unwrap_or_default()
     }
@@ -385,6 +467,8 @@ pub fn init() -> &'static Init {
             ca_der,
             other_ca_der,
         };
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut launcher = Launcher::new(&python);
         #[cfg(windows)]
         let job = job::join();
         // Counter control: the job counts a start of a process. Without this a broken counter would let every
@@ -396,6 +480,11 @@ pub fn init() -> &'static Init {
             assert!(status.success());
             let after = job::total_processes(job);
             assert!(after > before, "the launch counter did not see a process start ({before} -> {after})");
+            // and what the launcher starts is not in it
+            let answer = launcher.ask(serde_json::json!({ "run": [git.to_str().unwrap(), "--version"] }));
+            assert_eq!(answer["status"], 0);
+            let launched = job::total_processes(job);
+            assert_eq!(launched, after, "the launch counter counts what the harness's launcher starts");
         }
         // The same control: one that ended and was waited for, and one that still runs.
         #[cfg(target_os = "linux")]
@@ -428,6 +517,10 @@ pub fn init() -> &'static Init {
                 {
                     server.stop();
                 }
+                // (what it started ends with it)
+                let mut launcher = init.launcher.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = launcher.child.kill();
+                let _ = launcher.child.wait();
                 // Exactly this run's folder (named by its process ID), never a pattern.
                 remove_all(&init.root);
             }
@@ -442,6 +535,7 @@ pub fn init() -> &'static Init {
             ssh,
             python,
             servers,
+            launcher: Mutex::new(launcher),
             #[cfg(windows)]
             job,
         }
@@ -576,19 +670,11 @@ fn start(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
     let log = root.join("requests.log");
     let mut command = Command::new(python);
     command.arg(script).args(extra).arg("--root").arg(root).arg("--log").arg(&log);
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = command.spawn().unwrap_or_else(|e| panic!("start {}: {e}", script.display()));
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let (process, line) = launch(&mut command);
     let port: u16 = line.strip_prefix("READY ").and_then(|rest| rest.trim().parse().ok()).unwrap_or_else(|| {
         panic!("{} did not start: {line:?} (needs Python 3 and, for SSH, paramiko)", script.display())
     });
-    Server { port, root: root.to_path_buf(), log, child: Mutex::new(child) }
+    Server { port, root: root.to_path_buf(), log, process: Mutex::new(process) }
 }
 
 /// The proxy script takes no `--root`: only `--log` and the names it maps to loopback.
@@ -602,20 +688,12 @@ pub fn start_proxy_with(python: &str, script: &Path, root: &Path, extra: &[&str]
     let log = root.join("requests.log");
     let mut command = Command::new(python);
     command.arg("-I").arg(script).arg("--log").arg(&log).args(["--map-host", "git.example.test"]).args(extra);
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = command.spawn().unwrap_or_else(|e| panic!("start {}: {e}", script.display()));
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let (process, line) = launch(&mut command);
     let port: u16 = line
         .strip_prefix("READY ")
         .and_then(|rest| rest.trim().parse().ok())
         .unwrap_or_else(|| panic!("the proxy did not start: {line:?}"));
-    Server { port, root: root.to_path_buf(), log, child: Mutex::new(child) }
+    Server { port, root: root.to_path_buf(), log, process: Mutex::new(process) }
 }
 
 // ---- a test SSH agent ---------------------------------------------------------------------------------------------

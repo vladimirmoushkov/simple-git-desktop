@@ -239,8 +239,8 @@ fn a_broken_gitmodules_is_named_by_the_refusal() {
     // (the last one is a mistake libgit2 gives the line of itself)
     for (url, line) in [("D:\\work\\library", 3), ("https://u:sec\\ret@example.invalid/x", 3), ("x\n[secret", 4)] {
         std::fs::write(path.join(".gitmodules"), modules(url)).unwrap();
-        let git = std::process::Command::new(common::git_executable());
-        let theirs = { git }.args(["status", "--porcelain"]).current_dir(&path).output().unwrap();
+        let mut git = common::command();
+        let theirs = git.args(["status", "--porcelain"]).current_dir(&path).output().unwrap();
         let said = String::from_utf8_lossy(&theirs.stderr);
         assert!(!theirs.status.success() && said.contains(&format!("line {line} in file")), "{said}");
         let built_in = native();

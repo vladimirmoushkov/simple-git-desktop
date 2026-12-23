@@ -270,7 +270,7 @@ fn git_and_batches_write_one_store_at_the_same_time() {
 }
 
 /// What makes the person's Git fail on Windows, one after the other instead of by chance: whoever has `tables.list` open
-/// must let others replace it. Git's own reads do, and so must libgit2's (third_party/libgit2-sys/README.md, patch 21).
+/// must let others replace it. Git's own reads do, and so must libgit2's (third_party/libgit2-sys/README.md, patch 22).
 #[cfg(windows)]
 #[test]
 fn a_file_that_is_being_read_can_be_replaced() {

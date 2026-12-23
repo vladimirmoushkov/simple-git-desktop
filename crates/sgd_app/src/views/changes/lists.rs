@@ -22,10 +22,11 @@ use sgd_workspace::workflow::{ChangeSection, ChangeSelection, ChangesWorkflow, F
 
 use super::ChangesTab;
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::focus_stop;
 use crate::controls::menu::{MenuChoice, MenuEntry, MenuItemSpec};
 use crate::kit::{self, badge, ic, icon, icon_button, path_text, tip};
 use crate::palette::Palette;
-use crate::views::command::{BindCommand as _, command};
+use crate::views::command::{BindCommand as _, command, execute};
 use crate::views::rows::{current_row_marks, selection_bar, status_letter};
 
 pub(super) fn section_name(section: ChangeSection) -> &'static str {
@@ -70,6 +71,7 @@ impl ChangesTab {
         };
         let name = probe_prefix(section);
         let sid = section as usize;
+        let tab = cx.entity();
         let header = div()
             .flex_none()
             .h(px(28.))
@@ -88,7 +90,7 @@ impl ChangesTab {
             )
             .child(div().ml(px(6.)).child(badge(count.to_string(), &palette)))
             .child(div().flex_1())
-            .child(
+            .child(focus_stop(
                 icon_button(
                     ("stage-all", sid),
                     all_icon,
@@ -106,11 +108,19 @@ impl ChangesTab {
                     }
                     spec
                 })
-                .bind_command(all_id, cx),
-            )
+                .bind_command(all_id, cx)
+                .child(super::corner_probe(format!("all:{name}"))),
+                &self.header_stops[sid * 2],
+                all.enabled,
+                move |window, cx| {
+                    execute(all_id, window, cx);
+                },
+                window,
+                cx,
+            ))
             .child(
                 // The probe comes first: an absolute child without insets sits where the flow would put it.
-                div().relative().flex_none().child(super::corner_probe(format!("more:{name}"))).child(
+                div().relative().flex_none().child(super::corner_probe(format!("more:{name}"))).child(focus_stop(
                     icon_button(
                         ("more", sid),
                         ic::MORE,
@@ -124,7 +134,14 @@ impl ChangesTab {
                     .a11y(A11y::button(more_name).expanded(false))
                     .tooltip(tip(more_tip))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_section_menu(section, window, cx))),
-                ),
+                    &self.header_stops[sid * 2 + 1],
+                    true,
+                    move |window, cx| {
+                        tab.update(cx, |this, cx| this.open_section_menu(section, window, cx));
+                    },
+                    window,
+                    cx,
+                )),
             );
         let list = uniform_list(
             name,

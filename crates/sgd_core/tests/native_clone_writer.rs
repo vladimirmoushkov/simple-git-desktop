@@ -308,7 +308,13 @@ fn twin_by(sandbox: &Sandbox, name: &str, remote: &Path, state: &dyn Fn(&Path) -
         set_workers(None);
         notes = answer.unwrap_or_else(|error| panic!("{name}, {writers} writers: {error:#}"));
         // (before the status, which refreshes the index)
-        assert_eq!(not_as_recorded(&ours), their_record, "{name}, {writers} writers: changed files (right: Git's)");
+        let mut mine = not_as_recorded(&ours);
+        if cfg!(windows) && name.starts_with("equal") && mine.0.is_empty() {
+            // Git wrote one file twice: whether the first entry fits the second file is whether the clock ticked between
+            assert!(their_record.0.lines().all(|line| line.ends_with("\tSAME.txt")), "{their_record:?}");
+            mine = their_record.clone();
+        }
+        assert_eq!(mine, their_record, "{name}, {writers} writers: changed files (right: Git's)");
         let mine = state(&ours);
         assert_eq!(mine.0, theirs.0, "{name}, {writers} writers: the files (right: Git's)");
         assert_eq!(mine.1, theirs.1, "{name}, {writers} writers: the index (right: Git's)");

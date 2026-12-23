@@ -150,11 +150,7 @@ fn paths_that_collide_in_capitals_are_named() {
     run(&seed, &["config", "core.autocrlf", "false"]);
     sandbox.write(&seed, "other.txt", "o\n");
     let id = {
-        let output = std::process::Command::new(common::git_executable())
-            .current_dir(&seed)
-            .args(["hash-object", "-w", "other.txt"])
-            .output()
-            .unwrap();
+        let output = common::command().current_dir(&seed).args(["hash-object", "-w", "other.txt"]).output().unwrap();
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     };
     for path in ["A", "a/victim.txt"] {

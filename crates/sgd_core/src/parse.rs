@@ -190,6 +190,9 @@ fn object_or_none(id: &str) -> Option<String> {
     (matches!(id.len(), 40 | 64) && id.chars().any(|c| c != '0')).then(|| id.to_string())
 }
 
+/// What `RepositoryStatus::operation` says while a merge is in progress.
+pub const MERGE_IN_PROGRESS: &str = "Merge in progress";
+
 /// C#: `Operation`: a merge, rebase, cherry-pick or revert in progress. What cannot be read is an error, never "none":
 /// the caller would go on over an operation it did not see.
 pub(crate) fn operation(git_directory: &Path) -> Result<Option<String>> {
@@ -197,7 +200,7 @@ pub(crate) fn operation(git_directory: &Path) -> Result<Option<String>> {
         return Ok(Some("Rebase or patch application in progress".into()));
     }
     if git_directory.join("MERGE_HEAD").is_file() {
-        return Ok(Some("Merge in progress".into()));
+        return Ok(Some(MERGE_IN_PROGRESS.into()));
     }
     let unread = |what: &str, error: std::io::Error| {
         crate::process::git_error(

@@ -350,7 +350,7 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
         None,
     );
     assert!(conflict.summary.starts_with("The merge stopped at conflicts."), "{}", conflict.summary);
-    assert!(conflict.summary.contains("git merge --abort"), "{}", conflict.summary);
+    assert!(conflict.summary.contains("abort the merge"), "{}", conflict.summary);
     assert!(conflict.details.starts_with("Auto-merging shared.txt"), "Git's words stay in the details");
     assert_eq!(
         OperationError::from_text(
@@ -360,6 +360,15 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
         .summary,
         "error: Entry 'a.txt' not uptodate. Cannot merge."
     );
+    // A refused Abort or Skip that says what to do, after Git's words: that is the headline, Git's words the details.
+    let refused = OperationError::from_text(
+        "error: Entry 'a.txt' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision 'HEAD'.\n\
+         a.txt was changed after it was merged or staged, and going back would lose that change. Copy what you want to \
+         keep to another place, stage a.txt, and try again.",
+        None,
+    );
+    assert!(refused.summary.starts_with("a.txt was changed"), "{}", refused.summary);
+    assert!(refused.details.starts_with("error: Entry 'a.txt' not uptodate."), "{}", refused.details);
     // The app's own explanation comes first, Git's output after a blank line: the explanation is the headline.
     assert_eq!(
         OperationError::from_text(

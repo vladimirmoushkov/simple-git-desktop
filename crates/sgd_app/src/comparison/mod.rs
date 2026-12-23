@@ -37,7 +37,7 @@ pub use self::view::ViewProbe;
 use self::view::{DiffEvent, DiffView};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::menu::{MenuChoice, MenuItemSpec};
-use crate::controls::{CommandMenu, MenuEntry, focus_stop};
+use crate::controls::{CommandMenu, MenuEntry, focus_stop, focus_stop_inside};
 use crate::kit::tip;
 use crate::palette::Palette;
 use crate::views::command;
@@ -772,7 +772,9 @@ impl ComparisonPane {
         let stop = |index: usize, button: gpui::Stateful<gpui::Div>, enabled: bool, act: Act, cx: &App| {
             let pane = pane.clone();
             let press = move |window: &mut Window, cx: &mut App| pane.update(cx, |this, cx| act(this, window, cx));
-            focus_stop(button, &self.toolbar_stops[index], enabled, press, window, cx)
+            // The three layout segments touch: their ring stays inside, or the next one covers half of it.
+            let ringed = if index < 3 { focus_stop_inside } else { focus_stop };
+            ringed(button, &self.toolbar_stops[index], enabled, press, window, cx)
         };
         let toggle =
             |id: &'static str, icon: &'static str, checked: bool, tip_text: &'static str, name: &'static str| {

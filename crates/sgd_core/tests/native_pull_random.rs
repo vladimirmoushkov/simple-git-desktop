@@ -415,7 +415,7 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
 
 fn try_git(directory: &Path, args: &[&str]) -> String {
     let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .arg("-C")
         .arg(directory)
         .current_dir(directory)
@@ -433,7 +433,7 @@ fn try_git(directory: &Path, args: &[&str]) -> String {
 /// `git pull --progress --ff-only --no-rebase`: whether it worked, and what it said on standard error.
 fn git_pull(clone: &Path) -> (bool, String) {
     let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-    let output = std::process::Command::new(common::git_executable())
+    let output = common::command()
         .arg("-C")
         .arg(clone)
         .current_dir(clone)

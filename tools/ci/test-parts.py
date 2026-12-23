@@ -22,11 +22,13 @@ import time
 CORE = "sgd_core"
 PROFILE = ["--locked", "--profile", "dev-opt"]
 
-# The programs that use the fixture servers: run by the network step, with SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 and one test at a time
-# (the servers use ports and the files of one folder).
+# The programs that use the fixture servers: run by the network step, with SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1 and one
+# test at a time (the servers use ports and the files of one folder). A program that asks for that variable and is not
+# here passes without having tested anything.
 NETWORK = {
     "native_transport", "native_g2", "native_recheck", "native_nonutf8",
-    "native_redirect_crash", "native_savesignin", "native_submodule_net", "native_refnames",
+    "native_redirect_crash", "native_savesignin", "native_submodule_net", "native_refnames", "native_http_proxy",
+    "native_http_settings",
 }
 
 # Seconds on the Windows runner, for the programs that take long, to make shares of about the same length. A program

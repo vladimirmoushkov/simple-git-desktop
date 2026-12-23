@@ -109,6 +109,8 @@ fn state(clone: &Path) -> BTreeMap<String, String> {
                             // (the command before the colon is `fetch --atomic` in one and `fetch origin` in the other)
                             format!("{} {}", ids.get(..81).unwrap_or(ids), message.rsplit(": ").next().unwrap())
                         }
+                        // (a line without a message has no tab: its time is left out, too)
+                        None if line.len() > 81 => line[..81].to_string(),
                         None => line.to_string(),
                     })
                     .collect();

@@ -556,6 +556,21 @@ impl<'a> Link<'a> {
     }
 
     fn http_credentials(&self, url: &str, username: Option<&str>, allowed: CredentialType) -> Result<Cred, GitError> {
+        // Asked here, the server has refused the person's own header. Git sends no other sign-in with it (curl leaves its own
+        // `Authorization` out when there is one), so a new try would be the same request.
+        if self.has_own_authorization() {
+            return Err(self.fail(
+                refused(
+                    "http.extraHeader",
+                    format!(
+                        "{} did not accept the Authorization header that http.extraHeader sets for it. No other sign-in was \
+                         sent. Correct the header, or remove it to sign in another way.",
+                        self.host
+                    ),
+                ),
+                "the Authorization header of http.extraHeader was refused",
+            ));
+        }
         let tries = self.state.http_tries.get();
         self.state.http_tries.set(tries + 1);
         *self.state.current_url.borrow_mut() = Some(anonymize_url(url));
@@ -882,6 +897,11 @@ impl<'a> Link<'a> {
     pub(crate) fn choose_proxy(&mut self, config: &Config, remote: &str) -> Result<()> {
         self.settings.proxy =
             Some(crate::network_policy::proxy::proxy_for(self.git, config, &self.connect_url, remote)?);
+        // (all settings for the address, user name included, are read by now) libgit2 answers a refusal with the sign-in in
+        // the address by itself; beside the person's own header Git sends none
+        if self.has_own_authorization() {
+            self.connect_url = anonymize_url(&self.connect_url);
+        }
         Ok(())
     }
 
@@ -906,6 +926,12 @@ impl<'a> Link<'a> {
             Some(crate::network_policy::proxy::ProxyChoice::DirectWithoutRedirect(_)) => git2::RemoteRedirect::None,
             _ => git2::RemoteRedirect::Initial,
         }
+    }
+
+    fn has_own_authorization(&self) -> bool {
+        let is_one =
+            |line: &String| line.split(':').next().is_some_and(|name| name.eq_ignore_ascii_case("Authorization"));
+        self.settings.extra_headers.iter().any(is_one)
     }
 
     pub(crate) fn headers(&self) -> Vec<&str> {

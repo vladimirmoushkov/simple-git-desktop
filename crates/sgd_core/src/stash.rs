@@ -6,6 +6,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
 use crate::native::{ReadRoute, file_stamp};
+use crate::native_write::declined;
 use crate::object_id::Format;
 use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{GitResult, git_error};
@@ -211,7 +212,8 @@ impl Git {
                 return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
             }
             if self.is_native() {
-                return crate::native_stash_apply::apply(self, location, stash, drop, cancel);
+                return crate::native_stash_apply::apply(self, location, stash, drop, cancel)
+                    .map_err(|error| declined::in_words(error, declined::APPLY));
             }
             self.verify_stash(&directory, stash)?;
             if !self.unmerged_paths(&directory)?.is_empty() {

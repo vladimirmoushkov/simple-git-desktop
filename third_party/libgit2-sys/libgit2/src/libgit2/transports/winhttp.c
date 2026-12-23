@@ -426,6 +426,22 @@ static int apply_credentials(
 	return error;
 }
 
+/* Simple Git Desktop: whether no custom header before this one has its name */
+static bool is_first_of_its_name(const git_strarray *headers, size_t which)
+{
+	const char *header = headers->strings[which];
+	size_t i, len = strcspn(header, ":");
+
+	for (i = 0; i < which; i++) {
+		if (headers->strings[i] &&
+		    strcspn(headers->strings[i], ":") == len &&
+		    !git__strncasecmp(headers->strings[i], header, len))
+			return false;
+	}
+
+	return true;
+}
+
 static int winhttp_stream_connect(winhttp_stream *s)
 {
 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
@@ -648,8 +664,15 @@ static int winhttp_stream_connect(winhttp_stream *s)
 			if ((error = git_utf8_to_16_alloc(&custom_header_wide, git_str_cstr(&buf))) < 0)
 				goto on_error;
 
+			/*
+			 * Simple Git Desktop: the first one of its name replaces what
+			 * is there, the others are added. Upstream replaced the ones
+			 * before it, and only the last one of a name was sent.
+			 */
 			if (!WinHttpAddRequestHeaders(s->request, custom_header_wide, (ULONG)-1L,
-				WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+				WINHTTP_ADDREQ_FLAG_ADD |
+				(is_first_of_its_name(&t->owner->connect_opts.custom_headers, i) ?
+					WINHTTP_ADDREQ_FLAG_REPLACE : 0))) {
 				git_error_set(GIT_ERROR_OS, "failed to add a header to the request");
 				git__free(custom_header_wide);
 				/* Simple Git Desktop: it holds the header's length (see the proxy above) */

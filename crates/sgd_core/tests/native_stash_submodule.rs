@@ -159,7 +159,7 @@ fn apply_both(label: &str, before: Step, ends: Ends) {
             }
             (Ends::NotYet(words), Ok(_), Err(error)) => {
                 let text = format!("{error:#}");
-                assert!(text.contains(words) && text.contains("nothing was changed"), "{label}: {text}");
+                assert!(text.contains(words) && text.contains("Nothing was changed"), "{label}: {text}");
                 assert_eq!(state(&s.native), untouched, "{label}: the refusal changed something");
             }
             (_, theirs, ours) => panic!("{label}: Git gave {theirs:?}, the engine {ours:?}"),

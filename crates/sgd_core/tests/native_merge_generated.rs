@@ -1416,16 +1416,15 @@ fn compare_generated(profile: &str) {
     let threads: usize = std::env::var("SGD_GEN_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
     let only: Option<usize> = std::env::var("SGD_GEN_ONLY").ok().and_then(|s| s.parse().ok());
     println!("seed {seed}, rounds {rounds}, threads {threads}, profile {profile:?}");
-    // libgit2 reads no configuration of the person running the test
-    {
-        let home = environment().home.clone();
-        for level in [git2::ConfigLevel::Global, git2::ConfigLevel::XDG, git2::ConfigLevel::System] {
-            // SAFETY: called before any repository is opened by this test process
-            unsafe {
-                let _ = git2::opts::set_search_path(level, &home);
-            }
-        }
-    }
+    // The engine puts libgit2's search paths in place (the test's own home, no system file) before any repository is opened,
+    // once for the tests of this file, which run at once: libgit2 keeps the paths in global buffers without a lock, so a
+    // second writer, or a reader beside the first, works on memory that may just have been given back. Every later engine
+    // finds the same paths and leaves them.
+    static PATHS: std::sync::Once = std::sync::Once::new();
+    PATHS.call_once(|| {
+        environment();
+        native().configured_author(None).expect("the engine sets the search paths");
+    });
     let totals = Mutex::new(Totals::default());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let numbers: Vec<usize> = match only {

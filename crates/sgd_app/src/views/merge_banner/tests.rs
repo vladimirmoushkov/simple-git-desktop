@@ -9,7 +9,7 @@ use sgd_workspace::workflow::{AbortMergeDialog, MergeLoss};
 
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::probe::UiBounds;
-use crate::views::test_support::{Sandbox, ViewHarness, common};
+use crate::views::test_support::{Sandbox, ViewHarness, common, primary};
 use common::run;
 
 /// main and side both changed f.txt, so merging side stops; the merge added `extra` new files cleanly.
@@ -170,6 +170,11 @@ fn abort_shows_the_new_list_when_there_is_more_to_lose_by_then(cx: &mut TestAppC
         assert!(dialog.dialog().has_error());
     });
     assert!(merging(&checkout));
+    view.settle();
+    let (said, buttons) = (view.bounds("dialog:status").unwrap(), view.bounds("dialog:buttons").unwrap());
+    assert!(said.right() <= buttons.left(), "the sentence runs under the buttons: {said:?} {buttons:?}");
+    let status = view.shell.read_with(&view.cx, |shell, _| shell.status().clone());
+    assert_ne!(status.read_with(&view.cx, |status, _| status.idle_text().to_string()), "Merge aborted");
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -187,4 +192,52 @@ fn abort_is_not_offered_to_confirm_when_the_count_fails(cx: &mut TestAppContext)
         assert!(dialog.message().starts_with("What would be lost could not be counted"), "{}", dialog.message());
         assert!(!dialog.can_accept(cx));
     });
+}
+
+/// The row and the band say "resolve, then commit": that works, and the commit has both parents.
+#[sgd_selfcheck_macros::view_test]
+fn a_resolved_merge_is_finished_with_commit(cx: &mut TestAppContext) {
+    let (_sandbox, checkout) = stopped("merge_commit", 1);
+    std::fs::write(checkout.join("f.txt"), "both\n").unwrap();
+    run(&checkout, &["add", "f.txt"]);
+    let mut view = open(cx, &checkout);
+    let composer = view.shell.read_with(&view.cx, |shell, _| shell.composer().clone());
+    let ready = composer.clone();
+    assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
+    composer.update(&mut view.cx, |composer, cx| composer.request_message_focus(cx));
+    view.settle();
+    view.cx.simulate_input("Merge side");
+    view.press(&format!("{}-enter", primary()));
+    assert!(view.wait_until(|_, _| !merging(&checkout)), "Commit did not finish the merge");
+    view.settle();
+    assert!(view.bounds("merge:abort").is_none(), "the band is gone");
+    run(&checkout, &["rev-parse", "HEAD^2"]);
+    assert_eq!(run(&checkout, &["log", "-1", "--format=%s"]).trim(), "Merge side");
+}
+
+/// A dialog opens over whatever tooltip is up or about to be: the tooltip goes.
+#[sgd_selfcheck_macros::view_test]
+fn a_dialog_takes_the_tooltip_of_what_is_behind_it(cx: &mut TestAppContext) {
+    let (_sandbox, checkout) = stopped("merge_tooltip", 0);
+    let mut view = open(cx, &checkout);
+    let button = view.bounds("merge:abort").unwrap().center();
+    let shown = |view: &mut ViewHarness| {
+        view.cx.executor().advance_clock(std::time::Duration::from_millis(700));
+        view.cx.run_until_parked();
+        view.settle();
+        view.bounds("tooltip:text").is_some()
+    };
+    view.cx.simulate_mouse_move(button, None, gpui::Modifiers::none());
+    assert!(shown(&mut view), "the button has no tooltip to begin with");
+    // Clicked before the tooltip came: the pointer rests where the button is, now behind the dialog.
+    view.cx.simulate_mouse_move(gpui::point(gpui::px(1.), gpui::px(1.)), None, gpui::Modifiers::none());
+    assert!(!shown(&mut view));
+    view.click("merge:abort");
+    counted(&mut view);
+    assert!(!shown(&mut view), "a tooltip stands over the dialog");
+    // The dialog's own tooltips still come.
+    view.press("escape");
+    view.settle();
+    view.cx.simulate_mouse_move(gpui::point(button.x - gpui::px(1.), button.y), None, gpui::Modifiers::none());
+    assert!(shown(&mut view), "no tooltip after the dialog");
 }

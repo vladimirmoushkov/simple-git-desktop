@@ -97,7 +97,7 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
     registry.register(spec(
         LOCK_WORKTREE,
         "Lock…",
-        "Lock the worktree so Git does not prune or move it",
+        "Lock the worktree so that it is not pruned or moved",
         "IconLock",
         write,
     ))?;

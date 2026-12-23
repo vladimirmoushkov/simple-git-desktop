@@ -1,5 +1,6 @@
-//! A file (or a link) that becomes a submodule: the file goes and an empty folder comes, as with Git, whichever operation
-//! moves the working folder.
+//! A file (or a link, or a folder of files) that becomes a submodule: the files go and an empty folder comes, as with Git,
+//! whichever operation moves the working folder; and a submodule that becomes a folder of files. Also a folder of tracked
+//! files with a file in its place on the disk.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -23,6 +24,346 @@ fn stands(path: &Path) -> String {
         Ok(meta) if meta.is_file() => "a file".into(),
         Ok(_) => format!("a folder of {}", std::fs::read_dir(path).unwrap().count()),
     }
+}
+
+/// Moves to `side`: `switch`, `fast-forward`, `merge` or `pick`.
+fn by_git(d: &Path, action: &str, time: i64) -> Out {
+    let args: &[&str] = match action {
+        "switch" => &["switch", "-q", "side"],
+        "pick" => &["cherry-pick", "side"],
+        _ => &["merge", "--no-edit", "refs/heads/side"],
+    };
+    git_dated_try(d, time, args)
+}
+
+fn by_the_engine(d: &Path, action: &str, time: i64) -> anyhow::Result<()> {
+    let git = native_dated(time);
+    let at = git.open(d).unwrap();
+    let cancel = sgd_core::Cancel::new();
+    match action {
+        "switch" => sgd_core::native_write::switch_branch(&git, &at, "side", &cancel).map(drop),
+        "pick" => {
+            let side = git_ok(d, &["rev-parse", "side"]).trim().to_string();
+            let options = sgd_core::CherryPickOptions { record_origin: false, ..Default::default() };
+            git.cherry_pick(&at, &[side], &options, None, &cancel).map(drop)
+        }
+        _ => sgd_core::native_write::merge_branch(&git, &at, "main", &head_id(d), "side", None, &cancel).map(drop),
+    }
+}
+
+/// Every name below `folder`, folders too (Git's status does not show an empty one, nor anything in a submodule).
+fn names_below(folder: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut names = Vec::new();
+    for entry in entries.map(|entry| entry.unwrap()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type().unwrap();
+        names.push(format!("{name}{}", if kind.is_dir() { "/" } else { "" }));
+        if kind.is_dir() && name != ".git" {
+            names.extend(names_below(&entry.path()).into_iter().map(|below| format!("{name}/{below}")));
+        }
+    }
+    names.sort();
+    names
+}
+
+fn whole_state(d: &Path) -> String {
+    format!("{}\n{:?}", snapshot(d), names_below(d))
+}
+
+/// `main` has the folder `f`, `side` a submodule there; or (`back`) the reverse. `sub` is the repository of the submodule,
+/// beside the copies.
+fn folder_and_submodule(sb: &Sandbox, action: &str, back: bool, inner: bool) -> Pair {
+    let sub = sb.root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git_ok(&sub, &["init", "-q", "-b", "main"]);
+    write(&sub, "x.txt", "x\n");
+    git_ok(&sub, &["add", "-A"]);
+    commit(&sub, T0, "sub");
+    let head = git_ok(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+    let pair = Pair::empty(sb);
+    pair.both(|d| {
+        let folder = |d: &Path| {
+            write(d, "f/a.txt", "a\n");
+            write(d, "f/b/c.txt", "c\n");
+            git_ok(d, &["add", "-A"]);
+            if inner {
+                git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{COMMIT},f/in")]);
+            }
+        };
+        let submodule = |d: &Path| {
+            git_ok(d, &["rm", "-r", "-q", "--cached", "--ignore-unmatch", "f"]);
+            git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},f")]);
+        };
+        write(d, ".gitignore", "*.ig\n");
+        write(d, "other.txt", "other\n");
+        git_ok(d, &["add", "-A"]);
+        if back {
+            submodule(d)
+        } else {
+            folder(d)
+        }
+        commit(d, T0, "base");
+        git_ok(d, &["reset", "-q", "--hard"]);
+        git_ok(d, &["branch", "side"]);
+        if matches!(action, "merge" | "pick") {
+            write(d, "main.txt", "main\n");
+            git_ok(d, &["add", "main.txt"]);
+            commit(d, T0 + 60, "main");
+        }
+        git_ok(d, &["symbolic-ref", "HEAD", "refs/heads/side"]);
+        git_ok(d, &["read-tree", "side"]);
+        if back {
+            git_ok(d, &["rm", "-q", "--cached", "f"]);
+            folder(d);
+            git_ok(d, &["rm", "-q", "--cached", "--ignore-unmatch", "main.txt"]);
+        } else {
+            submodule(d);
+        }
+        commit(d, T0 + 120, "side");
+        git_ok(d, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let _ = std::fs::remove_dir_all(d.join("f"));
+        git_ok(d, &["reset", "-q", "--hard", "main"]);
+    });
+    pair
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Expected {
+    /// As Git, which goes on.
+    Same,
+    /// Refused, with nothing changed (or, where Git refuses too, exactly what Git leaves); Git may go on.
+    Stops,
+}
+
+/// Its name, what is expected, and what is done to a copy first.
+type Case<'a> = (&'a str, Expected, &'a dyn Fn(&Path, &Path));
+
+/// Each case for a switch, a fast-forward, a merge and a pick. `prepare` works on one copy (and has the folder with the
+/// submodule's repository).
+fn check(cases: &[Case<'_>], back: bool, inner: bool) {
+    let mut wrong = Vec::new();
+    for (case, expected, prepare) in cases {
+        for action in ["switch", "fast-forward", "merge", "pick"] {
+            let sb = Sandbox::new("folder_and_submodule");
+            let pair = folder_and_submodule(&sb, action, back, inner);
+            pair.both(|d| prepare(d, &sb.root.join("sub")));
+            let before = whole_state(&pair.native);
+            let gits = by_git(&pair.git, action, T0 + 600);
+            let ours = by_the_engine(&pair.native, action, T0 + 600);
+            let after = whole_state(&pair.native);
+            let told = format!("{case}, {action}: Git {} {:?}, the engine {ours:?}", gits.code, gits.text());
+            match (expected, &ours) {
+                (Expected::Same, Ok(())) if gits.ok() => {
+                    let by_git = whole_state(&pair.git);
+                    if by_git != after {
+                        wrong.push(format!("{told}\n--- Git:\n{by_git}\n--- the engine:\n{after}"));
+                    }
+                }
+                (Expected::Stops, Err(_)) if before == after => {}
+                // (a merge Git refuses for a staged change leaves its line in HEAD's reflog; so does the engine)
+                (Expected::Stops, Err(_)) if !gits.ok() && after == whole_state(&pair.git) => {}
+                (Expected::Stops, Err(_)) => wrong.push(format!("{told}\n--- before:\n{before}\n--- after:\n{after}")),
+                _ => wrong.push(format!("{told}: expected {expected:?}")),
+            }
+            println!("{told}");
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A folder of tracked files that becomes a submodule (its code moved to a repository of its own). Anything in it that is
+/// not tracked stops the move: Git leaves it in the submodule's folder, where no status shows it any more.
+#[test]
+fn a_folder_that_becomes_a_submodule_gives_way_unless_it_holds_more() {
+    use Expected::*;
+    let append = |d: &Path, name: &str| {
+        let text = read(d, name) + "more\n";
+        write(d, name, &text);
+    };
+    check(
+        &[
+            ("as it was", Same, &|_, _| {}),
+            ("a file deleted", Same, &|d, _| std::fs::remove_file(d.join("f/a.txt")).unwrap()),
+            ("the folder deleted", Same, &|d, _| std::fs::remove_dir_all(d.join("f")).unwrap()),
+            ("an empty folder in it", Same, &|d, _| std::fs::create_dir_all(d.join("f/e/e")).unwrap()),
+            ("an untracked file", Stops, &|d, _| write(d, "f/new.txt", "mine\n")),
+            ("an untracked file below", Stops, &|d, _| write(d, "f/b/new.txt", "mine\n")),
+            ("an untracked folder", Stops, &|d, _| write(d, "f/n/new.txt", "mine\n")),
+            ("an ignored file", Stops, &|d, _| write(d, "f/b/x.ig", "mine\n")),
+            ("a repository in it", Stops, &|d, _| {
+                std::fs::create_dir_all(d.join("f/n")).unwrap();
+                git_ok(&d.join("f/n"), &["init", "-q"]);
+            }),
+            ("a repository at its name", Stops, &|d, _| {
+                git_ok(&d.join("f"), &["init", "-q"]);
+            }),
+            ("the submodule's own repository at its name", Same, &|d, sub| {
+                let away = d.parent().unwrap().join(format!("clone-{}", d.file_name().unwrap().to_string_lossy()));
+                git_ok(d, &["clone", "-q", sub.to_str().unwrap(), away.to_str().unwrap()]);
+                std::fs::rename(away.join(".git"), d.join("f/.git")).unwrap();
+            }),
+            ("a changed file", Stops, &|d, _| append(d, "f/a.txt")),
+            ("a changed file below", Stops, &|d, _| append(d, "f/b/c.txt")),
+            ("a staged change", Stops, &|d, _| {
+                append(d, "f/a.txt");
+                git_ok(d, &["add", "f/a.txt"]);
+            }),
+            ("a file staged as deleted", Stops, &|d, _| {
+                git_ok(d, &["rm", "-q", "--cached", "f/a.txt"]);
+            }),
+            ("a new file staged", Stops, &|d, _| {
+                write(d, "f/new.txt", "mine\n");
+                git_ok(d, &["add", "f/new.txt"]);
+            }),
+            ("a file spelled in capitals", Stops, &|d, _| {
+                git_ok(d, &["config", "core.ignorecase", "true"]);
+                std::fs::rename(d.join("f/a.txt"), d.join("f/A.txt")).unwrap();
+            }),
+            ("the folder spelled in capitals", Stops, &|d, _| {
+                git_ok(d, &["config", "core.ignorecase", "true"]);
+                std::fs::rename(d.join("f"), d.join("g")).unwrap();
+                std::fs::rename(d.join("g"), d.join("F")).unwrap();
+            }),
+        ],
+        false,
+        false,
+    );
+}
+
+/// A link where the folder, or a folder in it, was: nothing is removed through it.
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_place_of_a_folder_that_becomes_a_submodule_stops_the_move() {
+    use Expected::*;
+    let away = |d: &Path, name: &str| {
+        let to = d.parent().unwrap().join(format!("away-{}", d.file_name().unwrap().to_string_lossy()));
+        std::fs::rename(d.join(name), &to).unwrap();
+        std::os::unix::fs::symlink(&to, d.join(name)).unwrap();
+        assert!(d.join(name).join(if name == "f" { "a.txt" } else { "c.txt" }).exists(), "fixture");
+    };
+    check(
+        &[
+            ("a link for the folder", Stops, &|d, _| away(d, "f")),
+            ("a link for a folder in it", Stops, &|d, _| away(d, "f/b")),
+            ("an untracked link in it", Stops, &|d, _| std::os::unix::fs::symlink("a.txt", d.join("f/l")).unwrap()),
+        ],
+        false,
+        false,
+    );
+}
+
+/// A folder with a submodule of its own that becomes one as a whole.
+#[test]
+fn a_folder_with_a_submodule_in_it_becomes_one_when_that_is_empty() {
+    use Expected::*;
+    check(
+        &[
+            ("not checked out", Same, &|_, _| {}),
+            ("checked out", Stops, &|d, sub| {
+                std::fs::remove_dir(d.join("f/in")).unwrap();
+                git_ok(d, &["clone", "-q", sub.to_str().unwrap(), "f/in"]);
+            }),
+        ],
+        false,
+        true,
+    );
+}
+
+/// The way back: a submodule that becomes a folder of files, with an empty folder or none there; what is in the folder
+/// stops it.
+#[test]
+fn a_submodule_that_becomes_a_folder_gives_way_when_it_is_empty() {
+    use Expected::*;
+    check(
+        &[
+            ("not checked out", Same, &|_, _| {}),
+            ("its folder gone", Same, &|d, _| std::fs::remove_dir(d.join("f")).unwrap()),
+            ("checked out", Stops, &|d, sub| {
+                std::fs::remove_dir(d.join("f")).unwrap();
+                git_ok(d, &["clone", "-q", sub.to_str().unwrap(), "f"]);
+            }),
+            ("a file in it", Stops, &|d, _| write(d, "f/new.txt", "mine\n")),
+            ("a file of the same name", Stops, &|d, _| write(d, "f/a.txt", "a\n")),
+            ("an ignored file", Stops, &|d, _| write(d, "f/x.ig", "mine\n")),
+            ("a file in its place", Stops, &|d, _| {
+                std::fs::remove_dir(d.join("f")).unwrap();
+                write(d, "f", "mine\n");
+            }),
+        ],
+        true,
+        false,
+    );
+}
+
+/// A file (or a link) stands where the folder of a tracked file was: for Git the tracked file has changed, whatever the move
+/// does with it, and the move stops. (A tracked file that is only missing does not stop it.)
+#[test]
+fn a_file_in_the_place_of_a_tracked_folder_stops_the_move() {
+    let mut wrong = Vec::new();
+    for becomes in ["nothing", "another text", "a file at the folder's name"] {
+        for there in ["nothing", "a file", "an ignored file", "the tracked text", "a file, ignoring case", "a link"] {
+            for action in ["switch", "fast-forward", "merge", "pick"] {
+                if there == "a link" && cfg!(not(unix)) {
+                    continue;
+                }
+                let sb = Sandbox::new("file_for_folder");
+                let pair = Pair::empty(&sb);
+                pair.both(|d| {
+                    write(d, "f/b.txt", "b\n");
+                    write(d, "other.txt", "other\n");
+                    git_ok(d, &["add", "-A"]);
+                    commit(d, T0, "base");
+                    git_ok(d, &["switch", "-q", "-c", "side"]);
+                    if becomes == "another text" {
+                        write(d, "f/b.txt", "new\n");
+                    } else {
+                        git_ok(d, &["rm", "-q", "f/b.txt"]);
+                        write(d, if becomes == "nothing" { "other.txt" } else { "f" }, "new\n");
+                    }
+                    git_ok(d, &["add", "-A"]);
+                    commit(d, T0 + 60, "side");
+                    git_ok(d, &["switch", "-q", "main"]);
+                    if matches!(action, "merge" | "pick") {
+                        write(d, "main.txt", "main\n");
+                        git_ok(d, &["add", "-A"]);
+                        commit(d, T0 + 120, "main");
+                    }
+                    std::fs::remove_dir_all(d.join("f")).unwrap();
+                    match there {
+                        "nothing" => {}
+                        "the tracked text" => write(d, "f", "b\n"),
+                        #[cfg(unix)]
+                        "a link" => std::os::unix::fs::symlink("other.txt", d.join("f")).unwrap(),
+                        _ => write(d, "f", "mine\n"),
+                    }
+                    if there == "an ignored file" {
+                        write(&git_dir(d), "info/exclude", "/f\n");
+                    }
+                    if there.ends_with("ignoring case") {
+                        git_ok(d, &["config", "core.ignorecase", "true"]);
+                    }
+                });
+                let before = snapshot(&pair.native);
+                let gits = by_git(&pair.git, action, T0 + 600);
+                let ours = by_the_engine(&pair.native, action, T0 + 600);
+                let after = snapshot(&pair.native);
+                let right = if there == "nothing" {
+                    gits.ok() && ours.is_ok() && snapshot(&pair.git) == after
+                } else {
+                    !gits.ok() && ours.is_err() && before == after
+                };
+                if !right {
+                    let git = gits.text();
+                    wrong.push(format!(
+                        "{becomes}, {there}, {action}: Git {} {git:?}, the engine {ours:?}\n--- before:\n{before}\n--- after:\n{after}",
+                        gits.code
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 #[test]
@@ -61,26 +402,8 @@ fn a_file_that_becomes_a_submodule_gives_way_to_its_folder() {
                 assert_ne!(stands(&d.join("deep/sub")), "nothing", "fixture");
             });
             let time = T0 + 600;
-            let args: &[&str] = match action {
-                "switch" => &["switch", "-q", "side"],
-                "pick" => &["cherry-pick", "side"],
-                _ => &["merge", "--no-edit", "refs/heads/side"],
-            };
-            git_dated_ok(&pair.git, time, args);
-            let git = native_dated(time);
-            let at = git.open(&pair.native).unwrap();
-            let cancel = sgd_core::Cancel::new();
-            let result = match action {
-                "switch" => sgd_core::native_write::switch_branch(&git, &at, "side", &cancel).map(drop),
-                "pick" => {
-                    let side = git_ok(&pair.native, &["rev-parse", "side"]).trim().to_string();
-                    git.cherry_pick(&at, &[side], &sgd_core::CherryPickOptions::default(), None, &cancel).map(drop)
-                }
-                _ => {
-                    let head = head_id(&pair.native);
-                    sgd_core::native_write::merge_branch(&git, &at, "main", &head, "side", None, &cancel).map(drop)
-                }
-            };
+            assert!(by_git(&pair.git, action, time).ok(), "{kind}, {action}");
+            let result = by_the_engine(&pair.native, action, time);
             let state = |d: &Path| {
                 format!(
                     "{}; status {:?}; index {:?}",
@@ -89,9 +412,9 @@ fn a_file_that_becomes_a_submodule_gives_way_to_its_folder() {
                     git_ok(d, &["ls-files", "-s"])
                 )
             };
-            let (by_git, ours) = (state(&pair.git), state(&pair.native));
-            if by_git != ours || result.is_err() {
-                wrong.push(format!("{kind}, {action}: {result:?}\n  Git: {by_git}\n  the engine: {ours}"));
+            let (gits, ours) = (state(&pair.git), state(&pair.native));
+            if gits != ours || result.is_err() {
+                wrong.push(format!("{kind}, {action}: {result:?}\n  Git: {gits}\n  the engine: {ours}"));
             }
         }
     }

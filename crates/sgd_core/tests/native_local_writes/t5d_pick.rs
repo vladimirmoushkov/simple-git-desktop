@@ -460,9 +460,59 @@ fn what_cannot_be_picked_is_refused_in_gits_words() {
     match (&o, &n) {
         (Ok(a), Err(b)) => {
             assert!(a.stop.is_some() || a.completed());
-            assert!(b.to_string().contains("root commit"), "{b}");
+            assert!(b.to_string().contains("first commit of its history"), "{b}");
         }
         _ => same("island", &pair, &o, &n, true),
+    }
+}
+
+/// A pick that is declined says why in ordinary words, that nothing was changed (which is so), and what can be done.
+#[test]
+fn a_declined_pick_changes_nothing_and_says_what_to_do() {
+    let sb = Sandbox::new("t5dp_declined");
+    let pair = history(&sb, false);
+    let d = pair.native.as_path();
+    git_ok(d, &["switch", "-q", "--orphan", "island"]);
+    write(d, "z.txt", "z\n");
+    git_ok(d, &["add", "z.txt"]);
+    git_dated_ok(d, T0 + 250, &["commit", "-q", "-m", "island"]);
+    git_ok(d, &["switch", "-q", "main"]);
+    // an author with a byte that the character set of the commit does not have
+    let object = git_ok(d, &["cat-file", "commit", "side"]);
+    let mut bytes = object.into_bytes();
+    let name = bytes.windows(7).position(|part| part == b"author ").unwrap() + 7;
+    bytes.insert(name, 0x81);
+    let end = bytes.windows(2).position(|part| part == b"\n\n").unwrap() + 1;
+    bytes.splice(end..end, b"encoding windows-1252\n".iter().copied());
+    let file = sb.root.join("commit");
+    std::fs::write(&file, &bytes).unwrap();
+    let odd = git_ok(d, &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()]).trim().to_string();
+    git_ok(d, &["tag", "odd", &odd]);
+    git_ok(d, &["switch", "-q", "-c", "joined", "side"]);
+    git_dated_ok(d, T0 + 260, &["merge", "-q", "--no-ff", "-s", "ours", "-m", "joined", "main"]);
+    git_ok(d, &["switch", "-q", "main"]);
+
+    let uncommitted = CherryPickOptions { no_commit: true, ..options(false) };
+    let cases: [(&[&str], CherryPickOptions, &str); 5] = [
+        (&["odd"], options(false), "an author that cannot be read as windows-1252"),
+        (&["side~1", "island"], options(true), "is the first commit of its history"),
+        (&["side~1", "joined"], options(true), "is a merge commit"),
+        (&["side~1", "side"], uncommitted, "without committing"),
+        (&["island"], options(true), "is the first commit of its history"),
+    ];
+    for (names, options, why) in cases {
+        let ids: Vec<String> =
+            names.iter().map(|n| git_ok(d, &["rev-parse", &format!("{n}^{{commit}}")]).trim().into()).collect();
+        let (before, state) = (snapshot(d), state_files(d));
+        let error = native_dated(T0 + 300)
+            .cherry_pick(&location(d), &ids, &options, None, &Cancel::new())
+            .expect_err(&format!("{names:?} is declined"));
+        assert_eq!((before, state), (snapshot(d), state_files(d)), "{names:?}: {error}");
+        let said = error.to_string();
+        assert!(said.contains(why), "{names:?}: {said}");
+        assert!(said.contains(". Nothing was changed. "), "{names:?}: {said}");
+        assert_eq!(said.matches(" yet").count(), 1, "{names:?}: {said}");
+        assert!(!said.contains("not done here") && !said.contains(".."), "{names:?}: {said}");
     }
 }
 
@@ -1698,4 +1748,94 @@ fn a_continue_during_a_revert_of_several_is_refused_like_git() {
     let (o, n) = step_both(&pair, "continue", T0 + 400);
     assert!(o.is_err(), "{o:?}");
     same("continue", &pair, &o, &n, false);
+}
+
+/// A lock that another program holds on the branch or on HEAD is met after the files are written. Git leaves the files, the
+/// index and what is in progress; so does the engine, and it does not say that nothing was changed.
+#[test]
+fn a_lock_met_after_the_files_are_written_is_not_called_nothing_changed() {
+    let mut wrong = Vec::new();
+    for lock in ["HEAD.lock", "refs/heads/main.lock"] {
+        for what in ["fast-forward", "merge", "pick", "picks", "abort", "aborts"] {
+            if what == "abort" && lock != "HEAD.lock" {
+                // the branch is where it goes back to: Git locks it all the same, the engine has no need to
+                continue;
+            }
+            let label = format!("{what}, {lock}");
+            let sb = Sandbox::new(&format!("t5dp_late_{what}_{}", lock.len()));
+            let pair = history(&sb, what.starts_with("abort"));
+            if what == "fast-forward" {
+                pair.both(|d| drop(git_ok(d, &["reset", "-q", "--hard", "main~1"])));
+            }
+            let picks: &[&str] = if what.ends_with('s') { &["side~1", "side~2", "side"] } else { &["side~2"] };
+            if what.starts_with("abort") {
+                let (o, n) = pick_both(&pair, picks, &options(false), T0 + 300);
+                same(&label, &pair, &o, &n, false);
+            }
+            let tip = head_id(&pair.native);
+            let before = (snapshot(&pair.native), state_files(&pair.native));
+            pair.both(|d| write(&git_dir(d), lock, ""));
+            let run = |git: Git, place| match what {
+                "fast-forward" | "merge" => {
+                    git.merge_branch(&place, "main", &tip, "side", None, &Cancel::new()).map(|()| String::new())
+                }
+                "abort" | "aborts" => git.abort_cherry_pick(&place, None, &Cancel::new()).map(|()| String::new()),
+                _ => {
+                    let ids: Vec<String> =
+                        picks.iter().map(|name| git_ok(&pair.git, &["rev-parse", name]).trim().to_string()).collect();
+                    git.cherry_pick(&place, &ids, &options(false), None, &Cancel::new()).map(|done| {
+                        assert!(!done.completed(), "{label}");
+                        done.message
+                    })
+                }
+            };
+            let git = run(oracle(T0 + 400), location(&pair.git));
+            let ours = run(native_dated(T0 + 400), pair.location());
+            pair.both(|d| std::fs::remove_file(git_dir(d).join(lock)).unwrap());
+            let after = (snapshot(&pair.native), state_files(&pair.native));
+            let said = match &ours {
+                Ok(said) => said.clone(),
+                Err(error) => error.to_string(),
+            };
+            if after != before && said.to_lowercase().contains("nothing was changed") {
+                wrong.push(format!("{label}: not so: {said}"));
+            }
+            if !said.contains(lock) {
+                wrong.push(format!("{label}: the lock is not named: {said}"));
+            }
+            // (an abort that could not move the branch still shows as in progress here, so that it can be asked again)
+            if !what.starts_with("abort") {
+                let theirs = (snapshot(&pair.git), state_files(&pair.git));
+                if theirs != after {
+                    wrong.push(format!("{label}: Git ({git:?}) left {theirs:?}\nthe engine ({ours:?}) {after:?}"));
+                    continue;
+                }
+            }
+            // and it can be finished
+            let git = native_dated(T0 + 500);
+            let place = pair.location();
+            let finished = match what {
+                "fast-forward" => git.merge_branch(&place, "main", &tip, "side", None, &Cancel::new()),
+                "merge" => native_commit(
+                    &git,
+                    &place,
+                    &CommitRequest { message: "joined".into(), ..Default::default() },
+                    &Cancel::new(),
+                )
+                .map(|_| {
+                    let parents = git_ok(&pair.native, &["log", "-1", "--format=%P"]);
+                    assert_eq!(parents.split_whitespace().count(), 2, "{label}: the merge lost a side");
+                }),
+                "abort" | "aborts" => git.abort_cherry_pick(&place, None, &Cancel::new()),
+                _ => git.continue_cherry_pick(&place, None, &Cancel::new()).map(|done| assert!(done.completed())),
+            };
+            if let Err(error) = finished {
+                wrong.push(format!("{label}: it cannot be finished: {error}"));
+            }
+            if !git_ok(&pair.native, &["status", "--porcelain"]).is_empty() {
+                wrong.push(format!("{label}: changes are left"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
 }

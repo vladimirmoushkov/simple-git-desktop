@@ -135,6 +135,9 @@ impl DialogHost {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
         cx.set_global(ModalOpen(next.is_some()));
+        if next.as_ref().map(|d| d.entity_id()) != self.shown.as_ref().map(|d| d.entity_id()) {
+            crate::kit::set_dialog_opened(next.as_ref().map(|_| window.mouse_position()), cx);
+        }
         self.shown = next.clone();
         self.bodies.retain(|_, (dialog, _)| !dialog.state(cx).is_closed());
         self.covered_focus.retain(|id, _| self.bodies.contains_key(id));
@@ -240,7 +243,7 @@ impl DialogHost {
             .flex()
             .items_center()
             .text_size(px(12.))
-            .children(text.map(|(text, is_error)| {
+            .children(text.filter(|(text, _)| !text.is_empty()).map(|(text, is_error)| {
                 // Separate ids: a new error is a new node, which a reader announces as it appears.
                 let spec = if is_error {
                     A11y::status(text.clone(), LiveSetting::Assertive)
@@ -250,8 +253,13 @@ impl DialogHost {
                 div()
                     .id(if is_error { "dialog-error" } else { "dialog-status" })
                     .a11y(spec)
+                    // (without this a long sentence keeps its own width and runs under the buttons)
+                    .min_w(px(0.))
+                    .flex_1()
+                    .relative()
                     .text_color(if is_error { palette.danger } else { palette.text_muted })
                     .child(text)
+                    .child(crate::kit::probe("dialog:status"))
             }))
             .into_any_element()
     }
@@ -403,6 +411,8 @@ impl Render for DialogHost {
                     .child(status)
                     .child(
                         div()
+                            .relative()
+                            .child(crate::kit::probe("dialog:buttons"))
                             .flex()
                             .flex_row()
                             .gap(px(8.))

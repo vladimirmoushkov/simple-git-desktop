@@ -114,6 +114,7 @@ const LOSSY: &[Place] = &[
     ("native_patch.rs", "working_side", 1, SHOWN),
     ("native_stash_apply.rs", "apply_commit", 1, SHOWN),
     ("native_stash_apply.rs", "flatten", 1, SHOWN),
+    ("native_stash_apply.rs", "refuse_changed_under_staged", 1, SHOWN),
     ("native_worktree_remove.rs", "finish_folder", 1, SHOWN),
     (
         "native_worktree_remove.rs",
@@ -241,6 +242,7 @@ const LOSSY: &[Place] = &[
     ("native_write/staging.rs", "text", 1, SHOWN),
     ("native_write/worktree_guard.rs", "link_bytes", 1, WINDOWS),
     ("native_write/worktree_guard.rs", "prove_first_checkout", 1, SHOWN),
+    ("native_write/worktree_guard.rs", "prove_move_with", 1, SHOWN),
     ("native_write/worktree_guard.rs", "refusal", 1, SHOWN),
     ("native_write/worktree_guard.rs", "relative", 1, SHOWN),
     ("native_write/worktree_guard.rs", "too_long", 1, WINDOWS),
@@ -391,7 +393,7 @@ const SETTINGS: &[Place] = &[
     ("locations.rs", "cache_path", 1, COMMAND),
     ("locations.rs", "predicted", 2, COMMAND),
     ("locations.rs", "variable", 1, COMMAND),
-    ("native.rs", "collect_changes", 2, KEYWORD),
+    ("native.rs", "collect_changes", 1, KEYWORD),
     (
         "native.rs",
         "command_attribute_files",
@@ -402,6 +404,7 @@ const SETTINGS: &[Place] = &[
     ("native.rs", "config_has", 1, PRESENCE),
     ("native.rs", "env", 1, WINDOWS),
     ("native.rs", "rename_setting", 2, BYTES),
+    ("native.rs", "stat_rules", 1, KEYWORD),
     ("native.rs", "usable_graph", 2, PRESENCE),
     ("native_attributes.rs", "foreign_files", 1, "the path keeps its bytes"),
     ("native_attributes.rs", "named_file", 1, BYTES),

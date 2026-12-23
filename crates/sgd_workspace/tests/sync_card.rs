@@ -192,7 +192,7 @@ fn diverged_shows_pull_first_and_says_what_the_resolve_verb_does() {
     // The footer agrees with the button: Resolve opens a terminal, and Pull cannot fast-forward a diverged branch.
     assert_eq!(state.verb, SyncVerb::Resolve);
     assert!(!state.can_pull());
-    assert!(state.pull_blocked.as_deref().unwrap().contains("cannot fast-forward"));
+    assert!(state.pull_blocked.as_deref().unwrap().contains("cannot be fast-forwarded"));
     let footer = content.footer.unwrap();
     assert!(!footer.contains("Pull first"));
     assert!(footer.contains("terminal"));
@@ -265,7 +265,7 @@ fn other_states_show_one_line_in_the_tooltip_words() {
     assert_eq!(line(build(&detached, None, None, false, false, false)).as_deref(), Some("Bare repository"));
     let mut merging = status(1, 1);
     merging.operation = Some("Merge in progress".into());
-    assert_eq!(line(simple(&merging, None)).as_deref(), Some("Merge in progress. Continue in a terminal"));
+    assert_eq!(line(simple(&merging, None)).as_deref(), Some("Merge in progress. Resolve, then commit"));
     let mut empty = unpublished(status(0, 0));
     empty.head = None;
     assert_eq!(line(simple(&empty, None)).as_deref(), Some("This branch has no commits yet"));

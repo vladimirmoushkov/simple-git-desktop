@@ -25,6 +25,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::{RepositoryLocation, Worktree};
 use crate::native_write::checkout_guards::{self, Change};
+use crate::native_write::config_text::{Written, read_text, with_left};
 use crate::native_write::guards::{self, BranchVerb, UsesOf, branch_in_use_error, branch_uses};
 use crate::native_write::hooks::{HookFailed, HookSet, Strength};
 use crate::native_write::identity::{self, Ident};
@@ -417,20 +418,14 @@ struct Journal {
     emptied: Option<PathBuf>,
     admin: Option<PathBuf>,
     branch: Option<(String, Oid)>,
-    config_section_of: Option<String>,
-    /// The config file as it was before the branch's settings were set.
-    config_before: Option<String>,
-    /// The config file right after our settings were set: when an undo finds the file still so, nobody else touched it.
-    config_after: Option<String>,
-    /// The settings this call wrote (`remote`, `merge`, and their values): all that an undo may take out of a file
-    /// somebody else has changed since.
-    config_set: Vec<(String, String)>,
+    /// The branch whose settings were set, and that edit.
+    settings: Option<(String, Written)>,
 }
 
 impl Journal {
     /// Takes back what this call made. Returns what it could not take back because somebody else changed it since
     /// (named for the error that is shown).
-    fn undo(&mut self, ctx: &Context, common_config: &Path) -> Vec<String> {
+    fn undo(&mut self, ctx: &Context) -> Vec<String> {
         let mut notes = Vec::new();
         if let Some(root) = self.emptied.take()
             && let Ok(entries) = std::fs::read_dir(&root)
@@ -455,22 +450,8 @@ impl Journal {
                 let _ = std::fs::remove_dir(&parent);
             }
         }
-        if let Some(name) = self.config_section_of.take() {
-            let before = self.config_before.take();
-            let after = self.config_after.take();
-            let ours: Vec<(&str, &str)> =
-                self.config_set.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
-            let _ = crate::native_write::config_text::edit_config(
-                common_config.parent().unwrap_or(common_config),
-                ADD,
-                |text| crate::native_write::config_text::restore_branch_sections(text, &before, &after, &name, &ours),
-            );
-            // a value of ours that somebody else changed was kept: say so
-            match crate::native_write::config_text::read_text(common_config) {
-                Ok(Some(now)) => notes.extend(crate::native_write::config_text::changed_by_others(&now, &name, &ours)),
-                Ok(None) => {}
-                Err(error) => notes.push(format!("the settings of branch.{name} may be left: {error:#}")),
-            }
+        if let Some((name, written)) = self.settings.take() {
+            notes.extend(written.take_back_settings(ADD, ("branch", &name), &["remote", "merge"]));
         }
         if let Some((full, id)) = self.branch.take() {
             if ctx.repo.find_reference(&full).ok().and_then(|r| r.target()) == Some(id) {
@@ -488,14 +469,6 @@ impl Journal {
             }
         }
         notes
-    }
-}
-
-/// `error` with a sentence added to what is shown (a Git-worded error keeps its exit code).
-fn with_note(error: anyhow::Error, note: &str) -> anyhow::Error {
-    match error.downcast_ref::<crate::GitError>() {
-        Some(git) => git_error(format!("{}\n\n{note}", git.message), git.exit_code),
-        None => error.context(note.to_string()),
     }
 }
 
@@ -729,7 +702,6 @@ pub(crate) fn add(
     cancel.check()?;
 
     // nothing has been touched so far
-    let common_config = ctx.common.join("config");
     let mut journal = Journal::default();
     // A panic in the build (a bug, or a library that fails) undoes what was made too, then goes on unwinding to
     // whoever reports it: a half-made worktree is not left behind with its "initializing" mark.
@@ -755,22 +727,14 @@ pub(crate) fn add(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(panic) => {
-            journal.undo(&ctx, &common_config);
+            journal.undo(&ctx);
             std::panic::resume_unwind(panic);
         }
     };
     let (admin, work) = match outcome {
         Ok(done) => done,
         Err(error) => {
-            let notes = journal.undo(&ctx, &common_config);
-            return Err(if notes.is_empty() {
-                error
-            } else {
-                with_note(
-                    error,
-                    &format!("Left in the configuration, because another program changed it: {}.", notes.join("; ")),
-                )
-            });
+            return Err(with_left(error, &journal.undo(&ctx)));
         }
     };
     // post-checkout, in the new folder, as Git runs it
@@ -892,8 +856,8 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     let BuildRequest { path, existing, branch, full_branch, target, who, cancel, .. } = *request;
     // the branch, then its settings
     if let Some(start) = request.new_start {
-        // the settings as they are, for the undo: a file that cannot be read stops the call before the branch is made
-        let settings = crate::native_write::config_text::read_text(&ctx.common.join("config"))?;
+        // a configuration that cannot be read stops the call before the branch is made
+        read_text(&ctx.common.join("config"))?;
         identity::update_ref(
             &ctx.repo,
             full_branch,
@@ -908,15 +872,8 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
         })?;
         journal.branch = Some((full_branch.to_string(), start.id));
         if let Some((remote, merge)) = request.tracking {
-            let mut config =
-                git2::Config::open(&ctx.common.join("config")).map_err(|e| crate::native_write::fatal(&e))?;
-            journal.config_before = settings;
-            journal.config_section_of = Some(branch.to_string());
-            journal.config_set = vec![("remote".into(), remote.to_string()), ("merge".into(), merge.to_string())];
-            config.set_str(&format!("branch.{branch}.remote"), remote).map_err(|e| crate::native_write::fatal(&e))?;
-            config.set_str(&format!("branch.{branch}.merge"), merge).map_err(|e| crate::native_write::fatal(&e))?;
-            journal.config_after =
-                crate::native_write::config_text::read_text(&ctx.common.join("config")).ok().flatten();
+            step("add:settings")?;
+            journal.settings = Some((branch.to_string(), Written::upstream(&ctx.common, ADD, branch, remote, merge)?));
         }
     }
     cancel.check()?;

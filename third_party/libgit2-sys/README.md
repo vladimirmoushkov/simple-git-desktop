@@ -1,9 +1,9 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in twenty-nine files
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in thirty-one files
 (`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
 `deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `util/win32/posix_w32.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -4548,6 +4548,145 @@ Test: `cargo test -p sgd_core --test native_reftable_batch` (`a_list_that_cannot
  
  out:
  	libgit2_flock_release(l);
+```
+
+### 21. revwalk.c (the starting points of a fetch's negotiation are sorted once)
+
+Before a fetch asks for a pack, libgit2 tells the server which commits are there, beginning with the newest reference. It put the
+commit of every reference into a list in the order of the dates by going through the list each time, one entry for each
+reference, also when many are at the same commit, and it looked each reference up a second time. With 20,000 references that took
+longer than all the rest of a fetch of one commit. Now the commits are collected and sorted once, by the same comparison and with
+the same order among equal dates, so the server is told the same as before. Only `git_revwalk__push_glob` with `insert_by_date`
+sorts (the negotiation is its only caller); every glob saves the second look-up, but for symbolic references.
+
+Test: `cargo test -p sgd_core --test native_transport` (`a_fetch_tells_the_server_its_newest_commits_first`, with
+`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`: the order is the one it was). What it saves: `native_network_costs`.
+
+```diff
+--- a/libgit2/src/libgit2/revwalk.c
++++ b/libgit2/src/libgit2/revwalk.c
+@@ -140,6 +140,44 @@ int git_revwalk__push_ref(git_revwalk *walk, const char *refname, const git_revw
+ 	return git_revwalk__push_commit(walk, &oid, opts);
+ }
+ 
++/*
++ * Simple Git Desktop: puts the starting points in the order of their dates, the
++ * newest first and those of one date as they were pushed, which is where
++ * insert_by_date puts them one by one. See third_party/libgit2-sys/README.md,
++ * patch 21.
++ */
++static int sort_user_input_by_date(git_revwalk *walk)
++{
++	git_vector commits = GIT_VECTOR_INIT;
++	git_commit_list *list;
++	size_t i;
++	int error;
++
++	if (!walk->user_input)
++		return 0;
++
++	if ((error = git_vector_init(&commits, 0, git_commit_list_time_cmp)) < 0)
++		return error;
++
++	for (list = walk->user_input; list; list = list->next) {
++		if ((error = git_commit_list_parse(walk, list->item)) < 0 ||
++		    (error = git_vector_insert(&commits, list->item)) < 0)
++			goto out;
++	}
++
++	/* The last one pushed is the first of the list; the sort is stable. */
++	git_vector_reverse(&commits);
++	git_vector_set_sorted(&commits, 0);
++	git_vector_sort(&commits);
++
++	for (i = 0, list = walk->user_input; list; list = list->next, i++)
++		list->item = git_vector_get(&commits, i);
++
++out:
++	git_vector_dispose(&commits);
++	return error;
++}
++
+ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwalk__push_options *given_opts)
+ {
+ 	git_revwalk__push_options opts = GIT_REVWALK__PUSH_OPTIONS_INIT;
+@@ -148,6 +186,7 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
+ 	git_reference *ref;
+ 	git_reference_iterator *iter;
+ 	size_t wildcard;
++	bool by_date;
+ 
+ 	GIT_ASSERT_ARG(walk);
+ 	GIT_ASSERT_ARG(glob);
+@@ -170,9 +209,22 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
+ 	if ((error = git_reference_iterator_glob_new(&iter, walk->repo, buf.ptr)) < 0)
+ 		goto out;
+ 
++	/*
++	 * Simple Git Desktop: with insert_by_date each commit was put into the list
++	 * by going through it, and each reference was looked up a second time: with
++	 * many references that took longer than the rest of a fetch. See
++	 * third_party/libgit2-sys/README.md, patch 21.
++	 */
++	by_date = opts.insert_by_date && !walk->user_input;
++	if (by_date)
++		opts.insert_by_date = 0;
++
+ 	opts.from_glob = true;
+ 	while ((error = git_reference_next(&ref, iter)) == 0) {
+-		error = git_revwalk__push_ref(walk, git_reference_name(ref), &opts);
++		if (git_reference_type(ref) == GIT_REFERENCE_DIRECT)
++			error = git_revwalk__push_commit(walk, git_reference_target(ref), &opts);
++		else
++			error = git_revwalk__push_ref(walk, git_reference_name(ref), &opts);
+ 		git_reference_free(ref);
+ 		if (error < 0)
+ 			break;
+@@ -180,7 +232,7 @@ int git_revwalk__push_glob(git_revwalk *walk, const char *glob, const git_revwal
+ 	git_reference_iterator_free(iter);
+ 
+ 	if (error == GIT_ITEROVER)
+-		error = 0;
++		error = by_date ? sort_user_input_by_date(walk) : 0;
+ out:
+ 	git_str_dispose(&buf);
+ 	return error;
+```
+
+### 22. util/win32/posix_w32.c (a file that is being read can be replaced)
+
+On Windows a file can only be renamed over or deleted if everybody who has it open allows it. libgit2 opened files without
+allowing it (`git_win32__createfile_sharemode`: reading and writing). Git allows it for every existing file it opens
+(`mingw_open_existing` in `compat/mingw.c`), and its own renames count on that: while libgit2 read `tables.list`, `HEAD`,
+`packed-refs` or a branch, a Git that put its lock in the place of that file failed, after five short waits (71 ms together).
+Now libgit2 allows it for the files it opens without creating or emptying them, and for a file it appends to (a reflog; Git:
+`mingw_open_append`). New files, a lock among them, stay as they were, in Git too.
+
+Not changed: `p_rename` calls `MoveFileExW`, where Git asks for a rename with POSIX semantics. So a write of libgit2 can still
+fail while a Git reads the file. That one is refused with an error and changes nothing.
+
+Test, on Windows: `cargo test -p sgd_core --test native_reftable_safety` (`a_file_that_is_being_read_can_be_replaced`).
+
+```diff
+--- a/libgit2/src/util/win32/posix_w32.c
++++ b/libgit2/src/util/win32/posix_w32.c
+@@ -484,6 +484,16 @@ GIT_INLINE(void) open_opts_from_posix(struct open_opts *opts, int flags, mode_t
+ 
+ 	opts->sharing = (DWORD)git_win32__createfile_sharemode;
+ 
++	/*
++	 * Simple Git Desktop: as Git does, let others replace or delete an
++	 * existing file, or one that is appended to (a reflog), while it is
++	 * open here. Without it a Git that renames its lock over a file that
++	 * is just being read fails.
++	 * See third_party/libgit2-sys/README.md, patch 22.
++	 */
++	if (!(flags & (O_CREAT | O_TRUNC)) || (flags & O_APPEND))
++		opts->sharing |= FILE_SHARE_DELETE;
++
+ 	switch (flags & (O_CREAT | O_TRUNC | O_EXCL)) {
+ 	case O_CREAT | O_EXCL:
+ 	case O_CREAT | O_TRUNC | O_EXCL:
 ```
 
 ## Licence

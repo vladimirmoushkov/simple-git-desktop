@@ -19,9 +19,12 @@ use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::config_value::{self, Choose, Read, Setting, Unusable, Why};
 use crate::model::{RemoteRewrite, RepositoryLocation};
+use crate::native_write::config_text::ConfigEdit;
 use crate::native_write::guards::{UseKind, UsesOf, folder_of, used_branches};
 use crate::native_write::hooks::{HookSet, Strength};
+use crate::native_write::lock_held;
 use crate::network_conn::Link;
+use crate::network_current::Current;
 use crate::network_policy::{check_local_push_target, local_path};
 use crate::network_refs::{self, Plan, RemoteRef, Spec, TagMode, apply, followed_tags, plan, stale};
 use crate::object_id::Format;
@@ -34,6 +37,7 @@ use anyhow::Result;
 use git2::build::{CheckoutBuilder, CloneLocal, RepoBuilder};
 use git2::{AutotagOption, Config, FetchOptions, Oid, PushOptions, Repository};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// What a transfer into a staging folder needs besides the address and the folders (see [`Git::clone_to_stage`]).
@@ -594,7 +598,8 @@ impl<'a> Engine<'a> {
         if anonymous_merges && specs.iter().any(|spec| heads.iter().any(|head| head.name == spec.src)) {
             specs.retain(|spec| heads.iter().any(|head| head.name == spec.src));
         }
-        let mut plan = plan(&specs, &heads, tags)
+        let current = Current::read(&self.repo);
+        let mut plan = plan(&specs, &heads, tags, &|name| current.is_symbolic(name))
             .map_err(|source| git_error(format!("fatal: couldn't find remote ref {source}"), 128))?;
         for merge in extra_merges {
             if let Some(head) = heads.iter().find(|head| &head.name == merge)
@@ -606,7 +611,7 @@ impl<'a> Engine<'a> {
         if tags == TagMode::Auto {
             let odb = self.repo.odb().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             let exists = |id: Oid| odb.exists(id);
-            let has_ref = |name: &str| self.repo.find_reference(name).is_ok();
+            let has_ref = |name: &str| current.has(name);
             let followed: Vec<_> = followed_tags(&heads, &plan, &exists, &has_ref)
                 .into_iter()
                 .filter(|update| !specs.iter().any(|spec| spec.excludes(&update.source)))
@@ -656,8 +661,8 @@ impl<'a> Engine<'a> {
                 prune_specs.push(Spec::parse("refs/tags/*:refs/tags/*").expect("a refspec"));
             }
             let locals = self.local_references();
-            let planned: Vec<&str> = plan.updates.iter().map(|update| update.local.as_str()).collect();
-            stale(&prune_specs, &heads, &locals).into_iter().filter(|name| !planned.contains(&name.as_str())).collect()
+            let planned: HashSet<&str> = plan.updates.iter().map(|update| update.local.as_str()).collect();
+            stale(&prune_specs, &heads, &locals).into_iter().filter(|name| !planned.contains(name.as_str())).collect()
         } else {
             Vec::new()
         };
@@ -1334,17 +1339,23 @@ impl Git {
         };
         let profile = authentication_for(profiles, Some(remote));
         engine.push(remote, &format!("{reference}:{reference}"), None, None, profile)?;
-        // --set-upstream
-        let mut local = engine
-            .repo
-            .config()
-            .and_then(|config| config.open_level(git2::ConfigLevel::Local))
-            .map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
-        let mut set = |key: String, value: &str| {
-            local.set_str(&key, value).map_err(|error| git_error(format!("error: {}", error.message()), 1))
-        };
-        set(format!("branch.{branch}.remote"), remote)?;
-        set(format!("branch.{branch}.merge"), &reference)?;
+        // --set-upstream: both settings or none, and the file keeps its mode, as Git's does
+        let settings = [
+            (format!("branch.{branch}.remote"), remote.to_string()),
+            (format!("branch.{branch}.merge"), reference.clone()),
+        ];
+        let settings: Vec<(&str, &str)> = settings.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        let saved = ConfigEdit::begin(engine.repo.commondir(), "push").and_then(|edit| {
+            let text = edit.with(&settings)?;
+            edit.commit(&text)
+        });
+        saved.map_err(|error| {
+            let why = match lock_held(&error) {
+                Some(held) => format!("{} exists. If no Git program is running, remove that file", held.lock),
+                None => format!("{error:#}"),
+            };
+            git_error(format!("error: {branch} was pushed, but its upstream was not saved: {why}."), 1)
+        })?;
         Ok(())
     }
 
@@ -1487,10 +1498,8 @@ impl Git {
             let repository = Repository::open(crate::native_write::resolved_folder(path))
                 .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             if repository.head().is_ok() {
-                // the engine's own writer, where it is asked for; `None`: the tree has names only libgit2 can write
-                if crate::network_clone_files::own_writer()
-                    && let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)?
-                {
+                // the engine's own writer, where it is asked for or libgit2 would lose files; `None`: libgit2 writes them
+                if let Some(lines) = crate::network_clone_files::first_checkout(self, &repository, progress)? {
                     let mut notes = std::mem::take(&mut clone_notes);
                     notes.extend(lines);
                     return Ok((location, notes));

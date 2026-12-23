@@ -485,7 +485,7 @@ fn find_commit(commits: &[Commit], id: &str) -> Option<Commit> {
 
 /// The commit a submodule's HEAD names, and its branch, from its files: HEAD, then a loose reference or
 /// `packed-refs` in its common directory. `(None, branch)` for an unborn branch; `(None, None)` when the files do not
-/// say (the reftable format, an unexpected HEAD). C#: `ReadSubmoduleHead`.
+/// say (one that cannot be read, a damaged table, an unexpected HEAD). C#: `ReadSubmoduleHead`.
 pub(crate) fn read_submodule_head(git_directory: &Path) -> (Option<String>, Option<String>) {
     read_head(git_directory).unwrap_or((None, None))
 }
@@ -501,16 +501,16 @@ fn read_head(git_directory: &Path) -> Option<(Option<String>, Option<String>)> {
     // (the name of a branch is bytes: as text only to be shown)
     let Some(name) = head.strip_prefix(b"ref: ") else { return Some((None, None)) };
     let name = name.trim_ascii();
-    // The reftable format keeps a placeholder HEAD file; its references are not files.
     let Some(branch) = name.strip_prefix(b"refs/heads/") else { return Some((None, None)) };
-    if name == b"refs/heads/.invalid" {
-        return Some((None, None));
-    }
     let branch = String::from_utf8_lossy(branch).into_owned();
     let mut common = git_directory.to_path_buf();
     let common_file = git_directory.join("commondir");
     if common_file.is_file() {
         common = full_path(git_directory.join(crate::paths::from_bytes(&read_trimmed(&common_file)?)?));
+    }
+    if crate::ref_store::uses_tables(&common).ok()? {
+        let value = crate::ref_store::record(&common, name).ok()?;
+        return Some((value.and_then(|value| id(value.trim_ascii())), Some(branch)));
     }
     let loose = crate::paths::from_bytes(name).map(|name| common.join(name)).filter(|loose| loose.is_file());
     if let Some(loose) = loose {

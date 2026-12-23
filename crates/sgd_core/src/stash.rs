@@ -45,6 +45,10 @@ impl Git {
         {
             return Ok(vec![]);
         }
+        if self.is_native() && crate::ref_store::uses_tables(&location.common_directory)? {
+            self.used("stash", true);
+            return self.stashes_in_table(location);
+        }
         if self.read_options().stash != ReadRoute::Command
             && let Some(native) = self.try_read_stash_list(location)
         {
@@ -57,12 +61,47 @@ impl Git {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     format!("packed-refs cannot be read ({error})")
                 }
-                _ => "the repository uses a feature that is not followed yet (the reftable format, replaced or grafted commits, or an unusual reflog)".to_string(),
+                _ => "the repository uses a feature that is not followed yet (replaced or grafted commits, or an unusual reflog)".to_string(),
             }
         })?;
         let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", STASH_FORMAT])?;
         result.ensure_success(&[])?;
         Ok(parse_stash_list(&result.output))
+    }
+
+    /// The stashes of a repository with its references in a table: the log of `refs/stash` there. What cannot be read, or
+    /// Git could read otherwise (replaced or grafted commits), is an error by its name, never an empty list.
+    fn stashes_in_table(&self, location: &RepositoryLocation) -> Result<Vec<StashEntry>> {
+        let common = &location.common_directory;
+        let refuse = |why: String| git_error(format!("fatal: the stash list cannot be read: {why}"), 128);
+        let lease = self
+            .engine()
+            .open(self, location.command_directory(), location)
+            .ok_or_else(|| refuse("the repository cannot be opened".into()))?;
+        let repo = lease.repository();
+        let why = |error: git2::Error| refuse(error.message().to_string());
+        let ids = Format::of(repo).map_err(why)?;
+        if self.standard_attribute_files().is_none() {
+            return Err(refuse("the environment changes what Git reads".into()));
+        }
+        if common.join("info").join("grafts").is_file() {
+            return Err(refuse("the repository has grafted commits".into()));
+        }
+        if repo.references_glob("refs/replace/*").map_err(why)?.next().transpose().map_err(why)?.is_some() {
+            return Err(refuse("the repository has replaced commits".into()));
+        }
+        // Git walks the log of an existing refs/stash only
+        if git2::reftable_read(common, ids.to_git2(), b"refs/stash").map_err(why)?.is_none() {
+            return Ok(vec![]);
+        }
+        let mut output = String::new();
+        for line in git2::reftable_read_log(common, ids.to_git2(), b"refs/stash").map_err(why)? {
+            let commit = repo.find_commit(line.new).map_err(why)?;
+            let subject = std::str::from_utf8(line.message.trim_ascii_end())
+                .map_err(|_| refuse(format!("the message of {} is not UTF-8 text", line.new)))?;
+            add_stash(&mut output, &commit, subject);
+        }
+        Ok(parse_stash_list(&output))
     }
 
     /// What `git stash list -z --format=%H%x00%gs%x00%ct%x00%P` prints, read in-process: the stash reflog
@@ -111,15 +150,7 @@ impl Git {
             }
             let commit = repo.find_commit(ids.parse(id).ok()?).ok()?;
             let subject = line.find('\t').map_or("", |tab| &line[tab + 1..]);
-            if !output.is_empty() {
-                output.push('\0');
-            }
-            let parents: Vec<String> = commit.parent_ids().map(|parent| parent.to_string()).collect();
-            output.push_str(&format!(
-                "{id}\0{subject}\0{}\0{}",
-                commit.committer().when().seconds(),
-                parents.join(" ")
-            ));
+            add_stash(&mut output, &commit, subject);
         }
         Some(output)
     }
@@ -379,6 +410,16 @@ pub(crate) fn parse_stash_subject(subject: &str) -> (Option<String>, String, boo
         );
     }
     (None, subject.to_string(), false)
+}
+
+/// Adds one entry as `STASH_FORMAT` prints it.
+fn add_stash(output: &mut String, commit: &git2::Commit, subject: &str) {
+    if !output.is_empty() {
+        output.push('\0');
+    }
+    let parents: Vec<String> = commit.parent_ids().map(|parent| parent.to_string()).collect();
+    let (id, time) = (commit.id(), commit.committer().when().seconds());
+    output.push_str(&format!("{id}\0{subject}\0{time}\0{}", parents.join(" ")));
 }
 
 /// C#: `ParseStashList` over `%H%x00%gs%x00%ct%x00%P` records.

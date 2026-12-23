@@ -49,6 +49,7 @@ mod network;
 mod network_auth;
 mod network_clone_files;
 mod network_conn;
+mod network_current;
 mod network_error;
 mod network_native;
 mod network_packed;
@@ -70,6 +71,7 @@ mod reads;
 mod ref_store;
 mod repository;
 mod revisions;
+mod same_names;
 mod scan_gate;
 mod settings;
 mod source_text;
@@ -150,7 +152,7 @@ pub use transport::{
     AuthenticationProfiles, GitAuthentication, GitAuthenticationKind, address_has_no_host, url_scheme_and_host,
 };
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
-pub use write_guard::{READ_ONLY, READ_ONLY_REFTABLE, WriteKind};
+pub use write_guard::{NOT_YET_WITH_SHA256, READ_ONLY_REFTABLE, WriteKind};
 
 use anyhow::Result;
 use process::*;

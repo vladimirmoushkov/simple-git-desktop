@@ -9,7 +9,7 @@ use sgd_core::Cancel;
 use sgd_core::native_write::lock_owner::{host_name, process_start, set_volume_allows_recovery};
 use sgd_core::native_write::switch_branch;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Puts the volume answer back when the test ends, whichever way.
 struct VolumeAnswer;
@@ -28,8 +28,7 @@ impl Drop for VolumeAnswer {
 }
 
 fn dead_pid() -> u32 {
-    let mut child =
-        Command::new(super::common::git_executable()).arg("--version").stdout(Stdio::null()).spawn().unwrap();
+    let mut child = super::common::command().arg("--version").stdout(Stdio::null()).spawn().unwrap();
     let id = child.id();
     child.wait().unwrap();
     id
@@ -153,7 +152,7 @@ fn link_folder(link: &Path, target: &Path, symbolic: bool) -> bool {
     #[cfg(windows)]
     {
         let mode = if symbolic { "/D" } else { "/J" };
-        Command::new("cmd")
+        std::process::Command::new("cmd")
             .args(["/C", "mklink", mode])
             .arg(link)
             .arg(target)

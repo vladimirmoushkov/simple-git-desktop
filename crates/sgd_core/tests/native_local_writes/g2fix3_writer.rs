@@ -385,11 +385,7 @@ fn leftover_temporary_files_of_a_stopped_move_are_cleaned_up_by_exact_name() {
     let pair = Pair::new(&sb);
     add_edit_branch(&pair);
     let dead = {
-        let mut child = std::process::Command::new(super::common::git_executable())
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = super::common::command().arg("--version").stdout(std::process::Stdio::null()).spawn().unwrap();
         let id = child.id();
         child.wait().unwrap();
         id

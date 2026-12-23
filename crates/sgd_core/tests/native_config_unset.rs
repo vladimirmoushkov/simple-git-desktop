@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Sandbox, git_executable, run};
+use common::{Sandbox, command, run};
 use sgd_core::native_write::{ConfigScope, delete_branch, rename_branch, set_config};
 use sgd_core::{Cancel, Git};
 use std::path::Path;
@@ -58,7 +58,7 @@ const UNSETS: &[(&str, &str)] = &[
 
 /// What `git config --unset` did: whether it removed the setting, or that it failed; and the file it left.
 fn gits_unset(file: &Path, directory: &Path, key: &str) -> (Option<bool>, Vec<u8>) {
-    let status = std::process::Command::new(git_executable())
+    let status = command()
         .arg("-C")
         .arg(directory)
         .args(["config", "--file"])
@@ -155,6 +155,36 @@ fn a_setting_written_keeps_the_mode_of_the_file_and_a_link() {
         for file in [&real, &twin] {
             assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, mode, "{}", file.display());
         }
+    }
+}
+
+/// A setting that an included file has too is written into the file itself, as Git does it, wherever that file is.
+#[test]
+fn a_setting_that_an_included_file_has_too_is_written_as_git_writes_it() {
+    let built_in = native();
+    let sandbox = Sandbox::new("config_set_include");
+    let repository = sandbox.init("repository");
+    let location = built_in.open(&repository).unwrap();
+    let file = repository.join(".git/config");
+    let start = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(repository.join(".git/other"), "[one]\n\tkey = included\n").unwrap();
+    let absolute = repository.join(".git/other").to_str().unwrap().replace('\\', "/");
+    let mut shapes = Vec::new();
+    for path in ["other", &absolute] {
+        for header in ["[include]", "[Include]", "[includeIf \"gitdir:**\"]"] {
+            shapes.push(format!("{header}\n\tpath = {path}\n"));
+            shapes.push(format!("[one]\n\tkey = own\n{header}\n\tpath = {path}\n"));
+            shapes.push(format!("{header}\n\tpath = {path}\n[one]\n\tother = own\n"));
+        }
+    }
+    for shape in shapes {
+        std::fs::write(&file, format!("{start}{shape}")).unwrap();
+        run(&repository, &["config", "--file", file.to_str().unwrap(), "one.key", "new"]);
+        let expected = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{start}{shape}")).unwrap();
+        set_config(&built_in, Some(&location), ConfigScope::Local, "one.key", Some("new"))
+            .unwrap_or_else(|error| panic!("{shape}: {error:#}"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected, "{shape}");
     }
 }
 

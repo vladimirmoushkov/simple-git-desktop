@@ -486,13 +486,17 @@ WinHTTP on Windows, SecureTransport on macOS, OpenSSL on Linux, and libssh2 with
 - `crates/sgd_core/build.rs` fails the build when the OpenSSL found is older than 3.0 or is LibreSSL.
 - `third_party/libgit2-sys` holds libgit2-sys with patches to libgit2 (`third_party/libgit2-sys/README.md`).
 
-`.github/workflows/rust.yml` runs the format check, then clippy and the tests of the whole workspace (`--workspace
---locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
-a dependency change commits the lock file with it.
+`.github/workflows/rust.yml` runs the format check, then clippy and the tests of the whole workspace (`--locked
+--profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
+a dependency change commits the lock file with it. Linux and macOS are one job each. Windows is split into jobs that run
+side by side: clippy, three shares of `sgd_core`'s test programs, and the other packages with the self-check.
+`tools/ci/test-parts.py` takes the programs from `cargo metadata`, so a new one lands in a share by itself, and the
+`Every test program in one part` job fails when a program is in no part or in two. A part's log ends with the failed
+tests and the 20 slowest programs, also when its test step was cut off.
 
-Two more parts of the workflow guard the network engine and the rule that the app starts no Git program. Each system's
-lane also runs the gated network tests against the fixture servers (`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`,
-`native_transport`, `native_g2`, `native_recheck`, one test at a time; the Windows-only ones skip themselves elsewhere). The
+Two more parts of the workflow guard the network engine and the rule that the app starts no Git program. The gated
+network programs (`NETWORK` in `test-parts.py`) run against the fixture servers
+(`SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`, one test at a time; the Windows-only tests skip themselves elsewhere). The
 `tripwire` job (Linux) puts a `git` that records every call and fails first on `PATH`, sets no `SIMPLE_GIT_DESKTOP_*`
 override for the app, runs all tests and the `shell` and `history` self-checks, and fails when the tripwire was called once. The
 tests that use Git as the oracle, and the self-check fixtures, get the real Git by its full path in

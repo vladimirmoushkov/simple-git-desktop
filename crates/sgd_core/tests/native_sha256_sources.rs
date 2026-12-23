@@ -175,8 +175,11 @@ fn a_sha1_repository_takes_nothing_from_a_sha256_remote_and_gives_it_nothing() {
     for address in [text(&served), with_a_password] {
         run(&checkout, &["remote", "set-url", "origin", &address]);
         for args in [["fetch", "origin"].as_slice(), &["push", "origin", "main"]] {
-            let mut git = Command::new(common::git_executable());
-            let theirs = git.args(args).current_dir(&checkout).env("GIT_TERMINAL_PROMPT", "0").output().unwrap();
+            // no helper and no prompt: after a sign-in from the address Git hands it to the helpers, and macOS's
+            // keychain helper waits for a person who is not there
+            let mut git = common::command();
+            git.args(["-c", "credential.helper="]).args(args).current_dir(&checkout);
+            let theirs = git.env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").output().unwrap();
             assert!(!theirs.status.success(), "Git took {args:?}");
         }
         std::fs::write(

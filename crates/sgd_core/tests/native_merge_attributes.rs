@@ -10,22 +10,13 @@ mod support;
 
 use sgd_core::Cancel;
 use std::path::Path;
+use support::merges::{act, state};
 use support::*;
 
 const TEXT: &str = "one\ntwo\nthree\nfour\nfive\n";
 const APART: &str = "one\ntwo\nthree\nfour\nfive side\n";
 const SAME_LINE: &str = "one side\ntwo\nthree\nfour\nfive\n";
 const MAIN: &str = "one main\ntwo\nthree\nfour\nfive\n";
-
-/// The state files a merge or a pick leaves, but for the times and what only one of the two engines keeps.
-fn state(dir: &Path) -> String {
-    let mut out = snapshot(dir);
-    for name in ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "CHERRY_PICK_HEAD", "AUTO_MERGE", "ORIG_HEAD"] {
-        let text = std::fs::read(git_dir(dir).join(name)).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-        out.push_str(&format!("-- {name}: {text:?}\n"));
-    }
-    out
-}
 
 /// A repository where `main` and `side` each changed a.txt, with `rule` in the attributes file of `place`.
 fn fixture(d: &Path, rule: &str, place: &str, theirs: &[u8], both_add: bool) {
@@ -57,50 +48,6 @@ fn fixture(d: &Path, rule: &str, place: &str, theirs: &[u8], both_add: bool) {
         }
         _ => {}
     }
-}
-
-/// Merges (or picks) `side` in both copies. `Ok(true)`: refused by name, nothing changed; `Ok(false)`: as Git.
-fn act(pair: &Pair, pick: bool) -> Result<bool, String> {
-    let before = state(&pair.native);
-    let head = head_id(&pair.native);
-    let side = git_ok(&pair.native, &["rev-parse", "side"]).trim().to_string();
-    let args: &[&str] = if pick { &["cherry-pick", "side"] } else { &["merge", "--no-edit", "refs/heads/side"] };
-    let by_git = git_dated_try(&pair.git, T0 + 9, args);
-    let (engine, at, cancel) = (native_dated(T0 + 9), pair.location(), Cancel::new());
-    let ours: anyhow::Result<String> = if pick {
-        engine
-            .cherry_pick(
-                &at,
-                &[side],
-                &sgd_core::CherryPickOptions { record_origin: false, ..Default::default() },
-                None,
-                &cancel,
-            )
-            .map(|result| format!("{result:?}"))
-    } else {
-        sgd_core::native_write::merge_branch(&engine, &at, "main", &head, "side", None, &cancel).map(|()| String::new())
-    };
-    let (git, native) = (state(&pair.git), state(&pair.native));
-    if let Err(error) = &ours
-        && sgd_core::unsupported(error).is_some()
-    {
-        return if native == before {
-            Ok(true)
-        } else {
-            Err(format!("refused ({error:#}) and changed\n{before}\nto\n{native}"))
-        };
-    }
-    if git != native {
-        return Err(format!("Git ({}):\n{git}\nwe ({ours:?}):\n{native}", by_git.text()));
-    }
-    // what a stopped merge says is Git's standard output, word for word
-    if !pick && by_git.code == 1 {
-        let said = ours.err().map(|error| format!("{error:#}")).unwrap_or_default();
-        if said.trim() != by_git.stdout.trim() {
-            return Err(format!("Git said:\n{}\nwe said:\n{said}", by_git.stdout));
-        }
-    }
-    Ok(false)
 }
 
 #[test]
@@ -371,6 +318,42 @@ fn a_link_both_sides_changed_is_never_merged() {
             // (a rule is refused for its own sake, before that)
             let expected = if rule.is_empty() { "link" } else { "attributes" };
             assert!(["link", expected].contains(&refusal.reason), "{case}: {refusal}");
+        }
+    }
+}
+
+/// With merge.renormalize Git reads the attributes while it compares files for a rename, and writes the files of the result
+/// by those it read then: a .gitattributes the merge brings is not followed for them (they get LF here, where the rule asks
+/// for CRLF). The engine would follow it, so such a merge is refused by name. Without the setting both follow it.
+#[test]
+fn renormalize_with_an_attributes_file_that_the_merge_brings_is_refused() {
+    for renormalize in [false, true] {
+        for folder in ["", "d/", "e/f/"] {
+            for pick in [false, true] {
+                let case = format!("renormalize {renormalize}, {folder:?}, pick {pick}");
+                let sb = Sandbox::new("merge_renormalize_brought");
+                let pair = Pair::empty(&sb);
+                pair.both(|d| {
+                    let commit = |when: i64| {
+                        git_ok(d, &["add", "-A"]);
+                        git_dated_ok(d, T0 + when, &["commit", "-q", "-m", "c"]);
+                    };
+                    write(d, "old.dat", &"a line that stays\nand another\n".repeat(20));
+                    write(d, "e/f/k.txt", "k\n");
+                    commit(0);
+                    git_ok(d, &["switch", "-q", "-c", "side"]);
+                    std::fs::remove_file(d.join("old.dat")).unwrap();
+                    write(d, "new.dat", &("one more\n".to_string() + &"a line that stays\nand another\n".repeat(20)));
+                    write(d, &format!("{folder}n.txt"), "n\n");
+                    write(d, &format!("{folder}.gitattributes"), "*.txt text eol=crlf\n");
+                    commit(1);
+                    git_ok(d, &["switch", "-q", "main"]);
+                    write(d, "old.dat", &("a line that stays\nand another\n".repeat(20) + "ours\n"));
+                    commit(2);
+                    git_ok(d, &["config", "merge.renormalize", if renormalize { "true" } else { "false" }]);
+                });
+                assert_eq!(act(&pair, pick), Ok(renormalize), "{case}");
+            }
         }
     }
 }

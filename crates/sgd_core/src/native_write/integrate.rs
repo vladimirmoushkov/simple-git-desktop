@@ -18,7 +18,7 @@ use super::head::HeadLock;
 use super::hooks::{HookSet, Strength};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
-use super::merge_compute::{Computed, MergedEntry, compute};
+use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute};
 use super::merge_state::{self, Labels, MergeStop, Style};
 use super::refs::{HeadState, subject};
 use super::worktree_guard::{self, MoveRequest, Wording};
@@ -134,23 +134,32 @@ pub(super) fn worked_tree(
         let is_link = |entry: &MergedEntry| entry.mode & 0o170000 == 0o120000;
         let text = match (base, ours, theirs) {
             (_, Some(o), Some(t)) => {
-                if is_link(o) || is_link(t) || o.mode != t.mode {
-                    return Err(refuse(format!("{name} is a link or changed its mode, and it conflicts")));
+                if is_link(o) || is_link(t) {
+                    return Err(refuse(format!("{name} is a link, and it conflicts")));
                 }
+                // the mode of the one side that changed it; ours when both added the file, each with its own
+                let mode = if base.is_some_and(|base| base.mode == o.mode) { t.mode } else { o.mode };
                 // the name goes to the report and the state files as text
                 if std::str::from_utf8(&first.path).is_err() {
                     return Err(refuse(format!("the conflict at {name} cannot be written")));
                 }
                 let content = if base.is_some() { "content" } else { "add/add" };
                 let conflict = format!("CONFLICT ({content}): Merge conflict in {name}");
+                if o.id == t.id {
+                    // only the modes conflict
+                    entries.push((first.path.clone(), mode, o.id));
+                    conflicted.push(name);
+                    report.push((first.path.clone(), CONFLICT, conflict));
+                    continue;
+                }
                 // a file Git does not merge by content: our side stays as it is, and the three versions are staged
-                let not_merged = match computed.is_not_merged(&first.path) {
+                let way = match computed.way(&first.path) {
                     Some(known) => known,
                     None => {
                         if rules.is_none() {
                             rules = Some(super::merge_compute::ContentRules::read(repo)?);
                         }
-                        rules.as_ref().map_or(Ok(false), |rules| rules.is_not_merged(&first.path)).map_err(|why| {
+                        rules.as_ref().map_or(Ok(BuiltIn::Text), |rules| rules.way(&first.path)).map_err(|why| {
                             refuse(format!("{name} conflicts, and how it is to be merged is not known: {why}"))
                         })?
                     }
@@ -159,11 +168,11 @@ pub(super) fn worked_tree(
                 let texts = [base_text.unwrap_or_default(), computed.text(repo, o.id)?, computed.text(repo, t.id)?];
                 // Git takes a file with a NUL in its first 8,000 bytes as binary (xdiff-interface.c, `buffer_is_binary`)
                 let nuls = texts.each_ref().map(|text| text.iter().position(|byte| *byte == 0));
-                if not_merged || nuls.iter().flatten().any(|at| *at < 8000) {
+                if way == BuiltIn::Binary || nuls.iter().flatten().any(|at| *at < 8000) {
                     let warning =
                         format!("warning: Cannot merge binary files: {name} ({} vs. {})", labels.ours, labels.theirs);
                     report.push((first.path.clone(), NOT_MERGED, warning));
-                    entries.push((first.path.clone(), o.mode, o.id));
+                    entries.push((first.path.clone(), mode, o.id));
                     conflicted.push(name);
                     report.push((first.path.clone(), CONFLICT, conflict));
                     continue;
@@ -178,9 +187,10 @@ pub(super) fn worked_tree(
                     }
                 }
                 let texts = texts.each_ref().map(|text| text.as_ref());
-                let rendered = merge_state::render_texts(texts, labels, style, computed.algorithm)?;
+                let rendered =
+                    merge_state::render_texts(texts, labels, style, way == BuiltIn::Union, computed.algorithm)?;
                 let blob = repo.blob(&rendered).map_err(|e| super::fatal(&e))?;
-                entries.push((first.path.clone(), o.mode, blob));
+                entries.push((first.path.clone(), mode, blob));
                 conflict
             }
             (Some(_), Some(o), None) => {
@@ -674,8 +684,17 @@ pub(super) fn staged_paths(repo: &Repository, head_tree: Oid) -> Result<Vec<Stri
     let mut index = repo.index().map_err(|e| super::fatal(&e))?;
     index.read(true).map_err(|e| super::fatal(&e))?;
     let diff = repo.diff_tree_to_index(Some(&tree), Some(&index), None).map_err(|e| super::fatal(&e))?;
+    // an early Git wrote the mode 100664 into trees, which Git reads as 100644
+    let same = |d: &git2::DiffDelta<'_>| {
+        let (old, new) = (d.old_file(), d.new_file());
+        old.id() == new.id()
+            && old.mode() == git2::FileMode::BlobGroupWritable
+            && new.mode() == git2::FileMode::Blob
+            && old.path_bytes() == new.path_bytes()
+    };
     let mut paths: Vec<String> = diff
         .deltas()
+        .filter(|d| !same(d))
         .filter_map(|d| d.new_file().path().or_else(|| d.old_file().path()).map(|p| p.to_string_lossy().into_owned()))
         .collect();
     paths.sort();

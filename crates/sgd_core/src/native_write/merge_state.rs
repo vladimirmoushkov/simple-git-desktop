@@ -341,13 +341,22 @@ pub fn render_conflict(
     let base = ancestor.map(read).transpose()?;
     let (ours_blob, theirs_blob) = (read(ours)?, read(theirs)?);
     let texts = [base.as_ref().map_or(&b""[..], |blob| blob.content()), ours_blob.content(), theirs_blob.content()];
-    render_texts(texts, labels, style, algorithm).map(Some)
+    render_texts(texts, labels, style, false, algorithm).map(Some)
 }
 
 /// The text of a conflicted file from its versions (the base, empty when there is none, our side and their side), merged
-/// with markers.
-pub(super) fn render_texts(texts: [&[u8]; 3], labels: &Labels, style: Style, algorithm: Algorithm) -> Result<Vec<u8>> {
+/// with markers, or (`union`) with both sides' lines where they conflict.
+pub(super) fn render_texts(
+    texts: [&[u8]; 3],
+    labels: &Labels,
+    style: Style,
+    union: bool,
+    algorithm: Algorithm,
+) -> Result<Vec<u8>> {
     let mut options = algorithm.file_options();
+    if union {
+        options.favor(git2::FileFavor::Union);
+    }
     let label = |e: git2::Error| super::fatal(&e);
     options.ancestor_label(&labels.base).map_err(label)?;
     options.our_label(&labels.ours).map_err(label)?;

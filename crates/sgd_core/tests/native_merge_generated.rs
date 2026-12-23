@@ -390,6 +390,173 @@ struct Spec {
     parents: Vec<usize>,
 }
 
+/// The paths of the profile `bases`: few, so that the sides meet, with names that sort between `f` and `f/a`, and three
+/// folders that hold modes of an early Git (`old`) in half of the rounds.
+const BASES_POOL: &[&str] =
+    &["f", "f-", "f.txt", "f/a", "f/b", "g", "g/h", "x", "y", "z/x", "old/a", "old/b", "old/in/c", "older/d"];
+
+/// The history of the profile `bases`: up to three levels of two (at the last one sometimes three) merge bases, with the
+/// changes the bases are sensitive to. Answers the two tips.
+fn bases_history(rng: &mut Rng, specs: &mut Vec<Spec>, log: &mut Vec<String>) -> [usize; 2] {
+    let long = |rng: &mut Rng| Node::Blob { bytes: text(rng, 12), exec: rng.percent(15) };
+    let mut root = Tree::new();
+    root.insert("keep".into(), Node::Blob { bytes: b"keep\n".to_vec(), exec: false });
+    for path in BASES_POOL {
+        if rng.percent(35) && fits(&root, path) {
+            root.insert(path.to_string(), long(rng));
+        }
+    }
+    let change = |rng: &mut Rng, tree: &mut Tree, log: &mut Vec<String>, shared: &Tree| {
+        let keys: Vec<String> = tree.keys().cloned().collect();
+        let (key, target) = (rng.pick(&keys).clone(), rng.pick(BASES_POOL).to_string());
+        let node = tree.get(&key).cloned().unwrap();
+        // about half of the lines of a file replaced
+        let halved = |rng: &mut Rng, node: Node| match node {
+            Node::Blob { bytes, exec } => {
+                let share = 30 + rng.below(40) as u64;
+                let lines = lines_of(&bytes)
+                    .into_iter()
+                    .map(|line| if rng.percent(share) { format!("{} new\n", rng.pick(WORDS)) } else { line });
+                let lines: Vec<String> = lines.collect();
+                Node::Blob { bytes: lines.concat().into_bytes(), exec }
+            }
+            other => other,
+        };
+        match rng.below(10) {
+            0..=2 => {
+                if let Node::Blob { bytes, exec } = node {
+                    tree.insert(key.clone(), Node::Blob { bytes: edit_text(rng, &bytes), exec });
+                    log.push(format!("edit {key}"));
+                }
+            }
+            3 => {
+                tree.remove(&key);
+                log.push(format!("delete {key}"));
+            }
+            4 | 5 => {
+                tree.remove(&key);
+                if fits(tree, &target) {
+                    let node = if rng.percent(70) { halved(rng, node) } else { node };
+                    tree.insert(target.clone(), node);
+                    log.push(format!("rename {key} -> {target}"));
+                } else {
+                    tree.insert(key, node);
+                }
+            }
+            6 => {
+                if let Node::Blob { bytes, exec } = node {
+                    tree.insert(key.clone(), Node::Blob { bytes, exec: !exec });
+                    log.push(format!("chmod {key}"));
+                }
+            }
+            7 | 8 => {
+                // the same few files are added by both sides, with either mode, some of them empty
+                if fits(tree, &target) {
+                    let bytes = match (rng.below(4), shared.get(&target)) {
+                        (0, _) => Vec::new(),
+                        (1, Some(Node::Blob { bytes, .. })) => edit_text(rng, bytes),
+                        (_, Some(Node::Blob { bytes, .. })) => bytes.clone(),
+                        _ => format!("added {target}\n").into_bytes(),
+                    };
+                    let exec = rng.percent(50);
+                    tree.insert(target.clone(), Node::Blob { bytes, exec });
+                    log.push(format!("add {target}{}", if exec { " (exec)" } else { "" }));
+                }
+            }
+            _ => {
+                tree.insert(key.clone(), halved(rng, node));
+                log.push(format!("rewrite {key}"));
+            }
+        }
+        if tree.is_empty() {
+            tree.insert("keep".into(), Node::Blob { bytes: b"keep\n".to_vec(), exec: false });
+        }
+    };
+    specs.push(Spec { tree: root.clone(), parents: vec![] });
+    let mut tips: Vec<usize> = vec![0];
+    let levels = 1 + rng.below(3) + usize::from(rng.percent(20));
+    for level in 0..levels {
+        let last = level + 1 == levels;
+        // (three bases for the last level come from three tips below it)
+        let wide = if last || !rng.percent(15) { 2 } else { 3 };
+        let mut next = Vec::new();
+        for side in 0..wide {
+            // the merge takes one tip whole, or what one of them has at each path
+            let first = tips[side % tips.len()];
+            let mut tree = specs[first].tree.clone();
+            if tips.len() > 1 && rng.percent(75) {
+                for other in &tips {
+                    for path in BASES_POOL {
+                        let there = specs[*other].tree.get(*path).cloned();
+                        if there != root.get(*path).cloned() && rng.percent(75) {
+                            tree.remove(*path);
+                            if let Some(node) = there
+                                && fits(&tree, path)
+                            {
+                                tree.insert(path.to_string(), node);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut said = Vec::new();
+            for _ in 0..rng.below(3) + usize::from(tips.len() == 1) {
+                change(rng, &mut tree, &mut said, &root);
+            }
+            let mut parents = vec![first];
+            parents.extend(tips.iter().copied().filter(|tip| *tip != first));
+            log.push(format!("commit {} on {parents:?}: {}", specs.len(), said.join("; ")));
+            specs.push(Spec { tree, parents });
+            next.push(specs.len() - 1);
+        }
+        tips = next;
+    }
+    [tips[0], tips[1]]
+}
+
+/// The commits of the profile `bases`, written as they are: `git fast-import` knows no mode of an early Git. With `early`,
+/// the files below `old/` that are no programs have the mode 100664.
+fn write_commits(repo: &git2::Repository, specs: &[Spec], early: bool) -> Vec<String> {
+    fn folder(repo: &git2::Repository, tree: &Tree, at: &str, early: bool) -> git2::Oid {
+        let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (path, node) in tree.range(at.to_string()..).take_while(|(path, _)| path.starts_with(at)) {
+            let rest = &path[at.len()..];
+            let (key, mode, name, id) = match rest.split_once('/') {
+                Some((name, _)) => {
+                    if entries.contains_key(&format!("{name}/")) {
+                        continue;
+                    }
+                    (format!("{name}/"), "40000", name, folder(repo, tree, &format!("{at}{name}/"), early))
+                }
+                None => {
+                    let Node::Blob { bytes, exec } = node else { unreachable!("this profile has files only") };
+                    let mode = match (exec, early && path.starts_with("old/")) {
+                        (true, _) => "100755",
+                        (false, true) => "100664",
+                        (false, false) => "100644",
+                    };
+                    (rest.to_string(), mode, rest, repo.blob(bytes).unwrap())
+                }
+            };
+            let mut line = format!("{mode} {name}\0").into_bytes();
+            line.extend_from_slice(id.as_bytes());
+            entries.insert(key, line);
+        }
+        let bytes: Vec<u8> = entries.into_values().flatten().collect();
+        repo.odb().unwrap().write(git2::ObjectType::Tree, &bytes).unwrap()
+    }
+    let mut ids: Vec<git2::Oid> = Vec::new();
+    for (i, spec) in specs.iter().enumerate() {
+        let tree = repo.find_tree(folder(repo, &spec.tree, "", early)).unwrap();
+        let who = git2::Signature::new("Gen", "gen@example.com", &git2::Time::new(T0 + i as i64 * 10, 0)).unwrap();
+        let parents: Vec<_> = spec.parents.iter().map(|at| repo.find_commit(ids[*at]).unwrap()).collect();
+        let name = format!("refs/sgdgen/c{i}");
+        let id = repo.commit(Some(&name), &who, &who, "c", &tree, &parents.iter().collect::<Vec<_>>());
+        ids.push(id.unwrap_or_else(|error| panic!("commit {i}: {error}")));
+    }
+    ids.iter().map(git2::Oid::to_string).collect()
+}
+
 fn fast_import(dir: &Path, specs: &[Spec]) -> Vec<String> {
     let mut stream: Vec<u8> = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
@@ -548,67 +715,82 @@ fn round(seed: u64, number: usize, verbose: bool, profile: &str) -> (Vec<String>
         description.push(format!("config {key}={value}"));
     }
 
-    let mut base = base_tree(&mut rng);
-    if own {
-        own_folders(&mut rng, &mut base);
-    }
-    let mut specs = vec![Spec { tree: base.clone(), parents: vec![] }];
-    let unrelated = rng.percent(2);
-    let gentle = profile == "gentle";
-    let criss_cross = !unrelated && rng.percent(if gentle { 3 } else { 10 });
-    let mut side_tip = [0usize, 0usize];
-    let mut trees = [base.clone(), base.clone()];
-    let mut start = [0usize, 0usize];
-    if unrelated {
-        let other = base_tree(&mut rng);
-        specs.push(Spec { tree: other.clone(), parents: vec![] });
-        trees[1] = other;
-        start[1] = 1;
-        side_tip[1] = 1;
-        description.push("unrelated histories".into());
-    }
-    let mut side_logs: [Vec<String>; 2] = [Vec::new(), Vec::new()];
-    for side in 0..2 {
-        let mut parent = start[side];
-        let commits = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
-        for _ in 0..commits {
-            let mut log = Vec::new();
-            let changes = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
-            for _ in 0..changes {
-                if own && rng.percent(75) {
-                    mutate_own(&mut rng, &mut trees[side], side, &mut log);
-                } else {
-                    mutate(&mut rng, &mut trees[side], &mut log);
+    let mut specs: Vec<Spec> = Vec::new();
+    let mut side_tip;
+    let mut early = false;
+    if profile == "bases" {
+        early = rng.percent(30);
+        side_tip = bases_history(&mut rng, &mut specs, &mut description);
+        if early {
+            description.push("early modes below old/".into());
+        }
+    } else {
+        let mut base = base_tree(&mut rng);
+        if own {
+            own_folders(&mut rng, &mut base);
+        }
+        specs = vec![Spec { tree: base.clone(), parents: vec![] }];
+        let unrelated = rng.percent(2);
+        let gentle = profile == "gentle";
+        let criss_cross = !unrelated && rng.percent(if gentle { 3 } else { 10 });
+        side_tip = [0usize, 0usize];
+        let mut trees = [base.clone(), base.clone()];
+        let mut start = [0usize, 0usize];
+        if unrelated {
+            let other = base_tree(&mut rng);
+            specs.push(Spec { tree: other.clone(), parents: vec![] });
+            trees[1] = other;
+            start[1] = 1;
+            side_tip[1] = 1;
+            description.push("unrelated histories".into());
+        }
+        let mut side_logs: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for side in 0..2 {
+            let mut parent = start[side];
+            let commits = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
+            for _ in 0..commits {
+                let mut log = Vec::new();
+                let changes = if gentle { 1 + rng.below(2) } else { 1 + rng.below(3) };
+                for _ in 0..changes {
+                    if own && rng.percent(75) {
+                        mutate_own(&mut rng, &mut trees[side], side, &mut log);
+                    } else {
+                        mutate(&mut rng, &mut trees[side], &mut log);
+                    }
                 }
+                side_logs[side].extend(log);
+                specs.push(Spec { tree: trees[side].clone(), parents: vec![parent] });
+                parent = specs.len() - 1;
             }
-            side_logs[side].extend(log);
-            specs.push(Spec { tree: trees[side].clone(), parents: vec![parent] });
-            parent = specs.len() - 1;
+            side_tip[side] = parent;
         }
-        side_tip[side] = parent;
-    }
-    if criss_cross {
-        // each side merges the other's first commit, then both go on: two merge bases
-        let (a, b) = (side_tip[0], side_tip[1]);
-        for (side, (mine, theirs)) in [(a, b), (b, a)].into_iter().enumerate() {
-            let mut tree = trees[side].clone();
-            let mut log = Vec::new();
-            mutate(&mut rng, &mut tree, &mut log);
-            side_logs[side].push(format!("merge of the other side ({})", log.join(", ")));
-            specs.push(Spec { tree: tree.clone(), parents: vec![mine, theirs] });
-            let merged = specs.len() - 1;
-            let mut log2 = Vec::new();
-            mutate(&mut rng, &mut tree, &mut log2);
-            side_logs[side].extend(log2);
-            specs.push(Spec { tree: tree.clone(), parents: vec![merged] });
-            side_tip[side] = specs.len() - 1;
-            trees[side] = tree;
+        if criss_cross {
+            // each side merges the other's first commit, then both go on: two merge bases
+            let (a, b) = (side_tip[0], side_tip[1]);
+            for (side, (mine, theirs)) in [(a, b), (b, a)].into_iter().enumerate() {
+                let mut tree = trees[side].clone();
+                let mut log = Vec::new();
+                mutate(&mut rng, &mut tree, &mut log);
+                side_logs[side].push(format!("merge of the other side ({})", log.join(", ")));
+                specs.push(Spec { tree: tree.clone(), parents: vec![mine, theirs] });
+                let merged = specs.len() - 1;
+                let mut log2 = Vec::new();
+                mutate(&mut rng, &mut tree, &mut log2);
+                side_logs[side].extend(log2);
+                specs.push(Spec { tree: tree.clone(), parents: vec![merged] });
+                side_tip[side] = specs.len() - 1;
+                trees[side] = tree;
+            }
+            description.push("criss-cross".into());
         }
-        description.push("criss-cross".into());
+        description.push(format!("ours: {}", side_logs[0].join("; ")));
+        description.push(format!("theirs: {}", side_logs[1].join("; ")));
     }
-    description.push(format!("ours: {}", side_logs[0].join("; ")));
-    description.push(format!("theirs: {}", side_logs[1].join("; ")));
-    let ids = fast_import(&dir, &specs);
+    let ids = if profile == "bases" {
+        write_commits(&git2::Repository::open(&dir).unwrap(), &specs, early)
+    } else {
+        fast_import(&dir, &specs)
+    };
     let (ours, theirs) = if rng.percent(50) { (side_tip[0], side_tip[1]) } else { (side_tip[1], side_tip[0]) };
     let (ours, theirs) = (ids[ours].clone(), ids[theirs].clone());
     if verbose {
@@ -942,12 +1124,32 @@ fn end_to_end(
             return (keys, violations);
         }
     }
-    let commit = |d: &Path| git_ok(d, &["cat-file", "-p", "HEAD"]);
+    // Git commits a folder with a mode of an early Git as it is when its index remembers the folder's tree, and else with
+    // the usual mode; the engine keeps every folder it takes whole, as `git merge-tree` does. The same files: only counted
+    let head = |d: &Path| git_ok(d, &["rev-parse", "HEAD", "HEAD^{tree}"]);
+    let files = |d: &Path| git_ok(d, &["ls-tree", "-r", "HEAD"]);
+    let ids: Vec<(String, String)> = head(&git_copy)
+        .lines()
+        .zip(head(&native_copy).lines())
+        .filter(|(git, ours)| git != ours)
+        .map(|(git, ours)| (git.to_string(), ours.to_string()))
+        .collect();
+    let early = ids.len() == 2
+        && description.iter().any(|line| line.starts_with("early modes"))
+        && files(&git_copy) == files(&native_copy);
+    if early {
+        keys.push(format!("{kind}: the tree has other ids, for modes of an early Git"));
+    }
+    let as_gits = |text: String| match early {
+        true => ids.iter().fold(text, |text, (git, ours)| text.replace(ours, git)),
+        false => text,
+    };
+    let commit = |d: &Path| as_gits(git_ok(d, &["cat-file", "-p", "HEAD"]));
     let mut failures: Vec<&str> = Vec::new();
     if commit(&git_copy) != commit(&native_copy) {
         failures.push("the commit");
     }
-    let (g, n) = (snapshot(&git_copy), snapshot(&native_copy));
+    let (g, n) = (snapshot(&git_copy), as_gits(snapshot(&native_copy)));
     // when `git merge` cannot bring back what it had put aside for itself, it has reset the checkout before: the person's
     // staged change is gone there. The engine puts nothing aside: its refusal has changed nothing but the reflog, which has
     // the line Git's has
@@ -1110,6 +1312,8 @@ fn judge(oracle: &Oracle, dir: &Path, repo: &git2::Repository, computed: Compute
                 .iter()
                 .filter(|e| e.stage == 0)
                 .map(|e| (String::from_utf8_lossy(&e.path).into_owned(), mode_text(e.mode), e.id.to_string()))
+                // (`git ls-tree` shows a mode of an early Git as the usual one)
+                .map(|(path, mode, id)| (path, mode.replace("100664", "100644"), id))
                 .filter(|(p, _, _)| !conflicted.contains(p))
                 .collect();
             if git_clean != engine_clean {
@@ -1162,6 +1366,13 @@ fn a_merge_with_folders_of_one_side_equals_git_merge_tree_or_is_refused_by_name(
 #[test]
 fn a_merge_with_merge_attributes_equals_git_merge_tree_or_is_refused_by_name() {
     compare_generated("attributes");
+}
+
+/// Histories with several merge bases, at more than one level, and what those are sensitive to: files both sides add with
+/// different modes, moves near half of the content, a file against a folder, modes of an early Git.
+#[test]
+fn a_merge_with_bases_of_bases_equals_git_merge_tree_or_is_refused_by_name() {
+    compare_generated("bases");
 }
 
 fn compare_generated(profile: &str) {

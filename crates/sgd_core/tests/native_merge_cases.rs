@@ -1987,19 +1987,22 @@ fn old_modes_and_empty_folders_are_kept_or_cleaned_as_git_does() {
                     };
                     let mut count = |what: &str| *counts.entry(format!("{odd}: {what}")).or_default() += 1;
                     let (changed, whole) = (answer(Route::Changed), answer(Route::Whole));
-                    let (Some((changed, taken)), Some((whole, _))) = (&changed, &whole) else {
-                        assert_eq!(changed.is_none(), whole.is_none(), "{case}: refused on one route only");
+                    // (libgit2's merge refuses an old mode by name: it cannot tell which folders Git leaves alone)
+                    let Some((changed, taken)) = &changed else {
+                        assert!(whole.is_none(), "{case}: refused on the new route only");
                         count("refused by both routes");
                         continue;
                     };
+                    assert!(whole.is_some() || odd == "old mode", "{case}: refused by libgit2's route");
+                    let whole = whole.map(|(id, _)| id);
                     if changed != &git {
                         if *taken {
-                            wrong.push(format!("{case} (libgit2's right: {})", whole == &git));
+                            wrong.push(format!("{case} (libgit2's right: {})", whole.as_ref() == Some(&git)));
                         } else {
                             left_wrong.push(case);
                         }
                     }
-                    count(match (taken, whole == &git) {
+                    count(match (taken, whole.as_ref() == Some(&git)) {
                         (true, true) => "the new route, libgit2's the same",
                         (true, false) => "the new route, where libgit2's differs from Git",
                         (false, _) => "left to libgit2's merge",
@@ -2014,13 +2017,8 @@ fn old_modes_and_empty_folders_are_kept_or_cleaned_as_git_does() {
     assert!(wrong.is_empty(), "{} folders of the new route differ from Git's: {wrong:#?}", wrong.len());
     // A file that became a folder is a deleted path and added ones: with renames looked for, libgit2 merges it, and
     // still cleans a folder Git keeps. A known difference, not a pass: a new one, or one that goes, shows here.
-    let known: Vec<String> = ["old mode", "empty folder"]
-        .iter()
-        .flat_map(|odd| {
-            ["nothing", "delete/edit"]
-                .map(|cause| format!("{odd}, was a file, {cause}, renames true, folders conflict"))
-        })
-        .collect();
+    let known = ["nothing", "delete/edit"]
+        .map(|cause| format!("empty folder, was a file, {cause}, renames true, folders conflict"));
     assert_eq!(left_wrong, known, "the cases left to libgit2's merge that differ from Git");
     for odd in ["old mode", "empty folder"] {
         let what = "the new route, where libgit2's differs from Git";

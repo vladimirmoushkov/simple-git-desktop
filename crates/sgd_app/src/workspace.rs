@@ -152,6 +152,7 @@ pub struct Workspace {
     comparison_scope: FocusHandle,
     /// The tab strip's focus (one tab stop; Left and Right switch the tab).
     tabs_focus: FocusHandle,
+    refresh_focus: FocusHandle,
     /// The sidebar's width and its splitter (`views::splitter`); the width is kept in the settings once it stops moving.
     sidebar: Entity<SidebarWidth>,
     splitter: Entity<Splitter>,
@@ -313,6 +314,7 @@ impl Workspace {
             title_scope: cx.focus_handle(),
             comparison_scope: cx.focus_handle(),
             tabs_focus: cx.focus_handle().tab_stop(true),
+            refresh_focus: cx.focus_handle().tab_stop(true),
             sidebar,
             splitter,
             save_width: Task::ready(()),
@@ -1032,7 +1034,12 @@ impl Workspace {
                     // Its background reaches the window's bottom-left corner, which the root rounds.
                     .rounded_bl(radius)
                     .bg(palette.panel_bg)
-                    .child(SidebarTabs { current: tab, changes_count, focus: self.tabs_focus.clone() })
+                    .child(SidebarTabs {
+                        current: tab,
+                        changes_count,
+                        focus: self.tabs_focus.clone(),
+                        refresh: self.refresh_focus.clone(),
+                    })
                     .child(shown),
             )
             .child(splitter::seam(palette))

@@ -63,7 +63,8 @@ pub fn set_clone_own_writer_for_tests(on: Option<bool>) {
 }
 
 /// Whether a clone's files are written by the engine's own writer. `SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT=writer` turns it
-/// on (read once); without it, or with anything else, libgit2 writes them.
+/// on (read once); without it, or with anything else, libgit2 writes them. A tree with names that are one name on this disk
+/// is the exception: libgit2 would lose all but one of them, so the engine's own writer has it in any case.
 pub(crate) fn own_writer() -> bool {
     if let Some(on) = ROUTE.with(std::cell::Cell::get) {
         return on;
@@ -72,10 +73,10 @@ pub(crate) fn own_writer() -> bool {
     *FROM_ENV.get_or_init(|| std::env::var_os("SIMPLE_GIT_DESKTOP_CLONE_CHECKOUT").is_some_and(|v| v == "writer"))
 }
 
-/// Every file, link and submodule of HEAD's tree as an addition, in the order of Git's index. `None` when a name is one the
-/// writer cannot take: it is not UTF-8 text, or (not on Windows, where `\` separates folders) it has a `\` in a way that the
-/// rules for Windows' names refuse, though Git writes it here (`\x`, `a\\b`).
-fn tree_changes(repo: &Repository) -> Result<Option<Vec<Change>>> {
+/// Every file, link and submodule of HEAD's tree as an addition, in the order of Git's index. The error is a name the writer
+/// cannot take: it is not UTF-8 text, or (not on Windows, where `\` separates folders) it has a `\` in a way that the rules
+/// for Windows' names refuse, though Git writes it here (`\x`, `a\\b`).
+fn tree_changes(repo: &Repository) -> Result<std::result::Result<Vec<Change>, String>> {
     let failed = |error: git2::Error| match native_write::duplicate_entries(&error) {
         Some(refusal) => git_error(refusal, 1),
         None => git_error(format!("error: {}", error.message()), 1),
@@ -85,30 +86,46 @@ fn tree_changes(repo: &Repository) -> Result<Option<Vec<Change>>> {
     let mut folders = vec![(String::new(), root)];
     while let Some((folder, tree)) = folders.pop() {
         for entry in tree.iter() {
-            let Ok(name) = std::str::from_utf8(entry.name_bytes()) else { return Ok(None) };
+            let Ok(name) = std::str::from_utf8(entry.name_bytes()) else {
+                return Ok(Err(format!("{folder}{}", String::from_utf8_lossy(entry.name_bytes()))));
+            };
             let path = format!("{folder}{name}");
             if entry.filemode() == i32::from(git2::FileMode::Tree) {
                 folders.push((format!("{path}/"), repo.find_tree(entry.id()).map_err(failed)?));
                 continue;
             }
             if !cfg!(windows) && path.contains('\\') && path_rules::alias_problem(&path).is_some() {
-                return Ok(None);
+                return Ok(Err(path));
             }
             changes.push(Change { path, old: None, new: Some((entry.id(), entry.filemode() as u32)) });
         }
     }
     changes.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    Ok(Some(changes))
+    Ok(Ok(changes))
 }
 
 /// Writes the files of HEAD and the index of `repo`, a clone whose folder holds nothing but `.git`, with the engine's own
-/// writer. The notice lines, or `None` with nothing done when the tree has names it cannot take (see [`tree_changes`]).
+/// writer when it is asked for, or when names of the tree are one name on this disk. The notice lines, or `None` with nothing
+/// done: libgit2 writes them then. (A tree of the second kind with a name this writer cannot take is refused.)
 pub(crate) fn first_checkout(
     git: &Git,
     repo: &Repository,
     progress: Option<&dyn Fn(Progress)>,
 ) -> Result<Option<Vec<String>>> {
-    let Some(changes) = tree_changes(repo)? else { return Ok(None) };
+    let head = repo.head().and_then(|head| head.peel_to_tree());
+    // (a tree that cannot be read is the checkout's to report)
+    let same = match &head {
+        Ok(tree) => crate::same_names::one_on_disk(repo, tree, OP)?,
+        Err(_) => None,
+    };
+    if same.is_none() && !own_writer() {
+        return Ok(None);
+    }
+    let changes = match (tree_changes(repo)?, same) {
+        (Ok(changes), _) => changes,
+        (Err(_), None) => return Ok(None),
+        (Err(name), Some(same)) => return Err(crate::same_names::refused(OP, &same, &name)),
+    };
     // a panic of a worker is an error of this clone; what was held (the lock, its owner file) goes on the way up
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_files(git, repo, &changes, progress)));
     result

@@ -70,6 +70,7 @@ mod reads;
 mod ref_store;
 mod repository;
 mod revisions;
+mod same_names;
 mod scan_gate;
 mod settings;
 mod source_text;

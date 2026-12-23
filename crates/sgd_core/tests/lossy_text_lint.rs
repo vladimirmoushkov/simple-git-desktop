@@ -150,7 +150,7 @@ const LOSSY: &[Place] = &[
     ("native_worktrees.rs", "refuse_unmakeable_name", 2, WINDOWS),
     ("native_worktrees.rs", "relocate", 2, "`written_path` refuses such a destination first"),
     ("native_worktrees.rs", "unlock", 1, TEXT),
-    ("native_write/branches.rs", "admin_folders", 1, "open LOW, writer: the path of a stale HEAD.lock"),
+    ("native_write/branches.rs", "finish_interrupted_rename", 1, SHOWN),
     ("native_write/branches.rs", "install", 1, SHOWN),
     ("native_write/branches.rs", "refuse_name_conflict", 1, SHOWN),
     ("native_write/branches.rs", "rename_branch", 1, SHOWN),

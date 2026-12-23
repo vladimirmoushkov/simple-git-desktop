@@ -37,34 +37,70 @@ fn as_text(name: &[u8], what: &str, operation: &str) -> Result<String> {
 
 /// For each remote (in the order of the configuration) that maps the remote's branch `source` anywhere: where to.
 pub(crate) fn tracking_refs_of(config: &git2::Config, source: &str, operation: &str) -> Result<Vec<Mapped>> {
-    mapped(config, operation, |from, to| other_side(from, to, source.as_bytes()))
+    mapped(config, operation, source.as_bytes(), |from, to| (from, to))
 }
 
 /// For each remote whose rules write the tracking reference `tracking`: the remote's branch it is.
 pub(crate) fn sources_of(config: &git2::Config, tracking: &str, operation: &str) -> Result<Vec<Mapped>> {
-    mapped(config, operation, |from, to| other_side(to, from, tracking.as_bytes()))
+    mapped(config, operation, tracking.as_bytes(), |from, to| (to, from))
 }
 
-/// The first rule of each remote that `side` has an answer for.
+/// The fetch rules of one remote.
+#[derive(Default)]
+struct Rules {
+    remote: Vec<u8>,
+    /// `from:to`; the second is None in a rule without it.
+    rules: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// `^from`: branches of the remote that are left out.
+    left_out: Vec<Vec<u8>>,
+}
+
+impl Rules {
+    /// Whether a negative rule takes `name` out. As Git finds it (`refspec_find_negative_match`): `name` is looked for where
+    /// the patterns write *to*, and what that gives is compared with the negative rules. A tracking reference is therefore
+    /// left out with its branch; a branch asked for by its own name is so only where a rule without a `*` names it.
+    fn leave_out(&self, name: &[u8]) -> bool {
+        let sources = self.rules.iter().filter_map(|(from, to)| match from.contains(&b'*') {
+            true => other_side(to.as_ref().unwrap_or(from), from, name),
+            false => (from == name).then(|| from.clone()),
+        });
+        sources.into_iter().any(|source| self.left_out.iter().any(|out| other_side(out, out, &source).is_some()))
+    }
+}
+
+/// What the first rule of each remote makes of `name`; `sides` puts the side `name` is looked for on first.
 fn mapped(
     config: &git2::Config,
     operation: &str,
-    side: impl Fn(&[u8], &[u8]) -> Option<Vec<u8>>,
+    name: &[u8],
+    sides: impl for<'r> Fn(&'r [u8], &'r [u8]) -> (&'r [u8], &'r [u8]),
 ) -> Result<Vec<Mapped>> {
-    let mut found: Vec<Mapped> = Vec::new();
+    let mut remotes: Vec<Rules> = Vec::new();
     for rule in settings(config, "remote", "fetch").unsupported(operation)? {
         let Some(remote) = &rule.middle else { continue };
-        if found.iter().any(|mapped| mapped.remote == *remote) {
+        let at = remotes.iter().position(|rules| rules.remote == *remote).unwrap_or_else(|| {
+            remotes.push(Rules { remote: remote.clone(), ..Rules::default() });
+            remotes.len() - 1
+        });
+        let rule = rule.bytes().unsupported(operation)?;
+        if let Some(out) = rule.strip_prefix(b"^") {
+            remotes[at].left_out.push(out.to_vec());
             continue;
         }
-        let rule = rule.bytes().unsupported(operation)?;
         let rule = rule.strip_prefix(b"+").unwrap_or(rule);
-        let Some(colon) = rule.iter().position(|byte| *byte == b':') else { continue };
-        if let Some(reference) = side(&rule[..colon], &rule[colon + 1..]) {
-            found.push(Mapped { remote: remote.clone(), reference });
-        }
+        remotes[at].rules.push(match rule.iter().position(|byte| *byte == b':') {
+            Some(colon) => (rule[..colon].to_vec(), Some(rule[colon + 1..].to_vec())),
+            None => (rule.to_vec(), None),
+        });
     }
-    Ok(found)
+    let found = remotes.into_iter().filter(|remote| !remote.leave_out(name)).filter_map(|remote| {
+        let reference = remote.rules.iter().find_map(|(from, to)| {
+            let (asked, other) = sides(from, to.as_ref()?);
+            other_side(asked, other, name)
+        })?;
+        Some(Mapped { remote: remote.remote, reference })
+    });
+    Ok(found.collect())
 }
 
 /// `name` as the pattern `from` (with one `*`, or none) has it, written with the pattern `to`.

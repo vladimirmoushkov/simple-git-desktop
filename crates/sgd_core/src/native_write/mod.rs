@@ -44,6 +44,7 @@ pub mod path_removal;
 pub mod path_rules;
 pub mod pick;
 pub mod refresh;
+pub(crate) mod remote_rules;
 pub mod rewrite;
 pub mod staging;
 pub mod worktree_guard;

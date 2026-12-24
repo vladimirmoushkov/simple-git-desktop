@@ -13,7 +13,8 @@
 //! - MSYS: `\"` is a quote, and two backslashes are one **everywhere**. One before anything else stands for itself.
 //!
 //! So two backslashes in a row that no quote follows (`\\server\share`) cannot be put in double quotes for both. When
-//! nothing else in the argument has a meaning for either, it goes without quotes, as Rust writes it.
+//! nothing else in the argument has a meaning for either, it goes without quotes, as Rust writes it. A line that `sh` is to
+//! run can hold them anywhere (`C:\\Windows\\ssh.exe -v`): it goes in a variable then ([`add_line`]).
 //!
 //! The program's own path is always in double quotes (Rust does that), and no path on Windows holds one.
 
@@ -48,6 +49,32 @@ pub(crate) fn add<A: AsRef<OsStr>>(
         }
     }
     Ok(())
+}
+
+/// Makes `shell` (a `sh`) run `line`, which calls itself `name` in its complaints, with `arguments` in its `"$@"`.
+pub(crate) fn add_line<A: AsRef<OsStr>>(
+    shell: &mut Command,
+    line: &OsStr,
+    name: &str,
+    arguments: impl IntoIterator<Item = A>,
+) -> std::io::Result<()> {
+    if cfg!(windows) && (line.as_encoded_bytes().windows(2).any(|two| two == br"\\") || name.contains(r"\\")) {
+        // (a name is only shown)
+        let mut shown = name.to_string();
+        while shown.contains(r"\\") {
+            shown = shown.replace(r"\\", r"\");
+        }
+        add_in_variable(shell, line, &shown)?;
+    } else {
+        add(shell, [OsStr::new("-c"), line, OsStr::new(name)])?;
+    }
+    add(shell, arguments)
+}
+
+/// The line stands in a variable that is gone when it begins; `$0`, `"$@"`, its exit status and its words stay the same.
+fn add_in_variable(shell: &mut Command, line: &OsStr, name: &str) -> std::io::Result<()> {
+    shell.env("SGD_LINE", line);
+    add(shell, ["-c", r#"eval "unset SGD_LINE; $SGD_LINE""#, name])
 }
 
 /// A batch file, by the end of its name, as Rust and Windows tell it (blanks and dots at the end do not count).
@@ -317,6 +344,53 @@ mod tests {
             let from = all.iter().position(|argument| argument == "--").unwrap() + 1;
             println!("{:?}", &all[from..]);
         }
+    }
+
+    fn sh() -> Command {
+        let roots = crate::config_context::git_for_windows_roots_in(&|name| std::env::var(name).ok());
+        Command::new(crate::native_write::hooks::find_shell(&roots).expect("sh"))
+    }
+
+    /// A line that is handed over in a variable does what it does as an argument.
+    #[test]
+    fn a_line_in_a_variable_runs_as_one_that_is_an_argument() {
+        for (line, code, shown) in [
+            (r#"printf '<%s>' "$0" "$@"; exit 5"#, 5, "<hook.x><a b><it's>"),
+            ("printf '%s' \"${SGD_LINE-none}\"\n#", 0, "none"),
+            ("echo one\necho two; false", 1, "one\ntwo\n"),
+            ("set -- c; printf '%s' \"$@\" #", 0, "c"),
+            ("sgd-is-not-there", 127, ""),
+            ("sh -c 'exit 7'", 7, ""),
+        ] {
+            let [plain, other] = [false, true].map(|in_variable| {
+                let mut command = sh();
+                if in_variable {
+                    add_in_variable(&mut command, OsStr::new(line), "hook.x").unwrap();
+                } else {
+                    add(&mut command, ["-c", line, "hook.x"]).unwrap();
+                }
+                add(&mut command, ["a b", "it's"]).unwrap();
+                command.output().unwrap()
+            });
+            assert_eq!((plain.status.code(), other.status.code()), (Some(code), Some(code)), "{line}: {other:?}");
+            assert_eq!(String::from_utf8_lossy(&plain.stdout), shown, "{line}");
+            assert_eq!(plain.stdout, other.stdout, "{line}");
+            // (`dash` names `eval` in its complaint)
+            let said = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).replace("eval: ", "");
+            assert_eq!(said(&plain), said(&other), "{line}");
+        }
+    }
+
+    /// `core.sshCommand = C:\\Windows\\…` and a hook with `s/\\/x/`: two backslashes reach `sh` as they are.
+    #[test]
+    fn a_line_with_two_backslashes_reaches_sh() {
+        let mut command = sh();
+        let line = r#"printf '<%s>' 'a\\b c' C:\\x\\y "$0" "$@""#;
+        add_line(&mut command, OsStr::new(line), r"C:\\x", ["it's *"]).unwrap();
+        let ran = command.output().unwrap();
+        let name = if cfg!(windows) { r"C:\x" } else { r"C:\\x" };
+        let expected = format!(r"<a\\b c><C:\x\y><{name}><it's *>");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), expected, "{ran:?}");
     }
 
     /// Why two backslashes are not put in double quotes: `sh` of Git for Windows reads them as one. (When this fails, the

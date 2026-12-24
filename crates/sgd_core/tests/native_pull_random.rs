@@ -392,6 +392,7 @@ fn install_hooks(clone: &Path) {
 
 /// Everything in the working folder: files with their bytes, folders as `name/`.
 fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    common::cache_tree::assert_right(root);
     fn walk(root: &Path, folder: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(folder).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();

@@ -18,6 +18,7 @@
 #include "remote.h"
 #include "util.h"
 #include "revwalk.h"
+#include "streams/socket.h"
 
 #define NETWORK_XFER_THRESHOLD (100*1024)
 /* The minimal interval between progress updates (in seconds). */
@@ -1258,6 +1259,15 @@ int git_smart__push(git_transport *transport, git_push *push)
 	if ((error = git_smart__get_push_stream(t, &packbuilder_payload.stream)) < 0 ||
 		(error = gen_pktline(&pktline, push, t)) < 0 ||
 		(error = packbuilder_payload.stream->write(packbuilder_payload.stream, git_str_cstr(&pktline), git_str_len(&pktline))) < 0)
+		goto done;
+
+	/*
+	 * Simple Git Desktop: told before the first byte of the pack goes out, for a small
+	 * pack is one write. A cancel at this report leaves the remote as it was (README.md, patch 31).
+	 */
+	if (need_pack && packbuilder_payload.cb &&
+	    ((error = packbuilder_payload.cb(0, push->pb->nr_objects, 0, packbuilder_payload.cb_payload)) < 0 ||
+	     (error = git_server_wait__check(0, 0)) < 0))
 		goto done;
 
 	if (need_pack &&

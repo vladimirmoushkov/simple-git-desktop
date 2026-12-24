@@ -822,6 +822,38 @@ fn a_name_that_is_listed_in_another_spelling_is_there() {
     );
 }
 
+/// A disk that tells the spellings apart has two files, and each is compared with its own entry, whatever the age of the index:
+/// one that is as old as the files has every content read, a younger one goes by the sizes.
+#[cfg(unix)]
+#[test]
+fn two_tracked_files_in_two_spellings_stay_two() {
+    use crate::same_names::AS_A_MAC;
+    let name = "native_walk_tests::two_tracked_files_in_two_spellings_stay_two";
+    crate::network_stage::in_own_process(name, || {
+        let sandbox = Sandbox::new("walk_spelling_two");
+        let repo = sandbox.init("repo");
+        let git = common::native([]);
+        let location = git.open(&repo).unwrap();
+        for (age, time) in [
+            ("older than the index", SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            ("younger than the index", SystemTime::now() + Duration::from_secs(1000)),
+        ] {
+            write_at(&repo.join("two\u{e9}.txt"), "one\n", time);
+            write_at(&repo.join("twoe\u{301}.txt"), "other\n", time);
+            run(&repo, &["add", "."]);
+            run(&repo, &["commit", "--quiet", "--allow-empty", "-m", age]);
+            for setting in ["true", "false"] {
+                run(&repo, &["config", "core.precomposeunicode", setting]);
+                AS_A_MAC.set(true);
+                let status = git.status(&location).unwrap();
+                AS_A_MAC.set(false);
+                assert!(status.unread.is_empty(), "{:?}", status.unread);
+                assert_eq!(status.changes, [], "files {age}, core.precomposeunicode {setting}");
+            }
+        }
+    });
+}
+
 /// The other way round, the index in pieces: Git finds the tracked file by its name and compares it, and with
 /// `core.precomposeunicode` the name that the folder lists is a new one. So one file has both rows.
 #[cfg(unix)]

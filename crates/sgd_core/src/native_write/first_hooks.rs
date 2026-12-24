@@ -11,34 +11,11 @@ use crate::object_id::Format;
 use crate::process::git_error;
 use crate::{Cancel, Git};
 use anyhow::Result;
-use git2::{Config, Oid, Reference, Repository, RepositoryInitOptions};
-use std::path::{Path, PathBuf};
+use git2::{Oid, Reference, Repository};
+use std::path::Path;
 
 /// All hooks that Git runs in a clone.
 pub(crate) const HOOKS: [&str; 3] = ["reference-transaction", "post-index-change", "post-checkout"];
-
-/// The folder whose files a new repository gets, when the environment or a setting names one; else `options` stay as they
-/// are. (libgit2 reads the setting itself, but knows no `~/` in it.)
-pub(crate) fn use_template(git: &Git, options: &mut RepositoryInitOptions) -> Result<()> {
-    let named = git.variable_os("GIT_TEMPLATE_DIR").filter(|folder| !folder.is_empty()).map(PathBuf::from);
-    let folder = match named {
-        Some(folder) => Some(folder),
-        None => {
-            let config = Config::open_default().map_err(|e| super::fatal(&e))?;
-            let text = crate::config_value::text(&config, "init.templateDir")
-                .map_err(|odd| odd.unsupported("create a repository"))?;
-            match text.as_deref().map(|text| (text, text.strip_prefix("~/"))) {
-                Some((_, Some(below))) => crate::network_conn::home_directory(git).map(|home| home.join(below)),
-                Some((text, None)) => Some(PathBuf::from(text)),
-                None => None,
-            }
-        }
-    };
-    if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
-        options.external_template(true).template_path(&folder).map_err(|e| super::fatal(&e))?;
-    }
-    Ok(())
-}
 
 fn hooks_of(git: &Git, repo: &Repository, operation: &str) -> Result<HookSet> {
     let mut hooks = HookSet::locate(git, repo, operation)?;

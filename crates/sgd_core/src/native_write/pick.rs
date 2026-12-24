@@ -18,7 +18,7 @@
 //! changes with `--no-commit`, a `reference-transaction` hook, and the abort of a sequence after HEAD was moved.
 
 use super::abort::{GoBack, go_back, with_advice};
-use super::commit::{Cleanup, CommitRequest, cleaned, complete_line, git_path};
+use super::commit::{Cleanup, cleaned, git_path};
 use super::config_text::with_notices;
 use super::guards;
 use super::head::LogEntry;
@@ -332,7 +332,8 @@ impl<'a> Run<'a> {
         };
         let shown = (!self.no_commit).then_some(picked);
         if !computed.is_clean() {
-            let with_hint = merge_state::conflicts_hint(&message, &worked.conflicted, self.comment);
+            let scissors = self.cleanup_word()?.as_deref() == Some("scissors");
+            let with_hint = merge_state::conflicts_hint(&message, &worked.conflicted, self.comment, scissors);
             begin(&mut self.hooks, self.cancel, &git_dir, shown, &with_hint, || {
                 merge_state::write_pick_stop(&self.repo, shown, &with_hint, Some(worked.tree))
             })
@@ -365,11 +366,15 @@ impl<'a> Run<'a> {
         if worked.tree == head_tree {
             // nothing left to commit: Git stops, as it does after a resolution that leaves nothing
             // (Git's attempt to commit it showed the message in COMMIT_EDITMSG)
+            let shown_text = match self.cleanup()? {
+                Cleanup::Verbatim => message.as_bytes().to_vec(),
+                tidy => super::commit::editmsg_text(message.as_bytes(), tidy),
+            };
             begin(&mut self.hooks, self.cancel, &git_dir, shown, &message, || {
                 set_pseudo(&git_dir, Pseudo::CherryPickHead, picked)
                     .and_then(|()| write_state_file(&git_dir, "MERGE_MSG", message.as_bytes()))
                     .and_then(|()| set_pseudo(&git_dir, Pseudo::AutoMerge, worked.tree))
-                    .and_then(|()| write_state_file(&git_dir, "COMMIT_EDITMSG", message.as_bytes()))
+                    .and_then(|()| write_state_file(&git_dir, "COMMIT_EDITMSG", &shown_text))
             })
             .map_err(|error| late(self, error))?;
             let text = format!(
@@ -462,6 +467,23 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// (a value that is not text is a word that is none)
+    fn cleanup_word(&self) -> Result<Option<String>> {
+        Ok(self.repo.config()?.get_string("commit.cleanup").ok())
+    }
+
+    /// How the message of a pick that commits at once is cleaned. Without a setting, or with a word that is none, it is
+    /// recorded as it is, and tidied when `-x` added to it (tests/native_pick_message.rs).
+    fn cleanup(&self) -> Result<Cleanup> {
+        Ok(match self.cleanup_word()?.as_deref() {
+            Some("strip") => Cleanup::Strip,
+            Some("whitespace" | "scissors") => Cleanup::Whitespace,
+            Some("verbatim") => Cleanup::Verbatim,
+            _ if self.record_origin => Cleanup::Whitespace,
+            _ => Cleanup::Verbatim,
+        })
+    }
+
     /// The commit of a clean pick: the message, `prepare-commit-msg`, the commit, the branch and `post-commit`.
     fn commit_pick(&mut self, author: &git2::Signature<'static>, message: &str, tree_id: Oid) -> Result<()> {
         let git_dir = self.repo.path().to_path_buf();
@@ -481,13 +503,12 @@ impl<'a> Run<'a> {
             )?;
             let raw = std::fs::read(git_dir.join("COMMIT_EDITMSG"))
                 .map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
-            cleaned(&self.repo, &complete_line(&super::commit::text_as_recorded(&raw)), Cleanup::Whitespace)?
+            super::commit::text_as_recorded(&raw)
         } else {
             message.to_string()
         };
-        if text.trim().is_empty() {
-            return Err(git_error("Aborting commit due to empty commit message.", 1));
-        }
+        // (a message that is empty then is recorded as well)
+        let text = cleaned(&self.repo, &text, self.cleanup()?)?;
         let config = self.repo.config()?;
         let committer = identity::signature(
             self.git,
@@ -1163,8 +1184,7 @@ fn step(
             }
         } else {
             // the commit of the resolved pick: Git runs `git commit`, so the engine's own commit is the answer
-            let committed =
-                super::commit::commit_with_progress(git, location, &CommitRequest::default(), None, progress, cancel);
+            let committed = super::commit::commit_resolved_pick(git, location, progress, cancel);
             let outcome = committed?;
             let id = super::format_of(&run.repo)?.parse(&outcome.id).map_err(|e| {
                 super::partial_error(

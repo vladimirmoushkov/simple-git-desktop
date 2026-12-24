@@ -123,6 +123,9 @@ int git_odb__get_commit_graph_file(git_commit_graph_file **out, git_odb *odb);
 struct git_pack_entry;
 int git_odb__find_packed(struct git_pack_entry *out, git_odb *db, const git_oid *id);
 
+/* Simple Git Desktop: as git_odb_read, but the object isn't put into the cache */
+int git_odb__read_once(git_odb_object **out, git_odb *db, const git_oid *id);
+
 /*
  * Simple Git Desktop: reads an object of which one copy is damaged: each copy
  * there is, until one has the content of its name.

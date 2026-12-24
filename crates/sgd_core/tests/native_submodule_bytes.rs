@@ -166,6 +166,7 @@ mod paths {
 
     /// What an operation can change, for one side.
     fn state(dir: &Path) -> String {
+        crate::common::cache_tree::assert_right(dir);
         let status = git_ok(dir, &["status", "--porcelain=v2"]);
         format!("{}\n--\n{}\n--\n{}\n--\n{status}", config(dir), files(dir), modules(dir))
     }

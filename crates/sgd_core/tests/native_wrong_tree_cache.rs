@@ -10,7 +10,7 @@ use sgd_core::{Cancel, CherryPickOptions, Git};
 use std::path::Path;
 use support::*;
 
-/// Puts the cache `tree` (the content of the extension) into the index in the place of its own.
+/// Puts the cache `tree` (the content of the extension) into the index in the place of its own; an empty one takes it out.
 fn put_cache(dir: &Path, tree: &[u8]) {
     use sha1::Digest;
     let index = git_dir(dir).join("index");
@@ -25,7 +25,10 @@ fn put_cache(dir: &Path, tree: &[u8]) {
         }
         None => (&bytes[..end], &[][..]),
     };
-    let mut new = [before, b"TREE", &(tree.len() as u32).to_be_bytes(), tree, after].concat();
+    let mut new = match tree.is_empty() {
+        true => [before, after].concat(),
+        false => [before, b"TREE", &(tree.len() as u32).to_be_bytes(), tree, after].concat(),
+    };
     let sum = if id_len == 32 { sha2::Sha256::digest(&new).to_vec() } else { sha1::Sha1::digest(&new).to_vec() };
     new.extend(sum);
     std::fs::write(&index, new).unwrap();
@@ -269,8 +272,13 @@ fn differences(acts: impl Iterator<Item = &'static Act>) -> Vec<String> {
             (act.ours)(&native_dated(LATER), &pair.native);
             let [git, ours] = [&pair.git, &pair.native].map(|d| {
                 // (what Git makes of the index afterwards is asked first: `status` may write it)
-                // (an undo that keeps what is staged does not write the index, so nothing is put right in it)
-                let trees = if act.name == "undo a commit with a staged file" { String::new() } else { trees(d) };
+                let trees = if act.name == "undo a commit with a staged file" {
+                    // (an undo that keeps what is staged does not write the index, so nothing is put right in it)
+                    put_cache(d, b"");
+                    String::new()
+                } else {
+                    trees(d)
+                };
                 let stash = git_try(d, &["ls-tree", "-r", "stash@{0}"]).stdout;
                 let commit = git_try(d, &["ls-tree", "-r", "HEAD"]).stdout;
                 format!("{}\n-- the index's trees\n{trees}\n-- commit\n{commit}-- stash\n{stash}", snapshot(d))
@@ -437,7 +445,12 @@ fn the_trees_of_an_early_git_stay_where_nothing_changes() {
             dated_git(&pair.git, &["commit", "-q", "-m", "made"]);
             commit(&native_dated(LATER), &pair.native);
         }
-        let state = |d: &Path| format!("{}{}", trees(d), snapshot(d));
+        // (the snapshot's own look at the cache knows no early trees: what the cache says is compared first, then it goes)
+        let state = |d: &Path| {
+            let cache = trees(d);
+            put_cache(d, b"");
+            format!("{cache}{}", snapshot(d))
+        };
         assert_eq!(state(&pair.git), state(&pair.native), "'{change}' changed, stash {stash}");
     }
 }

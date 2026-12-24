@@ -282,7 +282,7 @@ fn subject(work: &Path) -> String {
 
 /// `ORIG_HEAD` of these is as Git leaves it, and the objects stay.
 fn without_orig_head(all: &str) -> Vec<&str> {
-    all.lines().filter(|line| !line.contains("/ORIG_HEAD ")).collect()
+    all.lines().filter(|line| !line.replace('\\', "/").contains("/ORIG_HEAD ")).collect()
 }
 
 fn each_question(name: &str, hangs: bool) {

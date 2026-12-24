@@ -49,7 +49,11 @@ pub(crate) fn listed<'a>(folder: &std::path::Path, name: &'a str, composes: bool
     }
     #[cfg(test)]
     if AS_A_MAC.get() && name.contains('.') {
-        return icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(name);
+        let pieces = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(name);
+        // (no disk lists one name twice: where another file has it, this disk tells the spellings apart)
+        let is_taken =
+            folder.join(&*pieces).symlink_metadata().is_ok() && !same_file(&folder.join(name), &folder.join(&*pieces));
+        return if is_taken { name.into() } else { pieces };
     }
     name.into()
 }

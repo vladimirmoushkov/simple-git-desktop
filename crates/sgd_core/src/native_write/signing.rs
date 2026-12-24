@@ -677,16 +677,8 @@ impl Place {
         let mut added = Vec::new();
         let mut before = Vec::new();
         if cfg!(windows) {
-            // what Git for Windows puts before PATH: its own gpg and ssh-keygen come first
-            for root in &roots {
-                for inside in ["ucrt64", "mingw64", "clangarm64", "mingw32", "usr"] {
-                    let folder = root.join(inside).join("bin");
-                    if folder.is_dir() {
-                        before.push(folder);
-                    }
-                }
-            }
-            before.extend(home.iter().map(|home| home.join("bin")));
+            // (its own gpg and ssh-keygen come first)
+            before = crate::config_context::folders_before_path(&roots, home.as_deref());
         }
         let programs = Folders::of(git, Some(&working), before, MORE_FOLDERS.iter().map(PathBuf::from));
         if cfg!(any(windows, target_os = "macos"))

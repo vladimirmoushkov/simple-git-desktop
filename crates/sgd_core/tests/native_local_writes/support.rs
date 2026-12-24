@@ -256,6 +256,10 @@ impl Pair {
 /// the repository's configuration file, every file of the working tree (name, size and a hash of the bytes) and the
 /// reflogs.
 pub fn snapshot(dir: &Path) -> String {
+    // (not on Git's side of a pair: Git drops an entry whose name it refuses and leaves the node of its folder valid)
+    if !dir.ends_with("git") {
+        super::common::cache_tree::assert_right(dir);
+    }
     let mut out = String::new();
     out.push_str(&format!("HEAD: {}\n", read(&git_dir(dir), "HEAD").trim()));
     out.push_str(&git_ok(dir, &["for-each-ref", "--format=%(refname) %(objectname)"]));

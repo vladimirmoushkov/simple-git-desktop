@@ -1175,3 +1175,63 @@ fn a_disk_that_fills_halfway_leaves_no_part_of_a_file() {
         assert!(contents.contains(&content));
     }
 }
+
+/// From now on only the files of the top folder are in the checkout.
+fn leaves_folders_out(folder: &Path) {
+    run(folder, &["config", "core.sparseCheckout", "true"]);
+    run(folder, &["config", "core.sparseCheckoutCone", "true"]);
+    std::fs::create_dir_all(git_folder(folder).join("info")).unwrap();
+    std::fs::write(git_folder(folder).join("info").join("sparse-checkout"), "/*\n!/*/\n").unwrap();
+}
+
+/// The object of `name` on `side` goes out of the store.
+fn forgets(case: &Case, name: &str) {
+    let pointer = run(&case.seed, &["show", &format!("side:{name}")]);
+    let oid = pointer.lines().nth(1).unwrap().trim_start_matches("oid sha256:").to_string();
+    std::fs::remove_file(case.objects().join(&oid[..2]).join(&oid[2..4]).join(&oid)).unwrap();
+}
+
+#[test]
+fn a_sparse_checkout_needs_only_the_contents_that_it_writes() {
+    let case = case("lfs_switch_sparse");
+    let git = engine(&[]);
+    leaves_folders_out(&case.seed);
+    forgets(&case, "folder/new.bin");
+    case.switch(&git, "side").unwrap();
+    assert!(!case.seed.join("folder").exists());
+    assert_eq!(std::fs::read(case.seed.join("a.bin")).unwrap(), big(4, 600_000));
+    case.assert_clean();
+    case.switch(&git, "main").unwrap();
+    forgets(&case, "small.bin");
+    case.assert_refused(&git, "side", &["Git LFS", "small.bin"]);
+    let error = format!("{:#}", case.switch(&git, "side").unwrap_err());
+    assert!(!error.contains("folder/new.bin"), "{error}");
+}
+
+/// A changed file outside stays, and the files that come in the same switch get their own contents.
+#[test]
+fn a_changed_file_that_stays_outside_does_not_mix_up_the_contents() {
+    let changed = |name: &str| {
+        let case = case(name);
+        run(&case.seed, &["switch", "--quiet", "side"]);
+        run(&case.seed, &["switch", "--quiet", "-c", "later"]);
+        for (file, seed) in [("small.bin", 7), ("y.bin", 8), ("z.bin", 9)] {
+            case.sandbox.write_bytes(&case.seed, file, &big(seed, 700 + usize::from(seed)));
+        }
+        case.sandbox.commit(&case.seed, "three");
+        run(&case.seed, &["switch", "--quiet", "side"]);
+        leaves_folders_out(&case.seed);
+        case.sandbox.write_bytes(&case.seed, "folder/new.bin", b"mine");
+        case
+    };
+    let (twin, case) = (changed("lfs_switch_stays_git"), changed("lfs_switch_stays"));
+    run(&twin.seed, &["switch", "--quiet", "later"]);
+    let git = engine(&[]);
+    let notices = git.switch_noticing(&git.open(&case.seed).unwrap(), "later", None, &Cancel::new()).unwrap();
+    assert!(notices.iter().any(|notice| notice.contains("folder/new.bin")), "{notices:?}");
+    assert_eq!(std::fs::read(case.seed.join("folder/new.bin")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(case.seed.join("small.bin")).unwrap(), big(7, 707));
+    assert!(files(&case.seed) == files(&twin.seed));
+    let status = ["status", "--porcelain"];
+    assert_eq!(run(&case.seed, &status), run(&twin.seed, &status));
+}

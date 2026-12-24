@@ -159,7 +159,7 @@ pub(super) fn complete_line(text: &str) -> String {
 /// What Git writes to `COMMIT_EDITMSG` before it runs the hooks: the message with its whitespace cleaned up (trailing
 /// blanks and blank lines at either end stripped, runs of blank lines made one) unless the cleanup is `verbatim`.
 /// Comment lines stay: `strip` takes them out only of the commit's own message.
-fn editmsg_text(bytes: &[u8], mode: Cleanup) -> Vec<u8> {
+pub(super) fn editmsg_text(bytes: &[u8], mode: Cleanup) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         // the hooks get the bytes as they are: cleaned as Latin-1 text, in which each is one character (only ASCII
         // characters count for the cleaning)
@@ -290,11 +290,35 @@ pub fn commit_with_progress(
     progress: Option<&dyn Fn(Progress)>,
     cancel: &Cancel,
 ) -> Result<CommitOutcome> {
+    commit_cleaning(git, location, request, seen, None, progress, cancel)
+}
+
+/// The commit that continues a cherry-pick: with the message Git kept, which loses its comments whatever `commit.cleanup`
+/// says (test `a_pick_that_stops_and_is_continued_records_gits_message`).
+pub(super) fn commit_resolved_pick(
+    git: &Git,
+    location: &RepositoryLocation,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<CommitOutcome> {
+    commit_cleaning(git, location, &CommitRequest::default(), None, Some(Cleanup::Strip), progress, cancel)
+}
+
+/// `cleanup`: how the message is cleaned, in place of what the settings say.
+fn commit_cleaning(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &CommitRequest,
+    seen: Option<&RepositoryStatus>,
+    cleanup: Option<Cleanup>,
+    progress: Option<&dyn Fn(Progress)>,
+    cancel: &Cancel,
+) -> Result<CommitOutcome> {
     cancel.check()?;
     // 1. everything that can refuse, before a file is touched
     let repo = super::open_for_write(git, location, "commit")?;
     super::interrupted_merge::before_write(&repo, "commit")?;
-    guards::refuse_commit_settings(&repo, "commit")?;
+    guards::refuse_commit_settings(&repo, "commit", cleanup.is_some())?;
     guards::refuse_state_for_commit(&repo)?;
     // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
     let pick = pick_in_progress(&repo)?;
@@ -321,7 +345,9 @@ pub fn commit_with_progress(
     };
     let committer = identity::signature(git, Role::Committer, &committer_id)?;
     // Git strips comments from a message it takes from MERGE_MSG, as it does from one that is edited
-    let mode = if from_merge_msg && config.get_string("commit.cleanup").is_err() {
+    let mode = if let Some(cleanup) = cleanup {
+        cleanup
+    } else if from_merge_msg && config.get_string("commit.cleanup").is_err() {
         Cleanup::Strip
     } else {
         cleanup_mode(&repo)?

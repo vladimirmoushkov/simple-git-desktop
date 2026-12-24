@@ -26,6 +26,7 @@ use super::merge_compute::{BuiltIn, Computed, MergedEntry, compute};
 use super::merge_state::{self, Labels, MergeStop, Style};
 use super::refs::{HeadState, subject};
 use super::signing::{self, ChangedMeanwhile, NewCommit, NotSigned, Signer, Waiting};
+use super::sparse_move::{self, Border};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::{rewrite, worktree_writer};
 use crate::ancestry::leads_to;
@@ -505,17 +506,23 @@ pub(super) fn land_changes(
         }
         result
     };
-    let first = proved(worktree_guard::prove_move(&request, repo, &seen), &mut question)?;
+    // (not in a sparse checkout, as in a switch)
+    let first = match sparse_move::is_on(repo, operation)? {
+        true => None,
+        false => Some(proved(worktree_guard::prove_move(&request, repo, &seen), &mut question)?),
+    };
     cancel.check()?;
     // (before the index is locked: the hook may look at it)
     if let Some(question) = question.as_mut() {
         question.ask()?;
     }
     let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), operation)?;
-    let token = if first.still_valid(&txn.index) {
-        first
-    } else {
-        proved(worktree_guard::prove_move(&request, &txn.repo, &txn.index), &mut question)?
+    let border = Border::plan(&txn, changes, operation)?;
+    let token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
+        Some(first) => first,
+        None => {
+            proved(worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref()), &mut question)?
+        }
     };
     let can_cancel = token.can_cancel();
     let files_done = |done: usize, total: usize| {
@@ -568,6 +575,14 @@ pub(super) fn land_changes(
     };
     // the files the write made are up to date, as Git marks them (a converted one keeps its size)
     txn.mark_fresh(applied.written.iter().cloned());
+    if let Some(border) = &border {
+        border.settle(&mut txn).map_err(|error| {
+            super::partial_error(
+                operation,
+                format!("The files were written, but the index could not be changed ({}). Try again.", error.message()),
+            )
+        })?;
+    }
     // (no look at the object of each stage: they are the merge's own, and Git does not ask for them either)
     let paths = stage_paths(stages)?;
     txn.without_repository(|index| set_stages(index, stages, &paths)).map_err(|e| super::fatal(&e))?;
@@ -767,7 +782,6 @@ fn merge_branch_run(
     let expected = super::format_of(&repo)?.parse(expected_head).map_err(|e| super::fatal(&e))?;
     super::interrupted_merge::before_write(&repo, OP)?;
     rewrite::verify_checkout(&repo, branch, expected)?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
     merge_state::refuse_settings_of_every_merge(&repo, OP, Some(branch))?;
     guards::refuse_valueless(&repo.config()?, OP, &["merge.ff", "commit.cleanup", "merge.stat", "merge.renamelimit"])?;
     // Git reads the cleanup mode first, whatever the merge turns out to be (a fast-forward and "Already up to date." too)
@@ -807,6 +821,7 @@ fn merge_branch_run(
             git, location, &repo, &mut hooks, branch, head_id, theirs, &their_ref, &who, progress, cancel,
         );
     }
+    guards::refuse_sparse_checkout(&repo, OP)?;
     merge_state::refuse_message_settings(&repo, OP)?;
     let listed = merge_state::merged_commits_listed(&repo, OP)?;
     // the message of a merge commit is cleaned of white space only (what Git does without an editor, and what
@@ -896,8 +911,11 @@ fn merge_branch_run(
     let comment = merge_state::comment_character(&repo);
     let message = merge_state::merge_message(&their_ref, Some(branch))
         + &merge_state::merged_commits(&repo, OP, &their_ref, [head_id, theirs], listed)?;
-    let message =
-        if computed.is_clean() { message } else { merge_state::conflicts_hint(&message, &worked.conflicted, comment) };
+    let message = if computed.is_clean() {
+        message
+    } else {
+        merge_state::conflicts_hint(&complete_line(&message), &worked.conflicted, comment, false)
+    };
     // (a merge that stops at a conflict signs nothing: the commit that ends it does)
     let signer = if computed.is_clean() { Signer::from_config(git, &repo, OP)? } else { None };
     let mut note = Pending::new(

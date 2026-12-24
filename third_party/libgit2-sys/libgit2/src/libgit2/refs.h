@@ -76,6 +76,15 @@ struct git_reference {
 	} target;
 
 	git_oid peel;
+
+	/*
+	 * Simple Git Desktop: README.md, patch 72. From an iterator only: a
+	 * look-up by name can have another answer. The value is a packed one,
+	 * and there is a loose file of that name that can't be read, or
+	 * `packed-refs` isn't in the order it promises.
+	 */
+	bool by_name;
+
 	char name[GIT_FLEX_ARRAY];
 };
 

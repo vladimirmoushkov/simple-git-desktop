@@ -491,7 +491,8 @@ fn threads_end_with_an_error_and_with_a_cancel() {
     let bare = remote(&sandbox, &work, "to");
     let git = engine();
     let location = git.open(&work).unwrap();
-    for after in [1, 5, 15, 30, 60, 120, 250] {
+    // (the last one comes too late on every machine)
+    for after in [1, 5, 15, 30, 60, 120, 250, 5_000] {
         let name = format!("cancel-{after}");
         let to = remote(&sandbox, &work, &name);
         let cancel = Cancel::new();
@@ -503,9 +504,10 @@ fn threads_end_with_an_error_and_with_a_cancel() {
             git.push_with_progress(&location, "main", Some(&name), None, &cancel, None)
         });
         println!("EVIDENCE|threads: a cancel after {after} ms: {ended:?}");
-        // (a fast machine is done before the last ones)
         let Err(error) = ended else {
             arrived(&work, &to, "main");
+            // (else the pushes below go to the same remote, which has everything)
+            run(&work, &["branch", "--unset-upstream", "main"]);
             continue;
         };
         let unsure =
@@ -811,6 +813,360 @@ fn a_cancel_while_deltas_are_resolved_changes_nothing() {
     assert!(run(&bare, &["for-each-ref"]).is_empty());
     push(&work, "to", "main").unwrap();
     arrived(&work, &bare, "main");
+}
+
+unsafe extern "C" {
+    /// What the packs have borrowed for the bases they keep, beyond what each may have; and other limits for both (libgit2 patch 65).
+    fn git_pack_cache__borrowed() -> usize;
+    fn git_pack_cache__set_limits(each: usize, shared: usize);
+}
+
+/// Every object of `ids` read by its name, in this order.
+fn read_all(repository: &Path, ids: &[String]) -> Vec<Vec<u8>> {
+    let repository = git2::Repository::open(repository).unwrap();
+    let odb = repository.odb().unwrap();
+    ids.iter().map(|id| odb.read(common::oid(id)).unwrap().data().to_vec()).collect()
+}
+
+/// Threads that read one pack, while there is room for few bases or for none, and bases go all the time: the content is Git's.
+/// What the pack borrowed for them comes back when it is closed.
+#[test]
+fn a_small_cache_changes_no_object() {
+    // (alone in a program: the limits, and what is borrowed, are for all of it)
+    if std::env::var_os("SGD_TEST_ALONE").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("SGD_TEST_ALONE", "1")
+            .args(["--exact", "a_small_cache_changes_no_object", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+        assert!(output.status.success() && said.contains(" 1 passed"), "{said}");
+        println!("{said}");
+        return;
+    }
+    let sandbox = Sandbox::new("pack_cache");
+    let work = history(&sandbox, "work", 60);
+    // (a base of more than 1 MiB is never kept)
+    for version in 0..3 {
+        sandbox.write(&work, "large.txt", &(text(7, 40_000) + &format!("{version}\n")));
+        sandbox.commit(&work, "a large one");
+    }
+    repack(&work, &[]);
+    let ids: Vec<String> = entries(&work).into_keys().collect();
+    let right: Vec<Vec<u8>> = ids
+        .iter()
+        .map(|id| {
+            let kind = run(&work, &["cat-file", "-t", id]);
+            let output = common::command().current_dir(&work).args(["cat-file", &kind, id]).output().unwrap();
+            assert!(output.status.success(), "{id}");
+            output.stdout
+        })
+        .collect();
+    let all: usize = right.iter().map(Vec::len).sum();
+    let largest = right.iter().map(Vec::len).filter(|size| *size < 1 << 20).max().unwrap();
+    let borrowed = || unsafe { git_pack_cache__borrowed() };
+    // (room for all, for a few, for one, for less than the largest, for none)
+    for (each, shared) in [
+        (0, 100 * all),
+        (3 * largest, 0),
+        (0, 3 * largest),
+        (largest, largest),
+        (largest / 2, 0),
+        (0, largest / 2),
+        (0, 0),
+    ] {
+        unsafe { git_pack_cache__set_limits(each, shared) };
+        // (the pack stays open as long as this has it)
+        let keeps = git2::Repository::open(&work).unwrap();
+        keeps.odb().unwrap().read(common::oid(&ids[0])).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..6 {
+                let (ids, right, work) = (&ids, &right, &work);
+                scope.spawn(move || {
+                    for turn in 0..3 {
+                        let mut order: Vec<usize> = (0..ids.len()).collect();
+                        order.rotate_left((thread * 31 + turn * 7) % ids.len());
+                        if thread % 2 == 1 {
+                            order.reverse();
+                        }
+                        let read = read_all(work, &order.iter().map(|at| ids[*at].clone()).collect::<Vec<_>>());
+                        let differs = order.iter().zip(&read).find(|(at, read)| right[**at] != **read);
+                        assert!(differs.is_none(), "{each} {shared}: {}", ids[*differs.unwrap().0]);
+                    }
+                });
+            }
+        });
+        println!("EVIDENCE|cache: {each} and {shared} of {all} bytes: {} borrowed", borrowed());
+        assert!(borrowed() <= shared && (borrowed() > 0 || shared < largest), "{each} {shared}: {}", borrowed());
+        drop(keeps);
+        assert_eq!(borrowed(), 0, "{each} {shared}");
+    }
+}
+
+/// What comes of the list for a pack: the ids, or the kind of libgit2's error and its words.
+type Listed = Result<Vec<String>, String>;
+
+/// The objects of the pack for `tips` without what `there` has.
+fn listed(work: &Path, tips: &[&str], there: &[&str]) -> Listed {
+    let make = || -> Result<Vec<u8>, git2::Error> {
+        let repository = git2::Repository::open(work)?;
+        let mut walk = repository.revwalk()?;
+        for tip in tips {
+            walk.push(common::oid(&run(work, &["rev-parse", tip])))?;
+        }
+        for hidden in there {
+            walk.hide(common::oid(&run(work, &["rev-parse", hidden])))?;
+        }
+        let mut builder = repository.packbuilder()?;
+        builder.insert_walk(&mut walk)?;
+        let mut pack = Vec::new();
+        builder.foreach(|part| {
+            pack.extend_from_slice(part);
+            true
+        })?;
+        Ok(pack)
+    };
+    let pack = make().map_err(|error| format!("{:?}: {}", error.code(), error.message()))?;
+    let file = work.join(".git").join("listed.pack");
+    std::fs::write(&file, pack).unwrap();
+    // (what is in the pack is looked at in a repository of its own: this one can have damaged objects)
+    let apart = work.join(".git").join("apart.git");
+    if !apart.exists() {
+        run(work, &["init", "-q", "--bare", apart.to_str().unwrap()]);
+    }
+    run(&apart, &["index-pack", file.to_str().unwrap()]);
+    Ok(entries_of(&apart, &file).into_keys().collect())
+}
+
+/// The same, by Git.
+fn listed_by_git(work: &Path, tips: &[&str], there: &[&str]) -> Vec<String> {
+    let there: Vec<String> = there.iter().map(|name| format!("^{name}")).collect();
+    let arguments: Vec<&str> = ["--no-replace-objects", "rev-list", "--objects"]
+        .into_iter()
+        .chain(tips.iter().copied())
+        .chain(there.iter().map(String::as_str))
+        .collect();
+    let mut ids: Vec<String> =
+        run(work, &arguments).lines().map(|line| line.split(' ').next().unwrap().to_string()).collect();
+    ids.sort();
+    ids
+}
+
+/// The shapes that have been looked at, by name: a case that is lost would else not be noticed.
+#[derive(Default)]
+struct Shapes(Vec<String>);
+
+impl Shapes {
+    fn is(&mut self, name: &str, work: &Path, tips: &[&str], there: &[&str], right: &[String]) {
+        let ids = listed(work, tips, there).unwrap_or_else(|said| panic!("{name}: {said}"));
+        assert_eq!(ids, right, "{name}");
+        self.0.push(name.into());
+    }
+
+    fn as_git(&mut self, name: &str, work: &Path, tips: &[&str], there: &[&str]) {
+        self.is(name, work, tips, there, &listed_by_git(work, tips, there));
+    }
+
+    /// As Git's list and `more` objects that the other side has: libgit2 takes only those of the commits named in `there` for known,
+    /// Git also those of commits before them.
+    fn as_git_and(&mut self, more: usize, name: &str, work: &Path, tips: &[&str], there: &[&str]) {
+        let ids = listed(work, tips, there).unwrap_or_else(|said| panic!("{name}: {said}"));
+        let (needed, known) = (listed_by_git(work, tips, there), listed_by_git(work, there, &[]));
+        assert!(needed.iter().all(|id| ids.contains(id)), "{name}");
+        let others: Vec<_> = ids.iter().filter(|id| !needed.contains(id)).collect();
+        assert!(others.iter().all(|id| known.contains(id)), "{name}: {others:?}");
+        assert_eq!(others.len(), more, "{name}: {others:?}");
+        self.0.push(name.into());
+    }
+
+    /// Refused; libgit2's words have `words` in them.
+    fn fails(&mut self, name: &str, work: &Path, tips: &[&str], there: &[&str], words: &[&str]) {
+        let said = listed(work, tips, there).expect_err(name);
+        assert!(words.iter().all(|word| said.contains(word)), "{name}: {said}");
+        self.0.push(name.into());
+    }
+}
+
+/// Files that change seldom and often, in folders that are the same in many commits and in two places.
+fn folders(sandbox: &Sandbox, name: &str, versions: usize) -> PathBuf {
+    let work = sandbox.init(name);
+    for version in 0..versions {
+        sandbox.write(&work, "big.txt", &text(version, 300));
+        for folder in ["one", "two/deep"] {
+            sandbox.write(&work, &format!("{folder}/same.txt"), &format!("same {}\n", version / 5));
+            sandbox.write(&work, &format!("{folder}/n{}.txt", version % 7), &format!("file {}\n", version % 4));
+        }
+        sandbox.write(&work, &format!("own/{version}.txt"), &text(version, 20));
+        sandbox.commit(&work, &format!("version {version}"));
+    }
+    work
+}
+
+/// What goes into a pack, for many shapes of repositories: a tree is read once, when it first comes by, and what comes again is
+/// passed over. That must leave nothing out and refuse nothing new, and what was refused stays refused (libgit2 patch 66). With
+/// `the_same_with_sha256_names` these are the 142 cases of README.md.
+#[test]
+fn trees_that_come_again_hide_nothing() {
+    let sandbox = Sandbox::new("pack_listing");
+    let mut shapes = Shapes::default();
+    let id = |work: &Path, name: &str| run(work, &["rev-parse", name]);
+
+    for how in ["loose", "packed", "loose and packed"] {
+        let work = folders(&sandbox, &how.replace(' ', "-"), 25);
+        match how {
+            "loose" => {}
+            "packed" => _ = run(&work, &["repack", "-a", "-d", "-q"]),
+            _ => _ = run(&work, &["repack", "-a", "-q"]),
+        }
+        for (what, there) in
+            [("all", None), ("some", Some("main~10")), ("one", Some("main~1")), ("nothing", Some("main"))]
+        {
+            shapes.as_git(&format!("{how}, {what}"), &work, &["main"], there.as_slice());
+        }
+    }
+
+    let work = folders(&sandbox, "merge", 25);
+    run(&work, &["repack", "-a", "-d", "-q"]);
+    run(&work, &["checkout", "-q", "-b", "side", "main~5"]);
+    sandbox.write(&work, "side.txt", "side\n");
+    sandbox.commit(&work, "side");
+    run(&work, &["checkout", "-q", "main"]);
+    run(&work, &["merge", "-q", "side", "-m", "merged"]);
+    shapes.as_git("a merge, one side is there", &work, &["main"], &["side"]);
+    shapes.as_git_and(5, "a merge, the other side is there", &work, &["main"], &["main~1"]);
+    shapes.as_git("two tips", &work, &["main~1", "side"], &["main~8"]);
+
+    let shallow = sandbox.path(&["shallow"]);
+    let (from, to) = (work.to_str().unwrap(), shallow.to_str().unwrap());
+    run(&sandbox.root, &["clone", "-q", "--no-local", "--depth", "5", from, to]);
+    shapes.as_git("a shallow repository", &shallow, &["HEAD"], &[]);
+    sandbox.write(&shallow, "new.txt", "new\n");
+    sandbox.commit(&shallow, "new");
+    shapes.as_git("a shallow repository, a new commit", &shallow, &["HEAD"], &["HEAD~1"]);
+
+    let work = folders(&sandbox, "replaced", 6);
+    for (what, by) in [("main~2", "main~4"), ("main:big.txt", "main~3:big.txt"), ("main:one", "main:two/deep")] {
+        // (two of them can be the same tree)
+        if id(&work, what) != id(&work, by) {
+            run(&work, &["replace", &id(&work, what), &id(&work, by)]);
+        }
+    }
+    shapes.as_git("replaced objects go as they are", &work, &["main"], &[]);
+
+    let work = folders(&sandbox, "grafts", 8);
+    let graft = format!("{} {}\n", id(&work, "main~2"), id(&work, "main~5"));
+    std::fs::write(work.join(".git/info/grafts"), graft).unwrap();
+    shapes.as_git("grafts", &work, &["main"], &[]);
+
+    // An object that is missing, damaged or another one. What is only in the commits that are there is not needed.
+    let work = folders(&sandbox, "bad", 9);
+    let (tree, blob) = (id(&work, "main^{tree}"), id(&work, "main:own/1.txt"));
+    let without = listed_by_git(&work, &["main"], &["main~3"]);
+    let file_of = |id: &str| work.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    for (what, name) in [
+        ("the tree of the tip", "main^{tree}"),
+        ("a folder", "main:own"),
+        ("a folder of many commits", "main:one"),
+        ("a folder in what is there", "main~4:own"),
+        ("a file", "main~2:big.txt"),
+        ("a commit", "main~3"),
+    ] {
+        let bad = id(&work, name);
+        let right = std::fs::read(file_of(&bad)).unwrap();
+        make_writable(&file_of(&bad));
+        for how in ["missing", "damaged", "another object"] {
+            let words: &[&str] = match how {
+                "missing" => {
+                    std::fs::remove_file(file_of(&bad)).unwrap();
+                    &["not found", &bad]
+                }
+                "damaged" => {
+                    let mut bytes = right.clone();
+                    let middle = bytes.len() / 2;
+                    bytes[middle] ^= 0x55;
+                    std::fs::write(file_of(&bad), bytes).unwrap();
+                    if what == "a file" { &[&bad, "is damaged"] } else { &[] }
+                }
+                _ => {
+                    std::fs::copy(file_of(if what == "a file" { &tree } else { &blob }), file_of(&bad)).unwrap();
+                    make_writable(&file_of(&bad));
+                    &[&bad]
+                }
+            };
+            shapes.fails(&format!("{what} is {how}, all"), &work, &["main"], &[], words);
+            let name = format!("{what} is {how}, some");
+            if what == "a folder in what is there" {
+                shapes.is(&name, &work, &["main"], &["main~3"], &without);
+            } else {
+                shapes.fails(&name, &work, &["main"], &["main~3"], words);
+            }
+            std::fs::write(file_of(&bad), &right).unwrap();
+        }
+    }
+
+    // Trees made by hand. (Git's own mktree refuses some of them.)
+    let work = folders(&sandbox, "by-hand", 4);
+    let (folder, file, main) = (id(&work, "main:one"), id(&work, "main:big.txt"), id(&work, "main"));
+    let commit = |entries: &[(&str, &str, &str)]| {
+        let mut tree = Vec::new();
+        for (mode, name, id) in entries {
+            tree.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            tree.extend((0..id.len()).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()));
+        }
+        let file = sandbox.path(&["tree"]);
+        std::fs::write(&file, tree).unwrap();
+        let tree = run(&work, &["hash-object", "-t", "tree", "-w", "--literally", file.to_str().unwrap()]);
+        run(&work, &["commit-tree", &tree, "-p", "main", "-m", "made by hand"])
+    };
+    let twice =
+        commit(&[("100755", "a", &file), ("100644", "b", &file), ("40000", "c", &folder), ("40000", "d", &folder)]);
+    shapes.as_git("a tree and a file under two names", &work, &[&twice], &[]);
+    let gone = "1".repeat(main.len());
+    let links = commit(&[("120000", "a", &file), ("160000", "b", &main), ("160000", "c", &gone)]);
+    shapes.as_git("submodules and a link", &work, &[&links], &[]);
+
+    let all = listed_by_git(&work, &["main"], &[]);
+    let (tree, blob) = ("40000", "100644");
+    let words = ["NotFound: ", "requested type does not match"];
+    for (what, entries) in [
+        ("a tree named as a file", vec![(blob, "a", folder.as_str())]),
+        ("a tree named as a file, then as a tree", vec![(blob, "a", &folder), (tree, "b", &folder)]),
+        ("a tree named as a tree, then as a file", vec![(tree, "a", &folder), (blob, "b", &folder)]),
+    ] {
+        let tip = commit(&entries);
+        let mut new = vec![id(&work, &format!("{tip}^{{tree}}")), tip.clone()];
+        new.sort();
+        shapes.is(&format!("{what}, the rest is there"), &work, &[&tip], &["main"], &new);
+        new.extend(all.iter().cloned());
+        new.sort();
+        shapes.is(what, &work, &[&tip], &[], &new);
+    }
+    for (what, entries, words) in [
+        ("a file named as a tree", vec![(tree, "a", file.as_str())], words),
+        ("a file named as a file, then as a tree", vec![(blob, "a", &file), (tree, "b", &file)], words),
+        ("a commit named as a tree", vec![(tree, "a", &main)], words),
+        (
+            "two entries of one name",
+            vec![(blob, "a", &file), (blob, "a", &file)],
+            ["GenericError: ", "duplicate entries"],
+        ),
+    ] {
+        let tip = commit(&entries);
+        shapes.fails(what, &work, &[&tip], &[], &words);
+        shapes.fails(&format!("{what}, the rest is there"), &work, &[&tip], &["main"], &words);
+    }
+
+    // (These four, with both kinds of ids, an earlier version of the patch got wrong: it refused the first two, and the error of
+    // the others was of another kind.)
+    for name in [
+        "a tree named as a file",
+        "a tree named as a file, then as a tree",
+        "two entries of one name",
+        "two entries of one name, the rest is there",
+    ] {
+        assert!(shapes.0.iter().any(|shape| shape == name), "{name}");
+    }
+    assert_eq!(shapes.0.len(), 71, "{:#?}", shapes.0);
 }
 
 #[test]

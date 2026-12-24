@@ -103,6 +103,22 @@ pub(crate) fn git_for_windows_roots_in(variable: Variables<'_>) -> Vec<PathBuf> 
     found
 }
 
+/// The folders that Git for Windows puts before `PATH` when `cmd\git.exe` starts it, and `bin\sh.exe` for a shell
+/// (gitforwindows.org/git-wrapper.html: "Git's own bin folders come first"): a hook finds the programs of these first.
+pub(crate) fn folders_before_path(roots: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    for root in roots {
+        for inside in ["ucrt64", "mingw64", "clangarm64", "mingw32", "usr"] {
+            let folder = root.join(inside).join("bin");
+            if folder.is_dir() {
+                folders.push(folder);
+            }
+        }
+    }
+    folders.extend(home.map(|home| home.join("bin")));
+    folders
+}
+
 /// The folder libgit2 searches for `gitconfig` and the file, for the install `root`: `etc\gitconfig`, or the older
 /// layout's `mingw64\etc\gitconfig` when only that exists.
 fn system_config_in(root: &Path) -> (PathBuf, PathBuf) {
@@ -497,6 +513,18 @@ pub(crate) fn home_directory(variable: Variables<'_>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folders_of_git_for_windows_come_in_its_order() {
+        let root = std::env::temp_dir().join(format!("sgd-folders-{}", crate::revisions::unique_name()));
+        for inside in ["usr", "ucrt64", "other"] {
+            std::fs::create_dir_all(root.join(inside).join("bin")).unwrap();
+        }
+        let home = root.join("home");
+        let found = folders_before_path(std::slice::from_ref(&root), Some(&home));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [root.join("ucrt64").join("bin"), root.join("usr").join("bin"), home.join("bin")]);
+    }
 
     fn context(pairs: &[(&str, &str)]) -> ConfigContext {
         let map: std::collections::HashMap<String, String> =

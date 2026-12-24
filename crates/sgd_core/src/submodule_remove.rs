@@ -262,7 +262,7 @@ impl Git {
         let mut lost = changed(own);
         let listed = status.changes.iter().map(|change| change.path.as_str()).collect();
         lost.large = pointers
-            .and_then(|pointers| only_here::only_here(&location, folder, goes, pointers, &listed))
+            .and_then(|pointers| only_here::only_here(&location, folder, goes, pointers, &listed, true))
             .map_err(unread)?;
         // (a file that cannot be read may be named already; each counts once)
         lost.changed += status.unread.iter().filter(|unread| !lost.large.contains(&unread.path)).count();

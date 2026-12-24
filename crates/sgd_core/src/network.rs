@@ -720,11 +720,13 @@ fn is_host_name(name: &str) -> bool {
     })
 }
 
+/// `stage`: the staging folder in `path`, which may be written another way (through a link, or with short names of
+/// Windows): it and its marker are told by their names.
 pub(crate) fn check_empty_destination(path: &Path, stage: Option<&Path>) -> Result<()> {
     let marker = stage.map(crate::network_stage::marker_of);
+    let ours = [stage, marker.as_deref()].map(|file| file.and_then(Path::file_name));
     for entry in fs::read_dir(path)? {
-        let entry = entry?.path();
-        if Some(entry.as_path()) != stage && Some(&entry) != marker.as_ref() {
+        if !ours.contains(&Some(&entry?.file_name())) {
             return Err(git_error("The destination is no longer empty. Choose an empty folder.", -1));
         }
     }

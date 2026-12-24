@@ -278,6 +278,7 @@ fn not_as_recorded(clone: &Path) -> (String, Vec<String>) {
 type State = (Vec<String>, Vec<String>, String);
 
 fn state(clone: &Path) -> State {
+    common::cache_tree::assert_right(clone);
     (disk(clone), index(clone), run(clone, &["status", "--porcelain=v2"]))
 }
 

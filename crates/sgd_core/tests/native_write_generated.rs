@@ -473,6 +473,7 @@ struct State {
 }
 
 fn state(dir: &Path) -> State {
+    common::cache_tree::assert_right(dir);
     let files = walk(dir);
     let mut bag: HashSet<u64> = HashSet::new();
     let mut refs = String::new();

@@ -51,6 +51,8 @@ fn pointers(folder: &Path) -> Result<Vec<Entry>, String> {
 
 /// The paths of those of `pointers` whose content is only here, without those of `changed`. Each object is read whole:
 /// one that is damaged is none, and one that is in `goes` is none either: that folder goes, with `folder` in it or being it.
+/// With `compared` a file must also hold what its object does: its times can hide an edit. (Not told of a pointer with
+/// extensions, whose object is what a program made of the file.)
 /// Err: why it cannot be told.
 pub(crate) fn only_here(
     location: &RepositoryLocation,
@@ -58,6 +60,7 @@ pub(crate) fn only_here(
     goes: &Path,
     pointers: Vec<Entry>,
     changed: &HashSet<&str>,
+    compared: bool,
 ) -> Result<Vec<String>, String> {
     if pointers.is_empty() {
         return Ok(Vec::new());
@@ -74,14 +77,16 @@ pub(crate) fn only_here(
             continue;
         }
         let path = crate::paths::from_bytes(&path).ok_or_else(|| format!("{shown} has a name that is not text"))?;
-        if !holds_content(&folder.join(path), &text, &pointer).map_err(|error| format!("{shown}: {error}"))? {
+        let file = folder.join(path);
+        if !holds_content(&file, &text, &pointer).map_err(|error| format!("{shown}: {error}"))? {
             continue;
         }
         if elsewhere {
             return Err(format!("lfs.storage is set, which is not followed here yet, and {shown} is a Git LFS file"));
         }
-        if !is_stored(&location.common_directory, goes, &pointer)
-            .map_err(|error| format!("the object of {shown}: {error}"))?
+        let stored = is_stored(&location.common_directory, goes, &pointer)
+            .map_err(|error| format!("the object of {shown}: {error}"))?;
+        if !stored || compared && !pointer.extended && crate::native_lfs::sha256(&file, &|| false) != Some(pointer.oid)
         {
             found.push(shown);
         }

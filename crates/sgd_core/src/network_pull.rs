@@ -21,6 +21,7 @@ use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::lock_owner::SwitchOwner;
 use crate::native_write::refs::{HeadState, moved};
+use crate::native_write::sparse_move::{self, Border, touched};
 use crate::native_write::worktree_guard::{self, MoveRequest, Wording};
 use crate::native_write::{self, guards, head::HeadLock, worktree_writer};
 use crate::object_id::Format;
@@ -223,7 +224,6 @@ pub(crate) fn record_up_to_date(git: &Git, location: &RepositoryLocation, head: 
 pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     let (git, location, cancel) = (m.git, m.location, m.cancel);
     let repo = native_write::open_for_write(git, location, OP)?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
     refuse_state(&repo)?;
     {
         let config = repo.config()?;
@@ -291,8 +291,14 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
         reading: crate::lfs::store::Reading::new(cancel),
     };
     // the proof, a first time before anything is announced or locked: a refusal here costs nothing
-    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)
-        .map_err(|error| after_fetch(with_updating(&repo, m, error)))?;
+    // (not in a sparse checkout, as in a switch)
+    let first = match sparse_move::is_on(&repo, OP)? {
+        true => None,
+        false => Some(
+            worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| native_write::fatal(&e))?)
+                .map_err(|error| after_fetch(with_updating(&repo, m, error)))?,
+        ),
+    };
     cancel.check()?;
 
     let mut owner = SwitchOwner::claim(repo.path(), OP)?;
@@ -326,13 +332,17 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     if let Err(error) = owner.locked_index(&repo.path().join("index.lock")) {
         return Err(stop(&mut hooks, error));
     }
-    let token = if first.still_valid(&txn.index) {
-        first
-    } else {
-        match worktree_guard::prove_move(&request, &txn.repo, &txn.index) {
+    // (in a sparse checkout also what goes and comes with the patterns)
+    let border = match Border::plan(&txn, &changes, OP) {
+        Ok(border) => border,
+        Err(error) => return Err(stop(&mut hooks, after_fetch(with_updating(&repo, m, error)))),
+    };
+    let token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
+        Some(first) => first,
+        None => match worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref()) {
             Ok(token) => token,
             Err(error) => return Err(stop(&mut hooks, after_fetch(with_updating(&repo, m, error)))),
-        }
+        },
     };
     let git_dir = repo.path().to_path_buf();
     let halfway = |cause: String| -> anyhow::Error {
@@ -348,7 +358,7 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     };
     // Git's fast-forward refreshes the index first (`checkout_fast_forward`), while the files and the attributes are still
     // those of the old commit: see `native_write::refresh`.
-    let replaced = changes.iter().map(|change| change.path.as_str());
+    let replaced = touched(&changes, border.as_ref());
     if let Err(error) = native_write::refresh::refresh_index(&mut txn, git, OP, replaced) {
         let cause = crate::config_value::said(&error);
         return Err(stop(
@@ -372,6 +382,11 @@ pub(crate) fn fast_forward(m: &Move<'_>) -> Result<Vec<String>> {
     };
     // the refresh left the paths of the move out; the write has just filled the entries of the files it made
     txn.mark_fresh(applied.written.iter().cloned());
+    if let Some(border) = &border
+        && let Err(error) = border.settle(&mut txn)
+    {
+        return Err(stop(&mut hooks, halfway(format!("the index could not be changed ({})", error.message()))));
+    }
     match txn.commit_if_changed() {
         Ok(_) => {}
         Err(error) => {

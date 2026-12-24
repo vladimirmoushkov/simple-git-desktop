@@ -393,6 +393,245 @@ fn slow_line(port: u16, delay: std::time::Duration) -> u16 {
     here
 }
 
+/// A line to `port` that counts what goes to the server, and that takes at most `rate` bytes a second (0: as many as come):
+/// its port, the bytes, and the parts they came in.
+fn counting_line(port: u16, rate: u64) -> (u16, std::sync::Arc<[std::sync::atomic::AtomicU64; 2]>) {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = listener.local_addr().unwrap().port();
+    let count = std::sync::Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let counted = count.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(("127.0.0.1", port)) else { continue };
+            for (mut from, mut to, rate, count) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap(), rate, Some(counted.clone())),
+                (server, client, 0, None),
+            ] {
+                to.set_nodelay(true).unwrap();
+                std::thread::spawn(move || {
+                    let mut bytes = vec![0; if rate == 0 { 65536 } else { 4096 }];
+                    while let Ok(read) = from.read(&mut bytes) {
+                        if let Some(count) = &count {
+                            count[0].fetch_add(read as u64, SeqCst);
+                            count[1].fetch_add(1, SeqCst);
+                        }
+                        if rate > 0 {
+                            std::thread::sleep(std::time::Duration::from_secs_f64(read as f64 / rate as f64));
+                        }
+                        if read == 0 || to.write_all(&bytes[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    (here, count)
+}
+
+/// Sets `origin` of `work` for one of the ways: "ssh" (with a key the app was given), "own ssh" (`core.sshCommand`), "http",
+/// "http in pieces" (`http.postBuffer = 1`) or "folder". The sign-in for it, if it needs one.
+fn push_goes_over(
+    scratch: &Scratch,
+    work: &Path,
+    way: &str,
+    port: u16,
+    bare: &Path,
+) -> Option<std::collections::HashMap<String, GitAuthentication>> {
+    let servers = &init().servers;
+    let ssh_home = init().root.join("home/.ssh");
+    std::fs::create_dir_all(&ssh_home).unwrap();
+    let host = servers.host_public_key(false);
+    std::fs::write(ssh_home.join("known_hosts"), format!("[127.0.0.1]:{port} {host}\n")).unwrap();
+    let key = servers.keys.ed25519.to_string_lossy().into_owned();
+    let command = format!(
+        "'{}' -F none -i '{key}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile='{}'",
+        init().ssh.as_ref().expect("ssh").display(),
+        scratch.path("known-by-ssh").display()
+    );
+    let name = bare.file_name().unwrap().to_str().unwrap();
+    let to = match way {
+        "ssh" | "own ssh" => format!("ssh://git@127.0.0.1:{port}/{name}"),
+        "folder" => bare.to_str().unwrap().to_string(),
+        _ => format!("http://127.0.0.1:{port}/{name}"),
+    };
+    let _ = harness::try_git(work, &["remote", "remove", "origin"]);
+    run_git(work, &["remote", "add", "origin", &to]);
+    run_git(work, &["config", "http.postBuffer", if way == "http in pieces" { "1" } else { "1048576" }]);
+    run_git(work, &["config", "core.sshCommand", &command]);
+    if way != "own ssh" {
+        run_git(work, &["config", "--unset", "core.sshCommand"]);
+    }
+    (way == "ssh").then(|| {
+        let kind = GitAuthenticationKind::OpenSshKey;
+        let profile = GitAuthentication { kind, client_path: None, key_path: Some(key) };
+        std::collections::HashMap::from([("origin".to_string(), profile)])
+    })
+}
+
+/// The first report of a push with numbers comes before the first byte of the pack. A small pack is one write, so a cancel at a
+/// report after that write came when the push was already on its way, and could only be told as "may have arrived". Over http
+/// with `http.postBuffer = 1` the request with the list of references is out by then, and the answer stays the careful one.
+#[test]
+fn a_cancel_at_the_first_number_leaves_the_remote_as_it_was() {
+    if !harness::enabled() {
+        return;
+    }
+    let _serial = serial();
+    let servers = &init().servers;
+    let scratch = Scratch::new("first-number");
+    let work = scratch.path("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "--quiet"]);
+    harness::commit_bulk(&work, "old", 3, 400, "what is there");
+    let before = run_git(&work, &["rev-parse", "HEAD"]);
+    harness::commit_bulk(&work, "new", 5, 400, "new files");
+    let after = run_git(&work, &["rev-parse", "HEAD"]);
+    for way in ["ssh", "own ssh", "http", "http in pieces"] {
+        let server = if way.ends_with("ssh") { &servers.ssh_ed25519 } else { &servers.http };
+        let bare = server.bare("first-number");
+        run_git(&bare, &["config", "http.receivepack", "true"]);
+        run_git(&work, &["push", "--quiet", bare.to_str().unwrap(), &format!("{}:refs/heads/main", before.trim())]);
+        let profiles = push_goes_over(&scratch, &work, way, server.port, &bare);
+        let engine = Git::native(Vec::new());
+        let location = engine.open(&work).unwrap();
+        for stops in [true, false] {
+            let (cancel, numbers) = (Cancel::new(), RefCell::new(Vec::new()));
+            let progress = |report: Progress| {
+                if report.phase == "Writing objects"
+                    && let (Some(done), Some(all)) = (report.completed, report.total)
+                {
+                    numbers.borrow_mut().push((done, all));
+                    if stops {
+                        cancel.cancel();
+                    }
+                }
+            };
+            let profiles = profiles.as_ref();
+            let ended =
+                engine.push_with_progress(&location, "main", Some("origin"), Some(&progress), &cancel, profiles);
+            let numbers = numbers.into_inner();
+            assert!(matches!(numbers.first(), Some((0, all)) if *all > 0), "{way}: {numbers:?}");
+            if !stops {
+                ended.unwrap();
+                assert_eq!(run_git(&bare, &["rev-parse", "main"]), after, "{way}");
+                assert!(numbers.last().is_some_and(|(done, all)| done == all), "{way}: {numbers:?}");
+                continue;
+            }
+            assert_eq!(numbers.len(), 1, "{way}: {numbers:?}");
+            let error = ended.expect_err(way);
+            if way == "http in pieces" {
+                let end = sgd_core::push_unsure(&error).map(|unsure| &unsure.end);
+                assert_eq!(end, Some(&sgd_core::PushEnd::Cancelled), "{way}: {error:#}");
+            } else {
+                assert!(sgd_core::is_cancelled(&error), "{way}: {error:#}");
+            }
+            // (nor does it get there later)
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(run_git(&bare, &["rev-parse", "main"]), before, "{way}");
+        }
+    }
+}
+
+/// How late a cancel is seen that comes with the first "Writing objects" with numbers: milliseconds until the push has ended, and
+/// how many bytes the line took after it. With `SGD_LATE_RATE`, no cancel: how the reports move on a line of so many bytes a
+/// second (0: as fast as it can). For a push of one small commit and of all of `SGD_PUSH_FROM`, over each way.
+#[test]
+#[ignore = "a measurement"]
+fn how_late_a_cancel_is_seen() {
+    use std::sync::atomic::Ordering::SeqCst;
+    assert!(harness::enabled(), "set {} = 1", harness::GATE);
+    let _serial = serial();
+    let servers = &init().servers;
+    let scratch = Scratch::new("late-cancel");
+    let base = scratch.path("base");
+    std::fs::create_dir_all(&base).unwrap();
+    run_git(&base, &["init", "--quiet"]);
+    harness::commit_bulk(&base, "old", 20, 400, "what is there");
+    let small = scratch.path("small");
+    run_git(&scratch.dir, &["clone", "--quiet", "--no-local", base.to_str().unwrap(), small.to_str().unwrap()]);
+    harness::commit_bulk(&small, "new", 5, 400, "new files");
+    let mut cases = vec![("small".to_string(), small, Some(base))];
+    for from in std::env::var_os("SGD_PUSH_FROM").iter().flat_map(std::env::split_paths) {
+        let work = scratch.path("all");
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "--quiet"]);
+        run_git(&work, &["fetch", "--quiet", "--update-head-ok", from.to_str().unwrap(), "main:refs/heads/main"]);
+        cases.push(("large".into(), work, None));
+    }
+    let rate: Option<u64> = std::env::var("SGD_LATE_RATE").ok().and_then(|rate| rate.parse().ok());
+    for (name, work, before) in &cases {
+        for way in ["ssh", "own ssh", "http", "http in pieces", "folder"] {
+            let server = if way.ends_with("ssh") { &servers.ssh_ed25519 } else { &servers.http };
+            let (port, count) = counting_line(server.port, rate.unwrap_or(0));
+            let bare = server.bare("late");
+            run_git(&bare, &["config", "http.receivepack", "true"]);
+            if let Some(before) = before {
+                run_git(before, &["push", "--quiet", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+            }
+            let profiles = push_goes_over(&scratch, work, way, port, &bare);
+            let engine = Git::native(Vec::new());
+            let location = engine.open(work).unwrap();
+            let (cancel, at) = (Cancel::new(), RefCell::new(None));
+            let (reports, begun) = (RefCell::new(Vec::new()), Instant::now());
+            let progress = |report: Progress| {
+                if report.phase != "Writing objects" || report.total.is_none() {
+                    return;
+                }
+                reports.borrow_mut().push((begun.elapsed().as_millis(), report.completed.unwrap_or(0)));
+                if rate.is_none() && at.borrow().is_none() {
+                    // (what was written is through the line before it is looked at)
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    *at.borrow_mut() = Some((Instant::now(), count[0].load(SeqCst), report.completed, report.total));
+                    cancel.cancel();
+                }
+            };
+            let profiles = profiles.as_ref();
+            let ended =
+                engine.push_with_progress(&location, "main", Some("origin"), Some(&progress), &cancel, profiles);
+            let took = at.borrow().map(|at| at.0.elapsed().as_millis());
+            let all = begun.elapsed().as_millis();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let end = match &ended {
+                Ok(()) => "arrived".to_string(),
+                Err(error) if sgd_core::is_cancelled(error) => "cancelled, nothing sent".into(),
+                Err(error) => sgd_core::push_unsure(error)
+                    .map_or_else(|| format!("{error:#}"), |unsure| format!("cancelled, unsure: {:?}", unsure.end)),
+            };
+            if let (Some((_, bytes, done, of)), Some(took)) = (*at.borrow(), took) {
+                println!(
+                    "LATE|{name:<5}|{way:<14}|at {}/{} objects|{took:>6} ms|{:>10} bytes after it|{end}",
+                    done.unwrap_or(0),
+                    of.unwrap_or(0),
+                    count[0].load(SeqCst) - bytes
+                );
+                continue;
+            }
+            let reports = reports.borrow();
+            let mut moved = vec![0];
+            let mut last = -1;
+            for (when, done) in reports.iter().filter(|report| report.1 > 0) {
+                if *done != last {
+                    moved.push(*when);
+                    last = *done;
+                }
+            }
+            let still = moved.windows(2).map(|two| two[1] - two[0]).max().unwrap_or(0);
+            println!(
+                "STEPS|{name:<5}|{way:<14}|{} reports, {} that move|longest without one {still} ms|all {all} ms|{} bytes in {} parts|{end}",
+                reports.len(),
+                moved.len() - 1,
+                count[0].load(SeqCst),
+                count[1].load(SeqCst)
+            );
+        }
+    }
+}
+
 /// The descriptor that most bytes were written to, in a trace of `strace -f`: calls, bytes.
 fn writes(trace: &Path) -> (usize, usize) {
     let mut sums = std::collections::HashMap::<(String, String), (usize, usize)>::new();

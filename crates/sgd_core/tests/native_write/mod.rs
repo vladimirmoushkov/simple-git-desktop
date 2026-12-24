@@ -275,6 +275,7 @@ pub fn ls_stage(dir: &Path) -> Vec<String> {
 
 /// Checks Git accepts the repository: status, ls-files and a strict fsck all succeed. Returns fsck's output.
 pub fn git_accepts(dir: &Path) -> String {
+    common::cache_tree::assert_right(dir);
     let status = git_try(dir, &["status", "--porcelain=v1"]);
     assert!(status.ok(), "git status refused the repository: {}", status.text());
     let ls = git_try(dir, &["ls-files", "--stage"]);

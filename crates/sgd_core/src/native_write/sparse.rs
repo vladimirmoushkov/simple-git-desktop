@@ -11,6 +11,7 @@
 
 use super::cone::Cone;
 use super::present::{self, LeftOut};
+use crate::index::IndexFile;
 use crate::object_id::Format;
 use crate::process::unsupported_error;
 use anyhow::Result;
@@ -36,8 +37,12 @@ pub(super) fn refused(operation: &str, reason: impl std::fmt::Display) -> anyhow
 
 /// A yes-or-no setting; one that Git cannot read either is refused.
 fn setting(repo: &Repository, operation: &str, key: &str) -> Result<bool> {
-    let config = repo.config().map_err(|error| refused(operation, error.message()))?;
-    let on = crate::config_value::flag(&config, key).map_err(|why| refused(operation, why))?;
+    flag(repo, key).map_err(|why| refused(operation, why))
+}
+
+fn flag(repo: &Repository, key: &str) -> std::result::Result<bool, String> {
+    let config = repo.config().map_err(|error| error.message().to_string())?;
+    let on = crate::config_value::flag(&config, key).map_err(|why| why.to_string())?;
     Ok(on.unwrap_or(false))
 }
 
@@ -104,15 +109,22 @@ pub(crate) fn refuse(repo: &Repository, operation: &str) -> Result<()> {
 /// The index file `bytes` without the skip-worktree bit on the entries whose file is there. None when there is nothing to
 /// do: no such entry, no sparse checkout, or `sparse.expectFilesOutsideOfPatterns`.
 pub(crate) fn clear_present(repo: &Repository, ids: Format, bytes: &[u8], operation: &str) -> Result<Option<Vec<u8>>> {
-    let (Some(top), true) = (repo.workdir(), looks_for_files(repo, operation)?) else { return Ok(None) };
+    let looks = looks_for_files(repo).map_err(|why| refused(operation, why))?;
+    let (Some(top), true) = (repo.workdir(), looks) else { return Ok(None) };
     let Some(end) = bytes.len().checked_sub(ids.raw_len()) else { return Ok(None) };
     let mut left_out = Vec::new();
     let is_read = for_each_flagged(bytes, end, ids.raw_len(), |path, place| {
         left_out.push(LeftOut { path: path.to_vec(), place });
         Ok(())
     })?;
+    let stops = |name: &[u8], error: std::io::Error| {
+        Err(refused(
+            operation,
+            format!("it cannot be told whether {} is there: {error}", String::from_utf8_lossy(name)),
+        ))
+    };
     // (what cannot be read is refused where the index is opened)
-    let places = if is_read.is_some() { present::places(top, &left_out, operation)? } else { Vec::new() };
+    let places = if is_read.is_some() { present::places(top, &left_out, &stops)? } else { Vec::new() };
     if places.is_empty() {
         return Ok(None);
     }
@@ -125,35 +137,36 @@ pub(crate) fn clear_present(repo: &Repository, ids: Format, bytes: &[u8], operat
     Ok(Some(cleared))
 }
 
-/// The same answer for an index that is not written: the positions of the entries that would lose the bit, each stage of an
-/// unmerged path by itself.
+/// The same answer for a read: the places in `index.entries` that would lose the bit, each stage of an unmerged path by
+/// itself. It is asked of the engine's own index, since the one of an open repository has another order when
+/// `core.ignoreCase` is on. A read goes on where a write stops: an entry keeps its bit when it cannot be told whether its file is
+/// there, as in `git status`, and when its name is not text.
 #[allow(dead_code)] // the reading of a sparse checkout calls it
-pub(crate) fn present_in(repo: &Repository, index: &git2::Index, operation: &str) -> Result<Vec<usize>> {
-    let (Some(top), true) = (repo.workdir(), looks_for_files(repo, operation)?) else { return Ok(Vec::new()) };
-    let bit = git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
+pub(crate) fn present_in(repo: &Repository, index: &IndexFile, operation: &str) -> Result<Vec<usize>> {
+    let looks = looks_for_files(repo).map_err(|why| unsupported_error(operation.to_string(), why))?;
+    let (Some(top), true) = (repo.workdir(), looks) else { return Ok(Vec::new()) };
     let left_out: Vec<LeftOut> = index
+        .entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.flags_extended & bit != 0)
-        .map(|(place, entry)| LeftOut { path: entry.path, place })
+        .filter(|(_, entry)| entry.skip_worktree && !entry.invalid_text)
+        .map(|(place, entry)| LeftOut { path: entry.path.as_bytes().to_vec(), place })
         .collect();
-    present::places(top, &left_out, operation)
+    present::places(top, &left_out, &|_, _| Ok(()))
 }
 
 /// Whether Git looks for the files of the entries outside the checkout at all.
-fn looks_for_files(repo: &Repository, operation: &str) -> Result<bool> {
-    Ok(setting(repo, operation, "core.sparsecheckout")?
-        && !setting(repo, operation, "sparse.expectfilesoutsideofpatterns")?)
+fn looks_for_files(repo: &Repository) -> std::result::Result<bool, String> {
+    Ok(flag(repo, "core.sparsecheckout")? && !flag(repo, "sparse.expectfilesoutsideofpatterns")?)
 }
 
 /// Whether Git would take the bit off the entry of `path`, as [`clear_present`] does. False when it cannot be told.
 pub(crate) fn is_present(repo: &Repository, path: &str) -> bool {
-    const OPERATION: &str = "read the file";
     let entry = LeftOut { path: path.into(), place: 0 };
-    looks_for_files(repo, OPERATION).unwrap_or(false)
+    looks_for_files(repo).unwrap_or(false)
         && repo
             .workdir()
-            .and_then(|top| present::places(top, &[entry], OPERATION).ok())
+            .and_then(|top| present::places(top, &[entry], &|_, _| Ok(())).ok())
             .is_some_and(|places| !places.is_empty())
 }
 

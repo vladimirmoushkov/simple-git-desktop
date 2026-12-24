@@ -5241,6 +5241,8 @@ dependencies = [
  "sgd_selfcheck_macros",
  "sgd_trace",
  "sgd_workspace",
+ "sha1",
+ "sha2",
  "tempfile",
  "unicode-segmentation",
  "ureq",

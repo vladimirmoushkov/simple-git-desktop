@@ -30,7 +30,7 @@ use super::index_txn::IndexTxn;
 use super::refs::{self, HeadState};
 use super::signing::{self, NewCommit, NotSigned, Signer, Waiting};
 use super::sparse::Rules;
-use super::sparse_move::{self, EXTENDED, SKIP_WORKTREE};
+use super::sparse_move::{self, SKIP_WORKTREE};
 use crate::ancestry::leads_to;
 use crate::model::{Identity, RepositoryLocation, UndoCommitResult};
 use crate::object_id::{Format, zero_beside};
@@ -39,7 +39,7 @@ use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 use crate::{Cancel, Git};
 use anyhow::Result;
-use git2::{IndexEntry, IndexTime, Oid, Repository};
+use git2::{IndexEntry, Oid, Repository};
 use std::path::Path;
 
 const HOOKS: [&str; 2] = ["reference-transaction", "post-index-change"];
@@ -253,7 +253,7 @@ impl SparseUndo {
             for Change { path, old, new } in &self.changes {
                 let had_bit = checkout_guards::exact_entry(index, path).is_some_and(|entry| is_left_out(&entry));
                 match new {
-                    Some((id, mode)) => back.push(entry_without_stat(path, *id, *mode, had_bit)),
+                    Some((id, mode)) => back.push(sparse_move::entry_without_stat(path, (*id, *mode), had_bit)),
                     None if old.is_some() => index.remove(Path::new(path), 0)?,
                     None => {}
                 }
@@ -267,25 +267,6 @@ const INTENT_TO_ADD: u16 = 0x2000;
 
 fn is_left_out(entry: &IndexEntry) -> bool {
     entry.flags_extended & SKIP_WORKTREE != 0
-}
-
-/// An entry that says nothing about a file on the disk.
-fn entry_without_stat(path: &str, id: Oid, mode: u32, left_out: bool) -> IndexEntry {
-    let (flags, flags_extended) = if left_out { (EXTENDED, SKIP_WORKTREE) } else { (0, 0) };
-    IndexEntry {
-        ctime: IndexTime::new(0, 0),
-        mtime: IndexTime::new(0, 0),
-        dev: 0,
-        ino: 0,
-        mode,
-        uid: 0,
-        gid: 0,
-        file_size: 0,
-        id,
-        flags,
-        flags_extended,
-        path: path.as_bytes().to_vec(),
-    }
 }
 
 /// Undoes the last commit: see the module's description. `UndoCommitResult::staged` is true when the index already

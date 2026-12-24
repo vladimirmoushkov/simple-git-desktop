@@ -47,6 +47,7 @@ use super::lock_owner::SwitchOwner;
 use super::new_branch::{self, Follows};
 use super::refs::{self, HeadState};
 use super::remote_rules::{self, Mapped, Upstreams};
+use super::sparse_move::{self, Border, touched};
 use super::worktree_guard::{self, MoveRequest, Wording};
 use super::worktree_writer;
 use crate::ancestry::leads_to;
@@ -929,18 +930,31 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
 }
 
 /// A switch to the branch HEAD is on: nothing moves, but Git writes `checkout: moving from <name> to <name>` to the
-/// reflog of HEAD, announces the update, runs `post-checkout` and clears the merge state.
-fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, cancel: &Cancel) -> Result<()> {
+/// reflog of HEAD, announces the update, runs `post-checkout` and clears the merge state. In a sparse checkout the files
+/// go and come as the patterns say now.
+fn stay_on_branch(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    head: &HeadState,
+    name: &str,
+    progress: Option<&dyn Fn(crate::progress::Progress)>,
+    cancel: &Cancel,
+) -> Result<Vec<String>> {
     const OP: &str = "switch branches";
     let mut hooks = HookSet::locate(git, repo, OP)?;
     let Some(tip) = head.commit() else {
         leave_branch_state(git, repo, &mut hooks, cancel);
-        return Ok(());
+        return Ok(Vec::new());
     };
     let who = committer(git, repo)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let lock = HeadLock::take(repo, OP)?;
     lock.verify(head)?;
+    let notices = match sparse_move::is_on(repo, OP)? {
+        true => follow_the_patterns(git, location, repo, &mut hooks, progress, cancel)?,
+        false => Vec::new(),
+    };
     let line = symbolic_line(Format::of_id(tip), name);
     prepared(&mut hooks, &line, cancel)?;
     let message = format!("checkout: moving from {name} to {name}");
@@ -958,7 +972,74 @@ fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, ca
         Strength::Reports,
         &Cancel::new(),
     );
-    Ok(())
+    Ok(notices)
+}
+
+/// Brings the files and the bits of a sparse checkout to what its patterns say now, on the commit that is checked out.
+fn follow_the_patterns(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    hooks: &mut HookSet,
+    progress: Option<&dyn Fn(crate::progress::Progress)>,
+    cancel: &Cancel,
+) -> Result<Vec<String>> {
+    const OP: &str = "switch branches";
+    let mut txn = IndexTxn::begin(&super::resolved_folder(repo.path()), OP)?;
+    let Some(border) = Border::plan(&txn, &[], OP)? else { return Ok(Vec::new()) };
+    let request = MoveRequest {
+        git,
+        location,
+        operation: OP,
+        wording: Wording::SWITCH,
+        changes: &[],
+        reading: crate::lfs::store::Reading::new(cancel),
+    };
+    let token = worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, Some(&border))?;
+    let halfway = |cause: &str| {
+        super::partial_error(
+            OP,
+            format!(
+                "Some files already follow the patterns of the sparse checkout, but the saved index was not changed. \
+                 Cause: {cause}. Fix that and switch again."
+            ),
+        )
+    };
+    super::refresh::refresh_index(&mut txn, git, OP, touched(&[], Some(&border))).map_err(|error| {
+        let cause = error.message();
+        git_error(format!("fatal: the index could not be compared with the files ({cause}); nothing was changed"), 128)
+    })?;
+    let files_done = files_done(progress, token.can_cancel());
+    let shown = progress.map(|_| &files_done as &dyn Fn(usize, usize));
+    let applied = txn.move_files(token, shown).map_err(|stopped| match stopped.changed {
+        true => halfway(&stopped.cause),
+        false => stopped.unchanged(git_error(format!("fatal: {}; no file was changed", stopped.cause), 128)),
+    })?;
+    txn.mark_fresh(applied.written.iter().cloned());
+    border.settle(&mut txn).map_err(|error| halfway(error.message()))?;
+    let rewritten = txn.commit_if_changed().map_err(|error| halfway(error.message()))?;
+    worktree_writer::forget_record(repo.path());
+    if rewritten {
+        let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
+    }
+    Ok(applied.notices)
+}
+
+/// Tells `progress` how many files are done, as Git reports them.
+fn files_done(progress: Option<&dyn Fn(crate::progress::Progress)>, can_cancel: bool) -> impl Fn(usize, usize) {
+    move |done, total| {
+        if let Some(report) = progress {
+            report(crate::progress::Progress {
+                phase: "Updating files".to_string(),
+                percent: (total > 0).then(|| (done * 100 / total) as i32),
+                completed: Some(done as i64),
+                total: Some(total as i64),
+                can_cancel,
+                is_remote: false,
+                detail: None,
+            });
+        }
+    }
 }
 
 /// `git switch -- <name>`, returning the notices of files that could not be handled (as Git prints warnings and goes
@@ -984,7 +1065,6 @@ pub fn switch_branch_with_progress(
     const OP: &str = "switch branches";
     cancel.check()?;
     let repo = super::open_for_write(git, location, OP)?;
-    guards::refuse_sparse_checkout(&repo, OP)?;
     super::interrupted_merge::before_write(&repo, OP)?;
     guards::refuse_state_for_switch(&repo)?;
     guards::refuse_valueless(
@@ -999,8 +1079,7 @@ pub fn switch_branch_with_progress(
         if matches!(&head, HeadState::Branch { name: current, .. } if current == name) {
             // Git says "Already on", and still writes the reflog entry, tells the hooks and clears what a finished
             // switch clears
-            stay_on_branch(git, &repo, &head, name, cancel)?;
-            return Ok(Vec::new());
+            return stay_on_branch(git, location, &repo, &head, name, progress, cancel);
         }
         let uses = branch_uses(&repo, name, false, UsesOf::Head)?;
         if !uses.is_empty() {
@@ -1026,7 +1105,11 @@ pub fn switch_branch_with_progress(
     };
     // the proof, a first time before anything is announced or locked: a refusal here costs nothing, and its token is
     // used again when the index under the lock is what it saw
-    let first = worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| super::fatal(&e))?)?;
+    // (not in a sparse checkout: which files are there after all is known only from the index that the lock's owner reads)
+    let first = match sparse_move::is_on(&repo, OP)? {
+        true => None,
+        false => Some(worktree_guard::prove_move(&request, &repo, &repo.index().map_err(|e| super::fatal(&e))?)?),
+    };
     cancel.check()?;
 
     // The owner file comes before any lock: a switch of ours that was killed leaves HEAD.lock and index.lock, which are
@@ -1062,13 +1145,17 @@ pub fn switch_branch_with_progress(
     }
     // directly before the move, under the lock, the proof that counts: the first one when the index is what it saw
     let mut txn = txn;
-    let token = if first.still_valid(&txn.index) {
-        first
-    } else {
-        match worktree_guard::prove_move(&request, &txn.repo, &txn.index) {
+    // (in a sparse checkout also what goes and comes with the patterns)
+    let border = match Border::plan(&txn, &changes, OP) {
+        Ok(border) => border,
+        Err(error) => return Err(stop(&mut hooks, error)),
+    };
+    let token = match first.filter(|first| border.is_none() && first.still_valid(&txn.index)) {
+        Some(first) => first,
+        None => match worktree_guard::prove_move_across(&request, &txn.repo, &txn.index, border.as_ref()) {
             Ok(token) => token,
             Err(error) => return Err(stop(&mut hooks, error)),
-        }
+        },
     };
     // The branch of a remote-only name is made before any file changes, so that a refusal or a failure of the move
     // takes it back and a second switch has nothing left to do but the files.
@@ -1116,23 +1203,10 @@ pub fn switch_branch_with_progress(
             ),
         )
     };
-    let can_cancel = token.can_cancel();
-    let files_done = |done: usize, total: usize| {
-        if let Some(report) = progress {
-            report(crate::progress::Progress {
-                phase: "Updating files".to_string(),
-                percent: (total > 0).then(|| (done * 100 / total) as i32),
-                completed: Some(done as i64),
-                total: Some(total as i64),
-                can_cancel,
-                is_remote: false,
-                detail: None,
-            });
-        }
-    };
+    let files_done = files_done(progress, token.can_cancel());
     // Git refreshes the index before a switch, while the files and the attributes are still those of the branch being left:
     // what is found clean there stays clean, also when the new branch's attributes no longer explain the file's line ends.
-    let replaced = changes.iter().map(|change| change.path.as_str());
+    let replaced = touched(&changes, border.as_ref());
     if let Err(error) = super::refresh::refresh_index(&mut txn, git, OP, replaced) {
         let left = take_back();
         let cause =
@@ -1153,6 +1227,13 @@ pub fn switch_branch_with_progress(
     };
     // The refresh left the paths of the move out; the write has just filled the entries of the files it made.
     txn.mark_fresh(applied.written.iter().cloned());
+    if let Some(border) = &border
+        && let Err(error) = border.settle(&mut txn)
+    {
+        let left = take_back();
+        let error = halfway(format!("the index could not be changed ({})", error.message()));
+        return Err(config_text::with_left(stop(&mut hooks, error), &left));
+    }
     let rewritten = match txn.commit_if_changed() {
         Ok(rewritten) => rewritten,
         Err(error) => {

@@ -179,7 +179,7 @@ pub(crate) fn take(
         if current == target { Vec::new() } else { vec![Change { path: path.to_string(), old: current, new: target }] };
     let opened = git.open(&workdir)?;
     let request = MoveRequest { git, location: &opened, operation: OP, wording: WORDING, changes: &moves, reading };
-    let token = prove_move_with(&request, &txn.repo, &scratch, Some(&cleaner.view()))?;
+    let token = prove_move_with(&request, &txn.repo, &scratch, Some(&cleaner.view()), None)?;
     step("conflict:proved")?;
     cancel.check()?;
 

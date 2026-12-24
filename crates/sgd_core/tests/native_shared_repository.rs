@@ -6,7 +6,7 @@
 mod common;
 
 use sgd_core::{Cancel, Change, CherryPickOptions, Git};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -60,8 +60,7 @@ fn engine(global: &Path) -> Git {
     Git::native(variables)
 }
 
-/// Mode, and what tells a file that was put in place anew, of everything below `folder`. All folders of loose objects have
-/// one name, and so have the objects and the packs, whose names are not the same on both sides.
+/// Mode, and what tells a file that was put in place anew, of everything below a folder.
 type Modes = BTreeMap<String, (u32, u64)>;
 
 fn modes(folder: &Path) -> Modes {
@@ -69,33 +68,82 @@ fn modes(folder: &Path) -> Modes {
         for entry in std::fs::read_dir(folder).unwrap().map(Result::unwrap) {
             let path = entry.path();
             let meta = path.symlink_metadata().unwrap();
-            let name = path.strip_prefix(top).unwrap().to_str().unwrap().to_string();
-            let mut parts: Vec<&str> = name.split('/').collect();
-            if let Some(at) = parts.iter().position(|part| *part == "objects")
-                && parts.len() > at + 1
-            {
-                match parts[at + 1] {
-                    "pack" if parts.len() > at + 2 => {
-                        parts[at + 2] = if name.ends_with(".pack") { "a.pack" } else { "a.other" }
-                    }
-                    "pack" | "info" => {}
-                    _ => {
-                        parts[at + 1] = "xx";
-                        if parts.len() > at + 2 {
-                            parts[at + 2] = "object";
-                        }
-                    }
-                }
-            }
             if meta.is_dir() {
                 walk(&path, top, found);
             }
-            found.insert(parts.join("/"), (meta.permissions().mode() & 0o7777, meta.ino()));
+            let name = path.strip_prefix(top).unwrap().to_str().unwrap().to_string();
+            found.insert(name, (meta.permissions().mode() & 0o7777, meta.ino()));
         }
     }
     let mut found = Modes::new();
     walk(folder, folder, &mut found);
     found
+}
+
+/// What a file or folder of the object store is, whose name need not be the same on both sides; `None` for all others.
+fn kind(name: &str) -> Option<String> {
+    let (store, below) = name.rsplit_once("objects/")?;
+    let what = match below.split_once('/') {
+        _ if below.starts_with("info") => return None,
+        None if below == "pack" => return None,
+        None => "a folder of objects",
+        Some(("pack", file)) if file.ends_with(".pack") => "a pack",
+        Some(("pack", _)) => "a file beside a pack",
+        Some(_) => "an object",
+    };
+    Some(format!("{store}objects: {what}"))
+}
+
+/// The modes of what `after` has in its object stores and `before` had not. (What the test prepared has modes of its own.)
+fn new_in_stores(before: &Modes, after: &Modes) -> BTreeMap<String, BTreeSet<String>> {
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, (mode, inode)) in after {
+        if let Some(kind) = kind(name)
+            && before.get(name).is_none_or(|(_, old)| old != inode)
+        {
+            found.entry(kind).or_default().insert(format!("{mode:o}"));
+        }
+    }
+    found
+}
+
+/// The kinds that both sides have and whose modes differ.
+fn different_in_stores(
+    theirs: &BTreeMap<String, BTreeSet<String>>,
+    ours: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let both = theirs.iter().filter_map(|(kind, modes)| Some((kind, modes, ours.get(kind)?)));
+    both.filter(|(_, theirs, ours)| theirs != ours)
+        .map(|(kind, theirs, ours)| format!("{kind}: Git {theirs:?}, ours {ours:?}"))
+        .collect()
+}
+
+/// A template folder with modes of its own, so that nothing depends on the one this machine's Git came with.
+fn template(sandbox: &common::Sandbox) -> PathBuf {
+    let folder = sandbox.path(&["template"]);
+    for name in ["hooks", "info", "own", "closed", "open", "empty"] {
+        std::fs::create_dir_all(folder.join(name)).unwrap();
+    }
+    let set = |name: &str, mode: u32| {
+        std::fs::set_permissions(folder.join(name), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    for (name, mode) in
+        [("description", 0o755), ("info/exclude", 0o644), ("hooks/a.sample", 0o755), ("hooks/b.sample", 0o644)]
+            .into_iter()
+            .chain([("closed/file", 0o600), ("open/file", 0o666)])
+    {
+        write(&folder, name, "x\n");
+        set(name, mode);
+    }
+    for mode in [0o755, 0o711, 0o700, 0o777, 0o644, 0o640, 0o600, 0o666, 0o444, 0o655, 0o610, 0o601] {
+        let name = format!("own/{mode:o}");
+        write(&folder, &name, "x\n");
+        set(&name, mode);
+    }
+    std::os::unix::fs::symlink("own/644", folder.join("link")).unwrap();
+    set("closed", 0o700);
+    set("open", 0o777);
+    folder
 }
 
 fn write(folder: &Path, name: &str, text: &str) {
@@ -315,8 +363,10 @@ fn global_file(text: &str) -> PathBuf {
 fn every_write_leaves_the_modes_that_git_leaves() {
     let _one = UMASK.lock().unwrap_or_else(|held| held.into_inner());
     let sandbox = common::Sandbox::new("shared_writes");
-    let global =
-        global_file("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[protocol \"file\"]\n\tallow = always\n");
+    let global = global_file(&format!(
+        "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[protocol \"file\"]\n\tallow = always\n[fetch]\n\tunpackLimit = 1\n[init]\n\ttemplateDir = {}\n",
+        template(&sandbox).display()
+    ));
     let mut different = Vec::new();
     // (value, umask, what a new file and a new folder of the repository have)
     for (value, mask, file, dir) in [
@@ -350,7 +400,7 @@ fn every_write_leaves_the_modes_that_git_leaves() {
                 (before, modes(&place))
             });
             let mut compared = 0;
-            for (path, (mode, inode)) in &theirs.1 {
+            for (path, (mode, inode)) in theirs.1.iter().filter(|(path, _)| kind(path).is_none()) {
                 let Some((our_mode, our_inode)) = ours.1.get(path) else { continue };
                 compared += 1;
                 let left_alone = theirs.0.get(path).is_some_and(|(old, old_inode)| old == mode && old_inode == inode);
@@ -361,6 +411,16 @@ fn every_write_leaves_the_modes_that_git_leaves() {
                 }
             }
             assert!(compared > 40, "{case}: {compared} paths on both sides");
+            let [theirs, ours] = [theirs, ours].map(|(before, after)| new_in_stores(&before, &after));
+            if ["stage", "commit", "stash", "a merge with a conflict", "picks that stop", "fetch"].contains(&one.name) {
+                // (each side has one that is new, and of the same kind: else nothing would be compared)
+                let of_both = |what: &str| {
+                    let kind = format!("r/.git/objects: {what}");
+                    theirs.contains_key(&kind) && ours.contains_key(&kind)
+                };
+                assert!(of_both("an object") || of_both("a pack"), "{case}: Git {theirs:?}, ours {ours:?}");
+            }
+            different.extend(different_in_stores(&theirs, &ours).into_iter().map(|what| format!("{case}: {what}")));
         }
     }
     assert!(different.is_empty(), "{} modes differ:\n{}", different.len(), different.join("\n"));
@@ -441,6 +501,7 @@ fn every_value_means_what_it_means_to_git() {
                         return Err(format!("{error:#}"));
                     }
                 }
+                // (one content, so its object has one name on both sides)
                 Ok(modes(&folder.join(".git")).into_iter().map(|(path, (mode, _))| (path, mode)).collect::<Vec<_>>())
             })
         });
@@ -473,18 +534,33 @@ fn a_new_repository_and_a_clone_are_shared_from_the_start() {
     ok(&origin, &plain, &["add", "."]);
     ok(&origin, &plain, &["commit", "-q", "-m", "a"]);
     let from = format!("file://{}", origin.display());
+    let template = template(&sandbox);
     let mut different = Vec::new();
-    for value in ["group", "all", "0660", "02770", "-1", "0600", "umask"] {
-        let global = global_file(&format!("[core]\n\tsharedRepository = {value}\n"));
+    for (value, mask) in [
+        ("group", 0o022),
+        ("group", 0o077),
+        ("all", 0o022),
+        ("0660", 0o022),
+        ("02770", 0o022),
+        ("-1", 0o022),
+        ("0600", 0o022),
+        ("umask", 0o022),
+        ("umask", 0o027),
+        ("umask", 0o077),
+    ] {
+        let global = global_file(&format!(
+            "[core]\n\tsharedRepository = {value}\n[init]\n\ttemplateDir = {}\n",
+            template.display()
+        ));
         for clone in [false, true] {
             let [theirs, ours] = ["git", "ours"].map(|side| {
                 let place = sandbox.path(&[side]);
                 let _ = std::fs::remove_dir_all(&place);
                 std::fs::create_dir_all(&place).unwrap();
                 let folder = place.join("new");
-                with_umask(0o022, || match (side, clone) {
-                    ("git", false) => drop(ok(&place, &global, &["init", "-q", "-b", "main", "--template=", "new"])),
-                    ("git", true) => drop(ok(&place, &global, &["clone", "-q", "--template=", &from, "new"])),
+                with_umask(mask, || match (side, clone) {
+                    ("git", false) => drop(ok(&place, &global, &["init", "-q", "-b", "main", "new"])),
+                    ("git", true) => drop(ok(&place, &global, &["clone", "-q", &from, "new"])),
                     (_, false) => drop(sgd_core::native_write::init::init(&engine(&global), &folder, "main").unwrap()),
                     _ => engine(&global).clone_repository(&from, &folder, &Cancel::new(), None).map(drop).unwrap(),
                 });
@@ -492,14 +568,24 @@ fn a_new_repository_and_a_clone_are_shared_from_the_start() {
                     .map(|name| git(&folder, &global, &["config", "--local", name]).1);
                 (modes(&place), asked)
             });
-            assert_eq!(theirs.1, ours.1, "{value}, clone {clone}: the settings");
-            for (path, (mode, _)) in &theirs.0 {
+            let case = format!("{value}, {mask:03o}, clone {clone}");
+            assert_eq!(theirs.1, ours.1, "{case}: the settings");
+            for name in modes(&template).keys() {
+                for (side, found) in [("Git", &theirs.0), ("ours", &ours.0)] {
+                    if !found.contains_key(&format!("new/.git/{name}")) {
+                        different.push(format!("{case}: {side} has no {name}"));
+                    }
+                }
+            }
+            for (path, (mode, _)) in theirs.0.iter().filter(|(path, _)| kind(path).is_none()) {
                 if let Some((our_mode, _)) = ours.0.get(path)
                     && mode != our_mode
                 {
-                    different.push(format!("{value}, clone {clone}: {path}: Git {mode:o}, ours {our_mode:o}"));
+                    different.push(format!("{case}: {path}: Git {mode:o}, ours {our_mode:o}"));
                 }
             }
+            let [theirs, ours] = [theirs.0, ours.0].map(|after| new_in_stores(&Modes::new(), &after));
+            different.extend(different_in_stores(&theirs, &ours).into_iter().map(|what| format!("{case}: {what}")));
         }
     }
     assert!(different.is_empty(), "{} modes differ:\n{}", different.len(), different.join("\n"));

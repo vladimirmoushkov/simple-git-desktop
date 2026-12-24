@@ -5,6 +5,7 @@
 //! `common::git()` or `Sandbox::new(..)`, which set up the environment first.
 #![allow(dead_code)]
 
+pub mod cache_tree;
 pub mod no_ssh;
 
 use sgd_core::Git;

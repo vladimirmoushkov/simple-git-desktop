@@ -21,6 +21,7 @@ fn text(path: &Path) -> String {
 
 /// The files (as the disk spells them, with their content), the index's entries and the status.
 fn state(checkout: &Path) -> String {
+    common::cache_tree::assert_right(checkout);
     fn walk(at: &Path, name: &str, out: &mut Vec<String>) {
         for entry in std::fs::read_dir(at).unwrap() {
             let entry = entry.unwrap();

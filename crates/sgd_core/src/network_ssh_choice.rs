@@ -144,7 +144,8 @@ pub(crate) fn for_the_shell(git: &Git, line: &str) -> Result<Start> {
     if let Some(shell) = find_shell(&roots) {
         let mut command = Command::new(shell);
         // (the word after the script is the shell's name for it: its complaints begin with that)
-        crate::program_arguments::add(&mut command, ["-c", &format!("{line} \"$@\""), line])
+        let whole = format!("{line} \"$@\"");
+        crate::program_arguments::add_line(&mut command, whole.as_ref(), line, [""; 0])
             .map_err(|why| refused("core.sshCommand", format!("The SSH command cannot be started: {why}.")))?;
         return Ok(Start::Shell(command));
     }

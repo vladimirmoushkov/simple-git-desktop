@@ -47,7 +47,9 @@ struct pack_write_context {
 struct walk_object {
 	git_oid id;
 	unsigned int uninteresting:1,
-		seen:1;
+		seen:1,
+		is_tree:1, /* it was read as one */
+		is_added:1; /* as a blob */
 };
 
 #ifdef GIT_THREADS
@@ -2630,10 +2632,47 @@ static int mark_blob_uninteresting(git_packbuilder *pb, const git_oid *id)
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: each tree is read once and dropped after it, so nothing is
+ * kept in the caches (README.md, patch 66). `tree` is for release_tree only.
+ */
+static int read_tree(git_tree *tree, git_packbuilder *pb, const git_oid *id)
+{
+	git_odb_object *object;
+	int error;
+
+	memset(tree, 0, sizeof(*tree));
+
+	if ((error = git_odb__read_once(&object, pb->odb, id)) < 0)
+		return error;
+
+	if (git_odb_object_type(object) != GIT_OBJECT_TREE) {
+		git_error_set(GIT_ERROR_INVALID, "the requested type does not match the type in the ODB");
+		error = GIT_ENOTFOUND;
+	} else if (git_tree__parse_raw(tree, git_odb_object_data(object), git_odb_object_size(object), pb->oid_type) < 0) {
+		error = -1;
+	}
+
+	if (error < 0) {
+		git_array_clear(tree->entries);
+		git_odb_object_free(object);
+		return error;
+	}
+
+	tree->odb_obj = object;
+	return 0;
+}
+
+static void release_tree(git_tree *tree)
+{
+	git_array_clear(tree->entries);
+	git_odb_object_free(tree->odb_obj);
+}
+
 static int mark_tree_uninteresting(git_packbuilder *pb, const git_oid *id)
 {
 	struct walk_object *obj;
-	git_tree *tree;
+	git_tree tree;
 	int error;
 	size_t i;
 
@@ -2644,21 +2683,20 @@ static int mark_tree_uninteresting(git_packbuilder *pb, const git_oid *id)
 		return 0;
 
 	obj->uninteresting = 1;
+	obj->is_tree = 1;
 
-	if ((error = git_tree_lookup(&tree, pb->repo, id)) < 0)
+	if ((error = read_tree(&tree, pb, id)) < 0)
 		return error;
 
-	for (i = 0; i < git_tree_entrycount(tree); i++) {
-		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
-		const git_oid *entry_id = git_tree_entry_id(entry);
+	for (i = 0; !error && i < tree.entries.size; i++) {
+		const git_tree_entry *entry = git_array_get(tree.entries, i);
+
 		switch (git_tree_entry_type(entry)) {
 		case GIT_OBJECT_TREE:
-			if ((error = mark_tree_uninteresting(pb, entry_id)) < 0)
-				goto cleanup;
+			error = mark_tree_uninteresting(pb, &entry->oid);
 			break;
 		case GIT_OBJECT_BLOB:
-			if ((error = mark_blob_uninteresting(pb, entry_id)) < 0)
-				goto cleanup;
+			error = mark_blob_uninteresting(pb, &entry->oid);
 			break;
 		default:
 			/* it's a submodule or something unknown, we don't want it */
@@ -2666,8 +2704,7 @@ static int mark_tree_uninteresting(git_packbuilder *pb, const git_oid *id)
 		}
 	}
 
-cleanup:
-	git_tree_free(tree);
+	release_tree(&tree);
 	return error;
 }
 
@@ -2699,48 +2736,46 @@ static int mark_edges_uninteresting(git_packbuilder *pb, git_commit_list *commit
 	return 0;
 }
 
-static int pack_objects_insert_tree(git_packbuilder *pb, git_tree *tree)
+static int pack_objects_insert_tree(git_packbuilder *pb, const git_oid *id)
 {
+	struct walk_object *obj;
+	git_tree tree;
 	size_t i;
 	int error;
-	git_tree *subtree;
-	struct walk_object *obj;
-	const char *name;
 
-	if ((error = retrieve_object(&obj, pb, git_tree_id(tree))) < 0)
+	if ((error = retrieve_object(&obj, pb, id)) < 0)
 		return error;
 
-	if (obj->seen || obj->uninteresting)
+	/* (most trees of a commit are those of its parent: that is known before one is read) */
+	if (obj->is_tree && (obj->seen || obj->uninteresting))
 		return 0;
 
-	obj->seen = 1;
-
-	if ((error = git_packbuilder_insert(pb, &obj->id, NULL)))
+	if ((error = read_tree(&tree, pb, id)) < 0)
 		return error;
 
-	for (i = 0; i < git_tree_entrycount(tree); i++) {
-		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
-		const git_oid *entry_id = git_tree_entry_id(entry);
+	/* (what was named as a blob that is there already) */
+	if (obj->uninteresting) {
+		release_tree(&tree);
+		return 0;
+	}
+
+	obj->seen = 1;
+	obj->is_tree = 1;
+	error = git_packbuilder_insert(pb, id, NULL);
+
+	for (i = 0; !error && i < tree.entries.size; i++) {
+		const git_tree_entry *entry = git_array_get(tree.entries, i);
+
 		switch (git_tree_entry_type(entry)) {
 		case GIT_OBJECT_TREE:
-			if ((error = git_tree_lookup(&subtree, pb->repo, entry_id)) < 0)
-				return error;
-
-			error = pack_objects_insert_tree(pb, subtree);
-			git_tree_free(subtree);
-
-			if (error < 0)
-				return error;
-
+			error = pack_objects_insert_tree(pb, &entry->oid);
 			break;
 		case GIT_OBJECT_BLOB:
-			if ((error = retrieve_object(&obj, pb, entry_id)) < 0)
-				return error;
-			if (obj->uninteresting)
-				continue;
-			name = git_tree_entry_name(entry);
-			if ((error = git_packbuilder_insert(pb, entry_id, name)) < 0)
-				return error;
+			if ((error = retrieve_object(&obj, pb, &entry->oid)) < 0 || obj->is_added || obj->uninteresting)
+				break;
+
+			obj->is_added = 1;
+			error = git_packbuilder_insert(pb, &entry->oid, entry->filename);
 			break;
 		default:
 			/* it's a submodule or something unknown, we don't want it */
@@ -2748,7 +2783,7 @@ static int pack_objects_insert_tree(git_packbuilder *pb, git_tree *tree)
 		}
 	}
 
-
+	release_tree(&tree);
 	return error;
 }
 
@@ -2756,7 +2791,6 @@ static int pack_objects_insert_commit(git_packbuilder *pb, struct walk_object *o
 {
 	int error;
 	git_commit *commit = NULL;
-	git_tree *tree = NULL;
 
 	obj->seen = 1;
 
@@ -2766,15 +2800,8 @@ static int pack_objects_insert_commit(git_packbuilder *pb, struct walk_object *o
 	if ((error = git_commit_lookup(&commit, pb->repo, &obj->id)) < 0)
 		return error;
 
-	if ((error = git_tree_lookup(&tree, pb->repo, git_commit_tree_id(commit))) < 0)
-		goto cleanup;
-
-	if ((error = pack_objects_insert_tree(pb, tree)) < 0)
-		goto cleanup;
-
-cleanup:
+	error = pack_objects_insert_tree(pb, git_commit_tree_id(commit));
 	git_commit_free(commit);
-	git_tree_free(tree);
 	return error;
 }
 

@@ -4970,6 +4970,7 @@ can fail without the patch.
  	if (p_munmap(map) < 0)
  		return REFTABLE_IO_ERROR;
  	git__free(map);
+```
 
 ### 28. util/filebuf.c and filebuf.h (a lock file becomes its file in one step)
 
@@ -6932,6 +6933,7 @@ Test: `cargo test -p sgd_core --test native_shallow`.
  	/* Free the transport */
  	git__free(t);
  }
+```
 
 ### 39. lib.rs (a clone takes the object format of its source)
 
@@ -8865,6 +8867,7 @@ Test: `cargo test -p sgd_core --test native_push_connection` (with `SIMPLE_GIT_D
  # define git_http_parser_pause(parser) (llhttp_pause(parser), GIT_HTTP_PARSER_PAUSED)
  # define git_http_parser_resume(parser) llhttp_resume(parser)
  # define git_http_parser_remain_after_pause(parser) 0
+```
 
 ### 49. config_file.c, config.h, repository.c and repository.h (`includeIf "worktree:"` and `"worktree/i:"`)
 
@@ -10949,7 +10952,7 @@ Test: `cargo test -p sgd_core --test native_push_connection` (with `SIMPLE_GIT_D
   * request must have specified either a content_length or the chunked flag.
 ```
 
-### 31. pack-objects.c and pack-objects.h, pack.c and pack.h, odb.c and odb.h, odb_pack.c, transports/local.c (what a pack has already goes out as it is)
+### 31. pack-objects.c and pack-objects.h, pack.c and pack.h, odb.c and odb.h, odb_pack.c, transports/local.c and smart_protocol.c (what a pack has already goes out as it is)
 
 libgit2 unpacked and compressed every object anew for a push, and looked for deltas between all of them, also where the
 repository's own pack had each one ready. Git takes the entries over. Now this does, too: for a push, and for a fetch or clone
@@ -10974,6 +10977,10 @@ from a folder, which make their pack with the same code.
 - **Few writes.** The parts of a pack, often a few bytes long, are collected up to 64 KB, or for a tenth of a second, before
   `git_packbuilder_foreach` hands them on (`write_joined`); a larger part goes on as it is. Each call could be a packet, and in a
   folder it made the receiving side map its pack anew.
+- **The first report comes before the pack.** A small pack is one write, and the progress was told only after it: a cancel at the
+  first report with numbers came when the push was already on its way. Now `git_smart__push` tells "0 of N" when the pack is
+  prepared and the references are named, and looks for a cancel, before the first byte of the pack. No write is added.
+  Afterwards a cancel is looked for with every write, so at most what is collected goes out after it.
 - **An object that cannot be read.** Also where an object is compressed anew or compared for a delta, any good copy does
   (`read_for_pack`). When there is none, the error says whether the object is missing or damaged, and names it. A failure in the
   search for deltas ends it with that error; before, the rest of the search was left out without a word.
@@ -13443,6 +13450,32 @@ Test: `cargo test -p sgd_core --test native_pack_reuse`.
  
  	return cbs->push_transfer_progress(stats->received_objects, stats->total_objects, stats->received_bytes,
  					   cbs->payload);
+--- a/libgit2/src/libgit2/transports/smart_protocol.c
++++ b/libgit2/src/libgit2/transports/smart_protocol.c
+@@ -18,6 +18,7 @@
+ #include "remote.h"
+ #include "util.h"
+ #include "revwalk.h"
++#include "streams/socket.h"
+ 
+ #define NETWORK_XFER_THRESHOLD (100*1024)
+ /* The minimal interval between progress updates (in seconds). */
+@@ -1260,6 +1261,15 @@
+ 		(error = packbuilder_payload.stream->write(packbuilder_payload.stream, git_str_cstr(&pktline), git_str_len(&pktline))) < 0)
+ 		goto done;
+ 
++	/*
++	 * Simple Git Desktop: told before the first byte of the pack goes out, for a small
++	 * pack is one write. A cancel at this report leaves the remote as it was (README.md, patch 31).
++	 */
++	if (need_pack && packbuilder_payload.cb &&
++	    ((error = packbuilder_payload.cb(0, push->pb->nr_objects, 0, packbuilder_payload.cb_payload)) < 0 ||
++	     (error = git_server_wait__check(0, 0)) < 0))
++		goto done;
++
+ 	if (need_pack &&
+ 		(error = git_packbuilder_foreach(push->pb, &stream_thunk, &packbuilder_payload)) < 0)
+ 		goto done;
 ```
 
 ### 55. transports/winhttp.c (a push that is refused by its own request, on Windows)
@@ -13948,6 +13981,598 @@ Tests, on Windows: `cargo test -p sgd_core --test native_http_settings` (with `S
  			}
 ```
 
+### 65. pack.c and pack.h (which bases of deltas are kept)
+
+To read an object that a pack has as a delta, its base is needed, and libgit2 keeps bases that it has unpacked. When the 16 MB
+that each pack has for them were full, it dropped all that were used less than the newest one: nearly all, among them the ones
+that the next object of the same chain needed. Listing the objects of a repository with 350,231 objects unpacked 838,714 bases a
+second time.
+
+- **What goes first.** The base that was not used for the longest time, one after the other, until the new one fits. A base that
+  somebody reads at that moment stays. When not even that makes room, the new one is not kept.
+- **How much there is.** Each pack has 16 MB, as before, and its own lock. Beyond that it borrows from 80 MB that all packs of the
+  program have together; what is borrowed is counted in one atomic number, and there is no lock over all packs. A pack that can't
+  borrow drops bases of its own. What it has borrowed goes back when a base is dropped and when the pack is closed.
+- **What a base costs** is its bytes and what is stored about it; before, only the bytes were counted.
+- `core.deltaBaseCacheLimit` is not read: Git's limit is for one program that does one thing, and this one is there for all
+  repositories that are open.
+
+Seconds, medians of 3 to 15 runs in turns, before and after:
+
+| | before | after |
+|---|---|---|
+| list the objects of a repository with 350,231 objects in one pack | 13.70 | 10.97 |
+| 220,976 objects, 20,000 commits, chains of up to 222 | 10.09 | 4.38 |
+| the first history in 50 packs | 15.35 | 14.96 |
+| read every object of the first one by its name, in the order of the names | 17.25 | 10.85 |
+| read all from the 50 packs in this order, 1 thread | 5.52 | 5.62 |
+| the same, 8 threads | 1.98 | 1.99 |
+
+Where nothing has to be dropped, keeping the order costs 1 to 2 %. The program had 898 MB after the first listing before and 979
+MB now, with 50 packs 1,191 and 1,194 MB.
+
+`git_pack_cache__set_limits` and `git_pack_cache__borrowed` are for the test: `a_small_cache_changes_no_object` in `cargo test -p
+sgd_core --test native_pack_reuse`. Six threads read one pack in different orders, while there is room for all bases, for a few,
+for one and for none; every object is what Git reads.
+
+```diff
+--- a/libgit2/src/libgit2/pack.c
++++ b/libgit2/src/libgit2/pack.c
+@@ -72,6 +72,32 @@
+ 	return e;
+ }
+ 
++/*
++ * Simple Git Desktop: each pack may have so much, and borrow more from what is
++ * there for all together. No lock is over all packs: one that can't borrow
++ * drops entries of its own.
++ */
++static git_atomic_ssize cache_each = { GIT_PACK_CACHE_MEMORY_LIMIT };
++static git_atomic_ssize cache_shared = { GIT_PACK_CACHE_SHARED_LIMIT };
++static git_atomic_ssize cache_borrowed;
++
++size_t git_pack_cache__borrowed(void)
++{
++	return (size_t)git_atomic_ssize_get(&cache_borrowed);
++}
++
++void git_pack_cache__set_limits(size_t each, size_t shared)
++{
++	git_atomic_ssize_set(&cache_each, (ssize_t)each);
++	git_atomic_ssize_set(&cache_shared, (ssize_t)shared);
++}
++
++/* (with what the entry and its place in the map need) */
++static size_t cache_cost(const git_rawobj *raw)
++{
++	return raw->len + sizeof(git_pack_cache_entry) + 32;
++}
++
+ static void free_cache_object(void *o)
+ {
+ 	git_pack_cache_entry *e = (git_pack_cache_entry *)o;
+@@ -90,13 +116,15 @@
+ 	while (git_pack_offsetmap_iterate(&iter, NULL, &entry, &cache->entries) == 0)
+ 		free_cache_object(entry);
+ 
++	git_atomic_ssize_add(&cache_borrowed, -(ssize_t)cache->memory_borrowed);
++	cache->memory_used = cache->memory_borrowed = 0;
++	cache->oldest = cache->newest = NULL;
++
+ 	git_pack_offsetmap_dispose(&cache->entries);
+ }
+ 
+ static int cache_init(git_pack_cache *cache)
+ {
+-	cache->memory_limit = GIT_PACK_CACHE_MEMORY_LIMIT;
+-
+ 	if (git_mutex_init(&cache->lock)) {
+ 		git_error_set(GIT_ERROR_OS, "failed to initialize pack cache mutex");
+ 		return -1;
+@@ -105,6 +133,21 @@
+ 	return 0;
+ }
+ 
++/* Simple Git Desktop: with the lock of the cache held, as the next ones */
++static void cache_unlink(git_pack_cache *cache, git_pack_cache_entry *entry)
++{
++	*(entry->older ? &entry->older->newer : &cache->oldest) = entry->newer;
++	*(entry->newer ? &entry->newer->older : &cache->newest) = entry->older;
++	entry->older = entry->newer = NULL;
++}
++
++static void cache_link(git_pack_cache *cache, git_pack_cache_entry *entry)
++{
++	entry->older = cache->newest;
++	*(cache->newest ? &cache->newest->newer : &cache->oldest) = entry;
++	cache->newest = entry;
++}
++
+ static git_pack_cache_entry *cache_get(git_pack_cache *cache, off64_t offset)
+ {
+ 	git_pack_cache_entry *entry = NULL;
+@@ -114,7 +157,8 @@
+ 
+ 	if (git_pack_offsetmap_get(&entry, &cache->entries, offset) == 0) {
+ 		git_atomic32_inc(&entry->refcount);
+-		entry->last_usage = cache->use_ctr++;
++		cache_unlink(cache, entry);
++		cache_link(cache, entry);
+ 	}
+ 
+ 	git_mutex_unlock(&cache->lock);
+@@ -122,20 +166,50 @@
+ 	return entry;
+ }
+ 
+-/* Run with the cache lock held */
+-static void free_lowest_entry(git_pack_cache *cache)
++/* What a pack has beyond its own share is borrowed. False when there is not so much. */
++static bool cache_borrow(git_pack_cache *cache, size_t memory)
+ {
+-	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
+-	git_pack_cache_entry *entry;
+-	off64_t offset;
++	size_t each = (size_t)git_atomic_ssize_get(&cache_each);
++	size_t borrow = memory > each ? memory - each : 0;
++	ssize_t more = (ssize_t)borrow - (ssize_t)cache->memory_borrowed;
+ 
+-	while (git_pack_offsetmap_iterate(&iter, &offset, &entry, &cache->entries) == 0) {
+-		if (entry && git_atomic32_get(&entry->refcount) == 0) {
+-			cache->memory_used -= entry->raw.len;
+-			git_pack_offsetmap_remove(&cache->entries, offset);
+-			free_cache_object(entry);
+-		}
++	if (!more)
++		return true;
++
++	if (git_atomic_ssize_add(&cache_borrowed, more) > git_atomic_ssize_get(&cache_shared) && more > 0) {
++		git_atomic_ssize_add(&cache_borrowed, -more);
++		return false;
++	}
++
++	cache->memory_borrowed = borrow;
++	return true;
++}
++
++/*
++ * Room for `cost` more: when it can't be borrowed, the entries go that weren't
++ * used for the longest time, but none that is in use now. False when that is
++ * not enough.
++ */
++static bool cache_make_room(git_pack_cache *cache, size_t cost)
++{
++	git_pack_cache_entry *entry = cache->oldest, *newer;
++
++	while (!cache_borrow(cache, cache->memory_used + cost)) {
++		while (entry && git_atomic32_get(&entry->refcount) != 0)
++			entry = entry->newer;
++
++		if (!entry)
++			return false;
++
++		newer = entry->newer;
++		cache->memory_used -= cache_cost(&entry->raw);
++		git_pack_offsetmap_remove(&cache->entries, entry->offset);
++		cache_unlink(cache, entry);
++		free_cache_object(entry);
++		entry = newer;
+ 	}
++
++	return true;
+ }
+ 
+ static int cache_add(
+@@ -160,16 +234,19 @@
+ 		/* Add it to the cache if nobody else has */
+ 		exists = git_pack_offsetmap_contains(&cache->entries, offset);
+ 		if (!exists) {
+-			while (cache->memory_used + base->len > cache->memory_limit)
+-				free_lowest_entry(cache);
+-
+-			git_pack_offsetmap_put(&cache->entries, offset, entry);
+-			cache->memory_used += entry->raw.len;
+-
+-			*cached_out = entry;
++			if (!cache_make_room(cache, cache_cost(base))) {
++				exists = 1;
++			} else if (git_pack_offsetmap_put(&cache->entries, offset, entry) < 0) {
++				exists = 1;
++			} else {
++				cache->memory_used += cache_cost(base);
++				entry->offset = offset;
++				cache_link(cache, entry);
++				*cached_out = entry;
++			}
+ 		}
+ 		git_mutex_unlock(&cache->lock);
+-		/* Somebody beat us to adding it into the cache */
++		/* Somebody beat us to adding it into the cache, or there is no room */
+ 		if (exists) {
+ 			git__free(entry);
+ 			return -1;
+--- a/libgit2/src/libgit2/pack.h
++++ b/libgit2/src/libgit2/pack.h
+@@ -69,9 +69,11 @@
+ };
+ 
+ typedef struct git_pack_cache_entry {
+-	size_t last_usage; /* enough? */
+ 	git_atomic32 refcount;
+ 	git_rawobj raw;
++	/* Simple Git Desktop: in the order they were used */
++	off64_t offset;
++	struct git_pack_cache_entry *older, *newer;
+ } git_pack_cache_entry;
+ 
+ struct pack_chain_elem {
+@@ -83,7 +85,9 @@
+ 
+ typedef git_array_t(struct pack_chain_elem) git_dependency_chain;
+ 
+-#define GIT_PACK_CACHE_MEMORY_LIMIT 16 * 1024 * 1024
++/* Simple Git Desktop: what each pack may have, and what all together may borrow beyond (README.md, patch 65) */
++#define GIT_PACK_CACHE_MEMORY_LIMIT (16 * 1024 * 1024)
++#define GIT_PACK_CACHE_SHARED_LIMIT (80 * 1024 * 1024)
+ #define GIT_PACK_CACHE_SIZE_LIMIT 1024 * 1024 /* don't bother caching anything over 1MB */
+ 
+ struct git_pack_entry {
+@@ -100,12 +104,16 @@
+ 
+ typedef struct {
+ 	size_t memory_used;
+-	size_t memory_limit;
+-	size_t use_ctr;
++	size_t memory_borrowed;
+ 	git_mutex lock;
+ 	git_pack_offsetmap entries;
++	git_pack_cache_entry *oldest, *newest;
+ } git_pack_cache;
+ 
++/* Simple Git Desktop: what all packs have borrowed now; and other limits, for a test */
++size_t git_pack_cache__borrowed(void);
++void git_pack_cache__set_limits(size_t each, size_t shared);
++
+ struct git_pack_file {
+ 	git_mwindow_file mwf;
+ 	git_map index_map;
+```
+
+### 66. pack-objects.c, odb.c and odb.h (each tree is read once to list what goes into a pack)
+
+To list the objects for a push, or for a fetch or clone from a folder, libgit2 looked every folder of every commit up and parsed
+it, and only then saw that it had been there before. Most folders of a commit are those of its parent. It also kept every parsed
+tree in the cache of the repository's objects: 790 of 1,011 MB for a repository with 350,231 objects.
+
+- **Seen first.** `pack_objects_insert_tree` takes the name of a tree and reads it only when it has not been read as a tree in
+  this listing. A blob that is in the list already is not looked up in the second map any more.
+- **Read once.** `git_odb__read_once` is `git_odb_read` without the cache, with the same check of the content against the name.
+  The tree is parsed, gone through and dropped (`read_tree`, `release_tree`).
+- **What is refused stays refused,** with the same words: a tree that is missing, damaged or something else than a tree. An entry
+  can say "blob" of a tree. That one is put into the list as before, and when another entry names it as a tree, it is read. Only
+  what was read as a tree is passed over.
+
+Listing the objects, medians of 5 to 7 runs in turns, seconds and memory of the program after it:
+
+| repository | before | after |
+|---|---|---|
+| 350,231 objects in one pack | 10.97 s, 979 MB | 7.13 s, 206 MB |
+| the same history, packed anew | 11.01 s, 976 MB | 6.91 s, 203 MB |
+| the same in 50 packs | 14.96 s, 1,194 MB | 10.49 s, 424 MB |
+| 20,000 commits, long chains | 4.38 s, 394 MB | 3.57 s, 155 MB |
+| 20,000 commits, short chains | 2.89 s, 363 MB | 2.16 s, 124 MB |
+
+The pack is the same, byte for byte. That was compared for 142 cases with the program before this patch: SHA-1 and SHA-256; loose,
+packed and both; parts of a history; merges; shallow; replaced objects and grafts; one tree and one blob under two names;
+submodules; and objects that are missing, damaged or of another kind, where the errors were compared.
+
+The test keeps these cases: 71 of them, each with both kinds of ids. What goes is compared with the list that Git makes; where Git
+refuses such a tree, with what is known to be in it. An earlier version of this patch got eight wrong: with each kind of ids it
+refused a tree that is named as a file, and one that is named as a file and then as a tree, and gave another kind of error for a
+tree with two entries of one name, alone and when the rest is there.
+
+Test: `trees_that_come_again_hide_nothing` in `cargo test -p sgd_core --test native_pack_reuse`.
+
+```diff
+--- a/libgit2/src/libgit2/pack-objects.c
++++ b/libgit2/src/libgit2/pack-objects.c
+@@ -47,7 +47,9 @@
+ struct walk_object {
+ 	git_oid id;
+ 	unsigned int uninteresting:1,
+-		seen:1;
++		seen:1,
++		is_tree:1, /* it was read as one */
++		is_added:1; /* as a blob */
+ };
+ 
+ #ifdef GIT_THREADS
+@@ -2619,10 +2621,47 @@
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: each tree is read once and dropped after it, so nothing is
++ * kept in the caches (README.md, patch 66). `tree` is for release_tree only.
++ */
++static int read_tree(git_tree *tree, git_packbuilder *pb, const git_oid *id)
++{
++	git_odb_object *object;
++	int error;
++
++	memset(tree, 0, sizeof(*tree));
++
++	if ((error = git_odb__read_once(&object, pb->odb, id)) < 0)
++		return error;
++
++	if (git_odb_object_type(object) != GIT_OBJECT_TREE) {
++		git_error_set(GIT_ERROR_INVALID, "the requested type does not match the type in the ODB");
++		error = GIT_ENOTFOUND;
++	} else if (git_tree__parse_raw(tree, git_odb_object_data(object), git_odb_object_size(object), pb->oid_type) < 0) {
++		error = -1;
++	}
++
++	if (error < 0) {
++		git_array_clear(tree->entries);
++		git_odb_object_free(object);
++		return error;
++	}
++
++	tree->odb_obj = object;
++	return 0;
++}
++
++static void release_tree(git_tree *tree)
++{
++	git_array_clear(tree->entries);
++	git_odb_object_free(tree->odb_obj);
++}
++
+ static int mark_tree_uninteresting(git_packbuilder *pb, const git_oid *id)
+ {
+ 	struct walk_object *obj;
+-	git_tree *tree;
++	git_tree tree;
+ 	int error;
+ 	size_t i;
+ 
+@@ -2633,21 +2672,20 @@
+ 		return 0;
+ 
+ 	obj->uninteresting = 1;
++	obj->is_tree = 1;
+ 
+-	if ((error = git_tree_lookup(&tree, pb->repo, id)) < 0)
++	if ((error = read_tree(&tree, pb, id)) < 0)
+ 		return error;
+ 
+-	for (i = 0; i < git_tree_entrycount(tree); i++) {
+-		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
+-		const git_oid *entry_id = git_tree_entry_id(entry);
++	for (i = 0; !error && i < tree.entries.size; i++) {
++		const git_tree_entry *entry = git_array_get(tree.entries, i);
++
+ 		switch (git_tree_entry_type(entry)) {
+ 		case GIT_OBJECT_TREE:
+-			if ((error = mark_tree_uninteresting(pb, entry_id)) < 0)
+-				goto cleanup;
++			error = mark_tree_uninteresting(pb, &entry->oid);
+ 			break;
+ 		case GIT_OBJECT_BLOB:
+-			if ((error = mark_blob_uninteresting(pb, entry_id)) < 0)
+-				goto cleanup;
++			error = mark_blob_uninteresting(pb, &entry->oid);
+ 			break;
+ 		default:
+ 			/* it's a submodule or something unknown, we don't want it */
+@@ -2655,8 +2693,7 @@
+ 		}
+ 	}
+ 
+-cleanup:
+-	git_tree_free(tree);
++	release_tree(&tree);
+ 	return error;
+ }
+ 
+@@ -2688,48 +2725,46 @@
+ 	return 0;
+ }
+ 
+-static int pack_objects_insert_tree(git_packbuilder *pb, git_tree *tree)
++static int pack_objects_insert_tree(git_packbuilder *pb, const git_oid *id)
+ {
++	struct walk_object *obj;
++	git_tree tree;
+ 	size_t i;
+ 	int error;
+-	git_tree *subtree;
+-	struct walk_object *obj;
+-	const char *name;
+ 
+-	if ((error = retrieve_object(&obj, pb, git_tree_id(tree))) < 0)
++	if ((error = retrieve_object(&obj, pb, id)) < 0)
+ 		return error;
+ 
+-	if (obj->seen || obj->uninteresting)
++	/* (most trees of a commit are those of its parent: that is known before one is read) */
++	if (obj->is_tree && (obj->seen || obj->uninteresting))
+ 		return 0;
+ 
+-	obj->seen = 1;
+-
+-	if ((error = git_packbuilder_insert(pb, &obj->id, NULL)))
++	if ((error = read_tree(&tree, pb, id)) < 0)
+ 		return error;
+ 
+-	for (i = 0; i < git_tree_entrycount(tree); i++) {
+-		const git_tree_entry *entry = git_tree_entry_byindex(tree, i);
+-		const git_oid *entry_id = git_tree_entry_id(entry);
+-		switch (git_tree_entry_type(entry)) {
+-		case GIT_OBJECT_TREE:
+-			if ((error = git_tree_lookup(&subtree, pb->repo, entry_id)) < 0)
+-				return error;
++	/* (what was named as a blob that is there already) */
++	if (obj->uninteresting) {
++		release_tree(&tree);
++		return 0;
++	}
+ 
+-			error = pack_objects_insert_tree(pb, subtree);
+-			git_tree_free(subtree);
++	obj->seen = 1;
++	obj->is_tree = 1;
++	error = git_packbuilder_insert(pb, id, NULL);
+ 
+-			if (error < 0)
+-				return error;
++	for (i = 0; !error && i < tree.entries.size; i++) {
++		const git_tree_entry *entry = git_array_get(tree.entries, i);
+ 
++		switch (git_tree_entry_type(entry)) {
++		case GIT_OBJECT_TREE:
++			error = pack_objects_insert_tree(pb, &entry->oid);
+ 			break;
+ 		case GIT_OBJECT_BLOB:
+-			if ((error = retrieve_object(&obj, pb, entry_id)) < 0)
+-				return error;
+-			if (obj->uninteresting)
+-				continue;
+-			name = git_tree_entry_name(entry);
+-			if ((error = git_packbuilder_insert(pb, entry_id, name)) < 0)
+-				return error;
++			if ((error = retrieve_object(&obj, pb, &entry->oid)) < 0 || obj->is_added || obj->uninteresting)
++				break;
++
++			obj->is_added = 1;
++			error = git_packbuilder_insert(pb, &entry->oid, entry->filename);
+ 			break;
+ 		default:
+ 			/* it's a submodule or something unknown, we don't want it */
+@@ -2737,7 +2772,7 @@
+ 		}
+ 	}
+ 
+-
++	release_tree(&tree);
+ 	return error;
+ }
+ 
+@@ -2745,7 +2780,6 @@
+ {
+ 	int error;
+ 	git_commit *commit = NULL;
+-	git_tree *tree = NULL;
+ 
+ 	obj->seen = 1;
+ 
+@@ -2755,15 +2789,8 @@
+ 	if ((error = git_commit_lookup(&commit, pb->repo, &obj->id)) < 0)
+ 		return error;
+ 
+-	if ((error = git_tree_lookup(&tree, pb->repo, git_commit_tree_id(commit))) < 0)
+-		goto cleanup;
+-
+-	if ((error = pack_objects_insert_tree(pb, tree)) < 0)
+-		goto cleanup;
+-
+-cleanup:
++	error = pack_objects_insert_tree(pb, git_commit_tree_id(commit));
+ 	git_commit_free(commit);
+-	git_tree_free(tree);
+ 	return error;
+ }
+ 
+--- a/libgit2/src/libgit2/odb.c
++++ b/libgit2/src/libgit2/odb.c
+@@ -1191,7 +1191,8 @@
+ 	git_odb_object **out,
+ 	git_odb *db,
+ 	const git_oid *id,
+-	bool only_refreshed)
++	bool only_refreshed,
++	bool keep)
+ {
+ 	size_t i;
+ 	git_rawobj raw;
+@@ -1256,7 +1257,13 @@
+ 		goto out;
+ 	}
+ 
+-	*out = git_cache_store_raw(odb_cache(db), object);
++	if (keep) {
++		*out = git_cache_store_raw(odb_cache(db), object);
++	} else {
++		object->cached.flags = GIT_CACHE_STORE_RAW;
++		git_cached_obj_incref(object);
++		*out = object;
++	}
+ 
+ out:
+ 	if (error)
+@@ -1264,7 +1271,7 @@
+ 	return error;
+ }
+ 
+-int git_odb_read(git_odb_object **out, git_odb *db, const git_oid *id)
++static int odb_read(git_odb_object **out, git_odb *db, const git_oid *id, bool keep)
+ {
+ 	int error;
+ 
+@@ -1282,10 +1289,10 @@
+ 	if (*out != NULL)
+ 		return 0;
+ 
+-	error = odb_read_1(out, db, id, false);
++	error = odb_read_1(out, db, id, false, keep);
+ 
+ 	if (error == GIT_ENOTFOUND && !git_odb_refresh(db))
+-		error = odb_read_1(out, db, id, true);
++		error = odb_read_1(out, db, id, true, keep);
+ 
+ 	if (error == GIT_ENOTFOUND)
+ 		return git_odb__error_notfound("no match for id", id, git_oid_hexsize(git_oid_type(id)));
+@@ -1293,6 +1300,17 @@
+ 	return error;
+ }
+ 
++int git_odb_read(git_odb_object **out, git_odb *db, const git_oid *id)
++{
++	return odb_read(out, db, id, true);
++}
++
++/* Simple Git Desktop: for whoever reads an object once and never again: it isn't put into the cache */
++int git_odb__read_once(git_odb_object **out, git_odb *db, const git_oid *id)
++{
++	return odb_read(out, db, id, false);
++}
++
+ static int odb_otype_fast(git_object_t *type_p, git_odb *db, const git_oid *id)
+ {
+ 	git_odb_object *object;
+@@ -1311,7 +1329,7 @@
+ 	error = odb_read_header_1(&_unused, type_p, db, id, false);
+ 
+ 	if (error == GIT_PASSTHROUGH) {
+-		error = odb_read_1(&object, db, id, false);
++		error = odb_read_1(&object, db, id, false, true);
+ 		if (!error)
+ 			*type_p = object->cached.type;
+ 		git_odb_object_free(object);
+--- a/libgit2/src/libgit2/odb.h
++++ b/libgit2/src/libgit2/odb.h
+@@ -123,6 +123,9 @@
+ struct git_pack_entry;
+ int git_odb__find_packed(struct git_pack_entry *out, git_odb *db, const git_oid *id);
+ 
++/* Simple Git Desktop: as git_odb_read, but the object isn't put into the cache */
++int git_odb__read_once(git_odb_object **out, git_odb *db, const git_oid *id);
++
+ /*
+  * Simple Git Desktop: reads an object of which one copy is damaged: each copy
+  * there is, until one has the content of its name.
+```
+
 ### 67. pack-objects.c (a tag that leads nowhere does not stop a pack)
 
 Before a pack is written its objects are put in order, those a tag names first. Every tag was read for that with
@@ -14219,7 +14844,7 @@ Compiled, and not run on Windows yet. Tests there: `native_whole_history`
 ```diff
 --- a/libgit2/src/libgit2/indexer.c
 +++ b/libgit2/src/libgit2/indexer.c
-@@ -1574,6 +1574,65 @@ static int update_header_and_rehash(git_indexer *idx, git_indexer_progress *stat
+@@ -1574,6 +1574,67 @@ static int update_header_and_rehash(git_indexer *idx, git_indexer_progress *stat
  	return 0;
  }
  
@@ -14287,7 +14912,7 @@ Compiled, and not run on Windows yet. Tests there: `native_whole_history`
  int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
  {
  	git_mwindow *w = NULL;
-@@ -1738,8 +1797,12 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+@@ -1738,8 +1799,12 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
  		goto on_error;
  
  	/* Commit file */
@@ -14302,7 +14927,7 @@ Compiled, and not run on Windows yet. Tests there: `native_whole_history`
  
  	if (git_mwindow_free_all(&idx->pack->mwf) < 0)
  		goto on_error;
-@@ -1776,8 +1839,15 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
+@@ -1776,8 +1841,15 @@ int git_indexer_commit(git_indexer *idx, git_indexer_progress *stats)
  		goto on_error;
  
  	/* And don't forget to rename the packfile to its new place. */
@@ -14346,6 +14971,304 @@ Test: `cargo test -p sgd_core --test native_g2` with `SIMPLE_GIT_DESKTOP_TRANSPO
  		if ((error = generate_request(&url, &request, stream, stream->body.size)) < 0)
  			goto done;
  
+```
+
+### 72. transports/local.c, refs.h and refdb_fs.c (the references of a folder are read once)
+
+libgit2's transport for a folder listed the names of the other repository's references, which reads the store, and then looked
+each name up again. With files as the store that is three questions to the disk for a packed reference. Now the values are
+taken as the walk over the references gives them. The list and the errors are the same as before:
+
+- A symbolic reference and a name that is not valid are still looked up by name, for the answer or the error of that. So is
+  a name with an accent where libgit2 is built to change the spelling of accents (macOS).
+- The walk leaves out a loose file that can't be read and gives the packed value behind it, an older one. `refdb_fs.c` marks
+  such a reference (`by_name`, set by the walk alone), and `local.c` looks it up by name, which is an error. It also marks
+  every packed reference when the header of `packed-refs` says `sorted` and the lines are not, or end as on Windows: the
+  search by name misses some of them.
+- Every object is read as before: one that is missing is an error, and what an annotated tag leads to comes from the tag,
+  never from the lines of `packed-refs`.
+
+A reference that changes or goes between the two readings had its new value or stopped the fetch. There is no second reading
+now; a change during the walk gives the value it met. When the list ends with an error, its entries are freed, which they were not.
+
+Tests: `cargo test -p sgd_core --test native_folder_list`. `by_name` there is the older way, and both have to give the same.
+
+```diff
+diff --git a/libgit2/src/libgit2/refdb_fs.c b/libgit2/src/libgit2/refdb_fs.c
+index d5534402..0531f428 100644
+--- a/libgit2/src/libgit2/refdb_fs.c
++++ b/libgit2/src/libgit2/refdb_fs.c
+@@ -34,7 +34,8 @@ enum {
+ 	PACKREF_HAS_PEEL = 1,
+ 	PACKREF_WAS_LOOSE = 2,
+ 	PACKREF_CANNOT_PEEL = 4,
+-	PACKREF_SHADOWED = 8
++	PACKREF_SHADOWED = 8,
++	PACKREF_BY_NAME = 16 /* Simple Git Desktop: README.md, patch 72 */
+ };
+ 
+ enum {
+@@ -113,6 +114,9 @@ static int packed_reload(refdb_fs_backend *backend)
+ 	git_str packedrefs = GIT_STR_INIT;
+ 	size_t oid_hexsize = git_oid_hexsize(backend->oid_type);
+ 	char *scan, *eof, *eol;
++	const char *previous = NULL;
++	bool unsearchable = false;
++	size_t i;
+ 
+ 	if (!backend->gitpath)
+ 		return 0;
+@@ -166,8 +170,15 @@ static int packed_reload(refdb_fs_backend *backend)
+ 		if (!(eol = strchr(scan, '\n')))
+ 			goto parse_failed;
+ 		*eol = '\0';
+-		if (eol[-1] == '\r')
++		if (eol[-1] == '\r') {
+ 			eol[-1] = '\0';
++			unsearchable = true;
++		}
++
++		/* Simple Git Desktop: README.md, patch 72 */
++		if (previous && strcmp(previous, scan) >= 0)
++			unsearchable = true;
++		previous = scan;
+ 
+ 		if (git_sortedcache_upsert((void **)&ref, backend->refcache, scan) < 0)
+ 			goto parse_failed;
+@@ -197,6 +208,18 @@ static int packed_reload(refdb_fs_backend *backend)
+ 			ref->flags |= PACKREF_CANNOT_PEEL;
+ 	}
+ 
++	/*
++	 * Simple Git Desktop: README.md, patch 72. The header promises an order
++	 * that the lines don't have: packed_lookup may not find them.
++	 */
++	if (backend->sorted && unsearchable) {
++		for (i = 0; i < git_sortedcache_entrycount(backend->refcache); i++) {
++			struct packref *ref = git_sortedcache_entry(backend->refcache, i);
++			if (ref)
++				ref->flags |= PACKREF_BY_NAME;
++		}
++	}
++
+ 	git_sortedcache_wunlock(backend->refcache);
+ 	git_str_dispose(&packedrefs);
+ 
+@@ -1060,6 +1083,9 @@ static int refdb_fs_backend__iterator_next(
+ 			return 0;
+ 		}
+ 
++		if ((ref = git_sortedcache_lookup(iter->cache, path)) != NULL)
++			ref->flags |= PACKREF_BY_NAME;
++
+ 		git_error_clear();
+ 	}
+ 
+@@ -1076,6 +1102,8 @@ static int refdb_fs_backend__iterator_next(
+ 
+ 		*out = git_reference__alloc(ref->name, &ref->oid, &ref->peel);
+ 		error = (*out != NULL) ? 0 : -1;
++		if (*out)
++			(*out)->by_name = (ref->flags & PACKREF_BY_NAME) != 0;
+ 		break;
+ 	}
+ 
+diff --git a/libgit2/src/libgit2/refs.h b/libgit2/src/libgit2/refs.h
+index 9354f2f2..1017db87 100644
+--- a/libgit2/src/libgit2/refs.h
++++ b/libgit2/src/libgit2/refs.h
+@@ -76,6 +76,15 @@ struct git_reference {
+ 	} target;
+ 
+ 	git_oid peel;
++
++	/*
++	 * Simple Git Desktop: README.md, patch 72. From an iterator only: a
++	 * look-up by name can have another answer. The value is a packed one,
++	 * and there is a loose file of that name that can't be read, or
++	 * `packed-refs` isn't in the order it promises.
++	 */
++	bool by_name;
++
+ 	char name[GIT_FLEX_ARRAY];
+ };
+ 
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index 381e21a6..0bb433ad 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -67,14 +67,12 @@ static void free_heads(git_vector *heads)
+ 	git_vector_dispose(heads);
+ }
+ 
++/* Simple Git Desktop: README.md, patch 72 */
++static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target);
++
+ static int add_ref(transport_local *t, const char *name)
+ {
+-	const char peeled[] = "^{}";
+ 	git_reference *ref, *resolved;
+-	git_remote_head *head;
+-	git_oid obj_id;
+-	git_object *obj = NULL, *target = NULL;
+-	git_str buf = GIT_STR_INIT;
+ 	int error;
+ 
+ 	if ((error = git_reference_lookup(&ref, t->repo, name)) < 0)
+@@ -92,8 +90,21 @@ static int add_ref(transport_local *t, const char *name)
+ 		return error;
+ 	}
+ 
+-	git_oid_cpy(&obj_id, git_reference_target(resolved));
++	error = add_head(t, name, git_reference_target(resolved),
++		git_reference_symbolic_target(ref));
++
+ 	git_reference_free(resolved);
++	git_reference_free(ref);
++	return error;
++}
++
++static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target)
++{
++	const char peeled[] = "^{}";
++	git_remote_head *head;
++	git_object *obj = NULL, *target = NULL;
++	git_str buf = GIT_STR_INIT;
++	int error;
+ 
+ 	head = git__calloc(1, sizeof(git_remote_head));
+ 	GIT_ERROR_CHECK_ALLOC(head);
+@@ -101,13 +112,12 @@ static int add_ref(transport_local *t, const char *name)
+ 	head->name = git__strdup(name);
+ 	GIT_ERROR_CHECK_ALLOC(head->name);
+ 
+-	git_oid_cpy(&head->oid, &obj_id);
++	git_oid_cpy(&head->oid, id);
+ 
+-	if (git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC) {
+-		head->symref_target = git__strdup(git_reference_symbolic_target(ref));
++	if (symref_target) {
++		head->symref_target = git__strdup(symref_target);
+ 		GIT_ERROR_CHECK_ALLOC(head->symref_target);
+ 	}
+-	git_reference_free(ref);
+ 
+ 	if ((error = git_vector_insert(&t->refs, head)) < 0) {
+ 		free_head(head);
+@@ -151,46 +161,90 @@ static int add_ref(transport_local *t, const char *name)
+ 	return error;
+ }
+ 
++static int reference_name_cmp(const void *a, const void *b)
++{
++	return strcmp(git_reference_name(a), git_reference_name(b));
++}
++
++/*
++ * The value is the iterator's where a look-up by name would give the same.
++ * All else is looked up, for its answer or its error: what leads to another
++ * name, a name that is not valid, and what the iterator marks.
++ */
++static int add_listed(transport_local *t, const git_reference *ref)
++{
++	const char *name = git_reference_name(ref);
++	int valid = 0;
++
++#ifdef GIT_I18N_ICONV
++	/* (a look-up by name can take the other spelling of an accent) */
++	if (git_fs_path_has_non_ascii(name, strlen(name)))
++		return add_ref(t, name);
++#endif
++
++	if (git_reference_type(ref) == GIT_REFERENCE_DIRECT &&
++	    !ref->by_name) {
++		if (git_reference_name_is_valid(&valid, name) < 0)
++			return -1;
++		if (valid)
++			return add_head(t, name, git_reference_target(ref), NULL);
++	}
++
++	return add_ref(t, name);
++}
++
+ static int store_refs(transport_local *t)
+ {
++	git_vector listed = GIT_VECTOR_INIT;
++	git_reference_iterator *iter = NULL;
++	git_reference *ref;
+ 	size_t i;
+-	git_remote_head *head;
+-	git_strarray ref_names = {0};
++	int error;
+ 
+ 	GIT_ASSERT_ARG(t);
+ 
+-	if (git_reference_list(&ref_names, t->repo) < 0)
+-		goto on_error;
++	if ((error = git_vector_init(&listed, 8, reference_name_cmp)) < 0 ||
++	    (error = git_reference_iterator_new(&iter, t->repo)) < 0)
++		goto done;
+ 
+-	/* Clear all heads we might have fetched in a previous connect */
+-	git_vector_foreach(&t->refs, i, head) {
+-		git__free(head->name);
+-		git__free(head);
++	while ((error = git_reference_next(&ref, iter)) == 0) {
++		if ((error = git_vector_insert(&listed, ref)) < 0) {
++			git_reference_free(ref);
++			goto done;
++		}
+ 	}
++	if (error != GIT_ITEROVER)
++		goto done;
+ 
+-	/* Clear the vector so we can reuse it */
+-	git_vector_clear(&t->refs);
++	/* Clear all heads we might have fetched in a previous connect */
++	free_heads(&t->refs);
+ 
+-	/* Sort the references first */
+-	git__tsort((void **)ref_names.strings, ref_names.count, &git__strcmp_cb);
++	git_vector_sort(&listed);
+ 
+ 	/* Add HEAD iff direction is fetch */
+-	if (t->direction == GIT_DIRECTION_FETCH && add_ref(t, GIT_HEAD_REF) < 0)
+-		goto on_error;
++	if (t->direction == GIT_DIRECTION_FETCH &&
++	    (error = add_ref(t, GIT_HEAD_REF)) < 0)
++		goto done;
+ 
+-	for (i = 0; i < ref_names.count; ++i) {
+-		if (add_ref(t, ref_names.strings[i]) < 0)
+-			goto on_error;
++	git_vector_foreach(&listed, i, ref) {
++		if ((error = add_listed(t, ref)) < 0)
++			goto done;
+ 	}
+ 
+ 	t->have_refs = 1;
+-	git_strarray_dispose(&ref_names);
+-	return 0;
++	error = 0;
+ 
+-on_error:
+-	git_vector_dispose(&t->refs);
+-	git_strarray_dispose(&ref_names);
+-	return -1;
++done:
++	git_reference_iterator_free(iter);
++	git_vector_foreach(&listed, i, ref)
++		git_reference_free(ref);
++	git_vector_dispose(&listed);
++
++	if (error < 0) {
++		free_heads(&t->refs);
++		return -1;
++	}
++	return 0;
+ }
+ 
+ /*
 ```
 
 ## Licence
@@ -16535,6 +17458,8 @@ index 2b3b37ec..cf96ad7b 100644
  static int entry_sort_cmp(const void *a, const void *b)
  {
  	const git_tree_entry *e1 = (const git_tree_entry *)a;
+```
+
 ### 61. transports/local.c (a fetch from a folder sends what is wanted)
 
 libgit2's transport for a folder did not look at what the fetch asked for: it packed everything that any branch or tag of the
@@ -18501,6 +19426,9 @@ index 00000000..67d3343a
 +	off64_t end);
 +
 +void git_pack_resolve_free(git_pack_resolve *resolve);
++
++#endif
+```
 
 ### 63. index.c, util/hash.c, util/hash/checksum.c and win32.c, build.rs (the checksum of an index without the search for a collision)
 

@@ -2037,3 +2037,147 @@ fn the_built_in_engine_refuses_an_overwrite_like_git_and_offers_to_stash(cx: &mu
     assert_eq!(std::fs::read_to_string(main.join("README.md")).unwrap(), "# local edit\n");
     assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }
+
+// ---- A switch with changes: what a person is told, and what "Stash and switch" stashes. The cases marked "waits for"
+// show behaviour that is still to be changed.
+
+/// `main` with a change of the person's own in README.md, and `side` with another `kept/file.txt`, whose folder is
+/// read-only, so that the switch leaves that file as it was.
+#[cfg(unix)]
+fn a_file_that_cannot_be_written(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let main = init(sandbox, "unwritable");
+    commit(sandbox, &main, "kept/file.txt", "main\n", "Main's file");
+    cli(&main, &["switch", "--quiet", "-c", "side"]);
+    commit(sandbox, &main, "kept/file.txt", "side\n", "Side's file");
+    cli(&main, &["switch", "--quiet", "main"]);
+    sandbox.write(&main, "README.md", "# mine\n");
+    let folder = main.join("kept");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    (main, folder)
+}
+
+#[cfg(unix)]
+fn a_file_the_switch_left_is_named(cx: &mut TestAppContext, bring: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new(if bring { "unwritable_bring" } else { "unwritable_stash" });
+    let (main, folder) = a_file_that_cannot_be_written(&sandbox);
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    switch_to(&header, cx, "side");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    if bring {
+        accept_secondary(&header, cx, &dialog);
+    } else {
+        header.accept(cx, &dialog);
+    }
+    header.settle(cx);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "side");
+    assert_eq!(cli(&main, &["diff", "--name-only", "--", "kept"]), "kept/file.txt", "the switch wrote the file");
+    let notice = header.notice(cx).unwrap_or_default();
+    assert!(notice.contains("kept/file.txt was not written"), "the person is only told: {notice}");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn stash_and_switch_names_a_file_it_could_not_write(cx: &mut TestAppContext) {
+    a_file_the_switch_left_is_named(cx, false);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn bring_changes_names_a_file_it_could_not_write(cx: &mut TestAppContext) {
+    a_file_the_switch_left_is_named(cx, true);
+}
+
+/// A switch that can never go: the ignored file is refused by the engine whatever is stashed.
+#[gpui::test]
+#[ignore = "waits for the check of the switch before the stash"]
+fn stash_and_switch_stashes_nothing_when_the_switch_cannot_go(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("refused_switch");
+    let main = init(&sandbox, "refused_switch");
+    commit(&sandbox, &main, ".gitignore", "*.local\n", "Ignore");
+    cli(&main, &["switch", "--quiet", "-c", "side"]);
+    sandbox.write(&main, "my.local", "side\n");
+    cli(&main, &["add", "--force", "my.local"]);
+    cli(&main, &["commit", "--quiet", "-m", "Side"]);
+    cli(&main, &["switch", "--quiet", "main"]);
+    sandbox.write(&main, "my.local", "mine\n");
+    sandbox.write(&main, "README.md", "# mine\n");
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    switch_to(&header, cx, "side");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert!(header.has_error(cx));
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert_eq!(std::fs::read_to_string(main.join("my.local")).unwrap(), "mine\n");
+    assert_eq!(
+        (cli(&main, &["status", "--porcelain"]), cli(&main, &["stash", "list"])),
+        ("M README.md".to_string(), String::new()),
+        "the changes were taken out of the folder for a switch that could not go"
+    );
+}
+
+/// The switch stops after it wrote a file of `side`; the person takes the dialog's default the second time.
+#[gpui::test]
+#[ignore = "waits for a second switch after one that stopped halfway"]
+fn a_second_stash_and_switch_does_not_stash_the_files_of_the_branch(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("halfway");
+    let main = init(&sandbox, "halfway");
+    commit(&sandbox, &main, "file.txt", "main\n", "Main's file");
+    cli(&main, &["switch", "--quiet", "-c", "side"]);
+    commit(&sandbox, &main, "file.txt", "side\n", "Side's file");
+    cli(&main, &["switch", "--quiet", "main"]);
+    sandbox.write(&main, "README.md", "# mine\n");
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    switch_to(&header, cx, "side");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|name: &str| (name == "index:install").then_some(false))));
+    accept_secondary(&header, cx, &dialog);
+    header.settle(cx);
+    sgd_core::native_write::set_failpoint(None);
+    assert!(header.error_details(cx).contains("stopped halfway"), "{}", header.error_details(cx));
+    assert_eq!(cli(&main, &["diff", "--name-only"]), "README.md\nfile.txt");
+
+    header.refresh(cx);
+    switch_to(&header, cx, "side");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "side");
+    assert_eq!(cli(&main, &["stash", "show", "--name-only", "stash@{0}"]), "README.md", "the branch's file is in it");
+}
+
+/// The stash is made and stops while it takes the changes out of the folder; its message says to stash again.
+#[gpui::test]
+#[ignore = "waits for a stash that is finished instead of made twice"]
+fn stashing_again_after_a_stop_keeps_all_changes_in_one_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("half_stash");
+    let main = init(&sandbox, "half_stash");
+    cli(&main, &["branch", "side"]);
+    sandbox.write(&main, "README.md", "# mine\n");
+    sandbox.write(&main, "new.txt", "mine\n");
+    let (header, _git) = Header::opened_on(cx, &main, true);
+    for stopped in [true, false] {
+        switch_to(&header, cx, "side");
+        let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+        if stopped {
+            sgd_core::native_write::set_failpoint(Some(Box::new(|name: &str| {
+                (name == "worktree:writes").then_some(false)
+            })));
+        }
+        header.accept(cx, &dialog);
+        header.settle(cx);
+        sgd_core::native_write::set_failpoint(None);
+        assert_eq!(header.has_error(cx), stopped, "{}", header.error_details(cx));
+        header.refresh(cx);
+    }
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "side");
+    assert_eq!(
+        cli(&main, &["stash", "show", "--include-untracked", "--name-only", "stash@{0}"]),
+        "README.md\nnew.txt",
+        "the newest stash holds a part:\n{}",
+        cli(&main, &["stash", "list"])
+    );
+}

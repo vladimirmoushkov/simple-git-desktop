@@ -69,9 +69,11 @@ struct git_pack_idx_header {
 };
 
 typedef struct git_pack_cache_entry {
-	size_t last_usage; /* enough? */
 	git_atomic32 refcount;
 	git_rawobj raw;
+	/* Simple Git Desktop: in the order they were used */
+	off64_t offset;
+	struct git_pack_cache_entry *older, *newer;
 } git_pack_cache_entry;
 
 struct pack_chain_elem {
@@ -83,7 +85,9 @@ struct pack_chain_elem {
 
 typedef git_array_t(struct pack_chain_elem) git_dependency_chain;
 
-#define GIT_PACK_CACHE_MEMORY_LIMIT 16 * 1024 * 1024
+/* Simple Git Desktop: what each pack may have, and what all together may borrow beyond (README.md, patch 65) */
+#define GIT_PACK_CACHE_MEMORY_LIMIT (16 * 1024 * 1024)
+#define GIT_PACK_CACHE_SHARED_LIMIT (80 * 1024 * 1024)
 #define GIT_PACK_CACHE_SIZE_LIMIT 1024 * 1024 /* don't bother caching anything over 1MB */
 
 struct git_pack_entry {
@@ -100,11 +104,15 @@ GIT_HASHMAP_OID_PROTOTYPES(git_pack_oidmap, struct git_pack_entry *);
 
 typedef struct {
 	size_t memory_used;
-	size_t memory_limit;
-	size_t use_ctr;
+	size_t memory_borrowed;
 	git_mutex lock;
 	git_pack_offsetmap entries;
+	git_pack_cache_entry *oldest, *newest;
 } git_pack_cache;
+
+/* Simple Git Desktop: what all packs have borrowed now; and other limits, for a test */
+size_t git_pack_cache__borrowed(void);
+void git_pack_cache__set_limits(size_t each, size_t shared);
 
 struct git_pack_file {
 	git_mwindow_file mwf;

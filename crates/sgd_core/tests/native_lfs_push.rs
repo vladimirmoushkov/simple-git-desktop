@@ -153,8 +153,8 @@ fn install(path: &Path, text: &str) {
     common::write_hook(path, text).unwrap();
 }
 
-/// A `pre-push` hook that finds the stand-ins first. On Windows the sh of Git for Windows puts its own folders, with a real
-/// git-lfs in them, before those of PATH (`a_hook_finds_the_git_lfs_that_it_finds_under_git`): the hook names the folder.
+/// A `pre-push` hook that finds the stand-ins first. Git for Windows puts its own folders, with a real git-lfs in them,
+/// before those of PATH (`a_hook_finds_the_git_lfs_that_it_finds_under_git`): the hook names the folder.
 fn install_hook(case: &Case, path: &Path, text: &str) {
     let programs = case.sandbox.path(&["programs"]).to_string_lossy().replace('\\', "/");
     let first = format!("#!/bin/sh\nPATH=\"$(cygpath -u '{programs}'):$PATH\"\nexport PATH\n");
@@ -162,7 +162,77 @@ fn install_hook(case: &Case, path: &Path, text: &str) {
     install(path, &text);
 }
 
-/// The same hook under Git and here, with the same PATH: which `git-lfs` it finds is the same one.
+/// The programs of Git for Windows that start Git, the usual one first: `cmd\git.exe`, which a person's PATH has. It puts
+/// Git's own folders before PATH (gitforwindows.org/git-wrapper.html). The one in `ucrt64\bin`, which these tests find when
+/// they are started from its bash, leaves PATH as it is. Elsewhere: the test's Git.
+fn gits() -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    for root in sgd_core::git_for_windows_roots() {
+        for folder in ["cmd", "bin", "ucrt64/bin", "mingw64/bin", "clangarm64/bin"] {
+            all.push(root.join(folder).join("git.exe"));
+        }
+    }
+    all.retain(|git| git.is_file());
+    if !cfg!(windows) {
+        all.push(common::git_executable());
+    }
+    all
+}
+
+/// Only on Windows, and only to be read in the log: what a hook file and a hook of the configuration see under each of
+/// Git's programs and here (which programs they find, `$0`, and the variables that differ).
+#[cfg(windows)]
+#[test]
+fn what_a_hook_sees_under_each_git_for_windows() {
+    // (straight to the error stream: the log of a test that goes well shows nothing else)
+    let show = |text: &str| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "EVIDENCE|hook seen|{text}");
+    };
+    let case = case("lfs_push_seen");
+    let (engine, _) = with_stand_ins_before(&case, &["git-lfs", "openssl"], std::env::var_os("PATH"));
+    let folders = std::iter::once(case.sandbox.path(&["programs"]));
+    let path = std::env::join_paths(folders.chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let seen = case.sandbox.path(&["seen"]).to_string_lossy().replace('\\', "/");
+    let look = format!(
+        "#!/bin/sh\n{{ echo \"zero $0\"; for one in sh git git-lfs openssl; do echo \"$one $(command -v $one)\"; done\n\
+         env | sort; }} > '{seen}'-$SEEN_BY\n"
+    );
+    install(&case.seed.join(".git/hooks/pre-push"), &look.replace("$SEEN_BY", "file"));
+    install(&case.seed.join("tool"), &look.replace("$SEEN_BY", "tool"));
+    for (key, value) in [("hook.t.event", "pre-push"), ("hook.t.command", "./tool")] {
+        run(&case.seed, &["config", key, value]);
+    }
+    let of = |by: &str| {
+        ["file", "tool"].map(|kind| {
+            let file = format!("{seen}-{kind}");
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|error| format!("nothing: {error}"));
+            let _ = std::fs::remove_file(&file);
+            for line in text.lines().filter(|line| {
+                !line.contains('=')
+                    || ["PATH=", "MSYS", "HOME=", "GIT_", "SHELL=", "PWD="].iter().any(|key| line.starts_with(key))
+            }) {
+                show(&format!("{by}|{kind}|{}", line.chars().take(400).collect::<String>()));
+            }
+            text
+        })
+    };
+    case.commit("b.txt", "b\n");
+    case.push(&engine).unwrap();
+    of("engine");
+    for (number, git) in gits().iter().enumerate() {
+        case.commit("b.txt", &format!("{number}\n"));
+        let mut command = std::process::Command::new(git);
+        command.current_dir(&case.seed).env("LC_ALL", "C").env("GIT_CONFIG_NOSYSTEM", "1");
+        command.env_remove("GIT_CONFIG_GLOBAL");
+        let pushed = command.env("PATH", &path).args(["push", "-q", "origin", "main"]).output().unwrap();
+        show(&format!("{}|push|{:?}", git.display(), pushed.status));
+        of(&git.display().to_string());
+    }
+}
+
+/// The same hook under Git and here, with the same PATH: which `git-lfs` it finds is the same one. Under the Git that a
+/// person starts: on Windows both find the one of Git for Windows, not the one that is first in PATH.
 #[test]
 fn a_hook_finds_the_git_lfs_that_it_finds_under_git() {
     let case = case("lfs_push_which");
@@ -178,8 +248,9 @@ fn a_hook_finds_the_git_lfs_that_it_finds_under_git() {
     let folders = std::iter::once(case.sandbox.path(&["programs"]));
     let path = std::env::join_paths(folders.chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
     case.commit("b.txt", "b\n");
-    let pushed =
-        common::command().current_dir(&case.seed).env("PATH", path).args(["push", "-q", "origin", "main"]).status();
+    let mut command = std::process::Command::new(gits().first().expect("Git"));
+    command.current_dir(&case.seed).env("LC_ALL", "C").env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_CONFIG_GLOBAL");
+    let pushed = command.env("PATH", path).args(["push", "-q", "origin", "main"]).status();
     assert!(pushed.unwrap().success());
     let under_git = std::fs::read_to_string(&found).unwrap();
     std::fs::remove_file(&found).unwrap();
@@ -189,6 +260,33 @@ fn a_hook_finds_the_git_lfs_that_it_finds_under_git() {
     println!("the hook finds {here}");
     assert!(!here.trim().is_empty());
     assert_eq!(here, under_git);
+}
+
+/// The same for a hook of the configuration that names only a program.
+#[test]
+fn a_program_that_is_a_hook_is_the_one_that_git_starts() {
+    let case = case("lfs_push_word");
+    let (git, record) = with_stand_ins_before(&case, &["git-lfs"], std::env::var_os("PATH"));
+    if common::git_version() < (2, 56) || !sgd_core::native_write::hooks::shell_available(&git) {
+        println!("SKIPPED: hooks of the configuration need Git 2.56 and sh");
+        return;
+    }
+    for (key, value) in [("hook.t.event", "pre-push"), ("hook.t.command", "git-lfs")] {
+        run(&case.seed, &["config", key, value]);
+    }
+    let folders = std::iter::once(case.sandbox.path(&["programs"]));
+    let path = std::env::join_paths(folders.chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    // (git-lfs itself knows no such command, and refuses the push)
+    let stand_in_ran = |pushed: bool| (pushed, std::fs::remove_file(&record).is_ok());
+    case.commit("b.txt", "b\n");
+    let mut command = std::process::Command::new(gits().first().expect("Git"));
+    command.current_dir(&case.seed).env("LC_ALL", "C").env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_CONFIG_GLOBAL");
+    let pushed = command.env("PATH", path).args(["push", "-q", "origin", "main"]).status().unwrap();
+    let under_git = stand_in_ran(pushed.success());
+    case.commit("c.txt", "c\n");
+    let here = stand_in_ran(case.push(&git).is_ok());
+    assert_eq!(here, under_git);
+    assert_eq!(here.0, here.1, "{here:?}");
 }
 
 #[test]
@@ -297,7 +395,7 @@ fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
     }
     // husky: `core.hooksPath` names the folder of its own files, which start the one above
     run(&case.seed, &["config", "core.hooksPath", ".husky/_"]);
-    install(&checkout(".husky/_/pre-push"), "#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n");
+    install_hook(&case, &checkout(".husky/_/pre-push"), "#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n");
     install(&checkout(".husky/_/h"), "sh -e \"$(dirname \"$(dirname \"$0\")\")/$(basename \"$0\")\" \"$@\"\n");
     install(&checkout(".husky/pre-push"), "npm test\n");
     case.commit("husky.bin", &pointer("8"));

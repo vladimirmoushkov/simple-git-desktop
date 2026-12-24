@@ -502,7 +502,7 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
     // (Git lets them go: they are unchanged)
     let told = |why: String| unsupported_error(REMOVE.to_string(), format!("{why}; nothing was changed"));
     let only = pointers
-        .and_then(|pointers| only_here::only_here(&opened, &resolved, &resolved, pointers, &HashSet::new()))
+        .and_then(|pointers| only_here::only_here(&opened, &resolved, &resolved, pointers, &HashSet::new(), false))
         .map_err(told)?;
     if let Some(first) = only.first() {
         return Err(told(format!(

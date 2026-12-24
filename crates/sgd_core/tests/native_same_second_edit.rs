@@ -272,6 +272,7 @@ fn edited_when(
 /// index, HEAD, the references and logs, and what a merge or cherry-pick in progress keeps. Left out is what a pull fetched
 /// before it came to the files, and the objects (one that nothing names changes nothing).
 fn everything(d: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    common::cache_tree::assert_right(d);
     fn add(folder: &Path, top: &Path, found: &mut std::collections::BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()) {
             let name = entry.strip_prefix(top).unwrap().to_str().unwrap().to_string();

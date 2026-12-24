@@ -9,13 +9,37 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
 use gpui::{AppContext as _, Context};
+use sgd_core::{Cancel, Git, Progress, RepositoryLocation};
 
 use super::header_actions::{HeaderActions, parts};
+use super::header_actions_branches::noted;
 use super::header_dialogs::SwitchWithChangesDialog;
 use crate::operations::OperationOptions;
 use crate::workflow::WorkspaceSession;
 
+/// The files a switch left as they were, each with its reason. They show as changed, and a commit of them would undo what
+/// the branch says.
+type Notes = Arc<Mutex<Vec<String>>>;
+
+fn with_notes(done: String, left: &Notes) -> String {
+    let notes = std::mem::take(&mut *left.lock().expect("the notes are not poisoned"));
+    if notes.is_empty() { done } else { noted(&done, &notes) }
+}
+
 impl HeaderActions {
+    fn switch_noting(
+        git: &Git,
+        location: &RepositoryLocation,
+        target: &str,
+        left: &Notes,
+        progress: &dyn Fn(Progress),
+        cancel: &Cancel,
+    ) -> anyhow::Result<()> {
+        *left.lock().expect("the notes are not poisoned") =
+            git.switch_noticing(location, target, Some(progress), cancel)?;
+        Ok(())
+    }
+
     /// The message of the stash "Stash and switch" makes.
     pub fn stash_message_before_switch(target: &str) -> String {
         format!("Before switching to {target}")
@@ -76,10 +100,11 @@ impl HeaderActions {
     fn stash_and_switch(&mut self, session: Rc<WorkspaceSession>, target: String, cx: &mut Context<Self>) {
         let message = Self::stash_message_before_switch(&target);
         let stashed = Arc::new(AtomicBool::new(false));
+        let left: Notes = Arc::default();
         let (git, location) = parts(&session);
         let clock = self.clock(cx);
         let work = {
-            let (stashed, target, message) = (stashed.clone(), target.clone(), message.clone());
+            let (stashed, left, target, message) = (stashed.clone(), left.clone(), target.clone(), message.clone());
             move |handle: crate::operations::OperationHandle| {
                 let reporter = handle.clone();
                 let pushed = git.stash(&location, Some(&message), true, handle.cancel())?;
@@ -91,7 +116,7 @@ impl HeaderActions {
                     &format!("Switching to {target}"),
                     false,
                     false,
-                    |progress, cancel| git.switch(&location, &target, Some(progress), cancel),
+                    |progress, cancel| Self::switch_noting(&git, &location, &target, &left, progress, cancel),
                 );
                 match switched {
                     // The explanation first, Git's output after a blank line: the status row shows the first paragraph.
@@ -114,11 +139,12 @@ impl HeaderActions {
             if !task.await {
                 return;
             }
-            let notice = if stashed.load(Ordering::SeqCst) {
+            let done = if stashed.load(Ordering::SeqCst) {
                 format!("Switched to {target} · changes stashed")
             } else {
                 format!("Switched to {target}")
             };
+            let notice = with_notes(done, &left);
             this.update(cx, |this, cx| this.show_notice(&notice, cx)).ok();
         })
         .detach();
@@ -134,10 +160,11 @@ impl HeaderActions {
         cx: &mut Context<Self>,
     ) {
         let refused: Arc<Mutex<Option<String>>> = Arc::default();
+        let left: Notes = Arc::default();
         let (git, location) = parts(&session);
         let clock = self.clock(cx);
         let work = {
-            let (refused, target) = (refused.clone(), target.clone());
+            let (refused, left, target) = (refused.clone(), left.clone(), target.clone());
             move |handle: crate::operations::OperationHandle| {
                 let result = Self::with_progress(
                     &*clock,
@@ -145,7 +172,7 @@ impl HeaderActions {
                     &format!("Switching to {target}"),
                     false,
                     false,
-                    |progress, cancel| git.switch(&location, &target, Some(progress), cancel),
+                    |progress, cancel| Self::switch_noting(&git, &location, &target, &left, progress, cancel),
                 );
                 match result {
                     Err(error) if Self::would_be_overwritten(&error.to_string()) => {
@@ -170,7 +197,8 @@ impl HeaderActions {
             }
             let refusal = refused.lock().expect("the refusal is not poisoned").take();
             let Some(refusal) = refusal else {
-                this.update(cx, |this, cx| this.show_notice(&format!("Switched to {target}"), cx)).ok();
+                let notice = with_notes(format!("Switched to {target}"), &left);
+                this.update(cx, |this, cx| this.show_notice(&notice, cx)).ok();
                 return;
             };
             let files = Self::overwritten_files(&refusal);

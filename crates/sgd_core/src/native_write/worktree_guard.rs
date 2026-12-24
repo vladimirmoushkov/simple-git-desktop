@@ -40,6 +40,7 @@ use super::checkout_guards::{self, Change};
 use super::guards::{self, FilterCheck, IndexView};
 use super::index_txn::{PushedOut, Settings};
 use super::path_rules::{self, System};
+use super::sparse_move::Border;
 use super::worktree_lfs;
 use super::worktree_writer::{
     self as writer, GITLINK, Job, Kind, Looked, Prepared, Replace, SYMLINK, Seen, Token, can_replace, look_once,
@@ -56,10 +57,10 @@ use crate::object_id::Format;
 use crate::process::{Decline, git_error, unsupported_error};
 use anyhow::Result;
 use git2::{Index, IndexEntry, Oid, Repository};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SPELLING: &str = "a name on the disk is spelled differently from the name in the repository";
 const CASE_RENAME: &str = "the branch renames a file in capitals only, and the disk already has it spelled the new way, which this engine does not do yet (Git does)";
@@ -78,6 +79,17 @@ const HELD: &str = "a file that will be replaced or removed is held open by anot
 const UNDECIDED: &str = "it cannot be told whether an ignore rule matches these, and this engine does not guess";
 const BLOCKED: &str = "a file that will be replaced or removed cannot be replaced by this engine";
 const TOO_LONG: &str = "Filename too long: a path is longer than Windows allows (core.longpaths is not on)";
+/// One thread looks at so many objects before it asks whether others should help.
+const OBJECTS_AT_ONCE: usize = 256;
+/// So long a block of them takes when each is a file (about 3 ms); from a pack it takes 0.2 ms.
+const SLOW_OBJECTS: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// The size of an object. Ok(None): it is not in the repository.
+type Header = std::result::Result<Option<u64>, NotLooked>;
+
+/// It is not known whether the object is there.
+struct NotLooked;
+
 const MISSING: &str = "an object the move needs is not in the repository";
 
 /// The words of Git's refusals, which differ by operation.
@@ -936,7 +948,17 @@ fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode:
 /// Proves the move of `request.changes` safe under `index` (the caller's locked copy) of `repo`, or refuses, and
 /// returns the token the writer needs.
 pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -> Result<Token> {
-    prove_move_with(request, repo, index, None)
+    prove_move_with(request, repo, index, None, None)
+}
+
+/// [`prove_move`] in a sparse checkout, where files also go and come because of the patterns.
+pub(crate) fn prove_move_across(
+    request: &MoveRequest<'_>,
+    repo: &Repository,
+    index: &Index,
+    border: Option<&Border>,
+) -> Result<Token> {
+    prove_move_with(request, repo, index, None, border)
 }
 
 /// [`prove_move`] where the index that the attribute files are read from is not the one being proved: `attributes` is
@@ -947,9 +969,11 @@ pub(crate) fn prove_move_with(
     repo: &Repository,
     index: &Index,
     attributes: Option<&dyn IndexBlobs>,
+    border: Option<&Border>,
 ) -> Result<Token> {
     let operation = request.operation;
-    let changes = request.changes;
+    // what happens to files; without a border it is all that the target changes
+    let changes = border.map_or(request.changes, Border::changes);
     let workdir = repo.workdir().ok_or_else(|| {
         unsupported_error(
             operation.to_string(),
@@ -959,10 +983,11 @@ pub(crate) fn prove_move_with(
     // The names come from trees, which are data from a server: before any other rule, and on every system, a name that
     // Git itself would not write (a `..` part, `.git` in any spelling) or that this system cannot hold refuses the
     // move. libgit2's checkout did this for us; the writer of this engine does not use it.
-    let named: Vec<String> = forbidden_names(repo, changes)
-        .into_iter()
-        .map(|(path, problem)| format!("{} ({problem})", path.escape_debug()))
-        .collect();
+    let outside = border.map_or(&[][..], |_| request.changes);
+    let named: BTreeSet<(String, &'static str)> =
+        forbidden_names(repo, changes).into_iter().chain(forbidden_names(repo, outside)).collect();
+    let named: Vec<String> =
+        named.into_iter().map(|(path, problem)| format!("{} ({problem})", path.escape_debug())).collect();
     if !named.is_empty() {
         return Err(unsupported_error(
             operation.to_string(),
@@ -1012,7 +1037,11 @@ pub(crate) fn prove_move_with(
     };
     // staged changes the move would overwrite: they are found here but refused together with the files changed in the
     // working folder, as Git does (the loop below leaves these paths alone)
-    let mut found = Found { staged: checkout_guards::staged_conflicts(index, changes), ..Found::default() };
+    let mut found = Found {
+        staged: checkout_guards::staged_conflicts(index, request.changes),
+        modified: border.map_or_else(Vec::new, |border| border.refused().to_vec()),
+        ..Found::default()
+    };
     let staged_conflicts: HashSet<String> = found.staged.iter().cloned().collect();
     let removed: HashSet<&str> = changes
         .iter()
@@ -1024,7 +1053,7 @@ pub(crate) fn prove_move_with(
         .filter(|c| c.new.is_none() && matches!(c.old, Some((_, mode)) if mode != GITLINK))
         .map(|c| c.path.as_str())
         .collect();
-    let changing: HashSet<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+    let changing: HashSet<&str> = request.changes.iter().chain(changes).map(|change| change.path.as_str()).collect();
     // the folders the move removes files from and adds files to: a name in both roles changes between file and folder
     let folders = |wanted: bool| -> HashSet<&str> {
         let mut set = HashSet::new();
@@ -1049,6 +1078,11 @@ pub(crate) fn prove_move_with(
     let mut to_check: Vec<usize> = Vec::new();
     // jobs whose target path has something on the disk that only an earlier attempt can explain
     let mut maybe_done: Vec<usize> = Vec::new();
+    // in a sparse checkout: the same for a file that no earlier attempt explains
+    let mut in_the_way: Vec<usize> = Vec::new();
+    // files that go only because of the patterns and cannot
+    let mut kept: Vec<String> = Vec::new();
+    let may_stay = |path: &str| border.is_some_and(|border| border.may_stay(path));
 
     let rules = std::cell::OnceCell::new();
     // What happens to a change before the disk is looked at. The loop below and the look-ahead (`prelook`) both ask
@@ -1059,7 +1093,9 @@ pub(crate) fn prove_move_with(
             return Gate::Skip;
         }
         // rule 3, first half: the index already has the target's entry
-        let staged = checkout_guards::exact_entry(index, path).map(|entry| (entry.id, entry.mode));
+        let staged = checkout_guards::exact_entry(index, path)
+            .filter(|_| border.is_none_or(|border| !border.arrives(path)))
+            .map(|entry| (entry.id, entry.mode));
         if change.new.is_some() && staged == change.new {
             return Gate::Skip;
         }
@@ -1200,6 +1236,8 @@ pub(crate) fn prove_move_with(
                     continue;
                 }
             }
+            // nothing is there to go, and the entry gets the bit
+            Look::FileAbove(_) if may_stay(path) => continue,
             Look::FileAbove(file) => {
                 // a file where a folder is needed: fine when the move removes that file (rule 2 judges it). A tracked file
                 // that was in the folder has changed for Git, also when the move removes it (a submodule there leaves
@@ -1291,7 +1329,11 @@ pub(crate) fn prove_move_with(
                 continue;
             }
             if is_dir {
-                found.shape.push(format!("{path} (a folder is there)"));
+                if may_stay(path) {
+                    kept.push(path.to_string());
+                } else {
+                    found.shape.push(format!("{path} (a folder is there)"));
+                }
                 continue;
             }
             jobs.push(Job {
@@ -1397,6 +1439,18 @@ pub(crate) fn prove_move_with(
                 // the branch renames a file in capitals only, and the disk already has it spelled the new way: Git
                 // switches, and so could this engine, but it is not done yet: said as what it is, not as "untracked"
                 found.case_rename.push(format!("{path} (renamed from {})", old_spelling.path));
+            } else if border.is_some() {
+                jobs.push(Job {
+                    path: path.to_string(),
+                    old: None,
+                    new: change.new,
+                    seen,
+                    plan: None,
+                    already: false,
+                    lfs: None,
+                    size: 0,
+                });
+                in_the_way.push(jobs.len() - 1);
             } else {
                 found.unknown.push(path.to_string());
             }
@@ -1416,7 +1470,7 @@ pub(crate) fn prove_move_with(
         if request.wording.working_file_attributes_first { ReadOrder::FileThenIndex } else { ReadOrder::IndexThenFile };
     let written = FilterCheck::new(request.git, repo, operation, written_order)?;
     let mut leaving = FilterCheck::new(request.git, repo, operation, ReadOrder::FileThenIndex)?;
-    let after = IndexView::after_switch(repo, index, changes);
+    let after = IndexView::after_switch(repo, index, request.changes);
     let own_index = IndexView::new(repo, index);
     let now: &dyn IndexBlobs = attributes.unwrap_or(&own_index);
     let written_view: &dyn IndexBlobs = attributes.unwrap_or(&after);
@@ -1635,6 +1689,52 @@ pub(crate) fn prove_move_with(
             found.unknown.push(jobs[at].path.clone());
         }
     }
+    // a file that a sparse checkout brings where one is: the same text stays and is told, an ignored file is replaced as
+    // Git does, and any other is the person's
+    let mut same: Vec<String> = Vec::new();
+    for at in in_the_way {
+        let job = &jobs[at];
+        let (id, mode) = job.new.expect("a target");
+        let plan = job.plan.unwrap_or(Plan::UNTOUCHED);
+        let holds_it = || {
+            expected_bytes(repo, &converter, plan, id, mode)
+                .is_some_and(|bytes| disk_holds(workdir, &job.path, &bytes, settings.symlinks, mode))
+                || (is_written_lfs(&job.path)
+                    && worktree_lfs::holds(repo, &converter, &workdir.join(&job.path), id, plan, &request.reading))
+        };
+        if mode != GITLINK && holds_it() {
+            same.push(job.path.clone());
+            jobs[at].already = true;
+        } else if mode == GITLINK
+            || !matches!(
+                request.git.paths_ignored(request.location, &[job.path.as_str()]).as_slice(),
+                [IgnoreAnswer::Ignored]
+            )
+        {
+            found.unknown.push(job.path.clone());
+        }
+    }
+    if border.is_some() {
+        // changed files that only go because of the patterns stay
+        let (stay, changed) = std::mem::take(&mut found.modified).into_iter().partition(|path| may_stay(path));
+        found.modified = changed;
+        kept.extend::<Vec<String>>(stay);
+        let stays: HashSet<&str> = kept.iter().map(String::as_str).collect();
+        // (`written_lfs` and `going` have places in `jobs`, which move up)
+        let mut left = 0;
+        let places: Vec<Option<usize>> = jobs
+            .iter()
+            .map(|job| {
+                let goes_on = !stays.contains(job.path.as_str());
+                left += usize::from(goes_on);
+                goes_on.then(|| left - 1)
+            })
+            .collect();
+        written_lfs = written_lfs.into_iter().filter_map(|at| places[at]).collect();
+        going = going.into_iter().filter_map(|(at, pointer)| Some((places[at]?, pointer))).collect();
+        jobs.retain(|job| !stays.contains(job.path.as_str()));
+    }
+    let notices = border.map_or_else(Vec::new, |border| border.notices(&kept, &same));
     request.reading.check()?;
     if !found.is_empty() {
         return Err(refusal_with_ignore(request, found));
@@ -1658,15 +1758,47 @@ pub(crate) fn prove_move_with(
     // rule 7: everything the move needs is there, and every file it replaces or removes can be
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let mut absent: Vec<String> = Vec::new();
-    for job in jobs.iter_mut() {
-        if let Some((id, mode)) = job.new
-            && mode != GITLINK
-            && !job.already
-        {
-            // the header answers both: the object is there, and how large it is (large files are written one at a time)
-            match odb.read_header(id) {
-                Ok((size, _)) => job.size = size as u64,
-                Err(_) => absent.push(job.path.clone()),
+    let wanted: Vec<(usize, Oid)> = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| !job.already)
+        .filter_map(|(at, job)| job.new.filter(|(_, mode)| *mode != GITLINK).map(|(id, _)| (at, id)))
+        .collect();
+    // the header answers both: the object is there, and how large it is (large files are written one at a time)
+    let header = |odb: &git2::Odb<'_>, id: Oid| -> Header {
+        if request.reading.is_cancelled() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        super::failpoint("move:object").map_err(|_| NotLooked)?;
+        Ok(odb.read_header(id).ok().map(|(size, _)| size as u64))
+    };
+    // An object that is in no pack is a file to open, and several threads open many files sooner. One in a pack is found in less
+    // time than threads cost. So this thread looks at block after block, and leaves the rest to them once a block took long.
+    let mut headers: Vec<Option<Header>> = Vec::with_capacity(wanted.len());
+    let mut is_slow = false;
+    while headers.len() < wanted.len() && !is_slow && !stop.load(Ordering::Relaxed) {
+        let begun = std::time::Instant::now();
+        let block = &wanted[headers.len()..(headers.len() + OBJECTS_AT_ONCE).min(wanted.len())];
+        headers.extend(block.iter().map(|(_, id)| Some(header(&odb, *id))));
+        is_slow = begun.elapsed() >= SLOW_OBJECTS;
+    }
+    if headers.len() < wanted.len() {
+        let look = |repo: &mut Option<Repository>, (_, id): &(usize, Oid)| {
+            header(&repo.as_ref().and_then(|repo| repo.odb().ok()).ok_or(NotLooked)?, *id)
+        };
+        let rest = &wanted[headers.len()..];
+        headers.extend(writer::parallel_chunked(rest, &stop, || Repository::open(workdir).ok(), look, &|| {}, 64));
+    }
+    request.reading.check()?;
+    for ((at, _), header) in wanted.iter().zip(headers) {
+        match header {
+            Some(Ok(Some(size))) => jobs[*at].size = size,
+            Some(Ok(None)) => absent.push(jobs[*at].path.clone()),
+            Some(Err(NotLooked)) | None => {
+                return Err(unsupported_error(
+                    operation.to_string(),
+                    format!("the object of {} could not be looked at; nothing was changed", jobs[*at].path),
+                ));
             }
         }
     }
@@ -1680,7 +1812,7 @@ pub(crate) fn prove_move_with(
     let replaceable: Vec<&Job> = jobs
         .iter()
         .filter(|_| cfg!(windows))
-        .filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link) && !job.already && job.old.is_some())
+        .filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link) && !job.already)
         .collect();
     // the look's open answered it for most files (delete access given, or refused for sharing); the others are asked now
     let answers =
@@ -1748,6 +1880,7 @@ pub(crate) fn prove_move_with(
         first_checkout: false,
         cancel: request.reading.cancel().clone(),
         index_goes: false,
+        notices,
     }))
 }
 
@@ -1980,6 +2113,7 @@ pub(crate) fn prove_first_checkout(
         first_checkout: true,
         cancel: lfs.map(|reading| reading.cancel().clone()).unwrap_or_default(),
         index_goes: false,
+        notices: Vec::new(),
     });
     Ok(FirstCheckout { token, stored, undecided })
 }

@@ -2,7 +2,8 @@
 //! artifacts/nogit/design/sparse-present-behaviour.md: something under the exact name is enough, a link or a folder too.
 //!
 //! Two answers are not Git's, on purpose. A link in the place of a folder is not followed, since Git then takes what is
-//! behind it for deleted. And a folder that cannot be looked into ends the write, since what is in it would be passed over.
+//! behind it for deleted. And a folder that cannot be looked into ends a write, since what is in it would be passed over; a
+//! read goes on, as Git does.
 
 use super::leading_link;
 use anyhow::Result;
@@ -16,16 +17,19 @@ pub(super) struct LeftOut {
     pub(super) place: usize,
 }
 
+/// Called with a name that cannot be looked at, and why. Ok: it counts as not there.
+type Unknown<'a> = &'a dyn Fn(&[u8], std::io::Error) -> Result<()>;
+
 /// The places of the entries under `top` that something is there for.
-pub(super) fn places(top: &Path, entries: &[LeftOut], operation: &str) -> Result<Vec<usize>> {
+pub(super) fn places(top: &Path, entries: &[LeftOut], unknown: Unknown) -> Result<Vec<usize>> {
     let mut found = Vec::new();
-    visit(top, entries, 0, operation, &mut found)?;
+    visit(top, entries, 0, unknown, &mut found)?;
     Ok(found)
 }
 
 /// Goes down the folders that exist. `entries` all lie in the folder that the first `depth` bytes of their paths name;
 /// those of one folder follow each other in an index, so all that is below a missing folder is passed over at once.
-fn visit(top: &Path, entries: &[LeftOut], depth: usize, operation: &str, found: &mut Vec<usize>) -> Result<()> {
+fn visit(top: &Path, entries: &[LeftOut], depth: usize, unknown: Unknown, found: &mut Vec<usize>) -> Result<()> {
     let mut rest = entries;
     while let Some(first) = rest.first() {
         let slash = first.path[depth..].iter().position(|byte| *byte == b'/');
@@ -43,9 +47,9 @@ fn visit(top: &Path, entries: &[LeftOut], depth: usize, operation: &str, found: 
         if name.len() == depth {
             continue;
         }
-        match look(top, name, operation)? {
+        match look(top, name, unknown)? {
             Found::Folder | Found::Other if is_entry => found.extend(here.iter().map(|entry| entry.place)),
-            Found::Folder => visit(top, here, name.len() + 1, operation, found)?,
+            Found::Folder => visit(top, here, name.len() + 1, unknown, found)?,
             _ => {}
         }
     }
@@ -64,7 +68,7 @@ enum Found {
 }
 
 /// What is on the disk under `name`.
-fn look(top: &Path, name: &[u8], operation: &str) -> Result<Found> {
+fn look(top: &Path, name: &[u8], unknown: Unknown) -> Result<Found> {
     let Some(relative) = crate::paths::from_bytes(name) else { return Ok(Found::Nothing) };
     let full = top.join(relative);
     match std::fs::symlink_metadata(&full) {
@@ -73,10 +77,7 @@ fn look(top: &Path, name: &[u8], operation: &str) -> Result<Found> {
         Err(error) if crate::not_there::is_absent(&error) || error.kind() == ErrorKind::InvalidFilename => {
             Ok(Found::Nothing)
         }
-        Err(error) => Err(super::sparse::refused(
-            operation,
-            format!("it cannot be told whether {} is there: {error}", String::from_utf8_lossy(name)),
-        )),
+        Err(error) => unknown(name, error).map(|()| Found::Nothing),
     }
 }
 
@@ -149,22 +150,19 @@ mod tests {
             .collect()
     }
 
-    /// What loses the bit, by both forms, which must agree. Err: both refuse, with one text.
+    /// What loses the bit in a write. A read must give the same; where the write refuses, the read gives nothing here.
     fn lost(root: &Path) -> Result<Vec<String>, String> {
         let repo = git2::Repository::open(root).unwrap();
         let file = root.join(".git/index");
-        let index = git2::Index::open(&file).unwrap();
-        let before = with_bit(&index);
-        let listed = present_in(&repo, &index, "test").map_err(|error| format!("{error:#}"));
+        let before = with_bit(&git2::Index::open(&file).unwrap());
+        let index = crate::index::read_index(&file, crate::object_id::Format::Sha1).unwrap();
+        let listed = present_in(&repo, &index, "test").unwrap();
         let bytes = std::fs::read(&file).unwrap();
         let ids = crate::object_id::Format::Sha1;
         let cleared = clear_present(&repo, ids, &bytes, "test").map_err(|error| format!("{error:#}"));
         assert_eq!(bytes, std::fs::read(&file).unwrap(), "neither writes the index");
-        let by_position = listed.map(|places| {
-            let named =
-                |place: &usize| before.iter().find(|(at, _)| at == place).expect("an entry with the bit").1.clone();
-            places.iter().map(named).collect::<Vec<_>>()
-        });
+        let named = |place: usize| format!("{} {}", index.entries[place].path, index.entries[place].stage);
+        let by_position: Vec<String> = listed.into_iter().map(named).collect();
         let by_bytes = cleared.map(|cleared| {
             let Some(cleared) = cleared else { return Vec::new() };
             let copy = root.join(".git/cleared");
@@ -172,8 +170,8 @@ mod tests {
             let after = with_bit(&git2::Index::open(&copy).unwrap());
             before.iter().filter(|entry| !after.contains(entry)).map(|(_, name)| name.clone()).collect()
         });
-        assert_eq!(by_position, by_bytes, "{}", root.display());
-        by_position
+        assert_eq!(&by_position, by_bytes.as_ref().unwrap_or(&Vec::new()), "{}", root.display());
+        by_bytes
     }
 
     /// The cases of the sheet, by their numbers; links and closed folders are below.
@@ -269,5 +267,61 @@ mod tests {
                 Err(text) => assert!(!may_look && text.contains("out/c.txt"), "{name}: {text}"),
             }
         }
+    }
+
+    /// libgit2 sorts the index of a repository without regard to capitals when `core.ignoreCase` is on, and the engine's
+    /// own index is sorted by bytes. The places are those of the engine's.
+    #[test]
+    fn the_places_for_a_read_are_those_of_the_index_that_is_read() {
+        let sandbox = common::Sandbox::new("present_order");
+        let root = checkout(&sandbox, "ignorecase", Some("Zed.txt"), false);
+        git(&root, &["config", "core.ignoreCase", "true"]);
+        put(&root, FILE);
+        put(&root, "Zed.txt");
+        assert_eq!(read_places(&root), ["Zed.txt", FILE]);
+    }
+
+    /// `git status` goes on when a folder cannot be searched: its entries keep the bit, and the others are answered.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_goes_on_past_a_folder_that_cannot_be_searched() {
+        use std::os::unix::fs::PermissionsExt;
+        let sandbox = common::Sandbox::new("present_closed");
+        let root = checkout(&sandbox, "closed", None, false);
+        put(&root, FILE);
+        put(&root, FAR);
+        let folder = root.join("out");
+        let set = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        set(0o644);
+        // (an administrator may look into every folder)
+        let may_look = std::fs::symlink_metadata(root.join(FILE)).is_ok();
+        let found = std::panic::catch_unwind(|| read_places(&root));
+        set(0o755);
+        let wanted = if may_look { vec![FAR, FILE] } else { vec![FAR] };
+        assert_eq!(found.expect("a read does not stop"), wanted);
+    }
+
+    /// A read has nothing to change, so its error does not say that nothing was changed.
+    #[test]
+    fn the_error_of_a_read_does_not_speak_of_changes() {
+        let sandbox = common::Sandbox::new("present_words");
+        let root = checkout(&sandbox, "words", None, false);
+        git(&root, &["config", "core.sparseCheckout", "perhaps"]);
+        let text = read_error(&root);
+        assert!(text.to_lowercase().contains("core.sparsecheckout"), "{text}");
+        assert!(!text.contains("nothing was changed"), "{text}");
+    }
+
+    fn read_places(root: &Path) -> Vec<String> {
+        let repo = git2::Repository::open(root).unwrap();
+        let index = crate::index::read_index(&root.join(".git/index"), crate::object_id::Format::Sha1).unwrap();
+        let places = present_in(&repo, &index, "read the status").unwrap();
+        places.into_iter().map(|place| index.entries[place].path.clone()).collect()
+    }
+
+    fn read_error(root: &Path) -> String {
+        let repo = git2::Repository::open(root).unwrap();
+        let index = crate::index::read_index(&root.join(".git/index"), crate::object_id::Format::Sha1).unwrap();
+        format!("{:#}", present_in(&repo, &index, "read the status").unwrap_err())
     }
 }

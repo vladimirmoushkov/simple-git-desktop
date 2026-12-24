@@ -2,14 +2,15 @@
 //!
 //! libgit2 lays out the repository (HEAD, config with `core.*` probed for this file system, the object and ref
 //! folders, `description`, `info/exclude`) from its own built-in template unless a template folder is configured
-//! (`GIT_TEMPLATE_DIR`, `init.templateDir`). Git's sample hooks are not created.
+//! (`template.rs`). Git's sample hooks are not created.
 //! The `reference-transaction` hook of the person's configuration or of the template is told of HEAD, as by Git; one that
 //! refuses takes the repository back (Git leaves it half made). A path
-//! that is already a repository is opened as it is (Git's "Reinitialized"). A new one has SHA-1 object names and its
+//! that is already a repository only gets what it lacks of a configured template folder (Git's "Reinitialized"). A new one has SHA-1 object names and its
 //! references in files: where the environment or a setting asks Git for others, none is made, by name. A failure removes only what this call
 //! created: the folder when it did not exist and is empty, `.git` when it did not exist before; nothing else is ever
 //! deleted.
 
+use super::template::Template;
 use crate::Git;
 use crate::config_value::{self, Choose};
 use crate::model::RepositoryLocation;
@@ -136,17 +137,22 @@ fn init_with(
             .map_err(|e| git_error(format!("fatal: cannot mkdir {}: {e}", path.display()), 128))?;
         if !existing {
             let mut options = RepositoryInitOptions::new();
-            options
-                .initial_head(initial_branch)
-                .map_err(|e| super::fatal(&e))?
-                .no_reinit(false)
-                .mkdir(false)
-                .mkpath(false);
-            super::first_hooks::use_template(git, &mut options)?;
+            options.no_reinit(false).mkdir(false).mkpath(false);
+            Template::chosen(git, &path)?.prepare(&path.join(".git"), &mut options)?;
+            // (the template's own HEAD stays)
+            if path.join(".git").join("HEAD").symlink_metadata().is_err() {
+                options.initial_head(initial_branch).map_err(|e| super::fatal(&e))?;
+            }
             let made = Repository::init_opts(&path, &options).map_err(|e| super::fatal(&e))?;
             super::sharing::new_repository(made.path(), "create a repository")?;
             drop(made);
             super::first_hooks::after_init(git, &path, &crate::Cancel::new())?;
+        } else if let Ok(there) = super::open_resolved(&path) {
+            let (template, common) = (Template::chosen(git, &path)?, there.commondir());
+            if matches!(template, Template::Own(Some(_))) {
+                super::sharing::take(&there.config().map_err(|e| super::fatal(&e))?, "create a repository", &[common])?;
+                template.add_to(common)?;
+            }
         }
         after_create(&path)?;
         git.open(&path)

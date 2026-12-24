@@ -1191,7 +1191,8 @@ static int odb_read_1(
 	git_odb_object **out,
 	git_odb *db,
 	const git_oid *id,
-	bool only_refreshed)
+	bool only_refreshed,
+	bool keep)
 {
 	size_t i;
 	git_rawobj raw;
@@ -1256,7 +1257,13 @@ static int odb_read_1(
 		goto out;
 	}
 
-	*out = git_cache_store_raw(odb_cache(db), object);
+	if (keep) {
+		*out = git_cache_store_raw(odb_cache(db), object);
+	} else {
+		object->cached.flags = GIT_CACHE_STORE_RAW;
+		git_cached_obj_incref(object);
+		*out = object;
+	}
 
 out:
 	if (error)
@@ -1264,7 +1271,7 @@ out:
 	return error;
 }
 
-int git_odb_read(git_odb_object **out, git_odb *db, const git_oid *id)
+static int odb_read(git_odb_object **out, git_odb *db, const git_oid *id, bool keep)
 {
 	int error;
 
@@ -1282,15 +1289,26 @@ int git_odb_read(git_odb_object **out, git_odb *db, const git_oid *id)
 	if (*out != NULL)
 		return 0;
 
-	error = odb_read_1(out, db, id, false);
+	error = odb_read_1(out, db, id, false, keep);
 
 	if (error == GIT_ENOTFOUND && !git_odb_refresh(db))
-		error = odb_read_1(out, db, id, true);
+		error = odb_read_1(out, db, id, true, keep);
 
 	if (error == GIT_ENOTFOUND)
 		return git_odb__error_notfound("no match for id", id, git_oid_hexsize(git_oid_type(id)));
 
 	return error;
+}
+
+int git_odb_read(git_odb_object **out, git_odb *db, const git_oid *id)
+{
+	return odb_read(out, db, id, true);
+}
+
+/* Simple Git Desktop: for whoever reads an object once and never again: it isn't put into the cache */
+int git_odb__read_once(git_odb_object **out, git_odb *db, const git_oid *id)
+{
+	return odb_read(out, db, id, false);
 }
 
 static int odb_otype_fast(git_object_t *type_p, git_odb *db, const git_oid *id)
@@ -1311,7 +1329,7 @@ static int odb_otype_fast(git_object_t *type_p, git_odb *db, const git_oid *id)
 	error = odb_read_header_1(&_unused, type_p, db, id, false);
 
 	if (error == GIT_PASSTHROUGH) {
-		error = odb_read_1(&object, db, id, false);
+		error = odb_read_1(&object, db, id, false, true);
 		if (!error)
 			*type_p = object->cached.type;
 		git_odb_object_free(object);

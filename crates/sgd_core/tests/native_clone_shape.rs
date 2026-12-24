@@ -82,6 +82,37 @@ fn the_reflogs_of_a_clone_are_gits() {
     assert!(!mine.iter().any(|line| line.contains("storing head") || line.contains("storing tag")), "{mine:#?}");
 }
 
+/// An empty folder that is there, named in another way than the system does: through a link, or on Windows with the short
+/// names of the temporary folder. (The clone's own staging folder in it was taken for somebody else's file.)
+#[test]
+fn a_clone_goes_into_an_empty_folder_that_a_link_leads_to() {
+    let sandbox = Sandbox::new("clone_shape_link");
+    let server = serve(&sandbox);
+    let (real, link) = (sandbox.path(&["real"]), sandbox.path(&["link"]));
+    std::fs::create_dir(&real).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output();
+        assert!(made.unwrap().status.success());
+    }
+    for (parent, name) in [(&link, "below"), (&real, "plain")] {
+        let [oracle, ours] = ["git", "engine"].map(|side| parent.join(format!("{name}-{side}")));
+        for folder in [&oracle, &ours] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        run_with(&NO_SYSTEM, &sandbox.root, &["clone", "--quiet", "--no-hardlinks", &text(&server), &text(&oracle)]);
+        native().clone_repository(&text(&server), &ours, &Cancel::new(), None).unwrap();
+        for folder in [&oracle, &ours] {
+            let mut names: Vec<_> =
+                std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            assert_eq!(names, [".git", "a.txt"], "{folder:?}");
+        }
+    }
+}
+
 #[test]
 fn an_empty_server_repository_gives_an_unborn_branch_with_its_settings_and_git_s_notice() {
     let sandbox = Sandbox::new("clone_shape_empty");

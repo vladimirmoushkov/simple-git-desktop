@@ -14,7 +14,6 @@ use super::flush::{self, Own};
 use super::guards;
 use super::merge_compute::Algorithm;
 use crate::config_value::{self, Choose as _};
-use crate::message_text::tidied;
 use crate::process::{git_error, unsupported_error};
 use crate::ref_store::{Pseudo, set_pseudo};
 use crate::trailer_block::ends_in_trailers;
@@ -190,15 +189,18 @@ pub fn merged_commits(
     Ok(format!("\n* {source}:{number}\n{lines}{}", if more { "  ...\n" } else { "" }))
 }
 
-/// The hint Git appends to the message of a stopped merge or pick: a blank line, `Conflicts:` and each path, all
-/// commented out.
-pub fn conflicts_hint(message: &str, paths: &[String], comment: u8) -> String {
+/// The hint below the message of a stopped merge or pick: an empty line, `Conflicts:` and each path, all commented out. With
+/// `scissors` (`commit.cleanup`) the line that a commit cuts at stands above it. The line end that `message` lacks is not
+/// made up for: the hint's empty line gives it (test `a_pick_that_stops_and_is_continued_records_gits_message`).
+pub fn conflicts_hint(message: &str, paths: &[String], comment: u8, scissors: bool) -> String {
     let c = comment as char;
-    let mut out = message.to_string();
-    if !out.ends_with('\n') && !out.is_empty() {
-        out.push('\n');
+    let mut out = format!("{message}\n");
+    if scissors {
+        out.push_str(&format!(
+            "{c} ------------------------ >8 ------------------------\n{c} Do not modify or remove the line above.\n\
+             {c} Everything below it will be ignored.\n{c}\n"
+        ));
     }
-    out.push('\n');
     out.push_str(&format!("{c} Conflicts:\n"));
     for path in paths {
         out.push_str(&format!("{c}\t{path}\n"));
@@ -208,26 +210,20 @@ pub fn conflicts_hint(message: &str, paths: &[String], comment: u8) -> String {
 
 // ------------------------------------------------------------------------------------------------------ -x line
 
-/// The message of a cherry-pick with `-x`: the picked commit's message, a blank line unless it already ends in
-/// trailers, and `(cherry picked from commit <id>)`.
+/// The message a cherry-pick starts from: the picked commit's as it is, from its first line that is not empty. With
+/// `record_origin` (`-x`) `(cherry picked from commit <id>)` is added, after an empty line unless the message ends in
+/// trailers (empty lines below them do not matter). It is cleaned only when it is committed (tests/native_pick_message.rs).
 pub fn cherry_pick_message(original: &str, id: &str, record_origin: bool, comment: u8) -> String {
-    let mut text = original.to_string();
+    let is_empty = |line: &str| line.trim_matches([' ', '\t', '\r', '\n']).is_empty();
+    let mut text: String = original.split_inclusive('\n').skip_while(|line| is_empty(line)).collect();
     if record_origin {
-        // Git keeps one line break at the end of the picked message, however many it had
-        let kept = text.trim_end_matches('\n').len();
-        // an empty line at the end of the message ends the trailer block, as Git reads it (the lines after it are
-        // cleaned away later, but the origin line then follows an empty line)
-        let blank_at_end = text.len() - kept > 1;
-        text.truncate(kept);
-        text.push('\n');
-        let conforming = !blank_at_end && ends_in_trailers(&text, comment);
-        if !conforming {
+        text = super::commit::complete_line(&text);
+        if !ends_in_trailers(&text, comment) {
             text.push('\n');
         }
         text.push_str(&format!("(cherry picked from commit {id})\n"));
     }
-    // (as the commit that is made records it)
-    tidied(&text)
+    text
 }
 
 // ------------------------------------------------------------------------------------------------------- markers

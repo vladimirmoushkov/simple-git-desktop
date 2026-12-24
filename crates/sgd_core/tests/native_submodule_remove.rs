@@ -41,6 +41,18 @@ const PATH: &str = "libs/one";
 /// (without Git's maintenance in the background, whose lock file would be in one listing of the files and not in the next)
 const SETTINGS: &str = "[protocol \"file\"]\n\tallow = always\n[maintenance]\n\tauto = false\n";
 
+/// Deletes `folder`. On a network disk a file that somebody has open stays in it under another name (`.nfs...`) until it is
+/// closed, and each Git that another test starts at that moment has this program's open files for an instant.
+#[cfg(unix)]
+fn clear(folder: &Path) {
+    let begun = std::time::Instant::now();
+    while let Err(error) = std::fs::remove_dir_all(folder) {
+        let is_held = error.kind() == std::io::ErrorKind::DirectoryNotEmpty;
+        assert!(is_held && begun.elapsed().as_secs() < 10, "{}: {error}", folder.display());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Written once: a write empties the file first, and a Git of another test that reads it then would tidy its repository
 /// in the background.
 fn settings() {
@@ -116,6 +128,7 @@ fn bytes(dir: &Path) -> Vec<String> {
 
 /// What Git and the engine must agree on: every file but the index (compared by its entries) and Git's own notes.
 fn state(dir: &Path, git_dir: &Path) -> Vec<String> {
+    common::cache_tree::assert_right(dir);
     let mut out: Vec<String> = bytes(dir).into_iter().filter(|line| !line.starts_with(".git/index:")).collect();
     if git_dir != dir.join(".git") {
         let own = bytes(git_dir).into_iter().filter(|line| !line.starts_with("index:"));
@@ -578,7 +591,7 @@ fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
     copy(&git_dir, &saved_git);
     let again = || {
         for (from, to) in [(&saved_work, &work), (&saved_git, &git_dir)] {
-            std::fs::remove_dir_all(to).unwrap();
+            clear(to);
             copy(from, to);
         }
         git_ok(&work, &["status"]);
@@ -637,6 +650,7 @@ fn a_git_folder_on_another_volume_changes_nothing_about_the_removal() {
     assert_eq!(git_ok(&work, &["ls-files", "--stage"]), staged);
     std::fs::remove_dir_all(&left[0]).unwrap();
     assert_lines(&state(&work, &git_dir), &right, "after the folder that was left is deleted");
+    clear(&place.0);
 }
 
 /// The digest of "hello\n", and the pointer to it.
@@ -856,4 +870,84 @@ fn what_is_lost_is_named() {
     assert_eq!(lost.large, ["deep/inner/a.bin"]);
     // (`i.txt`, and the submodule that is at another commit)
     assert_eq!((lost.changed, lost.count()), (2, 3));
+}
+
+/// An edit made in the same step of the clock in which the file was recorded, of the same size: every number that the index
+/// has of the file is the edited file's. Set by hand here, so that no clock decides. Git's status and ours show nothing; the
+/// removal reads the files, because it deletes them.
+#[test]
+fn an_edit_that_no_time_tells_is_counted_and_kept() {
+    let step = |file: &Path, index: &Path, content: &dyn Fn(&Path), old: bool| {
+        content(file);
+        if old {
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
+        }
+        // (an index without its repository is written as it is: no file is compared)
+        let mut opened = git2::Index::open(index).unwrap();
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let mut entry = opened.get_path(Path::new(name), 0).unwrap();
+        let meta = std::fs::symlink_metadata(file).unwrap();
+        fn time(time: std::time::SystemTime) -> git2::IndexTime {
+            let since = time.duration_since(std::time::UNIX_EPOCH).unwrap();
+            git2::IndexTime::new(since.as_secs() as i32, since.subsec_nanos())
+        }
+        entry.mtime = time(meta.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            entry.ctime = git2::IndexTime::new(meta.ctime() as i32, meta.ctime_nsec() as u32);
+            (entry.dev, entry.ino) = (meta.dev() as u32, meta.ino() as u32);
+            (entry.uid, entry.gid) = (meta.uid(), meta.gid());
+        }
+        #[cfg(windows)]
+        {
+            entry.ctime = time(meta.created().unwrap());
+        }
+        entry.file_size = meta.len() as u32;
+        opened.add(&entry).unwrap();
+        opened.write().unwrap();
+        // (as some seconds later: an index of the same second is not trusted anyway)
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(index).unwrap().set_modified(later).unwrap();
+    };
+    let edit = |text: &'static str| move |file: &Path| std::fs::write(file, text).unwrap();
+    for (name, folder, file, old) in [
+        ("with its old time set again", PATH, "o.txt", true),
+        ("with the time of the edit", PATH, "o.txt", false),
+        ("in the submodule's own submodule", "libs/one/deep/inner", "i.txt", true),
+    ] {
+        let t = twins("sub_remove_step", |_| {});
+        let (sub, engine, at) = (t.ours.join(folder), native(), location(&t.ours));
+        let index = PathBuf::from(git_ok(&sub, &["rev-parse", "--absolute-git-dir"]).trim()).join("index");
+        let text = if file == "o.txt" { "ONE\n" } else { "INNER\n" };
+        step(&sub.join(file), &index, &edit(text), old);
+        assert_eq!(git_ok(&sub, &["--no-optional-locks", "status", "--porcelain"]), "", "{name}: the premise, Git");
+        assert!(engine.status(&location(&sub)).unwrap().changes.is_empty(), "{name}: the premise, ours");
+        assert_eq!(engine.count_lost_with_submodule(&at, PATH).unwrap(), 1, "{name}");
+        refused(&t.ours, name, "1 files would be lost, not 0", || engine.remove_submodule(&at, PATH, 0));
+        assert_eq!(std::fs::read_to_string(sub.join(file)).unwrap(), text, "{name}");
+        engine.remove_submodule(&at, PATH, 1).unwrap();
+        assert!(!sub.exists(), "{name}: confirmed");
+    }
+
+    // a file of Git LFS whose object is in the store
+    let t = twins("sub_remove_step_lfs", |_| {});
+    let (sub, engine, at) = (t.ours.join(PATH), native(), location(&t.ours));
+    write(&sub, "a.bin", "hello\n");
+    let clean = format!("filter.lfs.clean=printf '{}'", hello_pointer().replace('\n', "\\n"));
+    write(&sub, ".gitattributes", "*.bin filter=lfs -text\n");
+    git_ok(&sub, &["-c", &clean, "add", "."]);
+    git_dated_ok(&sub, T0 + 10, &["commit", "-q", "-m", "large"]);
+    let git_dir = PathBuf::from(git_ok(&sub, &["rev-parse", "--absolute-git-dir"]).trim());
+    let stored = git_dir.join("lfs/objects").join(&HELLO[..2]).join(&HELLO[2..4]);
+    std::fs::create_dir_all(&stored).unwrap();
+    std::fs::write(stored.join(HELLO), "hello\n").unwrap();
+    git_ok(&t.ours, &["add", PATH]);
+    git_dated_ok(&t.ours, T0 + 11, &["commit", "-q", "-m", "large"]);
+    assert_eq!(engine.count_lost_with_submodule(&at, PATH).unwrap(), 0, "Git LFS: the content is in the store");
+    step(&sub.join("a.bin"), &git_dir.join("index"), &edit("HELLO\n"), true);
+    assert!(engine.status(&location(&sub)).unwrap().changes.is_empty(), "Git LFS: the premise");
+    assert_eq!(engine.count_lost_with_submodule(&at, PATH).unwrap(), 1, "Git LFS");
+    refused(&t.ours, "Git LFS", "1 files would be lost, not 0", || engine.remove_submodule(&at, PATH, 0));
 }

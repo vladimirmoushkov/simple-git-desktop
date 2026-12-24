@@ -87,14 +87,22 @@ struct Case {
     runs: Vec<Vec<Act>>,
     /// The files of a person that Git loses, one for each run in which it does.
     lost: Vec<&'static str>,
+    /// What only our refusal names, in every run.
+    ours: Option<&'static str>,
 }
 
 fn case(name: &'static str, setup: fn(&Path), runs: Vec<Vec<Act>>) -> Case {
-    Case { name, setup, runs, lost: Vec::new() }
+    Case { name, setup, runs, lost: Vec::new(), ours: None }
 }
 
 fn loses(files: &[&'static str], mut case: Case) -> Case {
     case.lost = files.to_vec();
+    case
+}
+
+/// Git does it and keeps or takes the whole folder of a submodule; the engine refuses it by name, in a full checkout too.
+fn refused_by_us(what: &'static str, mut case: Case) -> Case {
+    case.ours = Some(what);
     case
 }
 
@@ -970,11 +978,19 @@ fn left_out_gitmodules() -> Vec<Case> {
 fn switch_with_submodules() -> Vec<Case> {
     let to = |names: &[&'static str]| names.iter().map(|name| vec![Switch(name)]).collect::<Vec<_>>();
     vec![
-        case("both checked out", sparse, to(&["same", "moved", "added", "removed", "replaced"])),
-        case(
-            "edited inside",
-            |d| (sparse(d), mine(d, &["in/sub/f.txt", "out/sub/f.txt"])).1,
-            to(&["same", "moved", "removed"]),
+        case("both checked out", sparse, to(&["same", "moved", "added"])),
+        // Git leaves the folder and drops the entry. Not done yet in either kind of checkout: the refusal is the same one
+        refused_by_us("in/sub", case("both checked out, one is dropped", sparse, to(&["removed"]))),
+        // Git deletes the folder with the repository in it, and commits that are only there go with it
+        refused_by_us("in/sub", case("both checked out, a file takes the place", sparse, to(&["replaced"]))),
+        case("edited inside", |d| (sparse(d), mine(d, &["in/sub/f.txt", "out/sub/f.txt"])).1, to(&["same", "moved"])),
+        refused_by_us(
+            "in/sub",
+            case(
+                "edited inside, and it is dropped",
+                |d| (sparse(d), mine(d, &["in/sub/f.txt", "out/sub/f.txt"])).1,
+                to(&["removed"]),
+            ),
         ),
         loses(
             &["in/sub/f.txt"],
@@ -992,12 +1008,16 @@ fn switch_with_submodules() -> Vec<Case> {
                 to(&["replaced"]),
             ),
         ),
-        case("moved by hand", |d| (sparse(d), move_sub(d, "out/sub")).1, to(&["same", "moved", "removed"])),
+        case("moved by hand", |d| (sparse(d), move_sub(d, "out/sub")).1, to(&["same", "moved"])),
         case("not checked out", not_checked_out, to(&["same", "moved", "added", "removed", "replaced"])),
-        case(
-            "a person's folder where one comes",
-            |d| (not_checked_out(d), mine(d, &["in/sub2/own.txt", "out/sub2/own.txt"])).1,
-            to(&["added"]),
+        // Git goes on over the file, which no status shows any more. Refused in full checkouts too (a known difference)
+        refused_by_us(
+            "in/sub2/own.txt",
+            case(
+                "a person's folder where one comes",
+                |d| (not_checked_out(d), mine(d, &["in/sub2/own.txt", "out/sub2/own.txt"])).1,
+                to(&["added"]),
+            ),
         ),
         loses(
             &["in/sub2"],
@@ -1191,6 +1211,7 @@ fn index_of(git_dir: &Path) -> String {
 /// What a command leaves. The entries come from the index file itself: every Git command that reads the index hides a bit it
 /// would take off. `empty`: with the empty folders.
 fn state(d: &Path, empty: bool) -> String {
+    common::cache_tree::assert_right(d);
     let own = git_dir(d);
     let files: Vec<String> = disk(d)
         .iter()
@@ -1524,8 +1545,11 @@ fn compare(pair: &Pair, mover: Mover, act: &Act, time: i64) -> Result<End, Strin
     let changed = || format!("-- before\n{}\n-- after\n{}", before[0], after[0]);
     if let Some(file) = lost.filter(|_| !matches!(act, AbortMerge)) {
         let Err(said) = ours else { return Err(format!("Git loses {file}; we did not refuse")) };
-        // a folder that has to go may be named in the place of the file in it
-        let folder = file.rsplit_once('/').map(|(folder, _)| folder).filter(|_| file.ends_with("/own.txt"));
+        // a folder that has to go may be named in the place of the file in it, and a submodule in the place of its files
+        let folder = file
+            .rsplit_once('/')
+            .map(|(folder, _)| folder)
+            .filter(|folder| file.ends_with("/own.txt") || pair.native.join(folder).join(".git").exists());
         return if !unchanged {
             Err(format!("refused, but something changed\n{}", changed()))
         } else if !names(&said, &file) && !folder.is_some_and(|folder| names(&said, folder)) {
@@ -1570,6 +1594,14 @@ fn run(cases: Vec<Case>, base: fn(&Path), mover: Mover, at_least: usize) {
             pair.both(base);
             pair.both(case.setup);
             runs += 1;
+            if let Some(what) = case.ours {
+                let before = state(&pair.native, true);
+                match mover(&pair.native, &acts[0], START, Some(what)) {
+                    Err(said) if names(&said, what) && before == state(&pair.native, true) => {}
+                    ended => wrong.push(format!("== {} {acts:?}: not refused with {what} named: {ended:?}", case.name)),
+                }
+                continue;
+            }
             for (n, act) in acts.iter().enumerate() {
                 if matches!(act, AbortMerge) {
                     lost.extend(edited_in_conflict(&pair.git));
@@ -1682,16 +1714,8 @@ twins![
         20,
         switches_with_submodules_can_be_met,
         a_switch_with_submodules_ends_as_gits_or_loses_nothing,
-        "waits for switch in a sparse checkout"
     ),
-    (
-        interrupted_moves,
-        plain_base,
-        12,
-        interrupted_moves_can_be_met,
-        a_move_after_an_interrupted_one_ends_as_gits,
-        "waits for switch in a sparse checkout"
-    ),
+    (interrupted_moves, plain_base, 12, interrupted_moves_can_be_met, a_move_after_an_interrupted_one_ends_as_gits,),
 ];
 
 /// This works already: the update itself writes nothing of the outer repository's sparse checkout.

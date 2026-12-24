@@ -68,14 +68,12 @@ static void free_heads(git_vector *heads)
 	git_vector_dispose(heads);
 }
 
+/* Simple Git Desktop: README.md, patch 72 */
+static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target);
+
 static int add_ref(transport_local *t, const char *name)
 {
-	const char peeled[] = "^{}";
 	git_reference *ref, *resolved;
-	git_remote_head *head;
-	git_oid obj_id;
-	git_object *obj = NULL, *target = NULL;
-	git_str buf = GIT_STR_INIT;
 	int error;
 
 	if ((error = git_reference_lookup(&ref, t->repo, name)) < 0)
@@ -93,8 +91,21 @@ static int add_ref(transport_local *t, const char *name)
 		return error;
 	}
 
-	git_oid_cpy(&obj_id, git_reference_target(resolved));
+	error = add_head(t, name, git_reference_target(resolved),
+		git_reference_symbolic_target(ref));
+
 	git_reference_free(resolved);
+	git_reference_free(ref);
+	return error;
+}
+
+static int add_head(transport_local *t, const char *name, const git_oid *id, const char *symref_target)
+{
+	const char peeled[] = "^{}";
+	git_remote_head *head;
+	git_object *obj = NULL, *target = NULL;
+	git_str buf = GIT_STR_INIT;
+	int error;
 
 	head = git__calloc(1, sizeof(git_remote_head));
 	GIT_ERROR_CHECK_ALLOC(head);
@@ -102,13 +113,12 @@ static int add_ref(transport_local *t, const char *name)
 	head->name = git__strdup(name);
 	GIT_ERROR_CHECK_ALLOC(head->name);
 
-	git_oid_cpy(&head->oid, &obj_id);
+	git_oid_cpy(&head->oid, id);
 
-	if (git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC) {
-		head->symref_target = git__strdup(git_reference_symbolic_target(ref));
+	if (symref_target) {
+		head->symref_target = git__strdup(symref_target);
 		GIT_ERROR_CHECK_ALLOC(head->symref_target);
 	}
-	git_reference_free(ref);
 
 	if ((error = git_vector_insert(&t->refs, head)) < 0) {
 		free_head(head);
@@ -152,46 +162,90 @@ static int add_ref(transport_local *t, const char *name)
 	return error;
 }
 
+static int reference_name_cmp(const void *a, const void *b)
+{
+	return strcmp(git_reference_name(a), git_reference_name(b));
+}
+
+/*
+ * The value is the iterator's where a look-up by name would give the same.
+ * All else is looked up, for its answer or its error: what leads to another
+ * name, a name that is not valid, and what the iterator marks.
+ */
+static int add_listed(transport_local *t, const git_reference *ref)
+{
+	const char *name = git_reference_name(ref);
+	int valid = 0;
+
+#ifdef GIT_I18N_ICONV
+	/* (a look-up by name can take the other spelling of an accent) */
+	if (git_fs_path_has_non_ascii(name, strlen(name)))
+		return add_ref(t, name);
+#endif
+
+	if (git_reference_type(ref) == GIT_REFERENCE_DIRECT &&
+	    !ref->by_name) {
+		if (git_reference_name_is_valid(&valid, name) < 0)
+			return -1;
+		if (valid)
+			return add_head(t, name, git_reference_target(ref), NULL);
+	}
+
+	return add_ref(t, name);
+}
+
 static int store_refs(transport_local *t)
 {
+	git_vector listed = GIT_VECTOR_INIT;
+	git_reference_iterator *iter = NULL;
+	git_reference *ref;
 	size_t i;
-	git_remote_head *head;
-	git_strarray ref_names = {0};
+	int error;
 
 	GIT_ASSERT_ARG(t);
 
-	if (git_reference_list(&ref_names, t->repo) < 0)
-		goto on_error;
+	if ((error = git_vector_init(&listed, 8, reference_name_cmp)) < 0 ||
+	    (error = git_reference_iterator_new(&iter, t->repo)) < 0)
+		goto done;
+
+	while ((error = git_reference_next(&ref, iter)) == 0) {
+		if ((error = git_vector_insert(&listed, ref)) < 0) {
+			git_reference_free(ref);
+			goto done;
+		}
+	}
+	if (error != GIT_ITEROVER)
+		goto done;
 
 	/* Clear all heads we might have fetched in a previous connect */
-	git_vector_foreach(&t->refs, i, head) {
-		git__free(head->name);
-		git__free(head);
-	}
+	free_heads(&t->refs);
 
-	/* Clear the vector so we can reuse it */
-	git_vector_clear(&t->refs);
-
-	/* Sort the references first */
-	git__tsort((void **)ref_names.strings, ref_names.count, &git__strcmp_cb);
+	git_vector_sort(&listed);
 
 	/* Add HEAD iff direction is fetch */
-	if (t->direction == GIT_DIRECTION_FETCH && add_ref(t, GIT_HEAD_REF) < 0)
-		goto on_error;
+	if (t->direction == GIT_DIRECTION_FETCH &&
+	    (error = add_ref(t, GIT_HEAD_REF)) < 0)
+		goto done;
 
-	for (i = 0; i < ref_names.count; ++i) {
-		if (add_ref(t, ref_names.strings[i]) < 0)
-			goto on_error;
+	git_vector_foreach(&listed, i, ref) {
+		if ((error = add_listed(t, ref)) < 0)
+			goto done;
 	}
 
 	t->have_refs = 1;
-	git_strarray_dispose(&ref_names);
-	return 0;
+	error = 0;
 
-on_error:
-	git_vector_dispose(&t->refs);
-	git_strarray_dispose(&ref_names);
-	return -1;
+done:
+	git_reference_iterator_free(iter);
+	git_vector_foreach(&listed, i, ref)
+		git_reference_free(ref);
+	git_vector_dispose(&listed);
+
+	if (error < 0) {
+		free_heads(&t->refs);
+		return -1;
+	}
+	return 0;
 }
 
 /*

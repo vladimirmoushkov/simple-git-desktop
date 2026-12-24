@@ -137,4 +137,28 @@ mod tests {
             assert!(bound, "{keys} is not bound to {action}");
         }
     }
+
+    /// The close guard answers `on_window_should_close`: a write that runs has to finish first. (Now the shortcut does
+    /// nothing: the action comes while its window is being updated, and `on_active_window` cannot update it again.)
+    #[gpui::test]
+    #[ignore = "waits for a Close Window and a Quit that go through the close guard"]
+    fn close_window_asks_whether_the_window_may_close(cx: &mut TestAppContext) {
+        cx.update(|cx| install_for(cx, true));
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = asked.clone();
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.activate_window();
+            window.on_window_should_close(cx, move |_, _| {
+                seen.set(true);
+                false
+            });
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("cmd-w");
+        window.run_until_parked();
+        let left = window.windows().len();
+        assert!(asked.get(), "nobody was asked, and {left} windows are left");
+        assert_eq!(left, 1, "the window was closed all the same");
+    }
 }

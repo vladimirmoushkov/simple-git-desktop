@@ -47,6 +47,8 @@ our own code. "Bit" is skip-worktree; "outside" is outside the patterns.
 
 What Git does, case by case: `sparse-switch-behaviour.md`. Twins: `tests/native_sparse_switch.rs`.
 Its cases with submodules and after an interrupted move: twins in `tests/native_sparse_writes.rs`.
+`Border` (`native_write/sparse_move.rs`) finds under the lock what goes, what comes and what stays unseen; the proof and the writer do the
+rest as in a full checkout. Without a pattern file no bit changes and the target's changes are written.
 
 The later steps have their own sheets, with twins in `tests/native_sparse_writes.rs`: `sparse-merge-behaviour.md` (merge and
 cherry-pick), `sparse-stash-behaviour.md`, `sparse-undo-behaviour.md`, `sparse-worktree-behaviour.md`,
@@ -140,8 +142,8 @@ For steps 5 to 8 (the twins in `tests/native_sparse_writes.rs` ask for each of t
 
 - A `.gitignore` outside the patterns still ignores: when it is not on the disk and its entry has the bit, its rules come from the index.
   A missing `.gitattributes` is read from the index with or without the bit. Both as Git [ran]; tests: `native_sparse_rules.rs`.
-- Open for step 4: whether a file is ignored is asked of libgit2 (`is_path_ignored`) where a folder turns into a file. That reads the
-  disk only.
+- Whether a file is ignored where a folder turns into a file is asked of the ignore reader in a sparse checkout, which knows the
+  `.gitignore` files that are left out (libgit2's `is_path_ignored` reads the disk only).
 - **When it is saved that a file outside is there again** [ran]. One file outside is there again, unchanged; then one command:
 
 | Command | Tracked files older than the index | Written in the same second as the index |

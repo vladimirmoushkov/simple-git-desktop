@@ -34,7 +34,8 @@ enum {
 	PACKREF_HAS_PEEL = 1,
 	PACKREF_WAS_LOOSE = 2,
 	PACKREF_CANNOT_PEEL = 4,
-	PACKREF_SHADOWED = 8
+	PACKREF_SHADOWED = 8,
+	PACKREF_BY_NAME = 16 /* Simple Git Desktop: README.md, patch 72 */
 };
 
 enum {
@@ -113,6 +114,9 @@ static int packed_reload(refdb_fs_backend *backend)
 	git_str packedrefs = GIT_STR_INIT;
 	size_t oid_hexsize = git_oid_hexsize(backend->oid_type);
 	char *scan, *eof, *eol;
+	const char *previous = NULL;
+	bool unsearchable = false;
+	size_t i;
 
 	if (!backend->gitpath)
 		return 0;
@@ -166,8 +170,15 @@ static int packed_reload(refdb_fs_backend *backend)
 		if (!(eol = strchr(scan, '\n')))
 			goto parse_failed;
 		*eol = '\0';
-		if (eol[-1] == '\r')
+		if (eol[-1] == '\r') {
 			eol[-1] = '\0';
+			unsearchable = true;
+		}
+
+		/* Simple Git Desktop: README.md, patch 72 */
+		if (previous && strcmp(previous, scan) >= 0)
+			unsearchable = true;
+		previous = scan;
 
 		if (git_sortedcache_upsert((void **)&ref, backend->refcache, scan) < 0)
 			goto parse_failed;
@@ -195,6 +206,18 @@ static int packed_reload(refdb_fs_backend *backend)
 				(backend->peeling_mode == PEELING_STANDARD &&
 				 git__prefixcmp(ref->name, GIT_REFS_TAGS_DIR) == 0))
 			ref->flags |= PACKREF_CANNOT_PEEL;
+	}
+
+	/*
+	 * Simple Git Desktop: README.md, patch 72. The header promises an order
+	 * that the lines don't have: packed_lookup may not find them.
+	 */
+	if (backend->sorted && unsearchable) {
+		for (i = 0; i < git_sortedcache_entrycount(backend->refcache); i++) {
+			struct packref *ref = git_sortedcache_entry(backend->refcache, i);
+			if (ref)
+				ref->flags |= PACKREF_BY_NAME;
+		}
 	}
 
 	git_sortedcache_wunlock(backend->refcache);
@@ -1060,6 +1083,9 @@ static int refdb_fs_backend__iterator_next(
 			return 0;
 		}
 
+		if ((ref = git_sortedcache_lookup(iter->cache, path)) != NULL)
+			ref->flags |= PACKREF_BY_NAME;
+
 		git_error_clear();
 	}
 
@@ -1076,6 +1102,8 @@ static int refdb_fs_backend__iterator_next(
 
 		*out = git_reference__alloc(ref->name, &ref->oid, &ref->peel);
 		error = (*out != NULL) ? 0 : -1;
+		if (*out)
+			(*out)->by_name = (ref->flags & PACKREF_BY_NAME) != 0;
 		break;
 	}
 

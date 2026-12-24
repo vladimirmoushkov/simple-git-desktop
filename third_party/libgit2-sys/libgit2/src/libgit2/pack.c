@@ -72,6 +72,32 @@ static git_pack_cache_entry *new_cache_object(git_rawobj *source)
 	return e;
 }
 
+/*
+ * Simple Git Desktop: each pack may have so much, and borrow more from what is
+ * there for all together. No lock is over all packs: one that can't borrow
+ * drops entries of its own.
+ */
+static git_atomic_ssize cache_each = { GIT_PACK_CACHE_MEMORY_LIMIT };
+static git_atomic_ssize cache_shared = { GIT_PACK_CACHE_SHARED_LIMIT };
+static git_atomic_ssize cache_borrowed;
+
+size_t git_pack_cache__borrowed(void)
+{
+	return (size_t)git_atomic_ssize_get(&cache_borrowed);
+}
+
+void git_pack_cache__set_limits(size_t each, size_t shared)
+{
+	git_atomic_ssize_set(&cache_each, (ssize_t)each);
+	git_atomic_ssize_set(&cache_shared, (ssize_t)shared);
+}
+
+/* (with what the entry and its place in the map need) */
+static size_t cache_cost(const git_rawobj *raw)
+{
+	return raw->len + sizeof(git_pack_cache_entry) + 32;
+}
+
 static void free_cache_object(void *o)
 {
 	git_pack_cache_entry *e = (git_pack_cache_entry *)o;
@@ -90,19 +116,36 @@ static void cache_free(git_pack_cache *cache)
 	while (git_pack_offsetmap_iterate(&iter, NULL, &entry, &cache->entries) == 0)
 		free_cache_object(entry);
 
+	git_atomic_ssize_add(&cache_borrowed, -(ssize_t)cache->memory_borrowed);
+	cache->memory_used = cache->memory_borrowed = 0;
+	cache->oldest = cache->newest = NULL;
+
 	git_pack_offsetmap_dispose(&cache->entries);
 }
 
 static int cache_init(git_pack_cache *cache)
 {
-	cache->memory_limit = GIT_PACK_CACHE_MEMORY_LIMIT;
-
 	if (git_mutex_init(&cache->lock)) {
 		git_error_set(GIT_ERROR_OS, "failed to initialize pack cache mutex");
 		return -1;
 	}
 
 	return 0;
+}
+
+/* Simple Git Desktop: with the lock of the cache held, as the next ones */
+static void cache_unlink(git_pack_cache *cache, git_pack_cache_entry *entry)
+{
+	*(entry->older ? &entry->older->newer : &cache->oldest) = entry->newer;
+	*(entry->newer ? &entry->newer->older : &cache->newest) = entry->older;
+	entry->older = entry->newer = NULL;
+}
+
+static void cache_link(git_pack_cache *cache, git_pack_cache_entry *entry)
+{
+	entry->older = cache->newest;
+	*(cache->newest ? &cache->newest->newer : &cache->oldest) = entry;
+	cache->newest = entry;
 }
 
 static git_pack_cache_entry *cache_get(git_pack_cache *cache, off64_t offset)
@@ -114,7 +157,8 @@ static git_pack_cache_entry *cache_get(git_pack_cache *cache, off64_t offset)
 
 	if (git_pack_offsetmap_get(&entry, &cache->entries, offset) == 0) {
 		git_atomic32_inc(&entry->refcount);
-		entry->last_usage = cache->use_ctr++;
+		cache_unlink(cache, entry);
+		cache_link(cache, entry);
 	}
 
 	git_mutex_unlock(&cache->lock);
@@ -122,20 +166,50 @@ static git_pack_cache_entry *cache_get(git_pack_cache *cache, off64_t offset)
 	return entry;
 }
 
-/* Run with the cache lock held */
-static void free_lowest_entry(git_pack_cache *cache)
+/* What a pack has beyond its own share is borrowed. False when there is not so much. */
+static bool cache_borrow(git_pack_cache *cache, size_t memory)
 {
-	git_hashmap_iter_t iter = GIT_HASHMAP_ITER_INIT;
-	git_pack_cache_entry *entry;
-	off64_t offset;
+	size_t each = (size_t)git_atomic_ssize_get(&cache_each);
+	size_t borrow = memory > each ? memory - each : 0;
+	ssize_t more = (ssize_t)borrow - (ssize_t)cache->memory_borrowed;
 
-	while (git_pack_offsetmap_iterate(&iter, &offset, &entry, &cache->entries) == 0) {
-		if (entry && git_atomic32_get(&entry->refcount) == 0) {
-			cache->memory_used -= entry->raw.len;
-			git_pack_offsetmap_remove(&cache->entries, offset);
-			free_cache_object(entry);
-		}
+	if (!more)
+		return true;
+
+	if (git_atomic_ssize_add(&cache_borrowed, more) > git_atomic_ssize_get(&cache_shared) && more > 0) {
+		git_atomic_ssize_add(&cache_borrowed, -more);
+		return false;
 	}
+
+	cache->memory_borrowed = borrow;
+	return true;
+}
+
+/*
+ * Room for `cost` more: when it can't be borrowed, the entries go that weren't
+ * used for the longest time, but none that is in use now. False when that is
+ * not enough.
+ */
+static bool cache_make_room(git_pack_cache *cache, size_t cost)
+{
+	git_pack_cache_entry *entry = cache->oldest, *newer;
+
+	while (!cache_borrow(cache, cache->memory_used + cost)) {
+		while (entry && git_atomic32_get(&entry->refcount) != 0)
+			entry = entry->newer;
+
+		if (!entry)
+			return false;
+
+		newer = entry->newer;
+		cache->memory_used -= cache_cost(&entry->raw);
+		git_pack_offsetmap_remove(&cache->entries, entry->offset);
+		cache_unlink(cache, entry);
+		free_cache_object(entry);
+		entry = newer;
+	}
+
+	return true;
 }
 
 static int cache_add(
@@ -160,16 +234,19 @@ static int cache_add(
 		/* Add it to the cache if nobody else has */
 		exists = git_pack_offsetmap_contains(&cache->entries, offset);
 		if (!exists) {
-			while (cache->memory_used + base->len > cache->memory_limit)
-				free_lowest_entry(cache);
-
-			git_pack_offsetmap_put(&cache->entries, offset, entry);
-			cache->memory_used += entry->raw.len;
-
-			*cached_out = entry;
+			if (!cache_make_room(cache, cache_cost(base))) {
+				exists = 1;
+			} else if (git_pack_offsetmap_put(&cache->entries, offset, entry) < 0) {
+				exists = 1;
+			} else {
+				cache->memory_used += cache_cost(base);
+				entry->offset = offset;
+				cache_link(cache, entry);
+				*cached_out = entry;
+			}
 		}
 		git_mutex_unlock(&cache->lock);
-		/* Somebody beat us to adding it into the cache */
+		/* Somebody beat us to adding it into the cache, or there is no room */
 		if (exists) {
 			git__free(entry);
 			return -1;

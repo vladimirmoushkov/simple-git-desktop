@@ -304,10 +304,12 @@ fn filtered_paths_and_sparse_checkouts_are_refused_before_anything_changes() {
     assert!(unsupported.requirement.contains("filter"), "{}", unsupported.requirement);
     assert_eq!((snapshot(&pair.native), git_files(&pair.native)), before);
     assert!(!pair.native.join("payload.big").exists());
-    // sparse checkout
+    // the same in a sparse checkout, where the proof is made under the lock
     git_ok(&pair.native, &["config", "core.sparseCheckout", "true"]);
-    let error = switch_branch(&native(), &pair.location(), "other", &Cancel::new()).expect_err("sparse");
-    assert!(sgd_core::unsupported(&error).unwrap().requirement.contains("sparse"), "{error}");
+    let before = (snapshot(&pair.native), git_files(&pair.native));
+    let error = switch_branch(&native(), &pair.location(), "other", &Cancel::new()).expect_err("filter attribute");
+    assert!(sgd_core::unsupported(&error).unwrap().requirement.contains("filter"), "{error}");
+    assert_eq!((snapshot(&pair.native), git_files(&pair.native)), before);
 }
 
 #[test]

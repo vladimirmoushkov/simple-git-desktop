@@ -330,7 +330,7 @@ pub struct HookSet {
     /// `git worktree add` runs `post-checkout` with `GIT_DIR` and `GIT_WORK_TREE` unset.
     omit_git_dir: bool,
     names_git_dir: bool,
-    /// Where plain words are looked for.
+    /// Where plain words are looked for. On Windows the folders of Git for Windows are first, as under its `cmd\git.exe`.
     path: Option<OsString>,
     /// See [`HookSet::pass_over_files_of_the_checkout`].
     only_from_outside: bool,
@@ -402,7 +402,15 @@ impl HookSet {
                 ),
             )
         })?;
-        let roots: Vec<PathBuf> = crate::config_context::git_for_windows_roots_in(&|name| git.variable(name));
+        let variable = |name: &str| git.variable(name);
+        let roots: Vec<PathBuf> = crate::config_context::git_for_windows_roots_in(&variable);
+        let mut path = git.variable_os("PATH");
+        if cfg!(windows) {
+            let home = crate::config_context::home_directory(&variable);
+            let mut folders = crate::config_context::folders_before_path(&roots, home.as_deref());
+            folders.extend(path.iter().flat_map(std::env::split_paths));
+            path = std::env::join_paths(folders).ok().or(path);
+        }
         let mut environment: Vec<(String, String)> = git.instance_variables().to_vec();
         environment.retain(|(key, _)| !is_repository_variable(key));
         Ok(HookSet {
@@ -417,7 +425,7 @@ impl HookSet {
             shell_roots: roots,
             omit_git_dir: false,
             names_git_dir: false,
-            path: git.variable_os("PATH"),
+            path,
             only_from_outside: false,
             stopped: false,
         })
@@ -697,6 +705,10 @@ impl HookSet {
             let run = match started {
                 Ok(mut command) => {
                     self.surround(&mut command, extra_environment);
+                    // (`bin\sh.exe` sets it by itself)
+                    if cfg!(windows) && self.shell.as_ref().is_none_or(|shell| shell != command.get_program()) {
+                        command.envs(self.path.iter().map(|path| ("PATH", path)));
+                    }
                     let run = spawn_and_wait(command, stdin, cancel, name);
                     self.stopped |= run.as_ref().is_err_and(crate::cancel::is_cancelled);
                     run?
@@ -757,10 +769,7 @@ impl HookSet {
             let mut line = word.into_os_string();
             line.push(" \"$@\"");
             let mut command = Command::new(self.shell_for(label)?);
-            let words = ["-c".into(), line, label.into()];
-            let added =
-                program_arguments::add(&mut command, words.into_iter().chain(arguments.iter().map(OsString::from)));
-            return Ok(added.map(|()| command));
+            return Ok(program_arguments::add_line(&mut command, &line, label, arguments).map(|()| command));
         }
         if cfg!(windows) {
             let Some(found) = program_on_windows(&word, &self.working, self.path.as_deref()) else {

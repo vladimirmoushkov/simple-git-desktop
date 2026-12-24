@@ -87,6 +87,7 @@ fn at(dir: &Path, id: &str) {
 
 /// Everything of a side that must be Git's.
 fn state(dir: &Path) -> String {
+    common::cache_tree::assert_right(dir);
     let status = git_ok(dir, &["status", "--porcelain=v2", "--untracked-files=all"]);
     let head = if dir.join("sub/.git").exists() { head_id(&dir.join("sub")) } else { "not checked out".to_string() };
     let folder = std::fs::symlink_metadata(dir.join("sub")).is_ok_and(|meta| meta.is_dir());

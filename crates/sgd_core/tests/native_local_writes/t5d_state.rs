@@ -114,7 +114,7 @@ fn the_files_of_a_stopped_merge_match_git() {
     let computed = compute(&repo, ours, theirs).unwrap().unwrap();
     let paths: Vec<String> = computed.conflicts.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
     refuse_settings(&repo).unwrap();
-    let message = conflicts_hint(&merge_message("feature", Some("main")), &paths, b'#');
+    let message = conflicts_hint(&merge_message("feature", Some("main")), &paths, b'#', false);
     write_merge_stop(&repo, &MergeStop { head: ours, merge_heads: vec![theirs], message, auto_merge: None }).unwrap();
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "ORIG_HEAD"] {
         assert_eq!(file(&oracle, name), file(&native, name), "{name}");
@@ -207,6 +207,8 @@ fn pick_labels_and_the_origin_line_match_git() {
         let original = git_ok(&d, &["cat-file", "commit", "HEAD"]);
         let original = original.split_once("\n\n").unwrap().1.to_string();
         git_ok(&d, &["switch", "-q", "main"]);
+        // (what is recorded is the text before it is cleaned; tests/native_pick_message.rs has the other settings)
+        git_ok(&d, &["config", "commit.cleanup", "verbatim"]);
         let out = git_dated_try(&d, T0 + 2, &["cherry-pick", "-x", &picked]);
         assert!(out.ok(), "{}", out.text());
         let result = git_ok(&d, &["cat-file", "commit", "HEAD"]);
@@ -240,8 +242,12 @@ fn pick_conflict_files_and_state_match_git() {
     assert_eq!(String::from_utf8_lossy(&rendered), String::from_utf8_lossy(&std::fs::read(oracle.join("f")).unwrap()));
     // the message file
     let original = String::from_utf8_lossy(picked.message_bytes()).into_owned();
-    let message =
-        conflicts_hint(&cherry_pick_message(&original, &picked.id().to_string(), true, b'#'), &["f".to_string()], b'#');
+    let message = conflicts_hint(
+        &cherry_pick_message(&original, &picked.id().to_string(), true, b'#'),
+        &["f".to_string()],
+        b'#',
+        false,
+    );
     assert_eq!(file(&oracle, "MERGE_MSG").unwrap(), message);
     assert_eq!(file(&oracle, "CHERRY_PICK_HEAD").unwrap(), format!("{}\n", picked.id()));
     // diff3: the base label

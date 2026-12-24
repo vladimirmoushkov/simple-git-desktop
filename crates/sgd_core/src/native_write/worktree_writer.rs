@@ -532,6 +532,8 @@ pub(super) struct Prepared {
     pub cancel: crate::Cancel,
     /// The index goes with the working folder (see [`Token::without_the_index`]).
     pub index_goes: bool,
+    /// What the proof has to tell the person about files that the move leaves alone.
+    pub notices: Vec<String>,
 }
 
 impl Prepared {
@@ -2631,7 +2633,7 @@ fn apply_counting(
         let Made { files, folders, .. } = Made::take(made);
         Stopped { notices, cause, changed, created: files, created_folders: folders, cancelled: false }
     };
-    let mut notices: Vec<String> = Vec::new();
+    let mut notices: Vec<String> = prepared.notices.clone();
     let mut changed = false;
     let writes: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_some()).collect();
     let removals: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_none()).collect();

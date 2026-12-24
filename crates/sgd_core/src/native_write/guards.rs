@@ -41,6 +41,10 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
 /// encoding other than UTF-8, `commit.cleanup=scissors`, and (with `commit.cleanup=strip`, the only mode in which the
 /// comment character matters for a message given on the command line) a comment character that is `auto`.
 pub(super) fn unsupported_text_setting(config: &Config) -> Option<(String, String)> {
+    unsupported_text_setting_of(config, false)
+}
+
+fn unsupported_text_setting_of(config: &Config, strips: bool) -> Option<(String, String)> {
     let encoding = config.get_entry("i18n.commitencoding").ok().filter(|entry| entry.has_value());
     if let Some(encoding) = encoding.map(|entry| String::from_utf8_lossy(entry.value_bytes()).into_owned())
         && !encoding.eq_ignore_ascii_case("utf-8")
@@ -51,7 +55,7 @@ pub(super) fn unsupported_text_setting(config: &Config) -> Option<(String, Strin
             format!("i18n.commitEncoding is {encoding}, and only UTF-8 commits can be made here"),
         ));
     }
-    let cleanup = config.get_string("commit.cleanup").ok();
+    let cleanup = if strips { Some("strip".to_string()) } else { config.get_string("commit.cleanup").ok() };
     if cleanup.as_deref() == Some("scissors") {
         return Some(("commit.cleanup".into(), "commit.cleanup is scissors, which is not available yet".into()));
     }
@@ -63,8 +67,9 @@ pub(super) fn unsupported_text_setting(config: &Config) -> Option<(String, Strin
         return Some((
             setting.name.clone(),
             format!(
-                "{} is {value}, which cannot tell the comments of a commit message (commit.cleanup is strip)",
-                setting.name
+                "{} is {value}, which cannot tell the comments of a commit message ({})",
+                setting.name,
+                if strips { "a pick that is continued loses them" } else { "commit.cleanup is strip" }
             ),
         ));
     }
@@ -134,11 +139,12 @@ pub fn refuse_valueless(config: &Config, operation: &str, keys: &[&str]) -> Resu
 pub const COMMIT_STRING_SETTINGS: [&str; 6] =
     ["commit.cleanup", "core.commentchar", "core.commentstring", "i18n.commitencoding", "user.name", "user.email"];
 
-/// Signing is not asked here: `signing::Signer` answers for it.
-pub fn refuse_commit_settings(repo: &Repository, operation: &str) -> Result<()> {
+/// Signing is not asked here: `signing::Signer` answers for it. `strips`: the message loses its comments whatever
+/// `commit.cleanup` says.
+pub fn refuse_commit_settings(repo: &Repository, operation: &str, strips: bool) -> Result<()> {
     let config = repo.config()?;
     refuse_valueless(&config, operation, &COMMIT_STRING_SETTINGS)?;
-    match unsupported_text_setting(&config) {
+    match unsupported_text_setting_of(&config, strips) {
         Some((_, reason)) => Err(unsupported_error(operation.to_string(), reason)),
         None => Ok(()),
     }

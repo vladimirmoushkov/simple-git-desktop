@@ -279,7 +279,10 @@ fn a_command_starts_as_git_starts_it() {
         if !well {
             let said = format!("{:#}", run.error.as_ref().unwrap());
             assert!(said.contains("hook.w"), "{said}");
-            assert!(command.is_empty() || !said.contains(command), "{command}: {said}");
+            // (on Windows `sh` reads any file, and its own complaint begins with the file's name)
+            let work = slashes(&run.folders[1].canonicalize().unwrap()).replace("//?/", "");
+            let own = said.replace(&format!("{work}/./a.txt: line 1:"), "");
+            assert!(command.is_empty() || !own.contains(command), "{command}: {said}");
         }
     }
 }
@@ -431,12 +434,17 @@ fn source(dir: &Path) {
     git_dated_ok(dir, T0 + 20, &["tag", "-a", "-m", "v", "v1"]);
 }
 
-/// The notes with the folder of the side taken out.
+/// The notes with the folder of the side taken out. (On Windows `sh` calls the temporary folder `/tmp`: only the folder of
+/// the side itself goes there, so that both have to say it in the same way.)
 fn notes(note: &Path, root: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(note).unwrap_or_default();
     let _ = std::fs::remove_file(note);
     let real = slashes(&root.canonicalize().unwrap());
-    text.lines().map(|line| line.replace(&real, "ROOT").replace(&slashes(root), "ROOT")).collect()
+    let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_string();
+    let test = name(root.parent().unwrap());
+    let side = format!("{test}/{}", name(root));
+    let whole = |line: &str| line.replace(&real, "ROOT").replace(&slashes(root), "ROOT").replace(&side, "SIDE");
+    text.lines().map(whole).collect()
 }
 
 /// The person's configuration and a template folder that both have hooks.
@@ -519,7 +527,8 @@ fn a_hook_that_refuses_a_new_repository_leaves_none_and_one_that_fails_last_leav
     assert!(!git.exists() && !engine.exists());
     // a folder that was there stays, empty
     std::fs::create_dir(&engine).unwrap();
-    engine_clones(&from, &engine).unwrap_err();
+    let error = engine_clones(&from, &engine).unwrap_err();
+    assert!(hook_failed(&error).is_some(), "{error:#}");
     assert_eq!(std::fs::read_dir(&engine).unwrap().count(), 0);
     let made = sb.path("made").join("deep");
     let error = native().initialize(&made).unwrap_err();
@@ -720,7 +729,10 @@ fn a_repository_of_another_owner_runs_no_hook() {
     assert!(go().is_err());
     assert!(!note.exists());
     assert_eq!(message(&dir), "one\n\n");
-    git_ok(&dir, &["config", "--file", &slashes(&environment().global), "safe.directory", &slashes(&dir)]);
+    // (the folder's own name, as the refusal gives it: libgit2 compares the text, and on Windows the temporary folder can
+    // be written with short names)
+    let whole = slashes(&dir.canonicalize().unwrap()).replace("//?/", "");
+    git_ok(&dir, &["config", "--file", &slashes(&environment().global), "safe.directory", &whole]);
     go().unwrap();
     drop(another);
     assert_eq!(std::fs::read_to_string(&note).unwrap(), "ran\n");

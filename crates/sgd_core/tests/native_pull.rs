@@ -49,6 +49,7 @@ fn git_pull(clone: &Path) -> (bool, String) {
 }
 
 fn state(clone: &Path) -> String {
+    common::cache_tree::assert_right(clone);
     format!(
         "{}\n{}\n{}",
         run(clone, &["rev-parse", "HEAD"]),
@@ -851,11 +852,6 @@ fn a_pull_with_merge_autostash_on_is_declined_by_name() {
 #[test]
 fn a_pull_with_submodule_recurse_on_is_declined_by_name() {
     declined("recurse", |clone| drop(run(clone, &["config", "submodule.recurse", "true"])), "submodule.recurse");
-}
-
-#[test]
-fn a_pull_in_a_sparse_checkout_is_declined_by_name() {
-    declined("sparse", |clone| drop(run(clone, &["config", "core.sparseCheckout", "true"])), "sparse");
 }
 
 /// `branch.<name>.mergeoptions` is what Git's merge reads; `--ff-only` of the command line overrides only `--ff` and

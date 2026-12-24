@@ -1522,9 +1522,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 self.report(Progress::phase("Writing objects", true));
                 Ok(())
             });
-            // (called for the first time when the first bytes were given to the transport)
-            callbacks.push_transfer_progress(|current, total, _bytes| {
-                link.mark_pack_sent();
+            // (called for the first time just before the first bytes of the pack go to the transport, which looks for a cancel
+            // after that call: with one the pack stays here, without one it goes out)
+            callbacks.push_transfer_progress(|current, total, bytes| {
                 self.report(Progress {
                     phase: "Writing objects".into(),
                     percent: (total > 0).then(|| (current * 100 / total) as i32),
@@ -1534,6 +1534,9 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                     is_remote: false,
                     detail: None,
                 });
+                if bytes > 0 || !self.cancel.is_cancelled() {
+                    link.mark_pack_sent();
+                }
             });
             callbacks.push_update_reference(|name, status| {
                 match status {
@@ -2310,8 +2313,7 @@ impl Git {
         {
             let failed = |error: git2::Error| git_error(format!("fatal: {}", crate::config_value::said(&error)), 128);
             let mut made = git2::RepositoryInitOptions::new();
-            made.external_template(false);
-            crate::native_write::first_hooks::use_template(self, &mut made)?;
+            crate::native_write::template::Template::chosen(self, base)?.prepare(&stage.join(".git"), &mut made)?;
             let repo = Repository::init_opts(stage, &made).map_err(failed)?;
             crate::native_write::sharing::new_repository(repo.path(), "clone a repository")?;
             // (hooks that cannot be run are refused before the connection)

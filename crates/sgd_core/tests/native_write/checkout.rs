@@ -150,6 +150,7 @@ struct State {
 }
 
 fn state(dir: &Path) -> State {
+    crate::common::cache_tree::assert_right(dir);
     fn walk(base: &Path, at: &Path, files: &mut Vec<(String, Vec<u8>)>, dirs: &mut Vec<String>) {
         for entry in std::fs::read_dir(at).unwrap().flatten() {
             let path = entry.path();

@@ -1035,9 +1035,10 @@ pub(crate) fn read_status_stoppable(
 
 /// The whole status, every untracked file on its own, what changed inside submodules included, and no renames. Files that
 /// Git was told not to look at (assume-unchanged, skip-worktree) are looked at here, unlike in `git status`: this one is
-/// asked for what goes with a folder.
+/// asked for what goes with a folder. So every tracked file is read, too, whatever its times say: an edit made in the same
+/// step of the clock as the record of the file has the same ones (`an_edit_that_no_time_tells_is_counted_and_kept`).
 pub(crate) fn whole_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
-    read_status_with(git, location, Rows::Whole, &|| false)
+    read_status_with(git, location, Rows::Read, &|| false)
 }
 
 /// Whether a tracked file of the checkout changed: the rows of [`whole_status`] for tracked files, or only the first of
@@ -1053,6 +1054,8 @@ enum Rows {
     Workspace,
     /// Everything in a submodule, without renames (`--no-renames`).
     Whole,
+    /// As `Whole`, and no file is taken for unchanged before it was read.
+    Read,
     /// As `Whole`, without untracked files; one row is enough ([`tracked_status`]).
     Tracked,
 }
@@ -1174,7 +1177,7 @@ fn read_status_from(
     match &index {
         Some(index) => {
             // (the whole status compares what is there beside a sparse checkout itself, below)
-            let sparse = rows != Rows::Whole
+            let sparse = !matches!(rows, Rows::Whole | Rows::Read)
                 && config_bool(&config, "core.sparsecheckout") == Some(true)
                 && config_bool(&config, "sparse.expectfilesoutsideofpatterns") != Some(true);
             exceptions = index_exceptions(
@@ -1362,8 +1365,9 @@ fn read_status_from(
         )?
         .or_decline("the scan of the working folder answered nothing")?,
     };
-    if let (Rows::Whole, Some(index)) = (rows, index.as_deref()) {
-        add_unseen_edits(repo, directory, index, &config, &rules, &mut exceptions, &mut changes)?;
+    if let (Rows::Whole | Rows::Read, Some(index)) = (rows, index.as_deref()) {
+        let every_file = rows == Rows::Read;
+        add_unseen_edits(repo, directory, index, &config, &rules, every_file, &mut exceptions, &mut changes)?;
     }
     let mut scanned_unread: Vec<UnreadPath> = exceptions.unread[unread_before..].to_vec();
     if let (true, Some((area, kept))) = (incremental, &area) {
@@ -2157,14 +2161,27 @@ fn collect_changes(
     Ok(Some(changes))
 }
 
-/// The rows of the files that Git was told not to look at, that are there and are not what the index has. (A submodule with
-/// such a flag is not judged here.)
+/// Whether the index has the pointer of a Git LFS file at `path`.
+fn is_pointer(repo: &Repository, index: &IndexFile, path: &str) -> bool {
+    let id = index.find(path).and_then(|entry| index.oid(entry).ok());
+    let small = |id: &Oid| {
+        let size = repo.odb().and_then(|odb| odb.read_header(*id));
+        size.is_ok_and(|(size, _)| size < crate::lfs::pointer::LIMIT)
+    };
+    let blob = id.filter(small).and_then(|id| repo.find_blob(id).ok());
+    blob.is_some_and(|blob| crate::lfs::pointer::decode(blob.content()).is_some())
+}
+
+/// The rows of the files that Git was told not to look at, or with `every_file` of all that have no row yet, that are there and
+/// are not what the index has. (A submodule is not judged here.)
+#[allow(clippy::too_many_arguments)]
 fn add_unseen_edits(
     repo: &Repository,
     directory: &Path,
     index: &IndexFile,
     config: &git2::Config,
     rules: &ConversionRules<'_>,
+    every_file: bool,
     exceptions: &mut IndexExceptions,
     changes: &mut Vec<Change>,
 ) -> Result<(), Decline> {
@@ -2176,7 +2193,9 @@ fn add_unseen_edits(
     let mut edited: Vec<String> = Vec::new();
     let mut unread: Vec<UnreadPath> = Vec::new();
     let mut compared: Vec<crate::native_stale::Stale> = Vec::new();
-    for path in exceptions.unchecked.iter().filter(|path| !listed.contains(path.as_str())) {
+    let every = index.entries.iter().filter(|entry| every_file && entry.stage == 0).map(|entry| &entry.path);
+    let every = every.filter(|path| !exceptions.unchecked.contains(*path));
+    for path in exceptions.unchecked.iter().chain(every).filter(|path| !listed.contains(path.as_str())) {
         let Some(entry) = index.find(path).filter(|entry| entry.mode != 0o160000) else { continue };
         let full = directory.join(path);
         let metadata = match std::fs::symlink_metadata(&full) {
@@ -2223,6 +2242,8 @@ fn add_unseen_edits(
             stale_verdicts(repo, directory, index, config, rules, compared, &nothing_left_out, false, false)?
         {
             match verdict {
+                // (the file of a pointer whose rule is gone is no edit: `lfs::only_here` compares it with its object)
+                Verdict::Modified if !exceptions.unchecked.contains(&path) && is_pointer(repo, index, &path) => {}
                 Verdict::Modified => edited.push(path),
                 Verdict::Unread(reason) => unread.push(UnreadPath { path, reason }),
                 Verdict::Clean => {}

@@ -5102,12 +5102,14 @@ What is written is the same. Tests: `native_clone_shape`, `native_fetch_differen
  {
  	int error = 0;
  	git_reference *old_ref = NULL;
-@@ -1611,11 +1617,20 @@ static int cmp_old_ref(int *cmp, git_refdb_backend *backend, const char *name,
+@@ -1611,11 +1617,22 @@ static int cmp_old_ref(int *cmp, git_refdb_backend *backend, const char *name,
  		return 0;
  
  	if ((error = refdb_fs_backend__lookup(&old_ref, backend, name)) < 0) {
 +		if (error == GIT_ENOTFOUND && found) {
-+			git_oid_clear(found, GIT_CONTAINER_OF(backend, refdb_fs_backend, parent)->oid_type);
++			refdb_fs_backend *fs = GIT_CONTAINER_OF(backend, refdb_fs_backend, parent);
++
++			git_oid_clear(found, fs->oid_type);
 +			*has_found = true;
 +		}
  		if (error == GIT_ENOTFOUND && old_id && git_oid_is_zero(old_id))
@@ -5123,7 +5125,7 @@ What is written is the same. Tests: `native_clone_shape`, `native_fetch_differen
  	/* If the types don't match, there's no way the values do */
  	if (old_id && old_ref->type != GIT_REFERENCE_DIRECT) {
  		*cmp = -1;
-@@ -1718,8 +1733,10 @@ static int refdb_fs_backend__write_tail(
+@@ -1718,8 +1735,10 @@ static int refdb_fs_backend__write_tail(
  	int error = 0, cmp = 0, should_write;
  	const char *new_target = NULL;
  	const git_oid *new_id = NULL;
@@ -5135,7 +5137,7 @@ What is written is the same. Tests: `native_clone_shape`, `native_fetch_differen
  		goto on_error;
  
  	if (cmp) {
-@@ -1733,7 +1750,7 @@ static int refdb_fs_backend__write_tail(
+@@ -1733,7 +1752,7 @@ static int refdb_fs_backend__write_tail(
  	else
  		new_id = &ref->target.oid;
  
@@ -5144,7 +5146,7 @@ What is written is the same. Tests: `native_clone_shape`, `native_fetch_differen
  	if (error < 0 && error != GIT_ENOTFOUND)
  		goto on_error;
  
-@@ -1751,7 +1768,9 @@ static int refdb_fs_backend__write_tail(
+@@ -1751,7 +1770,9 @@ static int refdb_fs_backend__write_tail(
  			goto on_error;
  
  		if (should_write &&
@@ -5155,7 +5157,7 @@ What is written is the same. Tests: `native_clone_shape`, `native_fetch_differen
  			goto on_error;
  
  		/* Simple Git Desktop: also when the branch has no log (README.md, patch 19) */
-@@ -1871,7 +1890,7 @@ static int refdb_fs_backend__delete_tail(
+@@ -1871,7 +1892,7 @@ static int refdb_fs_backend__delete_tail(
  	int error = 0, cmp = 0;
  	bool packed_deleted = 0;
  

@@ -28,7 +28,6 @@ mod file_mode;
 mod history;
 mod history_search;
 mod hunk_name;
-mod names_above;
 mod ignore_lines;
 mod index;
 mod inventory;
@@ -39,6 +38,7 @@ pub mod locations;
 mod message_text;
 mod model;
 mod mutation;
+mod names_above;
 mod native;
 mod native_conflict_side;
 mod native_diff_drivers;
@@ -172,8 +172,6 @@ pub use network_auth::{
     StoredCredential, SystemCredentialStore, normalize_origin, origin_of,
 };
 #[doc(hidden)]
-pub use network_ssh_address::arguments_for_ssh;
-#[doc(hidden)]
 pub use network_clone_files::{
     set_clone_own_writer_for_tests, set_clone_rewrite_panic_for_tests, set_clone_worker_panic_for_tests,
 };
@@ -183,6 +181,8 @@ pub use network_error::{
     UntrustedCertificate, certificate_changed, host_key_changed, needs_passphrase, needs_sign_in, network_refused,
     push_unsure, redirect_refused, ssh_question, timed_out, unknown_host_key, untrusted_certificate,
 };
+#[doc(hidden)]
+pub use network_ssh_address::arguments_for_ssh;
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;
 pub use reads::status_arguments;
@@ -190,9 +190,9 @@ pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
 pub use settings::looks_like_commit_id;
 pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, SpeedUpPlatform, parse_git_build};
 pub use ssh_askpass::answer_ssh_question;
-pub use startup::{StartupRead, StartupResult, start_read};
 #[doc(hidden)]
 pub use stamp::{file_state, index_state};
+pub use startup::{StartupRead, StartupResult, start_read};
 pub use stash::STASH_LIST_CHANGED;
 pub use submodule_details::parse_declarations;
 pub use submodule_remove::LostWithSubmodule;

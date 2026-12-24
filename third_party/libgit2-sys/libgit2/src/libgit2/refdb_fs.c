@@ -1616,7 +1616,9 @@ static int cmp_old_ref(int *cmp, git_refdb_backend *backend, const char *name,
 
 	if ((error = refdb_fs_backend__lookup(&old_ref, backend, name)) < 0) {
 		if (error == GIT_ENOTFOUND && found) {
-			git_oid_clear(found, GIT_CONTAINER_OF(backend, refdb_fs_backend, parent)->oid_type);
+			refdb_fs_backend *fs = GIT_CONTAINER_OF(backend, refdb_fs_backend, parent);
+
+			git_oid_clear(found, fs->oid_type);
 			*has_found = true;
 		}
 		if (error == GIT_ENOTFOUND && old_id && git_oid_is_zero(old_id))

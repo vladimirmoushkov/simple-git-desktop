@@ -341,14 +341,14 @@ const OPERATIONS: [Operation; 21] = [
         prepare: NOTHING,
         command: &["merge", "-q", "--no-edit", "side"],
         action: |git, d| merge(git, d, "side"),
-        refused: &["reference-transaction"],
+        refused: &[],
     },
     Operation {
         name: "merge, a fast-forward",
         prepare: NOTHING,
         command: &["merge", "-q", "ahead"],
         action: |git, d| merge(git, d, "ahead"),
-        refused: &["reference-transaction"],
+        refused: &[],
     },
     Operation {
         name: "abort a merge",
@@ -357,7 +357,7 @@ const OPERATIONS: [Operation; 21] = [
         action: |git, d| {
             git.abort_merge(&location(d), &git.count_lost_with_merge(&location(d))?, None, &Cancel::new()).map(drop)
         },
-        refused: &["reference-transaction"],
+        refused: &[],
     },
     Operation {
         name: "cherry-pick",
@@ -367,7 +367,7 @@ const OPERATIONS: [Operation; 21] = [
             let side = git_ok(d, &["rev-parse", "side"]).trim().to_string();
             git.cherry_pick(&location(d), &[side], &CherryPickOptions::default(), None, &Cancel::new()).map(drop)
         },
-        refused: &["reference-transaction"],
+        refused: &[],
     },
     Operation {
         name: "undo",
@@ -392,7 +392,7 @@ const OPERATIONS: [Operation; 21] = [
         prepare: EDITED,
         command: &["stash", "push", "-q"],
         action: |git, d| git.stash(&location(d), None, true, &Cancel::new()).map(drop),
-        refused: &["reference-transaction"],
+        refused: &[],
     },
     Operation {
         name: "apply a stash",
@@ -422,7 +422,7 @@ const OPERATIONS: [Operation; 21] = [
         action: |git, d| {
             git.add_worktree(&location(d), &d.with_file_name("linked"), "side", None, None, &Cancel::new())
         },
-        refused: &["reference-transaction", "post-index-change"],
+        refused: &[],
     },
     Operation {
         name: "fetch",

@@ -309,11 +309,7 @@ impl<'a> Disk<'a> {
                     }
                     if failed { Listed::Unreadable } else { Listed::Folder(Listing { names, folded: None }) }
                 }
-                Err(error)
-                    if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
-                {
-                    Listed::Missing
-                }
+                Err(error) if crate::not_there::is_absent(&error) => Listed::Missing,
                 Err(_) => Listed::Unreadable,
             };
             self.listings.insert(folder.to_path_buf(), listed);
@@ -374,7 +370,7 @@ impl<'a> Disk<'a> {
             if !exact {
                 return match std::fs::symlink_metadata(&next) {
                     Ok(_) => Look::OtherSpelling,
-                    Err(error) if is_absent(&error) => Look::Missing,
+                    Err(error) if crate::not_there::is_absent(&error) => Look::Missing,
                     Err(_) => Look::Unreadable(self.relative(&next)),
                 };
             }
@@ -391,7 +387,7 @@ impl<'a> Disk<'a> {
                 Some(part) => *part,
                 None => {
                     let judged = match std::fs::symlink_metadata(&next) {
-                        Err(error) if is_absent(&error) => return Look::Missing,
+                        Err(error) if crate::not_there::is_absent(&error) => return Look::Missing,
                         Err(_) => return Look::Unreadable(self.relative(&next)),
                         Ok(meta) if writer::is_link(&meta, &next) => Part::Linked,
                         Ok(meta) if meta.is_dir() => Part::Dir,
@@ -563,11 +559,6 @@ fn on_disk_spelling(workdir: &Path, relative: &str) -> Option<String> {
     Some(spelled.join("/"))
 }
 
-/// Only this means "there is nothing": a name that cannot be looked at is unknown, not absent.
-fn is_absent(error: &std::io::Error) -> bool {
-    matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
-}
-
 /// Everything below `folder` (relative `relative`) that is not a file `covered` names: untracked and ignored files, and
 /// embedded repositories (listed as the folder, not file by file, and flagged). Empty folders are nothing.
 fn uncovered_below(
@@ -580,7 +571,7 @@ fn uncovered_below(
 ) {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+        Err(error) if crate::not_there::is_absent(&error) => {
             return;
         }
         Err(_) => {
@@ -605,7 +596,7 @@ fn uncovered_below(
         let meta = match std::fs::symlink_metadata(entry.path()) {
             Ok(meta) => meta,
             // gone since it was listed: nothing there
-            Err(error) if is_absent(&error) => continue,
+            Err(error) if crate::not_there::is_absent(&error) => continue,
             Err(_) => {
                 unreadable.push(path);
                 continue;
@@ -773,14 +764,14 @@ pub(super) fn content_id(
     if entry.mode == SYMLINK {
         let bytes = match std::fs::read_link(&full) {
             Ok(target) if symlinks => link_bytes(&target),
-            _ => std::fs::read(&full).map_err(|e| super::path_removal::reason(&e))?,
+            _ => crate::plain_file::read(&full).map_err(|e| super::path_removal::reason(&e))?,
         };
         return ids.hash(git2::ObjectType::Blob, &bytes).map_err(|e| e.message().to_string());
     }
     // A file whose reading is denied cannot be proved to hold what the index says: like Git, which then takes it as
     // changed, this is told apart from other failures (the caller words it as local changes).
-    if let Err(error) = std::fs::File::open(&full)
-        && error.kind() == std::io::ErrorKind::PermissionDenied
+    if let Err(error) = crate::plain_file::open(&full)
+        && (error.kind() == std::io::ErrorKind::PermissionDenied || crate::plain_file::is_other_kind(&error))
     {
         return Err(CHANGED_UNREAD.to_string());
     }
@@ -793,7 +784,7 @@ pub(super) fn content_id(
         .ok()
         .filter(|meta| meta.len() > writer::LARGE_FILE)
         .map(|_| LARGE_READS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    let bytes = std::fs::read(&full).map_err(|e| super::path_removal::reason(&e))?;
+    let bytes = crate::plain_file::read(&full).map_err(|e| super::path_removal::reason(&e))?;
     let mut quiet = *converter;
     quiet.safecrlf = crate::native_patch::convert::SafeCrlf::Off;
     let id = entry.id;
@@ -901,10 +892,7 @@ fn disk_holds(workdir: &Path, path: &str, expected: &[u8], symlinks: bool, mode:
     }
     // compared as it is read: a large file is never held whole
     use std::io::Read;
-    if std::fs::symlink_metadata(&full).is_ok_and(|meta| crate::native_ignore::is_special(&meta.file_type())) {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(&full) else { return false };
+    let Ok(mut file) = crate::plain_file::open(&full) else { return false };
     if file.metadata().map_or(true, |meta| meta.len() != expected.len() as u64) {
         return false;
     }
@@ -1446,8 +1434,6 @@ pub(crate) fn prove_move_with(
         })
         .collect();
     let stop = AtomicBool::new(false);
-    let traces = !written_lfs.is_empty() || worktree_lfs::may_have_contents(repo, &config);
-    let may_have_contents = request.reading.looks_at_contents(traces);
     let stats = parallel_with(&candidates, &stop, Vec::new, |buffer, (at, entry)| {
         let checked = stat_check(
             &workdir.join(&jobs[*at].path),
@@ -1462,9 +1448,10 @@ pub(crate) fn prove_move_with(
         // move is refused before it can write over the file, as `git checkout` refuses it (test
         // `generated_assume_unchanged_and_skip_worktree_files_are_judged_like_git_does`)
         let stat = if entry.not_looked_at() && matches!(checked, Stat::Differs) { Stat::Changed } else { checked };
-        // The same size and times say that Git takes it for unchanged, not that its content is anywhere else
-        let in_git = !may_have_contents
-            || !matches!(stat, Stat::Same)
+        // The same size and times say that Git takes it for unchanged, not that its content is anywhere else. Nothing in the
+        // repository tells for certain that no file has a content of Git LFS: its folder, its setting and the rule can be gone
+        // (tests/native_lfs_switch.rs, `the_only_copy_is_stored_also_when_nothing_else_tells_of_git_lfs`)
+        let in_git = !matches!(stat, Stat::Same)
             || entry.mode == SYMLINK
             || holds_its_blob(&workdir.join(&jobs[*at].path), entry, buffer);
         (stat, in_git)
@@ -1504,7 +1491,8 @@ pub(crate) fn prove_move_with(
             }
         }
     }
-    let verdicts = parallel_with(
+    let verdicts = writer::parallel_sized(
+        hashed.iter().map(|(_, entry, _)| u64::from(entry.size)).sum(),
         &hashed,
         &stop,
         || Repository::open(workdir).ok(),
@@ -1515,6 +1503,8 @@ pub(crate) fn prove_move_with(
             content_id(worker_repo, &converter, workdir, &jobs[*at].path, entry, *plan, settings.symlinks)
                 .map(|id| id == entry.id)
         },
+        &|| {},
+        1,
     );
     for ((at, _, _), verdict) in hashed.iter().zip(verdicts) {
         match verdict {
@@ -1528,7 +1518,8 @@ pub(crate) fn prove_move_with(
             None => {}
         }
     }
-    let states = parallel_with(
+    let states = writer::parallel_sized(
+        hashed_lfs.iter().map(|(_, entry, _)| u64::from(entry.size)).sum(),
         &hashed_lfs,
         &stop,
         || Repository::open(workdir).ok(),
@@ -1538,6 +1529,8 @@ pub(crate) fn prove_move_with(
             }
             None => Err("the repository could not be opened".to_string()),
         },
+        &|| {},
+        1,
     );
     request.reading.check()?;
     let mut going: Vec<(usize, crate::lfs::pointer::Pointer)> = Vec::new();
@@ -1639,8 +1632,10 @@ pub(crate) fn prove_move_with(
             format!("{}: {}; nothing was changed", MISSING, shown(&absent)),
         ));
     }
+    // (only Windows lets another program's open file stand in the way: see `can_replace`)
     let replaceable: Vec<&Job> = jobs
         .iter()
+        .filter(|_| cfg!(windows))
         .filter(|job| matches!(job.seen.kind, Kind::File | Kind::Link) && !job.already && job.old.is_some())
         .collect();
     // the look's open answered it for most files (delete access given, or refused for sharing); the others are asked now

@@ -15,8 +15,8 @@
 //!
 //! Before anything is created this refuses, by name, what it does not reproduce: a filter other than Git LFS or a
 //! `working-tree-encoding` in the tree to check out, `core.sparseCheckout`, `extensions.worktreeConfig`,
-//! `worktree.useRelativePaths`, an active `reference-transaction` or `post-index-change` hook, a tag of the branch's
-//! name. A failure at any step removes
+//! `worktree.useRelativePaths`, a tag of the branch's name. The `reference-transaction` hook is asked about the new branch
+//! and HEAD before there is a file. A failure at any step, a no of the hook too, removes
 //! exactly what this call created (Git leaves the new branch behind when the folder is refused; this does not).
 //! `post-checkout` runs in the new folder as Git runs it (no `GIT_DIR`), and a failing one is reported after the
 //! worktree is complete, never rolled back.
@@ -28,7 +28,7 @@ use crate::model::{RepositoryLocation, Worktree};
 use crate::native_write::checkout_guards::{self, Change};
 use crate::native_write::config_text::{Written, read_text, with_left};
 use crate::native_write::guards::{self, BranchVerb, UsesOf, branch_in_use_error, branch_uses};
-use crate::native_write::hooks::{HookFailed, HookSet, Strength};
+use crate::native_write::hooks::{HookFailed, HookSet, RefTransaction, Strength};
 use crate::native_write::identity::{self, Ident};
 use crate::native_write::index_txn::IndexTxn;
 use crate::native_write::new_branch::{self, Follows};
@@ -502,22 +502,29 @@ fn refuse_unreproduced(ctx: &Context, mut hooks: HookSet) -> Result<HookSet> {
             ));
         }
     }
-    refuse_unreproduced_hooks(&mut hooks)?;
+    hooks.ensure_runnable(ADD, &["post-checkout", "reference-transaction", "post-index-change"])?;
     Ok(hooks)
 }
 
-fn refuse_unreproduced_hooks(hooks: &mut HookSet) -> Result<()> {
-    hooks.ensure_runnable(ADD, &["post-checkout", "reference-transaction", "post-index-change"])?;
-    for hook in ["reference-transaction", "post-index-change"] {
-        if hooks.is_active(hook) {
-            return Err(unsupported_error(
-                ADD,
-                format!(
-                    "the {hook} hook is active, and Git would run it several times while it makes a worktree; nothing was changed"
-                ),
-            ));
-        }
+/// Takes back what was made. A hook that has heard of the new branch hears that it is gone: it is told, not asked.
+fn take_back(journal: &mut Journal, ctx: &Context, hooks: &mut HookSet) -> Vec<String> {
+    let made = journal.branch.clone();
+    let left = journal.undo(ctx);
+    if let Some((full, id)) = made
+        && ctx.repo.find_reference(&full).is_err()
+    {
+        RefTransaction::deletion(id, &full).committed(hooks);
     }
+    left
+}
+
+/// `post-index-change` is the hook of the new worktree, by its own settings (an `includeIf`). What stops Git there takes
+/// the worktree back.
+fn index_was_written(git: &Git, work: &Path) -> Result<()> {
+    let repo = Repository::open(work).map_err(|e| crate::native_write::fatal(&e))?;
+    let mut hooks = HookSet::locate(git, &repo, ADD)?;
+    hooks.ensure_runnable(ADD, &["post-index-change"])?;
+    crate::native_write::hooks::index_changed(&mut hooks, true);
     Ok(())
 }
 
@@ -690,6 +697,7 @@ pub(crate) fn add(
             git,
             &ctx,
             &mut journal,
+            &mut hooks,
             &BuildRequest {
                 path,
                 path_text: &path_text,
@@ -715,18 +723,12 @@ pub(crate) fn add(
     let (admin, work) = match outcome {
         Ok(done) => done,
         Err(error) => {
-            return Err(with_left(error, &journal.undo(&ctx)));
+            return Err(with_left(error, &take_back(&mut journal, &ctx, &mut hooks)));
         }
     };
     let _ = admin;
-    // Git asks the configuration of the new worktree for the other two hooks (an `includeIf` can bring some that the
-    // checkout this came from has not): those take the worktree back, as they are refused above
-    let theirs = Repository::open(&work)
-        .map_err(|e| crate::native_write::fatal(&e))
-        .and_then(|repo| HookSet::locate(git, &repo, ADD))
-        .and_then(|mut hooks| refuse_unreproduced_hooks(&mut hooks));
-    if let Err(error) = theirs {
-        return Err(with_left(error, &journal.undo(&ctx)));
+    if let Err(error) = index_was_written(git, &work) {
+        return Err(with_left(error, &take_back(&mut journal, &ctx, &mut hooks)));
     }
     // post-checkout is the one of the checkout this came from, and runs in the new folder, as with Git
     hooks.run_in(&work);
@@ -800,23 +802,25 @@ fn write(path: &Path, text: &str) -> Result<()> {
 }
 
 /// Everything that changes the disk; returns the admin folder and the working folder.
-fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest<'_>) -> Result<(PathBuf, PathBuf)> {
+fn build(
+    git: &Git,
+    ctx: &Context,
+    journal: &mut Journal,
+    hooks: &mut HookSet,
+    request: &BuildRequest<'_>,
+) -> Result<(PathBuf, PathBuf)> {
     let BuildRequest { path, existing, branch, full_branch, target, who, cancel, .. } = *request;
     // the branch, then its settings
     if let Some(start) = request.new_start {
         // a configuration that cannot be read stops the call before the branch is made
         read_text(&ctx.common.join("config"))?;
-        identity::update_ref(
-            &ctx.repo,
-            full_branch,
-            start.id,
-            None,
-            who,
-            &format!("branch: Created from {}", start.typed),
-        )
-        .map_err(|e| match e.code() {
-            ErrorCode::Exists => git_error(format!("fatal: a branch named '{branch}' already exists"), 255),
-            _ => crate::native_write::fatal(&e),
+        let announced = RefTransaction::creation(start.id, full_branch);
+        announced.around(hooks, cancel, || {
+            let reason = format!("branch: Created from {}", start.typed);
+            identity::update_ref(&ctx.repo, full_branch, start.id, None, who, &reason).map_err(|e| match e.code() {
+                ErrorCode::Exists => git_error(format!("fatal: a branch named '{branch}' already exists"), 255),
+                _ => crate::native_write::fatal(&e),
+            })
         })?;
         journal.branch = Some((full_branch.to_string(), start.id));
         if let Some(follows) = request.follows {
@@ -870,7 +874,9 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
     // (these two keep the mode of the umask in a shared repository, as with Git)
     crate::written::write(admin.join("gitdir"), format!("{work_text}/.git\n")).map_err(|e| io_fatal(&e))?;
     crate::written::write(admin.join("commondir"), "../..\n").map_err(|e| io_fatal(&e))?;
-    write(&admin.join("HEAD"), &format!("ref: {full_branch}\n"))?;
+    // (Git asks about HEAD before there is a file, too)
+    RefTransaction::symbolic(Format::of_id(target), full_branch.as_bytes(), "HEAD")
+        .around(hooks, cancel, || write(&admin.join("HEAD"), &format!("ref: {full_branch}\n")))?;
     step("add:checkout")?;
     cancel.check()?;
     // the files and the index, under an `index.lock` of ours: nobody else's index write is overwritten, and a failure or

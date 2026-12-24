@@ -1,9 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 in fifty-eight files
-(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `transports/httpclient.c`, `transports/httpclient.h`, `stream.h`, `streams/openssl.c`, `util/net.c`, `config.c`, `config_file.c`, `transports/credential.c`, `transports/ssh_libssh2.c`, `include/git2/credential.h`, `attr.c`, `diff_generate.c`, `repository.c`, `index.c`,
-`deps/reftable/reftable-system.h`, `deps/reftable/reftable-stack.h`, `deps/reftable/stack.c`, `deps/reftable/system.c`, `deps/reftable/writer.c`, `refdb.c`, `refdb.h`, `refdb_fs.c`, `transaction.c`, `refdb_reftable.c`,
-`include/git2/sys/refdb_backend.h`, `merge_file.c`, `include/git2/merge.h`, `revwalk.c`, `util/win32/posix_w32.c`, `streams/socket.c`, `streams/socket.h`, `include/git2/sys/stream.h`, `transports/httpparser.h`, `util/filebuf.c`, `util/filebuf.h`, `fetch.c`, `util/futils.c`, `util/posix.h`, `util/posix.c`, `odb_loose.c`, `indexer.c`, `pack-objects.c`, `pack-objects.h`, `pack.c`, `pack.h`, `odb.c`, `odb.h`, `odb_pack.c`, `tree.c`, `transports/local.c`, `checkout.c`, `remote.c`, `transports/smart.h`, `transports/smart.c`, `transports/smart_protocol.c`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.19.0+2.0.0** (libgit2 2.0.0) with changes to libgit2 (every changed file has its
+diff below: `grep '^+++ b/' README.md`) and declarations in the crate's `lib.rs` (patches 5, 9 and 16); the list below says which change does what. It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (821 files),
 plus this README; the `.crate` file's SHA-256 (`0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750`)
 is the `checksum` crates.io's API gives for that version. Patches 1 to 6 were written against 0.18.8+1.9.7; they apply
@@ -8868,7 +8866,7 @@ Test: `cargo test -p sgd_core --test native_push_connection` (with `SIMPLE_GIT_D
  # define git_http_parser_resume(parser) llhttp_resume(parser)
  # define git_http_parser_remain_after_pause(parser) 0
 
-### 49. config_file.c, repository.c and repository.h (`includeIf "worktree:"` and `"worktree/i:"`)
+### 49. config_file.c, config.h, repository.c and repository.h (`includeIf "worktree:"` and `"worktree/i:"`)
 
 Git 2.56.1 includes a file when the working tree matches the pattern of `includeIf "worktree:<pattern>"` (`worktree/i:`
 ignores case). libgit2 knew neither and passed over them without a word, so a name, an address or a signing key set that way
@@ -9097,6 +9095,131 @@ index d3805282..2023839c 100644
  		rest = condition[1] ? condition + 2 : condition + 1;
  	}
  
+```
+On Windows a pattern that begins with `/` names no drive: `"gitdir:/"` is `/**` and meets no folder `C:/...`, as Git for Windows
+2.56.1 answers. `git_fs_path_is_absolute` asks there for a drive letter, so such a pattern got `**/` in front and met every
+folder. Both conditions take their pattern from one function now, and a test asks it for the rule of Windows on every system
+(`include_if_a_leading_slash_matches_no_folder_on_a_drive`).
+
+```diff
+diff --git a/libgit2/src/libgit2/config.h b/libgit2/src/libgit2/config.h
+index a686df18..69a6196b 100644
+--- a/libgit2/src/libgit2/config.h
++++ b/libgit2/src/libgit2/config.h
+@@ -34,6 +34,18 @@ extern int git_config__find_xdg(git_str *path);
+ extern int git_config__find_system(git_str *path);
+ extern int git_config__find_programdata(git_str *path);
+ 
++/*
++ * Simple Git Desktop: whether the `gitdir:` pattern `condition` (not one with
++ * `./` or `~/`) matches `path`: 1, 0, or -1 when that is not known. `drives`
++ * is the rule of Windows, which a test can ask for on every system
++ * (tests/config_context.rs).
++ */
++extern int git_config__condition_matches(
++	const char *condition,
++	const char *path,
++	int case_insensitive,
++	int drives);
++
+ extern int git_config_rename_section(
+ 	git_repository *repo,
+ 	const char *old_section_name,	/* eg "branch.dummy" */
+diff --git a/libgit2/src/libgit2/config_file.c b/libgit2/src/libgit2/config_file.c
+index 3ccb2ec1..e4084bf4 100644
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -100,6 +100,60 @@ static int condition_match(int *matches, const char *pattern, const char *text,
+ 	*matches = result == WM_MATCH;
+ 	return result == WM_GIVEN_UP ? CONDITION_UNDECIDED : 0;
+ }
++
++#ifdef GIT_WIN32
++# define CONDITION_DRIVES true
++#else
++# define CONDITION_DRIVES false
++#endif
++
++/*
++ * Simple Git Desktop: the pattern of a condition that names no folder by `./`
++ * or `~/`. Only one that starts at the top gets no doubled star and slash in
++ * front: with a slash, or with a drive letter where the system has `drives`.
++ * There a slash at the start is no drive, and such a pattern matches no folder
++ * of one; git_fs_path_is_absolute knows only the drive.
++ */
++static int condition_pattern(git_str *out, const char *condition, bool drives)
++{
++	bool top = condition[0] == '/' ||
++		(drives && git__isalpha(condition[0]) && condition[1] == ':' &&
++		 (condition[2] == '/' || condition[2] == '\\'));
++
++	if (!top)
++		git_str_puts(out, "**/");
++	return git_str_puts(out, condition);
++}
++
++/* A slash at the end stands for everything below. */
++static int condition_pattern_end(git_str *pattern, bool drives)
++{
++	char last = pattern->size ? pattern->ptr[pattern->size - 1] : '\0';
++
++	if (last == '/' || (drives && last == '\\'))
++		return git_str_puts(pattern, "**");
++	return 0;
++}
++
++int git_config__condition_matches(
++	const char *condition,
++	const char *path,
++	int case_insensitive,
++	int drives)
++{
++	git_str pattern = GIT_STR_INIT;
++	size_t taken = 0;
++	int matches = 0, error;
++
++	if ((error = condition_pattern(&pattern, condition, drives != 0)) == 0 &&
++	    (error = condition_pattern_end(&pattern, drives != 0)) == 0)
++		error = condition_match(&matches, pattern.ptr, path,
++			WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0), &taken);
++
++	git_str_dispose(&pattern);
++	return error ? -1 : matches;
++}
++
+ static int config_file_read_buffer(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, const char *buf, size_t buflen, config_hasconfig *hasconfig);
+ static int config_file_write(config_file_backend *cfg, const char *orig_key, const char *key, const git_regexp *preg, const char *value);
+ static char *escape_value(const char *ptr);
+@@ -685,14 +739,11 @@ static int do_match_gitdir(
+ 		git_str_joinpath(&pattern, pattern.ptr, condition + 2);
+ 	} else if (condition[0] == '~' && git_fs_path_is_dirsep(condition[1]))
+ 		git_sysdir_expand_homedir_file(&pattern, condition + 1);
+-	else if (!git_fs_path_is_absolute(condition))
+-		git_str_joinpath(&pattern, "**", condition);
+ 	else
+-		git_str_sets(&pattern, condition);
++		condition_pattern(&pattern, condition, CONDITION_DRIVES);
+ 
+ 	/* the pattern as it has become: an empty condition is "**" and a slash */
+-	if (pattern.size && git_fs_path_is_dirsep(pattern.ptr[pattern.size - 1]))
+-		git_str_puts(&pattern, "**");
++	condition_pattern_end(&pattern, CONDITION_DRIVES);
+ 
+ 	if (git_str_oom(&pattern)) {
+ 		error = -1;
+@@ -866,11 +917,8 @@ static int do_match_worktree(
+ 		if (strcmp(condition, "~"))
+ 			git_str_putc(&literal, '/');
+ 		git_str_puts(&pattern, rest);
+-	} else if (!git_fs_path_is_absolute(condition)) {
+-		git_str_puts(&pattern, "**/");
+-		git_str_puts(&pattern, condition);
+ 	} else {
+-		git_str_puts(&pattern, condition);
++		condition_pattern(&pattern, condition, CONDITION_DRIVES);
+ 	}
+ 
+ 	/* a slash at the end of the whole stands for everything below */
 ```
 
 ### 53. config_file.c, repository.c and repository.h (`includeIf "hasconfig:remote.*.url:<pattern>"`)
@@ -12456,6 +12579,67 @@ ends is required there as on the other systems, and that the server never takes 
  	s->service_url = receive_pack_service_url;
 ```
 
+### 64. transports/winhttp.c (a fetch whose second request is redirected, on Windows)
+
+Patch 55 told a push that is redirected within the same server as `http.c` does ("unexpected redirect"). The second request of a
+fetch or a clone (a POST, too) was still refused as if every address were another server's. Every request with a body goes that
+way now: not followed, "unexpected redirect" within the same server, and refused by its address when that is another one (another
+port or scheme, too). A 303 is told in the same way, as on the other systems.
+
+Compiled, and not run on Windows yet.
+
+Tests, on Windows: `cargo test -p sgd_core --test native_http_settings` (with `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1`).
+
+```diff
+--- a/libgit2/src/libgit2/transports/winhttp.c
++++ b/libgit2/src/libgit2/transports/winhttp.c
+@@ -1697,10 +1697,10 @@ static int acquire_credentials(
+ }
+ 
+ /*
+- * Simple Git Desktop: the answer to a push leads elsewhere. It is never
+- * followed; one to another server is refused by its address, as in http.c.
++ * Simple Git Desktop: the answer to a request with a body leads elsewhere. It is
++ * not followed; one to another server is refused by its address, as in http.c.
+  */
+-static int push_redirected(winhttp_subtransport *t, const char *location)
++static int post_redirected(winhttp_subtransport *t, const char *location)
+ {
+ 	git_net_url moved = GIT_NET_URL_INIT;
+ 	int error = git_net_url_dup(&moved, &t->server.url);
+@@ -1738,6 +1738,10 @@ static int winhttp_stream_read(
+ 	char replay_count = 0;
+ 	int error;
+ 
++	/* Simple Git Desktop: only the first request (a GET) may be sent on, and a push never */
++	bool stays = s->is_push || (s->verb == post_verb &&
++		t->owner->connect_opts.follow_redirects != GIT_REMOTE_REDIRECT_ALL);
++
+ replay:
+ 	/* Enforce a reasonable cap on the number of replays */
+ 	if (replay_count++ >= GIT_HTTP_REPLAY_MAX) {
+@@ -1871,7 +1875,7 @@ replay:
+ 			(HTTP_STATUS_MOVED == status_code ||
+ 			 HTTP_STATUS_REDIRECT == status_code ||
+ 			 (HTTP_STATUS_REDIRECT_METHOD == status_code &&
+-			  (get_verb == s->verb || s->is_push)) ||
++			  (get_verb == s->verb || stays)) ||
+ 			 HTTP_STATUS_REDIRECT_KEEP_VERB == status_code ||
+ 			 HTTP_STATUS_PERMANENT_REDIRECT == status_code)) {
+ 
+@@ -1916,8 +1920,8 @@ replay:
+ 
+ 			git__free(location);
+ 
+-			if (s->is_push) {
+-				error = push_redirected(t, location8);
++			if (stays) {
++				error = post_redirected(t, location8);
+ 				git__free(location8);
+ 				return error;
+ 			}
+```
+
 ## Licence
 
 libgit2 is GPL-2.0 with a linking exception (`libgit2/COPYING`); its reftable library (`libgit2/deps/reftable`, taken from
@@ -14643,6 +14827,2344 @@ index 2b3b37ec..cf96ad7b 100644
  static int entry_sort_cmp(const void *a, const void *b)
  {
  	const git_tree_entry *e1 = (const git_tree_entry *)a;
+### 61. transports/local.c (a fetch from a folder sends what is wanted)
+
+libgit2's transport for a folder did not look at what the fetch asked for: it packed everything that any branch or tag of the
+other repository led to. A fetch of one branch copied all of them, and a branch that a negative rule leaves out arrived all the
+same. Now it packs what the fetch wants, as a server does: the history of the wanted commits as far as the receiver's
+references don't have it, and the wanted tags with the history of the commit they lead to. A wanted commit whose object is
+here already is walked from, too, because what it leads to can be missing. The way for shallow repositories (patch 38) is as it was.
+
+It also looked up every name of the other repository in the receiving one before each fetch, to fill in `loid` of the list's
+entries. Nothing reads that after a fetch, and the smart transports leave it empty; the look-up is gone.
+
+**What relies on this, and what this relies on.** Before, everything the other repository has always came, asked for or not. Now
+the caller has to ask: the app's fetch looks after the download which annotated tags lead to a commit that is here, and asks for
+those that are missing with a second request (`network_native.rs`, `fetch_named`), and its clone asks for `HEAD`. Any other
+caller of libgit2's fetch from a folder with automatic tags would miss annotated tags on older commits.
+
+Tests: `cargo test -p sgd_core --test native_tracking_behaviour from_a_folder`, `a_shallow_receiver_beside_a_negative_rule`
+there, and `a_clone_of_a_detached_head_brings_its_commit` in `native_transport`.
+
+```diff
+diff --git a/libgit2/src/libgit2/transports/local.c b/libgit2/src/libgit2/transports/local.c
+index 1b8cd957..381e21a6 100644
+--- a/libgit2/src/libgit2/transports/local.c
++++ b/libgit2/src/libgit2/transports/local.c
+@@ -310,31 +310,20 @@ static int local_negotiate_fetch(
+ 	git_repository *repo,
+ 	const git_fetch_negotiation *wants)
+ {
+-	transport_local *t = (transport_local*)transport;
+-	git_remote_head *rhead;
+-	unsigned int i;
+-
+-	GIT_UNUSED(wants);
++	GIT_UNUSED(transport);
++	GIT_UNUSED(repo);
+ 
+ 	if (wants->depth) {
+ 		git_error_set(GIT_ERROR_NET, "shallow fetch is not supported by the local transport");
+ 		return GIT_ENOTSUPPORTED;
+ 	}
+ 
+-	/* Fill in the loids */
+-	git_vector_foreach(&t->refs, i, rhead) {
+-		git_object *obj;
+-
+-		int error = git_revparse_single(&obj, repo, rhead->name);
+-		if (!error)
+-			git_oid_cpy(&rhead->loid, git_object_id(obj));
+-		else if (error != GIT_ENOTFOUND)
+-			return error;
+-		else
+-			git_error_clear();
+-		git_object_free(obj);
+-	}
+-
++	/*
++	 * Simple Git Desktop: README.md, patch 61. Upstream looked up every
++	 * name the remote has in the receiving repository here, for `loid`,
++	 * which nothing reads after a fetch (the smart transports leave it
++	 * empty).
++	 */
+ 	return 0;
+ }
+ 
+@@ -843,15 +832,54 @@ done:
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: README.md, patch 61. The fetch sends what is wanted, not
++ * all the remote has: the tags on the way, and the history of the commit they
++ * lead to. A commit that is here already is walked from, too: what it leads to
++ * may be missing here, and where it is not, the receiver's references end the
++ * walk.
++ */
++static int insert_wanted(
++		git_packbuilder *pack,
++		git_revwalk *walk,
++		git_repository *repo,
++		const git_remote_head *head)
++{
++	git_object *object = NULL, *target;
++	int error;
++
++	if ((error = git_object_lookup(&object, repo, &head->oid, GIT_OBJECT_ANY)) < 0)
++		return error;
++
++	while (git_object_type(object) == GIT_OBJECT_TAG) {
++		if ((!head->local &&
++		     (error = git_packbuilder_insert(pack, git_object_id(object), head->name)) < 0) ||
++		    (error = git_tag_target(&target, (git_tag *)object)) < 0)
++			goto done;
++
++		git_object_free(object);
++		object = target;
++	}
++
++	if (git_object_type(object) == GIT_OBJECT_COMMIT)
++		error = git_revwalk_push(walk, git_object_id(object));
++	else if (!head->local)
++		error = git_packbuilder_insert_recur(pack, git_object_id(object), head->name);
++
++done:
++	git_object_free(object);
++	return error;
++}
++
+ static int local_download_pack(
+ 		git_transport *transport,
+ 		git_repository *repo,
+ 		git_indexer_progress *stats)
+ {
+ 	transport_local *t = (transport_local*)transport;
++	const git_fetch_negotiation *wants = &t->owner->nego;
+ 	git_revwalk *walk = NULL;
+-	git_remote_head *rhead;
+-	unsigned int i;
++	size_t i;
+ 	int error = -1;
+ 	git_packbuilder *pack = NULL;
+ 	git_odb_writepack *writepack = NULL;
+@@ -892,20 +920,8 @@ static int local_download_pack(
+ 		goto counted;
+ 	}
+ 
+-	git_vector_foreach(&t->refs, i, rhead) {
+-		git_object *obj;
+-		if ((error = git_object_lookup(&obj, t->repo, &rhead->oid, GIT_OBJECT_ANY)) < 0)
+-			goto cleanup;
+-
+-		if (git_object_type(obj) == GIT_OBJECT_COMMIT) {
+-			/* Revwalker includes only wanted commits */
+-			error = git_revwalk_push(walk, &rhead->oid);
+-		} else {
+-			/* Tag or some other wanted object. Add it on its own */
+-			error = git_packbuilder_insert_recur(pack, &rhead->oid, rhead->name);
+-		}
+-		git_object_free(obj);
+-		if (error < 0)
++	for (i = 0; i < wants->refs_len; i++) {
++		if ((error = insert_wanted(pack, walk, t->repo, wants->refs[i])) < 0)
+ 			goto cleanup;
+ 	}
+ 
+```
+
+### 26. pack_resolve.c, indexer.c and odb_pack.c (the deltas of a new pack are unpacked once, on several threads)
+
+The indexer went over the list of deltas and had each unpacked from the start of its chain, on one thread. Now
+`pack_resolve.c` follows the chains from their roots: an object is unpacked once, and each delta on it is applied to it. A
+thread takes a whole object with all that hangs on it, and gives a part of that away when another thread has nothing to do.
+
+- **Threads:** `pack.threads`, and never more than the machine has processors. With few deltas, and for the bases that are added
+  to a thin pack, the caller's thread does it.
+- **Memory:** each thread keeps at most `core.deltaBaseCacheLimit` bytes of the objects above the one at hand, 96 MiB when it is
+  not set, as git-config(1) has it, and those nearest to it. What does not fit is unpacked again. A setting below 16 MiB counts as
+  16 MiB: without any memory a long line of deltas would be unpacked from its start for every one of them. Objects from 16 MiB
+  on are for one thread at a time.
+- **The files are the same** to the byte as before, whatever the number of threads. Every object is hashed as before, and an
+  object that is there twice is refused as before.
+- **Progress** is told, and a cancel is asked for, on the caller's thread. A cancel ends all threads.
+- **Everything else goes the old way**, which also has the words for an error: an indexer that checks the links between objects
+  (`verify`), and whatever could not be unpacked here.
+
+The entries are read with `p_pread`, beside the maps through which the pack was written. Should the two differ for a while, as
+they may on a network drive under Windows, zlib's check of the content fails and the entry goes the old way; the base that is named
+in front of the content is compared with the one that was read from the map.
+
+What a folder names is noted (section 60) only where it differs from the folder it was sent as a delta to.
+
+Tests: `cargo test -p sgd_core --test native_pack_threads`.
+
+```diff
+diff --git a/libgit2/src/libgit2/indexer.c b/libgit2/src/libgit2/indexer.c
+index 27830c5a..12a5136b 100644
+--- a/libgit2/src/libgit2/indexer.c
++++ b/libgit2/src/libgit2/indexer.c
+@@ -24,6 +24,7 @@
+ #include "object.h"
+ #include "hashmap_oid.h"
+ #include "pack_outside.h"
++#include "pack_resolve.h"
+ 
+ #define UINT31_MAX (0x7FFFFFFF)
+ 
+@@ -48,6 +49,8 @@ struct git_indexer {
+ 		promisor :1; /* Simple Git Desktop: README.md, patch 57 */
+ 	char *promisor_made; /* the file, until the pack is in its place */
+ 	git_pack_outside *outside; /* Simple Git Desktop: README.md, patch 60 */
++	unsigned int threads; /* Simple Git Desktop: README.md, patch 26 */
++	size_t keep_most; /* the same */
+ 	int fsync_how; /* Simple Git Desktop: README.md, patch 34 */
+ 	git_oid_t oid_type;
+ 	struct git_pack_header hdr;
+@@ -1206,7 +1209,261 @@ static int fix_thin_pack(git_indexer *idx, git_indexer_progress *stats)
+ 	return 0;
+ }
+ 
++/* Simple Git Desktop: README.md, patch 26, from here to resolve_deltas */
++
++void git_indexer__set_threads(git_indexer *idx, unsigned int threads, size_t keep_most)
++{
++	idx->threads = threads;
++	idx->keep_most = keep_most;
++}
++
++struct resolving {
++	git_indexer *idx;
++	git_indexer_progress *stats;
++	git_indexer_progress shown;
++	git_pack_resolve *resolve;
++	off64_t *starts, *deltas;
++	git_pack_resolve_root *roots;
++	size_t roots_size, objects; /* those that were roots */
++	bool declined;
++};
++
++static off64_t entry_offset(const struct entry *entry)
++{
++	return entry->offset == UINT32_MAX ? (off64_t)entry->offset_long : (off64_t)entry->offset;
++}
++
++static int see_resolved(git_pack_resolved *object, void *payload)
++{
++	struct resolving *resolving = payload;
++	git_pack_outside_names *names = object->seen;
++
++	if (!resolving->idx->outside)
++		return 0;
++
++	if (!names) {
++		names = object->seen = git__calloc(1, sizeof(*names));
++		GIT_ERROR_CHECK_ALLOC(names);
++	}
++
++	return git_pack_outside__read(names, resolving->idx->oid_type,
++		object->type, object->data, object->len, object->base, object->base_len);
++}
++
++static void forget_seen(void *seen)
++{
++	git_pack_outside_names *names = seen;
++
++	git_array_dispose(names->names);
++	git__free(names);
++}
++
++static int save_resolved(const git_pack_resolved *object, void *payload)
++{
++	struct resolving *resolving = payload;
++	git_indexer *idx = resolving->idx;
++	struct entry *entry;
++	struct git_pack_entry *pentry;
++	struct delta_info *delta;
++
++	if (git_pack_oidmap_contains(&idx->pack->idx_cache, &object->id))
++		return 1;
++
++	entry = git__calloc(1, sizeof(*entry));
++	pentry = git__calloc(1, sizeof(*pentry));
++	if (!entry || !pentry) {
++		git__free(entry);
++		git__free(pentry);
++		return -1;
++	}
++
++	git_oid_cpy(&pentry->id, &object->id);
++	git_oid_cpy(&entry->oid, &object->id);
++	pentry->type = (unsigned char)object->type;
++	entry->crc = object->crc;
++
++	if (save_entry(idx, entry, pentry, object->at) < 0)
++		return -1;
++
++	if (idx->outside && git_pack_outside__note(idx->outside, &idx->pack->idx_cache,
++			&pentry->id, object->type, object->seen) < 0)
++		return -1;
++
++	resolving->stats->indexed_objects++;
++	resolving->stats->indexed_deltas++;
++
++	delta = git_vector_get(&idx->deltas, object->delta);
++	git_vector_set(NULL, &idx->deltas, object->delta, NULL);
++	git__free(delta);
++	return 0;
++}
++
++static void copy_progress(void *payload)
++{
++	struct resolving *resolving = payload;
++	memcpy(&resolving->shown, resolving->stats, sizeof(resolving->shown));
++}
++
++static int show_progress(void *payload)
++{
++	struct resolving *resolving = payload;
++	return do_progress_callback(resolving->idx, &resolving->shown);
++}
++
++static off64_t end_of_objects(git_indexer *idx)
++{
++	return idx->pack->mwf.size - (off64_t)git_oid_size(idx->oid_type);
++}
++
++/* 1: the other way has to do it */
++static int start_resolving(struct resolving *resolving)
++{
++	git_indexer *idx = resolving->idx;
++	git_pack_resolve_options options = { 0 };
++	size_t objects = idx->objects.length, deltas = idx->deltas.length;
++	size_t i = 0, j = 0, n = 0;
++	struct delta_info *delta;
++	off64_t object_at = 0, delta_at = 0;
++
++	if (idx->do_verify || idx->pack->mwf.fd < 0)
++		return 1;
++
++	resolving->starts = git__calloc(objects + deltas, sizeof(off64_t));
++	resolving->deltas = git__calloc(deltas, sizeof(off64_t));
++	if (!resolving->starts || !resolving->deltas)
++		return -1;
++
++	/* Both lists are in the order of the pack. */
++	while (i < objects || j < deltas) {
++		if (i < objects)
++			object_at = entry_offset(git_vector_get(&idx->objects, i));
++		if (j < deltas) {
++			if ((delta = git_vector_get(&idx->deltas, j)) == NULL)
++				return 1;
++			delta_at = delta->delta_off;
++		}
++
++		if (j == deltas || (i < objects && object_at < delta_at)) {
++			resolving->starts[n] = object_at;
++			i++;
++		} else {
++			resolving->starts[n] = resolving->deltas[j++] = delta_at;
++		}
++
++		if (n && resolving->starts[n] <= resolving->starts[n - 1])
++			return 1;
++		n++;
++	}
++
++	options.pack = idx->pack;
++	options.oid_type = idx->oid_type;
++	options.threads = idx->threads;
++	options.keep_most = idx->keep_most;
++	options.see = see_resolved;
++	options.save = save_resolved;
++	options.forget = forget_seen;
++	options.shown = copy_progress;
++	options.progress = show_progress;
++	options.payload = resolving;
++
++	return git_pack_resolve_new(&resolving->resolve, &options,
++		resolving->starts, n, resolving->deltas, deltas, end_of_objects(idx));
++}
++
++static void stop_resolving(struct resolving *resolving)
++{
++	git_pack_resolve_free(resolving->resolve);
++	git__free(resolving->starts);
++	git__free(resolving->deltas);
++	git__free(resolving->roots);
++	resolving->resolve = NULL;
++	resolving->starts = resolving->deltas = NULL;
++	resolving->roots = NULL;
++}
++
++/*
++ * Resolves what hangs on the objects that came since the last time. 0: the
++ * deltas that are left need a base that the pack does not have. 1: the other
++ * way has to look at them.
++ */
++static int resolve_once(struct resolving *resolving)
++{
++	git_indexer *idx = resolving->idx;
++	size_t first = resolving->objects, count = idx->objects.length - first, i;
++	struct entry *entry;
++	int error;
++
++	if (resolving->declined)
++		return 1;
++
++	if (!resolving->resolve) {
++		error = start_resolving(resolving);
++		if (error < 0)
++			return error;
++		if (error)
++			goto decline;
++	}
++
++	if (!count)
++		goto decline;
++
++	if (count > resolving->roots_size) {
++		git__free(resolving->roots);
++		resolving->roots = git__calloc(count, sizeof(*resolving->roots));
++		GIT_ERROR_CHECK_ALLOC(resolving->roots);
++		resolving->roots_size = count;
++	}
++
++	for (i = 0; i < count; i++) {
++		entry = git_vector_get(&idx->objects, first + i);
++		resolving->roots[i].at = entry_offset(entry);
++		resolving->roots[i].id = &entry->oid;
++	}
++
++	error = git_pack_resolve_run(resolving->resolve, resolving->roots, count, end_of_objects(idx));
++	resolving->objects = idx->objects.length;
++	if (error <= 0)
++		return error;
++
++decline:
++	resolving->declined = true;
++	stop_resolving(resolving);
++	return 1;
++}
++
++static int resolve_deltas_one_by_one(
++	git_indexer *idx,
++	git_indexer_progress *stats,
++	struct resolving *resolving);
++
+ static int resolve_deltas(git_indexer *idx, git_indexer_progress *stats)
++{
++	struct resolving resolving = { 0 };
++	int error;
++
++	resolving.idx = idx;
++	resolving.stats = stats;
++	error = resolve_deltas_one_by_one(idx, stats, &resolving);
++	stop_resolving(&resolving);
++	return error;
++}
++
++static bool deltas_left(git_indexer *idx)
++{
++	struct delta_info *delta;
++	unsigned int i;
++
++	git_vector_foreach(&idx->deltas, i, delta) {
++		if (delta)
++			return true;
++	}
++	return false;
++}
++
++static int resolve_deltas_one_by_one(
++	git_indexer *idx,
++	git_indexer_progress *stats,
++	struct resolving *resolving)
+ {
+ 	unsigned int i;
+ 	int error;
+@@ -1214,6 +1471,17 @@ static int resolve_deltas(git_indexer *idx, git_indexer_progress *stats)
+ 	int progressed = 0, non_null = 0, progress_cb_result;
+ 
+ 	while (idx->deltas.length > 0) {
++		/* Simple Git Desktop: README.md, patch 26 */
++		if ((error = resolve_once(resolving)) < 0)
++			return error;
++		if (!deltas_left(idx))
++			break;
++		if (!error) {
++			if (fix_thin_pack(idx, stats) < 0)
++				return -1;
++			continue;
++		}
++
+ 		progressed = 0;
+ 		non_null = 0;
+ 		git_vector_foreach(&idx->deltas, i, delta) {
+diff --git a/libgit2/src/libgit2/indexer.h b/libgit2/src/libgit2/indexer.h
+index b67e3fb7..eeb6b032 100644
+--- a/libgit2/src/libgit2/indexer.h
++++ b/libgit2/src/libgit2/indexer.h
+@@ -14,5 +14,6 @@
+ extern void git_indexer__set_fsync(git_indexer *idx, int do_fsync);
+ extern void git_indexer__set_promisor(git_indexer *idx, int promisor);
+ extern void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside);
++extern void git_indexer__set_threads(git_indexer *idx, unsigned int threads, size_t keep_most);
+ 
+ #endif
+diff --git a/libgit2/src/libgit2/odb_pack.c b/libgit2/src/libgit2/odb_pack.c
+index 044e8682..e9c457cf 100644
+--- a/libgit2/src/libgit2/odb_pack.c
++++ b/libgit2/src/libgit2/odb_pack.c
+@@ -19,6 +19,7 @@
+ #include "mwindow.h"
+ #include "odb.h"
+ #include "pack.h"
++#include "repository.h"
+ 
+ #include "git2/odb_backend.h"
+ 
+@@ -722,6 +723,40 @@ static void pack_backend__writepack_free(struct git_odb_writepack *_writepack)
+ 	git__free(writepack);
+ }
+ 
++/* Simple Git Desktop: README.md, patch 26 */
++static int64_t pack_setting(git_odb *odb, const char *name, int64_t otherwise)
++{
++	git_repository *repo = GIT_REFCOUNT_OWNER(odb);
++	git_config *config;
++	int64_t value;
++
++	if (!repo || git_repository_config__weakptr(&config, repo) < 0 ||
++	    git_config_get_int64(&value, config, name) < 0) {
++		git_error_clear();
++		return otherwise;
++	}
++
++	return value;
++}
++
++static unsigned int resolve_threads(git_odb *odb)
++{
++	int64_t threads = pack_setting(odb, "pack.threads", 0);
++	int cpus = git__online_cpus();
++
++	if (cpus < 1)
++		cpus = 1;
++	return (unsigned int)(threads < 1 || threads > cpus ? cpus : threads);
++}
++
++/* For each thread, as git-config(1) says it */
++static size_t resolve_keep_most(git_odb *odb)
++{
++	int64_t bytes = pack_setting(odb, "core.deltaBaseCacheLimit", 96 * 1024 * 1024);
++
++	return bytes < 0 ? 0 : (size_t)min((uint64_t)bytes, (uint64_t)SIZE_MAX);
++}
++
+ static int pack_backend__writepack(struct git_odb_writepack **out,
+ 	git_odb_backend *_backend,
+         git_odb *odb,
+@@ -758,6 +793,7 @@ static int pack_backend__writepack(struct git_odb_writepack **out,
+ 
+ 	git_indexer__set_promisor(writepack->indexer, odb->promisor);
+ 	git_indexer__set_outside(writepack->indexer, odb->outside);
++	git_indexer__set_threads(writepack->indexer, resolve_threads(odb), resolve_keep_most(odb));
+ 
+ 	writepack->parent.backend = _backend;
+ 	writepack->parent.append = pack_backend__writepack_append;
+diff --git a/libgit2/src/libgit2/pack_outside.c b/libgit2/src/libgit2/pack_outside.c
+index 68c3f0c5..a95f8fd4 100644
+--- a/libgit2/src/libgit2/pack_outside.c
++++ b/libgit2/src/libgit2/pack_outside.c
+@@ -32,6 +32,7 @@ struct git_pack_outside {
+ 	size_t used; /* in the last block */
+ 	struct noted *free;
+ 	git_vector packs; /* their names */
++	git_pack_outside_names names; /* of the object at hand */
+ 	unsigned int open :1, /* a pack that did not come to its end */
+ 		unsure :1; /* an object that could not be read here */
+ };
+@@ -59,6 +60,7 @@ void git_pack_outside_free(git_pack_outside *outside)
+ 	outside_map_dispose(&outside->noted);
+ 	git_vector_dispose_deep(&outside->blocks);
+ 	git_vector_dispose_deep(&outside->packs);
++	git_array_dispose(outside->names.names);
+ 	git__free(outside);
+ }
+ 
+@@ -103,19 +105,14 @@ static bool fits(unsigned char kinds, git_object_t type)
+ 		(!(kinds & GIT_PACK_OUTSIDE_TREE) || type == GIT_OBJECT_TREE);
+ }
+ 
+-static int named(
+-	git_pack_outside *outside,
+-	git_pack_oidmap *here,
+-	const git_oid *id,
+-	unsigned char kind)
++static int add_name(git_pack_outside_names *names, const git_oid *id, unsigned char kind)
+ {
+-	struct git_pack_entry *entry;
+-
+-	/* (one of another kind than it is named for stays noted) */
+-	if (git_pack_oidmap_get(&entry, here, id) == 0 && fits(kind, entry->type))
+-		return 0;
++	struct git_pack_outside_name *name = git_array_alloc(names->names);
++	GIT_ERROR_CHECK_ALLOC(name);
+ 
+-	return note(outside, id, kind);
++	git_oid_cpy(&name->id, id);
++	name->kind = kind;
++	return 0;
+ }
+ 
+ /* `<word><hex id>\n` at the start of the text; the text goes on behind it */
+@@ -133,95 +130,179 @@ static bool line(git_oid *id, const char **data, size_t *len, const char *word,
+ 	return true;
+ }
+ 
++struct tree_entry {
++	const char *start; /* the mode */
++	const char *name;
++	const char *id;
++	size_t len; /* of all of it */
++};
++
++/* The next entry. False: there is none, or `data` is NULL and it is none. */
++static bool next_entry(struct tree_entry *entry, const char **data, size_t *len, size_t raw)
++{
++	const char *space, *zero;
++
++	if (!*data || !*len)
++		return false;
++
++	entry->start = *data;
++	if ((space = memchr(*data, ' ', *len)) == NULL ||
++	    (zero = memchr(space, '\0', *len - (size_t)(space - *data))) == NULL ||
++	    *len - (size_t)(zero + 1 - *data) < raw) {
++		*data = NULL;
++		return false;
++	}
++
++	entry->name = space + 1;
++	entry->id = zero + 1;
++	entry->len = (size_t)(entry->id - entry->start) + raw;
++	*data += entry->len;
++	*len -= entry->len;
++	return true;
++}
++
++static bool is_mode(const struct tree_entry *entry, const char *mode)
++{
++	size_t len = strlen(mode);
++
++	return (size_t)(entry->name - entry->start) == len + 1 &&
++		!memcmp(entry->start, mode, len);
++}
++
+ static int names_of_tree(
+-	git_pack_outside *outside,
+-	git_pack_oidmap *here,
++	git_pack_outside_names *names,
++	git_oid_t oid_type,
+ 	const char *data,
+-	size_t len)
++	size_t len,
++	const char *base,
++	size_t base_len)
+ {
+-	size_t raw = git_oid_size(outside->oid_type);
+-	const char *zero;
++	size_t raw = git_oid_size(oid_type);
++	struct tree_entry entry, old;
++	bool has_old = next_entry(&old, &base, &base_len, raw);
+ 	git_oid id;
+-	unsigned char kind;
+-	bool folder, submodule;
+ 
+-	while (len) {
+-		folder = (len > 6 && !memcmp(data, "40000 ", 6)) ||
+-			(len > 7 && !memcmp(data, "040000 ", 7));
+-		submodule = len > 7 && !memcmp(data, "160000 ", 7);
++	while (next_entry(&entry, &data, &len, raw)) {
++		/*
++		 * Both are in order. Should they not be, or where a folder
++		 * and a file sort apart, an entry is noted once more.
++		 */
++		while (has_old && strcmp(old.name, entry.name) < 0)
++			has_old = next_entry(&old, &base, &base_len, raw);
+ 
+-		if ((zero = memchr(data, '\0', len)) == NULL ||
+-		    len - (size_t)(zero + 1 - data) < raw) {
+-			outside->unsure = 1;
+-			return 0;
+-		}
+-
+-		len -= (size_t)(zero + 1 - data) + raw;
+-		data = zero + 1 + raw;
+-
+-		if (submodule)
++		if (has_old && old.len == entry.len && !memcmp(old.start, entry.start, entry.len))
+ 			continue;
+ 
+-		if (git_oid_from_raw(&id, (const unsigned char *)zero + 1, outside->oid_type) < 0)
+-			return -1;
++		if (is_mode(&entry, "160000"))
++			continue;
+ 
+-		kind = folder ? GIT_PACK_OUTSIDE_TREE : GIT_PACK_OUTSIDE_ANY;
+-		if (named(outside, here, &id, kind) < 0)
++		if (git_oid_from_raw(&id, (const unsigned char *)entry.id, oid_type) < 0 ||
++		    add_name(names, &id, is_mode(&entry, "40000") || is_mode(&entry, "040000") ?
++				GIT_PACK_OUTSIDE_TREE : GIT_PACK_OUTSIDE_ANY) < 0)
+ 			return -1;
+ 	}
+ 
++	if (!data)
++		names->unsure = 1;
+ 	return 0;
+ }
+ 
+-int git_pack_outside__object(
+-	git_pack_outside *outside,
+-	git_pack_oidmap *here,
+-	const git_oid *id,
++int git_pack_outside__read(
++	git_pack_outside_names *names,
++	git_oid_t oid_type,
+ 	git_object_t type,
+ 	const char *data,
+-	size_t len)
++	size_t len,
++	const char *base,
++	size_t base_len)
+ {
+-	struct noted *entry;
+ 	git_oid name;
+ 
+-	if (outside_map_get(&entry, &outside->noted, id) == 0 &&
+-	    fits(entry->kinds, type)) {
+-		outside_map_remove(&outside->noted, id);
+-		entry->next_free = outside->free;
+-		outside->free = entry;
+-	}
++	names->names.size = 0;
++	names->unsure = 0;
+ 
+ 	switch (type) {
+ 	case GIT_OBJECT_COMMIT:
+-		if (!line(&name, &data, &len, "tree ", outside->oid_type)) {
+-			outside->unsure = 1;
++		if (!line(&name, &data, &len, "tree ", oid_type)) {
++			names->unsure = 1;
+ 			return 0;
+ 		}
+ 
+-		if (named(outside, here, &name, GIT_PACK_OUTSIDE_TREE) < 0)
++		if (add_name(names, &name, GIT_PACK_OUTSIDE_TREE) < 0)
+ 			return -1;
+ 
+-		while (line(&name, &data, &len, "parent ", outside->oid_type)) {
+-			if (named(outside, here, &name, GIT_PACK_OUTSIDE_COMMIT) < 0)
++		while (line(&name, &data, &len, "parent ", oid_type)) {
++			if (add_name(names, &name, GIT_PACK_OUTSIDE_COMMIT) < 0)
+ 				return -1;
+ 		}
+ 		return 0;
+ 
+ 	case GIT_OBJECT_TREE:
+-		return names_of_tree(outside, here, data, len);
++		return len ? names_of_tree(names, oid_type, data, len, base, base_len) : 0;
+ 
+ 	case GIT_OBJECT_TAG:
+-		if (!line(&name, &data, &len, "object ", outside->oid_type)) {
+-			outside->unsure = 1;
++		if (!line(&name, &data, &len, "object ", oid_type)) {
++			names->unsure = 1;
+ 			return 0;
+ 		}
+-		return named(outside, here, &name, GIT_PACK_OUTSIDE_ANY);
++		return add_name(names, &name, GIT_PACK_OUTSIDE_ANY);
+ 
+ 	default:
+ 		return 0;
+ 	}
+ }
+ 
++int git_pack_outside__note(
++	git_pack_outside *outside,
++	git_pack_oidmap *here,
++	const git_oid *id,
++	git_object_t type,
++	const git_pack_outside_names *names)
++{
++	const struct git_pack_outside_name *name;
++	struct git_pack_entry *known;
++	struct noted *entry;
++	size_t i;
++
++	if (outside_map_get(&entry, &outside->noted, id) == 0 &&
++	    fits(entry->kinds, type)) {
++		outside_map_remove(&outside->noted, id);
++		entry->next_free = outside->free;
++		outside->free = entry;
++	}
++
++	if (names->unsure)
++		outside->unsure = 1;
++
++	for (i = 0; i < names->names.size; i++) {
++		name = &names->names.ptr[i];
++
++		/* (one of another kind than it is named for stays noted) */
++		if (git_pack_oidmap_get(&known, here, &name->id) == 0 &&
++		    fits(name->kind, known->type))
++			continue;
++
++		if (note(outside, &name->id, name->kind) < 0)
++			return -1;
++	}
++
++	return 0;
++}
++
++int git_pack_outside__object(
++	git_pack_outside *outside,
++	git_pack_oidmap *here,
++	const git_oid *id,
++	git_object_t type,
++	const char *data,
++	size_t len)
++{
++	if (git_pack_outside__read(&outside->names, outside->oid_type, type, data, len, NULL, 0) < 0)
++		return -1;
++
++	return git_pack_outside__note(outside, here, id, type, &outside->names);
++}
++
+ void git_pack_outside__begin(git_pack_outside *outside)
+ {
+ 	/* (one that is open already never came to its end) */
+diff --git a/libgit2/src/libgit2/pack_outside.h b/libgit2/src/libgit2/pack_outside.h
+index ff985e79..281a3a6a 100644
+--- a/libgit2/src/libgit2/pack_outside.h
++++ b/libgit2/src/libgit2/pack_outside.h
+@@ -8,6 +8,8 @@
+ 
+ #include "common.h"
+ 
++#include "array.h"
++
+ #include "git2/odb.h"
+ #include "git2/oid.h"
+ #include "pack.h"
+@@ -18,6 +20,37 @@ void git_pack_outside__begin(git_pack_outside *outside);
+ /* The pack is in its place, under this name. */
+ int git_pack_outside__end(git_pack_outside *outside, const char *name);
+ 
++struct git_pack_outside_name {
++	git_oid id;
++	unsigned char kind; /* GIT_PACK_OUTSIDE_... */
++};
++
++/* What an object names; it can be read while other threads read others. */
++typedef struct {
++	git_array_t(struct git_pack_outside_name) names;
++	unsigned int unsure :1;
++} git_pack_outside_names;
++
++/*
++ * `base`: another object of the same type that was noted already, or NULL.
++ * What it names as well is left out.
++ */
++int git_pack_outside__read(
++	git_pack_outside_names *names,
++	git_oid_t oid_type,
++	git_object_t type,
++	const char *data,
++	size_t len,
++	const char *base,
++	size_t base_len);
++
++int git_pack_outside__note(
++	git_pack_outside *outside,
++	git_pack_oidmap *here,
++	const git_oid *id,
++	git_object_t type,
++	const git_pack_outside_names *names);
++
+ /*
+  * An object of the pack: first that it is there, then what it names. `here`
+  * has the objects of this pack that were met so far, this one included. The
+diff --git a/libgit2/src/libgit2/pack_resolve.c b/libgit2/src/libgit2/pack_resolve.c
+new file mode 100644
+index 00000000..4b72ae94
+--- /dev/null
++++ b/libgit2/src/libgit2/pack_resolve.c
+@@ -0,0 +1,1007 @@
++/*
++ * Simple Git Desktop: README.md, patch 26.
++ *
++ * The deltas of a pack hang on each other like the branches of a tree. An
++ * object is unpacked, then each delta on it is applied to it, and so on
++ * downwards: every delta once. A thread takes a whole tree; when another one
++ * has nothing to do, it is given a part of the branches that are left.
++ *
++ * Of the objects above the one at hand a thread keeps `keep_most` bytes, the
++ * nearest ones. What does not fit is unpacked again when the next branch of it
++ * is due. Objects from LARGE on are for one thread at a time, so the memory for
++ * them does not grow with the threads.
++ *
++ * What cannot be unpacked here is left out and said so. The caller has another
++ * way for it, which also finds the words for an error.
++ */
++
++#include "pack_resolve.h"
++
++#include "delta.h"
++#include "object.h"
++#include "oid.h"
++#include "posix.h"
++#include "thread.h"
++
++#include "git2/object.h"
++#include "zstream.h"
++
++/* From this size on (of the unpacked object) one thread works at a time. */
++#define LARGE ((size_t)16 * 1024 * 1024)
++/*
++ * So much is kept whatever the setting says: a long line of deltas, unpacked
++ * again from its start for each of them, would take for ever.
++ */
++#define KEEP_LEAST ((size_t)16 * 1024 * 1024)
++/* Larger ones are left to the caller; zlib counts in 32 bits. */
++#define LARGEST ((uint64_t)1024 * 1024 * 1024)
++/* With fewer deltas than this, threads cost more than they save. */
++#define FEW 256
++/* The header of an object: its size, and the base of a delta */
++#define HEADER_MAX (10 + 10 + GIT_OID_MAX_SIZE)
++
++/* Deltas that were unpacked here (for tests, like p_fsync__cnt) */
++size_t git_pack_resolve__count;
++
++struct on_offset {
++	off64_t base;
++	size_t delta;
++};
++
++struct on_id {
++	git_oid base;
++	size_t delta;
++};
++
++/* An unpacked object */
++struct content {
++	git_atomic32 users;
++	git_object_t type;
++	size_t len;
++	void *data;
++};
++
++/* An object with deltas on it that are left: parts of the two lists */
++struct branch {
++	struct content *content; /* NULL: unpack it again */
++	off64_t at;
++	git_oid oid;
++	size_t offset, offset_end;
++	size_t id, id_end;
++};
++
++struct gift {
++	struct gift *next;
++	struct branch branch;
++};
++
++struct git_pack_resolve {
++	git_pack_resolve_options options;
++	const off64_t *starts, *deltas;
++	size_t starts_len, deltas_len;
++	off64_t list_end; /* where the last object of the list ends */
++	off64_t end; /* the same with the bases that were added since */
++	struct on_offset *on_offset;
++	size_t on_offset_len;
++	struct on_id *on_id;
++	size_t on_id_len;
++
++	/* one run */
++	const git_pack_resolve_root *roots;
++	size_t roots_len;
++	bool alone;
++	git_mutex lock; /* for all that follows, and for `save` */
++	git_mutex large;
++	git_cond work; /* there is a gift, or the end */
++	git_cond news; /* for the caller's thread */
++	size_t root;
++	struct gift *gifts;
++	unsigned int workers, waiting;
++	unsigned int asleep, given; /* gifts that nobody has taken yet */
++	bool changed;
++	int failed; /* `save` or `progress` */
++	git_atomic32 hungry; /* more are asleep than there are gifts */
++	git_atomic32 stop, left_out;
++};
++
++struct worker {
++	git_pack_resolve *resolve;
++	z_stream zlib;
++	bool has_zlib, has_large;
++	unsigned char *raw;
++	size_t raw_size;
++	git_array_t(struct branch) line; /* from the root to the object at hand */
++	size_t kept, first_kept;
++	void *seen;
++};
++
++static void content_free(struct content *content)
++{
++	if (content && git_atomic32_dec(&content->users) == 0) {
++		git__free(content->data);
++		git__free(content);
++	}
++}
++
++static struct content *content_new(git_object_t type, void *data, size_t len)
++{
++	struct content *content = git__calloc(1, sizeof(*content));
++
++	if (!content) {
++		git__free(data);
++		return NULL;
++	}
++
++	git_atomic32_set(&content->users, 1);
++	content->type = type;
++	content->data = data;
++	content->len = len;
++	return content;
++}
++
++/* The place of the first that is not below `at` */
++static size_t place_of(const off64_t *list, size_t len, off64_t at)
++{
++	size_t low = 0, high = len, middle;
++
++	while (low < high) {
++		middle = low + (high - low) / 2;
++		if (list[middle] < at)
++			low = middle + 1;
++		else
++			high = middle;
++	}
++	return low;
++}
++
++static int compare_offsets(const void *a, const void *b)
++{
++	const struct on_offset *one = a, *other = b;
++
++	if (one->base != other->base)
++		return one->base < other->base ? -1 : 1;
++	return one->delta < other->delta ? -1 : one->delta > other->delta;
++}
++
++static int compare_ids(const void *a, const void *b)
++{
++	const struct on_id *one = a, *other = b;
++	int order = git_oid_cmp(&one->base, &other->base);
++
++	return order ? order : one->delta < other->delta ? -1 : one->delta > other->delta;
++}
++
++/* The deltas on the object at `at` with the name `id` */
++static void find_deltas(git_pack_resolve *resolve, struct branch *branch, const git_oid *id)
++{
++	size_t low = 0, high = resolve->on_offset_len, middle;
++
++	git_oid_cpy(&branch->oid, id);
++
++	while (low < high) {
++		middle = low + (high - low) / 2;
++		if (resolve->on_offset[middle].base < branch->at)
++			low = middle + 1;
++		else
++			high = middle;
++	}
++	branch->offset = low;
++	while (low < resolve->on_offset_len && resolve->on_offset[low].base == branch->at)
++		low++;
++	branch->offset_end = low;
++
++	low = 0;
++	high = resolve->on_id_len;
++	while (low < high) {
++		middle = low + (high - low) / 2;
++		if (git_oid_cmp(&resolve->on_id[middle].base, id) < 0)
++			low = middle + 1;
++		else
++			high = middle;
++	}
++	branch->id = low;
++	while (low < resolve->on_id_len && git_oid_equal(&resolve->on_id[low].base, id))
++		low++;
++	branch->id_end = low;
++}
++
++static size_t branches(const struct branch *branch)
++{
++	return (branch->offset_end - branch->offset) + (branch->id_end - branch->id);
++}
++
++struct header {
++	unsigned int type;
++	uint64_t size;
++	off64_t base; /* of an offset delta */
++	unsigned char base_id[GIT_OID_MAX_SIZE]; /* of a delta by name */
++	size_t len;
++};
++
++/* As in gitformat-pack(5) */
++static bool read_header(
++	struct header *header,
++	const unsigned char *data,
++	size_t len,
++	off64_t at,
++	git_oid_t oid_type)
++{
++	size_t used = 0;
++	unsigned int shift = 4;
++	unsigned char byte;
++	uint64_t back;
++
++	if (!len)
++		return false;
++
++	byte = data[used++];
++	header->type = (byte >> 4) & 7;
++	header->size = byte & 15;
++	while (byte & 0x80) {
++		if (used == len || shift > 56)
++			return false;
++		byte = data[used++];
++		header->size |= (uint64_t)(byte & 0x7f) << shift;
++		shift += 7;
++	}
++
++	header->base = 0;
++
++	if (header->type == GIT_PACKFILE_OFS_DELTA) {
++		if (used == len)
++			return false;
++		byte = data[used++];
++		back = byte & 0x7f;
++		while (byte & 0x80) {
++			if (used == len || back >= ((uint64_t)1 << 55))
++				return false;
++			byte = data[used++];
++			back = ((back + 1) << 7) | (byte & 0x7f);
++		}
++		if (!back || back >= (uint64_t)at)
++			return false;
++		header->base = at - (off64_t)back;
++	} else if (header->type == GIT_PACKFILE_REF_DELTA) {
++		if (len - used < git_oid_size(oid_type))
++			return false;
++		memcpy(header->base_id, data + used, git_oid_size(oid_type));
++		used += git_oid_size(oid_type);
++	}
++
++	header->len = used;
++	return true;
++}
++
++int git_pack_resolve_new(
++	git_pack_resolve **out,
++	const git_pack_resolve_options *options,
++	const off64_t *starts, size_t starts_len,
++	const off64_t *deltas, size_t deltas_len,
++	off64_t end)
++{
++	git_pack_resolve *resolve;
++	git_mwindow *window = NULL;
++	struct header header;
++	unsigned char *data;
++	unsigned int left;
++	size_t i, known, want;
++	int error = -1;
++
++	*out = NULL;
++
++	resolve = git__calloc(1, sizeof(*resolve));
++	GIT_ERROR_CHECK_ALLOC(resolve);
++
++	resolve->options = *options;
++	resolve->starts = starts;
++	resolve->starts_len = starts_len;
++	resolve->deltas = deltas;
++	resolve->deltas_len = deltas_len;
++	resolve->list_end = end;
++
++	resolve->on_offset = git__calloc(deltas_len, sizeof(*resolve->on_offset));
++	if (!resolve->on_offset)
++		goto done;
++
++	error = 1;
++	for (i = 0; i < deltas_len; i++) {
++		if (deltas[i] >= end)
++			goto done;
++
++		want = (size_t)min(end - deltas[i], (off64_t)HEADER_MAX);
++		data = git_mwindow_open(&options->pack->mwf, &window, deltas[i], want, &left);
++		if (!data) {
++			error = -1;
++			goto done;
++		}
++
++		if (!read_header(&header, data, min((size_t)left, want), deltas[i], options->oid_type))
++			goto done;
++
++		if (header.type == GIT_PACKFILE_OFS_DELTA) {
++			known = place_of(starts, starts_len, header.base);
++			if (known == starts_len || starts[known] != header.base)
++				goto done;
++			resolve->on_offset[resolve->on_offset_len].base = header.base;
++			resolve->on_offset[resolve->on_offset_len++].delta = i;
++		} else if (header.type == GIT_PACKFILE_REF_DELTA) {
++			if (!resolve->on_id &&
++			    (resolve->on_id = git__calloc(deltas_len - i, sizeof(*resolve->on_id))) == NULL) {
++				error = -1;
++				goto done;
++			}
++			git_oid_from_raw(&resolve->on_id[resolve->on_id_len].base, header.base_id, options->oid_type);
++			resolve->on_id[resolve->on_id_len++].delta = i;
++		} else {
++			goto done;
++		}
++	}
++
++	if (resolve->on_offset_len)
++		qsort(resolve->on_offset, resolve->on_offset_len, sizeof(*resolve->on_offset), compare_offsets);
++	if (resolve->on_id_len)
++		qsort(resolve->on_id, resolve->on_id_len, sizeof(*resolve->on_id), compare_ids);
++	error = 0;
++
++done:
++	git_mwindow_close(&window);
++	if (error)
++		git_pack_resolve_free(resolve);
++	else
++		*out = resolve;
++	return error;
++}
++
++void git_pack_resolve_free(git_pack_resolve *resolve)
++{
++	if (!resolve)
++		return;
++
++	git__free(resolve->on_offset);
++	git__free(resolve->on_id);
++	git__free(resolve);
++}
++
++static bool read_at(int fd, unsigned char *into, size_t len, off64_t at)
++{
++	ssize_t got;
++
++	while (len) {
++		got = p_pread(fd, into, min(len, (size_t)INT_MAX), at);
++		if (got < 0 && errno == EINTR)
++			continue;
++		if (got <= 0)
++			return false;
++		into += got;
++		at += got;
++		len -= (size_t)got;
++	}
++	return true;
++}
++
++/* Other threads wait here while one has large objects. */
++static void take_large(struct worker *worker)
++{
++	if (!worker->has_large && !worker->resolve->alone) {
++		git_mutex_lock(&worker->resolve->large);
++		worker->has_large = true;
++	}
++}
++
++/* What is stored at `at`: an object, or the text of a delta */
++static bool inflate_at(
++	void **out,
++	struct header *header,
++	uint32_t *crc,
++	struct worker *worker,
++	off64_t at)
++{
++	git_pack_resolve *resolve = worker->resolve;
++	size_t next = place_of(resolve->starts, resolve->starts_len, at + 1);
++	off64_t end = resolve->end;
++	size_t len;
++	unsigned char *data;
++	int done;
++
++	if (next < resolve->starts_len)
++		end = resolve->starts[next];
++	else if (at <= resolve->starts[resolve->starts_len - 1])
++		end = resolve->list_end;
++
++	if (end <= at || (uint64_t)(end - at) > LARGEST)
++		return false;
++	len = (size_t)(end - at);
++
++	if (len > worker->raw_size) {
++		git__free(worker->raw);
++		worker->raw_size = len < 65536 ? 65536 : len;
++		if ((worker->raw = git__malloc(worker->raw_size)) == NULL) {
++			worker->raw_size = 0;
++			return false;
++		}
++	}
++
++	if (!read_at(resolve->options.pack->mwf.fd, worker->raw, len, at) ||
++	    !read_header(header, worker->raw, len, at, resolve->options.oid_type) ||
++	    header->size > LARGEST)
++		return false;
++
++	if (header->size >= LARGE)
++		take_large(worker);
++
++	if (crc)
++		*crc = htonl((uint32_t)crc32(crc32(0L, Z_NULL, 0), worker->raw, (uInt)len));
++
++	if ((data = git__malloc((size_t)header->size + 1)) == NULL)
++		return false;
++
++	if (inflateReset(&worker->zlib) != Z_OK) {
++		git__free(data);
++		return false;
++	}
++	worker->zlib.next_in = worker->raw + header->len;
++	worker->zlib.avail_in = (uInt)(len - header->len);
++	worker->zlib.next_out = data;
++	worker->zlib.avail_out = (uInt)header->size + 1;
++	done = inflate(&worker->zlib, Z_FINISH);
++
++	/* (the next object begins where this one ends) */
++	if (done != Z_STREAM_END || worker->zlib.avail_in || worker->zlib.avail_out != 1) {
++		git__free(data);
++		return false;
++	}
++
++	if (worker->raw_size > LARGE) {
++		git__free(worker->raw);
++		worker->raw = NULL;
++		worker->raw_size = 0;
++	}
++
++	data[header->size] = '\0';
++	*out = data;
++	return true;
++}
++
++static struct content *unpack_root(struct worker *worker, off64_t at)
++{
++	struct header header;
++	void *data;
++
++	if (!inflate_at(&data, &header, NULL, worker, at))
++		return NULL;
++
++	if (header.type != GIT_OBJECT_COMMIT && header.type != GIT_OBJECT_TREE &&
++	    header.type != GIT_OBJECT_BLOB && header.type != GIT_OBJECT_TAG) {
++		git__free(data);
++		return NULL;
++	}
++
++	return content_new((git_object_t)header.type, data, (size_t)header.size);
++}
++
++/*
++ * `base` is the object with the name `base_id` at `base_at`. The delta has to
++ * say so, too: nothing else checks these bytes, and the checksum in the index
++ * is made of what is read here.
++ */
++static struct content *unpack_delta(
++	struct worker *worker,
++	off64_t at,
++	const struct content *base,
++	off64_t base_at,
++	const git_oid *base_id,
++	uint32_t *crc)
++{
++	struct header header;
++	void *delta, *data = NULL;
++	size_t base_len, len;
++	int error;
++
++	if (!inflate_at(&delta, &header, crc, worker, at))
++		return NULL;
++
++	if (header.type == GIT_PACKFILE_OFS_DELTA ? header.base != base_at :
++	    header.type != GIT_PACKFILE_REF_DELTA ||
++	    memcmp(header.base_id, base_id->id, git_oid_size(worker->resolve->options.oid_type)) != 0) {
++		git__free(delta);
++		return NULL;
++	}
++
++	if (git_delta_read_header(&base_len, &len, delta, (size_t)header.size) < 0 ||
++	    base_len != base->len || len > LARGEST) {
++		git__free(delta);
++		return NULL;
++	}
++
++	if (len >= LARGE)
++		take_large(worker);
++
++	error = git_delta_apply(&data, &len, base->data, base->len, delta, (size_t)header.size);
++	git__free(delta);
++
++	return error < 0 ? NULL : content_new(base->type, data, len);
++}
++
++/*
++ * The first of the line keeps its content: all others can be made from it.
++ * What is far from `at` goes first; it is needed last.
++ */
++static void keep_less(struct worker *worker, size_t at)
++{
++	size_t most = max(worker->resolve->options.keep_most, KEEP_LEAST);
++	struct branch *branch;
++
++	while (worker->kept > most && worker->first_kept < at) {
++		branch = &worker->line.ptr[worker->first_kept++];
++		if (branch->content) {
++			worker->kept -= branch->content->len;
++			content_free(branch->content);
++			branch->content = NULL;
++		}
++	}
++}
++
++/*
++ * Makes it again when it was given up, and keeps what lies above it as far as
++ * it may: that is needed next. So one long way down does for many steps back.
++ */
++static struct content *content_of_last(struct worker *worker)
++{
++	size_t last = worker->line.size - 1, i = last;
++	struct branch *line = worker->line.ptr;
++
++	while (!line[i].content)
++		i--;
++
++	if (i < last && worker->first_kept > i + 1)
++		worker->first_kept = i + 1;
++
++	for (; i < last; i++) {
++		/* (the way down can be long) */
++		if (git_atomic32_get(&worker->resolve->stop) ||
++		    (line[i + 1].content = unpack_delta(worker, line[i + 1].at,
++				line[i].content, line[i].at, &line[i].oid, NULL)) == NULL)
++			return NULL;
++		worker->kept += line[i + 1].content->len;
++
++		/* (nothing is left to do on this one) */
++		if (i && !branches(&line[i])) {
++			worker->kept -= line[i].content->len;
++			content_free(line[i].content);
++			line[i].content = NULL;
++		}
++		keep_less(worker, i + 1);
++	}
++
++	return line[last].content;
++}
++
++static void leave_last(struct worker *worker)
++{
++	struct branch *branch = git_array_pop(worker->line);
++
++	if (branch->content) {
++		if (worker->line.size)
++			worker->kept -= branch->content->len;
++		content_free(branch->content);
++	}
++	if (worker->first_kept > worker->line.size)
++		worker->first_kept = worker->line.size;
++}
++
++/* With the lock. (A wait can end without a reason, so this counts anew.) */
++static void count_hungry(git_pack_resolve *resolve)
++{
++	git_atomic32_set(&resolve->hungry, resolve->asleep > resolve->given);
++}
++
++/* Half of the branches that are left where the line begins, for a thread that waits */
++static void give_away(struct worker *worker)
++{
++	git_pack_resolve *resolve = worker->resolve;
++	struct branch *branch = NULL;
++	struct gift *gift;
++	size_t i, count;
++
++	for (i = 0; i < worker->line.size; i++) {
++		branch = &worker->line.ptr[i];
++		if (branch->content && branches(branch) > (i + 1 == worker->line.size))
++			break;
++	}
++	if (i == worker->line.size || (gift = git__calloc(1, sizeof(*gift))) == NULL)
++		return;
++
++	gift->branch = *branch;
++	if ((count = branch->offset_end - branch->offset) > 0) {
++		count = (count + 1) / 2;
++		branch->offset_end -= count;
++		gift->branch.offset = branch->offset_end;
++		gift->branch.id = gift->branch.id_end;
++	} else {
++		count = (branch->id_end - branch->id + 1) / 2;
++		branch->id_end -= count;
++		gift->branch.id = branch->id_end;
++	}
++	git_atomic32_inc(&gift->branch.content->users);
++
++	git_mutex_lock(&resolve->lock);
++	gift->next = resolve->gifts;
++	resolve->gifts = gift;
++	resolve->given++;
++	count_hungry(resolve);
++	git_cond_signal(&resolve->work);
++	git_mutex_unlock(&resolve->lock);
++}
++
++/* The next branch: a gift, else a root. False: all is done. */
++static bool take_work(struct worker *worker)
++{
++	git_pack_resolve *resolve = worker->resolve;
++	struct branch branch = { 0 };
++	struct gift *gift;
++	bool found = false;
++
++	git_mutex_lock(&resolve->lock);
++	resolve->waiting++;
++	for (;;) {
++		if (git_atomic32_get(&resolve->stop))
++			break;
++
++		if ((gift = resolve->gifts) != NULL) {
++			resolve->gifts = gift->next;
++			resolve->given--;
++			count_hungry(resolve);
++			branch = gift->branch;
++			git__free(gift);
++			found = true;
++			break;
++		}
++
++		while (!found && resolve->root < resolve->roots_len) {
++			branch.at = resolve->roots[resolve->root].at;
++			find_deltas(resolve, &branch, resolve->roots[resolve->root].id);
++			resolve->root++;
++			found = branches(&branch) > 0;
++		}
++		if (found)
++			break;
++
++		/* (whoever works can still give something away) */
++		if (resolve->waiting == resolve->workers)
++			break;
++
++		resolve->asleep++;
++		count_hungry(resolve);
++		git_cond_wait(&resolve->work, &resolve->lock);
++		resolve->asleep--;
++		count_hungry(resolve);
++
++		if (resolve->waiting == resolve->workers && !resolve->gifts)
++			break;
++	}
++	if (found) {
++		resolve->waiting--;
++	} else {
++		/* It is over: each one that waits wakes up the next. */
++		git_cond_signal(&resolve->work);
++		git_cond_signal(&resolve->news);
++	}
++	git_mutex_unlock(&resolve->lock);
++
++	if (found) {
++		struct branch *first = git_array_alloc(worker->line);
++
++		if (!first) {
++			content_free(branch.content);
++			git_atomic32_set(&resolve->left_out, 1);
++			return take_work(worker);
++		}
++		*first = branch;
++		worker->kept = 0;
++		worker->first_kept = 1;
++	}
++
++	return found;
++}
++
++static void save(struct worker *worker, const git_pack_resolved *object)
++{
++	git_pack_resolve *resolve = worker->resolve;
++	int error;
++
++	git_mutex_lock(&resolve->lock);
++	if (!resolve->failed) {
++		if ((error = resolve->options.save(object, resolve->options.payload)) < 0) {
++			resolve->failed = error;
++			git_atomic32_set(&resolve->stop, 1);
++		} else if (error) {
++			git_atomic32_set(&resolve->left_out, 1);
++		} else {
++			git_pack_resolve__count++;
++		}
++		if (!resolve->changed && !resolve->alone) {
++			resolve->changed = true;
++			git_cond_signal(&resolve->news);
++		}
++	}
++	git_mutex_unlock(&resolve->lock);
++
++	if (resolve->alone && !resolve->failed) {
++		resolve->options.shown(resolve->options.payload);
++		if ((error = resolve->options.progress(resolve->options.payload)) < 0) {
++			resolve->failed = error;
++			git_atomic32_set(&resolve->stop, 1);
++		}
++	}
++}
++
++/* One delta on the last of the line */
++static bool unpack_next(struct worker *worker)
++{
++	git_pack_resolve *resolve = worker->resolve;
++	git_object_id_options id_options = GIT_OBJECT_ID_OPTIONS_INIT;
++	git_pack_resolved object = { 0 };
++	struct branch branch = { 0 }, *last, *added;
++	struct content *base, *content;
++
++	last = git_array_last(worker->line);
++	if ((base = content_of_last(worker)) == NULL) {
++		/* nor can anything on it */
++		last->offset = last->offset_end;
++		last->id = last->id_end;
++		return false;
++	}
++
++	object.delta = last->offset < last->offset_end ?
++		resolve->on_offset[last->offset++].delta :
++		resolve->on_id[last->id++].delta;
++	object.at = resolve->deltas[object.delta];
++
++	if ((content = unpack_delta(worker, object.at, base, last->at, &last->oid, &object.crc)) == NULL)
++		return false;
++
++	id_options.object_type = content->type;
++	id_options.oid_type = resolve->options.oid_type;
++	if (git_object_id_from_buffer(&object.id, content->data, content->len, &id_options) < 0) {
++		content_free(content);
++		return false;
++	}
++
++	object.type = content->type;
++	object.data = content->data;
++	object.len = content->len;
++	object.base = base->data;
++	object.base_len = base->len;
++	object.seen = worker->seen;
++	if (resolve->options.see(&object, resolve->options.payload) < 0) {
++		content_free(content);
++		return false;
++	}
++	worker->seen = object.seen;
++	save(worker, &object);
++
++	/* (the last delta of an object: nobody needs it any more, but the first of the line) */
++	if (!branches(last) && worker->line.size > 1) {
++		worker->kept -= base->len;
++		content_free(base);
++		last->content = NULL;
++	}
++
++	branch.at = object.at;
++	find_deltas(resolve, &branch, &object.id);
++	if (!branches(&branch)) {
++		content_free(content);
++		return true;
++	}
++
++	if ((added = git_array_alloc(worker->line)) == NULL) {
++		content_free(content);
++		return false;
++	}
++	branch.content = content;
++	*added = branch;
++	worker->kept += content->len;
++	keep_less(worker, worker->line.size - 1);
++	return true;
++}
++
++static void *work(void *payload)
++{
++	struct worker *worker = payload;
++	git_pack_resolve *resolve = worker->resolve;
++	struct branch *first;
++
++	while (take_work(worker)) {
++		first = worker->line.ptr;
++
++		if (!first->content && (first->content = unpack_root(worker, first->at)) == NULL) {
++			git_atomic32_set(&resolve->left_out, 1);
++			worker->line.size = 0;
++		} else if (first->content->len >= LARGE) {
++			take_large(worker);
++		}
++
++		while (worker->line.size && !git_atomic32_get(&resolve->stop)) {
++			if (!branches(git_array_last(worker->line))) {
++				leave_last(worker);
++				continue;
++			}
++
++			if (!unpack_next(worker))
++				git_atomic32_set(&resolve->left_out, 1);
++
++			if (!worker->has_large && git_atomic32_get(&resolve->hungry))
++				give_away(worker);
++		}
++
++		while (worker->line.size)
++			leave_last(worker);
++
++		if (worker->has_large) {
++			git_mutex_unlock(&resolve->large);
++			worker->has_large = false;
++		}
++	}
++
++	return NULL;
++}
++
++static bool worker_init(struct worker *worker, git_pack_resolve *resolve)
++{
++	worker->resolve = resolve;
++	worker->has_zlib = inflateInit(&worker->zlib) == Z_OK;
++	return worker->has_zlib;
++}
++
++static void worker_dispose(struct worker *worker)
++{
++	if (worker->has_zlib)
++		inflateEnd(&worker->zlib);
++	git__free(worker->raw);
++	git_array_clear(worker->line);
++	if (worker->seen)
++		worker->resolve->options.forget(worker->seen);
++}
++
++/* The caller's thread shows the progress while the others work. */
++static void show_until_done(git_pack_resolve *resolve)
++{
++	int error;
++
++	git_mutex_lock(&resolve->lock);
++	while (resolve->waiting < resolve->workers && !git_atomic32_get(&resolve->stop)) {
++		if (!resolve->changed) {
++			git_cond_wait(&resolve->news, &resolve->lock);
++			continue;
++		}
++
++		resolve->changed = false;
++		resolve->options.shown(resolve->options.payload);
++		git_mutex_unlock(&resolve->lock);
++		error = resolve->options.progress(resolve->options.payload);
++		git_mutex_lock(&resolve->lock);
++
++		if (error < 0 && !resolve->failed) {
++			resolve->failed = error;
++			git_atomic32_set(&resolve->stop, 1);
++		}
++	}
++	git_cond_signal(&resolve->work);
++	git_mutex_unlock(&resolve->lock);
++}
++
++static int run_threads(git_pack_resolve *resolve, unsigned int count)
++{
++	struct worker *workers;
++	git_thread *threads;
++	unsigned int i, started = 0;
++	int error = 0;
++
++	workers = git__calloc(count, sizeof(*workers));
++	threads = git__calloc(count, sizeof(*threads));
++	if (!workers || !threads) {
++		git__free(workers);
++		git__free(threads);
++		return -1;
++	}
++
++	/* (none can find that all the others wait before all are counted) */
++	git_mutex_lock(&resolve->lock);
++	for (i = 0; i < count; i++) {
++		if (!worker_init(&workers[i], resolve) ||
++		    git_thread_create(&threads[started], work, &workers[i]) != 0)
++			break;
++		started++;
++	}
++	resolve->workers = started;
++	git_mutex_unlock(&resolve->lock);
++
++	if (started)
++		show_until_done(resolve);
++
++	for (i = 0; i < started; i++)
++		git_thread_join(&threads[i], NULL);
++
++	/* nothing was done */
++	if (!started)
++		error = 1;
++
++	for (i = 0; i < count; i++) {
++		if (workers[i].resolve)
++			worker_dispose(&workers[i]);
++	}
++	git__free(workers);
++	git__free(threads);
++	return error;
++}
++
++static int run_alone(git_pack_resolve *resolve)
++{
++	struct worker worker = { 0 };
++	int error = 1;
++
++	resolve->alone = true;
++	resolve->workers = 1;
++	if (worker_init(&worker, resolve)) {
++		work(&worker);
++		error = 0;
++	}
++	worker_dispose(&worker);
++	return error;
++}
++
++int git_pack_resolve_run(
++	git_pack_resolve *resolve,
++	const git_pack_resolve_root *roots,
++	size_t roots_len,
++	off64_t end)
++{
++	unsigned int threads = resolve->options.threads;
++	struct gift *gift;
++	int error;
++
++	resolve->end = end;
++	resolve->roots = roots;
++	resolve->roots_len = roots_len;
++	resolve->root = 0;
++	resolve->waiting = resolve->workers = 0;
++	resolve->asleep = resolve->given = 0;
++	resolve->changed = resolve->alone = false;
++	resolve->failed = 0;
++	git_atomic32_set(&resolve->hungry, 0);
++	git_atomic32_set(&resolve->stop, 0);
++	git_atomic32_set(&resolve->left_out, 0);
++
++#ifndef GIT_THREADS
++	threads = 1;
++#endif
++
++	if (git_mutex_init(&resolve->lock) != 0)
++		return -1;
++	git_mutex_init(&resolve->large);
++	git_cond_init(&resolve->work);
++	git_cond_init(&resolve->news);
++
++	/* (roots that come later are the bases of a thin pack, one by one) */
++	if (threads > 1 && resolve->deltas_len >= FEW && roots_len > 1)
++		error = run_threads(resolve, threads);
++	else
++		error = run_alone(resolve);
++
++	while ((gift = resolve->gifts) != NULL) {
++		resolve->gifts = gift->next;
++		content_free(gift->branch.content);
++		git__free(gift);
++	}
++
++	git_cond_free(&resolve->news);
++	git_cond_free(&resolve->work);
++	git_mutex_free(&resolve->large);
++	git_mutex_free(&resolve->lock);
++
++	if (error)
++		return error;
++	if (resolve->failed)
++		return resolve->failed;
++	return git_atomic32_get(&resolve->left_out);
++}
+diff --git a/libgit2/src/libgit2/pack_resolve.h b/libgit2/src/libgit2/pack_resolve.h
+new file mode 100644
+index 00000000..67d3343a
+--- /dev/null
++++ b/libgit2/src/libgit2/pack_resolve.h
+@@ -0,0 +1,80 @@
++/*
++ * Simple Git Desktop: README.md, patch 26.
++ *
++ * Unpacks the deltas of a new pack, each once, on several threads.
++ */
++#ifndef INCLUDE_pack_resolve_h__
++#define INCLUDE_pack_resolve_h__
++
++#include "common.h"
++
++#include "array.h"
++#include "pack.h"
++
++extern size_t git_pack_resolve__count;
++
++typedef struct git_pack_resolve git_pack_resolve;
++
++/* An object that is no delta. */
++typedef struct {
++	off64_t at;
++	const git_oid *id;
++} git_pack_resolve_root;
++
++/* An object that was a delta. */
++typedef struct {
++	size_t delta; /* its place in the list */
++	off64_t at;
++	git_oid id;
++	uint32_t crc; /* of its bytes in the pack */
++	git_object_t type;
++	const char *data;
++	size_t len;
++	const char *base; /* what it was a delta to */
++	size_t base_len;
++	void *seen; /* for `see` and `save`: one for each thread */
++} git_pack_resolved;
++
++typedef struct {
++	struct git_pack_file *pack;
++	git_oid_t oid_type;
++	unsigned int threads; /* at most; 1 for none beside the caller's */
++	size_t keep_most; /* bytes of bases that each thread keeps */
++
++	/* Looks at an object; on several threads at once. */
++	int (*see)(git_pack_resolved *object, void *payload);
++	/* Notes it, one at a time. 1: it cannot be noted. */
++	int (*save)(const git_pack_resolved *object, void *payload);
++	/* Forgets what `see` has made for a thread. */
++	void (*forget)(void *seen);
++	/* `shown` copies the numbers, `progress` shows them: on the caller's thread. */
++	void (*shown)(void *payload);
++	int (*progress)(void *payload);
++	void *payload;
++} git_pack_resolve_options;
++
++/*
++ * `starts`: where each object of the pack begins, `deltas`: where each delta
++ * does; both in order. `end`: where the last object ends. The lists have to
++ * live as long as the result. 1: this pack is not for us.
++ */
++int git_pack_resolve_new(
++	git_pack_resolve **out,
++	const git_pack_resolve_options *options,
++	const off64_t *starts, size_t starts_len,
++	const off64_t *deltas, size_t deltas_len,
++	off64_t end);
++
++/*
++ * Unpacks what hangs on these. 0: all that can be, 1: something could not be
++ * unpacked or noted, and the caller has to look at what is left.
++ */
++int git_pack_resolve_run(
++	git_pack_resolve *resolve,
++	const git_pack_resolve_root *roots,
++	size_t roots_len,
++	off64_t end);
++
++void git_pack_resolve_free(git_pack_resolve *resolve);
+
+### 63. index.c, util/hash.c, util/hash/checksum.c and win32.c, build.rs (the checksum of an index without the search for a collision)
+
+libgit2 makes every SHA-1 with code that also looks for the marks of a collision attack, and that takes several times as long as
+the number itself. For an object that search stays: its number is its name. The number at the end of an index names nothing and
+only tells damage, and it's made over the whole file at each reading and each writing. So the index alone, at both places, uses a
+second SHA-1, `GIT_HASH_ALGORITHM_SHA1_CHECKSUM`, from the library that SHA-256 already comes from: OpenSSL on Linux,
+CommonCrypto on macOS, CNG on Windows, and without the feature `https` libgit2's own code with the search turned off. The number is
+the same one. A repository with SHA-256 ids is read and written as before.
+
+Tests: `cargo test -p sgd_core --test native_index_checksum`.
+
+```diff
+diff --git a/build.rs b/build.rs
+index d221aa4e..c2975fae 100644
+--- a/build.rs
++++ b/build.rs
+@@ -231,6 +231,8 @@ The build is now aborting. To disable, unset the variable or use `LIBGIT2_NO_VEN
+     cfg.file("libgit2/src/util/hash/collisiondetect.c");
+     cfg.file("libgit2/src/util/hash/sha1dc/sha1.c");
+     cfg.file("libgit2/src/util/hash/sha1dc/ubc_check.c");
++    // Simple Git Desktop: README.md, patch 63
++    cfg.file("libgit2/src/util/hash/checksum.c");
+ 
+     if https {
+         if windows {
+diff --git a/libgit2/src/libgit2/index.c b/libgit2/src/libgit2/index.c
+index ba125886..05e88190 100644
+--- a/libgit2/src/libgit2/index.c
++++ b/libgit2/src/libgit2/index.c
+@@ -2922,6 +2922,18 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
+ 	return 0;
+ }
+ 
++/*
++ * Simple Git Desktop: the checksum of an index tells damage and names no
++ * object, so it's made without the search for a collision attack. See
++ * third_party/libgit2-sys/README.md, patch 63.
++ */
++static git_hash_algorithm_t checksum_algorithm(const git_index *index)
++{
++	return index->oid_type == GIT_OID_SHA1 ?
++		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
++		git_oid_algorithm(index->oid_type);
++}
++
+ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
+ {
+ 	int error = 0;
+@@ -2949,7 +2961,7 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
+ 	 * it to the provided checksum in the footer.
+ 	 */
+ 	git_hash_buf(checksum, buffer, buffer_size - checksum_size,
+-		git_oid_algorithm(index->oid_type));
++		checksum_algorithm(index));
+ 
+ 	/* Parse header */
+ 	if ((error = read_header(&header, buffer)) < 0)
+@@ -4069,6 +4081,15 @@ int git_indexwriter_init(
+ 	/* Simple Git Desktop: README.md, patch 34 */
+ 	writer->file.fsync_how = p_fsync_wanted(P_FSYNC_INDEX, 0);
+ 
++	/* Simple Git Desktop: nothing is written yet (README.md, patch 63) */
++	git_hash_ctx_cleanup(&writer->file.digest);
++
++	if ((error = git_hash_ctx_init(&writer->file.digest, checksum_algorithm(index))) < 0) {
++		writer->file.compute_digest = 0;
++		git_filebuf_cleanup(&writer->file);
++		return error;
++	}
++
+ 	writer->should_write = 1;
+ 
+ 	return 0;
+diff --git a/libgit2/src/util/hash.c b/libgit2/src/util/hash.c
+index ff900cea..43529823 100644
+--- a/libgit2/src/util/hash.c
++++ b/libgit2/src/util/hash.c
+@@ -27,6 +27,9 @@ int git_hash_ctx_init(git_hash_ctx *ctx, git_hash_algorithm_t algorithm)
+ 	case GIT_HASH_ALGORITHM_SHA256:
+ 		error = git_hash_sha256_ctx_init(&ctx->ctx.sha256);
+ 		break;
++	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
++		error = git_hash_checksum_ctx_init(&ctx->ctx.checksum);
++		break;
+ 	default:
+ 		git_error_set(GIT_ERROR_INTERNAL, "unknown hash algorithm");
+ 		error = -1;
+@@ -45,6 +48,9 @@ void git_hash_ctx_cleanup(git_hash_ctx *ctx)
+ 	case GIT_HASH_ALGORITHM_SHA256:
+ 		git_hash_sha256_ctx_cleanup(&ctx->ctx.sha256);
+ 		return;
++	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
++		git_hash_checksum_ctx_cleanup(&ctx->ctx.checksum);
++		return;
+ 	default:
+ 		/* unreachable */ ;
+ 	}
+@@ -57,6 +63,8 @@ int git_hash_init(git_hash_ctx *ctx)
+ 		return git_hash_sha1_init(&ctx->ctx.sha1);
+ 	case GIT_HASH_ALGORITHM_SHA256:
+ 		return git_hash_sha256_init(&ctx->ctx.sha256);
++	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
++		return git_hash_checksum_init(&ctx->ctx.checksum);
+ 	default:
+ 		/* unreachable */ ;
+ 	}
+@@ -72,6 +80,8 @@ int git_hash_update(git_hash_ctx *ctx, const void *data, size_t len)
+ 		return git_hash_sha1_update(&ctx->ctx.sha1, data, len);
+ 	case GIT_HASH_ALGORITHM_SHA256:
+ 		return git_hash_sha256_update(&ctx->ctx.sha256, data, len);
++	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
++		return git_hash_checksum_update(&ctx->ctx.checksum, data, len);
+ 	default:
+ 		/* unreachable */ ;
+ 	}
+@@ -87,6 +97,8 @@ int git_hash_final(unsigned char *out, git_hash_ctx *ctx)
+ 		return git_hash_sha1_final(out, &ctx->ctx.sha1);
+ 	case GIT_HASH_ALGORITHM_SHA256:
+ 		return git_hash_sha256_final(out, &ctx->ctx.sha256);
++	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
++		return git_hash_checksum_final(out, &ctx->ctx.checksum);
+ 	default:
+ 		/* unreachable */ ;
+ 	}
+diff --git a/libgit2/src/util/hash.h b/libgit2/src/util/hash.h
+index 21fcaf04..c7e248db 100644
+--- a/libgit2/src/util/hash.h
++++ b/libgit2/src/util/hash.h
+@@ -11,6 +11,7 @@
+ #include "git2_util.h"
+ 
+ #include "hash/sha.h"
++#include "hash/checksum.h"
+ 
+ typedef struct {
+ 	void *data;
+@@ -20,7 +21,9 @@ typedef struct {
+ typedef enum {
+ 	GIT_HASH_ALGORITHM_NONE = 0,
+ 	GIT_HASH_ALGORITHM_SHA1,
+-	GIT_HASH_ALGORITHM_SHA256
++	GIT_HASH_ALGORITHM_SHA256,
++	/* Simple Git Desktop: hash/checksum.h; never for an object that is made */
++	GIT_HASH_ALGORITHM_SHA1_CHECKSUM
+ } git_hash_algorithm_t;
+ 
+ #define GIT_HASH_MAX_SIZE GIT_HASH_SHA256_SIZE
+@@ -29,6 +32,7 @@ typedef struct git_hash_ctx {
+ 	union {
+ 		git_hash_sha1_ctx sha1;
+ 		git_hash_sha256_ctx sha256;
++		git_hash_checksum_ctx checksum;
+ 	} ctx;
+ 	git_hash_algorithm_t algorithm;
+ } git_hash_ctx;
+@@ -50,6 +54,7 @@ int git_hash_fmt(char *out, unsigned char *hash, size_t hash_len);
+ GIT_INLINE(size_t) git_hash_size(git_hash_algorithm_t algorithm) {
+ 	switch (algorithm) {
+ 		case GIT_HASH_ALGORITHM_SHA1:
++		case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
+ 			return GIT_HASH_SHA1_SIZE;
+ 		case GIT_HASH_ALGORITHM_SHA256:
+ 			return GIT_HASH_SHA256_SIZE;
+diff --git a/libgit2/src/util/hash/checksum.c b/libgit2/src/util/hash/checksum.c
+new file mode 100644
+index 00000000..9eae23c8
+--- /dev/null
++++ b/libgit2/src/util/hash/checksum.c
+@@ -0,0 +1,109 @@
++/*
++ * Copyright (C) the libgit2 contributors. All rights reserved.
++ *
++ * This file is part of libgit2, distributed under the GNU GPL v2 with
++ * a Linking Exception. For full terms see the included COPYING file.
++ */
++
++/* Simple Git Desktop: see checksum.h. (For Windows it's in win32.c.) */
++
++#include "hash/checksum.h"
++
++#ifndef GIT_SHA256_WIN32
++
++int git_hash_checksum_ctx_init(git_hash_checksum_ctx *ctx)
++{
++	return git_hash_checksum_init(ctx);
++}
++
++void git_hash_checksum_ctx_cleanup(git_hash_checksum_ctx *ctx)
++{
++	GIT_UNUSED(ctx);
++}
++
++#endif
++
++#if defined(GIT_SHA256_OPENSSL)
++
++int git_hash_checksum_init(git_hash_checksum_ctx *ctx)
++{
++	if (SHA1_Init(&ctx->c) != 1) {
++		git_error_set(GIT_ERROR_SHA, "failed to initialize sha1 context");
++		return -1;
++	}
++
++	return 0;
++}
++
++int git_hash_checksum_update(git_hash_checksum_ctx *ctx, const void *data, size_t len)
++{
++	if (SHA1_Update(&ctx->c, data, len) != 1) {
++		git_error_set(GIT_ERROR_SHA, "failed to update sha1");
++		return -1;
++	}
++
++	return 0;
++}
++
++int git_hash_checksum_final(unsigned char *out, git_hash_checksum_ctx *ctx)
++{
++	if (SHA1_Final(out, &ctx->c) != 1) {
++		git_error_set(GIT_ERROR_SHA, "failed to finalize sha1");
++		return -1;
++	}
++
++	return 0;
++}
++
++#elif defined(GIT_SHA256_COMMON_CRYPTO)
++
++int git_hash_checksum_init(git_hash_checksum_ctx *ctx)
++{
++	CC_SHA1_Init(&ctx->c);
++	return 0;
++}
++
++int git_hash_checksum_update(git_hash_checksum_ctx *ctx, const void *_data, size_t len)
++{
++	const unsigned char *data = _data;
++
++	while (len > 0) {
++		CC_LONG chunk = (len > (CC_LONG)-1) ? (CC_LONG)-1 : (CC_LONG)len;
++
++		CC_SHA1_Update(&ctx->c, data, chunk);
++
++		data += chunk;
++		len -= chunk;
++	}
++
++	return 0;
++}
++
++int git_hash_checksum_final(unsigned char *out, git_hash_checksum_ctx *ctx)
++{
++	CC_SHA1_Final(out, &ctx->c);
++	return 0;
++}
++
++#elif !defined(GIT_SHA256_WIN32)
++
++int git_hash_checksum_init(git_hash_checksum_ctx *ctx)
++{
++	SHA1DCInit(&ctx->c);
++	SHA1DCSetUseDetectColl(&ctx->c, 0);
++	return 0;
++}
++
++int git_hash_checksum_update(git_hash_checksum_ctx *ctx, const void *data, size_t len)
++{
++	SHA1DCUpdate(&ctx->c, data, len);
++	return 0;
++}
++
++int git_hash_checksum_final(unsigned char *out, git_hash_checksum_ctx *ctx)
++{
++	SHA1DCFinal(out, &ctx->c);
++	return 0;
++}
++
++#endif
+diff --git a/libgit2/src/util/hash/checksum.h b/libgit2/src/util/hash/checksum.h
+new file mode 100644
+index 00000000..114ed116
+--- /dev/null
++++ b/libgit2/src/util/hash/checksum.h
+@@ -0,0 +1,40 @@
++/*
++ * Copyright (C) the libgit2 contributors. All rights reserved.
++ *
++ * This file is part of libgit2, distributed under the GNU GPL v2 with
++ * a Linking Exception. For full terms see the included COPYING file.
++ */
++
++#ifndef INCLUDE_hash_checksum_h__
++#define INCLUDE_hash_checksum_h__
++
++/*
++ * Simple Git Desktop: SHA-1 as a checksum, without the search for a collision
++ * attack: the same number, several times as fast. It's for what only tells
++ * damage. It comes from the library that SHA-256 comes from. See
++ * third_party/libgit2-sys/README.md, patch 63.
++ */
++
++#include "hash/sha.h"
++
++#if defined(GIT_SHA256_OPENSSL)
++# include <openssl/sha.h>
++typedef struct { SHA_CTX c; } git_hash_checksum_ctx;
++#elif defined(GIT_SHA256_COMMON_CRYPTO)
++# include <CommonCrypto/CommonDigest.h>
++typedef struct { CC_SHA1_CTX c; } git_hash_checksum_ctx;
++#elif defined(GIT_SHA256_WIN32)
++typedef struct { git_hash_win32_ctx c; } git_hash_checksum_ctx;
++#else
++# include "sha1dc/sha1.h"
++typedef struct { SHA1_CTX c; } git_hash_checksum_ctx;
++#endif
++
++int git_hash_checksum_ctx_init(git_hash_checksum_ctx *ctx);
++void git_hash_checksum_ctx_cleanup(git_hash_checksum_ctx *ctx);
++
++int git_hash_checksum_init(git_hash_checksum_ctx *ctx);
++int git_hash_checksum_update(git_hash_checksum_ctx *ctx, const void *data, size_t len);
++int git_hash_checksum_final(unsigned char *out, git_hash_checksum_ctx *ctx);
++
++#endif
+diff --git a/libgit2/src/util/hash/win32.c b/libgit2/src/util/hash/win32.c
+index f80c0d5c..a47ad8c0 100644
+--- a/libgit2/src/util/hash/win32.c
++++ b/libgit2/src/util/hash/win32.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "win32.h"
++#include "hash/checksum.h"
+ 
+ #include "runtime.h"
+ 
+@@ -547,3 +548,34 @@ void git_hash_sha256_ctx_cleanup(git_hash_sha256_ctx *ctx)
+ }
+ 
+ #endif
++
++/* Simple Git Desktop: SHA-1 as a checksum, see checksum.h */
++
++#ifdef GIT_SHA256_WIN32
++
++int git_hash_checksum_ctx_init(git_hash_checksum_ctx *ctx)
++{
++	return hash_sha1_win32_ctx_init(&ctx->c);
++}
++
++void git_hash_checksum_ctx_cleanup(git_hash_checksum_ctx *ctx)
++{
++	hash_win32_cleanup(&ctx->c);
++}
++
++int git_hash_checksum_init(git_hash_checksum_ctx *ctx)
++{
++	return hash_win32_init(&ctx->c);
++}
++
++int git_hash_checksum_update(git_hash_checksum_ctx *ctx, const void *data, size_t len)
++{
++	return hash_win32_update(&ctx->c, data, len);
++}
++
++int git_hash_checksum_final(unsigned char *out, git_hash_checksum_ctx *ctx)
++{
++	return hash_win32_final(out, &ctx->c);
++}
++
++#endif
 ```
 
 ## Upgrading libgit2-sys

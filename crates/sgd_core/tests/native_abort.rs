@@ -674,11 +674,6 @@ fn what_is_not_done_is_refused_by_name_with_nothing_changed() {
         ("a held index.lock", "index.lock", |d| write(&git_dir(d), "index.lock", "")),
         ("a held HEAD.lock", "HEAD.lock", |d| write(&git_dir(d), "HEAD.lock", "")),
     ];
-    #[cfg(unix)]
-    cases.push(("a reference-transaction hook", "reference-transaction", |d| {
-        let hook = git_dir(d).join("hooks").join("reference-transaction");
-        common::write_hook(hook, "#!/bin/sh\nexit 0\n").unwrap();
-    }));
     // macOS disks refuse a name that is not UTF-8 (error 92), so that case cannot be made there.
     #[cfg(unix)]
     {

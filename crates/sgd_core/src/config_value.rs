@@ -151,12 +151,20 @@ pub(crate) fn shown(name: &[u8]) -> String {
 /// of an ssh address stays: the person has to find it.
 pub(crate) fn shown_address(address: &str) -> String {
     let Some((scheme, rest)) = address.split_once("://") else {
-        // (`user:password@host`, also with a path behind it. Not `C:/a@b`, and not `host:team/a@b`)
+        // `user:password@host`, also with a path behind it. (Not `C:/a@b`.)
         let server = address.find('/').unwrap_or(address.len());
-        let end = address[..server]
-            .rfind('@')
-            .filter(|end| address[..*end].split_once(':').is_some_and(|(_, password)| !password.starts_with('\\')));
-        return address[end.map_or(0, |end| end + 1)..].to_string();
+        let Some((user, behind)) = address[..server].split_once(':') else { return address.to_string() };
+        let is_drive = user.len() == 1 && (behind.is_empty() || behind.starts_with('\\'));
+        if is_drive {
+            return address.to_string();
+        }
+        // a password with a `/` in it can't be told from a path
+        if address[server..].contains('@') {
+            return "the address of the remote".to_string();
+        }
+        // (the user's name can have an `@` of its own, as an e-mail address has; in `git@host:a` nothing is hidden)
+        let sign_in = address[..server].rfind('@').filter(|end| *end > user.len()).map_or(0, |end| end + 1);
+        return address[sign_in..].to_string();
     };
     let shown =
         if scheme.starts_with("http") { crate::network_conn::anonymize_url(address) } else { address.to_string() };
@@ -428,7 +436,15 @@ mod tests {
             ("x::https://me:secret@host/a", "x::https://host/a"),
             ("ssh://git@host/a", "ssh://git@host/a"),
             ("git@host:a", "git@host:a"),
-            ("host:team/a@b", "host:team/a@b"),
+            ("git@host:team/a", "git@host:team/a"),
+            ("git@host:team/a@b", "the address of the remote"),
+            ("me@example.com:secret@host:a", "host:a"),
+            ("me@example.com:secret@host:a/b", "host:a/b"),
+            ("me@example.com:sec/ret@host:a", "the address of the remote"),
+            ("host:team/a", "host:team/a"),
+            ("host:team/a@b", "the address of the remote"),
+            ("me:sec/ret@host:a", "the address of the remote"),
+            ("me:se@cr/et@host:a", "the address of the remote"),
             ("C:/a@b/c", "C:/a@b/c"),
             ("C:\\a@b\\c", "C:\\a@b\\c"),
             ("/a:b@c/d", "/a:b@c/d"),

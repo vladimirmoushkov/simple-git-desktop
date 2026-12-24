@@ -145,5 +145,6 @@ and refuses, with nothing changed, when that object is missing; with step 3 it d
 - **Sizes in the index have 32 bits** (R, Git 2.56.1): 4, 8, ... GiB are written as 2 GiB (`size_in_the_index`). No size of the index is taken for a file's length; a file is read into memory only after its own length was asked.
 - A pre-push hook of lefthook does not count as an upload: it may keep git-lfs's errors to itself (its documentation). The refusal says what to run.
 - The stored copy is flushed whatever `core.fsyncMethod` says; a disk without a flush for folders is no refusal.
-- **No cost without Git LFS:** files that Git takes for unchanged are read only where git-lfs or the app left its folder `.git/lfs` or the setting `lfs.repositoryformatversion` (R, git-lfs 3.8.1: both are there after `git add`, a clone and a
-  checkout, also with `GIT_LFS_SKIP_SMUDGE` and where the content could not be fetched), or where the move writes an LFS file. Left open: both removed by hand, the content nowhere else, and the move writes no LFS file.
+- **Every unchanged file that a move replaces or removes is compared with its blob,** in every repository. The folder `.git/lfs`, the setting `lfs.repositoryformatversion` and the rule in the attributes can all be gone while a working file still
+  has the only copy of a content; Git calls the file unchanged. The index has the working file's size, not the blob's, so it does not tell either. Cost (S, 6,000 small files without Git LFS, a busy machine): a switch takes 4 to 18 % longer than
+  one that goes by size and times; the size of the blob, read from the start of its pack entry, was no quicker. Files over 64 KB are not read for this: the size of their blob is asked.

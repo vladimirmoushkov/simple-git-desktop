@@ -227,9 +227,16 @@ impl Format {
         Oid::hash_object_ext(kind, bytes, self.to_git2())
     }
 
-    /// The same for a file's content as it is on the disk.
+    /// The same for a file's content as it is on the disk. Anything but a plain file is an error, and nobody waits for it.
     pub fn hash_file(self, kind: ObjectType, path: &Path) -> Result<Oid, git2::Error> {
-        Oid::hash_file_ext(kind, path, self.to_git2())
+        let failed = |error: std::io::Error| git2::Error::from_str(&error.to_string());
+        let file = crate::plain_file::open(path).map_err(failed)?;
+        let length = file.metadata().map_err(failed)?.len();
+        if length <= crate::plain_file::HELD {
+            return self.hash(kind, &crate::plain_file::content(file, length).map_err(failed)?);
+        }
+        // (by the open file: another one can have the name by now)
+        Oid::hash_file_ext(kind, crate::plain_file::name_of_open(&file, path), self.to_git2())
     }
 
     /// An empty index in memory.

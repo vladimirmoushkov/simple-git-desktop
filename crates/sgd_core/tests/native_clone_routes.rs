@@ -160,9 +160,10 @@ fn where_the_time_of_a_clone_goes() {
         (
             "GIT_SSH_COMMAND",
             format!(
-                "'{}' -F /dev/null -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
+                "'{}' -F none -i '{}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile='{}'",
                 init().ssh.as_ref().expect("ssh").display(),
-                servers.keys.ed25519.display()
+                servers.keys.ed25519.display(),
+                scratch.path("known-by-ssh").display()
             ),
         ),
     ];
@@ -434,8 +435,9 @@ fn where_the_time_of_a_push_goes() {
     std::fs::create_dir_all(&ssh_home).unwrap();
     let ssh_key = servers.keys.ed25519.to_string_lossy().into_owned();
     let ssh_command = format!(
-        "'{}' -F /dev/null -i {ssh_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
-        init().ssh.as_ref().expect("ssh").display()
+        "'{}' -F none -i '{ssh_key}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile='{}'",
+        init().ssh.as_ref().expect("ssh").display(),
+        scratch.path("known-by-ssh").display()
     );
 
     // (name, the repository to push from, what the server has before)

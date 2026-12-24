@@ -96,7 +96,7 @@ fn holds_content(file: &Path, blob: &[u8], pointer: &Pointer) -> std::io::Result
     let size = match std::fs::symlink_metadata(file) {
         Ok(meta) if meta.is_file() => meta.len(),
         Ok(_) => return Ok(false),
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(false),
+        Err(error) if crate::not_there::is_absent(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     if size == 0 {

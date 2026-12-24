@@ -395,6 +395,25 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
     Ok(settings)
 }
 
+/// Whether a line of `http.extraHeader` is the header `Authorization`.
+pub(crate) fn is_authorization(line: &str) -> bool {
+    line.split(':').next().is_some_and(|name| name.eq_ignore_ascii_case("Authorization"))
+}
+
+/// Refuses more than one `Authorization` header among those that are sent (`RemoteSettings::extra_headers`). Git sends each of
+/// them, and so does the connection elsewhere; WinHTTP sends no request then ("Cannot create a file when that file already
+/// exists"). It takes several headers of another name.
+pub(crate) fn one_authorization(headers: &[String]) -> Result<()> {
+    if headers.iter().filter(|line| is_authorization(line)).count() < 2 {
+        return Ok(());
+    }
+    Err(refused(
+        "http.extraHeader",
+        "http.extraHeader sets more than one Authorization header for this address, and on Windows Simple Git Desktop can send \
+         only one. Nothing was sent. Remove the lines that are not needed; an empty http.extraHeader drops the ones before it.",
+    ))
+}
+
 /// A line of `http.extraHeader` as it is sent; `None` for a name without a value, which curl leaves out. Refused is what is
 /// no header, and a header the connection makes itself, which would be there twice (Git's would be replaced). The message
 /// never says what is in the line: it may be a token.
@@ -423,6 +442,20 @@ fn extra_header(line: &str) -> Result<Option<&str>> {
         ));
     }
     Ok((!value.trim_matches([' ', '\t']).is_empty()).then_some(line))
+}
+
+/// The address of `folder` for libgit2, when it would take the plain path `url` for a server: outside of Windows it does so
+/// with every path that has a colon in it and connects by ssh (`/srv/ann@host:x`).
+pub(crate) fn address_of_folder(url: &str, folder: &Path) -> Option<String> {
+    let path = folder.to_str().filter(|path| path.contains(':') && folder.is_absolute())?;
+    if cfg!(windows) || url.contains("://") {
+        return None;
+    }
+    let encoded = |c: u8| match c.is_ascii_alphanumeric() || b"/-._~".contains(&c) {
+        true => char::from(c).to_string(),
+        false => format!("%{c:02X}"),
+    };
+    Some(format!("file:///{}", path.trim_start_matches('/').bytes().map(encoded).collect::<String>()))
 }
 
 /// The folder a local address (a path or `file://`) names; None for a network address.
@@ -787,6 +820,42 @@ mod tests {
         assert_eq!(values(&config, "https://other.example.com/repo.git", "sslVerify"), vec!["true"]);
         assert_eq!(values(&config, "https://internal.example.com.evil.test/x", "extraHeader"), Vec::<String>::new());
         assert_eq!(values(&config, "https://internal.example.com/repo.git", "extraHeader"), vec!["X-One: 1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn more_than_one_authorization_header_is_counted_among_those_that_are_sent() {
+        let dir = std::env::temp_dir().join(format!("simplegit-policy-authorization-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        let one = "extraHeader = Authorization: Bearer made-up-one\n";
+        let two = "extraHeader = AUTHORIZATION: Bearer made-up-two\n";
+        for (settings, refused) in [
+            (format!("[http]\n{one}"), false),
+            (format!("[http]\n{one}{two}"), true),
+            (format!("[http]\n{one}{one}"), true),
+            (format!("[http]\n{one}extraHeader =\n{two}"), false),
+            (format!("[http]\n{one}extraHeader = \"Authorization: \"\n"), false),
+            (
+                format!("[http]\n{one}extraHeader = Authorization-Info: 1\nextraHeader = Proxy-Authorization: 1\n"),
+                false,
+            ),
+            ("[http]\nextraHeader = X-Same: 1\nextraHeader = X-Same: 2\n".to_string(), false),
+            (format!("[http]\n{one}[http \"https://example.com/\"]\n{two}"), true),
+            (format!("[http]\n{one}[http \"https://example.com/\"]\nextraHeader =\n{two}"), false),
+            (format!("[http]\n{one}[http \"https://other.example.com/\"]\n{two}"), false),
+        ] {
+            std::fs::write(&file, &settings).unwrap();
+            let config = Config::open(&file).unwrap();
+            let remote = check_remote(&Git::native(Vec::new()), &config, "https://example.com/r.git").unwrap();
+            let checked = one_authorization(&remote.extra_headers);
+            assert_eq!(checked.is_err(), refused, "{settings}");
+            if let Err(error) = checked {
+                let refusal = crate::network_error::network_refused(&error).expect("refused by name");
+                assert_eq!(refusal.setting, "http.extraHeader");
+                assert!(!format!("{error:#} {error:?}").contains("made-up"), "the header is shown");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

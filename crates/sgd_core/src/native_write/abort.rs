@@ -9,10 +9,10 @@ use super::config_text::with_notices;
 use super::failpoint;
 use super::guards::{self, IndexView};
 use super::head::{HeadLock, LogEntry};
-use super::hooks::{HookSet, Strength};
+use super::hooks::{HookSet, RefTransaction, Strength, end_auto_merge, end_pseudo};
 use super::identity;
 use super::index_txn::{IndexTxn, Settings};
-use super::integrate::{MERGE_WORDING, adopt_working_files, refuse_unreproduced_hooks};
+use super::integrate::{MERGE_WORDING, adopt_working_files};
 use super::lfs_conflict;
 use super::refs::HeadState;
 use super::staging::ConversionNames;
@@ -26,7 +26,7 @@ use crate::model::RepositoryLocation;
 use crate::object_id::Format;
 use crate::process::{GitError, git_error, unsupported_error};
 use crate::progress::Progress;
-use crate::ref_store::{Pseudo, pseudo_bytes, set_pseudo};
+use crate::ref_store::{Pseudo, pseudo_bytes, pseudo_is_set, set_pseudo};
 use crate::repository::require_worktree;
 use crate::write_guard::WriteKind;
 use anyhow::Result;
@@ -463,7 +463,7 @@ impl Files<'_> {
         // (line ends that the version itself has stay, as `git add` keeps those that the index has)
         let mut known =
             || self.repo.find_blob(version).map(|blob| Some(blob.content().to_vec())).map_err(|e| e.to_string());
-        let content = converter.to_git(plan, path, std::fs::read(file).ok()?, &mut known).ok()?;
+        let content = converter.to_git(plan, path, crate::plain_file::read(file).ok()?, &mut known).ok()?;
         Format::of_id(version).hash(ObjectType::Blob, &content).ok()
     }
 }
@@ -576,8 +576,18 @@ fn autostash(repo: &Repository) -> Result<Option<Oid>> {
 
 /// Puts the changes from before the merge back, or, when something is in their way, into the stash list. `MERGE_AUTOSTASH`
 /// goes only after one of the two. The sentence for the person.
-fn put_back(git: &Git, location: &RepositoryLocation, repo: &Repository, stash: Oid) -> String {
+fn put_back(
+    git: &Git,
+    location: &RepositoryLocation,
+    repo: &Repository,
+    stash: Oid,
+    hooks: &mut HookSet,
+    cancel: &Cancel,
+) -> String {
     let file = repo.path().join(AUTOSTASH);
+    // (a late Cancel is for a hook that hangs, not for the changes)
+    let never = Cancel::new();
+    let cancel = if hooks.is_active("reference-transaction") { cancel } else { &never };
     let applied = failpoint("abort-merge:autostash").map_err(anyhow::Error::from).and_then(|()| {
         crate::native_stash_apply::apply_commit(
             git,
@@ -586,7 +596,7 @@ fn put_back(git: &Git, location: &RepositoryLocation, repo: &Repository, stash: 
             false,
             crate::native_stash_apply::OnConflict::Refuse,
             None,
-            &Cancel::new(),
+            cancel,
         )
     });
     let cause = match applied {
@@ -606,7 +616,7 @@ fn put_back(git: &Git, location: &RepositoryLocation, repo: &Repository, stash: 
         Err(error) => error.to_string().lines().map(str::trim).collect::<Vec<_>>().join(" "),
     };
     // as `git stash store`, and the file goes only when the entry is in the list
-    super::branches::leave_branch_state(git, repo);
+    super::branches::leave_branch_state(git, repo, hooks, cancel);
     if file.exists() {
         format!(
             "Your changes from before the merge could not be put back, nor added to the stash list. They are in the \
@@ -618,6 +628,20 @@ fn put_back(git: &Git, location: &RepositoryLocation, repo: &Repository, stash: 
              \"autostash\". {cause}"
         )
     }
+}
+
+/// `ORIG_HEAD` as `git reset` writes it: announced with what it held.
+pub(super) fn reset_orig_head(
+    git_dir: &Path,
+    to: Oid,
+    ids: Format,
+    hooks: &mut HookSet,
+    cancel: &Cancel,
+) -> Result<()> {
+    let old = pseudo_bytes(git_dir, Pseudo::OrigHead).ok();
+    let old = old.and_then(|bytes| ids.parse(std::str::from_utf8(bytes.trim_ascii()).ok()?).ok());
+    RefTransaction::new(super::commit::transaction_line(ids, old, Some(to), "ORIG_HEAD"))
+        .around(hooks, cancel, || set_pseudo(git_dir, Pseudo::OrigHead, to))
 }
 
 /// `git merge --abort`, under the repository's write lock. `confirmed`: the paths the person agreed to lose
@@ -642,7 +666,8 @@ fn abort_merge(
     let state = HeadState::read(&repo)?;
     let (head, on_branch) = (commit_of(&state)?, matches!(state, HeadState::Branch { .. }));
     let mut hooks = HookSet::locate(git, &repo, MERGE)?;
-    refuse_unreproduced_hooks(&mut hooks, MERGE, &["post-index-change"])?;
+    hooks.ensure_runnable(MERGE, &["post-index-change", "reference-transaction"])?;
+    let ids = super::format_of(&repo)?;
     let stash = autostash(&repo)?;
     let who = identity::reflog_committer(git, &repo.config().map_err(|e| super::fatal(&e))?, None)?;
     let head_lock = HeadLock::take(&repo, MERGE)?;
@@ -687,7 +712,7 @@ fn abort_merge(
         with_notices(error, &went.notices)
     };
     failpoint("abort-merge:orig-head").map_err(|e| unfinished(&e))?;
-    set_pseudo(repo.path(), Pseudo::OrigHead, head).map_err(|e| unfinished(&super::why(&e)))?;
+    reset_orig_head(repo.path(), head, ids, &mut hooks, cancel).map_err(|e| unfinished(&super::why(&e)))?;
     failpoint("abort-merge:reflog").map_err(|e| unfinished(&e))?;
     if on_branch {
         // (Git writes no line for a detached HEAD that stays where it is)
@@ -698,12 +723,16 @@ fn abort_merge(
         let _ = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new());
     }
     failpoint("abort-merge:state").map_err(|e| unfinished(&e))?;
+    if matches!(pseudo_is_set(repo.path(), Pseudo::CherryPickHead), Ok(true)) {
+        end_pseudo(repo.path(), Pseudo::CherryPickHead, ids, &mut hooks, cancel)
+            .map_err(|e| unfinished(&super::why(&e)))?;
+    }
+    let left = end_auto_merge(repo.path(), ids, &mut hooks, cancel);
     for name in [
         "MERGE_RR",
         "MERGE_LABELS",
         "MERGE_MSG",
         "MERGE_MODE",
-        "AUTO_MERGE",
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
         "SQUASH_MSG",
@@ -720,8 +749,9 @@ fn abort_merge(
         }
     }
     let mut notices = went.notices.clone();
+    notices.extend(left);
     if let Some(stash) = stash {
-        notices.push(put_back(git, location, &repo, stash));
+        notices.push(put_back(git, location, &repo, stash, &mut hooks, cancel));
     }
     Ok(notices)
 }

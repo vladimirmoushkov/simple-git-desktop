@@ -27,8 +27,8 @@
 //!
 //! Refused by name, before anything changes: no commit yet (Git says so as well), a conflicted index, a submodule that
 //! was added or removed or whose folder is gone, files that name a filter, an assume-unchanged
-//! or skip-worktree file, a checkout with sparse rules, names that are not text, an active `reference-transaction`
-//! hook, and a status that could not be read exactly.
+//! or skip-worktree file, a checkout with sparse rules, names that are not text,
+//! and a status that could not be read exactly.
 
 use crate::Git;
 use crate::cancel::Cancel;
@@ -292,12 +292,6 @@ pub(crate) fn push(
     drop(config);
     let mut hooks = HookSet::locate(git, &repo, OP)?;
     hooks.ensure_runnable(OP, &["reference-transaction", "post-index-change"])?;
-    if hooks.is_active("reference-transaction") {
-        return Err(unsupported_error(
-            OP,
-            "the reference-transaction hook is active, and Git would announce the stash to it; nothing was changed",
-        ));
-    }
     if crate::ref_store::has_tables(&location.common_directory) {
         return Err(unsupported_error(OP, "the repository uses the reftable format; nothing was changed"));
     }
@@ -481,11 +475,17 @@ pub(crate) fn push(
         work_commit,
         &log_identity(&committer),
         &stash_message,
+        (&mut hooks, cancel),
     )?;
     let taken_back = |error: anyhow::Error| -> anyhow::Error {
         // nothing of the working folder changed: the stash is taken out again, so that a second push is not a copy
-        let _ = crate::ref_store::stash_log::drop_entry(git, location, 0, &work_commit.to_string(), &Cancel::new());
-        error
+        // (its hook is asked again, and can say no)
+        match crate::ref_store::stash_log::drop_entry(git, location, 0, &work_commit.to_string(), &Cancel::new()) {
+            Ok(true) => error,
+            Ok(false) => error.context("The stash was made and is in the list; the files were not changed."),
+            Err(why) => error
+                .context(format!("The stash was made and stays in the list ({why:#}); the files were not changed.")),
+        }
     };
 
     // the files: HEAD's, and the untracked ones gone

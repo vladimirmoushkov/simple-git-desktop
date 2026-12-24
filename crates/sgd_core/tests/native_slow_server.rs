@@ -51,9 +51,28 @@ fn pass_on(mut from: TcpStream, mut to: TcpStream) {
 
 /// The OpenSSH the Git beside the engine uses, as a word for `sh`. (The first `ssh` in `PATH` is a stand-in that fails: a test
 /// gives the real one every path itself.)
+#[cfg(target_os = "linux")]
 fn openssh() -> String {
     let program = harness::no_ssh::real_ssh().expect("NOT RUN: this test needs an OpenSSH client");
     format!("'{}'", program.display())
+}
+
+/// The same with one key and with files of its own, given by a configuration file: `sh` takes the backslashes out of a path of
+/// Windows that has no quotes, and Windows' own OpenSSH knows no `/dev/null`.
+fn openssh_with(scratch: &Scratch, name: &str, key: &Path) -> String {
+    let slashes = |path: &Path| path.display().to_string().replace('\\', "/");
+    let config = scratch.path(&format!("{name}.config"));
+    let text = format!(
+        "Host *\n  IdentityFile \"{}\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  BatchMode yes\n  \
+         StrictHostKeyChecking no\n  UserKnownHostsFile \"{}\"\n  GlobalKnownHostsFile \"{}\"\n",
+        slashes(key),
+        slashes(&scratch.path(&format!("{name}.known"))),
+        slashes(&scratch.path("none"))
+    );
+    std::fs::write(&config, text).unwrap();
+    let program = harness::no_ssh::real_ssh().expect("NOT RUN: this test needs an OpenSSH client");
+    println!("the ssh of the Git beside the engine: {}", program.display());
+    format!("\"{}\" -F \"{}\"", slashes(&program), slashes(&config))
 }
 
 /// A relay to `port`; its own port.
@@ -202,15 +221,12 @@ fn over_ssh_a_slow_server_gives_the_same_and_sees_no_sign_in_twice() {
             let since = server.log_lines().len();
             let to = scratch.path(&format!("{what}-{who}"));
             let fine = if who == "git" {
-                let ssh = format!(
-                    "{} -F /dev/null -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
-                     -o UserKnownHostsFile=/dev/null",
-                    openssh(),
-                    key.display()
-                );
+                let ssh = openssh_with(&scratch, what, key);
                 let mut command = oracle_command(&scratch.dir);
                 command.args(["clone", "--quiet", &at(port, "fast")]).arg(&to).env("GIT_SSH_COMMAND", ssh);
-                command.output().unwrap().status.success()
+                let output = command.output().unwrap();
+                println!("{what} key, git: {}, {}", output.status, String::from_utf8_lossy(&output.stderr));
+                output.status.success()
             } else {
                 let profile = profile(GitAuthenticationKind::OpenSshKey, Some(key));
                 let ended = engine().clone_repository(&at(port, "fast"), &to, &Cancel::new(), Some(&profile));

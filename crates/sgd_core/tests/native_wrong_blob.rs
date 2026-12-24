@@ -83,3 +83,31 @@ fn a_blob_with_the_content_of_another_is_not_used() {
     git(&repository, &["merge", "-q", "--no-edit", "theirs"]);
     assert!(git(&repository, &["show", "HEAD:a.txt"]).contains("WRONG"));
 }
+
+/// The object of a folder that differs between the branches is missing.
+#[test]
+fn a_switch_names_a_folder_that_is_missing() {
+    let sandbox = Sandbox::new("missing_folder");
+    let repository = sandbox.init("repository");
+    sandbox.write(&repository, "same/a.txt", "same\n");
+    sandbox.write(&repository, "top/deep/a.txt", "one\n");
+    sandbox.commit(&repository, "one");
+    let main = git(&repository, &["branch", "--show-current"]);
+    git(&repository, &["checkout", "-q", "-b", "other"]);
+    sandbox.write(&repository, "top/deep/a.txt", "two\n");
+    sandbox.commit(&repository, "two");
+    git(&repository, &["checkout", "-q", &main]);
+    let missing = git(&repository, &["rev-parse", "other:top/deep"]);
+    std::fs::remove_file(repository.join(".git/objects").join(&missing[..2]).join(&missing[2..])).unwrap();
+    let index = std::fs::read(repository.join(".git/index")).unwrap();
+    let built_in = common::native(Vec::new());
+    let location = built_in.open(&repository).unwrap();
+    let error = built_in.switch(&location, "other", None, &Cancel::new()).expect_err("a missing folder");
+    let error = format!("{error:#}");
+    println!("MISSING FOLDER: {error}");
+    assert!(error.contains(&missing), "{error}");
+    assert_eq!(git(&repository, &["branch", "--show-current"]), main);
+    assert_eq!(std::fs::read_to_string(repository.join("top/deep/a.txt")).unwrap(), "one\n");
+    assert_eq!(std::fs::read(repository.join(".git/index")).unwrap(), index);
+    assert!(!repository.join(".git/index.lock").exists() && !repository.join(".git/HEAD.lock").exists());
+}

@@ -1212,7 +1212,7 @@ fn open_itself(path: &Path) -> Option<(Option<std::fs::File>, std::fs::Metadata)
         // a folder, a pipe, a device: the caller compares the kind and, if it is not a difference, smudges
         return Some((None, meta));
     }
-    Some((Some(std::fs::File::open(path).ok()?), meta))
+    Some((Some(crate::plain_file::open(path).ok()?), meta))
 }
 
 fn io_anyhow(error: &std::io::Error) -> anyhow::Error {

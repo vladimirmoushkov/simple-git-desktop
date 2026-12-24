@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 pub(super) const GITLINK: u32 = 0o160000;
 pub(super) const SYMLINK: u32 = 0o120000;
@@ -123,9 +123,7 @@ pub(super) const MISSING: Seen = Seen { kind: Kind::Missing, len: 0, modified: N
 /// [`see`], and the metadata it was made from (None unless something is there that could be looked at).
 pub(super) fn see_with_metadata(path: &Path) -> (Seen, Option<std::fs::Metadata>) {
     match std::fs::symlink_metadata(path) {
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-            (MISSING, None)
-        }
+        Err(error) if crate::not_there::is_absent(&error) => (MISSING, None),
         Err(_) => (Seen { kind: Kind::Unreadable, ..MISSING }, None),
         Ok(meta) => (seen_of(&meta, path), Some(meta)),
     }
@@ -198,7 +196,7 @@ pub(super) fn look_once(path: &Path, replacing: bool) -> Looked {
                     return Looked { seen, meta: Some(meta), replace };
                 }
             }
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            Err(error) if crate::not_there::is_absent(&error) => {
                 return Looked { seen: MISSING, meta: None, replace: Replace::Ask };
             }
             Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
@@ -230,7 +228,7 @@ fn second_look(path: &Path) -> (Seen, Option<std::fs::Metadata>, Option<std::fs:
                     return (seen_open(&file, &meta, path), Some(meta), Some(file));
                 }
             }
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            Err(error) if crate::not_there::is_absent(&error) => {
                 return (MISSING, None, None);
             }
             Err(_) => {}
@@ -429,7 +427,7 @@ fn remove_old(path: &Path) -> std::io::Result<()> {
         let result = result.or_else(|error| std::fs::remove_dir(path).map_err(|_| error));
         match result {
             Ok(()) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if crate::not_there::is_missing(&error) => return Ok(()),
             Err(error) if retryable(&error) && started.elapsed() < REPLACE_RETRY => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -845,7 +843,7 @@ pub(super) fn can_replace(path: &Path) -> Result<(), String> {
             {
                 Ok(())
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) if crate::not_there::is_missing(&error) => Ok(()),
             // `CreateFile` also asks for SYNCHRONIZE and FILE_READ_ATTRIBUTES, which a file whose reading is denied
             // denies (GENERIC_READ includes them), though deleting it needs DELETE alone: the same question is put
             // to the system as a delete puts it
@@ -1409,8 +1407,8 @@ fn walk_folders_cached(
                     }
                     break;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => match make(&current) {
+                Err(error) if crate::not_there::is_missing(&error) && !create => return Ok(None),
+                Err(error) if crate::not_there::is_missing(&error) => match make(&current) {
                     Ok(()) => {}
                     // another worker made it: look again, a few times
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1539,7 +1537,7 @@ impl Worker<'_> {
             return std::fs::read_link(path)
                 .is_ok_and(|target| super::worktree_guard::link_bytes(&target) == blob.content());
         }
-        std::fs::read(path).is_ok_and(|bytes| bytes == blob.content() || bytes == *worktree)
+        crate::plain_file::read(path).is_ok_and(|bytes| bytes == blob.content() || bytes == *worktree)
     }
 
     fn parent(&mut self, path: &str) -> Result<PathBuf, String> {
@@ -2302,7 +2300,7 @@ fn is_the_file_made(mine: &std::fs::Metadata, now: &std::fs::Metadata, closing: 
 fn holds_only_a_part_of(path: &Path, content: &[u8]) -> std::io::Result<bool> {
     use std::io::Read;
     let mut found = Vec::new();
-    std::fs::File::open(path)?.take(content.len() as u64 + 1).read_to_end(&mut found)?;
+    crate::plain_file::open(path)?.take(content.len() as u64 + 1).read_to_end(&mut found)?;
     Ok(content.starts_with(&found))
 }
 
@@ -2328,22 +2326,43 @@ thread_local! {
 }
 
 /// For a measurement: the moves, proofs and removals this thread starts use `count` workers, as a machine with that many
-/// processors would (never more than there are items); `None` gives back the rule of [`worker_count`].
+/// processors would (never more than there are items); `None` gives back the rule of [`parallel_sized`].
 #[doc(hidden)]
 pub fn set_workers(count: Option<usize>) {
     WORKERS.with(|cell| cell.set(count));
 }
 
-pub(super) fn worker_count(items: usize) -> usize {
+/// What starting the workers of one step and waiting for the last of them takes for each of them: about 3 ms on a busy
+/// machine with 8 processors, more than all the work of a small switch.
+const A_WORKERS_PRICE: Duration = Duration::from_millis(3);
+
+/// So long the calling thread works alone before it says what the rest will take.
+const ALONE: Duration = Duration::from_millis(1);
+
+/// Of files whose sizes are known, a worker for each so many bytes is worth its price on any disk.
+const A_WORKERS_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A number of workers that is not a matter of the work.
+fn given_workers(items: usize) -> Option<usize> {
     // a failpoint hook belongs to this thread: the steps it names run here, in order
     if super::failpoint_armed() {
+        return Some(1);
+    }
+    WORKERS.with(std::cell::Cell::get).map(|count| count.clamp(1, items.max(1)))
+}
+
+fn most_workers(items: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    items.min(cpus).clamp(1, 8)
+}
+
+/// How many workers the items that are left pay for, when `done` of them took `took` and a worker costs `price`.
+fn worth(left: usize, done: usize, took: Duration, price: Duration) -> usize {
+    if took < ALONE || done == 0 {
         return 1;
     }
-    if let Some(count) = WORKERS.with(std::cell::Cell::get) {
-        return count.clamp(1, items.max(1));
-    }
-    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
-    (items / 24 + 1).min(cpus).min(8)
+    let rest = took.as_nanos() * left as u128 / done as u128;
+    usize::try_from(rest / price.as_nanos().max(1)).unwrap_or(usize::MAX)
 }
 
 /// Runs `work` for every item on several threads and returns the answers in the order of the items.
@@ -2366,8 +2385,7 @@ pub(super) fn parallel_with<T: Sync, R: Send, S>(
 }
 
 /// The same; the calling thread runs `tick` while the workers are busy (when one of them finishes a job, at the latest
-/// 50 ms after it) and once more when they are done. With a single worker the work is the calling thread's, and `tick`
-/// runs after each item.
+/// 50 ms after it) and once more when they are done. While the work is the calling thread's, `tick` runs after each item.
 pub(super) fn parallel_ticking<T: Sync, R: Send, S>(
     items: &[T],
     stop: &AtomicBool,
@@ -2389,11 +2407,59 @@ pub(super) fn parallel_chunked<T: Sync, R: Send, S>(
     tick: &dyn Fn(),
     chunk: usize,
 ) -> Vec<Option<R>> {
-    let chunk = chunk.max(1);
-    let workers = worker_count(items.len());
-    let next = AtomicUsize::new(0);
+    parallel_sized(0, items, stop, init, work, tick, chunk)
+}
+
+/// [`parallel_chunked`] of items that read or write `bytes` together, as far as that is known (else 0).
+///
+/// How long an item takes is not known before: a look at a file takes microseconds, or milliseconds on a cold disk or over
+/// a network. So the calling thread begins alone, and as soon as what it has done says that the rest pays for them it leaves
+/// the rest to workers. A small move starts none. Where the sizes promise much work the workers start at once: the calling
+/// thread could be busy with one large file while the others wait.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parallel_sized<T: Sync, R: Send, S>(
+    bytes: u64,
+    items: &[T],
+    stop: &AtomicBool,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+    tick: &dyn Fn(),
+    chunk: usize,
+) -> Vec<Option<R>> {
     let mut out: Vec<Option<R>> = Vec::with_capacity(items.len());
     out.resize_with(items.len(), || None);
+    let most = most_workers(items.len());
+    let given = given_workers(items.len());
+    let mut workers =
+        given.unwrap_or_else(|| usize::try_from(bytes / A_WORKERS_BYTES).unwrap_or(usize::MAX).clamp(1, most));
+    let mut first_left = 0;
+    if workers <= 1 {
+        let begun = Instant::now();
+        let mut state = init();
+        let started = Instant::now();
+        let price = A_WORKERS_PRICE + (started - begun);
+        for (at, item) in items.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return out;
+            }
+            out[at] = Some(work(&mut state, item));
+            tick();
+            first_left = at + 1;
+            let left = items.len() - first_left;
+            if given.is_none() && left > 1 {
+                workers = worth(left, first_left, started.elapsed(), price).min(left).min(most);
+                if workers > 1 {
+                    break;
+                }
+            }
+        }
+        if first_left == items.len() {
+            return out;
+        }
+    }
+    // (a worker that has a large file keeps few others waiting behind it)
+    let chunk = chunk.min((items.len() - first_left) / (workers * 4)).max(1);
+    let next = AtomicUsize::new(first_left);
     let run = |next: &AtomicUsize| -> Vec<(usize, R)> {
         let mut state = init();
         let mut done = Vec::new();
@@ -2415,17 +2481,6 @@ pub(super) fn parallel_chunked<T: Sync, R: Send, S>(
         }
         done
     };
-    if workers <= 1 {
-        let mut state = init();
-        for (at, item) in items.iter().enumerate() {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            out[at] = Some(work(&mut state, item));
-            tick();
-        }
-        return out;
-    }
     let caller = std::thread::current();
     let busy = AtomicUsize::new(workers);
     std::thread::scope(|scope| {
@@ -2718,7 +2773,8 @@ fn apply_counting(
         placed.map(|(_, job)| job).partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
-        let answers = parallel_chunked(
+        let answers = parallel_sized(
+            group.iter().map(|job| job.size).sum(),
             group,
             &stop,
             make_worker,
@@ -3158,6 +3214,84 @@ mod tests {
 mod in_place_tests {
     use super::*;
     use std::io::Write;
+
+    /// The rest has to pay for its workers, whatever one item is.
+    #[test]
+    fn workers_are_started_for_what_the_rest_takes() {
+        let of = |left, done, micros| worth(left, done, Duration::from_micros(micros), A_WORKERS_PRICE);
+        assert_eq!(of(10_000, 100, 999), 1, "too early to say");
+        assert_eq!(of(200, 40, 1_000), 1, "small files: 25 microseconds each, 5 ms are left");
+        assert_eq!(of(5_000, 40, 1_000), 41, "many of them");
+        assert_eq!(of(899, 1, 5_000), 1498, "looks on a slow drive");
+        assert_eq!(of(89, 1, 40_000), 1186, "large files");
+        assert_eq!(worth(1_000, 1, Duration::from_millis(1), Duration::from_millis(500)), 2, "a dear beginning");
+        assert!(most_workers(100_000) <= 8 && most_workers(3) <= 3 && most_workers(0) == 1);
+    }
+
+    /// Which threads did the items: `(the caller's items, how many others, the answers in order)`.
+    fn who(bytes: u64, items: usize, one: Duration) -> (usize, usize, bool) {
+        let numbers: Vec<usize> = (0..items).collect();
+        let answers = parallel_sized(
+            bytes,
+            &numbers,
+            &AtomicBool::new(false),
+            || (),
+            |(), number| {
+                std::thread::sleep(one);
+                (*number, std::thread::current().id())
+            },
+            &|| {},
+            32,
+        );
+        let answers: Vec<_> = answers.into_iter().map(Option::unwrap).collect();
+        let own = std::thread::current().id();
+        let others: std::collections::HashSet<_> =
+            answers.iter().map(|(_, thread)| *thread).filter(|thread| *thread != own).collect();
+        let in_order = answers.iter().map(|(number, _)| *number).eq(0..items);
+        (answers.iter().filter(|(_, thread)| *thread == own).count(), others.len(), in_order)
+    }
+
+    /// Ninety items that are not small, though they are few: the caller does the first and leaves the others.
+    #[test]
+    fn a_few_long_items_are_shared() {
+        if most_workers(90) == 1 {
+            return;
+        }
+        let (own, others, in_order) = who(0, 90, Duration::from_millis(5));
+        assert!(in_order);
+        assert!((1..90).contains(&own) && others > 1, "{own} by the caller, {others} workers");
+        // sizes that promise much: nothing waits for the caller
+        let (own, others, in_order) = who(90 * 10 * 1024 * 1024, 90, Duration::from_millis(1));
+        assert!(in_order);
+        assert!(own == 0 && others > 1, "{own} by the caller, {others} workers");
+        assert_eq!(who(0, 0, Duration::ZERO), (0, 0, true));
+        assert_eq!(who(1 << 30, 1, Duration::ZERO), (1, 0, true));
+    }
+
+    /// A stop while the caller is alone and one while the workers are busy: no further item is begun.
+    #[test]
+    fn a_stop_ends_the_items() {
+        for (bytes, stop_at) in [(0, 0), (0, 40), (1 << 30, 40)] {
+            let stop = AtomicBool::new(false);
+            let numbers: Vec<usize> = (0..2000).collect();
+            let answers = parallel_sized(
+                bytes,
+                &numbers,
+                &stop,
+                || (),
+                |(), number| {
+                    std::thread::sleep(Duration::from_micros(500));
+                    if *number == stop_at {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                },
+                &|| {},
+                1,
+            );
+            let done = answers.iter().flatten().count();
+            assert!(answers[stop_at].is_some() && done < 200, "{bytes} bytes, stop at {stop_at}: {done} items");
+        }
+    }
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("simplegit-inplace-{name}-{}", std::process::id()));

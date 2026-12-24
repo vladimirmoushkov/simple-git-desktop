@@ -49,7 +49,7 @@ use super::sparse::Rules as SparseRules;
 use crate::IgnoreAnswer;
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
 use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
-use crate::native_ignore::IgnoreSetup;
+use crate::native_ignore::{IgnoreSetup, Tracked};
 use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
 use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
 use crate::native_patch::{Stop, try_export_patch};
@@ -326,6 +326,8 @@ struct StagePlan {
     entered: HashSet<Vec<u8>>,
     /// Tracked files with a pipe, a socket or a device in their place: with one of them nothing is staged.
     special: Vec<String>,
+    /// What could not be read in a folder of the request, with the reason: the rest is staged, and these are named.
+    passed_over: Vec<String>,
 }
 
 impl StagePlan {
@@ -587,6 +589,10 @@ fn plan_stage(
     let rules = Rules { git, location };
     let outside = Outside { rules: SparseRules::read(&txn.repo, STAGE)?, index: &txn.index };
     let mut folded: Option<HashSet<Vec<u8>>> = None;
+    // (read when the first folder is met, and used for all of them)
+    let setup = std::cell::OnceCell::new();
+    let tracked = std::cell::OnceCell::new();
+    let compared = std::cell::OnceCell::new();
     // Another repository that a path of the request goes into: Git stages nothing for it, not even its pointer.
     let entered: HashSet<&str> = paths
         .iter()
@@ -674,7 +680,28 @@ fn plan_stage(
             Ok(meta) if super::leading_link::is_folder(&workdir.join(path), &meta) => {
                 // An ignored folder is named in Git's hint, and what is tracked in it is still staged.
                 plan.ignored.extend(reported(path, true));
-                plan_folder(&rules, txn, workdir, path, &named, &mut plan, cancel)?
+                let setup: &IgnoreSetup = setup
+                    .get_or_init(|| IgnoreSetup::new(git, location))
+                    .as_ref()
+                    .map_err(|decline: &Decline| undecided_rules(path, decline))?;
+                let tracked = tracked.get_or_init(|| setup.tracked().naming_closed_folders());
+                if compared.get().is_none() {
+                    // (another repository is not looked into)
+                    let is_folder = |path: &&str| {
+                        let full = workdir.join(path);
+                        std::fs::symlink_metadata(&full).is_ok_and(|meta| super::leading_link::is_folder(&full, &meta))
+                            && !is_embedded_repository(workdir, path)
+                    };
+                    let folders: Vec<&str> = paths.iter().map(String::as_str).filter(is_folder).collect();
+                    // (an empty list would ask about everything)
+                    let _ = compared.set(if folders.is_empty() {
+                        Compared { rows: Vec::new(), fold: false }
+                    } else {
+                        Compared::read(&txn.repo, &folders, txn.settings.ignorecase)?
+                    });
+                }
+                let compared = compared.get().expect("it was read just now");
+                plan_folder(&rules, setup, tracked, compared, txn, workdir, path, &named, &mut plan, cancel)?
             }
             Ok(meta) if crate::native_ignore::is_special(&meta.file_type()) => {
                 // (a new one is passed over, as is a file Git is told not to look at)
@@ -702,7 +729,7 @@ fn plan_stage(
                     );
                 }
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            Err(e) if crate::not_there::is_absent(&e) => {
                 let below = paths_under(&txn.index, path);
                 if named.is_empty() && below.is_empty() {
                     return Err(no_match(path));
@@ -743,9 +770,63 @@ fn spelled_as_on_disk(workdir: &Path, path: &str) -> bool {
     true
 }
 
+fn undecided_rules(path: &str, decline: &Decline) -> anyhow::Error {
+    unsupported_error(STAGE, format!("{path}: {decline}; nothing was changed"))
+}
+
+/// What libgit2 says of the tracked files of the folders that an action names.
+struct Compared {
+    /// Path as it is compared (small letters with `core.ignoreCase`), path, answer: sorted.
+    rows: Vec<(String, String, Status)>,
+    fold: bool,
+}
+
+impl Compared {
+    /// One look for all `folders`, because each goes through the whole index. HEAD is not asked about.
+    fn read(repo: &Repository, folders: &[&str], fold: bool) -> Result<Compared> {
+        let mut options = StatusOptions::new();
+        options
+            .show(git2::StatusShow::Workdir)
+            .include_untracked(false)
+            .include_ignored(false)
+            .include_unmodified(false)
+            .renames_index_to_workdir(false)
+            .disable_pathspec_match(true);
+        for folder in folders {
+            options.pathspec(*folder).map_err(|e| super::fatal(&e))?;
+        }
+        let statuses = repo.statuses(Some(&mut options)).map_err(|e| super::fatal(&e))?;
+        let row = |entry: git2::StatusEntry<'_>| {
+            let path = entry.path().ok()?.to_string();
+            Some((Compared::key(&path, fold), path, entry.status()))
+        };
+        let mut rows: Vec<_> = statuses.iter().filter_map(row).collect();
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(Compared { rows, fold })
+    }
+
+    fn key(path: &str, fold: bool) -> String {
+        if fold { path.to_ascii_lowercase() } else { path.to_string() }
+    }
+
+    /// The answers for `folder` itself and for what is below it.
+    fn of(&self, folder: &str) -> impl Iterator<Item = (&str, Status)> {
+        let itself = Compared::key(folder, self.fold);
+        let below = format!("{itself}/");
+        let from = |name: &str| self.rows.partition_point(|row| row.0.as_str() < name);
+        let own = self.rows[from(&itself)..].iter().take_while(move |row| row.0 == itself);
+        let inside = self.rows[from(&below)..].iter().take_while(move |row| row.0.starts_with(&below));
+        own.chain(inside).map(|(_, path, status)| (path.as_str(), *status))
+    }
+}
+
 /// A folder given by name: its own repository becomes a pointer; otherwise what changed below it.
+#[allow(clippy::too_many_arguments)]
 fn plan_folder(
     rules: &Rules<'_>,
+    setup: &IgnoreSetup,
+    tracked: &Tracked<'_>,
+    compared: &Compared,
     txn: &IndexTxn,
     workdir: &Path,
     path: &str,
@@ -765,9 +846,8 @@ fn plan_folder(
         return Ok(());
     }
     // The new files are listed by Git's rules, as the status lists them; libgit2 compares the tracked ones.
-    let undecided = |decline: Decline| unsupported_error(STAGE, format!("{path}: {decline}; nothing was changed"));
-    let new = IgnoreSetup::new(rules.git, rules.location).and_then(|setup| setup.untracked_below(path));
-    let new = new.map_err(undecided)?.unwrap_or_default();
+    let new = setup.untracked_below(tracked, path).map_err(|decline| undecided_rules(path, &decline))?;
+    let new = new.unwrap_or_default();
     plan.embedded.extend(new.nested.iter().map(|folder| folder.trim_end_matches('/').to_string()));
     // Git for Windows treats a junction as the folder it is and stages what is inside
     let mut inside = Vec::new();
@@ -775,30 +855,25 @@ fn plan_folder(
         let full = workdir.join(link);
         if std::fs::symlink_metadata(&full).is_ok_and(|meta| super::leading_link::is_folder(&full, &meta)) {
             junction_files(workdir, link, 0, &mut inside, plan);
+        } else {
+            plan.passed_over.push(format!("{link} (its name is not text)"));
         }
     }
+    let closed: HashSet<&str> = new.closed.iter().map(|(folder, _)| folder.as_str()).collect();
+    plan.passed_over.extend(new.closed.iter().map(|(folder, reason)| format!("{folder}/ ({reason})")));
     let asked: Vec<&str> = inside.iter().map(String::as_str).collect();
     let answers = ignored_by_git(rules.git, rules.location, STAGE, &asked)?;
     let mut adds = new.files;
     adds.extend(inside.into_iter().zip(answers).filter(|(_, ignored)| !ignored).map(|(file, _)| file));
 
-    let mut options = StatusOptions::new();
-    options
-        .include_untracked(false)
-        .include_ignored(false)
-        .include_unmodified(false)
-        .renames_head_to_index(false)
-        .renames_index_to_workdir(false)
-        .disable_pathspec_match(true)
-        .pathspec(path)
-        .map_err(|e| super::fatal(&e))?;
-    let statuses = txn.repo.statuses(Some(&mut options)).map_err(|e| super::fatal(&e))?;
-    for (position, entry) in statuses.iter().enumerate() {
+    for (position, (found, status)) in compared.of(path).enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
         }
-        let Ok(found) = entry.path() else { continue };
-        let status = entry.status();
+        // (nobody can say what a closed folder holds: its files are not deleted)
+        if !closed.is_empty() && found.match_indices('/').any(|(at, _)| closed.contains(&found[..at])) {
+            continue;
+        }
         let gone = status.contains(Status::WT_DELETED);
         let touched =
             status.intersects(Status::WT_MODIFIED | Status::WT_TYPECHANGE) || status.contains(Status::CONFLICTED);
@@ -951,31 +1026,58 @@ fn stopped_error(stopped: Stopped) -> anyhow::Error {
     }
 }
 
-/// Whether `git add` reads the content of a file: not of a link, nor of one that looks as its entry says and is older than the
-/// index.
-fn is_read(txn: &IndexTxn, workdir: &Path, path: &str) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else { return false };
-    if !meta.is_file() {
-        return false;
+/// How `git add` tells from a file's data alone that its content is the entry's.
+#[cfg_attr(not(unix), allow(dead_code, reason = "Windows has neither a change time nor an executable bit"))]
+struct Looks {
+    /// The change time counts (`core.trustctime`, and not `core.checkStat=minimal`).
+    change_time: bool,
+    /// The executable bit counts (`core.filemode`).
+    executable: bool,
+    /// The second the index was written in: a file of that second or later is read.
+    index: Option<i32>,
+}
+
+/// A time as an entry of the index has it.
+fn whole_seconds(time: std::io::Result<std::time::SystemTime>) -> Option<i32> {
+    Some(time.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i32)
+}
+
+impl Looks {
+    fn of(txn: &IndexTxn, operation: &str) -> Result<Looks> {
+        let config = txn.repo.config().map_err(|e| super::fatal(&e))?;
+        let unusable = |value: crate::config_value::Unusable| value.unsupported(operation);
+        let trusted = crate::config_value::flag(&config, "core.trustctime").map_err(unusable)? != Some(false);
+        let check = crate::config_value::text(&config, "core.checkstat").map_err(unusable)?;
+        let minimal = check.is_some_and(|value| value.eq_ignore_ascii_case("minimal"));
+        let written = std::fs::metadata(txn.repo.path().join("index")).and_then(|meta| meta.modified());
+        Ok(Looks { change_time: trusted && !minimal, executable: txn.settings.filemode, index: whole_seconds(written) })
     }
-    let Some(entry) = txn.index.get_path(Path::new(path), 0) else { return true };
-    let seconds = |time: std::io::Result<std::time::SystemTime>| {
-        let since = time.ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-        since.map(|since| since.as_secs() as i32)
-    };
-    #[cfg(unix)]
-    let looks_other = {
-        use std::os::unix::fs::MetadataExt;
-        meta.ctime() as i32 != entry.ctime.seconds() || (meta.mode() & 0o100 != 0) != (entry.mode & 0o100 != 0)
-    };
-    #[cfg(not(unix))]
-    let looks_other = false;
-    let modified = seconds(meta.modified());
-    let index = std::fs::metadata(txn.repo.path().join("index")).and_then(|meta| meta.modified());
-    looks_other
-        || meta.len() as u32 != entry.file_size
-        || modified != Some(entry.mtime.seconds())
-        || seconds(index).is_none_or(|index| index <= entry.mtime.seconds())
+
+    /// Whether `git add` reads the content of a file: not of a link, of one that is marked, or of one that looks as its entry
+    /// says and is older than the index (`tests/native_staging/attributes_gone.rs`).
+    fn is_read(&self, txn: &IndexTxn, workdir: &Path, path: &str) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else { return false };
+        if !meta.is_file() {
+            return false;
+        }
+        // (an unmerged file has no such entry, and is read)
+        let Some(entry) = txn.index.get_path(Path::new(path), 0) else { return true };
+        if entry.flags & ASSUME_VALID != 0 || entry.flags_extended & SKIP_WORKTREE != 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        let looks_other = {
+            use std::os::unix::fs::MetadataExt;
+            self.change_time && meta.ctime() as i32 != entry.ctime.seconds()
+                || self.executable && (meta.mode() & 0o100 != 0) != (entry.mode & 0o100 != 0)
+        };
+        #[cfg(not(unix))]
+        let looks_other = false;
+        looks_other
+            || meta.len() as u32 != entry.file_size
+            || whole_seconds(meta.modified()) != Some(entry.mtime.seconds())
+            || self.index.is_none_or(|index| index <= entry.mtime.seconds())
+    }
 }
 
 /// What is done to each file on its way into the index. `order` is the order in which the attributes are asked for: a file with
@@ -994,6 +1096,7 @@ fn plans_in_order(
     let mut plans: Vec<Option<Plan>> = vec![None; count];
     // folders whose `.gitattributes` was deleted while its rules may still hold
     let mut left: Vec<String> = Vec::new();
+    let mut looks: Option<Looks> = None;
     for (position, (path, at)) in order.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
@@ -1007,7 +1110,12 @@ fn plans_in_order(
             continue;
         };
         let below = |folder: &str| path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'));
-        if left.iter().any(|folder| !below(folder)) && is_read(txn, workdir, path) {
+        if left.iter().any(|folder| !below(folder)) && {
+            if looks.is_none() {
+                looks = Some(Looks::of(txn, operation)?);
+            }
+            looks.as_ref().is_some_and(|looks| looks.is_read(txn, workdir, path))
+        } {
             left.iter().filter(|folder| !below(folder)).for_each(|folder| names.forget(folder));
             left.retain(|folder| below(folder));
         }
@@ -1072,7 +1180,11 @@ fn store_file(
         let id = stream_blob(&odb, &full, meta.len())?;
         return Ok(Added::Stored(id, Box::new(meta)));
     }
-    let Ok(bytes) = std::fs::read(&full) else { return Ok(Added::LeftToLibgit2) };
+    let bytes = match crate::plain_file::read(&full) {
+        Ok(bytes) => bytes,
+        Err(error) if crate::plain_file::is_other_kind(&error) => return Err(cannot_add(path)),
+        Err(_) => return Ok(Added::LeftToLibgit2),
+    };
     let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
     let id = super::format_of(repo)?.hash(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
     if !odb.exists(id) {
@@ -1084,7 +1196,7 @@ fn store_file(
 /// The blob of a large file that is stored as it is: copied in pieces, never held.
 fn stream_blob(odb: &git2::Odb<'_>, file: &Path, len: u64) -> Result<git2::Oid> {
     use std::io::{Read, Write};
-    let mut input = std::fs::File::open(file)?;
+    let mut input = crate::plain_file::open(file)?;
     let mut writer = odb.writer(len as usize, ObjectType::Blob).map_err(|e| super::fatal(&e))?;
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
@@ -1230,7 +1342,7 @@ fn refuse_irreversible(
                 continue;
             }
         }
-        let Ok(bytes) = std::fs::read(workdir.join(path)) else { continue };
+        let Ok(bytes) = crate::plain_file::read(&workdir.join(path)) else { continue };
         converter
             .to_git(plans[position], path, bytes, &mut index_copy(&txn.repo, existing.as_ref()))
             .map_err(stopped_error)?;
@@ -1356,6 +1468,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
                 new.push((path.as_str(), at));
             }
         }
+        new.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         let mut sequence: Vec<(&str, Option<usize>)> = tracked.into_iter().map(|(p, at)| (p, Some(at))).collect();
         sequence.extend(plan.deletes.iter().map(|path| (path.as_str(), None)));
         sequence.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -1431,6 +1544,10 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
         new.sort();
         new.dedup();
         said.push(super::sparse::left_alone(&new, sparse_advice));
+    }
+    // (Git warns of these and ends as if nothing were missing)
+    if !plan.passed_over.is_empty() {
+        said.push(format!("These could not be read and are not staged:\n{}", plan.passed_over.join("\n")));
     }
     if said.is_empty() { Ok(()) } else { Err(git_error(said.join("\n"), 1)) }
 }

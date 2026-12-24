@@ -30,16 +30,6 @@ pub(super) fn without_lfs(resolved: Resolved, ours: bool) -> (Resolved, bool) {
     (if lfs { resolved.without("filter") } else { resolved }, lfs)
 }
 
-/// Whether the repository shows that a working file may hold a content that only Git LFS has. git-lfs makes its folder and
-/// writes its setting in every repository where it handles a file, a clone without the contents too
-/// (tests/native_lfs_switch.rs asks it), and the app makes the folder. With neither of them no file is read for it. That is
-/// likely and not certain: both can be deleted. The removal of a worktree knows its pointers and asks again
-/// ([`Reading::finds_pointers`]).
-pub(super) fn may_have_contents(repo: &Repository, config: &git2::Config) -> bool {
-    std::fs::symlink_metadata(Store::of(repo.commondir()).root()).is_ok()
-        || !matches!(crate::config_value::setting(config, "lfs.repositoryformatversion"), Ok(None))
-}
-
 /// A blob of the size of a pointer that is one.
 pub(super) fn is_pointer(repo: &Repository, id: Oid) -> bool {
     let small = repo.odb().and_then(|odb| odb.read_header(id)).is_ok_and(|(size, _)| size < pointer::LIMIT);

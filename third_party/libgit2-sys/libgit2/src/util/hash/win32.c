@@ -6,6 +6,7 @@
  */
 
 #include "win32.h"
+#include "hash/checksum.h"
 
 #include "runtime.h"
 
@@ -544,6 +545,37 @@ void git_hash_sha256_ctx_cleanup(git_hash_sha256_ctx *ctx)
 	if (!ctx)
 		return;
 	hash_win32_cleanup(&ctx->win32);
+}
+
+#endif
+
+/* Simple Git Desktop: SHA-1 as a checksum, see checksum.h */
+
+#ifdef GIT_SHA256_WIN32
+
+int git_hash_checksum_ctx_init(git_hash_checksum_ctx *ctx)
+{
+	return hash_sha1_win32_ctx_init(&ctx->c);
+}
+
+void git_hash_checksum_ctx_cleanup(git_hash_checksum_ctx *ctx)
+{
+	hash_win32_cleanup(&ctx->c);
+}
+
+int git_hash_checksum_init(git_hash_checksum_ctx *ctx)
+{
+	return hash_win32_init(&ctx->c);
+}
+
+int git_hash_checksum_update(git_hash_checksum_ctx *ctx, const void *data, size_t len)
+{
+	return hash_win32_update(&ctx->c, data, len);
+}
+
+int git_hash_checksum_final(unsigned char *out, git_hash_checksum_ctx *ctx)
+{
+	return hash_win32_final(out, &ctx->c);
 }
 
 #endif

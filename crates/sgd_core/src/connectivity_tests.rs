@@ -380,10 +380,11 @@ fn an_object_of_another_kind_than_it_is_named_for_is_no_match() {
     }
 }
 
-/// A folder is sent as a difference to one that is only here. The pack gets that one, too, so what it names counts.
+/// A folder is sent as a difference to one that is only here. The pack gets that one, too, so what it names counts, also
+/// where the new folder names the same.
 #[test]
 fn a_base_that_is_added_to_the_pack_is_looked_at() {
-    for lacks in [false, true] {
+    for (lacks, shared) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut history = History::new(300);
         let parent = *history.commits.last().unwrap();
         let old_file =
@@ -391,8 +392,17 @@ fn a_base_that_is_added_to_the_pack_is_looked_at() {
         let old_text = tree(&vec![("100644", "o".into(), old_file.id)]);
         let old = named(ObjectType::Tree, &old_text);
         let new_file = history.add(ObjectType::Blob, b"n\n".to_vec(), None);
-        let new = history.add(ObjectType::Tree, tree(&vec![("100644", "n".into(), new_file)]), Some(old));
-        let root = tree(&vec![("40000", "a".into(), old), ("40000", "b".into(), new)]);
+        let mut entries = vec![("100644", "n".into(), new_file)];
+        if shared {
+            entries.push(("100644", "o".into(), old_file.id));
+        }
+        let new = history.add(ObjectType::Tree, tree(&entries), Some(old));
+        // (only the new folder leads to the file where both have it)
+        let mut folders = vec![("40000", "b".into(), new)];
+        if !shared {
+            folders.insert(0, ("40000", "a".into(), old));
+        }
+        let root = tree(&folders);
         let root = history.add(ObjectType::Tree, root, None);
         let tip = history.commit(root, Some(parent));
         let (repo, _folder) = repository();

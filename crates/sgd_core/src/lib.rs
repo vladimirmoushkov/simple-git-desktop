@@ -77,6 +77,7 @@ mod network_ssh_choice;
 mod network_ssh_program;
 mod network_stage;
 mod network_wait;
+mod not_there;
 mod object_id;
 mod one_server;
 pub mod operations;
@@ -89,8 +90,10 @@ mod paths;
 #[cfg(feature = "command-git")]
 #[doc(hidden)]
 pub mod pattern_probe;
+mod plain_file;
 mod process;
 mod process_tree;
+mod program_arguments;
 mod program_lookup;
 mod progress;
 mod reads;

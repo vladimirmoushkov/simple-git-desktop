@@ -27,7 +27,7 @@
 
 use super::guards::{self, comment_text};
 use super::head::HeadLock;
-use super::hooks::{HookRun, HookSet, RefTransaction, Strength};
+use super::hooks::{HookRun, HookSet, RefTransaction, Strength, end_pseudo};
 use super::identity::{self, Ident, Role};
 use super::index_txn::IndexTxn;
 use super::refs::{HeadState, moved, subject};
@@ -42,7 +42,7 @@ use crate::parse::{look_again, refuse_other_operation};
 use crate::process::{git_error, unsupported_error};
 use crate::progress::Progress;
 pub(crate) use crate::ref_store::ref_error;
-use crate::ref_store::{self, Batch, Pseudo, pseudo_bytes, pseudo_is_set, remove_pseudo};
+use crate::ref_store::{self, Batch, Pseudo, pseudo_bytes, pseudo_is_set};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Oid, Repository};
@@ -547,9 +547,12 @@ pub fn commit_with_progress(
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "MERGE_LABELS"] {
         let _ = std::fs::remove_file(repo.path().join(name));
     }
-    remove_pseudo(repo.path(), Pseudo::AutoMerge);
     let _ = std::fs::remove_file(repo.path().join("SQUASH_MSG"));
-    remove_pseudo(repo.path(), Pseudo::CherryPickHead);
+    // (one that the hook keeps stays, and the commit stands, as with Git)
+    for which in [Pseudo::CherryPickHead, Pseudo::AutoMerge] {
+        let ended = end_pseudo(repo.path(), which, ids, &mut hooks, cancel);
+        reported.extend(ended.err().as_ref().and_then(super::hooks::hook_failed).cloned().map(HookRun::from));
+    }
     let _ = step("commit:end");
     if let Ok(Some(run)) = hooks.run("post-commit", &[], None, &hook_environment, Strength::Reports, cancel) {
         reported.push(run);

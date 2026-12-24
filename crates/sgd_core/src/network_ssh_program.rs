@@ -402,11 +402,11 @@ impl Program {
                     find(&self.git, &name, folder.as_deref()).ok_or_else(missing)?
                 };
                 let mut command = Command::new(program);
-                command.args(words);
+                crate::program_arguments::add(&mut command, words).map_err(|why| self.not_started(&why))?;
                 command
             }
         };
-        command.args(arguments);
+        crate::program_arguments::add(&mut command, arguments).map_err(|why| self.not_started(&why))?;
         if let Some(folder) = &folder {
             command.current_dir(folder);
         }

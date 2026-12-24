@@ -937,7 +937,7 @@ fn read_working_of(prepared: &Prepared<'_>, request: &DiffRequest) -> Route<Work
 fn read_working(file: &Path, limit: u64) -> Route<Working> {
     let metadata = match std::fs::symlink_metadata(file) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Working::Missing),
+        Err(error) if crate::not_there::is_missing(&error) => return Ok(Working::Missing),
         Err(error) => return Err(io_stop(file, &error)),
     };
     if !metadata.is_file() || is_reparse_point(file) {
@@ -962,7 +962,7 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
     let want = if large { PREFIX_BYTES as u64 } else { limit.saturating_add(1) };
     let bytes = {
         use std::io::Read;
-        let opened = std::fs::File::open(file).map_err(|error| io_stop(file, &error))?;
+        let opened = crate::plain_file::open(file).map_err(|error| io_stop(file, &error))?;
         let mut bytes = Vec::new();
         opened.take(want).read_to_end(&mut bytes).map_err(|error| io_stop(file, &error))?;
         bytes
@@ -1075,7 +1075,7 @@ fn pointer_patch(
     let there = match folder.symlink_metadata() {
         Ok(found) if found.is_dir() => true,
         Ok(_) => return unsupported("the path changed between a file, a link and a submodule"),
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
+        Err(error) if crate::not_there::is_absent(&error) => false,
         Err(error) => return Err(Stop::Failed(format!("the folder of the submodule could not be read ({error})"))),
     };
     let mut new = None;

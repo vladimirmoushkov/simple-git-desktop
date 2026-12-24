@@ -32,6 +32,7 @@ struct git_pack_outside {
 	size_t used; /* in the last block */
 	struct noted *free;
 	git_vector packs; /* their names */
+	git_pack_outside_names names; /* of the object at hand */
 	unsigned int open :1, /* a pack that did not come to its end */
 		unsure :1; /* an object that could not be read here */
 };
@@ -59,6 +60,7 @@ void git_pack_outside_free(git_pack_outside *outside)
 	outside_map_dispose(&outside->noted);
 	git_vector_dispose_deep(&outside->blocks);
 	git_vector_dispose_deep(&outside->packs);
+	git_array_dispose(outside->names.names);
 	git__free(outside);
 }
 
@@ -103,19 +105,14 @@ static bool fits(unsigned char kinds, git_object_t type)
 		(!(kinds & GIT_PACK_OUTSIDE_TREE) || type == GIT_OBJECT_TREE);
 }
 
-static int named(
-	git_pack_outside *outside,
-	git_pack_oidmap *here,
-	const git_oid *id,
-	unsigned char kind)
+static int add_name(git_pack_outside_names *names, const git_oid *id, unsigned char kind)
 {
-	struct git_pack_entry *entry;
+	struct git_pack_outside_name *name = git_array_alloc(names->names);
+	GIT_ERROR_CHECK_ALLOC(name);
 
-	/* (one of another kind than it is named for stays noted) */
-	if (git_pack_oidmap_get(&entry, here, id) == 0 && fits(kind, entry->type))
-		return 0;
-
-	return note(outside, id, kind);
+	git_oid_cpy(&name->id, id);
+	name->kind = kind;
+	return 0;
 }
 
 /* `<word><hex id>\n` at the start of the text; the text goes on behind it */
@@ -133,40 +130,159 @@ static bool line(git_oid *id, const char **data, size_t *len, const char *word, 
 	return true;
 }
 
-static int names_of_tree(
-	git_pack_outside *outside,
-	git_pack_oidmap *here,
-	const char *data,
-	size_t len)
+struct tree_entry {
+	const char *start; /* the mode */
+	const char *name;
+	const char *id;
+	size_t len; /* of all of it */
+};
+
+/* The next entry. False: there is none, or `data` is NULL and it is none. */
+static bool next_entry(struct tree_entry *entry, const char **data, size_t *len, size_t raw)
 {
-	size_t raw = git_oid_size(outside->oid_type);
-	const char *zero;
+	const char *space, *zero;
+
+	if (!*data || !*len)
+		return false;
+
+	entry->start = *data;
+	if ((space = memchr(*data, ' ', *len)) == NULL ||
+	    (zero = memchr(space, '\0', *len - (size_t)(space - *data))) == NULL ||
+	    *len - (size_t)(zero + 1 - *data) < raw) {
+		*data = NULL;
+		return false;
+	}
+
+	entry->name = space + 1;
+	entry->id = zero + 1;
+	entry->len = (size_t)(entry->id - entry->start) + raw;
+	*data += entry->len;
+	*len -= entry->len;
+	return true;
+}
+
+static bool is_mode(const struct tree_entry *entry, const char *mode)
+{
+	size_t len = strlen(mode);
+
+	return (size_t)(entry->name - entry->start) == len + 1 &&
+		!memcmp(entry->start, mode, len);
+}
+
+static int names_of_tree(
+	git_pack_outside_names *names,
+	git_oid_t oid_type,
+	const char *data,
+	size_t len,
+	const char *base,
+	size_t base_len)
+{
+	size_t raw = git_oid_size(oid_type);
+	struct tree_entry entry, old;
+	bool has_old = next_entry(&old, &base, &base_len, raw);
 	git_oid id;
-	unsigned char kind;
-	bool folder, submodule;
 
-	while (len) {
-		folder = (len > 6 && !memcmp(data, "40000 ", 6)) ||
-			(len > 7 && !memcmp(data, "040000 ", 7));
-		submodule = len > 7 && !memcmp(data, "160000 ", 7);
+	while (next_entry(&entry, &data, &len, raw)) {
+		/*
+		 * Both are in order. Should they not be, or where a folder
+		 * and a file sort apart, an entry is noted once more.
+		 */
+		while (has_old && strcmp(old.name, entry.name) < 0)
+			has_old = next_entry(&old, &base, &base_len, raw);
 
-		if ((zero = memchr(data, '\0', len)) == NULL ||
-		    len - (size_t)(zero + 1 - data) < raw) {
-			outside->unsure = 1;
+		if (has_old && old.len == entry.len && !memcmp(old.start, entry.start, entry.len))
+			continue;
+
+		if (is_mode(&entry, "160000"))
+			continue;
+
+		if (git_oid_from_raw(&id, (const unsigned char *)entry.id, oid_type) < 0 ||
+		    add_name(names, &id, is_mode(&entry, "40000") || is_mode(&entry, "040000") ?
+				GIT_PACK_OUTSIDE_TREE : GIT_PACK_OUTSIDE_ANY) < 0)
+			return -1;
+	}
+
+	if (!data)
+		names->unsure = 1;
+	return 0;
+}
+
+int git_pack_outside__read(
+	git_pack_outside_names *names,
+	git_oid_t oid_type,
+	git_object_t type,
+	const char *data,
+	size_t len,
+	const char *base,
+	size_t base_len)
+{
+	git_oid name;
+
+	names->names.size = 0;
+	names->unsure = 0;
+
+	switch (type) {
+	case GIT_OBJECT_COMMIT:
+		if (!line(&name, &data, &len, "tree ", oid_type)) {
+			names->unsure = 1;
 			return 0;
 		}
 
-		len -= (size_t)(zero + 1 - data) + raw;
-		data = zero + 1 + raw;
-
-		if (submodule)
-			continue;
-
-		if (git_oid_from_raw(&id, (const unsigned char *)zero + 1, outside->oid_type) < 0)
+		if (add_name(names, &name, GIT_PACK_OUTSIDE_TREE) < 0)
 			return -1;
 
-		kind = folder ? GIT_PACK_OUTSIDE_TREE : GIT_PACK_OUTSIDE_ANY;
-		if (named(outside, here, &id, kind) < 0)
+		while (line(&name, &data, &len, "parent ", oid_type)) {
+			if (add_name(names, &name, GIT_PACK_OUTSIDE_COMMIT) < 0)
+				return -1;
+		}
+		return 0;
+
+	case GIT_OBJECT_TREE:
+		return len ? names_of_tree(names, oid_type, data, len, base, base_len) : 0;
+
+	case GIT_OBJECT_TAG:
+		if (!line(&name, &data, &len, "object ", oid_type)) {
+			names->unsure = 1;
+			return 0;
+		}
+		return add_name(names, &name, GIT_PACK_OUTSIDE_ANY);
+
+	default:
+		return 0;
+	}
+}
+
+int git_pack_outside__note(
+	git_pack_outside *outside,
+	git_pack_oidmap *here,
+	const git_oid *id,
+	git_object_t type,
+	const git_pack_outside_names *names)
+{
+	const struct git_pack_outside_name *name;
+	struct git_pack_entry *known;
+	struct noted *entry;
+	size_t i;
+
+	if (outside_map_get(&entry, &outside->noted, id) == 0 &&
+	    fits(entry->kinds, type)) {
+		outside_map_remove(&outside->noted, id);
+		entry->next_free = outside->free;
+		outside->free = entry;
+	}
+
+	if (names->unsure)
+		outside->unsure = 1;
+
+	for (i = 0; i < names->names.size; i++) {
+		name = &names->names.ptr[i];
+
+		/* (one of another kind than it is named for stays noted) */
+		if (git_pack_oidmap_get(&known, here, &name->id) == 0 &&
+		    fits(name->kind, known->type))
+			continue;
+
+		if (note(outside, &name->id, name->kind) < 0)
 			return -1;
 	}
 
@@ -181,45 +297,10 @@ int git_pack_outside__object(
 	const char *data,
 	size_t len)
 {
-	struct noted *entry;
-	git_oid name;
+	if (git_pack_outside__read(&outside->names, outside->oid_type, type, data, len, NULL, 0) < 0)
+		return -1;
 
-	if (outside_map_get(&entry, &outside->noted, id) == 0 &&
-	    fits(entry->kinds, type)) {
-		outside_map_remove(&outside->noted, id);
-		entry->next_free = outside->free;
-		outside->free = entry;
-	}
-
-	switch (type) {
-	case GIT_OBJECT_COMMIT:
-		if (!line(&name, &data, &len, "tree ", outside->oid_type)) {
-			outside->unsure = 1;
-			return 0;
-		}
-
-		if (named(outside, here, &name, GIT_PACK_OUTSIDE_TREE) < 0)
-			return -1;
-
-		while (line(&name, &data, &len, "parent ", outside->oid_type)) {
-			if (named(outside, here, &name, GIT_PACK_OUTSIDE_COMMIT) < 0)
-				return -1;
-		}
-		return 0;
-
-	case GIT_OBJECT_TREE:
-		return names_of_tree(outside, here, data, len);
-
-	case GIT_OBJECT_TAG:
-		if (!line(&name, &data, &len, "object ", outside->oid_type)) {
-			outside->unsure = 1;
-			return 0;
-		}
-		return named(outside, here, &name, GIT_PACK_OUTSIDE_ANY);
-
-	default:
-		return 0;
-	}
+	return git_pack_outside__note(outside, here, id, type, &outside->names);
 }
 
 void git_pack_outside__begin(git_pack_outside *outside)

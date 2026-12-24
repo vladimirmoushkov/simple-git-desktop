@@ -72,9 +72,7 @@ enum Kind {
 
 fn see(path: &Path) -> Kind {
     match std::fs::symlink_metadata(path) {
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-            Kind::Missing
-        }
+        Err(error) if crate::not_there::is_absent(&error) => Kind::Missing,
         Err(_) => Kind::Unreadable,
         Ok(meta) if worktree_writer::is_link(&meta, path) => Kind::Link,
         Ok(meta) if meta.is_dir() => Kind::Dir,
@@ -483,14 +481,6 @@ fn remove_clean(git: &Git, folder: &Path, admin: &Path, arg: &str, trusted: bool
         };
         (plan, done)
     });
-    // The proof goes by the size and times of the files where nothing tells of Git LFS. With a pointer in the index it is
-    // made again: a content that is only here is stored, or its file counts as changed.
-    let proof = match proof {
-        Ok(_) if pointers.as_ref().is_ok_and(|found| !found.is_empty()) && request.reading.finds_pointers() => {
-            prove_move(&request, &repo, &index)
-        }
-        proof => proof,
-    };
     if !trusted && !proof.as_ref().is_ok_and(|token| tracked_files_are_whole(token, &index, &changes)) {
         refuse_unclean(git, folder, arg)?;
     }

@@ -70,9 +70,7 @@ fn look(top: &Path, name: &[u8], operation: &str) -> Result<Found> {
     match std::fs::symlink_metadata(&full) {
         Ok(thing) => Ok(if leading_link::is_folder(&full, &thing) { Found::Folder } else { Found::Other }),
         // (and a name that this system cannot give to a file is not there either)
-        Err(error)
-            if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename) =>
-        {
+        Err(error) if crate::not_there::is_absent(&error) || error.kind() == ErrorKind::InvalidFilename => {
             Ok(Found::Nothing)
         }
         Err(error) => Err(super::sparse::refused(

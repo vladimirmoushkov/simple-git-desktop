@@ -310,31 +310,20 @@ static int local_negotiate_fetch(
 	git_repository *repo,
 	const git_fetch_negotiation *wants)
 {
-	transport_local *t = (transport_local*)transport;
-	git_remote_head *rhead;
-	unsigned int i;
-
-	GIT_UNUSED(wants);
+	GIT_UNUSED(transport);
+	GIT_UNUSED(repo);
 
 	if (wants->depth) {
 		git_error_set(GIT_ERROR_NET, "shallow fetch is not supported by the local transport");
 		return GIT_ENOTSUPPORTED;
 	}
 
-	/* Fill in the loids */
-	git_vector_foreach(&t->refs, i, rhead) {
-		git_object *obj;
-
-		int error = git_revparse_single(&obj, repo, rhead->name);
-		if (!error)
-			git_oid_cpy(&rhead->loid, git_object_id(obj));
-		else if (error != GIT_ENOTFOUND)
-			return error;
-		else
-			git_error_clear();
-		git_object_free(obj);
-	}
-
+	/*
+	 * Simple Git Desktop: README.md, patch 61. Upstream looked up every
+	 * name the remote has in the receiving repository here, for `loid`,
+	 * which nothing reads after a fetch (the smart transports leave it
+	 * empty).
+	 */
 	return 0;
 }
 
@@ -843,15 +832,54 @@ done:
 	return error;
 }
 
+/*
+ * Simple Git Desktop: README.md, patch 61. The fetch sends what is wanted, not
+ * all the remote has: the tags on the way, and the history of the commit they
+ * lead to. A commit that is here already is walked from, too: what it leads to
+ * may be missing here, and where it is not, the receiver's references end the
+ * walk.
+ */
+static int insert_wanted(
+		git_packbuilder *pack,
+		git_revwalk *walk,
+		git_repository *repo,
+		const git_remote_head *head)
+{
+	git_object *object = NULL, *target;
+	int error;
+
+	if ((error = git_object_lookup(&object, repo, &head->oid, GIT_OBJECT_ANY)) < 0)
+		return error;
+
+	while (git_object_type(object) == GIT_OBJECT_TAG) {
+		if ((!head->local &&
+		     (error = git_packbuilder_insert(pack, git_object_id(object), head->name)) < 0) ||
+		    (error = git_tag_target(&target, (git_tag *)object)) < 0)
+			goto done;
+
+		git_object_free(object);
+		object = target;
+	}
+
+	if (git_object_type(object) == GIT_OBJECT_COMMIT)
+		error = git_revwalk_push(walk, git_object_id(object));
+	else if (!head->local)
+		error = git_packbuilder_insert_recur(pack, git_object_id(object), head->name);
+
+done:
+	git_object_free(object);
+	return error;
+}
+
 static int local_download_pack(
 		git_transport *transport,
 		git_repository *repo,
 		git_indexer_progress *stats)
 {
 	transport_local *t = (transport_local*)transport;
+	const git_fetch_negotiation *wants = &t->owner->nego;
 	git_revwalk *walk = NULL;
-	git_remote_head *rhead;
-	unsigned int i;
+	size_t i;
 	int error = -1;
 	git_packbuilder *pack = NULL;
 	git_odb_writepack *writepack = NULL;
@@ -892,20 +920,8 @@ static int local_download_pack(
 		goto counted;
 	}
 
-	git_vector_foreach(&t->refs, i, rhead) {
-		git_object *obj;
-		if ((error = git_object_lookup(&obj, t->repo, &rhead->oid, GIT_OBJECT_ANY)) < 0)
-			goto cleanup;
-
-		if (git_object_type(obj) == GIT_OBJECT_COMMIT) {
-			/* Revwalker includes only wanted commits */
-			error = git_revwalk_push(walk, &rhead->oid);
-		} else {
-			/* Tag or some other wanted object. Add it on its own */
-			error = git_packbuilder_insert_recur(pack, &rhead->oid, rhead->name);
-		}
-		git_object_free(obj);
-		if (error < 0)
+	for (i = 0; i < wants->refs_len; i++) {
+		if ((error = insert_wanted(pack, walk, t->repo, wants->refs[i])) < 0)
 			goto cleanup;
 	}
 

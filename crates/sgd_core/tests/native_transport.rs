@@ -1097,7 +1097,9 @@ fn without_an_ssh_program_ssh_config_settings_that_need_one_are_refused_before_c
     let connections = servers.ssh_ed25519.log_lines().len();
     // (with one, it makes the connection: native_ssh_program.rs)
     let empty = init().root.join("empty").display().to_string();
-    let without_ssh = Git::native(harness::engine_variables().into_iter().chain([("PATH".to_string(), empty)]));
+    // (on Windows the system's own is looked for below `SystemRoot`, too, and would be started)
+    let nowhere = ["PATH", "SystemRoot"].map(|name| (name.to_string(), empty.clone()));
+    let without_ssh = Git::native(harness::engine_variables().into_iter().chain(nowhere));
     for (text, name) in [
         ("Host *\n  ProxyCommand nc %h %p\n", "ProxyCommand"),
         ("Host *\n  ProxyJump bastion.example.test\n", "ProxyJump"),
@@ -1131,6 +1133,127 @@ fn without_an_ssh_program_ssh_config_settings_that_need_one_are_refused_before_c
     no_launch(|| git.clone_repository("ssh://work/a.git", &target, &Cancel::new(), None))
         .unwrap_or_else(|e| panic!("{e:#}"));
     assert!(target.join("b.txt").is_file());
+}
+
+// ---- a clone of a repository with a detached HEAD ----------------------------------------------------------------
+
+/// `seeded`, with HEAD at a commit of its own that no branch or tag leads to. The server takes no request for an object that
+/// it doesn't list. Returns the bare repository and the commit.
+fn detached(server: &harness::Server, scratch: &Scratch, name: &str) -> (PathBuf, String) {
+    let (bare, seed) = seeded(server, scratch, name);
+    commit(&seed, "b.txt", "alone\n", "alone");
+    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "HEAD:refs/heads/other"]);
+    let alone = rev(&seed, "HEAD");
+    run_git(&bare, &["update-ref", "--no-deref", "HEAD", &alone]);
+    run_git(&bare, &["update-ref", "-d", "refs/heads/other"]);
+    for name in ["allowTipSHA1InWant", "allowReachableSHA1InWant", "allowAnySHA1InWant"] {
+        run_git(&bare, &["config", &format!("uploadpack.{name}"), "false"]);
+    }
+    (bare, alone)
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_folder(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+/// The repository `name` of the HTTP server through a folder, HTTP and SSH: (the way, the address, the sign-in profile). `None` when no SSH test can run here.
+fn three_ways(name: &str) -> Option<[(&'static str, String, Option<GitAuthentication>); 3]> {
+    if !reset_ssh() {
+        return None;
+    }
+    let servers = &init().servers;
+    copy_folder(&servers.http.root.join(format!("{name}.git")), &servers.ssh_ed25519.bare(name));
+    std::fs::write(known_hosts(), format!("{}\n", host_line(&servers.ssh_ed25519, false))).unwrap();
+    let folder = servers.http.root.join(format!("{name}.git")).to_str().unwrap().to_string();
+    let profile = key_profile(&servers.keys.ed25519);
+    Some([
+        ("folder", folder, None),
+        ("http", url(&servers.http, "http", "127.0.0.1", name), None),
+        ("ssh", ssh_address(&servers.ssh_ed25519, name), Some(profile)),
+    ])
+}
+
+#[test]
+fn a_clone_of_a_detached_head_brings_its_commit() {
+    gated!();
+    let scratch = Scratch::new("clone_detached");
+    let servers = &init().servers;
+    let (bare, alone) = detached(&servers.http, &scratch, "a");
+    let Some(ways) = three_ways("a") else { return };
+    let look = |at: &Path| {
+        let head = std::fs::read_to_string(at.join(".git").join("HEAD")).unwrap();
+        (head, refs(at), std::fs::read_to_string(at.join("b.txt")).unwrap())
+    };
+    let theirs = scratch.path("git");
+    let from = bare.to_str().unwrap();
+    run_git(&scratch.dir, &["clone", "--quiet", "--no-local", from, theirs.to_str().unwrap()]);
+    assert_eq!(look(&theirs).0.trim(), alone);
+    let mut failures = Vec::new();
+    for (way, address, profile) in &ways {
+        let ours = scratch.path(way);
+        match no_launch(|| engine().clone_repository(address, &ours, &Cancel::new(), profile.as_ref())) {
+            Ok(_) => {
+                assert_eq!(look(&ours), look(&theirs), "{way}");
+                run_git(&ours, &["fsck", "--strict"]);
+            }
+            Err(error) => failures.push(format!("{way}: {error:#}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A HEAD whose commit is missing, damaged or without its files, and a file HEAD that is no HEAD: Git's clone is refused and
+/// leaves nothing, though the server's branch is whole. So is ours.
+#[test]
+fn a_clone_beside_a_broken_detached_head_is_refused_and_leaves_nothing() {
+    gated!();
+    let scratch = Scratch::new("clone_broken_head");
+    let servers = &init().servers;
+    let mut failures = Vec::new();
+    for case in ["missing", "damaged", "no-files", "no-head"] {
+        let (bare, alone) = detached(&servers.http, &scratch, case);
+        let object = |id: &str| bare.join("objects").join(&id[..2]).join(&id[2..]);
+        let clear = |file: &Path| {
+            let mut access = std::fs::metadata(file).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            access.set_readonly(false);
+            std::fs::set_permissions(file, access).unwrap();
+            std::fs::remove_file(file).unwrap();
+        };
+        match case {
+            "missing" => clear(&object(&alone)),
+            "damaged" => {
+                clear(&object(&alone));
+                std::fs::write(object(&alone), "not an object").unwrap();
+            }
+            "no-files" => clear(&object(&rev(&bare, "HEAD^{tree}"))),
+            _ => std::fs::write(bare.join("HEAD"), "garbage\n").unwrap(),
+        }
+        let Some(ways) = three_ways(case) else { return };
+        let theirs = scratch.path(&format!("git-{case}"));
+        let args = ["clone", "--quiet", "--no-local", &ways[0].1, theirs.to_str().unwrap()];
+        let git = std::process::Command::new(&init().git).args(args).output().unwrap();
+        assert!(!git.status.success() && !theirs.exists(), "{case}: Git clones it");
+        for (way, address, profile) in &ways {
+            let ours = scratch.path(&format!("{way}-{case}"));
+            match no_launch(|| engine().clone_repository(address, &ours, &Cancel::new(), profile.as_ref())) {
+                Ok(_) => failures.push(format!("{case}, {way}: cloned")),
+                Err(error) => println!("{case}, {way}: {error:#}"),
+            }
+            if ours.exists() {
+                failures.push(format!("{case}, {way}: something is left"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // ---- the SSH agent: the key a public key file names ---------------------------------------------------------------

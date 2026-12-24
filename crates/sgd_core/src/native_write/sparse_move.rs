@@ -3,7 +3,6 @@
 use crate::process::unsupported_error;
 use anyhow::Result;
 use git2::Index;
-use std::io::ErrorKind;
 use std::path::Path;
 
 pub(super) const EXTENDED: u16 = 0x4000;
@@ -26,7 +25,7 @@ pub(super) fn refuse_names_behind_a_link(workdir: &Path, index: &Index, operatio
         let Some((_, Some(link))) = &last else { continue };
         let why = match std::fs::symlink_metadata(workdir.join(path)) {
             Ok(_) => format!("something behind it has the name of '{path}'"),
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+            Err(error) if crate::not_there::is_absent(&error) => continue,
             Err(error) => format!("whether '{path}' is behind it cannot be told ({error})"),
         };
         return Err(unsupported_error(

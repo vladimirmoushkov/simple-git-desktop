@@ -343,71 +343,68 @@ struct SshAddress {
     user: Option<String>,
     host: String,
     port: Option<u16>,
-    /// The path as it is sent to the server (`/x` for `ssh://h/x`, `x` for `h:x`).
-    path: String,
-    scp: bool,
+    /// The path as the server gets it (`/x` for `ssh://h/x`, `x` for `h:x`, `~ann/x` for both).
+    path: Vec<u8>,
 }
 
-/// `Address` alone says which server it is, for the settings, the questions and both ways of connecting.
+/// `Address` alone says which server and which path it is, for the settings, the questions and both ways of connecting.
 fn parse_ssh_address(url: &str) -> Result<SshAddress> {
     let address = Address::read_for_the_built_in(url)?;
     let (user, host) = address.user_and_host();
-    let scp = !url.contains("://");
-    // (the path as it was typed, where the slash it begins with was typed as one)
-    let ends_with_a_slash = |url: &str| {
-        let server = url.split('/').nth(2).unwrap_or_default().to_ascii_lowercase();
-        !server.contains("%2f") && !server.contains(['?', '#'])
-    };
-    let path = match Url::parse(url).filter(|_| ends_with_a_slash(url)) {
-        Some(parsed) if parsed.query.is_empty() => parsed.path,
-        Some(parsed) => format!("{}?{}", parsed.path, parsed.query),
-        None => {
-            let path = String::from_utf8(address.path.clone())
-                .map_err(|_| refused("remote URL", "its path is not valid text"))?;
-            match scp {
-                true => path,
-                // (it is read as an address again)
-                false => format!("{}{}", if path.starts_with('/') { "" } else { "/" }, path.replace('%', "%25")),
-            }
-        }
-    };
     Ok(SshAddress {
         user: user.filter(|user| !user.is_empty()).map(str::to_string),
-        host: if scp { host.to_string() } else { host.to_ascii_lowercase() },
+        host: if url.contains("://") { host.to_ascii_lowercase() } else { host.to_string() },
         port: address.port.as_ref().and_then(|port| port.trim_start().parse().ok()),
-        path,
-        scp,
+        path: address.path.clone(),
     })
 }
 
 /// The address with `ssh_config` applied: another host name, a user, a port.
-/// Fails when libgit2 could read another server in it, or none.
+///
+/// libgit2 sends the path as it stands, without decoding it, and ends it in `ssh://` at a `?` or `#`. The short form has no such
+/// end, and is the only one for a path that begins in the home folder. Fails when libgit2 could read another server, or none.
 fn rewrite_ssh_url(address: &SshAddress, settings: &SshSettings) -> Result<String> {
     let host = settings.host_name.clone().unwrap_or_else(|| address.host.clone());
     let user = address.user.clone().or_else(|| settings.user.clone());
-    let port = address.port.or(settings.port);
-    let host_part = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
-    let is_short = address.scp && port.is_none_or(|port| port == 22);
-    // (libgit2 decodes the user of ssh://, and takes the one of the short kind as it stands)
-    let user_part = match &user {
-        Some(user) if is_short => format!("{user}@"),
-        Some(user) => format!("{}@", encoded_user(user)),
-        None => String::new(),
+    let port = address.port.or(settings.port).filter(|port| *port != 22);
+    let path = std::str::from_utf8(&address.path).ok().filter(|path| !path.contains(char::is_control));
+    let Some(path) = path else {
+        return Err(refused(
+            "remote URL",
+            "Its path holds a control character or is not valid text, which the built-in SSH connection can't send; nothing \
+             was sent. Your own ssh program may: set core.sshCommand to ssh.",
+        ));
     };
-    let made = match (address.scp, port.filter(|port| *port != 22)) {
-        (true, None) => format!("{user_part}{host_part}:{}", address.path),
-        (true, Some(port)) => {
-            // `ssh://` has no relative paths: `~/` is the form libgit2 turns back into a home-relative one
-            let path =
-                if address.path.starts_with('/') { address.path.clone() } else { format!("/~/{}", address.path) };
-            format!("ssh://{user_part}{host_part}:{port}{path}")
-        }
-        (false, port) => {
-            let port_part = port.map(|port| format!(":{port}")).unwrap_or_default();
-            format!("ssh://{user_part}{host_part}{port_part}{}", address.path)
+    let is_ipv6 = host.contains(':');
+    let host_part = if is_ipv6 && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
+    let is_whole = path.starts_with(['/', '~']);
+    let is_long = is_whole && !path.contains(['?', '#']) || is_ipv6 && port.is_some();
+    let made = if is_long {
+        let path = match path.as_bytes().first() {
+            Some(b'/') => path.to_string(),
+            Some(b'~') => format!("/{path}"),
+            // (no short form has both a port and colons in the host: the home folder by its name)
+            _ => format!("/~/{path}"),
+        };
+        let user_part = user.as_ref().map(|user| format!("{}@", encoded_user(user))).unwrap_or_default();
+        let port_part = port.map(|port| format!(":{port}")).unwrap_or_default();
+        format!("ssh://{user_part}{host_part}{port_part}{path}")
+    } else {
+        // (the user stands as it is here)
+        let user_part = user.as_ref().map(|user| format!("{user}@")).unwrap_or_default();
+        match port {
+            None => format!("{user_part}{host_part}:{path}"),
+            Some(port) => format!("[{user_part}{host_part}:{port}]:{path}"),
         }
     };
     crate::one_server::check_built_in(&made, user.as_deref(), &host, port.unwrap_or(22))?;
+    if is_long && path.contains(['?', '#']) {
+        return Err(refused(
+            "remote URL",
+            "The built-in SSH connection can't send a path with ? or # to an IPv6 address with a port; nothing was sent. Your \
+             own ssh program can: set core.sshCommand to ssh.",
+        ));
+    }
     Ok(made)
 }
 
@@ -454,6 +451,10 @@ impl<'a> Link<'a> {
         cancel: &'a Cancel,
     ) -> Result<Link<'a>> {
         let settings = check_remote(git, config, url)?;
+        if cfg!(windows) {
+            // (a redirect that is followed takes the same headers along)
+            crate::network_policy::one_authorization(&settings.extra_headers)?;
+        }
         git.apply_network_timeouts();
         let waits = crate::network_wait::begin(cancel, git.server_work_limit());
         let home = home_directory(git);
@@ -461,7 +462,7 @@ impl<'a> Link<'a> {
             git,
             cancel,
             settings,
-            display_url: crate::config_value::shown_address(&anonymize_url(url)),
+            display_url: anonymize_url(&crate::config_value::shown_address(url)),
             connect_url: url.to_string(),
             host: String::new(),
             port: 0,
@@ -473,7 +474,13 @@ impl<'a> Link<'a> {
             state: LinkState::default(),
             waits,
         };
-        if is_ssh(url) && crate::network_policy::local_path(url).is_none() {
+        let folder = crate::network_policy::local_path(url);
+        if let Some(address) =
+            folder.as_deref().and_then(|folder| crate::network_policy::address_of_folder(url, folder))
+        {
+            link.connect_url = address;
+        }
+        if is_ssh(url) && folder.is_none() {
             let address = parse_ssh_address(url)?;
             let files = DiskFiles;
             // (a name that is not text stands in the context as one no rule means, and is refused where it is needed)
@@ -1049,9 +1056,7 @@ impl<'a> Link<'a> {
     }
 
     fn has_own_authorization(&self) -> bool {
-        let is_one =
-            |line: &String| line.split(':').next().is_some_and(|name| name.eq_ignore_ascii_case("Authorization"));
-        self.settings.extra_headers.iter().any(is_one)
+        self.settings.extra_headers.iter().any(|line| crate::network_policy::is_authorization(line))
     }
 
     pub(crate) fn headers(&self) -> Vec<&str> {
@@ -1425,7 +1430,7 @@ mod tests {
             ..Default::default()
         };
         let scp = parse_ssh_address("alias:owner/repo.git").unwrap();
-        assert_eq!(rewrite_ssh_url(&scp, &settings).unwrap(), "ssh://deploy@real.example.com:2222/~/owner/repo.git");
+        assert_eq!(rewrite_ssh_url(&scp, &settings).unwrap(), "[deploy@real.example.com:2222]:owner/repo.git");
         let scp_user = parse_ssh_address("me@alias:/srv/repo.git").unwrap();
         assert_eq!(rewrite_ssh_url(&scp_user, &settings).unwrap(), "ssh://me@real.example.com:2222/srv/repo.git");
         let url = parse_ssh_address("ssh://alias/owner/repo.git").unwrap();
@@ -1446,7 +1451,7 @@ mod tests {
             ("ssh://[h.test]/a", "ssh://h.test/a"),
             ("ssh://[h.test:2222]/a", "ssh://h.test:2222/a"),
             ("ssh://[u@h.test]:2222/a", "ssh://u@h.test:2222/a"),
-            ("[u@h.test:2222]:a", "ssh://u@h.test:2222/~/a"),
+            ("[u@h.test:2222]:a", "[u@h.test:2222]:a"),
             ("[u@::1]:a", "u@[::1]:a"),
             ("ssh://u@[::1]/a", "ssh://u@[::1]/a"),
             ("ssh://u:s3cret@h.test:2222/a", "ssh://u@h.test:2222/a"),
@@ -1457,6 +1462,14 @@ mod tests {
             ("ssh://h.test:+22/a", "ssh://h.test/a"),
             ("ssh://h.test%2fb/a", "ssh://h.test/b/a"),
             ("u@h.test:a b", "u@h.test:a b"),
+            ("u@h.test:~ann/a", "ssh://u@h.test/~ann/a"),
+            ("ssh://h.test/a%20b%25c", "ssh://h.test/a b%c"),
+            ("ssh://u@h.test/a?b#c", "u@h.test:/a?b#c"),
+            ("ssh://u@h.test:2222/a%3Fb", "[u@h.test:2222]:/a?b"),
+            ("ssh://h.test:2222/~ann/a#b", "[h.test:2222]:~ann/a#b"),
+            ("[u@h.test:2222]:a%20b", "[u@h.test:2222]:a%20b"),
+            ("ssh://CORP%5Cu@h.test/a?b", "CORP\\u@h.test:/a?b"),
+            ("u@[::1]:a?b", "u@[::1]:a?b"),
         ] {
             assert_eq!(made(url).unwrap(), expected, "{url}");
         }
@@ -1468,6 +1481,10 @@ mod tests {
             "ssh://h.test%23x/a",
             "h!x:a",
             "a@b@h.test:a",
+            "ssh://u%40corp@h.test/a?b",
+            "ssh://[::1]:2222/a?b",
+            "ssh://h.test/a%0Ab",
+            "ssh://h.test/a%FFb",
         ] {
             let said = made(url).unwrap_err().to_string();
             assert!(said.contains("core.sshCommand") && !said.contains("h.test"), "{url}: {said}");

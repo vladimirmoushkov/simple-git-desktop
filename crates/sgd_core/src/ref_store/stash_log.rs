@@ -105,15 +105,16 @@ fn read_reference(reference: &Path) -> Result<Option<String>> {
 /// Makes `new` the newest stash: the reference moves to it and the reflog gets a line `<old> <new> <who>\t<message>`
 /// (`old` is the value the reference had, zeros when there was none; `expected` is what the caller saw, and a
 /// reference that holds another value is a "no" with nothing changed). Both files go through their lock files, as
-/// Git's own update does.
+/// Git's own update does. The `reference-transaction` hook is asked before either file changes.
 pub(crate) fn push_entry(
     common: &Path,
     expected: Option<git2::Oid>,
     new: git2::Oid,
     who: &str,
     message: &str,
+    asked: (&mut HookSet, &Cancel),
 ) -> Result<()> {
-    add_entry(common, expected, new, who, message, false)
+    add_entry(common, expected, new, who, message, asked, false)
 }
 
 /// [`push_entry`] as `git stash store` does it: a `refs/stash` without a reflog gets one that begins with this entry. (`git
@@ -124,8 +125,9 @@ pub(crate) fn store_entry(
     new: git2::Oid,
     who: &str,
     message: &str,
+    asked: (&mut HookSet, &Cancel),
 ) -> Result<()> {
-    add_entry(common, expected, new, who, message, true)
+    add_entry(common, expected, new, who, message, asked, true)
 }
 
 fn add_entry(
@@ -134,6 +136,7 @@ fn add_entry(
     new: git2::Oid,
     who: &str,
     message: &str,
+    (hooks, cancel): (&mut HookSet, &Cancel),
     without_log: bool,
 ) -> Result<()> {
     const OP: &str = "create a stash";
@@ -164,8 +167,11 @@ fn add_entry(
     let old = current.unwrap_or_else(|| ids.zero_hex().to_string());
     let mut text: String = lines.iter().map(|(_, _, line)| format!("{line}\n")).collect();
     text.push_str(&format!("{old} {new} {who}\t{}\n", crate::recorded_text::reason(message)));
+    // (Git names no old value, also when there is a stash)
+    let told = RefTransaction::creation(new, "refs/stash").announce(hooks, cancel)?;
     log_lock.replace(&log, &text)?;
     ref_lock.replace(&reference, &format!("{new}\n"))?;
+    told.committed();
     Ok(())
 }
 
@@ -310,7 +316,8 @@ mod tests {
             let who = "A U Thor <a@example.com> 1700000000 +0000";
             for (at, id) in made.iter().enumerate() {
                 let before = at.checked_sub(1).map(|before| made[before]);
-                push_entry(folder.path(), before, *id, who, &format!("stash {at}")).unwrap();
+                let asked = (&mut HookSet::none(), &Cancel::new());
+                push_entry(folder.path(), before, *id, who, &format!("stash {at}"), asked).unwrap();
             }
             let (log, reference) = (folder.path().join("logs/refs/stash"), folder.path().join("refs/stash"));
             let line = |old: &str, new: git2::Oid, at: usize| format!("{old} {new} {who}\tstash {at}\n");

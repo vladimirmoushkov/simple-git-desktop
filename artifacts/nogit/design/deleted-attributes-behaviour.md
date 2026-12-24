@@ -12,8 +12,11 @@ Tracked files and deletions are taken by path, then the new files by path. The o
   a plain file outside the folder.
 - Such a file ends them: one of a parent folder, of the root, of a sibling (`subway/` for `sub/`); changed, touched, with
   another executable bit, or written in the second of the index; tracked or new.
-- Such a file does not: one of a deeper folder, a link, an unchanged file, an assume-unchanged file, a deleted file, a file
-  that the request does not name.
+- Also read, and so an end of the rules: an emptied file, an unmerged one, one added with `git add -N`, one whose change time
+  alone is another (not with `core.trustctime=false` or `core.checkStat=minimal`), one with another executable bit also with
+  `core.filemode=false` (its change time is another; with both settings it is not read).
+- Such a file does not: one of a deeper folder, a link, an unchanged file, an assume-unchanged or skip-worktree file whatever
+  it holds, another repository, a deleted file, a file that the request does not name.
 - The rules of the top folder never end: no file is outside.
 - With `s/.gitattributes` and `s/t/.gitattributes` each folder is judged for itself: `s/z.txt` ends the rules of `s/t`, not
   those of `s`.

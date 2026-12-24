@@ -1697,10 +1697,10 @@ static int acquire_credentials(
 }
 
 /*
- * Simple Git Desktop: the answer to a push leads elsewhere. It is never
- * followed; one to another server is refused by its address, as in http.c.
+ * Simple Git Desktop: the answer to a request with a body leads elsewhere. It is
+ * not followed; one to another server is refused by its address, as in http.c.
  */
-static int push_redirected(winhttp_subtransport *t, const char *location)
+static int post_redirected(winhttp_subtransport *t, const char *location)
 {
 	git_net_url moved = GIT_NET_URL_INIT;
 	int error = git_net_url_dup(&moved, &t->server.url);
@@ -1737,6 +1737,10 @@ static int winhttp_stream_read(
 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
 	char replay_count = 0;
 	int error;
+
+	/* Simple Git Desktop: only the first request (a GET) may be sent on, and a push never */
+	bool stays = s->is_push || (s->verb == post_verb &&
+		t->owner->connect_opts.follow_redirects != GIT_REMOTE_REDIRECT_ALL);
 
 replay:
 	/* Enforce a reasonable cap on the number of replays */
@@ -1871,7 +1875,7 @@ replay:
 			(HTTP_STATUS_MOVED == status_code ||
 			 HTTP_STATUS_REDIRECT == status_code ||
 			 (HTTP_STATUS_REDIRECT_METHOD == status_code &&
-			  (get_verb == s->verb || s->is_push)) ||
+			  (get_verb == s->verb || stays)) ||
 			 HTTP_STATUS_REDIRECT_KEEP_VERB == status_code ||
 			 HTTP_STATUS_PERMANENT_REDIRECT == status_code)) {
 
@@ -1916,8 +1920,8 @@ replay:
 
 			git__free(location);
 
-			if (s->is_push) {
-				error = push_redirected(t, location8);
+			if (stays) {
+				error = post_redirected(t, location8);
 				git__free(location8);
 				return error;
 			}

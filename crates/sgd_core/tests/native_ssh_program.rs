@@ -671,6 +671,98 @@ fn a_clone_a_fetch_and_a_push_through_openssh_end_as_with_git() {
     reset_ssh_config("");
 }
 
+/// The built-in connection asks the server for the path that Git asks for, byte for byte. (Git goes through OpenSSH.)
+#[test]
+fn the_built_in_connection_asks_for_the_path_git_asks_for() {
+    gated!();
+    if harness::pageant_is_running() {
+        println!("NOT RUN: a Pageant window exists");
+        return;
+    }
+    let scratch = Scratch::new("ssh_program_paths");
+    let servers = &init().servers;
+    let port = servers.ssh_ed25519.port;
+    let alias = format!("Host work wo.rk\n  HostName 127.0.0.1\n  Port {port}\n  User git\n");
+    let client = Client::new(&scratch.dir, &alias);
+    reset_ssh_config(&format!(
+        "{alias}Host *\n  IdentityFile \"{}\"\n  IdentitiesOnly yes\n",
+        servers.keys.ed25519.display()
+    ));
+    let known = init().root.join("home").join(".ssh").join("known_hosts");
+    let line = format!("[127.0.0.1]:{port} {}\n", servers.host_public_key(false));
+    std::fs::write(&known, line).unwrap();
+    // (no ssh to find: what is asked is asked by the built-in connection)
+    let empty = scratch.path("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let git = engine(&[("PATH", empty.to_str().unwrap())]);
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", "placeholder"]);
+    let long = |path: &str| format!("ssh://git@127.0.0.1:{port}/{path}");
+    let mut addresses: Vec<String> = [
+        "a.git",
+        "a%20b",
+        "a b",
+        "a?b",
+        "a%3Fb",
+        "a#b",
+        "a%23b?c",
+        "a%25b",
+        "a%b",
+        "a+b",
+        "a%2Fb",
+        "/a",
+        "~/a",
+        "~ann/a",
+        "~ann/a?b",
+        "caf%C3%A9",
+        "it's!",
+        "a\\b",
+        "a:b@c",
+    ]
+    .iter()
+    .map(|path| long(path))
+    .collect();
+    addresses.extend(
+        [
+            "work:a/b",
+            "work:a?b",
+            "work:a%20b",
+            "work:a b",
+            "work:/a",
+            "work:/a#b",
+            "work:~ann/a",
+            "work:~/a?b",
+            "git@work:a/b",
+            "ssh://work/a?b",
+            "ssh://wo%2Erk/a",
+            "ssh://[work]/a",
+        ]
+        .map(String::from),
+    );
+    let mut wrong = Vec::new();
+    for address in &addresses {
+        run_git(&work, &["config", "remote.origin.url", address]);
+        let asked = |since: usize| -> Vec<String> {
+            let lines = servers.ssh_ed25519.log_lines();
+            lines.into_iter().skip(since).filter(|line| line.starts_with("exec ")).collect()
+        };
+        let since = servers.ssh_ed25519.log_lines().len();
+        let mut command = oracle_command(&work);
+        command.args(["fetch", "origin"]).env("PATH", path_with(&client.folder)).env("GIT_SSH", &client.program);
+        command.output().unwrap();
+        let theirs = asked(since);
+        let since = servers.ssh_ed25519.log_lines().len();
+        let error = git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err();
+        let ours = asked(since);
+        if theirs.len() != 1 || theirs != ours {
+            wrong.push(format!("{address}: Git {theirs:?}, ours {ours:?}: {error:#}"));
+        }
+    }
+    let _ = std::fs::remove_file(&known);
+    reset_ssh_config("");
+    assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), addresses.len(), wrong.join("\n"));
+}
+
 #[test]
 fn what_the_server_says_is_in_the_error_without_control_characters() {
     gated!();

@@ -19,6 +19,7 @@
 #include "mwindow.h"
 #include "odb.h"
 #include "pack.h"
+#include "repository.h"
 
 #include "git2/odb_backend.h"
 
@@ -765,6 +766,40 @@ static void pack_backend__writepack_free(struct git_odb_writepack *_writepack)
 	git__free(writepack);
 }
 
+/* Simple Git Desktop: README.md, patch 26 */
+static int64_t pack_setting(git_odb *odb, const char *name, int64_t otherwise)
+{
+	git_repository *repo = GIT_REFCOUNT_OWNER(odb);
+	git_config *config;
+	int64_t value;
+
+	if (!repo || git_repository_config__weakptr(&config, repo) < 0 ||
+	    git_config_get_int64(&value, config, name) < 0) {
+		git_error_clear();
+		return otherwise;
+	}
+
+	return value;
+}
+
+static unsigned int resolve_threads(git_odb *odb)
+{
+	int64_t threads = pack_setting(odb, "pack.threads", 0);
+	int cpus = git__online_cpus();
+
+	if (cpus < 1)
+		cpus = 1;
+	return (unsigned int)(threads < 1 || threads > cpus ? cpus : threads);
+}
+
+/* For each thread, as git-config(1) says it */
+static size_t resolve_keep_most(git_odb *odb)
+{
+	int64_t bytes = pack_setting(odb, "core.deltaBaseCacheLimit", 96 * 1024 * 1024);
+
+	return bytes < 0 ? 0 : (size_t)min((uint64_t)bytes, (uint64_t)SIZE_MAX);
+}
+
 static int pack_backend__writepack(struct git_odb_writepack **out,
 	git_odb_backend *_backend,
         git_odb *odb,
@@ -801,6 +836,7 @@ static int pack_backend__writepack(struct git_odb_writepack **out,
 
 	git_indexer__set_promisor(writepack->indexer, odb->promisor);
 	git_indexer__set_outside(writepack->indexer, odb->outside);
+	git_indexer__set_threads(writepack->indexer, resolve_threads(odb), resolve_keep_most(odb));
 
 	writepack->parent.backend = _backend;
 	writepack->parent.append = pack_backend__writepack_append;

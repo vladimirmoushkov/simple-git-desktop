@@ -142,3 +142,104 @@ fn a_deleted_attributes_file_staged_with_its_files_is_read_as_git_reads_it() {
     assert!(wrong.is_empty(), "{} of {cases} cases differ:\n{}", wrong.len(), wrong.join("\n=========\n"));
     evidence("attributes gone", format!("{cases} cases, all equal"));
 }
+
+/// Which file outside the folder ends the rules of a deleted `sub/.gitattributes`: one whose content Git reads. `z.txt` is older
+/// than the index and in order; then one thing about it is another.
+#[test]
+#[cfg(unix)]
+fn only_a_file_that_is_read_ends_the_rules_of_a_deleted_attributes_file() {
+    use std::os::unix::fs::PermissionsExt;
+    crate::common::require_git_at_least(2, 56);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5000);
+    let set_time = |file: &std::path::Path, time| {
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
+    };
+    let mode = |dir: &std::path::Path, mode| {
+        std::fs::set_permissions(dir.join("z.txt"), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    type Made<'a> = &'a dyn Fn(&std::path::Path);
+    let states: [(&str, bool, Made); 13] = [
+        ("in order", false, &|_| ()),
+        ("changed", true, &|d| write(d, "z.txt", "another size\n")),
+        ("emptied", true, &|d| write(d, "z.txt", "")),
+        ("touched", true, &|d| set_time(&d.join("z.txt"), old + std::time::Duration::from_secs(60))),
+        ("another change time", true, &|d| {
+            // (the index holds it in whole seconds)
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            mode(d, 0o600);
+            mode(d, 0o644);
+        }),
+        ("executable", true, &|d| mode(d, 0o755)),
+        ("a link", false, &|d| {
+            std::fs::remove_file(d.join("z.txt")).unwrap();
+            std::os::unix::fs::symlink("nowhere", d.join("z.txt")).unwrap();
+        }),
+        ("gone", false, &|d| std::fs::remove_file(d.join("z.txt")).unwrap()),
+        ("assume-unchanged and changed", false, &|d| {
+            git_ok(d, &["update-index", "--assume-unchanged", "z.txt"]);
+            write(d, "z.txt", "another size\n");
+        }),
+        ("unmerged", true, &|d| {
+            let id = git_ok(d, &["rev-parse", ":z.txt"]);
+            let gone = "0".repeat(id.trim().len());
+            let mut lines = format!("0 {gone} 0\tz.txt\n");
+            (1..=3).for_each(|stage| lines += &format!("100644 {} {stage}\tz.txt\n", id.trim()));
+            crate::common::run_input(d, &lines, &["update-index", "--index-info"]);
+        }),
+        ("a new file beside it", true, &|d| write(d, "new.txt", "new\n")),
+        ("a new link beside it", false, &|d| std::os::unix::fs::symlink("nowhere", d.join("new.txt")).unwrap()),
+        ("a new file named as intended", true, &|d| {
+            // (tracked now, so that its place is by path among the tracked ones: after `sub/`)
+            write(d, "y.txt", "new\n");
+            git_ok(d, &["add", "-N", "y.txt"]);
+        }),
+    ];
+    let settings: [&[(&str, &str)]; 5] = [
+        &[],
+        &[("core.trustctime", "false")],
+        &[("core.checkStat", "minimal")],
+        &[("core.filemode", "false")],
+        &[("core.filemode", "false"), ("core.trustctime", "false")],
+    ];
+    for settings in settings {
+        for (state, usually, change) in &states {
+            let rig = Rig::based("attributes_ended");
+            rig.config("core.autocrlf", "false");
+            settings.iter().for_each(|(key, value)| rig.config(key, value));
+            rig.both(|d| {
+                write(d, "sub/.gitattributes", "*.txt ident\n");
+                write(d, "sub/!early.txt", "one\n");
+                write(d, "z.txt", "one\n");
+            });
+            rig.commit_all("attributes", T0 + 100);
+            rig.both(|d| {
+                // (every file older than the index, so that none is read for that alone)
+                for path in ["a.txt", "b.txt", "z.txt", "sub/!early.txt", "sub/.gitattributes"] {
+                    set_time(&d.join(path), old);
+                }
+                git_ok(d, &["update-index", "-q", "--refresh"]);
+                write(d, "sub/!early.txt", EDITED);
+                write(d, "sub/new.txt", EDITED);
+                // (not of the second in which the index is written, as above)
+                set_time(&d.join("sub/!early.txt"), old);
+                set_time(&d.join("sub/new.txt"), old);
+                std::fs::remove_file(d.join("sub/.gitattributes")).unwrap();
+                change(d);
+            });
+            let mut paths = vec!["sub/!early.txt", "sub/.gitattributes", "z.txt", "sub/new.txt"];
+            if state.contains("beside") {
+                paths.push("new.txt");
+            } else if state.contains("intended") {
+                paths.push("y.txt");
+            }
+            let what = format!("z.txt {state}, {settings:?}");
+            assert_eq!(rig.stage(&what, &paths), Outcome::Done, "{what}");
+            let stored = converted(&rig.pair.git, &["sub/!early.txt", "sub/new.txt"]);
+            assert!(stored.contains("sub/!early.txt=CRLF/collapsed"), "{what}: {stored}");
+            if settings.is_empty() {
+                assert_eq!(stored.ends_with("expanded"), *usually, "{what}: {stored}");
+            }
+            evidence("attributes ended", format!("{what} -> {stored}"));
+        }
+    }
+}

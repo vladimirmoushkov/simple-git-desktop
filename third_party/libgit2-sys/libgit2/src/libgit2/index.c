@@ -2925,6 +2925,18 @@ static int read_extension(size_t *read_len, git_index *index, size_t checksum_si
 	return 0;
 }
 
+/*
+ * Simple Git Desktop: the checksum of an index tells damage and names no
+ * object, so it's made without the search for a collision attack. See
+ * third_party/libgit2-sys/README.md, patch 63.
+ */
+static git_hash_algorithm_t checksum_algorithm(const git_index *index)
+{
+	return index->oid_type == GIT_OID_SHA1 ?
+		GIT_HASH_ALGORITHM_SHA1_CHECKSUM :
+		git_oid_algorithm(index->oid_type);
+}
+
 static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
 {
 	int error = 0;
@@ -2952,7 +2964,7 @@ static int parse_index(git_index *index, const char *buffer, size_t buffer_size)
 	 * it to the provided checksum in the footer.
 	 */
 	git_hash_buf(checksum, buffer, buffer_size - checksum_size,
-		git_oid_algorithm(index->oid_type));
+		checksum_algorithm(index));
 
 	/* Parse header */
 	if ((error = read_header(&header, buffer)) < 0)
@@ -4071,6 +4083,15 @@ int git_indexwriter_init(
 
 	/* Simple Git Desktop: README.md, patch 34 */
 	writer->file.fsync_how = p_fsync_wanted(P_FSYNC_INDEX, 0);
+
+	/* Simple Git Desktop: nothing is written yet (README.md, patch 63) */
+	git_hash_ctx_cleanup(&writer->file.digest);
+
+	if ((error = git_hash_ctx_init(&writer->file.digest, checksum_algorithm(index))) < 0) {
+		writer->file.compute_digest = 0;
+		git_filebuf_cleanup(&writer->file);
+		return error;
+	}
 
 	writer->should_write = 1;
 

@@ -191,7 +191,7 @@ fn read_working_file(path: &Path, limit: u64) -> Option<String> {
     }
     // One byte more than the limit is read at most: a file that grew since the check is never read whole.
     let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    crate::plain_file::open(path).ok()?.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > limit {
         return None;
     }

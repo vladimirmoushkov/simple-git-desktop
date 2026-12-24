@@ -34,6 +34,18 @@ extern int git_config__find_xdg(git_str *path);
 extern int git_config__find_system(git_str *path);
 extern int git_config__find_programdata(git_str *path);
 
+/*
+ * Simple Git Desktop: whether the `gitdir:` pattern `condition` (not one with
+ * `./` or `~/`) matches `path`: 1, 0, or -1 when that is not known. `drives`
+ * is the rule of Windows, which a test can ask for on every system
+ * (tests/config_context.rs).
+ */
+extern int git_config__condition_matches(
+	const char *condition,
+	const char *path,
+	int case_insensitive,
+	int drives);
+
 extern int git_config_rename_section(
 	git_repository *repo,
 	const char *old_section_name,	/* eg "branch.dummy" */

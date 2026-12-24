@@ -231,6 +231,8 @@ The build is now aborting. To disable, unset the variable or use `LIBGIT2_NO_VEN
     cfg.file("libgit2/src/util/hash/collisiondetect.c");
     cfg.file("libgit2/src/util/hash/sha1dc/sha1.c");
     cfg.file("libgit2/src/util/hash/sha1dc/ubc_check.c");
+    // Simple Git Desktop: README.md, patch 63
+    cfg.file("libgit2/src/util/hash/checksum.c");
 
     if https {
         if windows {

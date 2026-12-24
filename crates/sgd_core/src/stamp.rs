@@ -34,9 +34,7 @@ pub(crate) fn file_stamp_of(path: &Path) -> String {
     let begun = SystemTime::now();
     match std::fs::metadata(path) {
         Ok(metadata) => Look::at(path, &metadata, begun, &mut 1).text(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {
-            "-".into()
-        }
+        Err(e) if crate::not_there::is_absent(&e) => "-".into(),
         Err(_) => "?".into(),
     }
 }
@@ -170,7 +168,7 @@ fn content_digest(path: &Path, metadata: &Metadata) -> Option<u64> {
         names.sort();
         names.hash(&mut digest);
     } else if metadata.is_file() && metadata.len() <= READ_LIMIT {
-        std::fs::read(path).ok()?.hash(&mut digest);
+        crate::plain_file::read(path).ok()?.hash(&mut digest);
     } else {
         return None;
     }

@@ -207,6 +207,50 @@ fn advance_remote(sandbox: &Sandbox, remote: &Path) {
     run(&other, &["push", "--quiet", "origin", "--delete", "feature"]);
 }
 
+/// A folder can have a colon and an @ in its name: with a slash before them it is a folder, and nothing goes by ssh.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_looks_like_an_address_for_ssh_is_a_folder() {
+    let sandbox = Sandbox::new("native_folder_with_a_colon");
+    let (remote, _) = remote_with_history(&sandbox);
+    let mut failures = Vec::new();
+    for name in ["ann@host.invalid:x y%20.git", "host.invalid:x", "a:b?c#d"] {
+        let folder = sandbox.path(&["places", name]);
+        for parent in ["places", "theirs", "ours"] {
+            std::fs::create_dir_all(sandbox.path(&[parent])).unwrap();
+        }
+        run(&sandbox.root, &["clone", "-q", "--bare", &path_text(&remote), &path_text(&folder)]);
+        let git = native();
+        let (theirs, ours) = (sandbox.path(&["theirs", name]), sandbox.path(&["ours", name]));
+        run(&sandbox.root, &["clone", "-q", &path_text(&folder), &path_text(&theirs)]);
+        if let Err(error) = git.clone_repository(&path_text(&folder), &ours, &Cancel::new(), None) {
+            failures.push(format!("{name}, clone: {error:#}"));
+            continue;
+        }
+        if references(&ours) != references(&theirs) || tracking_config(&ours) != tracking_config(&theirs) {
+            failures.push(format!("{name}: {}\n{}", references(&ours), references(&theirs)));
+        }
+        let location = git.open(&ours).unwrap();
+        sandbox.write(&ours, "mine.txt", "mine\n");
+        sandbox.commit(&ours, "mine");
+        let branch = run(&ours, &["branch", "--show-current"]).trim().to_string();
+        for (what, answer) in [
+            ("connection check", git.check_remote(&location, "origin", &Cancel::new(), None)),
+            ("push", git.push(&location, &branch, None, None).map(drop)),
+            ("fetch", git.fetch(&location, &Cancel::new(), None).map(drop)),
+            ("pull", git.pull(&location, None).map(drop)),
+        ] {
+            if let Err(error) = answer {
+                failures.push(format!("{name}, {what}: {error:#}"));
+            }
+        }
+        if run(&folder, &["rev-parse", &branch]) != run(&ours, &["rev-parse", "HEAD"]) {
+            failures.push(format!("{name}: the push did not arrive"));
+        }
+    }
+    assert!(failures.is_empty(), "{}\n{}", failures.len(), failures.join("\n"));
+}
+
 #[test]
 fn a_native_fetch_gives_the_references_git_gives() {
     let sandbox = Sandbox::new("a_native_fetch_gives_the_references_git_gives");

@@ -93,7 +93,8 @@ Where Git takes a relative `core.hooksPath`, and the `gitdir` condition of an `i
 | `switch` to a branch that brings the folder | the files just checked out | the checkout |
 | `submodule update` | the submodule, with the files just checked out; not the superproject | the submodule |
 | `worktree add`, `post-checkout` | the checkout it was started in | the new worktree. A `./x` in `hook.<name>.command` is therefore a file of the new one |
-| `worktree add`, `reference-transaction` and `post-index-change` | the new worktree | |
+| `worktree add`, `reference-transaction` for the new branch and HEAD | the checkout it was started in | that checkout |
+| `worktree add`, `post-index-change`, and `reference-transaction` for the updates after it, which change nothing | the new worktree | the new worktree, with `GIT_DIR` |
 | `clone`, `reference-transaction` | a relative path: the folder it was started in; a condition: the new clone | the folder it was started in |
 | `clone`, `post-index-change` and `post-checkout` | the new clone, with the files just checked out | the new clone |
 
@@ -105,6 +106,34 @@ branch (`preparing` names `HEAD`, the others the branch). A source with a detach
 only the `ref:` line of `HEAD`. After it `post-index-change 1 0` and `post-checkout <zeros> <id> 1`. `init`: the `ref:` line of `HEAD`,
 three states; nothing for a repository that is there. The hooks of the template folder run, and a `[hook]` section of its `config` counts.
 A submodule that is cloned goes through the same with `.git/modules/<name>` as `GIT_DIR`.
+
+## `reference-transaction`: stash, worktree, merge, cherry-pick
+
+Runs with Git 2.56.1. "0" is the id of zeros. An update is told as `preparing`, `prepared`, `committed`; one that ends a
+reference (`0 0`) as `preparing`, `aborted`, `prepared`, `committed`. Of a checked-out branch `preparing` names `HEAD`.
+
+| Command | Told, in order | A no to it |
+|---|---|---|
+| `stash push` | `0 <id> refs/stash` (also when there is a stash), before the files; then `ORIG_HEAD`, HEAD to itself, `0 0 AUTO_MERGE` twice | 128, nothing changed |
+| `worktree add -b` | `0 <id>` of the new branch | 255, nothing made |
+| `worktree add` | `0 ref:<branch> HEAD`; then as for a stash | 128, no worktree; the branch of `-b` and an empty `worktrees` stay |
+| `merge` | `0 <head> ORIG_HEAD` | 128, nothing changed |
+| | the files, then `0 <tree> AUTO_MERGE`, then the index | 128, files written, no merge in progress |
+| | `<old> <new>` of the branch | 128, files staged, the merge in progress |
+| | after `post-merge`: `0 0 AUTO_MERGE` | 128, the merge is made, the file stays |
+| `merge`, a conflict | `ORIG_HEAD`, `AUTO_MERGE` | 128, files written, no merge in progress |
+| `merge`, a fast-forward | `ORIG_HEAD`; the files and the index; the branch; after `post-merge` `0 0 AUTO_MERGE`, though there is none | the branch: 128, files and index changed, HEAD old |
+| `cherry-pick` | the files, `0 <tree> AUTO_MERGE`, the index | 128, files written |
+| | `0 <picked> CHERRY_PICK_HEAD` | 128, staged, `MERGE_MSG` there, no pick in progress |
+| | the branch | 128, staged, the pick in progress |
+| | after `post-commit`: `0 0 CHERRY_PICK_HEAD` | 128, the commit is made, the pick shows as in progress; the list still begins with it. `--skip` goes on |
+| `cherry-pick -n` | `AUTO_MERGE` | |
+| `cherry-pick --continue`, `commit` in a pick or merge | the branch; `0 0` of `CHERRY_PICK_HEAD`, then of `AUTO_MERGE`; then `post-commit` | an end: 128, the commit is made, the file stays |
+| `cherry-pick --skip`, `--abort` | the files and the index; `<old> <head> ORIG_HEAD`; the branch, also to itself; `0 0` of `CHERRY_PICK_HEAD`, of `AUTO_MERGE` twice | 128, the files are back, the pick in progress |
+| `merge --abort` | the same without `CHERRY_PICK_HEAD` | 128, the files are back, the merge in progress |
+
+`core.hooksPath` of `.` or `./`: Git looks for the hook's bare name in `PATH` and fails (`cannot run pre-commit`, exit code 1);
+`./.` and an absolute path run the file.
 
 ## After a push, when the remote-tracking reference cannot be read
 

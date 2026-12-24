@@ -602,7 +602,7 @@ fn an_attribute_file_git_finds_too_large_is_not_read_by_us_either() {
     std::fs::write(&file, "a x\n").expect("write");
     let files = AttributeFiles { worktree: repo.clone(), ..Default::default() };
     assert_eq!(git_attributes(&repo, false, &["a"]), our_attributes(&files, &["a"]));
-    std::fs::OpenOptions::new().append(true).open(&file).expect("open").set_len(100 * 1024 * 1024 + 1).expect("length");
+    std::fs::OpenOptions::new().write(true).open(&file).expect("open").set_len(100 * 1024 * 1024 + 1).expect("length");
     assert!(git_attributes(&repo, false, &["a"])[0].is_empty(), "Git leaves the file out");
     assert!(pattern_probe::attributes(&files, &["a"])[0].is_err(), "we name it");
 }

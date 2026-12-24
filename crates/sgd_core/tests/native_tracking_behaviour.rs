@@ -982,6 +982,112 @@ fn a_fetch_beside_a_negative_rule_connects_once() {
     }
 }
 
+/// The same from a folder: only what is wanted is packed.
+#[test]
+fn a_fetch_from_a_folder_brings_what_git_s_brings_beside_a_negative_rule() {
+    compare_arrivals(&with_a_big_branch("tracking_objects_folder"), "../server");
+}
+
+fn packs(folder: &Path) -> usize {
+    std::fs::read_dir(folder.join(".git/objects/pack")).map_or(0, |entries| entries.count())
+}
+
+/// Annotated tags on a fetched commit, on one before it, on a tag, on a commit that is here already, on one of a branch that
+/// is not fetched, and on a file: what comes from `address` the first time, and that nothing comes the second time.
+fn compare_tags(bench: &Bench, address: &str) {
+    let server = bench.sandbox.path("server");
+    let noted = |name: &str, on: &str| drop(git_dated_ok(&server, T0, &["tag", "-a", "-m", "x", name, on]));
+    noted("a-here", "main");
+    noted("a-below", "big~1");
+    noted("a-nested", "a-below");
+    noted("a-tip", "big");
+    git_ok(&server, &["switch", "-q", "other"]);
+    write(&server, "left.txt", "left\n");
+    git_ok(&server, &["add", "."]);
+    git_dated_ok(&server, T0, &["commit", "-q", "-m", "left"]);
+    noted("a-left", "other");
+    git_ok(&server, &["tag", "l-left", "other"]);
+    noted("a-file", "HEAD:left.txt");
+    let mut differences = Differences::default();
+    for rules in [
+        &["+refs/heads/big:refs/remotes/two/big"][..],
+        &[BIG],
+        &["+refs/heads/main:refs/remotes/two/main"],
+        &[ALL],
+        &[ALL, "^refs/heads/other"],
+        &[ALL, "^refs/heads/other", "^refs/tags/*-left"],
+        // (the tags on its tip come with the history behind them)
+        &[ALL, NOT_BIG],
+        &[ALL, NOT_BIG, "^refs/tags/*g"],
+    ] {
+        for tags in ["", "\ttagOpt = --tags\n", "\ttagOpt = --no-tags\n"] {
+            let case = format!("{rules:?} {tags:?}");
+            let folders = bench.pair(&[], &(remote("two", rules) + tags + FETCHES));
+            for folder in &folders {
+                git_ok(folder, &["config", "remote.two.url", address]);
+            }
+            let [theirs, ours] = folders;
+            for time in ["first", "second"] {
+                let before = packs(&ours);
+                git_ok(&theirs, &["fetch", "-q"]);
+                if let Err(error) = fetch(&native(), &ours) {
+                    differences.add(&case, format!("{time}: refused, where Git does it: {error}"));
+                    continue;
+                }
+                if fetched(&ours) != fetched(&theirs) {
+                    differences.add(&case, format!("{time}: {:#?}\nin Git {:#?}", fetched(&ours), fetched(&theirs)));
+                }
+                // (over HTTP libgit2 lets the server add annotated tags that nobody follows)
+                let kinds = |folder: &Path| -> Vec<String> {
+                    let theirs = objects(folder);
+                    theirs.into_iter().filter(|id| !address.starts_with("http") || !is_tag(&server, id)).collect()
+                };
+                if kinds(&ours) != kinds(&theirs) {
+                    differences.add(&case, format!("{time}: other objects"));
+                }
+                if time == "second" && packs(&ours) != before {
+                    differences.add(&case, "second: a pack, and nothing was new");
+                }
+            }
+        }
+    }
+    differences.none();
+}
+
+fn is_tag(folder: &Path, id: &str) -> bool {
+    git_ok(folder, &["cat-file", "-t", id]).trim() == "tag"
+}
+
+#[test]
+fn a_fetch_from_a_folder_brings_the_tags_that_git_s_brings() {
+    compare_tags(&with_a_big_branch("tracking_tags_folder"), "../server");
+}
+
+#[test]
+fn a_fetch_over_http_brings_the_tags_that_git_s_brings() {
+    let bench = with_a_big_branch("tracking_tags_http");
+    let served = Served::new(&bench.sandbox.root);
+    compare_tags(&bench, &served.address());
+}
+
+/// A receiver with a cut-off history, beside a branch that is left out.
+#[test]
+fn a_shallow_receiver_beside_a_negative_rule() {
+    let bench = with_a_big_branch("tracking_shallow");
+    let server = bench.sandbox.path("server");
+    let config = remote("two", &[ALL, NOT_BIG]) + FETCHES;
+    let [theirs, ours] = bench.pair(&[], &config);
+    for folder in [&theirs, &ours] {
+        git_ok(folder, &["fetch", "-q", "--depth=1", &format!("file://{}", server.display()), "side"]);
+        assert!(folder.join(".git/shallow").exists());
+    }
+    git_ok(&theirs, &["fetch", "-q"]);
+    fetch(&native(), &ours).unwrap();
+    assert_eq!(fetched(&ours), fetched(&theirs));
+    let whole = git_try(&ours, &["fsck", "--connectivity-only", "--no-dangling"]);
+    assert!(whole.ok(), "{}", whole.text());
+}
+
 /// Before anything is changed, and without the password an address among the rules may have.
 #[test]
 fn a_rule_that_is_no_rule_stops_a_pull() {

@@ -367,15 +367,26 @@ fn a_new_worktree_runs_the_hook_of_the_checkout_it_came_from() {
             assert_eq!(ran, expected, "{what}, {side}");
         }
     }
-    // the hooks that a new worktree refuses are asked of its own settings as well, and it is taken back
-    let dir = sb.path("engine0").join("work");
-    git_ok(&dir, &["worktree", "remove", "--force", "../linked"]);
-    let there = dir.with_file_name("linked");
-    for event in ["post-index-change", "reference-transaction"] {
-        std::fs::write(&more, format!("[hook \"new\"]\n\tevent = {event}\n\tcommand = true\n")).unwrap();
-        let error = native().add_worktree(&location(&dir), &there, "side", None, None, &Cancel::new()).unwrap_err();
-        assert!(sgd_core::unsupported(&error).is_some(), "{event}: {error:#}");
-        assert!(!there.exists() && !git_dir(&dir).join("worktrees").join("linked").exists(), "{event}");
+    // `post-index-change` is the one of its own settings. Of references the engine asks before there is a new worktree with
+    // settings (Git tells it there only of updates that change nothing)
+    for side in ["git", "engine"] {
+        let dir = sb.path(&format!("{side}0")).join("work");
+        git_ok(&dir, &["worktree", "remove", "--force", "../linked"]);
+        let line = |event: &str| {
+            format!("[hook \"new-{event}\"]\n\tevent = {event}\n\tcommand = echo {event} >> '{}'\n", slashes(&note))
+        };
+        std::fs::write(&more, line("post-index-change") + &line("reference-transaction")).unwrap();
+        match side {
+            "git" => drop(git_ok(&dir, &["worktree", "add", "-q", "../linked", "side"])),
+            _ => {
+                let there = dir.with_file_name("linked");
+                native().add_worktree(&location(&dir), &there, "side", None, None, &Cancel::new()).unwrap()
+            }
+        }
+        let ran = std::fs::read_to_string(&note).unwrap();
+        let _ = std::fs::remove_file(&note);
+        assert!(ran.starts_with("post-index-change 1 0\n"), "{side}: {ran}");
+        assert_eq!(ran.contains("reference-transaction"), side == "git", "{side}: {ran}");
     }
 }
 

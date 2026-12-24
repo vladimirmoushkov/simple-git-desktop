@@ -19,6 +19,10 @@ struct Served {
 
 impl Served {
     fn new(root: &Path) -> Served {
+        Served::with(root, &[])
+    }
+
+    fn with(root: &Path, environment: &[(&str, &str)]) -> Served {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_transport/http_backend_server.py");
         let python = std::env::var("SGD_TEST_PYTHON")
             .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
@@ -32,6 +36,7 @@ impl Served {
             .arg(root)
             .arg("--log")
             .arg(&log)
+            .envs(environment.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -506,4 +511,167 @@ fn what_the_references_reach_is_not_looked_at_again() {
     import(&bench.server, 3_001, 3_001, "long", Some("refs/heads/long^0"));
     steps("one commit", 6);
     assert!(whole(&ours).status.success());
+}
+
+/// `last - first + 1` commits, each with a file in a folder: four new objects each.
+fn many(folder: &Path, branch: &str, first: usize, last: usize, from: Option<&str>) {
+    let mut text = String::new();
+    for number in first..=last {
+        text +=
+            &format!("commit refs/heads/{branch}\ncommitter P <p@example.com> {} +0000\n", 1_000_000_000 + number * 60);
+        text += "data 2\nm\n";
+        if let Some(from) = from.filter(|_| number == first) {
+            text += &format!("from {from}\n");
+        }
+        text += &format!("M 100644 inline d{}/f{}\ndata 5\n{number:04}\n\n", number % 3, number % 50);
+    }
+    run_input(folder, &text, &["fast-import", "--quiet", "--force"]);
+}
+
+/// With a large pack only what it names and does not have is looked for. A fetch ends as Git's all the same.
+#[test]
+fn what_a_large_pack_does_not_have_is_looked_for() {
+    let bench = Bench::new("whole_large");
+    let served = Served::new(&bench.sandbox.root);
+    many(&bench.server, "long", 1, 300, None);
+    // [the folder, over HTTP], each [Git, ours]
+    let folders = [bench.pair(ALL), bench.pair(ALL)];
+    let addresses =
+        [bench.server.to_str().unwrap().to_string(), format!("http://127.0.0.1:{}/server/.git", served.port)];
+    let pairs = || folders.iter().zip(&addresses);
+    for ([theirs, ours], address) in pairs() {
+        for folder in [theirs, ours] {
+            run(folder, &["config", "remote.origin.url", address]);
+            assert!(git_fetch(folder).status.success());
+        }
+    }
+    let same = |what: &str| {
+        for ([theirs, ours], address) in pairs() {
+            assert_eq!(refs(ours), refs(theirs), "{what}, {address}");
+        }
+    };
+    let steps_of = |folder: &Path| {
+        let before = sgd_core::connectivity_steps_for_tests();
+        let result = fetch(folder);
+        (result, sgd_core::connectivity_steps_for_tests() - before)
+    };
+
+    // All is there: the new objects themselves, over a thousand, are not read again.
+    many(&bench.server, "long", 301, 600, Some("refs/heads/long^0"));
+    for ([theirs, ours], address) in pairs() {
+        assert!(git_fetch(theirs).status.success(), "{address}");
+        let (result, steps) = steps_of(ours);
+        result.unwrap();
+        println!("all there, {address}: {steps} steps");
+        assert!(steps < 100, "{address}: {steps} steps");
+        assert!(whole(ours).status.success(), "{address}");
+    }
+    same("all there");
+
+    // A file is named as a folder. It was here before.
+    let good = bench.id("long");
+    many(&bench.server, "odd", 601, 900, Some("refs/heads/long^0"));
+    let file = bench.id("long:d0/f0");
+    let id: Vec<u8> = (0..file.len()).step_by(2).map(|at| u8::from_str_radix(&file[at..at + 2], 16).unwrap()).collect();
+    let entry = [b"40000 odd\0", id.as_slice()].concat();
+    std::fs::write(bench.sandbox.path(&["entry"]), entry).unwrap();
+    let made = command()
+        .current_dir(&bench.server)
+        .args(["hash-object", "-t", "tree", "-w", "--stdin"])
+        .stdin(std::fs::File::open(bench.sandbox.path(&["entry"])).unwrap())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let folder = String::from_utf8(made.stdout).unwrap().trim().to_string();
+    let last = run(&bench.server, &["commit-tree", "-p", "odd", "-m", "odd", &folder]).trim().to_string();
+    // (Git's server cannot pack that, so it is given the pack)
+    let names = run(&bench.server, &["rev-list", "--objects", "odd", "^long"]);
+    let mut names: String = names.lines().map(|line| format!("{}\n", line.split(' ').next().unwrap())).collect();
+    names += &format!("{folder}\n{last}\n");
+    let pack = command()
+        .current_dir(&bench.server)
+        .args(["pack-objects", "--quiet", "--stdout"])
+        .stdin(input(&bench.sandbox, &names))
+        .output()
+        .unwrap();
+    assert!(pack.status.success(), "{pack:?}");
+    let slashes = |path: PathBuf| path.to_str().unwrap().replace('\\', "/");
+    let packed = slashes(bench.sandbox.path(&["odd.pack"]));
+    std::fs::write(&packed, pack.stdout).unwrap();
+    let hook = slashes(bench.sandbox.path(&["give-the-pack"]));
+    common::write_hook(&hook, format!("#!/bin/sh\ncat >/dev/null\nexec cat '{packed}'\n")).unwrap();
+    // (only the global file is handed on to the server, and only from there Git takes this setting)
+    let settings = slashes(bench.sandbox.path(&["giving.gitconfig"]));
+    std::fs::write(&settings, format!("[uploadpack]\n\tpackObjectsHook = \"{hook}\"\n[safe]\n\tdirectory = *\n"))
+        .unwrap();
+    let giving = Served::with(&bench.sandbox.root, &[("GIT_CONFIG_GLOBAL", &settings)]);
+    run(&bench.server, &["update-ref", "refs/heads/odd", &last]);
+    let over_http = format!("http://127.0.0.1:{}/server/.git", giving.port);
+    for ([theirs, ours], address) in folders.iter().zip([&addresses[0], &over_http]) {
+        for folder in [theirs, ours] {
+            run(folder, &["config", "remote.origin.url", address]);
+        }
+        let before = refs(ours);
+        let by_git = git_fetch(theirs);
+        assert!(!by_git.status.success(), "{address}, Git: {by_git:?}");
+        println!("a file as a folder, {address}, Git: {}", String::from_utf8_lossy(&by_git.stderr));
+        let error = format!("{:#}", fetch(ours).unwrap_err());
+        println!("a file as a folder, {address}: {error}");
+        if address == &over_http {
+            assert!(error.contains(&file) && error.contains("damaged"), "{error}");
+        }
+        assert_eq!(refs(ours), before, "{address}");
+    }
+    same("a file as a folder");
+    drop(giving);
+    run(&bench.server, &["update-ref", "-d", "refs/heads/odd"]);
+
+    // The commit before the new ones is not sent, and the server does not say so.
+    many(&bench.server, "other", 1_001, 1_300, None);
+    let hidden = run(&bench.server, &["rev-list", "--reverse", "other"]).lines().nth(50).unwrap().to_string();
+    std::fs::create_dir_all(bench.server.join(".git/info")).unwrap();
+    std::fs::write(bench.server.join(".git/info/grafts"), format!("{hidden}\n")).unwrap();
+    for ([theirs, ours], address) in pairs() {
+        for folder in [theirs, ours] {
+            run(folder, &["config", "remote.origin.url", address]);
+        }
+        let before = refs(ours);
+        let by_git = git_fetch(theirs);
+        assert!(!by_git.status.success(), "{address}, Git: {by_git:?}");
+        let error = fetch(ours).unwrap_err().to_string();
+        assert!(error.contains("did not send all necessary objects"), "{address}: {error}");
+        assert_eq!(refs(ours), before, "{address}");
+        assert_eq!(run(ours, &["rev-parse", "refs/remotes/origin/long"]).trim(), good, "{address}");
+    }
+    same("a commit is missing");
+}
+
+/// A folder comes as a difference to one that is here, and both name a file that is not. The server cannot know that.
+#[test]
+fn a_folder_that_differs_from_one_that_lacks_a_file() {
+    let bench = Bench::new("whole_thin");
+    let served = Served::new(&bench.sandbox.root);
+    many(&bench.server, "long", 1, 300, None);
+    let folders = bench.pair(ALL);
+    let address = format!("http://127.0.0.1:{}/server/.git", served.port);
+    let file = bench.id("long:d0/f0");
+    for folder in &folders {
+        run(folder, &["config", "remote.origin.url", &address]);
+        // (every object of its own, to take one away)
+        run(folder, &["config", "fetch.unpackLimit", "100000"]);
+        assert!(git_fetch(folder).status.success());
+        run(folder, &["config", "--unset", "fetch.unpackLimit"]);
+        std::fs::remove_file(bench.file(folder, &file)).unwrap();
+        assert!(!whole(folder).status.success());
+    }
+    many(&bench.server, "long", 301, 600, Some("refs/heads/long^0"));
+    let [theirs, ours] = &folders;
+    let by_git = git_fetch(theirs);
+    let result = fetch(ours);
+    println!("Git: {by_git:?}\nours: {result:?}");
+    assert_eq!(result.is_ok(), by_git.status.success());
+    assert_eq!(refs(ours), refs(theirs));
+    let there =
+        |folder: &Path| command().current_dir(folder).args(["cat-file", "-e", &file]).status().unwrap().success();
+    assert_eq!(there(ours), there(theirs));
 }

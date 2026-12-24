@@ -47,11 +47,6 @@ fn hooks_of(git: &Git, repo: &Repository, operation: &str) -> Result<HookSet> {
     Ok(hooks)
 }
 
-fn symbolic(ids: Format, target: &[u8], name: &str) -> RefTransaction {
-    let line = [ids.zero_hex().as_bytes(), b" ref:", target, b" ", name.as_bytes(), b"\n"].concat();
-    RefTransaction::new(line)
-}
-
 fn announce(transaction: RefTransaction, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
     transaction.announce(hooks, cancel)?.committed();
     Ok(())
@@ -63,7 +58,7 @@ pub(crate) fn after_init(git: &Git, path: &Path, cancel: &Cancel) -> Result<()> 
     let mut hooks = hooks_of(git, &repo, "create a repository")?;
     let head = repo.find_reference("HEAD").map_err(|e| super::fatal(&e))?;
     let Some(target) = head.symbolic_target_bytes() else { return Ok(()) };
-    announce(symbolic(super::format_of(&repo)?, target, "HEAD"), &mut hooks, cancel)
+    announce(RefTransaction::symbolic(super::format_of(&repo)?, target, "HEAD"), &mut hooks, cancel)
 }
 
 /// The references of the clone at `path`, which has no files yet. `folder` is where the hooks run.
@@ -100,14 +95,14 @@ pub(crate) fn after_fetch(git: &Git, path: &Path, folder: &Path, cancel: &Cancel
     if let Ok(reference) = repo.find_reference(DEFAULT)
         && let Some(target) = reference.symbolic_target_bytes()
     {
-        announce(symbolic(ids, target, DEFAULT), &mut hooks, cancel)?;
+        announce(RefTransaction::symbolic(ids, target, DEFAULT), &mut hooks, cancel)?;
     }
     let head = repo.find_reference("HEAD").map_err(|e| super::fatal(&e))?;
     let id = repo.refname_to_id("HEAD").ok();
     let Some(target) = head.symbolic_target_bytes() else {
         return announce(RefTransaction::new(transaction_line(ids, None, id, "HEAD")), &mut hooks, cancel);
     };
-    announce(symbolic(ids, target, "HEAD"), &mut hooks, cancel)?;
+    announce(RefTransaction::symbolic(ids, target, "HEAD"), &mut hooks, cancel)?;
     match (id, std::str::from_utf8(target)) {
         (Some(id), Ok(branch)) => announce(RefTransaction::head_update(None, id, branch), &mut hooks, cancel),
         _ => Ok(()),

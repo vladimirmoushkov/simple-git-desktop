@@ -236,7 +236,7 @@ impl<'a> Folders<'a> {
                 Ok(found) if found.is_dir() && !crate::native::is_reparse_point(&self.directory.join(folder)) => {
                     Kind::Folder
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if crate::not_there::is_missing(&error) => {
                     // (where the disk tells capitals apart, the folder can be there under another spelling)
                     if self.fold && self.has(parent, name) != Some(false) { Kind::Unknown } else { Kind::Gone }
                 }

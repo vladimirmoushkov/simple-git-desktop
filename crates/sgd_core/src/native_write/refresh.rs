@@ -23,7 +23,7 @@ use super::index_txn::{IndexTxn, file_is_executable, stat_entry, stat_settings};
 use super::leading_link::leading_link;
 use super::staging::ConversionNames;
 use super::worktree_guard::content_id;
-use super::worktree_writer::{Stat, parallel_chunked, parallel_with, stat_of};
+use super::worktree_writer::{Stat, parallel_chunked, parallel_sized, stat_of};
 use crate::Git;
 use crate::native_patch::convert::Plan;
 use crate::object_id::Format;
@@ -237,7 +237,8 @@ pub(super) fn refresh_where(
                 .map_err(|why| Error::from_str(&why))?,
         };
         let symlinks = rules.symlinks;
-        let answers = parallel_with(
+        let answers = parallel_sized(
+            to_read.iter().map(|(_, stat, ..)| u64::from(stat.size)).sum(),
             &to_read,
             &never,
             || Repository::open(&workdir).ok(),
@@ -250,6 +251,8 @@ pub(super) fn refresh_where(
                 // (a file that was saved meanwhile is not known)
                 (stat_of(&after) == *before).then_some(matches!(id, Some(Ok(id)) if id == entry.id))
             },
+            &|| {},
+            1,
         );
         done.read = to_read.len();
         for ((mut entry, stat, racy, _), answer) in to_read.into_iter().zip(answers) {

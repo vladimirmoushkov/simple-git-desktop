@@ -100,6 +100,60 @@ static int condition_match(int *matches, const char *pattern, const char *text, 
 	*matches = result == WM_MATCH;
 	return result == WM_GIVEN_UP ? CONDITION_UNDECIDED : 0;
 }
+
+#ifdef GIT_WIN32
+# define CONDITION_DRIVES true
+#else
+# define CONDITION_DRIVES false
+#endif
+
+/*
+ * Simple Git Desktop: the pattern of a condition that names no folder by `./`
+ * or `~/`. Only one that starts at the top gets no doubled star and slash in
+ * front: with a slash, or with a drive letter where the system has `drives`.
+ * There a slash at the start is no drive, and such a pattern matches no folder
+ * of one; git_fs_path_is_absolute knows only the drive.
+ */
+static int condition_pattern(git_str *out, const char *condition, bool drives)
+{
+	bool top = condition[0] == '/' ||
+		(drives && git__isalpha(condition[0]) && condition[1] == ':' &&
+		 (condition[2] == '/' || condition[2] == '\\'));
+
+	if (!top)
+		git_str_puts(out, "**/");
+	return git_str_puts(out, condition);
+}
+
+/* A slash at the end stands for everything below. */
+static int condition_pattern_end(git_str *pattern, bool drives)
+{
+	char last = pattern->size ? pattern->ptr[pattern->size - 1] : '\0';
+
+	if (last == '/' || (drives && last == '\\'))
+		return git_str_puts(pattern, "**");
+	return 0;
+}
+
+int git_config__condition_matches(
+	const char *condition,
+	const char *path,
+	int case_insensitive,
+	int drives)
+{
+	git_str pattern = GIT_STR_INIT;
+	size_t taken = 0;
+	int matches = 0, error;
+
+	if ((error = condition_pattern(&pattern, condition, drives != 0)) == 0 &&
+	    (error = condition_pattern_end(&pattern, drives != 0)) == 0)
+		error = condition_match(&matches, pattern.ptr, path,
+			WM_PATHNAME | (case_insensitive ? WM_CASEFOLD : 0), &taken);
+
+	git_str_dispose(&pattern);
+	return error ? -1 : matches;
+}
+
 static int config_file_read_buffer(git_config_list *config_list, const git_repository *repo, config_file *file, git_config_level_t level, int depth, const char *buf, size_t buflen, config_hasconfig *hasconfig);
 static int config_file_write(config_file_backend *cfg, const char *orig_key, const char *key, const git_regexp *preg, const char *value);
 static char *escape_value(const char *ptr);
@@ -685,14 +739,11 @@ static int do_match_gitdir(
 		git_str_joinpath(&pattern, pattern.ptr, condition + 2);
 	} else if (condition[0] == '~' && git_fs_path_is_dirsep(condition[1]))
 		git_sysdir_expand_homedir_file(&pattern, condition + 1);
-	else if (!git_fs_path_is_absolute(condition))
-		git_str_joinpath(&pattern, "**", condition);
 	else
-		git_str_sets(&pattern, condition);
+		condition_pattern(&pattern, condition, CONDITION_DRIVES);
 
 	/* the pattern as it has become: an empty condition is "**" and a slash */
-	if (pattern.size && git_fs_path_is_dirsep(pattern.ptr[pattern.size - 1]))
-		git_str_puts(&pattern, "**");
+	condition_pattern_end(&pattern, CONDITION_DRIVES);
 
 	if (git_str_oom(&pattern)) {
 		error = -1;
@@ -866,11 +917,8 @@ static int do_match_worktree(
 		if (strcmp(condition, "~"))
 			git_str_putc(&literal, '/');
 		git_str_puts(&pattern, rest);
-	} else if (!git_fs_path_is_absolute(condition)) {
-		git_str_puts(&pattern, "**/");
-		git_str_puts(&pattern, condition);
 	} else {
-		git_str_puts(&pattern, condition);
+		condition_pattern(&pattern, condition, CONDITION_DRIVES);
 	}
 
 	/* a slash at the end of the whole stands for everything below */

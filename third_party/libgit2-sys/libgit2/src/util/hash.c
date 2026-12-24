@@ -27,6 +27,9 @@ int git_hash_ctx_init(git_hash_ctx *ctx, git_hash_algorithm_t algorithm)
 	case GIT_HASH_ALGORITHM_SHA256:
 		error = git_hash_sha256_ctx_init(&ctx->ctx.sha256);
 		break;
+	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
+		error = git_hash_checksum_ctx_init(&ctx->ctx.checksum);
+		break;
 	default:
 		git_error_set(GIT_ERROR_INTERNAL, "unknown hash algorithm");
 		error = -1;
@@ -45,6 +48,9 @@ void git_hash_ctx_cleanup(git_hash_ctx *ctx)
 	case GIT_HASH_ALGORITHM_SHA256:
 		git_hash_sha256_ctx_cleanup(&ctx->ctx.sha256);
 		return;
+	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
+		git_hash_checksum_ctx_cleanup(&ctx->ctx.checksum);
+		return;
 	default:
 		/* unreachable */ ;
 	}
@@ -57,6 +63,8 @@ int git_hash_init(git_hash_ctx *ctx)
 		return git_hash_sha1_init(&ctx->ctx.sha1);
 	case GIT_HASH_ALGORITHM_SHA256:
 		return git_hash_sha256_init(&ctx->ctx.sha256);
+	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
+		return git_hash_checksum_init(&ctx->ctx.checksum);
 	default:
 		/* unreachable */ ;
 	}
@@ -72,6 +80,8 @@ int git_hash_update(git_hash_ctx *ctx, const void *data, size_t len)
 		return git_hash_sha1_update(&ctx->ctx.sha1, data, len);
 	case GIT_HASH_ALGORITHM_SHA256:
 		return git_hash_sha256_update(&ctx->ctx.sha256, data, len);
+	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
+		return git_hash_checksum_update(&ctx->ctx.checksum, data, len);
 	default:
 		/* unreachable */ ;
 	}
@@ -87,6 +97,8 @@ int git_hash_final(unsigned char *out, git_hash_ctx *ctx)
 		return git_hash_sha1_final(out, &ctx->ctx.sha1);
 	case GIT_HASH_ALGORITHM_SHA256:
 		return git_hash_sha256_final(out, &ctx->ctx.sha256);
+	case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
+		return git_hash_checksum_final(out, &ctx->ctx.checksum);
 	default:
 		/* unreachable */ ;
 	}

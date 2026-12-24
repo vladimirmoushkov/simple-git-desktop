@@ -519,9 +519,7 @@ fn settle_submodules(workdir: &Path, moves: &mut Vec<Change>) -> Result<BTreeSet
         }
         let folder = workdir.join(path);
         let holds_something = match std::fs::symlink_metadata(&folder) {
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-                false
-            }
+            Err(error) if crate::not_there::is_absent(&error) => false,
             Ok(meta) if meta.is_dir() && !worktree_writer::is_link(&meta, &folder) => {
                 std::fs::read_dir(&folder).map_or(true, |mut entries| entries.next().is_some())
             }

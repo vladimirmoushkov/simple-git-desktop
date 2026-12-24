@@ -76,7 +76,7 @@ impl Git {
                         std::fs::remove_file(parent.join(name))?;
                     }
                     Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) if crate::not_there::is_missing(&error) => {}
                     Err(error) => return Err(error.into()),
                 }
             }

@@ -23,20 +23,25 @@ struct Case {
     seed: PathBuf,
 }
 
+/// The settings of git-lfs for this repository, without its hooks. git-lfs writes them as soon as its filter runs, they start
+/// `git`, and the engine runs a person's hooks: `core.hooksPath` names a file, so there is no folder to write them into.
+fn uses_git_lfs(folder: &Path) {
+    for (key, value) in
+        [("clean", "git-lfs clean -- %f"), ("smudge", "git-lfs smudge -- %f"), ("process", "git-lfs filter-process")]
+    {
+        run(folder, &["config", &format!("filter.lfs.{key}"), value]);
+    }
+    run(folder, &["config", "core.hooksPath", &text(&git_folder(folder).join("HEAD"))]);
+}
+
 /// `main` has `a.bin` (5000 bytes), `gone.bin`, `small.bin` and texts; `side` changes, removes and adds LFS files.
 fn case(name: &str) -> Case {
     let version = common::command().args(["lfs", "version"]).output();
     assert!(version.is_ok_and(|out| out.status.success()), "git-lfs is needed on the PATH for these tests");
     let sandbox = Sandbox::new(name);
     let seed = sandbox.init("seed");
-    for (key, value) in [
-        ("filter.lfs.clean", "git-lfs clean -- %f"),
-        ("filter.lfs.smudge", "git-lfs smudge -- %f"),
-        ("filter.lfs.process", "git-lfs filter-process"),
-        ("filter.lfs.required", "true"),
-    ] {
-        run(&seed, &["config", key, value]);
-    }
+    uses_git_lfs(&seed);
+    run(&seed, &["config", "filter.lfs.required", "true"]);
     sandbox.write(&seed, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
     sandbox.write(&seed, "0.txt", "main\n");
     sandbox.write_bytes(&seed, "a.bin", &big(1, 5_000));
@@ -302,8 +307,8 @@ fn the_only_copy_is_stored_also_when_the_attribute_has_gone() {
     assert!(stored.iter().all(|object| all.contains(object)));
 }
 
-/// What the engine asks before it reads files for a content that only they have: git-lfs leaves its folder and its setting
-/// wherever it handles a file, and one of the two is enough.
+/// git-lfs leaves its folder and its setting wherever it handles a file. A content that only the working file has is kept with
+/// one of the two gone.
 #[test]
 fn git_lfs_leaves_a_folder_and_a_setting_and_each_of_them_counts() {
     let has = |folder: &Path| {
@@ -340,8 +345,50 @@ fn git_lfs_leaves_a_folder_and_a_setting_and_each_of_them_counts() {
     }
 }
 
+/// The same without the folder and without the setting, which a person can delete: the file that goes is still the only copy.
+#[test]
+fn the_only_copy_is_stored_also_when_nothing_else_tells_of_git_lfs() {
+    let mut lost = Vec::new();
+    for (rule, attributes) in
+        [("there", None), ("gone", Some("# nothing\n")), ("another filter", Some("*.bin filter=large -text\n"))]
+    {
+        for way in ["removed", "replaced by a text", "replaced by a text, and the rule goes too"] {
+            let case = case("lfs_no_trace");
+            run(&case.seed, &["branch", "gone", "main"]);
+            let text = format!("100644,{},gone.bin", run(&case.seed, &["rev-parse", "main:0.txt"]).trim());
+            let target = match way {
+                "removed" => without(&case, "gone.bin"),
+                "replaced by a text" => changed(&case, &["--cacheinfo", &text]),
+                _ => changed(&case, &["--cacheinfo", &text, "--force-remove", ".gitattributes"]),
+            };
+            run(&case.seed, &["update-ref", "refs/heads/gone", &target]);
+            std::thread::sleep(Duration::from_millis(1100));
+            run(&case.seed, &["update-index", "--refresh"]);
+            if let Some(attributes) = attributes {
+                case.sandbox.write(&case.seed, ".git/info/attributes", attributes);
+                case.sandbox.write(&case.seed, ".gitattributes", attributes);
+            }
+            std::fs::remove_dir_all(case.seed.join(".git/lfs")).unwrap();
+            run(&case.seed, &["config", "--remove-section", "lfs"]);
+            let done = case.switch(&engine(&[]), "gone");
+            let on_disk = std::fs::read(case.seed.join("gone.bin")).is_ok_and(|bytes| bytes == big(2, 300_000));
+            let stored = case.stored().into_iter().any(|(_, bytes)| bytes == big(2, 300_000));
+            println!("rule {rule}, {way}: done {}, on disk {on_disk}, stored {stored}", done.is_ok());
+            if !on_disk && !stored {
+                lost.push(format!("rule {rule}, {way}"));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "the only copy is lost: {lost:?}");
+}
+
 /// A commit on `main` without the file `name`, made beside the working folder.
 fn without(case: &Case, name: &str) -> String {
+    changed(case, &["--force-remove", name])
+}
+
+/// A commit on `main` with what `git update-index` makes of it, beside the working folder.
+fn changed(case: &Case, change: &[&str]) -> String {
     let index = case.sandbox.path(&["index"]);
     let git = |arguments: &[&str]| {
         let out =
@@ -350,9 +397,128 @@ fn without(case: &Case, name: &str) -> String {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     git(&["read-tree", "main"]);
-    git(&["update-index", "--force-remove", name]);
+    git(&[&["update-index"], change].concat());
     let tree = git(&["write-tree"]);
-    git(&["commit-tree", &tree, "-p", "main", "-m", "gone"])
+    git(&["commit-tree", &tree, "-p", "main", "-m", "changed"])
+}
+
+/// Deletes what tells of Git LFS besides the rules and the pointers. The working files are then the only copies.
+fn without_traces(folder: &Path) {
+    std::thread::sleep(Duration::from_millis(1100));
+    run(folder, &["update-index", "--refresh"]);
+    std::fs::remove_dir_all(git_folder(folder).join("lfs")).unwrap();
+    run(folder, &["config", "--remove-section", "lfs"]);
+}
+
+fn git_folder(folder: &Path) -> PathBuf {
+    PathBuf::from(run(folder, &["rev-parse", "--absolute-git-dir"]).trim())
+}
+
+/// `name` is gone from `folder`, and its content `bytes` is in the store.
+fn assert_kept(folder: &Path, name: &str, bytes: &[u8]) {
+    assert!(!folder.join(name).exists(), "{name} is still there");
+    let store = git_folder(folder).join("lfs").join("objects");
+    let stored = store.exists() && files(&store).into_iter().any(|(_, stored)| stored == bytes);
+    assert!(stored, "the only copy of {name} is lost");
+}
+
+/// A commit `gone` that takes `gone.bin` away, and `main` with a commit of its own.
+fn case_where_it_goes(name: &str) -> Case {
+    let case = case(name);
+    let gone = without(&case, "gone.bin");
+    run(&case.seed, &["branch", "gone", &gone]);
+    case.sandbox.write(&case.seed, "own.txt", "own\n");
+    case.sandbox.commit(&case.seed, "own");
+    case
+}
+
+#[test]
+fn a_merge_keeps_the_only_copy_without_a_trace_of_git_lfs() {
+    let case = case_where_it_goes("lfs_no_trace_merge");
+    without_traces(&case.seed);
+    let git = engine(&[]);
+    let head = run(&case.seed, &["rev-parse", "HEAD"]).trim().to_string();
+    let location = git.open(&case.seed).unwrap();
+    git.merge_branch(&location, "main", &head, "gone", None, &Cancel::default()).unwrap();
+    assert_kept(&case.seed, "gone.bin", &big(2, 300_000));
+}
+
+#[test]
+fn a_pick_keeps_the_only_copy_without_a_trace_of_git_lfs() {
+    let case = case_where_it_goes("lfs_no_trace_pick");
+    without_traces(&case.seed);
+    let git = engine(&[]);
+    let gone = run(&case.seed, &["rev-parse", "gone"]).trim().to_string();
+    let location = git.open(&case.seed).unwrap();
+    git.cherry_pick(&location, &[gone], &CherryPickOptions::default(), None, &Cancel::default()).unwrap();
+    assert_kept(&case.seed, "gone.bin", &big(2, 300_000));
+}
+
+#[test]
+fn a_pull_keeps_the_only_copy_without_a_trace_of_git_lfs() {
+    let case = case("lfs_no_trace_pull");
+    let ours = cloned(&case, "ours");
+    run(&case.seed, &["reset", "--quiet", "--hard", &without(&case, "gone.bin")]);
+    without_traces(&ours);
+    let git = engine(&[]);
+    git.pull(&git.open(&ours).unwrap(), None).unwrap();
+    assert_kept(&ours, "gone.bin", &big(2, 300_000));
+}
+
+/// A new file that is staged goes with the stash.
+#[test]
+fn a_stash_keeps_the_only_copy_without_a_trace_of_git_lfs() {
+    let case = case("lfs_no_trace_stash");
+    case.sandbox.write_bytes(&case.seed, "staged.bin", &big(7, 70_000));
+    run(&case.seed, &["add", "staged.bin"]);
+    without_traces(&case.seed);
+    let git = engine(&[]);
+    git.stash(&git.open(&case.seed).unwrap(), None, false, &Cancel::new()).unwrap();
+    assert_kept(&case.seed, "staged.bin", &big(7, 70_000));
+}
+
+/// What the merge brought goes when it is aborted.
+#[test]
+fn an_abort_keeps_the_only_copy_without_a_trace_of_git_lfs() {
+    let case = case("lfs_no_trace_abort");
+    run(&case.seed, &["switch", "--quiet", "-c", "brings"]);
+    case.sandbox.write(&case.seed, "0.txt", "theirs\n");
+    case.sandbox.write_bytes(&case.seed, "brought.bin", &big(7, 70_000));
+    case.sandbox.commit(&case.seed, "brings");
+    run(&case.seed, &["switch", "--quiet", "main"]);
+    case.sandbox.write(&case.seed, "0.txt", "mine\n");
+    case.sandbox.commit(&case.seed, "own");
+    let merged = common::command().current_dir(&case.seed).args(["merge", "brings"]).output().unwrap();
+    assert!(!merged.status.success(), "0.txt is in conflict");
+    std::thread::sleep(Duration::from_millis(1100));
+    let _ = common::command().current_dir(&case.seed).args(["update-index", "--refresh"]).output().unwrap();
+    std::fs::remove_dir_all(case.seed.join(".git/lfs")).unwrap();
+    run(&case.seed, &["config", "--remove-section", "lfs"]);
+    let git = engine(&[]);
+    let location = git.open(&case.seed).unwrap();
+    let lost = git.count_lost_with_merge(&location).unwrap();
+    git.abort_merge(&location, &lost, None, &Cancel::new()).unwrap();
+    assert_kept(&case.seed, "brought.bin", &big(7, 70_000));
+}
+
+#[test]
+fn a_submodule_update_keeps_the_only_copy_without_a_trace_of_git_lfs() {
+    let case = case("lfs_no_trace_submodule");
+    run(&case.seed, &["branch", "gone", &without(&case, "gone.bin")]);
+    let outer = case.sandbox.init("outer");
+    run(&outer, &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", &text(&case.seed), "part"]);
+    let part = outer.join("part");
+    copy_objects(&case.objects(), &git_folder(&part).join("lfs").join("objects"));
+    uses_git_lfs(&part);
+    run(&part, &["checkout", "--quiet", "--detach", "origin/gone"]);
+    case.sandbox.commit(&outer, "gone");
+    run(&part, &["checkout", "--quiet", "--detach", "origin/main"]);
+    assert_eq!(std::fs::read(part.join("gone.bin")).unwrap(), big(2, 300_000));
+    without_traces(&part);
+    let git = engine(&[]);
+    let location = git.open(&outer).unwrap();
+    git.check_out_recorded_submodules(&location, &["part".to_string()], None, &Cancel::new()).unwrap();
+    assert_kept(&part, "gone.bin", &big(2, 300_000));
 }
 
 /// Size and times are the index's, the content is not: the file is read again, always.
@@ -637,11 +803,7 @@ fn text(path: &Path) -> String {
 fn cloned(case: &Case, name: &str) -> PathBuf {
     let clone = case.sandbox.path(&[name]);
     run(&case.sandbox.root, &["clone", "--quiet", "--no-checkout", "--no-hardlinks", &text(&case.seed), &text(&clone)]);
-    for (key, value) in
-        [("clean", "git-lfs clean -- %f"), ("smudge", "git-lfs smudge -- %f"), ("process", "git-lfs filter-process")]
-    {
-        run(&clone, &["config", &format!("filter.lfs.{key}"), value]);
-    }
+    uses_git_lfs(&clone);
     copy_objects(&case.objects(), &clone.join(".git").join("lfs").join("objects"));
     run(&clone, &["reset", "--quiet", "--hard"]);
     clone
@@ -743,11 +905,7 @@ fn a_submodule_is_checked_out_with_its_content() {
     let part = outer.join("part");
     let store = PathBuf::from(run(&part, &["rev-parse", "--absolute-git-dir"]).trim()).join("lfs").join("objects");
     copy_objects(&case.objects(), &store);
-    for (key, value) in
-        [("clean", "git-lfs clean -- %f"), ("smudge", "git-lfs smudge -- %f"), ("process", "git-lfs filter-process")]
-    {
-        run(&part, &["config", &format!("filter.lfs.{key}"), value]);
-    }
+    uses_git_lfs(&part);
     run(&part, &["checkout", "--quiet", "--detach", "origin/side"]);
     case.sandbox.commit(&outer, "side");
     run(&part, &["checkout", "--quiet", "--detach", "origin/main"]);
@@ -891,8 +1049,10 @@ fn a_second_proof_does_not_read_the_objects_again() {
         ": > .git/once",
         "unset GIT_DIR GIT_INDEX_FILE",
         "echo new > staged.txt",
-        "git add staged.txt",
+        // (without a folder for hooks: git-lfs would write its own ones here)
+        &format!("{} -c core.hooksPath=.git/HEAD add staged.txt", common::git_in_sh()),
     ];
+    run(&case.seed, &["config", "--unset", "core.hooksPath"]);
     common::write_hook(case.seed.join(".git").join("hooks").join("reference-transaction"), script.join("\n") + "\n")
         .unwrap();
     let reads = std::rc::Rc::new(std::cell::Cell::new(0));

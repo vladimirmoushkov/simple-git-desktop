@@ -243,7 +243,7 @@ impl Git {
     fn lost_in(&self, folder: &Path, goes: &Path) -> Result<LostWithSubmodule> {
         let changed = |changed| LostWithSubmodule { changed, large: Vec::new() };
         match folder.symlink_metadata() {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(changed(0)),
+            Err(error) if crate::not_there::is_missing(&error) => return Ok(changed(0)),
             Err(error) => return Err(cannot_look(folder, &error)),
             Ok(meta) if !meta.is_dir() || is_link(folder, &meta) => return Ok(changed(1)),
             Ok(_) => {}
@@ -435,7 +435,7 @@ fn is_there(worktree: &Path, path: &str) -> Result<bool> {
                 let text = format!("error: a file is in the place of the submodule '{path}'");
                 return Err(git_error(format!("{text}; nothing was changed"), 1));
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) if crate::not_there::is_missing(&error) => return Ok(false),
             Err(error) => return Err(cannot_look(&at, &error)),
         }
     }

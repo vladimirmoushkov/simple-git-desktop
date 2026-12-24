@@ -14,5 +14,6 @@
 extern void git_indexer__set_fsync(git_indexer *idx, int do_fsync);
 extern void git_indexer__set_promisor(git_indexer *idx, int promisor);
 extern void git_indexer__set_outside(git_indexer *idx, git_pack_outside *outside);
+extern void git_indexer__set_threads(git_indexer *idx, unsigned int threads, size_t keep_most);
 
 #endif

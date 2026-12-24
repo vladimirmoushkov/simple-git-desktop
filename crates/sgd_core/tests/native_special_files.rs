@@ -30,7 +30,22 @@ fn does_one_task() {
         Ok(()) => vec!["ok".to_string()],
         Err(error) => format!("refused: {error:#}").lines().map(String::from).collect(),
     };
+    // "<task>, swapped": the first path is a file until the engine opens it, and a pipe from then on
+    let (what, swapped) = what.strip_suffix(", swapped").map_or((what, false), |what| (what, true));
+    let swaps = std::rc::Rc::new(std::cell::Cell::new(0));
+    if swapped {
+        let (file, swaps) = (checkout.join(paths[0]), swaps.clone());
+        let step = format!("open:{}", file.file_name().unwrap().to_str().unwrap());
+        sgd_core::native_write::set_failpoint(Some(Box::new(move |name| {
+            if name == step && swaps.get() == 0 {
+                swaps.set(1);
+                pipe(&file);
+            }
+            None
+        })));
+    }
     let answer = match what {
+        "status, whatever it says" => done(git.status(&location).map(|_| ())),
         "status" => rows(&git.status(&location).unwrap()),
         "stage" => {
             // (rows as a list from before the pipes came would have them)
@@ -44,7 +59,7 @@ fn does_one_task() {
             done(git.stage(&location, &paths.iter().map(row).collect::<Vec<_>>()))
         }
         "stage all" => done(git.stage(&location, &git.status(&location).unwrap().changes)),
-        "switch" => done(git.switch(&location, paths[0], None, &Cancel::new())),
+        "switch" => done(git.switch(&location, paths.last().unwrap(), None, &Cancel::new())),
         "merge" => {
             let head = run(&checkout, &["rev-parse", "HEAD"]);
             done(git.merge_branch(&location, "main", head.trim(), paths[0], None, &Cancel::new()))
@@ -85,6 +100,7 @@ fn does_one_task() {
         }
         other => panic!("{other}"),
     };
+    assert_eq!(swaps.get() == 1, swapped, "the file is opened where a pipe can come in between");
     answer.iter().for_each(|line| println!("\nANSWER|{line}"));
 }
 
@@ -345,6 +361,37 @@ fn no_write_waits_for_a_pipe() {
                 assert!(answer.starts_with("refused: "), "{what}: {answer}");
                 assert!(is_pipe(&repo.join(at)), "{what}: {at}");
             }
+        }
+    }
+}
+
+/// A look at the name is not enough: the pipe can come between the look and the opening.
+#[test]
+fn a_pipe_that_comes_just_before_the_file_is_opened_is_not_waited_for() {
+    let sandbox = Sandbox::new("special_swapped");
+    let same_size = |repo: &Path| sandbox.write(repo, "a.txt", "A.TXT");
+    for (what, path, more) in [
+        ("stage", "a.txt", &[][..]),
+        ("status, whatever it says", "a.txt", &[]),
+        ("status, whatever it says", ".gitattributes", &[]),
+        ("status, whatever it says", ".gitignore", &[]),
+        ("diff", "a.txt", &[]),
+        ("switch", "a.txt", &["side"]),
+    ] {
+        let repo = checkout(&sandbox, &format!("{} {path}", what.replace(',', "")));
+        sandbox.write(&repo, ".gitattributes", "*.none text\n");
+        sandbox.write(&repo, ".gitignore", "*.none\n");
+        sandbox.commit(&repo, "rules");
+        if what != "switch" {
+            same_size(&repo);
+        }
+        let before = run(&repo, &["ls-files", "--stage"]);
+        let paths: Vec<&str> = [path].into_iter().chain(more.iter().copied()).collect();
+        let answer = in_time(&repo, &format!("{what}, swapped"), &paths);
+        println!("EVIDENCE|{what} {path}: {answer:?}");
+        if what == "stage" {
+            assert!(answer[0].starts_with("refused: "), "{answer:?}");
+            assert_eq!(run(&repo, &["ls-files", "--stage"]), before);
         }
     }
 }

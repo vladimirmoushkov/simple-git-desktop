@@ -668,6 +668,10 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                     wanted.push("refs/tags/*:refs/tags/*".to_string());
                     option = AutotagOption::All;
                 }
+                // (a clone is detached at the commit of a HEAD that no branch or tag may lead to)
+                if self.all_tags.get() {
+                    wanted.push("HEAD".to_string());
+                }
                 // (only negative rules that leave out nothing)
                 if !wanted.is_empty() {
                     self.download(&mut anonymous, &link, &wanted, option)?;
@@ -742,6 +746,12 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 plan.fetched.push(network_refs::Fetched { source: head.name.clone(), oid: head.oid, local: None });
             }
         }
+        if self.all_tags.get()
+            && let Some(head) = heads.iter().find(|head| head.name == "HEAD")
+            && !plan.fetched.iter().any(|fetched| fetched.source == "HEAD")
+        {
+            plan.fetched.push(network_refs::Fetched { source: "HEAD".to_string(), oid: head.oid, local: None });
+        }
         let (own_fetched, own_updates) = (plan.fetched.len(), plan.updates.len());
         let mut again = false;
         let lost = loop {
@@ -755,8 +765,11 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
                 // (a negative rule does not count here: it left the tag out of what was asked for, and its target is there
                 // now)
                 let mut followed = followed_tags(&heads, &plan, &exists, &has_ref);
-                let first = network_refs::first_tags(&specs, &heads, &extra_merges, &is_here);
-                followed.sort_by_key(|update| !first.contains(update.source.as_str()));
+                // (only for new tags: it looks at every tag of the server)
+                if followed.len() > 1 {
+                    let first = network_refs::first_tags(&specs, &heads, &extra_merges, &is_here);
+                    followed.sort_by_key(|update| !first.contains(update.source.as_str()));
+                }
                 let missing: Vec<String> = followed
                     .iter()
                     .filter(|update| !odb.exists(update.oid))
@@ -1299,6 +1312,11 @@ forward, so it cannot join them: merge or rebase in a terminal, then push.\n"
             let target = check_local_push_target(self.git, &absolute, &shown, Format::of(&self.repo)?)?;
             if let Some(instead) = &target.instead {
                 link.connect_url = instead.clone();
+            }
+            let connected = link.connect_url.clone();
+            let folder = if target.instead.is_some() { Path::new(&connected) } else { &absolute };
+            if let Some(address) = crate::network_policy::address_of_folder(&connected, folder) {
+                link.connect_url = address;
             }
             local_target = Some(target);
         }

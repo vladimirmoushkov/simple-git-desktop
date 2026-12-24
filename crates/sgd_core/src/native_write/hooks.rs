@@ -36,6 +36,8 @@ use crate::config_value::shown;
 use crate::object_id::Format;
 use crate::paths::from_bytes;
 use crate::process::{git_error, unsupported_error};
+use crate::program_arguments;
+use crate::ref_store::{Pseudo, pseudo_is_set, remove_pseudo};
 use anyhow::Result;
 use git2::Repository;
 use std::ffi::OsString;
@@ -79,6 +81,12 @@ pub struct HookFailed {
 impl From<HookRun> for HookFailed {
     fn from(run: HookRun) -> HookFailed {
         HookFailed { hook: run.hook, failed: run.failed, code: run.code, output: run.output }
+    }
+}
+
+impl From<HookFailed> for HookRun {
+    fn from(failed: HookFailed) -> HookRun {
+        HookRun { hook: failed.hook, failed: failed.failed, code: failed.code, output: failed.output }
     }
 }
 
@@ -326,6 +334,8 @@ pub struct HookSet {
     path: Option<OsString>,
     /// See [`HookSet::pass_over_files_of_the_checkout`].
     only_from_outside: bool,
+    /// Cancel has ended a hook: none is started after it, also not to say how it went on. One that hangs would do so again.
+    stopped: bool,
 }
 
 /// `core.hooksPath` as Git reads it (`git_config_pathname`): `None` when it is not set. The error says why its folder
@@ -409,6 +419,7 @@ impl HookSet {
             names_git_dir: false,
             path: git.variable_os("PATH"),
             only_from_outside: false,
+            stopped: false,
         })
     }
 
@@ -440,6 +451,7 @@ impl HookSet {
             names_git_dir: false,
             path: None,
             only_from_outside: false,
+            stopped: false,
         }
     }
 
@@ -655,6 +667,9 @@ impl HookSet {
         strength: Strength,
         cancel: &Cancel,
     ) -> Result<Option<HookRun>> {
+        if self.stopped && strength == Strength::Reports {
+            return Ok(None);
+        }
         // (None: the file)
         let mut steps: Vec<Option<(String, Vec<u8>)>> = Vec::new();
         for named in self.configured.steps(name) {
@@ -682,7 +697,9 @@ impl HookSet {
             let run = match started {
                 Ok(mut command) => {
                     self.surround(&mut command, extra_environment);
-                    spawn_and_wait(command, stdin, cancel, name)?
+                    let run = spawn_and_wait(command, stdin, cancel, name);
+                    self.stopped |= run.as_ref().is_err_and(crate::cancel::is_cancelled);
+                    run?
                 }
                 Err(why) => Err(why),
             };
@@ -718,8 +735,9 @@ impl HookSet {
 
     fn file_command(&mut self, name: &str, file: &Path, arguments: &[String]) -> Result<Command> {
         let mut command = Command::new(self.shell_for(name)?);
-        command.arg("-c").arg("exec \"$0\" \"$@\"").arg(with_slashes(file));
-        command.args(arguments.iter().map(OsString::from));
+        let words = ["-c".into(), "exec \"$0\" \"$@\"".into(), with_slashes(file)];
+        program_arguments::add(&mut command, words.into_iter().chain(arguments.iter().map(OsString::from)))
+            .map_err(|why| git_error(format!("fatal: cannot run the {name} hook: {why}"), 128))?;
         Ok(command)
     }
 
@@ -739,8 +757,10 @@ impl HookSet {
             let mut line = word.into_os_string();
             line.push(" \"$@\"");
             let mut command = Command::new(self.shell_for(label)?);
-            command.arg("-c").arg(line).arg(label).args(arguments.iter().map(OsString::from));
-            return Ok(Ok(command));
+            let words = ["-c".into(), line, label.into()];
+            let added =
+                program_arguments::add(&mut command, words.into_iter().chain(arguments.iter().map(OsString::from)));
+            return Ok(added.map(|()| command));
         }
         if cfg!(windows) {
             let Some(found) = program_on_windows(&word, &self.working, self.path.as_deref()) else {
@@ -750,12 +770,10 @@ impl HookSet {
                 return self.file_command(label, &found, arguments).map(Ok);
             }
             let mut command = Command::new(found);
-            command.args(arguments.iter().map(OsString::from));
-            return Ok(Ok(command));
+            return Ok(program_arguments::add(&mut command, arguments).map(|()| command));
         }
         let mut command = Command::new(word);
-        command.args(arguments.iter().map(OsString::from));
-        Ok(Ok(command))
+        Ok(program_arguments::add(&mut command, arguments).map(|()| command))
     }
 
     /// The folder and the environment of a hook.
@@ -1192,6 +1210,16 @@ impl RefTransaction {
         RefTransaction { preparing: line("HEAD"), first_pass: lines.clone(), lines }
     }
 
+    /// `name` set to `new`, whatever it was: how Git announces `refs/stash`, a new branch and the like of `ORIG_HEAD`.
+    pub(crate) fn creation(new: git2::Oid, name: &str) -> Self {
+        RefTransaction::new(super::commit::transaction_line(Format::of_id(new), None, Some(new), name))
+    }
+
+    /// HEAD (or another symbolic reference) made to point at `target`.
+    pub(crate) fn symbolic(ids: Format, target: &[u8], name: &str) -> Self {
+        RefTransaction::new([ids.zero_hex().as_bytes(), b" ref:", target, b" ", name.as_bytes(), b"\n"].concat())
+    }
+
     fn run(
         &self,
         hooks: &mut HookSet,
@@ -1234,6 +1262,19 @@ impl RefTransaction {
     pub(crate) fn announce<'a>(self, hooks: &'a mut HookSet, cancel: &Cancel) -> Result<Announced<'a>> {
         self.prepare(hooks, cancel)?;
         Ok(Announced { transaction: self, hooks, over: false })
+    }
+
+    /// `change` between `prepared` and `committed`; not made when the hook refuses, and `aborted` when it fails.
+    pub(crate) fn around<T>(
+        self,
+        hooks: &mut HookSet,
+        cancel: &Cancel,
+        change: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let told = self.announce(hooks, cancel)?;
+        let made = change()?;
+        told.committed();
+        Ok(made)
     }
 
     /// [`announce`](Self::announce) for the deletion of a ref.
@@ -1281,20 +1322,51 @@ impl Drop for Announced<'_> {
 }
 
 /// `AUTO_MERGE` in the Git folder of the checkout taken away, as Git's merge and reset do: announced also when there is
-/// none, with zeros for both values.
+/// none.
 pub(crate) fn forget_auto_merge(git_dir: &Path, ids: Format, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
-    let transaction = RefTransaction::new(super::commit::transaction_line(ids, None, None, "AUTO_MERGE"));
+    remove_announced(git_dir, Pseudo::AutoMerge, ids, hooks, cancel)
+}
+
+fn remove_announced(git_dir: &Path, which: Pseudo, ids: Format, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
+    let name = which.name();
+    let transaction = RefTransaction::new(super::commit::transaction_line(ids, None, None, name));
     transaction.prepare_deletion(hooks, cancel)?;
-    match std::fs::remove_file(git_dir.join("AUTO_MERGE")) {
+    match std::fs::remove_file(git_dir.join(name)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             transaction.aborted(hooks);
-            Err(git_error(format!("fatal: cannot delete AUTO_MERGE: {error}"), 128))
+            Err(git_error(format!("fatal: cannot delete {name}: {error}"), 128))
         }
         _ => {
             transaction.committed(hooks);
             Ok(())
         }
     }
+}
+
+/// `CHERRY_PICK_HEAD` or `AUTO_MERGE` taken away at the end of an operation, if it is there. The hook can say no, and it
+/// stays. A Cancel is no such no: it ends a hook that hangs, and what is done does not go on showing as in progress.
+pub(crate) fn end_pseudo(
+    git_dir: &Path,
+    which: Pseudo,
+    ids: Format,
+    hooks: &mut HookSet,
+    cancel: &Cancel,
+) -> Result<()> {
+    if matches!(pseudo_is_set(git_dir, which), Ok(true)) {
+        match remove_announced(git_dir, which, ids, hooks, cancel) {
+            Err(error) if crate::cancel::is_cancelled(&error) => {}
+            ended => return ended,
+        }
+    }
+    remove_pseudo(git_dir, which);
+    Ok(())
+}
+
+/// [`end_pseudo`] for `AUTO_MERGE`. What the operation was for is done, and Git itself leaves the file after a cherry-pick:
+/// that it stays is said and stops nothing.
+pub(crate) fn end_auto_merge(git_dir: &Path, ids: Format, hooks: &mut HookSet, cancel: &Cancel) -> Option<String> {
+    let error = end_pseudo(git_dir, Pseudo::AutoMerge, ids, hooks, cancel).err()?;
+    Some(format!("It is done, but AUTO_MERGE stays in the Git folder, where it does no harm. {}.", super::why(&error)))
 }
 
 /// `post-index-change` after an index that is written: Cancel no longer applies, and what the hook answers changes nothing.

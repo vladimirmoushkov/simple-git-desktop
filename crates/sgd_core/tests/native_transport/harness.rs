@@ -1009,9 +1009,27 @@ pub fn commit_bulk(dir: &Path, prefix: &str, files: usize, bytes: usize, message
 #[cfg(windows)]
 pub fn count_launches<T>(body: impl FnOnce() -> T) -> (T, u32) {
     let job = init().job;
-    let before = job::total_processes(job);
+    let (before, named) = (job::total_processes(job), job::names().len());
     let value = body();
-    (value, job::total_processes(job) - before)
+    let started = job::total_processes(job) - before;
+    if started > 0 {
+        // (shown when the test fails)
+        println!("started meanwhile: {}", job::names_after(named, started as usize).join(", "));
+    }
+    (value, started)
+}
+
+/// Runs `body` and writes the programs that were started meanwhile to the error stream, also when the test passes.
+#[cfg(windows)]
+pub fn name_launches<T>(what: &str, body: impl FnOnce() -> T) -> T {
+    use std::io::Write;
+    let job = init().job;
+    let (before, named) = (job::total_processes(job), job::names().len());
+    let value = body();
+    let started = job::total_processes(job) - before;
+    let names = job::names_after(named, started as usize).join(", ");
+    let _ = std::io::stderr().write_all(format!("{what} started {started}: {names}\n").as_bytes());
+    value
 }
 
 /// Runs `body` and returns how many children this process got meanwhile: the ones that are there now and were not before,
@@ -1135,9 +1153,33 @@ mod forks {
 #[cfg(windows)]
 mod job {
     use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// The programs that were started in the job, in order.
+    static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// JOBOBJECT_ASSOCIATE_COMPLETION_PORT.
+    #[repr(C)]
+    struct Port {
+        key: *mut c_void,
+        port: isize,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn CreateIoCompletionPort(file: isize, port: isize, key: usize, threads: u32) -> isize;
+        fn SetInformationJobObject(job: isize, class: i32, info: *const c_void, length: u32) -> i32;
+        fn GetQueuedCompletionStatus(
+            port: isize,
+            message: *mut u32,
+            key: *mut usize,
+            process: *mut usize,
+            wait: u32,
+        ) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, process: u32) -> isize;
+        fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, length: *mut u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> isize;
         fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
         fn GetCurrentProcess() -> isize;
@@ -1168,8 +1210,62 @@ mod job {
                 AssignProcessToJobObject(job, GetCurrentProcess()) != 0,
                 "AssignProcessToJobObject failed (a parent job without nesting support?)"
             );
+            let port = CreateIoCompletionPort(-1, 0, 0, 1);
+            assert!(port != 0, "CreateIoCompletionPort failed");
+            let told = Port { key: std::ptr::null_mut(), port };
+            let size = std::mem::size_of::<Port>() as u32;
+            // (class 7: the job tells the port of every process that starts in it)
+            assert!(
+                SetInformationJobObject(job, 7, (&raw const told).cast(), size) != 0,
+                "SetInformationJobObject failed"
+            );
+            std::thread::spawn(move || listen(port));
             job
         }
+    }
+
+    /// Takes down the name of every program the job tells of.
+    fn listen(port: isize) {
+        const NEW_PROCESS: u32 = 6;
+        loop {
+            let (mut message, mut key, mut process) = (0u32, 0usize, 0usize);
+            // SAFETY: the port stays open, and the three places are valid. (The last one holds a process id, no address.)
+            if unsafe { GetQueuedCompletionStatus(port, &mut message, &mut key, &mut process, u32::MAX) } == 0 {
+                return;
+            }
+            if message == NEW_PROCESS {
+                NAMES.lock().unwrap().push(name_of(process as u32));
+            }
+        }
+    }
+
+    fn name_of(process: u32) -> String {
+        const QUERY_LIMITED: u32 = 0x1000;
+        let mut name = [0u16; 1024];
+        let mut length = name.len() as u32;
+        // SAFETY: `name` has the length that is passed, and the handle is closed here.
+        let found = unsafe {
+            let handle = OpenProcess(QUERY_LIMITED, 0, process);
+            let found = handle != 0 && QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut length) != 0;
+            if handle != 0 {
+                CloseHandle(handle);
+            }
+            found
+        };
+        if found { String::from_utf16_lossy(&name[..length as usize]) } else { "one that ended too soon".to_string() }
+    }
+
+    pub fn names() -> Vec<String> {
+        NAMES.lock().unwrap().clone()
+    }
+
+    /// The names after the first `known`, once there are `expected` of them (they come a moment later than the count).
+    pub fn names_after(known: usize, expected: usize) -> Vec<String> {
+        let until = Instant::now() + Duration::from_secs(2);
+        while names().len() < known + expected && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        names().split_off(known)
     }
 
     pub fn total_processes(job: isize) -> u32 {

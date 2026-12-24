@@ -4,10 +4,12 @@
 
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
-use git2::{Delta, Index, Oid, Repository, Tree};
+use git2::{Index, Oid, Repository, Tree};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const GITLINK: u32 = 0o160000;
+const FOLDER: u32 = 0o040000;
 
 /// One path the move from one tree to another changes, with what each side has (id and mode; `None` when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,47 +26,77 @@ pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Res
 
 /// [`changes`] for another operation: `operation` names it in the refusal for a path that is not text ("pull").
 pub fn changes_for(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>, operation: &str) -> Result<Vec<Change>> {
-    let diff = repo.diff_tree_to_tree(from, Some(to), None).map_err(|e| super::fatal(&e))?;
-    let side = |file: git2::DiffFile<'_>| -> Option<(Oid, u32)> {
-        // (an early Git wrote the mode 100664 into trees; it is an ordinary file, in the index too)
-        let mode = match file.mode() {
-            git2::FileMode::BlobGroupWritable => git2::FileMode::Blob,
-            mode => mode,
-        };
-        (!file.id().is_zero()).then(|| (file.id(), i32::from(mode) as u32))
-    };
     let mut out = Vec::new();
-    for delta in diff.deltas() {
+    for (path, old, new) in differences(repo, from, to).map_err(|e| super::fatal(&e))? {
         // a path that is not text is refused, never skipped: its working file and index entry would not be looked at
-        let raw = delta.new_file().path_bytes().or_else(|| delta.old_file().path_bytes());
-        let Some(path) = raw.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+        let Ok(path) = String::from_utf8(path) else {
             return Err(unsupported_error(
                 operation,
                 "a path that is not valid UTF-8 text is in the way; this engine cannot look after such files; nothing was changed"
                     .to_string(),
             ));
         };
-        let (old, new) = match delta.status() {
-            Delta::Added => (None, side(delta.new_file())),
-            Delta::Deleted => (side(delta.old_file()), None),
-            _ => (side(delta.old_file()), side(delta.new_file())),
-        };
-        out.push(Change { path: path.to_string(), old, new });
+        out.push(Change { path, old, new });
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    // a change of kind (a file that becomes a link, or the reverse) comes as a deletion and an addition of one path:
-    // it is one change, with both sides, or a staged deletion would pass as "already what the target has"
-    let mut merged: Vec<Change> = Vec::with_capacity(out.len());
-    for change in out {
-        match merged.last_mut() {
-            Some(last) if last.path == change.path => {
-                last.old = last.old.or(change.old);
-                last.new = last.new.or(change.new);
+    Ok(out)
+}
+
+/// What a tree has at a name: the id and the mode, as the index writes it.
+type Leaf = Option<(Oid, u32)>;
+
+/// The files, links and submodules that differ between two trees, by their paths, which are sorted. A folder that has
+/// the same id on both sides is not opened, so the time follows what differs and not how large the repository is
+/// (libgit2's comparison opens every folder: 85 ms for one changed file among 100,000).
+fn differences(
+    repo: &Repository,
+    from: Option<&Tree<'_>>,
+    to: &Tree<'_>,
+) -> std::result::Result<Vec<(Vec<u8>, Leaf, Leaf)>, git2::Error> {
+    if from.is_some_and(|from| from.id() == to.id()) {
+        return Ok(Vec::new());
+    }
+    // by path, so that a file on one side and a link on the other are one change with both sides
+    let mut files: BTreeMap<Vec<u8>, (Leaf, Leaf)> = BTreeMap::new();
+    // the folders that differ, with what each side has there; a list, so that no depth of folders is too much
+    // (only their ids wait there: of a whole repository a level can have very many folders)
+    let mut open: Vec<(Vec<u8>, Option<Oid>, Option<Oid>)> = vec![(Vec::new(), from.map(Tree::id), Some(to.id()))];
+    while let Some((folder, old, new)) = open.pop() {
+        let tree = |id: Option<Oid>| id.map(|id| repo.find_tree(id)).transpose();
+        let (old, new) = (tree(old)?, tree(new)?);
+        let mut folders: BTreeMap<Vec<u8>, (Option<Oid>, Option<Oid>)> = BTreeMap::new();
+        let mut leaves: BTreeMap<Vec<u8>, (Leaf, Leaf)> = BTreeMap::new();
+        for (tree, is_new) in [(&old, false), (&new, true)] {
+            for entry in tree.iter().flat_map(|tree| tree.iter()) {
+                let name = entry.name_bytes().to_vec();
+                // (an early Git wrote the mode 100664 into trees; it is an ordinary file, in the index too)
+                let mode = match entry.filemode() as u32 {
+                    0o100664 => 0o100644,
+                    mode => mode,
+                };
+                if mode == FOLDER {
+                    let sides = folders.entry(name).or_default();
+                    *if is_new { &mut sides.1 } else { &mut sides.0 } = Some(entry.id());
+                } else {
+                    let sides = leaves.entry(name).or_default();
+                    *if is_new { &mut sides.1 } else { &mut sides.0 } = Some((entry.id(), mode));
+                }
             }
-            _ => merged.push(change),
+        }
+        let path_of = |name: &[u8]| [folder.as_slice(), name].concat();
+        for (name, sides) in leaves {
+            if sides.0 != sides.1 {
+                files.insert(path_of(&name), sides);
+            }
+        }
+        for (name, (old, new)) in folders {
+            if old != new {
+                let mut path = path_of(&name);
+                path.push(b'/');
+                open.push((path, old, new));
+            }
         }
     }
-    Ok(merged)
+    Ok(files.into_iter().map(|(path, (old, new))| (path, old, new)).collect())
 }
 
 /// Git's wording for a move that would lose local changes: `verb` is "checkout" for a switch, `advice` the last line.
@@ -175,4 +207,143 @@ pub fn refuse_submodule_removal(workdir: &Path, operation: &str, gone: &str, cha
             held.join(", ")
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object_id::Format;
+    use git2::{Delta, RepositoryInitOptions};
+
+    /// The same question put to libgit2: its deltas, with the two of a change of kind as one change.
+    fn by_libgit2(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Vec<Change> {
+        let diff = repo.diff_tree_to_tree(from, Some(to), None).unwrap();
+        let side = |file: git2::DiffFile<'_>| Some((file.id(), i32::from(file.mode()) as u32));
+        let mut found: BTreeMap<String, (Leaf, Leaf)> = BTreeMap::new();
+        for delta in diff.deltas() {
+            let path = delta.new_file().path().or(delta.old_file().path()).unwrap().to_str().unwrap().to_string();
+            let sides = found.entry(path).or_default();
+            if delta.status() != Delta::Added {
+                sides.0 = side(delta.old_file());
+            }
+            if delta.status() != Delta::Deleted {
+                sides.1 = side(delta.new_file());
+            }
+        }
+        found.into_iter().map(|(path, (old, new))| Change { path, old, new }).collect()
+    }
+
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % end
+        }
+    }
+
+    /// A tree of names that sort differently as a file and as a folder, each a file, a program, a link, a submodule, a
+    /// folder or absent.
+    fn generated(repo: &Repository, numbers: &mut Numbers, blobs: &[Oid], depth: usize) -> Oid {
+        let mut builder = repo.treebuilder(None).unwrap();
+        for name in ["a", "a-b", "a.b", "a0", "b"] {
+            let blob = blobs[numbers.below(blobs.len())];
+            let (id, mode) = match numbers.below(9) {
+                0 | 1 => (blob, 0o100644),
+                2 => (blob, 0o100755),
+                3 => (blob, 0o120000),
+                4 => (blob, GITLINK),
+                5..=7 if depth > 0 => (generated(repo, numbers, blobs, depth - 1), FOLDER),
+                _ => continue,
+            };
+            builder.insert(name, id, mode as i32).unwrap();
+        }
+        builder.write().unwrap()
+    }
+
+    fn repository(name: &str, format: Format) -> (std::path::PathBuf, Repository) {
+        let folder = std::env::temp_dir().join(format!("sgd-tree-changes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut options = RepositoryInitOptions::new();
+        options.object_format(format.to_git2());
+        let repo = Repository::init_opts(&folder, &options).unwrap();
+        (folder, repo)
+    }
+
+    #[test]
+    fn two_generated_trees_differ_in_what_libgit2_finds() {
+        for (format, rounds) in [(Format::Sha1, 1500), (Format::Sha256, 150)] {
+            let (folder, repo) = repository(&format!("{rounds}"), format);
+            let blobs = [repo.blob(b"one").unwrap(), repo.blob(b"two").unwrap()];
+            let mut numbers = Numbers(rounds);
+            let (mut changed, mut kinds) = (0, 0);
+            let mut before = repo.find_tree(generated(&repo, &mut numbers, &blobs, 2)).unwrap();
+            for round in 0..rounds {
+                let after = repo.find_tree(generated(&repo, &mut numbers, &blobs, 2)).unwrap();
+                let from = (round % 10 != 0).then_some(&before);
+                let ours = changes(&repo, from, &after).unwrap();
+                assert_eq!(ours, by_libgit2(&repo, from, &after), "round {round}");
+                changed += ours.len();
+                kinds += ours.iter().filter(|c| matches!((c.old, c.new), (Some(a), Some(b)) if a.1 != b.1)).count();
+                before = after;
+            }
+            assert!(changed > 1000 && kinds > 50, "{changed} changes, {kinds} of kind");
+            drop(before);
+            drop(repo);
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    /// The object of a folder that differs is missing, on either side and further down: the refusal names it.
+    #[test]
+    fn a_missing_folder_is_named() {
+        let (folder, repo) = repository("missing", Format::Sha1);
+        let blobs = [repo.blob(b"one").unwrap(), repo.blob(b"two").unwrap()];
+        let tree = |name: &str, id: Oid, mode: u32| {
+            let mut builder = repo.treebuilder(None).unwrap();
+            builder.insert(name, id, mode as i32).unwrap();
+            builder.write().unwrap()
+        };
+        let inner = blobs.map(|blob| tree("f", blob, 0o100644));
+        let tops = inner.map(|inner| tree("a", tree("b", inner, FOLDER), FOLDER));
+        for missing in inner {
+            let name = missing.to_string();
+            let object = folder.join(".git/objects").join(&name[..2]).join(&name[2..]);
+            let bytes = std::fs::read(&object).unwrap();
+            std::fs::remove_file(&object).unwrap();
+            // (a new handle: the first one may still hold the folder in memory)
+            let repo = Repository::open(&folder).unwrap();
+            let [from, to] = tops.map(|top| repo.find_tree(top).unwrap());
+            let error = changes(&repo, Some(&from), &to).expect_err("a missing folder").to_string();
+            assert!(error.contains(&name), "{error}");
+            std::fs::write(&object, bytes).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The folder's own object is not there: opening it would fail.
+    #[test]
+    fn a_folder_that_is_the_same_on_both_sides_is_not_opened() {
+        let (folder, repo) = repository("same", Format::Sha1);
+        let (one, two) = (repo.blob(b"one").unwrap(), repo.blob(b"two").unwrap());
+        let mut inside = repo.treebuilder(None).unwrap();
+        inside.insert("f", one, 0o100644).unwrap();
+        let same = inside.write().unwrap();
+        let tree = |blob: Oid| {
+            let mut top = repo.treebuilder(None).unwrap();
+            top.insert("changed", blob, 0o100644).unwrap();
+            top.insert("same", same, FOLDER as i32).unwrap();
+            top.write().unwrap()
+        };
+        let (old, new) = (tree(one), tree(two));
+        let name = same.to_string();
+        std::fs::remove_file(folder.join(".git/objects").join(&name[..2]).join(&name[2..])).unwrap();
+        // (a new handle: the first one may still hold the folder in memory)
+        let repo = Repository::open(&folder).unwrap();
+        assert!(repo.odb().unwrap().read(same).is_err());
+        let found = changes(&repo, Some(&repo.find_tree(old).unwrap()), &repo.find_tree(new).unwrap()).unwrap();
+        let expected = Change { path: "changed".to_string(), old: Some((one, 0o100644)), new: Some((two, 0o100644)) };
+        assert_eq!(found, [expected]);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

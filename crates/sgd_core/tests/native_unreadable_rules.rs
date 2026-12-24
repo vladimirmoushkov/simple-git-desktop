@@ -110,3 +110,47 @@ fn a_tracked_attributes_file_that_cannot_be_read_counts_as_the_index_has_it() {
         assert!(git.cli_attempts().is_empty());
     }
 }
+
+/// `git add <folder>` goes on past a folder that may not be opened, staged files in it stay as they are, and it only warns.
+/// Here the rest is staged too, and the person is told what is not.
+#[test]
+fn a_folder_that_may_not_be_opened_is_named_and_the_rest_of_the_folder_is_staged() {
+    let sandbox = Sandbox::new("closed_folder");
+    let make = |name: &str| {
+        let path = sandbox.init(name);
+        sandbox.write(&path, "f/old/tracked.txt", "one\n");
+        sandbox.write(&path, "f/a.txt", "one\n");
+        sandbox.commit(&path, "first");
+        path
+    };
+    let close = |path: &std::path::Path, mode: u32| {
+        for folder in ["f/old", "f/shut"] {
+            std::fs::set_permissions(path.join(folder), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    let (theirs, ours) = (make("git"), make("native"));
+    let git = common::native(Vec::new());
+    let location = git.open(&ours).expect("open");
+    let change = |path: &std::path::Path| {
+        sandbox.write(path, "f/a.txt", "two\n");
+        sandbox.write(path, "f/new.txt", "new\n");
+        sandbox.write(path, "f/shut/new.txt", "new\n");
+    };
+    change(&theirs);
+    change(&ours);
+    let mut row = vec![git.status(&location).expect("status").changes.remove(0)];
+    row[0].path = "f".into();
+    close(&theirs, 0o000);
+    close(&ours, 0o000);
+    assert!(std::fs::read_dir(ours.join("f/shut")).is_err(), "not run: this account opens it");
+    let added = common::command().current_dir(&theirs).args(["add", "--", "f"]).output().unwrap();
+    let result = git.stage(&location, &row);
+    close(&theirs, 0o755);
+    close(&ours, 0o755);
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let index = |path: &std::path::Path| run(path, &["ls-files", "-s"]);
+    assert_eq!(index(&ours), index(&theirs));
+    assert!(index(&ours).contains("f/new.txt") && !index(&ours).contains("f/shut"), "{}", index(&ours));
+    let said = result.unwrap_err().to_string();
+    assert!(said.contains("f/shut/") && said.contains("f/old/") && said.contains("not staged"), "{said}");
+}

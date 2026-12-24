@@ -153,6 +153,44 @@ fn install(path: &Path, text: &str) {
     common::write_hook(path, text).unwrap();
 }
 
+/// A `pre-push` hook that finds the stand-ins first. On Windows the sh of Git for Windows puts its own folders, with a real
+/// git-lfs in them, before those of PATH (`a_hook_finds_the_git_lfs_that_it_finds_under_git`): the hook names the folder.
+fn install_hook(case: &Case, path: &Path, text: &str) {
+    let programs = case.sandbox.path(&["programs"]).to_string_lossy().replace('\\', "/");
+    let first = format!("#!/bin/sh\nPATH=\"$(cygpath -u '{programs}'):$PATH\"\nexport PATH\n");
+    let text = if cfg!(windows) { text.replacen("#!/bin/sh\n", &first, 1) } else { text.to_string() };
+    install(path, &text);
+}
+
+/// The same hook under Git and here, with the same PATH: which `git-lfs` it finds is the same one.
+#[test]
+fn a_hook_finds_the_git_lfs_that_it_finds_under_git() {
+    let case = case("lfs_push_which");
+    let (git, _) = with_stand_ins_before(&case, &["git-lfs"], std::env::var_os("PATH"));
+    if !sgd_core::native_write::hooks::shell_available(&git) {
+        println!("SKIPPED: no sh");
+        return;
+    }
+    let found = case.sandbox.path(&["found.txt"]);
+    let shown = found.to_string_lossy().replace('\\', "/");
+    let hook = case.seed.join(".git").join("hooks").join("pre-push");
+    install(&hook, &format!("#!/bin/sh\ncommand -v git-lfs > '{shown}'\n"));
+    let folders = std::iter::once(case.sandbox.path(&["programs"]));
+    let path = std::env::join_paths(folders.chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    case.commit("b.txt", "b\n");
+    let pushed =
+        common::command().current_dir(&case.seed).env("PATH", path).args(["push", "-q", "origin", "main"]).status();
+    assert!(pushed.unwrap().success());
+    let under_git = std::fs::read_to_string(&found).unwrap();
+    std::fs::remove_file(&found).unwrap();
+    case.commit("c.txt", "c\n");
+    case.assert_pushed(&git);
+    let here = std::fs::read_to_string(&found).unwrap();
+    println!("the hook finds {here}");
+    assert!(!here.trim().is_empty());
+    assert_eq!(here, under_git);
+}
+
 #[test]
 fn git_lfs_own_hook_does_its_work_as_before() {
     let case = case("lfs_push_hook");
@@ -161,14 +199,14 @@ fn git_lfs_own_hook_does_its_work_as_before() {
         println!("SKIPPED: no sh");
         return;
     }
-    install(&case.seed.join(".git").join("hooks").join("pre-push"), HOOK);
+    install_hook(&case, &case.seed.join(".git").join("hooks").join("pre-push"), HOOK);
     case.commit("big.bin", &pointer("a"));
     case.assert_pushed(&git);
     let seen = std::fs::read_to_string(&record).unwrap();
     assert!(seen.starts_with("lfs pre-push origin "), "{seen}");
     // through core.hooksPath
     std::fs::remove_file(case.seed.join(".git").join("hooks").join("pre-push")).unwrap();
-    install(&case.seed.join(".husky").join("pre-push"), HOOK);
+    install_hook(&case, &case.seed.join(".husky").join("pre-push"), HOOK);
     case.commit("second.bin", &pointer("b"));
     case.assert_refused(&git, "second.bin");
     run(&case.seed, &["config", "core.hooksPath", ".husky"]);
@@ -186,7 +224,9 @@ fn the_hook_that_git_lfs_writes_is_run() {
     }
     run(&case.seed, &["lfs", "install", "--local"]);
     let hook = case.seed.join(".git").join("hooks").join("pre-push");
-    assert!(std::fs::read_to_string(&hook).unwrap().contains("git lfs pre-push"));
+    let text = std::fs::read_to_string(&hook).unwrap();
+    assert!(text.contains("git lfs pre-push"));
+    install_hook(&case, &hook, &text);
     case.commit("big.bin", &pointer("a"));
     case.assert_pushed(&git);
     assert!(std::fs::read_to_string(&record).unwrap().contains("lfs pre-push origin "));
@@ -213,7 +253,7 @@ fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
     .enumerate()
     {
         let _ = std::fs::remove_file(&record);
-        install(&hook, text);
+        install_hook(&case, &hook, text);
         case.commit(&format!("own{at}.bin"), &pointer(&at.to_string()));
         case.assert_pushed(&git);
         assert!(std::fs::read_to_string(&record).unwrap().contains("pre-push origin "), "{text}");
@@ -233,7 +273,7 @@ fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
             "repos:\n- hooks:\n  - entry: git lfs pre-push\n",
         ),
     ] {
-        install(&hook, text);
+        install_hook(&case, &hook, text);
         case.commit(&format!("below{at}.bin"), &pointer(at));
         case.assert_refused(&git, &format!("below{at}.bin"));
         install(&below, content);
@@ -241,7 +281,7 @@ fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
         std::fs::remove_file(&below).unwrap();
     }
     // lefthook runs git-lfs by itself, but may keep its errors to itself: only a command in its file counts
-    install(&hook, "#!/bin/sh\nlefthook run pre-push \"$@\"\n");
+    install_hook(&case, &hook, "#!/bin/sh\nlefthook run pre-push \"$@\"\n");
     case.commit("lefthook.bin", &pointer("6"));
     case.assert_refused(&git, "lefthook.bin");
     install(&checkout("lefthook.yml"), "skip_lfs: false\n");
@@ -266,7 +306,7 @@ fn a_hook_of_ones_own_that_calls_git_lfs_is_run_and_its_exit_code_decides() {
     case.assert_pushed(&git);
     run(&case.seed, &["config", "--unset", "core.hooksPath"]);
     // the upload fails: so does the push
-    install(&hook, "#!/bin/sh\ngit lfs pre-push \"$@\"\nexit 3\n");
+    install_hook(&case, &hook, "#!/bin/sh\ngit lfs pre-push \"$@\"\nexit 3\n");
     case.commit("last.bin", &pointer("9"));
     let before = case.there();
     assert!(case.push(&git).is_err());
@@ -291,15 +331,15 @@ fn a_hook_that_uploads_nothing_does_not_count() {
     case.commit("big.bin", &pointer("a"));
     refused("has no pre-push hook");
     for other in ["#!/bin/sh\nexit 0\n", "#!/bin/sh\n# git lfs pre-push \"$@\"\necho no git lfs here\n"] {
-        install(&hook, other);
+        install_hook(&case, &hook, other);
         refused("doesn't seem to upload LFS files");
     }
-    install(&hook, LENIENT_HOOK);
+    install_hook(&case, &hook, LENIENT_HOOK);
     refused("git-lfs was not found");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        install(&hook, HOOK);
+        install_hook(&case, &hook, HOOK);
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
         refused("is not executable");
     }
@@ -308,7 +348,7 @@ fn a_hook_that_uploads_nothing_does_not_count() {
     #[cfg(unix)]
     {
         let (git, record) = with_stand_ins(&case, &["git", "git-lfs"]);
-        install(&hook, LENIENT_HOOK);
+        install_hook(&case, &hook, LENIENT_HOOK);
         case.assert_pushed(&git);
         assert!(std::fs::read_to_string(&record).unwrap().starts_with("lfs pre-push origin "));
     }

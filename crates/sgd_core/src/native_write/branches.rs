@@ -116,7 +116,7 @@ You can run \"git stash pop\" or \"git stash drop\" at any time.";
 /// `clear_branch_state`, and what else Git's `remove_branch_state` does: a `MERGE_AUTOSTASH` (the stash a merge with
 /// `--autostash` made and could not apply again) goes into the stash list as `autostash`, as `git stash store` does,
 /// instead of staying for the next commit to apply to the wrong branch. The sentences Git prints are returned.
-pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
+pub(super) fn leave_branch_state(git: &Git, repo: &Repository, hooks: &mut HookSet, cancel: &Cancel) -> Vec<String> {
     clear_branch_state(repo.path());
     let file = repo.path().join("MERGE_AUTOSTASH");
     let Some(id) = std::fs::read_to_string(&file).ok().and_then(|text| Format::of(repo).ok()?.parse(text.trim()).ok())
@@ -132,7 +132,9 @@ pub(super) fn leave_branch_state(git: &Git, repo: &Repository) -> Vec<String> {
     let Ok(current) = crate::network_current::id_of(repo, "refs/stash") else { return Vec::new() };
     // as `git stash store`: with a log line whatever `core.logAllRefUpdates` says, and shared by all worktrees
     let Ok(who) = git2::Signature::now(&who.name, &who.email) else { return Vec::new() };
-    if stash_log::store_entry(repo.commondir(), current, id, &log_identity(&who), "autostash").is_err() {
+    // (a hook that says no keeps it where it is)
+    let asked = (hooks, cancel);
+    if stash_log::store_entry(repo.commondir(), current, id, &log_identity(&who), "autostash", asked).is_err() {
         return Vec::new();
     }
     let _ = std::fs::remove_file(&file);
@@ -337,7 +339,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
         return Err(undo(&written, error));
     }
     ended(&mut hooks, "committed", &line);
-    leave_branch_state(git, &repo);
+    leave_branch_state(git, &repo, &mut hooks, cancel);
     let hook = hooks.run(
         "post-checkout",
         &[tip.to_string(), tip.to_string(), "1".into()],
@@ -930,12 +932,12 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
 /// reflog of HEAD, announces the update, runs `post-checkout` and clears the merge state.
 fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, cancel: &Cancel) -> Result<()> {
     const OP: &str = "switch branches";
+    let mut hooks = HookSet::locate(git, repo, OP)?;
     let Some(tip) = head.commit() else {
-        leave_branch_state(git, repo);
+        leave_branch_state(git, repo, &mut hooks, cancel);
         return Ok(());
     };
     let who = committer(git, repo)?;
-    let mut hooks = HookSet::locate(git, repo, OP)?;
     hooks.ensure_runnable(OP, &BRANCH_HOOKS)?;
     let lock = HeadLock::take(repo, OP)?;
     lock.verify(head)?;
@@ -947,7 +949,7 @@ fn stay_on_branch(git: &Git, repo: &Repository, head: &HeadState, name: &str, ca
         return Err(error);
     }
     ended(&mut hooks, "committed", &line);
-    leave_branch_state(git, repo);
+    leave_branch_state(git, repo, &mut hooks, cancel);
     let _ = hooks.run(
         "post-checkout",
         &[tip.to_string(), tip.to_string(), "1".into()],
@@ -1188,7 +1190,7 @@ pub fn switch_branch_with_progress(
     }
     ended(&mut hooks, "committed", lines.last().expect("the HEAD line"));
     let mut kept_notices = applied.notices;
-    kept_notices.extend(leave_branch_state(git, &repo));
+    kept_notices.extend(leave_branch_state(git, &repo, &mut hooks, cancel));
     let _ = hooks.run(
         "post-checkout",
         &[head.commit().unwrap_or(zero_beside(target_id)).to_string(), target_id.to_string(), "1".into()],

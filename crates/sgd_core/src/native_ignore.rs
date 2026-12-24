@@ -296,9 +296,7 @@ impl Ignore {
             let full = self.worktree.join(path);
             let metadata = match std::fs::symlink_metadata(&full) {
                 Ok(metadata) => metadata,
-                Err(error)
-                    if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
-                {
+                Err(error) if crate::not_there::is_absent(&error) => {
                     return Ok(Reach::Not);
                 }
                 Err(error) => {
@@ -376,6 +374,7 @@ impl Ignore {
                         state.found.files.extend(local.files);
                         state.found.nested.extend(local.nested);
                         state.found.unread.extend(local.unread);
+                        state.found.closed.extend(local.closed);
                         state.found.stale.extend(local.stale);
                         state.found.ask.extend(local.ask);
                         state.found.known.changed.extend(local.known.changed);
@@ -430,8 +429,19 @@ impl Ignore {
             panic!("a test makes the listing of {directory} fail");
         }
         let folder = if directory.is_empty() { self.worktree.clone() } else { self.worktree.join(directory) };
-        let entries = std::fs::read_dir(&folder)
-            .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            // (on Windows the same answer can be another program holding it)
+            Err(error)
+                if cfg!(unix) && tracked.names_closed && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                found.closed.push((directory.to_string(), error.to_string()));
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(Decline::transient(format!("{} could not be read ({error})", folder.display())));
+            }
+        };
         for entry in entries {
             let entry = entry
                 .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
@@ -529,9 +539,7 @@ enum Spelled {
 
 fn spelled_as(tracked: &Path, file: &std::fs::DirEntry) -> Spelled {
     match std::fs::symlink_metadata(tracked) {
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-            Spelled::Gone
-        }
+        Err(error) if crate::not_there::is_absent(&error) => Spelled::Gone,
         #[cfg(unix)]
         Ok(tracked) => {
             use std::os::unix::fs::MetadataExt;
@@ -582,6 +590,8 @@ pub(crate) struct Tracked<'a> {
     modes: bool,
     /// A link is a link (`core.symlinks`), not a plain file with its target; only asked with `met`.
     links: bool,
+    /// A folder that may not be opened is named (`Walked::closed`) and the walk goes on; else it ends the walk.
+    names_closed: bool,
 }
 
 impl<'a> Tracked<'a> {
@@ -608,7 +618,14 @@ impl<'a> Tracked<'a> {
             met: Vec::new(),
             modes: true,
             links: true,
+            names_closed: false,
         }
+    }
+
+    /// The walk goes on past a folder that may not be opened, as Git's does, and names it.
+    pub(crate) fn naming_closed_folders(mut self) -> Tracked<'a> {
+        self.names_closed = true;
+        self
     }
 
     /// The walk also names the tracked files that look other than their entry says.
@@ -823,6 +840,8 @@ pub(crate) struct Walked {
     pub files: Vec<String>,
     pub nested: Vec<String>,
     pub unread: Vec<(String, String)>,
+    /// Folders that may not be opened, with the reason (only with `Tracked::naming_closed_folders`).
+    pub closed: Vec<(String, String)>,
     /// Tracked files that look other than their index entry says (only when the walk was asked for them).
     pub stale: Vec<Stale>,
     /// Tracked files that libgit2 is to be asked about (only with `Tracked::with_every_file`).
@@ -845,9 +864,7 @@ fn read_file(file: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, Decline> {
         |error: std::io::Error| Decline::transient(format!("{} could not be read ({error})", file.display()));
     let metadata = match std::fs::symlink_metadata(file) {
         Ok(metadata) => metadata,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-            return Ok(None);
-        }
+        Err(error) if crate::not_there::is_absent(&error) => return Ok(None),
         Err(error) => return Err(transient(error)),
     };
     let metadata = if metadata.file_type().is_symlink() || crate::native::is_reparse_point(file) {
@@ -856,7 +873,7 @@ fn read_file(file: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, Decline> {
         }
         match std::fs::metadata(file) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if crate::not_there::is_missing(&error) => return Ok(None),
             Err(error) => return Err(transient(error)),
         }
     } else {
@@ -871,7 +888,7 @@ fn read_file(file: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, Decline> {
     if metadata.len() > FILE_LIMIT {
         return Err(Decline::new(format!("{} is larger than {} MiB", file.display(), FILE_LIMIT / 1024 / 1024)));
     }
-    let bytes = match std::fs::read(file) {
+    let bytes = match crate::plain_file::read(file) {
         Ok(bytes) => bytes,
         // Git warns and goes on without the file (`native_unreadable_rules.rs`). On Windows the same answer can be
         // another program holding it, so it stays a read to be tried again.
@@ -989,8 +1006,13 @@ impl IgnoreSetup {
     }
 
     /// The untracked files at and below the folder `path`, as the status lists them. None below a link.
-    pub(crate) fn untracked_below(&self, path: &str) -> Result<Option<Walked>, Decline> {
-        self.ignore.walk_scoped(&Tracked::new(self.index.as_deref(), self.fold), 1, &[path.to_string()])
+    pub(crate) fn untracked_below(&self, tracked: &Tracked<'_>, path: &str) -> Result<Option<Walked>, Decline> {
+        self.ignore.walk_scoped(tracked, 1, &[path.to_string()])
+    }
+
+    /// The index as a walk asks about it: made once for all walks of an action, it goes through every entry.
+    pub(crate) fn tracked(&self) -> Tracked<'_> {
+        Tracked::new(self.index.as_deref(), self.fold)
     }
 
     /// What the rules say of `path`, whether it is tracked or not. The `.gitignore` files are read when a path below

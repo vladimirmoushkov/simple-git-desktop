@@ -258,6 +258,14 @@ fn an_authorization_header_of_the_settings_is_sent_alone() {
                 // (`println!` is kept for failed tests only; see `harness::enabled`)
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }
+            // (WinHTTP can't send two: they are refused before anything is sent)
+            if cfg!(windows) && side == "ours" && expected.len() > 1 {
+                if !got.is_empty() || !said.contains("http.extraHeader sets more than one Authorization header") {
+                    failures.push(format!("case {index}: not refused before anything was sent: {got:?}"));
+                }
+                assert!(!secret, "case {index}");
+                continue;
+            }
             if got.is_empty() {
                 failures.push(format!("case {index}: nothing reached the server ({side})"));
             }
@@ -299,6 +307,7 @@ fn repository_server(moved: Option<(&'static str, String)>) -> (u16, Asked) {
             let (status, more, body) = match &moved {
                 Some((method, to)) if what.starts_with(method) => {
                     let target = if to == "/" { format!("/moved{place}") } else { format!("{to}{place}") };
+                    let target = target.replace("{port}", &port.to_string());
                     if place.starts_with("/moved") {
                         answer(&what)
                     } else {
@@ -398,6 +407,23 @@ fn an_authorization_header_never_goes_to_another_server() {
                 assert!(moved != "POST" || format!("{error:#}").contains("unexpected redirect"), "{case}");
             }
         }
+    }
+}
+
+/// Another scheme is another server, too: a fetch whose second request is sent on to https of the same host and port ends with
+/// the refusal that names that address.
+#[test]
+fn a_fetch_sent_on_to_another_scheme_of_its_server_is_refused_by_the_address() {
+    gated!();
+    let scratch = Scratch::new("http_scheme_moved");
+    for moved in ["GET", "POST"] {
+        let (port, asked) = repository_server(Some((moved, "https://127.0.0.1:{port}".to_string())));
+        let work = repository(&scratch, moved, &format!("http://127.0.0.1:{port}/a.git"), "");
+        let git = engine(&[]);
+        let error = git.fetch(&git.open(&work).unwrap(), &Cancel::new(), None).unwrap_err();
+        let refused = redirect_refused(&error).unwrap_or_else(|| panic!("{moved}: {error:#}"));
+        assert!(refused.to.starts_with(&format!("https://127.0.0.1:{port}/")), "{moved}: {refused:?}");
+        assert_eq!(asked.lock().unwrap().len(), if moved == "GET" { 1 } else { 2 }, "{moved}");
     }
 }
 

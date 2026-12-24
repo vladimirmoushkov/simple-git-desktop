@@ -196,7 +196,7 @@ impl<'a> Folders<'a> {
             Ok(found) if found.is_file() => Above::File,
             // (a pipe or a device as well: the caller asks for the path itself then)
             Ok(_) => Above::Link,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Above::Missing,
+            Err(error) if crate::not_there::is_missing(&error) => Above::Missing,
             Err(_) => Above::Unknown,
         }
     }

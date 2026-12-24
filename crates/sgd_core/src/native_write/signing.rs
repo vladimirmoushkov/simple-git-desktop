@@ -24,6 +24,7 @@ use super::stand::Digest;
 use crate::config_value::{self, Choose as _};
 use crate::object_id::Format;
 use crate::process::{git_error, unsupported_error};
+use crate::program_arguments;
 use crate::program_lookup::Folders;
 use crate::progress::Progress;
 use crate::ssh_askpass::{self, Questions};
@@ -486,10 +487,11 @@ impl SshKey {
 /// Starts the script `program` through `shell`, which leaves it to the script's first line who runs it: `exec` starts the
 /// interpreter named there, where `sh <script>` would read a script for Python or Perl as its own. With slashes, so that
 /// `dirname "$0"` in the script finds its folder.
-fn by_its_first_line(shell: &Path, program: &Path) -> Command {
+fn by_its_first_line(shell: &Path, program: &Path) -> std::io::Result<Command> {
     let mut command = Command::new(shell);
-    command.args(["-c", r#"exec "$0" "$@""#]).arg(hooks::with_slashes(program));
-    command
+    let words = ["-c".into(), r#"exec "$0" "$@""#.into(), hooks::with_slashes(program)];
+    program_arguments::add(&mut command, words)?;
+    Ok(command)
 }
 
 /// Git's words for a program that did not start.
@@ -751,15 +753,16 @@ impl Place {
             && start == *b"#!"
     }
 
-    fn command(&self, program: &Path, arguments: &[OsString]) -> Command {
+    fn command(&self, program: &Path, arguments: &[OsString]) -> std::io::Result<Command> {
         let mut command = match &self.shell {
-            Some(shell) if self.needs_shell(program) => by_its_first_line(shell, program),
+            Some(shell) if self.needs_shell(program) => by_its_first_line(shell, program)?,
             _ => Command::new(program),
         };
-        command.args(arguments).current_dir(&self.working);
+        program_arguments::add(&mut command, arguments)?;
+        command.current_dir(&self.working);
         hooks::repository_environment(&mut command, &self.instance, &self.working, &self.git_dir, &self.common_dir);
         command.envs(self.added.iter().cloned()).envs(self.author.lock().unwrap().iter().cloned());
-        command
+        Ok(command)
     }
 
     /// Runs one of the programs. The inner error: it did not start. (A script without `#!` is run by `sh`: the system's own
@@ -772,7 +775,10 @@ impl Place {
         cancel: &Cancel,
     ) -> Result<std::io::Result<Ran>> {
         let questions = self.questions.lock().unwrap().clone();
-        let mut command = self.command(program, arguments);
+        let mut command = match self.command(program, arguments) {
+            Ok(command) => command,
+            Err(why) => return Ok(Err(why)),
+        };
         if let Some(questions) = &questions {
             command.envs(questions.variables());
         }
@@ -1101,11 +1107,15 @@ mod tests {
             folder.write("a b/signer", b"#!/usr/bin/env perl\nprint join('|', $0, @ARGV), qq(\\n);\n").unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        let mut command = by_its_first_line(&shell.expect("sh"), &script);
+        let mut command = by_its_first_line(&shell.expect("sh"), &script).unwrap();
+        program_arguments::add(&mut command, ["-Y", "two words", "$HOME;'"]).unwrap();
         let words: Vec<OsString> = command.get_args().map(OsString::from).collect();
-        assert_eq!(words, [OsString::from("-c"), r#"exec "$0" "$@""#.into(), hooks::with_slashes(&script)]);
-        assert!(!cfg!(windows) || !words[2].to_string_lossy().contains('\\'), "{words:?}");
-        let ran = command.args(["-Y", "two words", "$HOME;'"]).output().unwrap();
+        let shown = hooks::with_slashes(&script).into_string().unwrap();
+        // (on Windows as they stand in the line)
+        let last = if cfg!(windows) { format!("\"{shown}\"") } else { shown };
+        assert_eq!(words[2], OsString::from(&last), "{words:?}");
+        assert!(!cfg!(windows) || !last.contains('\\'), "{words:?}");
+        let ran = command.output().unwrap();
         let printed = String::from_utf8_lossy(&ran.stdout).trim_end().to_string();
         assert!(printed.ends_with("/a b/signer|-Y|two words|$HOME;'"), "{printed}, {ran:?}");
     }

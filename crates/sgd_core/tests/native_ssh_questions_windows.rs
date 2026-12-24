@@ -135,7 +135,7 @@ fn a_host_key_and_a_password_are_asked_for_and_only_the_persons_answer_goes_back
         assert!(asked(&fetch().unwrap_err()).rejected, "{name}");
         assert_eq!(count("password git wrong"), wrong + 1, "{name}: a refused password was sent again");
         git.answer_ssh_question_with(&question, "right");
-        fetch().unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        harness::name_launches(name, fetch).unwrap_or_else(|error| panic!("{name}: {error:#}"));
         assert_eq!(count("password git ok"), right + 1, "{name}");
         assert!(!log().contains("empty"), "{name}: {}", log());
         come_to_no_pipe(name);

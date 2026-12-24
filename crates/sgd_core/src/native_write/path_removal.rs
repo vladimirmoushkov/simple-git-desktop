@@ -211,7 +211,7 @@ fn remove_one(
     let gone = delete_entry(root, &parent, name, rel, &mut notes);
     // the last look: gone is what a look finds, not what a delete said
     let missing = matches!(std::fs::symlink_metadata(wide(&parent.path.join(name))),
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory));
+        Err(error) if crate::not_there::is_absent(&error));
     if gone && missing && parent.unchanged() {
         return Ok(());
     }
@@ -253,7 +253,7 @@ fn verified_folder(
                     shown(workdir, &current)
                 )]);
             }
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            Err(error) if crate::not_there::is_absent(&error) => {
                 return Ok(None);
             }
             Err(error) => {
@@ -267,7 +267,7 @@ fn verified_folder(
     }
     let canonical = match std::fs::canonicalize(&current) {
         Ok(canonical) => canonical,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if crate::not_there::is_missing(&error) => return Ok(None),
         Err(error) => return Err(vec![format!("{rel} was left as it is ({})", reason(&error))]),
     };
     if !canonical.starts_with(root) || before.as_deref() != Some(root) {
@@ -290,7 +290,7 @@ fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &m
     }
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+        Err(error) if crate::not_there::is_absent(&error) => {
             return true;
         }
         Err(error) => {
@@ -308,7 +308,7 @@ fn delete_entry(root: &Path, parent: &Folder, name: &OsStr, rel: &str, notes: &m
     };
     match removed {
         Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) if crate::not_there::is_missing(&error) => true,
         Err(error) => {
             notes.add(format!("{rel} could not be removed ({}) and was left as it is", reason(&error)));
             false
@@ -406,7 +406,7 @@ fn file_system_name(folder: &Path) -> Option<String> {
 fn delete_folder_checked(root: &Path, parent: &Folder, path: &Path, rel: &str, notes: &mut Notes) -> bool {
     let canonical = match std::fs::canonicalize(path) {
         Ok(canonical) => canonical,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if crate::not_there::is_missing(&error) => return true,
         Err(error) => {
             notes.add(format!("{rel} was left as it is ({})", reason(&error)));
             return false;
@@ -452,7 +452,7 @@ fn delete_folder_checked(root: &Path, parent: &Folder, path: &Path, rel: &str, n
     }
     match std::fs::remove_dir(&folder.path) {
         Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) if crate::not_there::is_missing(&error) => true,
         Err(error) => {
             notes.add(format!("{rel} could not be removed ({}) and was left as it is", reason(&error)));
             false
@@ -540,7 +540,7 @@ fn pin_folder(path: &Path, rel: &str, notes: &mut Notes) -> Pin {
         .open(wide(path));
     let file = match opened {
         Ok(file) => file,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+        Err(error) if crate::not_there::is_absent(&error) => {
             return Pin::Gone;
         }
         Err(error) => {
@@ -667,7 +667,7 @@ fn empty_pinned(
     drop(pin);
     match std::fs::remove_dir(wide(path)) {
         Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) if crate::not_there::is_missing(&error) => true,
         Err(error) => {
             notes.add(format!("{rel} could not be removed ({}) and was left as it is", reason(&error)));
             false
@@ -785,7 +785,7 @@ fn remove_kind(path: &Path, kind: Kind, rel: &str, notes: &mut Notes) -> bool {
     };
     match removed {
         Ok(()) => true,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => true,
+        Err(error) if crate::not_there::is_absent(&error) => true,
         Err(error) => {
             notes.add(format!("{rel} could not be removed ({}) and was left as it is", reason(&error)));
             false
@@ -858,7 +858,7 @@ fn wide(path: &Path) -> PathBuf {
 fn spelled_exactly(listings: &mut Listings, folder: &Path, part: &OsStr, rel: &str) -> Result<(), String> {
     let found = std::fs::symlink_metadata(wide(&folder.join(part)));
     match found {
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+        Err(error) if crate::not_there::is_absent(&error) => {
             return Ok(());
         }
         // an answer other than "there" or "not there" is for the caller of the look that follows

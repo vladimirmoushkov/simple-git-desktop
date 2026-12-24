@@ -6,7 +6,7 @@
 
 use crate::index_tests::common::{self, Sandbox, run, run_input};
 use crate::native::{FULL_SCAN_ONLY, FULL_SCANS, read_status_stoppable};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -424,6 +424,8 @@ fn rows_beside(
 /// staged in, to the same size and with its old time (Git compares whole seconds and misses it). And a deleted file with the
 /// content that an unmerged one has now, or nearly: Git pairs the two as a rename and then does not say that the file is deleted
 /// (it has no row, or only the staged half of one). To us it is deleted, as it is to `git status --no-renames`.
+/// Of seeds 0 to 1199, 72 are refused by name and so not compared: 60 for a folder without permission, 12 for a `.gitignore`
+/// that is a folder (8) or a link (4).
 #[test]
 fn the_walk_and_git_give_the_same_status() {
     crate::network_stage::in_own_process("native_walk_tests::the_walk_and_git_give_the_same_status", || {
@@ -432,7 +434,8 @@ fn the_walk_and_git_give_the_same_status() {
         let first = number("SGD_FIRST_SEED").unwrap_or(0);
         let seeds = one.map_or_else(|| first..first + number("SGD_SEEDS").unwrap_or(120), |seed| seed..seed + 1);
         let count = seeds.end - seeds.start;
-        let (mut wrong, mut full, mut refused, mut seen, mut left_out) = (Vec::new(), 0, 0, 0, 0);
+        let (mut wrong, mut full, mut seen, mut left_out) = (Vec::new(), 0, 0, 0);
+        let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
         for seed in seeds {
             let sandbox = Sandbox::new("walk_status_git");
             let repo = sandbox.init("repo");
@@ -455,8 +458,9 @@ fn the_walk_and_git_give_the_same_status() {
             }
             let (ours, theirs) = match (ours, theirs) {
                 (Ok(ours), Ok(theirs)) => (ours, theirs),
-                (Err(_), _) => {
-                    refused += 1;
+                (Err(reason), _) => {
+                    let reason = reason.to_string().replace(&repo.display().to_string(), "");
+                    *reasons.entry(reason).or_insert(0) += 1;
                     continue;
                 }
                 (Ok(_), Err(error)) => panic!("seed {seed}: {done:?}: Git has no answer: {error:#}"),
@@ -520,6 +524,10 @@ fn the_walk_and_git_give_the_same_status() {
                     only(&gits, &mine)
                 ));
             }
+        }
+        let refused: usize = reasons.values().sum();
+        for (reason, count) in &reasons {
+            println!("EVIDENCE|not compared, {count} of them: {reason}");
         }
         println!(
             "EVIDENCE|{count} checkouts, {seen} rows of Git, {full} scanned by libgit2 after all, {refused} refused, \

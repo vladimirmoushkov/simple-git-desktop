@@ -756,6 +756,67 @@ fn include_if_short_patterns_include_what_git_includes() {
     assert!(differences.is_empty(), "{differences:#?}");
 }
 
+/// The rule of Windows, asked for on every system: a pattern that begins with a slash gets no `**/` in front and matches no
+/// folder on a drive, as Git for Windows 2.56.1 answers for "gitdir:/". The patterns of the table above that name no folder
+/// by `./` or `~/`, and longer ones.
+#[test]
+fn include_if_a_leading_slash_matches_no_folder_on_a_drive() {
+    unsafe extern "C" {
+        fn git_config__condition_matches(
+            condition: *const std::ffi::c_char,
+            path: *const std::ffi::c_char,
+            case_insensitive: std::ffi::c_int,
+            drives: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    let matches = |condition: &str, path: &str, any_case: bool, drives: bool| {
+        let (condition, path) = (std::ffi::CString::new(condition).unwrap(), std::ffi::CString::new(path).unwrap());
+        // SAFETY: both texts end with a zero byte and live until the call returns
+        let answer =
+            unsafe { git_config__condition_matches(condition.as_ptr(), path.as_ptr(), any_case.into(), drives.into()) };
+        assert!(answer >= 0, "{condition:?} {path:?} is not decided");
+        answer == 1
+    };
+    let (drive, share, unix) = ("C:/Users/x/work/.git", "//server/share/work/.git", "/home/x/work/.git");
+    // (pattern, the folder, with the rule of Windows, matches with "gitdir:", with "gitdir/i:")
+    let table = [
+        ("", drive, true, true, true),
+        ("   ", drive, true, false, false),
+        ("/", drive, true, false, false),
+        (".", drive, true, false, false),
+        ("~", drive, true, false, false),
+        ("**", drive, true, true, true),
+        ("/Users/", drive, true, false, false),
+        ("/Users/x/work/.git", drive, true, false, false),
+        ("/**/work/.git", drive, true, false, false),
+        ("Users/", drive, true, true, true),
+        ("work/.git", drive, true, true, true),
+        ("C:/", drive, true, true, true),
+        ("C:/Users/", drive, true, true, true),
+        ("c:/users/", drive, true, false, true),
+        ("D:/", drive, true, false, false),
+        ("/", share, true, true, true),
+        ("//server/share/", share, true, true, true),
+        ("//other/share/", share, true, false, false),
+        ("", unix, false, true, true),
+        ("   ", unix, false, false, false),
+        ("/", unix, false, true, true),
+        (".", unix, false, false, false),
+        ("~", unix, false, false, false),
+        ("**", unix, false, true, true),
+        ("/home/", unix, false, true, true),
+        ("/HOME/", unix, false, false, true),
+        ("x/", unix, false, true, true),
+    ];
+    let wrong: Vec<_> = table
+        .iter()
+        .filter(|(condition, path, drives, exact, any_case)| {
+            matches(condition, path, false, *drives) != *exact || matches(condition, path, true, *drives) != *any_case
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The limit is one for all conditions of a read: after a pattern that used it up, the others of that file are not decided
 /// either, an easy one too, so a hundred such lines cost what one does.
 #[test]

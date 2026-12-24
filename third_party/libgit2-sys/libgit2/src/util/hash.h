@@ -11,6 +11,7 @@
 #include "git2_util.h"
 
 #include "hash/sha.h"
+#include "hash/checksum.h"
 
 typedef struct {
 	void *data;
@@ -20,7 +21,9 @@ typedef struct {
 typedef enum {
 	GIT_HASH_ALGORITHM_NONE = 0,
 	GIT_HASH_ALGORITHM_SHA1,
-	GIT_HASH_ALGORITHM_SHA256
+	GIT_HASH_ALGORITHM_SHA256,
+	/* Simple Git Desktop: hash/checksum.h; never for an object that is made */
+	GIT_HASH_ALGORITHM_SHA1_CHECKSUM
 } git_hash_algorithm_t;
 
 #define GIT_HASH_MAX_SIZE GIT_HASH_SHA256_SIZE
@@ -29,6 +32,7 @@ typedef struct git_hash_ctx {
 	union {
 		git_hash_sha1_ctx sha1;
 		git_hash_sha256_ctx sha256;
+		git_hash_checksum_ctx checksum;
 	} ctx;
 	git_hash_algorithm_t algorithm;
 } git_hash_ctx;
@@ -50,6 +54,7 @@ int git_hash_fmt(char *out, unsigned char *hash, size_t hash_len);
 GIT_INLINE(size_t) git_hash_size(git_hash_algorithm_t algorithm) {
 	switch (algorithm) {
 		case GIT_HASH_ALGORITHM_SHA1:
+		case GIT_HASH_ALGORITHM_SHA1_CHECKSUM:
 			return GIT_HASH_SHA1_SIZE;
 		case GIT_HASH_ALGORITHM_SHA256:
 			return GIT_HASH_SHA256_SIZE;

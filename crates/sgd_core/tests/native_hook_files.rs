@@ -9,6 +9,9 @@ mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 
+#[path = "native_hook_files/merges.rs"]
+mod merges;
+
 use sgd_core::native_write::set_failpoint;
 use sgd_core::{Cancel, Git, RepositoryLocation};
 use std::path::{Path, PathBuf};
@@ -20,14 +23,16 @@ const EVENTS: [&str; 4] = ["post-index-change", "reference-transaction", "post-c
 /// text of the file `refuse` says no with exit code 3.
 fn write_hooks(folder: &Path, log: &Path, refuse: &Path) {
     std::fs::create_dir_all(folder).unwrap();
+    let hang = refuse.with_file_name("hang");
     for event in EVENTS {
         let input = if event == "reference-transaction" { "$(cat)" } else { "" };
         let text = format!(
             "#!/bin/sh\ninput=\"{input}\"\nsaid=$(echo \"{event} $*\" $input)\necho \"$said\" >> '{}'\n\
-             if [ -f '{}' ]; then\n  word=$(cat '{}')\n  case \"$said\" in *\"$word\"*) echo told-no; exit 3;; esac\nfi\n\
+             if [ -f '{1}' ]; then\n  word=$(cat '{1}')\n  case \"$said\" in *$word*) touch '{1}ing'; exec sleep 60;; esac\nfi\n\
+             if [ -f '{2}' ]; then\n  word=$(cat '{2}')\n  case \"$said\" in *$word*) echo told-no; exit 3;; esac\nfi\n\
              exit 0\n",
             log.display(),
-            refuse.display(),
+            hang.display(),
             refuse.display()
         );
         common::write_hook(folder.join(event), text).unwrap();
@@ -94,33 +99,38 @@ impl Told {
     /// The same operation by Git and by the engine, each in a repository of its own that `prepare` has made ready without
     /// hooks. `refuse`: the words a hook says no to.
     fn both(&self, name: &str, prepare: fn(&Path), command: &[&str], act: Act, refuse: Option<&str>) -> (Side, Side) {
-        let side = |ours: bool| {
-            let work = self.repository(&format!("{name}-{}", if ours { "engine" } else { "git" }));
-            prepare(&work);
-            git_ok(&work, &["config", "core.hooksPath", &self.sandbox.path("hooks").display().to_string()]);
-            let _ = std::fs::remove_file(&self.log);
-            if let Some(words) = refuse {
-                std::fs::write(&self.refuse, words).unwrap();
-            }
-            let (error, code) = if ours {
-                match act(&native(), &location(&work), &work) {
-                    Ok(()) => (None, None),
-                    Err(error) => {
-                        let code = error.downcast_ref::<sgd_core::GitError>().map(|error| error.exit_code);
-                        (Some(format!("{error:#}")), code)
-                    }
-                }
-            } else {
-                let out = git_try(&work, command);
-                (if out.ok() { None } else { Some(out.text()) }, None)
-            };
-            let _ = std::fs::remove_file(&self.refuse);
-            let told = std::fs::read_to_string(&self.log).unwrap_or_default();
-            // (the hooks stay out of what the test asks Git afterwards)
-            git_ok(&work, &["config", "core.hooksPath", "/nowhere"]);
-            Side { work, error, code, told: told.lines().map(String::from).collect() }
-        };
-        (side(false), side(true))
+        let git = self.side(&format!("{name}-git"), prepare, refuse, |work| {
+            let out = git_try(work, command);
+            if out.ok() { Ok(()) } else { Err(anyhow::anyhow!(out.text())) }
+        });
+        let engine =
+            self.side(&format!("{name}-engine"), prepare, refuse, |work| act(&native(), &location(work), work));
+        (git, engine)
+    }
+
+    /// One side of [`both`](Self::both).
+    fn side(
+        &self,
+        name: &str,
+        prepare: fn(&Path),
+        refuse: Option<&str>,
+        run: impl FnOnce(&Path) -> anyhow::Result<()>,
+    ) -> Side {
+        let work = self.repository(name);
+        prepare(&work);
+        git_ok(&work, &["config", "core.hooksPath", &self.sandbox.path("hooks").display().to_string()]);
+        let _ = std::fs::remove_file(&self.log);
+        if let Some(words) = refuse {
+            std::fs::write(&self.refuse, words).unwrap();
+        }
+        let error = run(&work).err();
+        let code = error.as_ref().and_then(|e| e.downcast_ref::<sgd_core::GitError>()).map(|error| error.exit_code);
+        let error = error.map(|error| format!("{error:#}"));
+        let _ = std::fs::remove_file(&self.refuse);
+        let told = std::fs::read_to_string(&self.log).unwrap_or_default();
+        // (the hooks stay out of what the test asks Git afterwards)
+        git_ok(&work, &["config", "core.hooksPath", "/nowhere"]);
+        Side { work, error, code, told: told.lines().map(String::from).collect() }
     }
 
     /// Both sides end well and tell their hooks the same.
@@ -213,6 +223,39 @@ fn a_push_tells_of_the_remote_tracking_branch() {
     let t = Told::new("hookfiles_push");
     t.same("push", nothing, &PUSH, push);
     t.same("push-again", pushed, &["push", "-q", "origin", "main"], push);
+}
+
+/// A hook file and a hook of the configuration in a folder with an apostrophe and with braces, for a remote whose address has
+/// them too: each gets its arguments as Git hands them over. (On Windows `sh` reads quotes and patterns in its own line.)
+#[test]
+fn a_hook_and_an_address_with_an_apostrophe_and_braces_are_taken_as_they_are() {
+    let t = Told::new("hookfiles_apostrophe");
+    let hooks = t.sandbox.path("it's {a,b} ~");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let log = t.sandbox.path("arguments");
+    let text = |who: &str| {
+        format!("#!/bin/sh\nfor each in \"$0\" \"$@\"; do printf '{who}<%s>' \"$each\"; done >> '{}'\n", forward(&log))
+    };
+    common::write_hook(hooks.join("pre-push"), text("file")).unwrap();
+    common::write_hook(hooks.join("named"), text("named")).unwrap();
+    let mut heard = Vec::new();
+    for side in ["git", "engine"] {
+        let work = t.repository(&format!("O'Brien {{a,b}} {side}"));
+        let up = "../up's {a,b}";
+        git_ok(&work, &["clone", "-q", "--bare", "../up", up]);
+        git_ok(&work, &["remote", "set-url", "origin", up]);
+        git_ok(&work, &["config", "core.hooksPath", &forward(&hooks)]);
+        git_ok(&work, &["config", "hook.named.event", "pre-push"]);
+        git_ok(&work, &["config", "hook.named.command", &format!("\"{}\"", forward(&hooks.join("named")))]);
+        match side {
+            "git" => drop(git_ok(&work, &["push", "-q", "origin", "main"])),
+            _ => push(&native(), &location(&work), &work).unwrap(),
+        }
+        heard.push(std::fs::read_to_string(&log).unwrap());
+        std::fs::remove_file(&log).unwrap();
+    }
+    assert!(heard[1].contains("named<../up's {a,b}>") && heard[1].contains("file<../up's {a,b}>"), "{heard:?}");
+    assert_eq!(heard[0], heard[1]);
 }
 
 #[test]
@@ -404,7 +447,7 @@ fn a_hook_that_refuses_a_reference_of_a_stash_keeps_the_files_and_the_entry() {
 #[test]
 fn making_a_stash_and_adding_a_submodule_tell_of_the_index() {
     let t = Told::new("hookfiles_index");
-    // (the engine refuses to make a stash by name when there is a `reference-transaction` hook)
+    // (what it tells of references: `making_a_stash_asks_about_its_reference`)
     std::fs::remove_file(t.sandbox.path("hooks").join("reference-transaction")).unwrap();
     let stash: Act = |git, location, _| git.stash(location, None, true, &Cancel::new()).map(drop);
     t.same_references("stash", edited, &["stash", "push", "-q", "-u"], stash, "1 0");
@@ -470,7 +513,7 @@ fn a_drop_that_fails_tells_the_hook_what_became_of_the_reference() {
 #[test]
 fn an_aborted_merge_with_an_autostash_tells_of_the_index_twice() {
     let t = Told::new("hookfiles_abort");
-    // (the engine refuses to abort by name when there is a `reference-transaction` hook)
+    // (what it tells of references: `merges`)
     std::fs::remove_file(t.sandbox.path("hooks").join("reference-transaction")).unwrap();
     let stopped = |work: &Path| {
         git_ok(work, &["switch", "-q", "-c", "side"]);
@@ -553,14 +596,200 @@ fn a_new_worktree_runs_the_hook_of_the_checkout_it_is_made_from() {
             assert_eq!(ran, *expected, "{what}, {side}");
         }
     }
-    // the two hooks that are refused are asked of the new worktree as well, and it is taken back
-    for event in ["reference-transaction", "post-index-change"] {
-        let work = prepared(event, &when("**/worktrees/linked"), (true, false));
-        std::fs::rename(elsewhere.join("post-checkout"), elsewhere.join(event)).unwrap();
-        let error = add(&work).unwrap_err();
-        std::fs::rename(elsewhere.join(event), elsewhere.join("post-checkout")).unwrap();
-        assert!(sgd_core::unsupported(&error).is_some_and(|_| error.to_string().contains(event)), "{error:#}");
-        assert!(!work.with_file_name("linked").exists() && !work.join(".git/worktrees/linked").exists(), "{event}");
+    // `post-index-change` is the hook of the new worktree, by its own settings
+    let work = prepared("index", &when("**/worktrees/linked"), (true, false));
+    std::fs::rename(elsewhere.join("post-checkout"), elsewhere.join("post-index-change")).unwrap();
+    let _ = std::fs::remove_file(&t.log);
+    add(&work).unwrap();
+    assert_eq!(std::fs::read_to_string(&t.log).unwrap(), "elsewhere in linked\n");
+}
+
+/// Every file and folder below `root` with its bytes, except the objects.
+fn everything(root: &Path) -> String {
+    fn walk(at: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(at).unwrap().flatten() {
+            let path = entry.path();
+            if path.ends_with(".git/objects") {
+                continue;
+            }
+            if path.is_dir() {
+                out.push(format!("{}/", path.display()));
+                walk(&path, out);
+            } else {
+                out.push(format!("{} {:?}", path.display(), String::from_utf8_lossy(&std::fs::read(&path).unwrap())));
+            }
+        }
+    }
+    let mut all = Vec::new();
+    walk(root, &mut all);
+    all.sort();
+    all.join("\n")
+}
+
+/// What was told of references, without the ids, and without what Git's `reset` says after it: `ORIG_HEAD`, the end of an
+/// `AUTO_MERGE` that is not there, and a branch that stays where it is.
+fn told_of_changes(side: &Side) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in side.of("reference-transaction") {
+        let words: Vec<&str> = line.split(' ').collect();
+        let (old, new, name) = (words[2], words[3], words[4]);
+        if matches!(name, "ORIG_HEAD" | "AUTO_MERGE") || old == new {
+            continue;
+        }
+        let shown = |id: &str| match id {
+            id if id.starts_with("ref:") => id.to_string(),
+            id if id.bytes().all(|byte| byte == b'0') => "none".to_string(),
+            _ => "id".to_string(),
+        };
+        found.push(format!("{} {} {} {name}", words[1], shown(old), shown(new)));
+    }
+    found
+}
+
+fn stash_all(git: &Git, location: &RepositoryLocation, _: &Path) -> anyhow::Result<()> {
+    git.stash(location, None, true, &Cancel::new()).map(drop)
+}
+
+fn added_new(git: &Git, location: &RepositoryLocation, work: &Path) -> anyhow::Result<()> {
+    git.add_worktree(location, &work.with_file_name("more").join("linked"), "fresh", Some("old"), None, &Cancel::new())
+}
+
+fn added(git: &Git, location: &RepositoryLocation, work: &Path) -> anyhow::Result<()> {
+    git.add_worktree(location, &work.with_file_name("more").join("linked"), "old", None, None, &Cancel::new())
+}
+
+/// An edited, a staged and an untracked file.
+fn all_kinds(work: &Path) {
+    write(work, "a", "edited\n");
+    write(work, "b", "staged\n");
+    git_ok(work, &["add", "b"]);
+    write(work, "new/file", "untracked\n");
+}
+
+fn all_kinds_and_a_stash(work: &Path) {
+    stashed(work);
+    all_kinds(work);
+}
+
+const STASH: [&str; 4] = ["stash", "push", "-q", "-u"];
+const ADD_NEW: [&str; 7] = ["worktree", "add", "-q", "-b", "fresh", "../more/linked", "old"];
+const ADD: [&str; 5] = ["worktree", "add", "-q", "../more/linked", "old"];
+
+/// The operations that ask before they change a file: how it is prepared, Git's command, ours, and what is asked about.
+type Asked = (&'static str, Prepare, &'static [&'static str], Act, &'static [&'static str]);
+const ASKED: [Asked; 4] = [
+    ("stash", all_kinds, &STASH, stash_all, &["refs/stash"]),
+    ("stash again", all_kinds_and_a_stash, &STASH, stash_all, &["refs/stash"]),
+    ("worktree", nothing, &ADD, added, &["ref:refs/heads/old HEAD"]),
+    ("worktree with a branch", nothing, &ADD_NEW, added_new, &["refs/heads/fresh", "ref:refs/heads/fresh HEAD"]),
+];
+
+#[test]
+fn making_a_stash_and_a_worktree_tell_what_git_tells() {
+    let t = Told::new("hookfiles_asked");
+    for (name, prepare, command, act, asked) in ASKED {
+        let (git, engine) = t.both(name, prepare, command, act, None);
+        assert_eq!((&git.error, &engine.error), (&None, &None), "{name}");
+        let told = told_of_changes(&engine);
+        assert_eq!(told, told_of_changes(&git), "{name}");
+        assert_eq!(told.len(), 3 * asked.len(), "{name}: {told:?}");
+        assert_eq!(engine.of("reference-transaction").len(), told.len(), "{name}: only those");
+        assert_eq!(engine.of("post-index-change"), ["post-index-change 1 0"], "{name}");
+        assert!(git.of("post-index-change").contains(&"post-index-change 1 0"), "{name}");
+        assert_eq!(git.of("post-checkout"), engine.of("post-checkout"), "{name}");
+    }
+}
+
+/// A hook that says no at any question: what was made is taken back, and nothing else has changed.
+#[test]
+fn a_no_to_a_stash_or_a_worktree_leaves_everything_as_it_was() {
+    let t = Told::new("hookfiles_asked_no");
+    for (number, (name, prepare, _, act, asked)) in ASKED.into_iter().enumerate() {
+        for (at, about) in asked.iter().enumerate() {
+            for state in ["preparing", "prepared"] {
+                let what = format!("{name}, {state} {about}");
+                let work = t.repository(&format!("no-{number}-{at}-{state}"));
+                prepare(&work);
+                git_ok(&work, &["config", "core.hooksPath", &t.sandbox.path("hooks").display().to_string()]);
+                let location = location(&work);
+                let root = work.parent().unwrap();
+                let before = everything(root);
+                let _ = std::fs::remove_file(&t.log);
+                std::fs::write(&t.refuse, format!("{state}*{}", about.replace(' ', "*"))).unwrap();
+                let error = act(&native(), &location, &work).unwrap_err();
+                std::fs::remove_file(&t.refuse).unwrap();
+                let failed = sgd_core::native_write::hook_failed(&error).unwrap_or_else(|| panic!("{what}: {error:#}"));
+                assert!(failed.output.contains("told-no"), "{what}: {error:#}");
+                assert_eq!(everything(root), before, "{what}");
+                let told = std::fs::read_to_string(&t.log).unwrap();
+                let last: Vec<&str> = told.lines().filter(|line| line.contains(about)).collect();
+                assert!(last.last().unwrap().contains("aborted"), "{what}: {told}");
+                // the branch was made by then: the hook hears that it is gone
+                if at == 1 {
+                    let end = told.lines().last().unwrap();
+                    assert!(end.contains("committed") && end.ends_with("refs/heads/fresh"), "{what}: {told}");
+                    assert!(end.contains(&format!(" {} ", "0".repeat(40))), "{what}: {told}");
+                }
+                // and it goes when it is asked again
+                act(&native(), &location, &work).unwrap_or_else(|error| panic!("{what}, again: {error:#}"));
+            }
+        }
+    }
+}
+
+/// A hook that hangs at any question: Cancel ends it, it is not started again, and everything is as it was.
+#[test]
+fn cancel_ends_a_hook_that_hangs_at_a_question() {
+    let t = Told::new("hookfiles_asked_cancel");
+    let hang = t.refuse.with_file_name("hang");
+    for (number, (name, prepare, _, _, asked)) in ASKED.into_iter().enumerate() {
+        for (at, about) in asked.iter().enumerate() {
+            for state in ["preparing", "prepared"] {
+                let what = format!("{name}, {state} {about}");
+                let work = t.repository(&format!("cancel-{number}-{at}-{state}"));
+                prepare(&work);
+                git_ok(&work, &["config", "core.hooksPath", &t.sandbox.path("hooks").display().to_string()]);
+                let location = location(&work);
+                let root = work.parent().unwrap();
+                let before = everything(root);
+                let _ = std::fs::remove_file(&t.log);
+                // (from this question on it hangs at every one)
+                std::fs::write(&hang, "reference-transaction").unwrap();
+                if at == 1 || state == "prepared" {
+                    let id = if about.starts_with("ref:") { "0".repeat(40) + " " } else { String::new() };
+                    std::fs::write(&hang, format!("{state} {id}{}", if id.is_empty() { "" } else { about })).unwrap();
+                }
+                let cancel = Cancel::new();
+                let there = work.with_file_name("more").join("linked");
+                let (error, lines) = std::thread::scope(|scope| {
+                    let watch = scope.spawn(|| {
+                        let word = std::fs::read_to_string(&hang).unwrap();
+                        for _ in 0..3000 {
+                            let told = std::fs::read_to_string(&t.log).unwrap_or_default();
+                            if told.contains(&word) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        cancel.cancel();
+                        std::fs::read_to_string(&t.log).unwrap_or_default()
+                    });
+                    let git = native();
+                    let done = match name {
+                        "worktree" => git.add_worktree(&location, &there, "old", None, None, &cancel),
+                        "worktree with a branch" => {
+                            git.add_worktree(&location, &there, "fresh", Some("old"), None, &cancel)
+                        }
+                        _ => git.stash(&location, None, true, &cancel).map(drop),
+                    };
+                    (done.unwrap_err(), watch.join().unwrap())
+                });
+                std::fs::remove_file(&hang).unwrap();
+                assert!(sgd_core::is_cancelled(&error), "{what}: {error:#}");
+                assert_eq!(everything(root), before, "{what}");
+                assert_eq!(std::fs::read_to_string(&t.log).unwrap(), lines, "{what}: no hook is started after it");
+            }
+        }
     }
 }
 

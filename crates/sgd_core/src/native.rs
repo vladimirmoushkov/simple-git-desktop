@@ -2119,7 +2119,7 @@ fn add_unseen_edits(
         let full = directory.join(path);
         let metadata = match std::fs::symlink_metadata(&full) {
             Ok(metadata) => metadata,
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            Err(error) if crate::not_there::is_absent(&error) => {
                 continue;
             }
             Err(error) => {
@@ -2144,7 +2144,7 @@ fn add_unseen_edits(
         // a link, or something in the place of one (with `core.symlinks` off a link is a file that holds its target)
         let content = match std::fs::read_link(&full) {
             Ok(target) if !entry.is_regular_file() => Some(crate::native_write::worktree_guard::link_bytes(&target)),
-            Err(_) if metadata.is_file() => std::fs::read(&full).ok(),
+            Err(_) if metadata.is_file() => crate::plain_file::read(&full).ok(),
             _ => None,
         };
         let id = index.oid(entry).map_err(|_| Decline::new("an id of the index cannot be read"))?;
@@ -2431,7 +2431,7 @@ fn hash_of(
     if std::fs::metadata(full).map_err(|error| error.to_string())?.len() > CONVERTED_FILE_LIMIT {
         return Err("it is converted and larger than the built-in engine reads".to_string());
     }
-    let bytes = std::fs::read(full).map_err(|error| error.to_string())?;
+    let bytes = crate::plain_file::read(full).map_err(|error| error.to_string())?;
     let converter = converter.as_ref().map_err(|reason| reason.clone())?;
     let converted = converter.to_git(file.plan, &file.path, bytes, blob).map_err(|stopped| match stopped {
         Stopped::Safecrlf(text) | Stopped::Cannot(text) => text,

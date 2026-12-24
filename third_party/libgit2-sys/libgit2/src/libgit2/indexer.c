@@ -24,6 +24,7 @@
 #include "object.h"
 #include "hashmap_oid.h"
 #include "pack_outside.h"
+#include "pack_resolve.h"
 
 #define UINT31_MAX (0x7FFFFFFF)
 
@@ -48,6 +49,8 @@ struct git_indexer {
 		promisor :1; /* Simple Git Desktop: README.md, patch 57 */
 	char *promisor_made; /* the file, until the pack is in its place */
 	git_pack_outside *outside; /* Simple Git Desktop: README.md, patch 60 */
+	unsigned int threads; /* Simple Git Desktop: README.md, patch 26 */
+	size_t keep_most; /* the same */
 	int fsync_how; /* Simple Git Desktop: README.md, patch 34 */
 	git_oid_t oid_type;
 	struct git_pack_header hdr;
@@ -1206,7 +1209,261 @@ static int fix_thin_pack(git_indexer *idx, git_indexer_progress *stats)
 	return 0;
 }
 
+/* Simple Git Desktop: README.md, patch 26, from here to resolve_deltas */
+
+void git_indexer__set_threads(git_indexer *idx, unsigned int threads, size_t keep_most)
+{
+	idx->threads = threads;
+	idx->keep_most = keep_most;
+}
+
+struct resolving {
+	git_indexer *idx;
+	git_indexer_progress *stats;
+	git_indexer_progress shown;
+	git_pack_resolve *resolve;
+	off64_t *starts, *deltas;
+	git_pack_resolve_root *roots;
+	size_t roots_size, objects; /* those that were roots */
+	bool declined;
+};
+
+static off64_t entry_offset(const struct entry *entry)
+{
+	return entry->offset == UINT32_MAX ? (off64_t)entry->offset_long : (off64_t)entry->offset;
+}
+
+static int see_resolved(git_pack_resolved *object, void *payload)
+{
+	struct resolving *resolving = payload;
+	git_pack_outside_names *names = object->seen;
+
+	if (!resolving->idx->outside)
+		return 0;
+
+	if (!names) {
+		names = object->seen = git__calloc(1, sizeof(*names));
+		GIT_ERROR_CHECK_ALLOC(names);
+	}
+
+	return git_pack_outside__read(names, resolving->idx->oid_type,
+		object->type, object->data, object->len, object->base, object->base_len);
+}
+
+static void forget_seen(void *seen)
+{
+	git_pack_outside_names *names = seen;
+
+	git_array_dispose(names->names);
+	git__free(names);
+}
+
+static int save_resolved(const git_pack_resolved *object, void *payload)
+{
+	struct resolving *resolving = payload;
+	git_indexer *idx = resolving->idx;
+	struct entry *entry;
+	struct git_pack_entry *pentry;
+	struct delta_info *delta;
+
+	if (git_pack_oidmap_contains(&idx->pack->idx_cache, &object->id))
+		return 1;
+
+	entry = git__calloc(1, sizeof(*entry));
+	pentry = git__calloc(1, sizeof(*pentry));
+	if (!entry || !pentry) {
+		git__free(entry);
+		git__free(pentry);
+		return -1;
+	}
+
+	git_oid_cpy(&pentry->id, &object->id);
+	git_oid_cpy(&entry->oid, &object->id);
+	pentry->type = (unsigned char)object->type;
+	entry->crc = object->crc;
+
+	if (save_entry(idx, entry, pentry, object->at) < 0)
+		return -1;
+
+	if (idx->outside && git_pack_outside__note(idx->outside, &idx->pack->idx_cache,
+			&pentry->id, object->type, object->seen) < 0)
+		return -1;
+
+	resolving->stats->indexed_objects++;
+	resolving->stats->indexed_deltas++;
+
+	delta = git_vector_get(&idx->deltas, object->delta);
+	git_vector_set(NULL, &idx->deltas, object->delta, NULL);
+	git__free(delta);
+	return 0;
+}
+
+static void copy_progress(void *payload)
+{
+	struct resolving *resolving = payload;
+	memcpy(&resolving->shown, resolving->stats, sizeof(resolving->shown));
+}
+
+static int show_progress(void *payload)
+{
+	struct resolving *resolving = payload;
+	return do_progress_callback(resolving->idx, &resolving->shown);
+}
+
+static off64_t end_of_objects(git_indexer *idx)
+{
+	return idx->pack->mwf.size - (off64_t)git_oid_size(idx->oid_type);
+}
+
+/* 1: the other way has to do it */
+static int start_resolving(struct resolving *resolving)
+{
+	git_indexer *idx = resolving->idx;
+	git_pack_resolve_options options = { 0 };
+	size_t objects = idx->objects.length, deltas = idx->deltas.length;
+	size_t i = 0, j = 0, n = 0;
+	struct delta_info *delta;
+	off64_t object_at = 0, delta_at = 0;
+
+	if (idx->do_verify || idx->pack->mwf.fd < 0)
+		return 1;
+
+	resolving->starts = git__calloc(objects + deltas, sizeof(off64_t));
+	resolving->deltas = git__calloc(deltas, sizeof(off64_t));
+	if (!resolving->starts || !resolving->deltas)
+		return -1;
+
+	/* Both lists are in the order of the pack. */
+	while (i < objects || j < deltas) {
+		if (i < objects)
+			object_at = entry_offset(git_vector_get(&idx->objects, i));
+		if (j < deltas) {
+			if ((delta = git_vector_get(&idx->deltas, j)) == NULL)
+				return 1;
+			delta_at = delta->delta_off;
+		}
+
+		if (j == deltas || (i < objects && object_at < delta_at)) {
+			resolving->starts[n] = object_at;
+			i++;
+		} else {
+			resolving->starts[n] = resolving->deltas[j++] = delta_at;
+		}
+
+		if (n && resolving->starts[n] <= resolving->starts[n - 1])
+			return 1;
+		n++;
+	}
+
+	options.pack = idx->pack;
+	options.oid_type = idx->oid_type;
+	options.threads = idx->threads;
+	options.keep_most = idx->keep_most;
+	options.see = see_resolved;
+	options.save = save_resolved;
+	options.forget = forget_seen;
+	options.shown = copy_progress;
+	options.progress = show_progress;
+	options.payload = resolving;
+
+	return git_pack_resolve_new(&resolving->resolve, &options,
+		resolving->starts, n, resolving->deltas, deltas, end_of_objects(idx));
+}
+
+static void stop_resolving(struct resolving *resolving)
+{
+	git_pack_resolve_free(resolving->resolve);
+	git__free(resolving->starts);
+	git__free(resolving->deltas);
+	git__free(resolving->roots);
+	resolving->resolve = NULL;
+	resolving->starts = resolving->deltas = NULL;
+	resolving->roots = NULL;
+}
+
+/*
+ * Resolves what hangs on the objects that came since the last time. 0: the
+ * deltas that are left need a base that the pack does not have. 1: the other
+ * way has to look at them.
+ */
+static int resolve_once(struct resolving *resolving)
+{
+	git_indexer *idx = resolving->idx;
+	size_t first = resolving->objects, count = idx->objects.length - first, i;
+	struct entry *entry;
+	int error;
+
+	if (resolving->declined)
+		return 1;
+
+	if (!resolving->resolve) {
+		error = start_resolving(resolving);
+		if (error < 0)
+			return error;
+		if (error)
+			goto decline;
+	}
+
+	if (!count)
+		goto decline;
+
+	if (count > resolving->roots_size) {
+		git__free(resolving->roots);
+		resolving->roots = git__calloc(count, sizeof(*resolving->roots));
+		GIT_ERROR_CHECK_ALLOC(resolving->roots);
+		resolving->roots_size = count;
+	}
+
+	for (i = 0; i < count; i++) {
+		entry = git_vector_get(&idx->objects, first + i);
+		resolving->roots[i].at = entry_offset(entry);
+		resolving->roots[i].id = &entry->oid;
+	}
+
+	error = git_pack_resolve_run(resolving->resolve, resolving->roots, count, end_of_objects(idx));
+	resolving->objects = idx->objects.length;
+	if (error <= 0)
+		return error;
+
+decline:
+	resolving->declined = true;
+	stop_resolving(resolving);
+	return 1;
+}
+
+static int resolve_deltas_one_by_one(
+	git_indexer *idx,
+	git_indexer_progress *stats,
+	struct resolving *resolving);
+
 static int resolve_deltas(git_indexer *idx, git_indexer_progress *stats)
+{
+	struct resolving resolving = { 0 };
+	int error;
+
+	resolving.idx = idx;
+	resolving.stats = stats;
+	error = resolve_deltas_one_by_one(idx, stats, &resolving);
+	stop_resolving(&resolving);
+	return error;
+}
+
+static bool deltas_left(git_indexer *idx)
+{
+	struct delta_info *delta;
+	unsigned int i;
+
+	git_vector_foreach(&idx->deltas, i, delta) {
+		if (delta)
+			return true;
+	}
+	return false;
+}
+
+static int resolve_deltas_one_by_one(
+	git_indexer *idx,
+	git_indexer_progress *stats,
+	struct resolving *resolving)
 {
 	unsigned int i;
 	int error;
@@ -1214,6 +1471,17 @@ static int resolve_deltas(git_indexer *idx, git_indexer_progress *stats)
 	int progressed = 0, non_null = 0, progress_cb_result;
 
 	while (idx->deltas.length > 0) {
+		/* Simple Git Desktop: README.md, patch 26 */
+		if ((error = resolve_once(resolving)) < 0)
+			return error;
+		if (!deltas_left(idx))
+			break;
+		if (!error) {
+			if (fix_thin_pack(idx, stats) < 0)
+				return -1;
+			continue;
+		}
+
 		progressed = 0;
 		non_null = 0;
 		git_vector_foreach(&idx->deltas, i, delta) {

@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 const BUFFER: usize = 256 * 1024;
@@ -32,10 +32,6 @@ pub struct Reading {
     /// The operation ends a conflict: a file whose content is not in the store gets its pointer, as it had it before.
     ends_conflict: bool,
     conflict: Mutex<Conflict>,
-    /// The index has pointers, so no file counts as being in Git for its size and times alone.
-    has_pointers: AtomicBool,
-    /// A proof let files go for their size and times alone, as nothing told of Git LFS.
-    took_the_stat: AtomicBool,
 }
 
 /// What an operation that ends a conflict knows of the files, by their paths, and has to tell the person.
@@ -52,14 +48,7 @@ struct Conflict {
 
 impl Reading {
     pub fn new(cancel: &Cancel) -> Reading {
-        Reading {
-            cancel: cancel.clone(),
-            whole: Mutex::default(),
-            ends_conflict: false,
-            conflict: Mutex::default(),
-            has_pointers: AtomicBool::new(false),
-            took_the_stat: AtomicBool::new(false),
-        }
+        Reading { cancel: cancel.clone(), whole: Mutex::default(), ends_conflict: false, conflict: Mutex::default() }
     }
 
     /// For an operation that ends a conflict: it is not to fail because a content was never downloaded.
@@ -98,22 +87,6 @@ impl Reading {
         if conflict.unnamed.contains(path) {
             conflict.kept.insert(path.to_string(), object);
         }
-    }
-
-    /// For a proof: whether the contents of unchanged files have to be looked at. `traces`: what the repository shows of
-    /// Git LFS, which can be nothing although a file has such a content.
-    pub(crate) fn looks_at_contents(&self, traces: bool) -> bool {
-        let looks = traces || self.has_pointers.load(Ordering::Relaxed);
-        if !looks {
-            self.took_the_stat.store(true, Ordering::Relaxed);
-        }
-        looks
-    }
-
-    /// The index has pointers. True: a proof was made without knowing it and has to be made again.
-    pub(crate) fn finds_pointers(&self) -> bool {
-        self.has_pointers.store(true, Ordering::Relaxed);
-        self.took_the_stat.swap(false, Ordering::Relaxed)
     }
 
     /// The sentences for the person, once the files are written.

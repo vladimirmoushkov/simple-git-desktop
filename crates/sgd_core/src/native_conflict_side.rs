@@ -157,7 +157,7 @@ pub(crate) fn take(
                     cancel.check()?;
                     id.map_err(nothing_changed)?
                 } else {
-                    cleaner.blob_before_checkout(path, std::fs::read(&on_disk).map_err(nothing_changed)?)?
+                    cleaner.blob_before_checkout(path, crate::plain_file::read(&on_disk).map_err(nothing_changed)?)?
                 };
                 txn.stage_stored(path, id, &meta).map_err(|e| native_write::fatal(&e))?;
             } else {
@@ -169,7 +169,7 @@ pub(crate) fn take(
                 scratch.add(&entry).map_err(|e| native_write::fatal(&e))?;
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if crate::not_there::is_missing(&error) => {
             let _ = scratch.remove_path(Path::new(path));
         }
         Err(error) => return Err(nothing_changed(format!("{path} could not be looked at ({error})"))),
@@ -229,7 +229,7 @@ pub(crate) fn take(
                         let text = lfs_conflict::cleaned(&workdir.join(path), &reading).map_err(|e| e.to_string())?;
                         txn.repo.blob(&text).map_err(|e| e.message().to_string())?
                     } else {
-                        let bytes = std::fs::read(workdir.join(path)).map_err(|e| e.to_string())?;
+                        let bytes = crate::plain_file::read(&workdir.join(path)).map_err(|e| e.to_string())?;
                         cleaner.blob(path, bytes).map_err(|e| format!("{e:#}"))?
                     };
                     txn.stage_stored(path, id, &meta).map_err(|e| e.message().to_string())?;

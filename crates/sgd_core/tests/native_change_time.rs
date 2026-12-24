@@ -253,7 +253,9 @@ fn an_edit_with_its_times_put_back_is_kept_at_whatever_step_it_is_made() {
         done.unwrap();
         let steps = steps.borrow().clone();
         assert!(!steps.is_empty(), "{action}");
-        let steps = steps.into_iter().filter(|step| step != "worktree:write:f");
+        // (the engine's stamp of a repository reads `config` and `HEAD` only while they are young, and here they are not any more)
+        let left_out = ["worktree:write:f", "open:config", "open:HEAD"];
+        let steps = steps.into_iter().filter(|step| !left_out.contains(&step.as_str()));
         for step in ["(the lock of the index)".to_string()].into_iter().chain(steps) {
             cases.extend(settings.map(|with| (step.clone(), case(action, ("edited", true), with))));
         }

@@ -58,10 +58,17 @@ fn read_question(text: &str) -> Question {
     host_key(text).or_else(|| passphrase(text)).or_else(|| password(text)).unwrap_or(Question::Other)
 }
 
-/// The question about an unknown host key, only when every line of it is as expected.
+/// The question about an unknown host key, read by its parts: it begins with the server's name, ends with the question
+/// itself, and one line between them has the fingerprint. OpenSSH words that line in more than one way, and other lines
+/// around it come and go with the version and the settings. (What a server words itself has a mark at its beginning, so
+/// nothing may stand before the first line.) A text that says more than that the key is new stays the program's own.
 fn host_key(text: &str) -> Option<Question> {
-    let mut lines = text.lines();
-    let first = lines.next()?.strip_prefix("The authenticity of host '")?.strip_suffix("' can't be established.")?;
+    let mut lines: Vec<&str> = text.trim_end().lines().map(str::trim_end).collect();
+    let first = (!lines.is_empty()).then(|| lines.remove(0))?.strip_prefix("The authenticity of host '")?;
+    let first = first.strip_suffix('.').unwrap_or(first).strip_suffix("' can't be established")?;
+    if lines.pop()? != "Are you sure you want to continue connecting (yes/no/[fingerprint])?" {
+        return None;
+    }
     // `name (address)`; a name that holds more than a host name is not one
     let (name, address) = first.strip_suffix(')')?.split_once(" (")?;
     let is_plain =
@@ -73,22 +80,27 @@ fn host_key(text: &str) -> Option<Question> {
         Some((host, port)) => (host, port.parse().ok()?),
         None => (name, 22),
     };
-    let (key_type, fingerprint) = lines.next()?.strip_suffix('.')?.split_once(" key fingerprint is ")?;
+    let is_fingerprint = |line: &&str| line.contains("fingerprint is") || line.contains("SHA256:");
+    let (named, others): (Vec<&str>, Vec<&str>) = lines.into_iter().partition(is_fingerprint);
+    let [line] = named[..] else { return None };
+    let is_a_warning = |line: &&str| {
+        let line = line.to_ascii_lowercase();
+        ["warning", "changed", "different", "revoked", "attack"].iter().any(|word| line.contains(word))
+    };
+    // (the names of the person's own known_hosts are set in, and may hold any word)
+    if others.iter().filter(|line| !line.starts_with("    ")).any(is_a_warning) {
+        return None;
+    }
+    let (key_type, fingerprint) = line.split_once(" key fingerprint is")?;
+    let fingerprint = fingerprint.strip_prefix(':').unwrap_or(fingerprint).strip_prefix(' ')?;
+    let fingerprint = fingerprint.strip_suffix('.').unwrap_or(fingerprint);
     let digits = fingerprint.strip_prefix("SHA256:")?;
     let is_type =
         !key_type.is_empty() && key_type.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-');
     if !is_type || digits.len() != 43 || !digits.chars().all(|c| c.is_ascii_alphanumeric() || "+/".contains(c)) {
         return None;
     }
-    let mut last = lines.next()?;
-    if last.trim_end_matches('.') == "This key is not known by any other names" {
-        last = lines.next()?;
-    } else if last == "This host key is known by the following other names/addresses:" {
-        // (the person's own known_hosts: file, line and name, each line set in)
-        last = lines.find(|line| !line.starts_with("    "))?;
-    }
-    let asks = last.trim_end() == "Are you sure you want to continue connecting (yes/no/[fingerprint])?";
-    (asks && lines.next().is_none()).then(|| Question::HostKey {
+    Some(Question::HostKey {
         host: host.to_string(),
         port,
         key_type: key_type.to_string(),
@@ -441,22 +453,24 @@ mod tests {
         This key is not known by any other names\n\
         Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
 
+    /// The words of the ssh in Git for Windows on GitHub's computers, December 2026.
+    const NEWER: &str = "The authenticity of host '[127.0.0.1]:60014 ([127.0.0.1]:60014)' can't be established.\n\
+        ED25519 key fingerprint is: SHA256:+/xyCtIDuaVi5h4UhnQ89LZRzzTtUS+FIRYAXihxw/g\n\
+        This host key is known by the following other names/addresses:\n    \
+            C:/Users/RUNNER~1/AppData/Local/Temp/work/known_hosts:1: [127.0.0.1]:60010\n\
+        Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+
     #[test]
     fn a_host_key_known_by_other_names_is_the_same_question() {
-        const NAMES: &str = "This host key is known by the following other names/addresses:\n    ~/.ssh/known_hosts:1: a.example\n    \
-                             (3 additional names omitted)";
+        const NAMES: &str = "This host key is known by the following other names/addresses:\n    \
+                             ~/.ssh/known_hosts:1: a.different.example\n    (3 additional names omitted)";
         let known = HOST.replace("This key is not known by any other names", NAMES);
         assert_eq!(read_question(&known), read_question(HOST));
         assert!(matches!(read_question(&known), Question::HostKey { .. }));
-        for (from, to) in
-            [("    (3", "(3"), ("other names/addresses:", "other names:"), ("a.example\n", "a.example\n\n")]
-        {
-            assert_eq!(read_question(&known.replace(from, to)), Question::Other, "{to:?}");
-        }
     }
 
     #[test]
-    fn the_question_about_a_host_key_is_read_strictly() {
+    fn the_question_about_a_host_key_is_read_by_its_parts() {
         let expected = Question::HostKey {
             host: "h.example".into(),
             port: 2222,
@@ -464,22 +478,55 @@ mod tests {
             fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".into(),
         };
         assert_eq!(read_question(HOST), expected);
-        assert_eq!(read_question(&HOST.replace("any other names\n", "any other names.\n")), expected);
-        assert_eq!(read_question(&HOST.replace("This key is not known by any other names\n", "")), expected);
+        let newer = Question::HostKey {
+            host: "127.0.0.1".into(),
+            port: 60014,
+            key_type: "ED25519".into(),
+            fingerprint: "SHA256:+/xyCtIDuaVi5h4UhnQ89LZRzzTtUS+FIRYAXihxw/g".into(),
+        };
+        assert_eq!(read_question(NEWER), newer);
+        assert_eq!(read_question(&NEWER.replace('\n', "\r\n")), newer);
+        let names = "This key is not known by any other names";
+        for (from, to) in [
+            ("any other names\n", "any other names.\n"),
+            ("This key is not known by any other names\n", ""),
+            ("established.", "established"),
+            ("hSuFU.", "hSuFU"),
+            ("fingerprint is SHA256", "fingerprint is: SHA256"),
+            (names, "No matching host key fingerprint found in DNS.\nThis key is not known by any other names"),
+            (names, "+--[ED25519 256]--+\n|  .o.   E        |\n+----[SHA256]-----+"),
+            ("ED25519 key", "Another line.\nED25519 key"),
+            ("[fingerprint])? ", "[fingerprint])?"),
+        ] {
+            assert!(HOST.contains(from), "{from}");
+            assert_eq!(read_question(&HOST.replace(from, to)), expected, "{to}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_surely_the_question_about_a_host_key_stays_the_program_s_text() {
+        let again = "ED25519 key fingerprint is SHA256:57DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU.";
         for (from, to) in [
             ("established.", "established,\nbut keys of different type are already known for this host."),
-            (
-                "This key is not known by any other names",
-                "This host key is known by the following other names/addresses:\nx",
-            ),
+            ("established.", "established.\nWARNING: something else"),
+            ("This key is not known by any other names", again),
+            ("This key is not known by any other names", "SHA256:57DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"),
             ("h.example]", "h.example (x)]"),
             ("SHA256:4", "MD5:4"),
             ("SHA256:4", "SHA256:"),
+            ("SHA256:4", " SHA256:4"),
+            ("hSuFU.", "hSuFU.."),
+            ("fingerprint is SHA256", "fingerprint is:SHA256"),
+            ("fingerprint is SHA256", "fingerprint is not SHA256"),
+            ("ED25519 key fingerprint is SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU.\n", ""),
             ("(yes/no/[fingerprint])? ", "(yes/no/[fingerprint])? \nmore"),
             ("The authenticity", "(git@h.example) The authenticity"),
+            ("The authenticity", "(git@h.example) Welcome\nThe authenticity"),
         ] {
+            assert!(HOST.contains(from), "{from}");
             assert_eq!(read_question(&HOST.replace(from, to)), Question::Other, "{to}");
         }
+        assert_eq!(read_question("\n"), Question::Other);
     }
 
     #[test]
